@@ -385,3 +385,42 @@ fn the_multi_lane_prior_prices_a_full_p32_round_at_the_recorded_yield() {
         "the recorded yield is 87/18 = 4.8333, got {expected}"
     );
 }
+
+#[test]
+fn arm_windows_preserve_distinct_u16_keys_above_255_lanes() {
+    let mut policy = DenseFallbackPolicy {
+        cohort_mask_limit: MAX_COHORT_LANES,
+        ..DenseFallbackPolicy::default()
+    };
+    assert_eq!(MAX_COHORT_LANES, 512);
+    policy.observe_spec(128, 512, 40_000, RoundKind::Steady);
+    policy.observe_spec(256, 1024, 55_000, RoundKind::Steady);
+    policy.observe_spec(384, 1536, 70_000, RoundKind::Steady);
+    policy.observe_spec(512, 2048, 85_000, RoundKind::Steady);
+
+    assert_eq!(
+        policy.spec.get(128).map(|w| w.valid()[0].micros),
+        Some(40_000)
+    );
+    assert_eq!(
+        policy.spec.get(256).map(|w| w.valid()[0].micros),
+        Some(55_000)
+    );
+    assert_eq!(
+        policy.spec.get(384).map(|w| w.valid()[0].micros),
+        Some(70_000)
+    );
+    assert_eq!(
+        policy.spec.get(512).map(|w| w.valid()[0].micros),
+        Some(85_000)
+    );
+    // Must not collide with lanes % 256 (0 or 128).
+    assert!(policy.spec.get(0).is_none());
+    assert!(policy.spec.get(1).is_none());
+    policy.spec.clear_at(256);
+    assert!(policy.spec.get(256).is_none());
+    assert_eq!(
+        policy.spec.get(512).map(|w| w.valid()[0].micros),
+        Some(85_000)
+    );
+}

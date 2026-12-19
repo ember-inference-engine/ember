@@ -212,6 +212,155 @@ fn direct_reads_fall_back_to_the_image_for_an_executable_resource() {
 }
 
 #[test]
+#[ignore = "on-demand boot-timing bench; run with --release --ignored --nocapture"]
+fn payload2_admission_boot_timing_bench() {
+    let mib: usize = 512;
+    let fixture = fixture(&Opts {
+        weights_bytes: mib << 20,
+        ..Opts::good()
+    });
+    let (dir, path) = write(&fixture.bytes);
+    drop(fixture);
+    let receipts = dir.join("receipts.json");
+    let key = signing_key().verifying_key().to_bytes();
+
+    let t = std::time::Instant::now();
+    let pkg = crate::Package::open(&path).unwrap();
+    let open = t.elapsed();
+    let t = std::time::Instant::now();
+    let cold = pkg
+        .admit_payload2(&key, AdmissionOptions::fast_with_receipts(&receipts))
+        .unwrap();
+    let cold_admit = t.elapsed();
+    let t = std::time::Instant::now();
+    let status = pkg
+        .payload2_shared()
+        .unwrap()
+        .wait_for_verification(Duration::from_secs(300));
+    let background = t.elapsed();
+    drop(pkg);
+
+    let t = std::time::Instant::now();
+    let pkg = crate::Package::open(&path).unwrap();
+    let warm_open = t.elapsed();
+    let t = std::time::Instant::now();
+    let warm = pkg
+        .admit_payload2(&key, AdmissionOptions::fast_with_receipts(&receipts))
+        .unwrap();
+    let warm_admit = t.elapsed();
+    drop(pkg);
+
+    let pkg = crate::Package::open(&path).unwrap();
+    let t = std::time::Instant::now();
+    pkg.admit_payload2(&key, AdmissionOptions::paranoid())
+        .unwrap();
+    let paranoid = t.elapsed();
+    drop(pkg);
+
+    eprintln!(
+        "payload2 boot bench: {} MiB weights · open {:.3} s · cold fast admit {:.3} s \
+         ({:?}, deferred={}) · background verify {:.3} s ({status:?}) · warm open {:.3} s \
+         · warm admit {:.3} s ({:?}, deferred={}) · paranoid {:.3} s",
+        mib,
+        open.as_secs_f64(),
+        cold_admit.as_secs_f64(),
+        cold.receipts,
+        cold.deferred,
+        background.as_secs_f64(),
+        warm_open.as_secs_f64(),
+        warm_admit.as_secs_f64(),
+        warm.receipts,
+        warm.deferred,
+        paranoid.as_secs_f64(),
+    );
+    assert_eq!(warm.receipts, ReceiptStatus::Warm);
+    assert!(!warm.deferred);
+    assert_eq!(cold.receipts, ReceiptStatus::Cold);
+    assert!(cold.deferred);
+    assert_eq!(cold.bytes_hashed, 0, "fast admission must not hash weights");
+    assert_eq!(status, VerificationStatus::Verified);
+}
+
+/// Direct-I/O budget bench: open, fast admit, then read every weight slice
+/// through the same unbuffered path `serve` uses. Release only:
+/// `cargo test -p ember-core --release --lib
+/// payload2::tests::payload2_direct_io_budget_bench -- --ignored --nocapture`
+#[test]
+#[ignore = "on-demand direct-I/O budget bench; run with --release --ignored --nocapture"]
+fn payload2_direct_io_budget_bench() {
+    let mib: usize = 512;
+    let fixture = fixture(&Opts {
+        weights_bytes: mib << 20,
+        ..Opts::good()
+    });
+    let (_dir, path) = write(&fixture.bytes);
+    drop(fixture);
+    let key = signing_key().verifying_key().to_bytes();
+    let pkg = crate::Package::open(&path).unwrap();
+    let t = std::time::Instant::now();
+    pkg.authenticate_payload2(&key).unwrap();
+    let authenticate = t.elapsed();
+    let meta = pkg.metadata().unwrap();
+    let dir = meta.directory().unwrap();
+    let load_plan = crate::LoadPlan::build(&dir).unwrap();
+    let schedule = crate::LoadSchedule::build(&dir, &load_plan).unwrap();
+    let p2 = pkg.payload2_shared().unwrap();
+    let read_plan = p2.stored_read_plan(&schedule).unwrap();
+    drop(meta);
+    let chunk: usize = 64 << 20;
+    // A CUDA pinned slot is page-aligned in practice. Use the same shape
+    // here so the measured path is the one an upload takes; an unaligned
+    // `Vec` would force the bounce buffer for every piece.
+    let layout = std::alloc::Layout::from_size_align(chunk, 4096).unwrap();
+    // SAFETY: `layout` has a non-zero size (chunk is MiB-scaled) and a
+    // power-of-two alignment; the null result is checked before the slice
+    // is formed.
+    let raw = unsafe { std::alloc::alloc(layout) };
+    assert!(!raw.is_null());
+    // SAFETY: `raw` was just allocated with exactly `chunk` bytes and is
+    // not aliased elsewhere; the slice is `chunk` long and only read/written
+    // through this test's reader.
+    let buffer = unsafe { std::slice::from_raw_parts_mut(raw, chunk) };
+    let mut reader = p2.reader().unwrap();
+    let t = std::time::Instant::now();
+    let mut read = 0u64;
+    for run in &read_plan.runs {
+        let mut done = 0u64;
+        while done < run.bytes {
+            let n = ((run.bytes - done) as usize).min(chunk);
+            reader
+                .read_stored(&run.source, run.offset + done, &mut buffer[..n])
+                .unwrap();
+            done += n as u64;
+            read += n as u64;
+        }
+    }
+    let direct = t.elapsed();
+    assert_eq!(read, read_plan.logical_bytes);
+    let stats = reader.io_stats();
+    assert_eq!(stats.requested_bytes, read_plan.stored_bytes);
+    let rate = read as f64 / direct.as_secs_f64() / (1u64 << 30) as f64;
+    let boot_floor = 327.5 / rate;
+    eprintln!(
+        "payload2 direct-I/O bench: {mib} MiB weights · authenticate {:.3} s · \
+         direct read {:.3} s ({rate:.2} GiB/s) · {} run(s) · logical {} B · stored {} B · \
+         fetched {} B · {:.3}× · 327.5 GB boot-resident floor {boot_floor:.1} s · \
+         526 GB package floor {:.1} s",
+        authenticate.as_secs_f64(),
+        direct.as_secs_f64(),
+        read_plan.runs.len(),
+        read_plan.logical_bytes,
+        read_plan.stored_bytes,
+        stats.fetched_bytes,
+        stats.amplification(),
+        526.0 / rate
+    );
+    // SAFETY: `raw` came from `alloc(layout)` above with this exact layout
+    // and `buffer` is not used after this point.
+    unsafe { std::alloc::dealloc(raw, layout) };
+}
+
+#[test]
 fn a_payload2_package_without_a_package_signature_is_refused() {
     let (_dir, mut pkg) = open(&Opts {
         omit_package_signature: true,
@@ -524,7 +673,7 @@ fn a_reserved_contract_graph_kind_is_refused() {
     assert!(err.to_string().contains("supports 1-9, 12 and 14"), "{err}");
 }
 
-/// The terminal graph refusal: `terminal_prefill8192 declares unsupported kind
+/// The Wave-7 refusal: `terminal_prefill8192 declares unsupported kind
 /// "terminal_prefill"`. Upstream assigns the execution kind and
 /// `GraphOperation` 14 (`TERMINAL_PREFILL`), so both catalogs must admit it.
 #[test]
@@ -896,7 +1045,7 @@ fn stored_read_plan_coalesces_physical_neighbours_and_preserves_destinations() {
 fn a_two_rank_fixture_plans_each_rank_separately() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/packages/abi5-ple-spec-tp2-prepared.safetensors"
+        "/../../fixtures/abi5-ple-spec-tp2-prepared.safetensors"
     );
     let pkg = crate::Package::open(path).unwrap();
     // The fixture publisher profile's ed25519 public key.
@@ -1322,6 +1471,28 @@ fn semantic_and_physical_bindings_must_match() {
     assert!(e
         .to_string()
         .contains("semantic tuned bindings differ from the execution catalog"));
+}
+
+#[test]
+fn no_tuning_producers_does_not_excuse_dangling_bindings_or_duplicate_buffers() {
+    let (dir, pkg) = open(&Opts { tuning: true, ..Opts::good() }).unwrap();
+    let p2 = pkg.payload2_shared().unwrap();
+    let mut directory = p2.directory.clone();
+    let mut contract = p2.contract.clone();
+    directory.scheduler.as_mut().unwrap().tuning_graphs.clear();
+    let refusal = |directory: &Directory, contract: &SemanticContract| {
+        validate::validate_tuning(directory, contract).unwrap_err().to_string()
+    };
+    assert!(refusal(&directory, &contract).contains("exact persistent output producer"));
+
+    directory.scheduler.as_mut().unwrap().graphs[0].tuned_bindings.clear();
+    assert!(refusal(&directory, &contract).contains("semantic tuned bindings differ"));
+
+    contract.graphs[0].tuned_bindings.clear();
+    let buffers = &mut directory.scheduler.as_mut().unwrap().buffers;
+    buffers.push(buffers[0].clone());
+    assert!(refusal(&directory, &contract).contains("buffer names must be nonempty and unique"));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

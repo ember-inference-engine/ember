@@ -16,6 +16,9 @@ use ember_core::manifest::{
 };
 use ember_core::{Directory, LoadPlan};
 
+/// The receipted DSV41 geometry (`docs/397-engram-prefill.md:29-32`): two
+/// FP8 tables, 24 heads, 256 B weight row + 8 B scale row, a 4,096-token
+/// mailbox.
 const DSV41_HEADS: usize = 24;
 const DSV41_WEIGHT_ROW: usize = 256;
 const DSV41_SCALE_ROW: usize = 8;
@@ -89,6 +92,9 @@ fn buffer(name: &str, backing: Backing, capacity: u64) -> SchedulerBuffer {
     }
 }
 
+/// One rank's signed directory: its own `host-0`/`host-1` rings, its own
+/// weights and scales, and the scheduler buffers that name them. The host
+/// base carries the 1 TiB rank stride `docs/350` records.
 fn rank_plan(rank: u64) -> (Directory, LoadPlan) {
     rank_plan_with_heads(rank, DSV41_HEADS)
 }
@@ -354,6 +360,7 @@ fn setup_frames(
         stats: Arc::clone(&stats),
         prefetch: vec![0u8; geometry.staging_bytes],
         gather: Arc::default(),
+        shared: None,
         ring_timeout: MAILBOX_TIMEOUT,
         expire_ring_generation: None,
     };
@@ -455,7 +462,14 @@ fn a_successor_copy_waits_for_the_previous_consumer_event_before_the_htod() {
 /// race the previous graph either.
 #[test]
 fn a_zero_row_launch_still_waits_for_the_previous_consumer() {
-    let geometry = small_geometry(4, 8);
+    // dpx3 prefill128 binds the shared 4,096-position packed-token buffer.
+    // An idle EP participant still launches it, but consumes none of its rows.
+    let (dir, plan) = rank_plan(2);
+    let geometry = MailboxGeometry::resolve(&dir, &plan, &table(1)).expect("shared layer 1");
+    assert_eq!(geometry.rows_for_tokens(4096).unwrap(), 98_304);
+    let live_rows = geometry
+        .rows_for_tokens(0)
+        .expect("Engram layer 1 live prefix");
     let frame = vec![0u8; geometry.staging_bytes];
     let transfer = RecordingTransfer::default();
     enqueue_frame_copy(
@@ -465,7 +479,7 @@ fn a_zero_row_launch_still_waits_for_the_previous_consumer() {
         Some(0x9000),
         &geometry,
         frame.as_ptr(),
-        0,
+        live_rows,
         true,
     )
     .expect("enqueue");
@@ -583,6 +597,10 @@ fn enqueue_frame_copy_dispatches_single_fused_pair_transfer_with_exact_geometry(
     assert!(empty.pairs.borrow().is_empty());
 }
 
+/// A launch guard owns exactly one of `finish` and `abort`: after its
+/// ticket was finished, dropping the guard must not abort the next
+/// request's still-armed ticket; when its ticket is still armed, drop must
+/// abort it.
 #[test]
 fn a_launch_guard_finishes_or_aborts_exactly_once() {
     let mut delivery = MailboxDelivery::empty_for_test();
@@ -628,7 +646,6 @@ fn a_short_prefill_uploads_only_its_live_prefix() {
         DSV41_ROWS
     );
     assert!(geometry.rows_for_tokens(DSV41_TOKENS + 1).is_err());
-    assert!(geometry.rows_for_tokens(0).is_err());
 }
 
 /// The worker copies all 24 rows of every token it is told to deliver, not
@@ -673,6 +690,7 @@ fn a_32_token_decode_job_delivers_every_positions_rows() {
         cancel_generation: 0,
         ids: None,
         prefetch: None,
+        coalesce: CoalesceHint::Auto,
     });
     // The worker has received the job; publish its device sequence.
     // SAFETY: `setup.ring_flag` is `&ring[rows]` of the live `Vec<i64>`
@@ -740,6 +758,7 @@ fn an_8192_token_job_gathers_every_compact_row() {
         cancel_generation: 0,
         ids: None,
         prefetch: None,
+        coalesce: CoalesceHint::Auto,
     });
     // The worker has received the job; publish its device sequence.
     // SAFETY: `setup.ring_flag` is `&ring[rows]` of the live `Vec<i64>`
@@ -766,7 +785,7 @@ fn an_8192_token_job_gathers_every_compact_row() {
 // frames, and one shared compact device plane per physical table. CUDA
 // copy/readiness/consumer edges execute atomically at simulated launch.
 #[test]
-fn mailbox_million_join_decode_consumers() {
+fn ef885_million_join_decode_consumers() {
     const N: usize = 3;
     fn bytes(req: usize, win: usize, pos: usize, table: usize) -> (u32, u32) {
         let tag = (1 + pos + 4 * (win + 4 * (req + 4 * table))) as u32;
@@ -910,7 +929,7 @@ fn mailbox_million_join_decode_consumers() {
 }
 
 #[test]
-fn mailbox_window_ids_vs_pinned_graph_equation() {
+fn ef885_window_ids_vs_pinned_graph_equation() {
     let mut catalog = lookahead_catalog();
     let mut other = catalog.tables[0].clone();
     other.layer = 14;
@@ -981,7 +1000,7 @@ fn mailbox_window_ids_vs_pinned_graph_equation() {
 }
 
 #[test]
-fn mailbox_real_mailbox_interleaves_two_joins_and_decode() {
+fn ef885_real_mailbox_interleaves_two_joins_and_decode() {
     let mut catalog = lookahead_catalog();
     let mut other = catalog.tables[0].clone();
     other.layer = 14;
@@ -1072,11 +1091,12 @@ fn mailbox_real_mailbox_interleaves_two_joins_and_decode() {
                     frame: 0,
 
                     cancel_generation: 0,
-                    ids: Some(ids),
+                    ids: Some(JobIds::Ready(ids)),
                     prefetch: Some(PrefetchJob {
                         generation: stamp,
                         slot: Arc::clone(&slot),
                     }),
+                    coalesce: CoalesceHint::Auto,
                 },
                 &cancel,
             )
@@ -1106,6 +1126,7 @@ fn mailbox_real_mailbox_interleaves_two_joins_and_decode() {
                         cancel_generation: 0,
                         ids: None,
                         prefetch: None,
+                        coalesce: CoalesceHint::Auto,
                     },
                     &cancel,
                 )
@@ -1167,11 +1188,12 @@ fn a_host_prefetch_job_fills_its_slot_without_touching_the_device() {
         frame: 0,
 
         cancel_generation: 0,
-        ids: Some(ids),
+        ids: Some(JobIds::Ready(ids)),
         prefetch: Some(PrefetchJob {
             slot: Arc::clone(&slot),
             generation: slot_generation,
         }),
+        coalesce: CoalesceHint::Auto,
     });
     let done = slot.wait(slot_generation).expect("the gather completes");
     assert!(done.failure.is_none(), "{:?}", done.failure);
@@ -1239,6 +1261,7 @@ fn a_thousand_completed_prefetch_windows_release_their_pending_allocations() {
             AtomicUsize::new(staging[0].as_ptr() as usize),
             AtomicUsize::new(staging[1].as_ptr() as usize),
         ]);
+        let prefetch_cancel = Arc::clone(&slot.cancel);
         let table = MailboxTable {
             layer,
             geometry,
@@ -1251,14 +1274,20 @@ fn a_thousand_completed_prefetch_windows_release_their_pending_allocations() {
             staging_flag_dev: [0; STAGING_FRAMES],
             staging,
             staging_ptrs,
-            prefetch_plane: None,
             sender: None,
             worker: None,
+            prefetch_sender: None,
+            prefetch_worker: None,
             cancel_generation: Arc::new(AtomicU64::new(0)),
+            prefetch_cancel,
             error: Arc::new(ErrorSlots::new()),
             stats: Arc::new(std::array::from_fn(|_| Stats::default())),
             ring_consumed: Arc::new(AtomicU64::new(0)),
-            prefetch: Arc::clone(&slot),
+            prefetch_pool: vec![PrefetchBuffer {
+                slot: Arc::clone(&slot),
+                backing: PrefetchBacking::External,
+            }],
+            prefetch_max_slots: 1,
         };
         (table, slot, buffer)
     }
@@ -1286,8 +1315,12 @@ fn a_thousand_completed_prefetch_windows_release_their_pending_allocations() {
             tables: slots
                 .iter()
                 .enumerate()
-                .map(|(index, slot)| (index as u32 + 1, Arc::clone(slot)))
+                .map(|(index, slot)| (index as u32 + 1, 0, Arc::clone(slot)))
                 .collect(),
+            window: None,
+            cp_shard: None,
+            consumed_tokens: 0,
+            settled: false,
         };
         for slot in &slots {
             slot.publish(PrearmDone {
@@ -1313,6 +1346,8 @@ fn a_thousand_completed_prefetch_windows_release_their_pending_allocations() {
             )
             .expect("completion");
         assert_eq!(enqueued, slots.len());
+        // The caller's `finish` consumes the ticket; the test does not
+        // launch a graph, so clear the arm it leaves here.
         delivery.state.borrow_mut().tickets.clear();
         for (index, slot) in slots.iter().enumerate() {
             assert_eq!(
@@ -1364,12 +1399,15 @@ fn a_host_lookahead_job_never_waits_for_the_mailbox() {
         frame: 0,
 
         cancel_generation: 0,
-        ids: Some(ids),
+        ids: Some(JobIds::Ready(ids)),
         prefetch: None,
+        coalesce: CoalesceHint::Auto,
     });
     worker.finish();
     assert_eq!(flags[0].load(Ordering::Acquire), 1);
-    assert_eq!(consumed.load(Ordering::Acquire), 1);
+    // Host-hashed lookahead never reads or clears the device ring, so it leaves
+    // `ring_consumed` untouched for any preceding captured launch.
+    assert_eq!(consumed.load(Ordering::Acquire), 0);
     assert!(error.peek(0).is_none());
     assert_eq!(
         &staging[0][..geometry.weight_bytes(rows)],
@@ -1451,6 +1489,7 @@ fn a_padded_cover_job_uploads_only_the_live_prefix_and_leaves_the_dead_tail() {
         cancel_generation: 0,
         ids: None,
         prefetch: None,
+        coalesce: CoalesceHint::Auto,
     });
     // SAFETY: `setup.ring_flag` is `&ring[rows]` of the live `Vec<i64>`
     // above, and the worker only reads that word atomically.
@@ -1522,6 +1561,7 @@ fn two_frames_deliver_a_successor_before_the_first_finish() {
         cancel_generation: 0,
         ids: None,
         prefetch: None,
+        coalesce: CoalesceHint::Auto,
     });
     // SAFETY: `setup.ring_flag` is `&ring[rows]` of the live `Vec<i64>`
     // above; the worker reads that word atomically.
@@ -1536,6 +1576,7 @@ fn two_frames_deliver_a_successor_before_the_first_finish() {
         cancel_generation: 0,
         ids: None,
         prefetch: None,
+        coalesce: CoalesceHint::Auto,
     });
     assert_eq!(flags[0].load(Ordering::Acquire), 1);
     assert_eq!(consumed.load(Ordering::Acquire), 1);
@@ -1600,6 +1641,7 @@ fn a_failed_gather_zeroes_the_plane_and_publishes_a_failure() {
         cancel_generation: 0,
         ids: None,
         prefetch: None,
+        coalesce: CoalesceHint::Auto,
     });
     // SAFETY: `setup.ring_flag` is `&ring[rows]` of the live `Vec<i64>`
     // above; the worker reads that word atomically.
@@ -1636,6 +1678,7 @@ fn a_panicking_worker_releases_the_device_with_a_typed_failure() {
         stats: Arc::new(std::array::from_fn(|_| Stats::default())),
         prefetch: vec![0u8; geometry.staging_bytes],
         gather: Arc::default(),
+        shared: None,
         ring_timeout: MAILBOX_TIMEOUT,
         expire_ring_generation: None,
     };
@@ -1676,6 +1719,13 @@ fn a_failed_frame_does_not_fail_its_successors_frame() {
     assert!(error.is_all_none());
 }
 
+/// Four ranks, each with its own signed `host-0`/`host-1` rings: every
+/// rank resolves its own ring, and no rank's flag releases another rank's
+/// launch. The DSV41 package is not mounted in this cell, so each rank
+/// view is built from the signed-directory shape with the 1 TiB host
+/// stride `docs/350` records; `MailboxGeometry::resolve` receives only
+/// this rank's `Directory`/`LoadPlan`, the same inputs `Session` gets from
+/// `plan_rank`/`directory_for_rank`.
 #[test]
 fn four_ranks_deliver_independently_and_never_release_a_peers_launch() {
     let heads = 4;
@@ -1792,6 +1842,7 @@ fn four_ranks_deliver_independently_and_never_release_a_peers_launch() {
             cancel_generation: 0,
             ids: None,
             prefetch: None,
+            coalesce: CoalesceHint::Auto,
         });
     }
     // Publish only rank 0. Its flag must release; the other three must
@@ -1938,6 +1989,12 @@ fn the_arm_form_follows_the_ladder_shape() {
 /// The stop's join must set the disposition every worker reads before it
 /// drops its table's `RowSource`.
 ///
+/// Without the store the workers take the normal close and unmap their
+/// 183.11 GiB of weight planes inside `join_at_stop`, which is the #608
+/// receipt's 4.8-9.8 s between the rank STOP lines and `Exit.` (#601
+/// follow-up). The mapping needs a device-free witness, so the store is
+/// asserted here and the unmapped/leaked plane in
+/// `a_stop_join_leaks_the_row_source_mapping`.
 #[test]
 fn the_stop_join_sets_the_row_source_disposition() {
     let mut delivery = MailboxDelivery::empty_for_test();
@@ -1954,6 +2011,14 @@ fn the_stop_join_sets_the_row_source_disposition() {
 /// A stop's join must leave the row source's weight-plane mapping in the
 /// process; a normal close must unmap it.
 ///
+/// `worker_loop` owns its table's `RowSource`, whose `weights` backing is a
+/// real `mmap` of the engine plane: dropping the source runs
+/// `MappedPlane::drop` -> `munmap` (#601 follow-up). A joined stop worker
+/// therefore used to pay that unmap before `[  STOP  ] Exit.`; the receipt
+/// that named the cost saw the mailbox workers in `__vm_munmap` at the
+/// join, and the four rank threads waited 4.8 s (`--mtp`) and 9.8 s
+/// (dense) for it. `/proc/self/maps` is the witness: the mapping is a real
+/// mapping of the temp file, so its line exists exactly while it is live.
 #[test]
 fn a_stop_join_leaks_the_row_source_mapping() {
     let (stopped, stopped_path) = mapped_source("stop");
@@ -2101,6 +2166,7 @@ fn mailbox_ring_scratch_reuses_allocation_and_interns_ticket_graph() {
         stats: Arc::new([Stats::default(), Stats::default()]),
         prefetch: Vec::new(),
         gather: Arc::new(EngramGatherCounters::default()),
+        shared: None,
         ring_timeout: Duration::from_secs(1),
         expire_ring_generation: None,
     };
@@ -2122,6 +2188,7 @@ fn mailbox_ring_scratch_reuses_allocation_and_interns_ticket_graph() {
             cancel_generation: 0,
             ids: None,
             prefetch: None,
+            coalesce: CoalesceHint::Auto,
         },
         &cancel,
         &mut scratch,
@@ -2154,6 +2221,7 @@ fn mailbox_ring_scratch_reuses_allocation_and_interns_ticket_graph() {
             cancel_generation: 0,
             ids: None,
             prefetch: None,
+            coalesce: CoalesceHint::Auto,
         },
         &cancel,
         &mut scratch,
@@ -2185,6 +2253,7 @@ fn mailbox_ring_scratch_reuses_allocation_and_interns_ticket_graph() {
             cancel_generation: 0,
             ids: None,
             prefetch: None,
+            coalesce: CoalesceHint::Auto,
         },
         &cancel,
         &mut scratch,
@@ -2205,6 +2274,7 @@ fn mailbox_ring_scratch_reuses_allocation_and_interns_ticket_graph() {
             cancel_generation: 0,
             ids: None,
             prefetch: None,
+            coalesce: CoalesceHint::Auto,
         },
         &cancel,
         &mut scratch,
@@ -2212,6 +2282,8 @@ fn mailbox_ring_scratch_reuses_allocation_and_interns_ticket_graph() {
     .expect_err("oversized row count must be refused");
     assert!(matches!(err, Failure::Gather(_)), "{err:?}");
 
+    // `TicketState::intern_graph` shares the same `Arc<str>` across repeated
+    // decode steps on the same graph name.
     let mut ts = TicketState::default();
     let g1 = ts.intern_graph("decode16");
     let g2 = ts.intern_graph("decode16");
@@ -2320,6 +2392,69 @@ fn engram_gather_counters_integer_buckets_match_f64_cumulative_bounds_and_roundt
 }
 
 #[test]
+fn engram_gather_registry_aggregates_ranks_deduplicates_arcs_and_saturates() {
+    // Empty inputs omit the series altogether.
+    let empty_registry = EngramGatherRegistry::default();
+    assert!(EngramGatherCounters::aggregate(None, None).is_none());
+    assert!(EngramGatherCounters::aggregate(None, Some(&empty_registry)).is_none());
+
+    // Four distinct rank stores, with rank 0 registered twice and also passed
+    // as `primary`, must never double-count rank 0.
+    let ranks: Vec<Arc<EngramGatherCounters>> = (0..4)
+        .map(|_| Arc::new(EngramGatherCounters::default()))
+        .collect();
+    let registry = EngramGatherRegistry::default();
+    for r in &ranks {
+        registry.register(Arc::clone(r));
+    }
+    registry.register(Arc::clone(&ranks[0]));
+
+    ranks[0].observe(20_000, 48, 0); // <= 25 us
+    ranks[1].observe(40_000, 96, 1); // <= 50 us
+    ranks[2].observe(3_000_000, 144, 5); // <= 10 ms
+    ranks[3].observe(6_000_000_000, 192, 11); // > 5 s (+Inf)
+
+    let agg = EngramGatherCounters::aggregate(Some(&ranks[0]), Some(&registry))
+        .expect("four registered rank stores aggregate");
+    assert_eq!(agg.histogram.count, 4);
+    assert_eq!(agg.histogram.buckets[0], 1); // le=0.000025
+    assert_eq!(agg.histogram.buckets[1], 2); // le=0.00005
+    assert_eq!(agg.histogram.buckets[6], 2); // le=0.0025
+    assert_eq!(agg.histogram.buckets[7], 3); // le=0.01
+    assert_eq!(agg.histogram.buckets[11], 3); // le=5
+    assert_eq!(
+        agg.histogram.sum,
+        (20_000u64 + 40_000 + 3_000_000 + 6_000_000_000) as f64 / 1e9
+    );
+    assert_eq!(agg.max_seconds, 6.0);
+    assert_eq!(agg.rows, 48 + 96 + 144 + 192);
+    assert_eq!(agg.major_faults, 1 + 5 + 11);
+
+    // Single-store aggregation matches single-rank direct readings byte-for-byte.
+    let single = EngramGatherCounters::aggregate(Some(&ranks[2]), None).unwrap();
+    assert_eq!(single.histogram.buckets, ranks[2].histogram().buckets);
+    assert_eq!(single.histogram.count, ranks[2].histogram().count);
+    assert_eq!(single.histogram.sum, ranks[2].histogram().sum);
+    assert_eq!(single.max_seconds, ranks[2].max_seconds());
+    assert_eq!(single.rows, ranks[2].rows());
+    assert_eq!(single.major_faults, ranks[2].major_faults());
+
+    // Saturating addition prevents wraparound across overflowing rank totals.
+    let hi0 = Arc::new(EngramGatherCounters::default());
+    let hi1 = Arc::new(EngramGatherCounters::default());
+    hi0.rows.store(u64::MAX - 5, Ordering::Relaxed);
+    hi1.rows.store(100, Ordering::Relaxed);
+    hi0.major_faults.store(u64::MAX - 2, Ordering::Relaxed);
+    hi1.major_faults.store(10, Ordering::Relaxed);
+    let sat_reg = EngramGatherRegistry::default();
+    sat_reg.register(Arc::clone(&hi0));
+    sat_reg.register(Arc::clone(&hi1));
+    let sat = EngramGatherCounters::aggregate(Some(&hi0), Some(&sat_reg)).unwrap();
+    assert_eq!(sat.rows, u64::MAX);
+    assert_eq!(sat.major_faults, u64::MAX);
+}
+
+#[test]
 fn early_signal_publishes_staging_flag_and_graph_rows_cache_reuses_entries() {
     let delivery = MailboxDelivery::empty_for_test();
     assert_eq!(delivery.cached_graph_rows("decode1"), None);
@@ -2361,6 +2496,7 @@ fn early_signal_publishes_staging_flag_and_graph_rows_cache_reuses_entries() {
         stats: Arc::new([Stats::default(), Stats::default()]),
         prefetch: Vec::new(),
         gather: Arc::new(EngramGatherCounters::default()),
+        shared: None,
         ring_timeout: Duration::from_secs(1),
         expire_ring_generation: None,
     };
@@ -2381,6 +2517,7 @@ fn early_signal_publishes_staging_flag_and_graph_rows_cache_reuses_entries() {
             cancel_generation: 0,
             ids: None,
             prefetch: None,
+            coalesce: CoalesceHint::Auto,
         },
         &cancel,
         &mut scratch,
@@ -2412,6 +2549,7 @@ fn spsc_job_channel_preserves_order_rendezvous_and_close_semantics() {
             cancel_generation: 0,
             ids: None,
             prefetch: None,
+            coalesce: CoalesceHint::Auto,
         }
     }
 
@@ -2457,4 +2595,149 @@ fn spsc_job_channel_preserves_order_rendezvous_and_close_semantics() {
     let (tx_dead, rx_dead) = job_channel(STAGING_FRAMES);
     drop(rx_dead);
     assert!(tx_dead.send(dummy_job(1)).is_err());
+}
+
+#[test]
+fn offloaded_hash_window_reuses_worker_scratch_and_matches_ready_ids() {
+    assert_eq!(gather_workers_for_rows(6_144), GATHER_WORKERS);
+    assert_eq!(gather_workers_for_rows(12_288), GATHER_WORKERS);
+    assert_eq!(gather_workers_for_rows(16_384), PREFILL_GATHER_WORKERS);
+    assert_eq!(gather_workers_for_rows(24_576), PREFILL_GATHER_WORKERS);
+
+    let catalog = Arc::new(lookahead_catalog());
+    let table = &catalog.tables[0];
+    let compiled = Arc::new(table.compile_hasher(&catalog).expect("compile hasher"));
+    assert!(compiled.is_infallible_window_hash(table));
+    let prompt: Vec<u32> = vec![3, 1, 4, 1, 5, 999_999, 2, 6, 5, 3, 5, 8];
+
+    // Verify zero-allocation scratch reuse across chunks including 3-token look-back.
+    let mut scratch = Vec::with_capacity(prompt.len() * table.staged_heads());
+    let initial_ptr = scratch.as_ptr();
+    for (start, end) in [(0usize, 6usize), (4, 10), (7, 12)] {
+        let context = start.saturating_sub(3);
+        let shared: Arc<[u32]> = Arc::from(&prompt[context..end]);
+        let expected_rows = (end - start) * table.staged_heads();
+        let job_ids = JobIds::HashWindow(HashWindowJob {
+            catalog: Arc::clone(&catalog),
+            hasher: Arc::clone(&compiled),
+            layer: table.layer,
+            tokens: shared,
+            start: start - context,
+            end: end - context,
+            expected_rows,
+        });
+        assert_eq!(job_ids.expected_len(), expected_rows);
+        let got = resolve_job_ids(&job_ids, &mut scratch, expected_rows, table.layer)
+            .expect("resolve offloaded window");
+        let want = host_prefill_rows(&catalog, table, &prompt, start, end).expect("sync hash");
+        assert_eq!(got, want.as_slice(), "window {start}..{end}");
+        assert_eq!(scratch.as_ptr(), initial_ptr, "scratch must be reused");
+    }
+
+    // Verify end-to-end worker staging via `process_prefetch_job` matches `JobIds::Ready`.
+    let start = 4usize;
+    let end = 10usize;
+    let context = start.saturating_sub(3);
+    let rows = (end - start) * table.staged_heads();
+    let sync_ids = host_prefill_rows(&catalog, table, &prompt, start, end).expect("sync hash");
+    let max_row = sync_ids
+        .iter()
+        .copied()
+        .filter(|&id| id >= 0)
+        .max()
+        .unwrap_or(0) as usize
+        + 1;
+    let weights = plane(max_row, 8);
+    let scales = plane(max_row, 2);
+    let mut source_offload = ember_core::engram::RowSource::ram(
+        table.layer,
+        max_row as u64,
+        8,
+        2,
+        weights.clone(),
+        scales.clone(),
+    )
+    .expect("offload source");
+    let mut source_sync = ember_core::engram::RowSource::ram(
+        table.layer,
+        max_row as u64,
+        8,
+        2,
+        weights,
+        scales,
+    )
+    .expect("sync source");
+    let geometry = small_geometry(table.staged_heads(), rows);
+
+    let slot_offload = Arc::new(PrefetchSlot::new(0));
+    let slot_sync = Arc::new(PrefetchSlot::new(0));
+    assert!(slot_offload.arm(1));
+    assert!(slot_sync.arm(1));
+    let mut setup_offload = PrefetchWorkerSetup {
+        layer: table.layer,
+        geometry,
+        prefetch: vec![0u8; geometry.staging_bytes],
+        gather: Arc::default(),
+        shared: None,
+        before_gather: None,
+    };
+    let mut setup_sync = PrefetchWorkerSetup {
+        layer: table.layer,
+        geometry,
+        prefetch: vec![0u8; geometry.staging_bytes],
+        gather: Arc::default(),
+        shared: None,
+        before_gather: None,
+    };
+    let job_offload = Job {
+        sequence: 0,
+        rows,
+        generation: 0,
+        frame: 0,
+        cancel_generation: 0,
+        ids: Some(JobIds::HashWindow(HashWindowJob {
+            catalog: Arc::clone(&catalog),
+            hasher: Arc::clone(&compiled),
+            layer: table.layer,
+            tokens: Arc::from(&prompt[context..end]),
+            start: start - context,
+            end: end - context,
+            expected_rows: rows,
+        })),
+        prefetch: Some(PrefetchJob {
+            slot: Arc::clone(&slot_offload),
+            generation: 1,
+        }),
+        coalesce: CoalesceHint::Auto,
+    };
+    let job_sync = Job {
+        sequence: 0,
+        rows,
+        generation: 0,
+        frame: 0,
+        cancel_generation: 0,
+        ids: Some(JobIds::Ready(sync_ids)),
+        prefetch: Some(PrefetchJob {
+            slot: Arc::clone(&slot_sync),
+            generation: 1,
+        }),
+        coalesce: CoalesceHint::Auto,
+    };
+    process_prefetch_job(
+        &mut source_offload,
+        &mut setup_offload,
+        &job_offload,
+        job_offload.prefetch.as_ref().unwrap(),
+        &mut scratch,
+    )
+    .expect("offloaded prefetch job");
+    process_prefetch_job(
+        &mut source_sync,
+        &mut setup_sync,
+        &job_sync,
+        job_sync.prefetch.as_ref().unwrap(),
+        &mut Vec::new(),
+    )
+    .expect("sync prefetch job");
+    assert_eq!(setup_offload.prefetch, setup_sync.prefetch);
 }

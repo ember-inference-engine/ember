@@ -82,3 +82,93 @@ use super::*;
         assert_eq!(text_only["permission"][0]["allow_logprobs"], false);
     }
 
+    /// Audio is an input modality only when the package's authenticated audio
+    /// surface is declared. The order is contractual: text stays index 0,
+    /// image second, audio last. Audio input never changes the output list.
+    #[test]
+    fn model_card_appends_audio_after_text_and_image_only_when_declared() {
+        let image_limits = ImageLimits {
+            max_images: 2,
+            ..ImageLimits::default()
+        };
+        let card = |limits: &ImageLimits, audio| {
+            model_card(
+                "m",
+                1,
+                8,
+                1,
+                0,
+                1,
+                128,
+                8,
+                SamplingCard {
+                    defaults: json!({}),
+                    ranges: None,
+                    greedy: false,
+                },
+                limits,
+                audio,
+                vec!["text"],
+                false,
+                false,
+                "full",
+                true,
+            )
+        };
+        assert_eq!(
+            card(&image_limits, true)["flare"]["input_modalities"],
+            json!(["text", "image", "audio"])
+        );
+        assert_eq!(
+            card(&ImageLimits::default(), true)["flare"]["input_modalities"],
+            json!(["text", "audio"])
+        );
+        assert_eq!(
+            card(&ImageLimits::default(), false)["flare"]["input_modalities"],
+            json!(["text"])
+        );
+        assert_eq!(
+            card(&image_limits, true)["flare"]["output_modalities"],
+            json!(["text"]),
+            "audio input is not audio output"
+        );
+
+        let built = model_card(
+            "org/checkpoint",
+            1_700_000_000,
+            131_072,
+            151_936,
+            20,
+            4,
+            128,
+            64,
+            SamplingCard {
+                defaults: json!({"temperature": 0.7, "top_p": 0.95, "top_k": 20}),
+                ranges: Some(json!({
+                    "temperature": [0.0, 2.0],
+                    "top_p": [0.0, 1.0],
+                    "top_k": [0, 1_000_000],
+                })),
+                greedy: false,
+            },
+            &ImageLimits {
+                max_images: 2,
+                max_image_tokens: 4096,
+                feature_window: 4096,
+                max_tokens_per_image: 4096,
+                max_pixels: 16_777_216,
+                max_bytes: 268_435_456,
+            },
+            true,
+            vec!["text"],
+            true,
+            true,
+            "full",
+            true,
+        );
+        let expected: Value = serde_json::from_str(include_str!(
+            "../../../../../fixtures/api-compat/responses/models.list.audio.json"
+        ))
+        .expect("audio model-card fixture JSON");
+        assert_eq!(json!({"object": "list", "data": [built]}), expected);
+    }

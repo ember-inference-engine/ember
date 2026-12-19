@@ -143,9 +143,9 @@ fn make_live(
 ) -> (Live, TcpStream) {
     let (conn, client) = pair();
     let mut live = test_live(conn);
-    live.req = req;
+    live.req = req.into();
     live.reply = reply;
-    live.ids = vec![18; sidecar.lane.prompt_tokens];
+    live.ids = vec![18; sidecar.lane.prompt_tokens].into();
     live.budget = sidecar.limits.max_new_tokens as u32;
     live.eos = sidecar.limits.eos;
     live.out = sidecar.lane.text.clone();
@@ -261,6 +261,7 @@ fn host_stop_lane_speculates_wide_and_allows_two_frame_pipelining() {
         host_staged_engram: catalog.host_staged_engram(),
         prior_packed: 0,
         decision_id: None,
+        sa_extension_depth: catalog.sa_extension_depth(),
     };
     let mut select_sidecar = sidecar.clone();
     select_sidecar.acceptance = AcceptanceEstimate::observed(7, 7);
@@ -315,7 +316,7 @@ fn host_stop_lane_speculates_wide_and_allows_two_frame_pipelining() {
     let lease = pool.lease(3).expect("two-step horizon lease");
     live.pages = lease.pages().iter().map(|p| *p as i32).collect();
     live.pool_lease = Some(lease);
-    live.ids = vec![18; 16];
+    live.ids = vec![18; 16].into();
 
     assert!(serving.c1_successor_pages_useful(&live));
     crate::serve::sim4::set_replay_votes_pipeline(true);
@@ -878,8 +879,7 @@ fn messages_stop_sequences_and_responses_stops_halt_mid_burst() {
         "stop_sequences": ["STOP"],
         "stream": true
     });
-    let msg_plan = messages_plan(&msg_req).expect("messages_plan");
-    let canonical_req = protocols::messages_chat_body(&msg_plan.request);
+    let (canonical_req, msg_plan) = messages_plan(&msg_req).expect("messages_plan");
     let (mut msg_live, msg_client) = make_live(
         sidecar,
         canonical_req,

@@ -1,3 +1,4 @@
+//! The `publication` serve tests; moved out of `serve.rs` unchanged (wave 3).
 use super::protocol::status_line;
 use super::*;
 
@@ -39,9 +40,9 @@ fn a_zero_budget_prompt_array_records_its_request_shape() {
     let path = dir.join("requests.jsonl");
     let mut serving = replay_serving(false, &tokens, false);
     serving.metrics.request_log = Some(std::sync::Arc::new(
-        crate::request_capture::RequestLog::for_test(
+        crate::dogfood::RequestLog::for_test(
             &path,
-            crate::request_capture::REQUEST_LOG_ROTATE_BYTES,
+            crate::dogfood::REQUEST_LOG_ROTATE_BYTES,
             "cpu-zero-group",
         )
         .expect("open request log"),
@@ -76,6 +77,86 @@ fn a_zero_budget_prompt_array_records_its_request_shape() {
     assert_eq!(value["temperature"], 0.25);
     assert_eq!(value["stop_sequences"], 1);
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn request_log_uses_the_public_protocol_response_id() {
+    let dir = std::env::temp_dir().join(format!(
+        "ember-protocol-ids-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("requests.jsonl");
+    let (_tokenizer, ids) = replay_tokenizer();
+    let mut serving = replay_serving(false, &[ids[&'h']], true);
+    serving.metrics.journal = Some(std::sync::Arc::new(
+        journal::Journal::open_in(&dir).unwrap(),
+    ));
+    serving.metrics.request_log = Some(std::sync::Arc::new(
+        crate::dogfood::RequestLog::for_test(
+            &path,
+            crate::dogfood::REQUEST_LOG_ROTATE_BYTES,
+            "cpu",
+        )
+        .unwrap(),
+    ));
+    let mut public_ids = Vec::new();
+    for (route, body) in [
+        (
+            "/v1/messages",
+            serde_json::json!({"model": "replay-model", "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        (
+            "/v1/responses",
+            serde_json::json!({"input": "hi", "max_output_tokens": 1}),
+        ),
+    ] {
+        let reply = run_handle_request_with_headers(
+            &mut serving,
+            route,
+            body,
+            "anthropic-version: 2023-06-01\nx-request-id: not-an-envelope\n",
+        );
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        public_ids.push(response_body(&reply)["id"].as_str().unwrap().to_owned());
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    drop(serving);
+    let logged: Vec<_> = text
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["request_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(logged, public_ids);
+    let mut captured = std::collections::BTreeMap::new();
+    for segment in std::fs::read_dir(dir.join("ember-request-records")).unwrap() {
+        let text = std::fs::read_to_string(segment.unwrap().path()).unwrap();
+        for line in text.lines() {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            let kind = row["kind"].as_str().unwrap();
+            if matches!(kind, "body" | "reply" | "request") {
+                let id = row["data"]["request_id"].as_str().unwrap();
+                *captured
+                    .entry((kind.to_owned(), id.to_owned()))
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+    for id in public_ids {
+        for kind in ["body", "reply", "request"] {
+            assert_eq!(captured.remove(&(kind.to_owned(), id.clone())), Some(1));
+        }
+    }
+    assert!(captured.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 // ---- Production `Serving::handle_request` contract replay ---------------
@@ -351,7 +432,7 @@ pub(crate) fn replay_dsv41_contracts() -> crate::contract_stage::PackageContract
 
 /// The live package's image profile: the same declared span and placeholder
 /// id as [`replay_dsv41_contracts`], with the checkpoint's real min-pixel lift
-/// .
+/// (`docs/349` §1.1: 295,936 px, not the tiny test value).
 pub(crate) fn replay_dsv41_live_contracts() -> crate::contract_stage::PackageContracts {
     let mut contracts = replay_dsv41_contracts();
     contracts
@@ -377,7 +458,7 @@ pub(crate) fn replay_dsv41_serving(tokens: &[u32], stopped: bool) -> Serving {
         None,
         "<｜Assistant｜>",
         Some(include_bytes!(
-            "../../../../../fixtures/deepseek/encoder/deepseek_encoder.json"
+            "../../../../../fixtures/deepseek-encoder/deepseek_encoder.json"
         )),
     );
     assert!(serving.chat.supports_images());
@@ -475,6 +556,7 @@ pub(crate) fn replay_serving(with_audio: bool, tokens: &[u32], stopped: bool) ->
         contracts,
         namespace: "replay",
         model_id: "replay-model".to_string(),
+        overlay: None,
         discovery_created: 0,
         max_tokens: 4096,
         page_table_reach: 0,
@@ -482,6 +564,7 @@ pub(crate) fn replay_serving(with_audio: bool, tokens: &[u32], stopped: bool) ->
         prefill_chunk: 128,
         prefill_batch: PrefillBatch::Auto,
         prefill_batches: Vec::new(),
+        prefill_shared_sampling: false,
         cohort_logged: false,
         decode_attn: DecodeAttn::Auto,
         decode_step: DecodeStep::Package,
@@ -497,7 +580,10 @@ pub(crate) fn replay_serving(with_audio: bool, tokens: &[u32], stopped: bool) ->
             top_k: 20,
             prefix_tokens: None,
         },
-        cached: std::collections::VecDeque::new(),
+        cached: CachedRing::new(),
+        resident_chain_index: ResidentChainIndex::new(),
+        peer_block_cache: crate::dual_mode::peer_block_cache::DualModePeerBlockCache::default(),
+        dual_mode_digests: crate::dual_mode::digest_cache::DualModeDigestCache::default(),
         slot_lo: 1,
         slot_hi: 8,
         next_slot: 1,
@@ -524,17 +610,22 @@ pub(crate) fn replay_serving(with_audio: bool, tokens: &[u32], stopped: bool) ->
         exact_resume: false,
         exact_continue: false,
         reply_continue: false,
+        reply_continue_gate: crate::serve::reply_continue::ReplyContinueGate::default(),
+        trailing_anchor_gate: crate::serve::cache::TrailingAnchorGate::default(),
         overflow: None,
         host_tier: crate::serve::host_tier::HostTier::new(false),
         allow_test_requests: false,
         greedy: false,
         api_keys: None,
         cors_origins: Vec::new(),
-        files: files::FileStore::default(),
+        files: std::sync::Arc::new(files::FileStore::default()),
         prefix_cache: false,
         session_cache: false,
         mtp: false,
         mtp_catalog: None,
+        narrow_mtp_catalog: None,
+        cp_decode_mtp_catalog: None,
+        narrow_prefill_batches: Vec::new(),
         mtp_policy: crate::mtp_serve::VerificationPolicy::default(),
         mtp_costs: crate::mtp_serve::DenseFallbackPolicy::default(),
         mtp_acceptance: crate::mtp_serve::AcceptanceEstimate::default(),
@@ -553,12 +644,18 @@ pub(crate) fn replay_serving(with_audio: bool, tokens: &[u32], stopped: bool) ->
         mtp_forecast_observed: false,
         mtp_confidence: false,
         mtp_split_enabled: false,
+        packed_masks: None,
+        wave_delivery: None,
         mtp_split_depth: Default::default(),
         last_split_round: None,
         crowded_pricing: None,
         spec_stage_us: 0,
         wave_upload: Default::default(),
+        sa_upload: Default::default(),
+        wide_p2p_hydrated_sources: std::collections::HashMap::new(),
         prefill_upload: Default::default(),
+        prefill_upload_alt: Default::default(),
+        local_state_burst: Default::default(),
         wave_resident: crate::serve::mtp::wave_upload::WaveResident::from_boot(false),
         spec_upload_us: 0,
         spec_upload_counts: Default::default(),
@@ -582,6 +679,8 @@ pub(crate) fn replay_serving(with_audio: bool, tokens: &[u32], stopped: bool) ->
         state_block_rows: 1,
         step_log: None,
         step_timeline: None,
+        timeline_gap: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        dp_ep_step_boundary_started: None,
         timeline_launch: std::cell::Cell::new(None),
         timeline_gate_ns: std::cell::Cell::new(0),
         timeline_events_ok: std::cell::Cell::new(false),
@@ -602,6 +701,9 @@ pub(crate) fn replay_serving(with_audio: bool, tokens: &[u32], stopped: bool) ->
         trace_batch: false,
         dense_launch_started: Vec::new(),
         decode_graph: Some("decode1".to_string()),
+        decode_graph_arc: None,
+        cached_prefetch_graph: None,
+        cached_single_cover: None,
         dense_inflight: None,
         pending_page_scratch: None,
         spec_ready_at: None,
@@ -627,6 +729,9 @@ pub(crate) fn replay_serving(with_audio: bool, tokens: &[u32], stopped: bool) ->
         spec_upload_stream: None,
         spec_consumer_event: None,
         spec_upload_event: None,
+        dual_mode_p2p_stream: None,
+        dual_mode_phase1_event: None,
+        phase1_source_hold: Phase1SourceHold::default(),
         spec_frame_probe: std::collections::BTreeMap::new(),
         spec_next_step: None,
         spec_next_pool: std::collections::BTreeSet::new(),
@@ -642,6 +747,7 @@ pub(crate) fn replay_serving(with_audio: bool, tokens: &[u32], stopped: bool) ->
         abandoned_launch: false,
         stop_disposition: false,
         launch_fingerprint: None,
+        launch_gate_graph: None,
         current_plan: None,
         planned_prefill_slots: std::collections::BTreeSet::new(),
         prepared_joins: Vec::new(),
@@ -662,6 +768,8 @@ pub(crate) fn replay_serving(with_audio: bool, tokens: &[u32], stopped: bool) ->
         join_cohorts: Vec::new(),
         #[cfg(test)]
         prefill_turns: Vec::new(),
+        #[cfg(test)]
+        packed_prefill_launches: Vec::new(),
         #[cfg(test)]
         deferred_drain_at: None,
         #[cfg(test)]
@@ -693,7 +801,6 @@ pub(crate) fn replay_serving(with_audio: bool, tokens: &[u32], stopped: bool) ->
         pages_cleared_on_reuse: 0,
         alias_pages_cleared: 0,
         context_dead: false,
-        ple: None,
         engram_mode: crate::engram_delivery::EngramMode::Full,
         engram_delivery: None,
         metrics: Metrics::default(),
@@ -701,11 +808,19 @@ pub(crate) fn replay_serving(with_audio: bool, tokens: &[u32], stopped: bool) ->
         self_test_window: crate::serve::self_test::Window::default(),
         metrics_snapshot: None,
         prefill_launches: 0,
+        prefill_rung_costs: crate::launch_plan::PrefillCostTracker::default(),
         graph_uploads: 0,
         tokenizer: std::sync::Arc::new(tokenizer),
+        native_schemas: std::sync::Arc::new(Default::default()),
+        dp_ep_pre_prep_active: false,
+        pending_resident_lookup: None,
+        pending_local_chain: None,
         prompt_tokens: crate::rank_group::installed()
             .map(|w| w.prompt_tokens())
             .unwrap_or_else(|| std::sync::Arc::new(std::sync::Mutex::new(Default::default()))),
+        raw_body_cache: crate::rank_group::installed()
+            .map(|w| w.raw_body_cache())
+            .unwrap_or_else(|| std::sync::Arc::new(raw_body_cache::RawChatPrefixCache::new())),
         lane_witness: LaneWitnessTable::default(),
         model_defaults: ModelDefaults::default(),
         world_pages: None,

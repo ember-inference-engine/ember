@@ -1,3 +1,19 @@
+//! The no-join word's simulator spans (#998).
+//!
+//! `cargo test --release -p ember-cli --bin ember admission_spans -- --ignored --nocapture`
+//!
+//! Four ranks, widths 1, 4, 8 and 32. `before` is the pre-change protocol
+//! (`fast_admission = false`): every step takes the real boundary and every
+//! empty delta takes the confirmation barrier. `after` is production: a steady
+//! step takes the word, and an empty delta skips the confirmation. The printed
+//! medians are per rank, in microseconds:
+//!
+//! - `admit_wait`: entry to the last rank's arrival (the barrier wait);
+//! - `admission`: the boundary's own decision/read work, wait excluded;
+//! - `admit_wake`: entry to the confirmation outcome (the confirmation
+//!   barrier), zero on a skipped step;
+//! - `confirm`: the confirmation's own work, wake excluded.
+
 use std::collections::BTreeSet;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};

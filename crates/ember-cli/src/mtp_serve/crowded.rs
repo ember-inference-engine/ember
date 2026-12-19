@@ -310,6 +310,7 @@ struct EstimateBits {
 }
 
 impl EstimateBits {
+    #[cfg(test)]
     fn of(estimate: Estimate) -> Self {
         Self {
             actual_bits: estimate.actual.to_bits(),
@@ -318,7 +319,6 @@ impl EstimateBits {
         }
     }
 
-    #[cfg(test)]
     fn to_estimate(self) -> Estimate {
         Estimate {
             actual: f64::from_bits(self.actual_bits),
@@ -345,6 +345,7 @@ struct PairBits {
 }
 
 impl PairBits {
+    #[cfg(test)]
     fn of(pair: &Pair) -> Self {
         Self {
             depth: pair.depth,
@@ -353,7 +354,6 @@ impl PairBits {
         }
     }
 
-    #[cfg(test)]
     fn to_pair(&self) -> Pair {
         Pair {
             depth: self.depth,
@@ -370,14 +370,108 @@ impl PairBits {
 
 impl PricingSnapshot {
     /// Rebuild the exact calibration a recorded decision used.
-    #[cfg(test)]
     pub(crate) fn to_pricing(&self) -> Pricing {
         Pricing::from_snapshot(self)
     }
 }
 
 impl Pricing {
+    /// Serialize the exact [`PricingSnapshot`] JSON directly into `out`
+    /// without allocating intermediate snapshot vectors.
+    pub(crate) fn write_snapshot_json<W: std::io::Write + ?Sized>(
+        &self,
+        out: &mut W,
+    ) -> std::io::Result<()> {
+        use crate::planner_ledger::json_wire::{write_i64, write_u32, write_u64, write_usize};
+        let write_estimate = |out: &mut W, est: Estimate| -> std::io::Result<()> {
+            out.write_all(b"{\"actual_bits\":")?;
+            write_u64(out, est.actual.to_bits())?;
+            out.write_all(b",\"predicted_bits\":")?;
+            write_u64(out, est.predicted.to_bits())?;
+            out.write_all(b",\"weight_bits\":")?;
+            write_u64(out, est.weight.to_bits())?;
+            out.write_all(b"}")
+        };
+        out.write_all(b"{\"population\":[")?;
+        for (idx, &est) in self.population.iter().enumerate() {
+            if idx > 0 {
+                out.write_all(b",")?;
+            }
+            write_estimate(out, est)?;
+        }
+        out.write_all(b"],\"requests\":[")?;
+        for (idx, entry) in self.requests.iter().enumerate() {
+            if idx > 0 {
+                out.write_all(b",")?;
+            }
+            match entry {
+                None => out.write_all(b"null")?,
+                Some(request) => {
+                    out.write_all(b"{\"generation\":")?;
+                    write_i64(out, request.generation)?;
+                    out.write_all(b",\"first_at\":")?;
+                    write_u32(out, request.first_at)?;
+                    out.write_all(b",\"estimates\":[")?;
+                    for (e_idx, &est) in request.estimates.iter().enumerate() {
+                        if e_idx > 0 {
+                            out.write_all(b",")?;
+                        }
+                        write_estimate(out, est)?;
+                    }
+                    out.write_all(b"],\"at\":[")?;
+                    for (a_idx, &at) in request.at.iter().enumerate() {
+                        if a_idx > 0 {
+                            out.write_all(b",")?;
+                        }
+                        write_u32(out, at)?;
+                    }
+                    out.write_all(b"]}")?;
+                }
+            }
+        }
+        out.write_all(b"],\"one_entries\":[")?;
+        for (idx, &(actual, host)) in self.one.entries.iter().enumerate() {
+            if idx > 0 {
+                out.write_all(b",")?;
+            }
+            out.write_all(b"[")?;
+            write_u32(out, actual.to_bits())?;
+            out.write_all(b",")?;
+            write_u32(out, host.to_bits())?;
+            out.write_all(b"]")?;
+        }
+        out.write_all(b"],\"one_next\":")?;
+        write_usize(out, self.one.next)?;
+        out.write_all(b",\"deep_entries\":[")?;
+        for (idx, pair) in self.deep.entries.iter().enumerate() {
+            if idx > 0 {
+                out.write_all(b",")?;
+            }
+            out.write_all(b"{\"depth\":")?;
+            write_usize(out, pair.depth)?;
+            out.write_all(b",\"actual_bits\":[")?;
+            for (v_idx, &v) in pair.actual.iter().enumerate() {
+                if v_idx > 0 {
+                    out.write_all(b",")?;
+                }
+                write_u32(out, v.to_bits())?;
+            }
+            out.write_all(b"],\"host_bits\":[")?;
+            for (v_idx, &v) in pair.host.iter().enumerate() {
+                if v_idx > 0 {
+                    out.write_all(b",")?;
+                }
+                write_u32(out, v.to_bits())?;
+            }
+            out.write_all(b"]}")?;
+        }
+        out.write_all(b"],\"deep_next\":")?;
+        write_usize(out, self.deep.next)?;
+        out.write_all(b"}")
+    }
+
     /// The exact state a wave decision reads, for the planner ledger.
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> PricingSnapshot {
         PricingSnapshot {
             population: self
@@ -417,7 +511,6 @@ impl Pricing {
 
     /// [`Self::snapshot`]'s inverse: the calibration tables are derived state
     /// and start cold, as they do on a booking rank.
-    #[cfg(test)]
     pub(crate) fn from_snapshot(snapshot: &PricingSnapshot) -> Self {
         Self {
             population: snapshot
@@ -473,7 +566,7 @@ impl Pricing {
         (leader
             && confidence
             && catalog.is_some_and(|c| {
-                c.graphs()
+                c.planning_graphs()
                     .iter()
                     .any(|g| g.device_prefix && g.graph.drafts > 0)
             }))
@@ -647,6 +740,10 @@ mod tests {
         near(p.factor(2, 1, 1, 1.), 1.);
     }
 
+    /// The DSV4.1 export names its `T <= 7` rungs `drafts{T-1}` at width
+    /// eight (#998 c92303). Such a rung never offers past `D`, so its surplus
+    /// is priced from the depth-`D` population, not the depth-seven one its
+    /// width would imply.
     #[test]
     fn a_narrow_drafts_rung_prices_its_surplus_at_its_own_depth() {
         use crate::mtp_cohort::round::{
@@ -853,6 +950,65 @@ mod tests {
                 p.factor(depth, 8, 12, 1.0).to_bits(),
                 cold.factor(depth, 8, 12, 1.0).to_bits()
             );
+        }
+    }
+
+    #[test]
+    fn write_snapshot_json_and_pop_factors_match_reference_exact() {
+        let mut p = Pricing::default();
+        let mut empty_got = Vec::new();
+        p.write_snapshot_json(&mut empty_got).unwrap();
+        assert_eq!(empty_got, serde_json::to_vec(&p.snapshot()).unwrap());
+
+        let host = AcceptanceProfile::from_prior_at(&[0.85, 0.72, 0.61, 0.50, 0.40, 0.30, 0.20], 0);
+        for round in 0..12usize {
+            let mut cal = RoundCalibration::default();
+            for slot in [0usize, 2, 5] {
+                p.observe(
+                    &mut cal,
+                    slot,
+                    100 + slot as i64,
+                    &host,
+                    Feedback {
+                        confidence: &[0.9, 0.85, 0.8, 0.7, 0.6, 0.5, 0.4],
+                        survival: None,
+                        observed: 7,
+                        accepted: round % 8,
+                        generated_before: (round * 3) as u32,
+                    },
+                );
+            }
+            p.finish(cal);
+        }
+        let mut got = Vec::new();
+        p.write_snapshot_json(&mut got).unwrap();
+        assert_eq!(got, serde_json::to_vec(&p.snapshot()).unwrap());
+
+        let pop = p.population_factors(7);
+        for (slot, generation) in [(0, 100), (1, 101), (2, 999), (5, 105)] {
+            let mut ref_out = [0.0f64; 7];
+            let mut fast_out = [0.0f64; 7];
+            let mut ref_counts = FactorCounts::default();
+            let mut fast_counts = FactorCounts::default();
+            p.correct_into(slot, generation, &mut ref_out, Some(&mut ref_counts), |d| {
+                host.mean_at(d)
+            });
+            let mut raw = [0.0f64; 7];
+            host.fill_raw_means_into(&mut raw);
+            p.correct_into_with_pop(
+                slot,
+                generation,
+                &mut fast_out,
+                Some(&mut fast_counts),
+                &pop,
+                |d| raw[d],
+            );
+            assert_eq!(
+                fast_out.map(f64::to_bits),
+                ref_out.map(f64::to_bits),
+                "slot={slot} gen={generation}"
+            );
+            assert_eq!(fast_counts, ref_counts);
         }
     }
 }

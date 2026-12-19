@@ -1,6 +1,6 @@
 //! Engram V4.1 catalog tests against the authentic ABI-5 PLE fixture.
 //!
-//! `fixtures/packages/abi5-ple-spec.safetensors` carries one GPU-indexed (EOS-XOR
+//! `fixtures/abi5-ple-spec.safetensors` carries one GPU-indexed (EOS-XOR
 //! mailbox) FP8 table — the Qwen-family shape the catalog must keep serving
 //! through the same interface it uses for two-table token-mapped catalogs.
 
@@ -9,7 +9,7 @@ use ember_core::{Package, PleTable};
 use std::path::{Path, PathBuf};
 
 fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/packages")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
 }
 
 fn publisher_key(path: &Path) -> [u8; 32] {
@@ -62,7 +62,7 @@ fn a_signed_single_table_mailbox_catalog_parses_through_the_new_module() {
 
 #[test]
 fn multi_table_is_no_longer_refused_by_the_serving_reader() {
-    // The boot-time refusal this replaces "declares N Engram table(s)...
+    // The boot-time refusal this replaces ("declares N Engram table(s) ...
     // but this boot stages exactly one") is gone: a catalog parses every
     // declared table. The fixture declares one; a second is added on top of
     // the same staged bytes to prove the count no longer gates anything.

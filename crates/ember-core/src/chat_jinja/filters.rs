@@ -3,7 +3,7 @@
 use super::*;
 /// Replace every built-in filter that can materialise an iterable or build a
 /// template-sized string with a bounded implementation. The audit table in
-///  names each path; the short
+/// `docs/108-chat-template-resource-boundary.md` names each path; the short
 /// version is that declared lengths are refused before `Vec::with_capacity`,
 /// unknown lengths are stopped while they are collected, and string output is
 /// checked before it is produced.
@@ -281,6 +281,33 @@ fn bounded_groupby(
 }
 
 fn bounded_dictsort(value: &Value, kwargs: Kwargs) -> std::result::Result<Value, MjError> {
+    if kwargs.assert_all_used().is_ok() {
+        if let Some(map) = value.downcast_object_ref::<CachedJsonMap>() {
+            if let Some(bounds) = map.display_bounds {
+                if map.entries.len() <= MAX_MATERIALIZED_ELEMENTS
+                    && bounds.max_rel_depth <= MAX_VALUE_NESTING
+                    && bounds.elements <= MAX_VALUE_ELEMENTS
+                    && bounds.bytes <= MAX_RENDER_OUTPUT_BYTES
+                {
+                    if let Some(sorted) = map.cached_dictsort_value(value) {
+                        return Ok(sorted);
+                    }
+                }
+            }
+        } else if let Some(map) = value.downcast_object_ref::<JsonMapObj>() {
+            if let Some(bounds) = map.display_bounds {
+                if map.entries.len() <= MAX_MATERIALIZED_ELEMENTS
+                    && bounds.max_rel_depth <= MAX_VALUE_NESTING
+                    && bounds.elements <= MAX_VALUE_ELEMENTS
+                    && bounds.bytes <= MAX_RENDER_OUTPUT_BYTES
+                {
+                    if let Some(sorted) = map.cached_dictsort_value(value) {
+                        return Ok(sorted);
+                    }
+                }
+            }
+        }
+    }
     check_materialized_len(value, "dictsort")?;
     check_value_content_bounds(value, StringifyMode::Display, "dictsort")?;
     minijinja::filters::dictsort(value, kwargs)
@@ -288,6 +315,16 @@ fn bounded_dictsort(value: &Value, kwargs: Kwargs) -> std::result::Result<Value,
 
 pub(super) fn bounded_items(value: &Value) -> std::result::Result<Value, MjError> {
     if let Some(map) = value.downcast_object_ref::<CachedJsonMap>() {
+        if let Some(bounds) = map.display_bounds {
+            if map.entries.len() <= MAX_MATERIALIZED_ELEMENTS
+                && bounds.max_rel_depth <= MAX_VALUE_NESTING
+                && bounds.elements <= MAX_VALUE_ELEMENTS
+                && bounds.bytes <= MAX_RENDER_OUTPUT_BYTES
+            {
+                return Ok(map.cached_items_value());
+            }
+        }
+    } else if let Some(map) = value.downcast_object_ref::<JsonMapObj>() {
         if let Some(bounds) = map.display_bounds {
             if map.entries.len() <= MAX_MATERIALIZED_ELEMENTS
                 && bounds.max_rel_depth <= MAX_VALUE_NESTING
@@ -371,13 +408,28 @@ pub(super) fn bounded_split(
 ) -> std::result::Result<Value, MjError> {
     // A compound separator would be stringified by argument conversion in the
     // stock filter. Budget it while it is still a Value.
-    let split = match split {
+    let split_sep: Option<Cow<'_, str>> = match &split {
         Some(split) if !split.is_none() && !split.is_undefined() => {
-            check_value_content_bounds(&split, StringifyMode::Display, "split")?;
-            Some(split.to_string())
+            if let Some(s) = split.as_str() {
+                if s.len() > MAX_RENDER_OUTPUT_BYTES {
+                    check_value_content_bounds(split, StringifyMode::Display, "split")?;
+                }
+                Some(Cow::Borrowed(s))
+            } else {
+                check_value_content_bounds(split, StringifyMode::Display, "split")?;
+                Some(Cow::Owned(split.to_string()))
+            }
         }
         _ => None,
     };
+    bounded_split_str(value, split_sep.as_deref(), maxsplits)
+}
+
+pub(super) fn bounded_split_str(
+    value: &Value,
+    split_sep: Option<&str>,
+    maxsplits: Option<i64>,
+) -> std::result::Result<Value, MjError> {
     let text = value
         .as_str()
         .ok_or_else(|| filter_resource_error("split", "expected a string"))?;
@@ -391,6 +443,11 @@ pub(super) fn bounded_split(
         ));
     }
     let limit = maxsplits.and_then(|x| if x >= 0 { Some(x as usize + 1) } else { None });
+    if let Some(sep) = split_sep {
+        if !sep.is_empty() && (limit == Some(1) || !text.contains(sep)) {
+            return Ok(Value::from(vec![value.clone()]));
+        }
+    }
     let mut out = Vec::new();
     let mut bytes = 0usize;
     let mut push = |part: &str| -> std::result::Result<(), MjError> {
@@ -416,7 +473,7 @@ pub(super) fn bounded_split(
         });
         Ok(())
     };
-    match (split.as_deref(), limit) {
+    match (split_sep, limit) {
         (None, None) => {
             for part in text.split_whitespace() {
                 push(part)?;
@@ -749,7 +806,16 @@ fn bounded_trim(
     }
     let trimmed = match chars_str.as_deref() {
         Some(chars) => text.trim_matches(|ch: char| chars.contains(ch)),
-        None => text.trim(),
+        None => {
+            let bytes = text.as_bytes();
+            if bytes.is_empty()
+                || ((0x21..=0x7f).contains(&bytes[0])
+                    && (0x21..=0x7f).contains(&bytes[bytes.len() - 1]))
+            {
+                return Ok(value.clone());
+            }
+            text.trim()
+        }
     };
     if trimmed.len() == text.len() {
         return Ok(value.clone());

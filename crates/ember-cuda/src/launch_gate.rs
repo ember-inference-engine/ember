@@ -3,13 +3,12 @@
 
 use crate::{BatchFingerprint, SpinBudget, FNV1A_OFFSET, FNV1A_PRIME};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Two-stage bounded adaptive spin before parking on the condvar, shaped by
-/// the gate's [`SpinBudget`] (`EMBER_BARRIER_TIGHT_US` / `EMBER_BARRIER_SPIN_US`,
-/// 25 µs / 200 µs by default):
+/// the gate's [`SpinBudget`] (200 µs tight / 1 ms total):
 /// 1. Tight `spin_loop` up to `spin.tight` catches lockstep arrivals on
 ///    dedicated TP cores in nanoseconds with zero syscalls.
 /// 2. Cooperative `yield_now` up to `spin.total` avoids burning CPU on
@@ -21,7 +20,17 @@ use std::time::{Duration, Instant};
 const SPIN_CHECK_STRIDE: u32 = 32;
 const GATE_FLAG_ABORTED: u64 = 1 << 0;
 const GATE_FLAG_FAILED: u64 = 1 << 1;
-const GATE_GEN_SHIFT: u32 = 2;
+const GATE_FLAG_SLOW: u64 = 1 << 2;
+const GATE_FLAG_RELEASING: u64 = 1 << 3;
+const GATE_GEN_SHIFT: u32 = 4;
+
+const BANK_EMPTY: u8 = 0;
+const BANK_WRITING: u8 = 1;
+const BANK_READY: u8 = 2;
+
+const BANK_SEALED: usize = 1 << (usize::BITS - 1);
+const BANK_PEER: usize = 1 << (usize::BITS - 2);
+const BANK_COUNT_MASK: usize = !(BANK_SEALED | BANK_PEER);
 
 /// Process-unique monotonic identifier for [`LaunchGate`] instances so a
 /// rank-local [`MailboxSmCache`] cannot alias across gate lifetimes.
@@ -38,18 +47,248 @@ struct PaddedSplitNs {
     parks: AtomicU64,
 }
 
-/// Lock-free wake state published under `LaunchGate::state` mutex so spinning
-/// peers observe clean releases without re-acquiring the mutex or waking via
-/// futex.
+/// Cache-line padded per-rank single-writer seqlock storing the rank's latest
+/// entered [`LaunchIdentity`] lock-free so steady-state fast-path votes avoid
+/// `LaunchGate::state` while `last_entered()` and timeout reports stay exact.
+#[repr(align(64))]
+struct PaddedRankAt {
+    /// `0` = never entered, odd = writer updating, even > 0 = consistent entry.
+    seq: AtomicU64,
+    generation: AtomicU64,
+    ordinal: AtomicU64,
+    graph_digest: AtomicU64,
+    graph_words: [AtomicU64; 4],
+    graph_len: AtomicU8,
+}
+
+impl PaddedRankAt {
+    fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+            ordinal: AtomicU64::new(0),
+            graph_digest: AtomicU64::new(0),
+            graph_words: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+            graph_len: AtomicU8::new(0),
+        }
+    }
+
+    #[inline]
+    fn store(&self, id: LaunchIdentity) {
+        let words = pack_graph_bytes(&id.graph.bytes);
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        self.generation.store(id.generation, Ordering::Relaxed);
+        self.ordinal.store(id.ordinal, Ordering::Relaxed);
+        self.graph_digest.store(id.graph.digest, Ordering::Relaxed);
+        for (dst, val) in self.graph_words.iter().zip(words) {
+            dst.store(val, Ordering::Relaxed);
+        }
+        self.graph_len.store(id.graph.len, Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    fn load(&self) -> Option<LaunchIdentity> {
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 == 0 {
+                return None;
+            }
+            if (s1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let generation = self.generation.load(Ordering::Relaxed);
+            let ordinal = self.ordinal.load(Ordering::Relaxed);
+            let digest = self.graph_digest.load(Ordering::Relaxed);
+            let words = [
+                self.graph_words[0].load(Ordering::Relaxed),
+                self.graph_words[1].load(Ordering::Relaxed),
+                self.graph_words[2].load(Ordering::Relaxed),
+                self.graph_words[3].load(Ordering::Relaxed),
+            ];
+            let len = self.graph_len.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Relaxed) == s1 {
+                return Some(LaunchIdentity {
+                    generation,
+                    ordinal,
+                    graph: GraphLabel {
+                        digest,
+                        bytes: unpack_graph_bytes(words),
+                        len,
+                    },
+                });
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+#[inline]
+fn pack_graph_bytes(bytes: &[u8; GRAPH_DISPLAY_BYTES]) -> [u64; 4] {
+    [
+        u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+        u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+        u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+        u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
+    ]
+}
+
+#[inline]
+fn unpack_graph_bytes(words: [u64; 4]) -> [u8; GRAPH_DISPLAY_BYTES] {
+    let mut out = [0u8; GRAPH_DISPLAY_BYTES];
+    out[0..8].copy_from_slice(&words[0].to_le_bytes());
+    out[8..16].copy_from_slice(&words[1].to_le_bytes());
+    out[16..24].copy_from_slice(&words[2].to_le_bytes());
+    out[24..32].copy_from_slice(&words[3].to_le_bytes());
+    out
+}
+
+/// One generation's lock-free fast-path arrival bank (`banks[gen & 1]`).
+///
+/// Double-buffering by `gen & 1` ensures peers waking from generation `g` can
+/// read `released_at_ns`/`released_peer` while fast ranks enter generation
+/// `g + 1` in the opposite bank; `banks[(g + 1) & 1]` is reset only by the
+/// single exclusive releaser of generation `g` (after all `degree` ranks have
+/// left `g - 1` and arrived at `g`).
+#[repr(align(64))]
+struct FastBank {
+    claim: AtomicU8,
+    arrived: AtomicUsize,
+    released_at_ns: AtomicU64,
+    released_peer: AtomicBool,
+    id_gen: AtomicU64,
+    id_ord: AtomicU64,
+    graph_digest: AtomicU64,
+    graph_words: [AtomicU64; 4],
+    graph_len: AtomicU8,
+    shape_lanes: AtomicUsize,
+    shape_group_count: AtomicUsize,
+    shape_group_digest: AtomicU64,
+    shape_slot_count: AtomicUsize,
+    shape_slot_digest: AtomicU64,
+    shape_flags: AtomicU8,
+}
+
+impl FastBank {
+    fn new() -> Self {
+        Self {
+            claim: AtomicU8::new(BANK_EMPTY),
+            arrived: AtomicUsize::new(0),
+            released_at_ns: AtomicU64::new(0),
+            released_peer: AtomicBool::new(false),
+            id_gen: AtomicU64::new(0),
+            id_ord: AtomicU64::new(0),
+            graph_digest: AtomicU64::new(0),
+            graph_words: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+            graph_len: AtomicU8::new(0),
+            shape_lanes: AtomicUsize::new(0),
+            shape_group_count: AtomicUsize::new(0),
+            shape_group_digest: AtomicU64::new(0),
+            shape_slot_count: AtomicUsize::new(0),
+            shape_slot_digest: AtomicU64::new(0),
+            shape_flags: AtomicU8::new(0),
+        }
+    }
+
+    #[inline]
+    fn reset(&self) {
+        self.claim.store(BANK_EMPTY, Ordering::Relaxed);
+        self.arrived.store(0, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn write_arrival(&self, id: LaunchIdentity, shape: BatchFingerprint) {
+        let words = pack_graph_bytes(&id.graph.bytes);
+        let (lanes, gcount, gdig, scount, sdig, sflags) = shape.to_raw_parts();
+        self.id_gen.store(id.generation, Ordering::Relaxed);
+        self.id_ord.store(id.ordinal, Ordering::Relaxed);
+        self.graph_digest.store(id.graph.digest, Ordering::Relaxed);
+        for (dst, val) in self.graph_words.iter().zip(words) {
+            dst.store(val, Ordering::Relaxed);
+        }
+        self.graph_len.store(id.graph.len, Ordering::Relaxed);
+        self.shape_lanes.store(lanes, Ordering::Relaxed);
+        self.shape_group_count.store(gcount, Ordering::Relaxed);
+        self.shape_group_digest.store(gdig, Ordering::Relaxed);
+        self.shape_slot_count.store(scount, Ordering::Relaxed);
+        self.shape_slot_digest.store(sdig, Ordering::Relaxed);
+        self.shape_flags.store(sflags, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn matches_arrival(&self, id: LaunchIdentity, shape: BatchFingerprint) -> bool {
+        let (lanes, gcount, gdig, scount, sdig, sflags) = shape.to_raw_parts();
+        if self.id_gen.load(Ordering::Relaxed) != id.generation
+            || self.id_ord.load(Ordering::Relaxed) != id.ordinal
+            || self.graph_digest.load(Ordering::Relaxed) != id.graph.digest
+            || self.graph_len.load(Ordering::Relaxed) != id.graph.len
+            || self.shape_lanes.load(Ordering::Relaxed) != lanes
+            || self.shape_group_count.load(Ordering::Relaxed) != gcount
+            || self.shape_group_digest.load(Ordering::Relaxed) != gdig
+            || self.shape_slot_count.load(Ordering::Relaxed) != scount
+            || self.shape_slot_digest.load(Ordering::Relaxed) != sdig
+            || self.shape_flags.load(Ordering::Relaxed) != sflags
+        {
+            return false;
+        }
+        let words = pack_graph_bytes(&id.graph.bytes);
+        self.graph_words[0].load(Ordering::Relaxed) == words[0]
+            && self.graph_words[1].load(Ordering::Relaxed) == words[1]
+            && self.graph_words[2].load(Ordering::Relaxed) == words[2]
+            && self.graph_words[3].load(Ordering::Relaxed) == words[3]
+    }
+
+    fn read_arrival(&self) -> Arrival {
+        let words = [
+            self.graph_words[0].load(Ordering::Relaxed),
+            self.graph_words[1].load(Ordering::Relaxed),
+            self.graph_words[2].load(Ordering::Relaxed),
+            self.graph_words[3].load(Ordering::Relaxed),
+        ];
+        Arrival {
+            identity: LaunchIdentity {
+                generation: self.id_gen.load(Ordering::Relaxed),
+                ordinal: self.id_ord.load(Ordering::Relaxed),
+                graph: GraphLabel {
+                    digest: self.graph_digest.load(Ordering::Relaxed),
+                    bytes: unpack_graph_bytes(words),
+                    len: self.graph_len.load(Ordering::Relaxed),
+                },
+            },
+            shape: BatchFingerprint::from_raw_parts(
+                self.shape_lanes.load(Ordering::Relaxed),
+                self.shape_group_count.load(Ordering::Relaxed),
+                self.shape_group_digest.load(Ordering::Relaxed),
+                self.shape_slot_count.load(Ordering::Relaxed),
+                self.shape_slot_digest.load(Ordering::Relaxed),
+                self.shape_flags.load(Ordering::Relaxed),
+            ),
+        }
+    }
+}
+
+/// Lock-free 2-bank arrival and wake state so steady-state lockstep launches
+/// complete with zero mutex acquisitions across all TP ranks, escalating
+/// cleanly to `LaunchGate::state` only on park, mismatch, timeout, or abort.
 #[repr(align(64))]
 struct GateFastState {
-    /// Packed `(generation << 2) | (FAILED ? 2 : 0) | (ABORTED ? 1 : 0)`.
+    /// Packed `(generation << 4) | RELEASING(8) | SLOW(4) | FAILED(2) | ABORTED(1)`.
     word: AtomicU64,
-    /// Nanoseconds since `LaunchGate::origin` when the previous generation
-    /// released cleanly. Immutable until every rank exits that generation.
-    released_at_ns: AtomicU64,
-    /// `released_peer` for the previous cleanly released generation.
-    released_peer: AtomicBool,
+    /// Double-buffered arrival & release banks indexed by `(generation & 1)`.
+    banks: [FastBank; 2],
     /// Monotonic epoch incremented on each completed `copy_barrier`.
     copy_epoch: AtomicU64,
 }
@@ -329,6 +568,10 @@ pub struct LaunchGate {
     /// release -> this rank's wake)`. Cache-line padded and stored lock-free
     /// so `last_wait_ns` and concurrent peer exits never share a cache line.
     split_ns: Box<[PaddedSplitNs]>,
+    /// Each rank's last entered launch, kept lock-free in a per-rank seqlock
+    /// so fast-path votes avoid `self.state` while timeout and stall reports
+    /// stay exact.
+    rank_at: Box<[PaddedRankAt]>,
     fast: GateFastState,
     state: Mutex<GateState>,
     cv: Condvar,
@@ -419,9 +662,6 @@ struct GateState {
     copy_waiting: usize,
     copy_parked: usize,
     copy_epoch: u64,
-    /// Each rank's last entered launch. Kept across generations so a timeout
-    /// can name where every rank of the world is, not only how many arrived.
-    at: Vec<Option<LaunchIdentity>>,
     /// When the last arriver released the previous generation. A waiter of
     /// that generation reads it before any later release: the next
     /// generation needs this waiter's own arrival.
@@ -487,10 +727,10 @@ impl LaunchGate {
                     parks: AtomicU64::new(0),
                 })
                 .collect(),
+            rank_at: (0..degree).map(|_| PaddedRankAt::new()).collect(),
             fast: GateFastState {
                 word: AtomicU64::new(0),
-                released_at_ns: AtomicU64::new(0),
-                released_peer: AtomicBool::new(false),
+                banks: [FastBank::new(), FastBank::new()],
                 copy_epoch: AtomicU64::new(0),
             },
             copy_catalog: Mutex::new(HashMap::new()),
@@ -508,28 +748,147 @@ impl LaunchGate {
                 copy_waiting: 0,
                 copy_parked: 0,
                 copy_epoch: 0,
-                at: vec![None; degree],
                 released_at: None,
             }),
             cv: Condvar::new(),
         })
     }
 
-    /// Publish `(generation, failed, aborted)` atomically while holding
-    /// `self.state`.
+    /// Snapshot every rank's last entered launch from the lock-free per-rank
+    /// seqlocks.
+    fn snapshot_last_entered(&self) -> Vec<(usize, Option<LaunchIdentity>)> {
+        self.rank_at
+            .iter()
+            .enumerate()
+            .map(|(r, slot)| (r, slot.load()))
+            .collect()
+    }
+
+    /// Synchronise `GateState` with any generations released on the lock-free
+    /// fast path and (unless `stop_if_past` is already satisfied) atomically
+    /// escalate the current generation into mutex-owned `GATE_FLAG_SLOW` mode,
+    /// absorbing any already-committed fast-bank arrivals.
+    ///
+    /// Precondition: caller holds `self.state.lock()`.
+    fn seal_or_sync_fast(&self, state: &mut GateState, stop_if_past: Option<u64>) {
+        loop {
+            let word = self.fast.word.load(Ordering::Acquire);
+            if (word & GATE_FLAG_RELEASING) != 0 {
+                // Fast releaser is a few nanoseconds from advancing `word` to
+                // `(fast_gen + 1) << GATE_GEN_SHIFT` with zero lock dependencies.
+                std::hint::spin_loop();
+                continue;
+            }
+            let fast_gen = word >> GATE_GEN_SHIFT;
+            if fast_gen > state.generation {
+                let prev = &self.fast.banks[((fast_gen - 1) & 1) as usize];
+                state.generation = fast_gen;
+                state.waiting = 0;
+                state.arrival = None;
+                state.peer_arrived = false;
+                state.released_peer = prev.released_peer.load(Ordering::Relaxed);
+                let rel_ns = prev.released_at_ns.load(Ordering::Relaxed);
+                state.released_at = Some(self.origin + Duration::from_nanos(rel_ns));
+            }
+            if stop_if_past.is_some_and(|g| state.generation != g) {
+                return;
+            }
+            if (word & (GATE_FLAG_ABORTED | GATE_FLAG_FAILED | GATE_FLAG_SLOW)) != 0 {
+                return;
+            }
+            if self
+                .fast
+                .word
+                .compare_exchange(
+                    word,
+                    word | GATE_FLAG_SLOW,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                continue;
+            }
+            // `word` is now `(fast_gen << GATE_GEN_SHIFT) | GATE_FLAG_SLOW`
+            // and we hold `self.state.lock()`: no fast releaser can advance
+            // `fast_gen` or reset either bank. Seal the active bank and absorb
+            // any fast-path arrivals committed before sealing.
+            let bank = &self.fast.banks[(fast_gen & 1) as usize];
+            let prev = bank.arrived.fetch_or(BANK_SEALED, Ordering::AcqRel);
+            let count = prev & BANK_COUNT_MASK;
+            if count > 0 {
+                debug_assert_eq!(bank.claim.load(Ordering::Acquire), BANK_READY);
+                state.waiting = count;
+                state.peer_arrived = (prev & BANK_PEER) != 0;
+                state.arrival = Some(bank.read_arrival());
+            }
+            return;
+        }
+    }
+
+    /// Publish `(generation, slow, failed, aborted)` atomically while holding
+    /// `self.state`. When `aborted` and `failed` are `None` and `keep_slow` is
+    /// `false` (a fresh generation opening), all flag bits are zero so the next
+    /// generation resumes lock-free fast mode.
     #[inline]
-    fn publish_fast(&self, state: &GateState) {
+    fn publish_fast(&self, state: &GateState, keep_slow: bool) {
         let mut flags = 0u64;
         if state.aborted.is_some() {
-            flags |= GATE_FLAG_ABORTED;
+            flags |= GATE_FLAG_ABORTED | GATE_FLAG_SLOW;
         }
         if state.failed.is_some() {
-            flags |= GATE_FLAG_FAILED;
+            flags |= GATE_FLAG_FAILED | GATE_FLAG_SLOW;
+        }
+        if keep_slow {
+            flags |= GATE_FLAG_SLOW;
         }
         self.fast.word.store(
             (state.generation << GATE_GEN_SHIFT) | flags,
             Ordering::Release,
         );
+    }
+
+    /// Release the current generation while holding `self.state.lock()`,
+    /// resetting the next generation's fast bank before advancing `fast.word`
+    /// so the following generation resumes lock-free fast mode.
+    fn release_generation_locked(
+        &self,
+        mut state: std::sync::MutexGuard<'_, GateState>,
+        rank: usize,
+        entered: Instant,
+    ) -> bool {
+        let closed_gen = state.generation;
+        state.waiting = 0;
+        state.generation += 1;
+        state.arrival = None;
+        state.released_peer = std::mem::take(&mut state.peer_arrived);
+        let released = Instant::now();
+        state.released_at = Some(released);
+        let closed_bank = &self.fast.banks[(closed_gen & 1) as usize];
+        closed_bank.released_at_ns.store(
+            nanos(released.saturating_duration_since(self.origin)),
+            Ordering::Relaxed,
+        );
+        closed_bank
+            .released_peer
+            .store(state.released_peer, Ordering::Relaxed);
+        // Every rank has exited `closed_gen - 1` and arrived at `closed_gen`,
+        // so `banks[(closed_gen + 1) & 1]` is idle; reset it before exposing
+        // `closed_gen + 1` in fast mode.
+        self.fast.banks[(state.generation & 1) as usize].reset();
+        self.publish_fast(&state, false);
+        let wake_cv = state.parked_waiters > 0;
+        let released_peer = state.released_peer;
+        drop(state);
+        if wake_cv {
+            self.cv.notify_all();
+        }
+        self.split_ns[rank].wait.store(
+            nanos(released.saturating_duration_since(entered)),
+            Ordering::Relaxed,
+        );
+        self.split_ns[rank].wake.store(0, Ordering::Relaxed);
+        released_peer
     }
 
     /// The deadline a plain [`wait`](Self::wait) uses.
@@ -641,16 +1000,47 @@ impl LaunchGate {
         if !self.vote(rank, id, shape, self.timeout, peer)? {
             return submit();
         }
+        // Any panic unwind inside a protected peer-copy epoch must poison
+        // `copy_fault` and abort the gate before dropping stack frames so
+        // sibling ranks do not stall in `copy_barrier` until `copy_timeout`
+        // and no later host/peer Copy Engine transfer can overlap live peer
+        // graphs.
+        struct UnwindCopyFault<'a> {
+            gate: &'a LaunchGate,
+            rank: usize,
+            id: LaunchIdentity,
+            armed: bool,
+        }
+        impl Drop for UnwindCopyFault<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.gate.fail_copy(format!(
+                        "rank {} peer-copy epoch {}: panicked before confirmed drain",
+                        self.rank, self.id
+                    ));
+                }
+            }
+        }
+        let mut unwind = UnwindCopyFault {
+            gate: self,
+            rank,
+            id,
+            armed: true,
+        };
+        let mut entered_submit = false;
         let result: anyhow::Result<T> = (|| {
             drain_copies()?;
             self.copy_barrier(rank, id, false)?;
+            entered_submit = true;
             let value = submit()?;
             drain_graph()?;
             self.copy_barrier(rank, id, true)?;
             Ok(value)
         })();
+        unwind.armed = false;
         if let Err(e) = &result {
-            if matches!(e.downcast_ref(), Some(LaunchGateError::TimedOut { .. })) {
+            if !entered_submit && matches!(e.downcast_ref(), Some(LaunchGateError::TimedOut { .. }))
+            {
                 // Pre-submit rendezvous: no graph was released. Keep the
                 // typed launch timeout; any rank with unretired DMA requests
                 // its own fault stop from the stream drain.
@@ -755,6 +1145,7 @@ impl LaunchGate {
             return Err(error.clone().into());
         }
         if state.copy_epoch == epoch {
+            self.seal_or_sync_fast(&mut state, None);
             let error = if submitted {
                 LaunchGateError::Aborted(format!(
                     "unproven device completion at peer-copy fence {id}"
@@ -766,11 +1157,11 @@ impl LaunchGate {
                     timeout: self.copy_timeout,
                     rank,
                     at: id,
-                    states: state.at.iter().copied().enumerate().collect(),
+                    states: self.snapshot_last_entered(),
                 }
             };
             state.aborted = Some(error.clone());
-            self.publish_fast(&state);
+            self.publish_fast(&state, true);
             self.cv.notify_all();
             return Err(error.into());
         }
@@ -814,17 +1205,189 @@ impl LaunchGate {
         timeout: Duration,
         peer: bool,
     ) -> anyhow::Result<bool> {
-        let entered = std::time::Instant::now();
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("launch gate mutex poisoned"))?;
         if rank >= self.degree {
             anyhow::bail!(
                 "rank {rank} entered the launch gate of a {} rank world",
                 self.degree
             );
         }
+        let entered = Instant::now();
+        // Fast lock-free 2-bank path: zero mutex acquisitions across all ranks
+        // when the generation is healthy and spinning is enabled.
+        if !timeout.is_zero() && !self.spin.is_zero() && self.degree <= (BANK_COUNT_MASK / 2) {
+            let mut word = self.fast.word.load(Ordering::Acquire);
+            while (word & GATE_FLAG_RELEASING) != 0 {
+                std::hint::spin_loop();
+                word = self.fast.word.load(Ordering::Acquire);
+            }
+            if (word & (GATE_FLAG_ABORTED | GATE_FLAG_FAILED | GATE_FLAG_SLOW)) == 0 {
+                let generation = word >> GATE_GEN_SHIFT;
+                let bank = &self.fast.banks[(generation & 1) as usize];
+                let claimed_by_us = if bank.claim.load(Ordering::Acquire) == BANK_EMPTY {
+                    if (bank.arrived.load(Ordering::Acquire) & BANK_SEALED) != 0 {
+                        return self.vote_slow(entered, rank, identity, shape, timeout, peer);
+                    }
+                    bank.claim
+                        .compare_exchange(
+                            BANK_EMPTY,
+                            BANK_WRITING,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                } else {
+                    false
+                };
+                if claimed_by_us {
+                    bank.write_arrival(identity, shape);
+                    bank.claim.store(BANK_READY, Ordering::Release);
+                } else {
+                    while bank.claim.load(Ordering::Acquire) != BANK_READY {
+                        std::hint::spin_loop();
+                    }
+                    if !bank.matches_arrival(identity, shape) {
+                        return self.vote_slow(entered, rank, identity, shape, timeout, peer);
+                    }
+                }
+                let peer_bit = if peer { BANK_PEER } else { 0 };
+                let arrived_res =
+                    bank.arrived
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                            if (cur & BANK_SEALED) != 0 {
+                                None
+                            } else {
+                                Some(((cur & BANK_COUNT_MASK) + 1) | (cur & BANK_PEER) | peer_bit)
+                            }
+                        });
+                let prev = match arrived_res {
+                    Ok(prev) => prev,
+                    Err(_) => {
+                        return self.vote_slow(entered, rank, identity, shape, timeout, peer);
+                    }
+                };
+                self.rank_at[rank].store(identity);
+                let new_count = (prev & BANK_COUNT_MASK) + 1;
+                let any_peer = ((prev & BANK_PEER) | peer_bit) != 0;
+                if new_count >= self.degree {
+                    let expected_word = generation << GATE_GEN_SHIFT;
+                    if self
+                        .fast
+                        .word
+                        .compare_exchange(
+                            expected_word,
+                            expected_word | GATE_FLAG_RELEASING,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        let released = Instant::now();
+                        let rel_ns = nanos(released.saturating_duration_since(self.origin));
+                        bank.released_at_ns.store(rel_ns, Ordering::Relaxed);
+                        bank.released_peer.store(any_peer, Ordering::Relaxed);
+                        self.fast.banks[((generation + 1) & 1) as usize].reset();
+                        self.fast
+                            .word
+                            .store((generation + 1) << GATE_GEN_SHIFT, Ordering::Release);
+                        self.split_ns[rank].wait.store(
+                            nanos(released.saturating_duration_since(entered)),
+                            Ordering::Relaxed,
+                        );
+                        self.split_ns[rank].wake.store(0, Ordering::Relaxed);
+                        return Ok(any_peer);
+                    }
+                    return self
+                        .vote_slow_after_counted(entered, rank, identity, generation, timeout);
+                }
+                if let Some(released_peer) =
+                    self.spin_for_release(rank, generation, entered, timeout)
+                {
+                    return Ok(released_peer);
+                }
+                return self.vote_slow_after_counted(entered, rank, identity, generation, timeout);
+            }
+        }
+        self.vote_slow(entered, rank, identity, shape, timeout, peer)
+    }
+
+    /// Bounded two-stage adaptive spin watching `fast.word` for `generation` to
+    /// release cleanly; returns `Some(released_peer)` on lock-free wake or
+    /// `None` when the caller should escalate to `self.state`.
+    fn spin_for_release(
+        &self,
+        rank: usize,
+        generation: u64,
+        entered: Instant,
+        timeout: Duration,
+    ) -> Option<bool> {
+        let deadline = entered + timeout;
+        let tight_until = (entered + self.spin.tight).min(deadline);
+        let spin_until = (entered + self.spin.total).min(deadline);
+        let bank = &self.fast.banks[(generation & 1) as usize];
+        let mut iter = 0u32;
+        let mut yielding = false;
+        loop {
+            let word = self.fast.word.load(Ordering::Acquire);
+            if (word & GATE_FLAG_ABORTED) != 0 {
+                return None;
+            }
+            if (word >> GATE_GEN_SHIFT) != generation {
+                // Generation `generation` released cleanly; `bank.released_*`
+                // stays immutable until this rank itself returns and arrives
+                // at `generation + 1`.
+                let now = Instant::now();
+                let entered_ns = nanos(entered.saturating_duration_since(self.origin));
+                let now_ns = nanos(now.saturating_duration_since(self.origin));
+                let rel_ns = bank.released_at_ns.load(Ordering::Relaxed);
+                let released_peer = bank.released_peer.load(Ordering::Relaxed);
+                self.split_ns[rank]
+                    .wait
+                    .store(rel_ns.saturating_sub(entered_ns), Ordering::Relaxed);
+                self.split_ns[rank]
+                    .wake
+                    .store(now_ns.saturating_sub(rel_ns), Ordering::Relaxed);
+                return Some(released_peer);
+            }
+            if (word & GATE_FLAG_FAILED) != 0 {
+                return None;
+            }
+            if yielding {
+                if Instant::now() >= spin_until {
+                    return None;
+                }
+                std::thread::yield_now();
+            } else {
+                iter = iter.wrapping_add(1);
+                if (iter & (SPIN_CHECK_STRIDE - 1)) == 0 {
+                    let now = Instant::now();
+                    if now >= spin_until {
+                        return None;
+                    }
+                    if now >= tight_until {
+                        yielding = true;
+                        std::thread::yield_now();
+                        continue;
+                    }
+                }
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    fn vote_slow(
+        &self,
+        entered: Instant,
+        rank: usize,
+        identity: LaunchIdentity,
+        shape: BatchFingerprint,
+        timeout: Duration,
+        peer: bool,
+    ) -> anyhow::Result<bool> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("launch gate mutex poisoned"))?;
+        self.seal_or_sync_fast(&mut state, None);
         let deadline = entered + timeout;
         // A rank that already took a failed generation's entry and comes back
         // before every peer took theirs waits for the generation to close: it
@@ -841,7 +1404,7 @@ impl LaunchGate {
             {
                 break;
             }
-            let now = std::time::Instant::now();
+            let now = Instant::now();
             if now >= deadline {
                 return Err(self
                     .poison_timeout(&mut state, rank, identity, timeout, false)
@@ -858,7 +1421,12 @@ impl LaunchGate {
                 .0;
             state.parked_waiters -= 1;
         }
-        state.at[rank] = Some(identity);
+        // If this rank parked waiting for a failed generation to close,
+        // `skip_generation` may have opened the next generation in fast mode
+        // before we woke. Re-seal so `state` and `fast.word` stay unified
+        // before mutating `state.arrival` or `state.waiting`.
+        self.seal_or_sync_fast(&mut state, None);
+        self.rank_at[rank].store(identity);
         if let Some(error) = self.take_failed(&mut state, rank, identity) {
             return Err(error.into());
         }
@@ -892,93 +1460,60 @@ impl LaunchGate {
         state.peer_arrived |= peer;
         state.waiting += 1;
         if state.waiting >= self.degree {
-            state.waiting = 0;
-            state.generation += 1;
-            state.arrival = None;
-            state.released_peer = std::mem::take(&mut state.peer_arrived);
-            let released = Instant::now();
-            state.released_at = Some(released);
-            self.fast.released_at_ns.store(
-                nanos(released.saturating_duration_since(self.origin)),
-                Ordering::Relaxed,
-            );
-            self.fast
-                .released_peer
-                .store(state.released_peer, Ordering::Relaxed);
-            self.publish_fast(&state);
-            let wake_cv = state.parked_waiters > 0;
-            let released_peer = state.released_peer;
-            drop(state);
-            if wake_cv {
-                self.cv.notify_all();
-            }
-            self.split_ns[rank].wait.store(
-                nanos(released.saturating_duration_since(entered)),
-                Ordering::Relaxed,
-            );
-            self.split_ns[rank].wake.store(0, Ordering::Relaxed);
-            return Ok(released_peer);
+            return Ok(self.release_generation_locked(state, rank, entered));
         }
         if !timeout.is_zero() && !self.spin.is_zero() {
             drop(state);
-            let tight_until = (entered + self.spin.tight).min(deadline);
-            let spin_until = (entered + self.spin.total).min(deadline);
-            let mut iter = 0u32;
-            let mut yielding = false;
-            loop {
-                let word = self.fast.word.load(Ordering::Acquire);
-                if (word & GATE_FLAG_ABORTED) != 0 {
-                    break;
-                }
-                if (word >> GATE_GEN_SHIFT) != generation {
-                    // Generation `generation` released cleanly; `released_at_ns`
-                    // and `released_peer` stay immutable until this rank exits
-                    // and re-enters the next generation.
-                    let now = Instant::now();
-                    let entered_ns = nanos(entered.saturating_duration_since(self.origin));
-                    let now_ns = nanos(now.saturating_duration_since(self.origin));
-                    let rel_ns = self.fast.released_at_ns.load(Ordering::Relaxed);
-                    let released_peer = self.fast.released_peer.load(Ordering::Relaxed);
-                    self.split_ns[rank]
-                        .wait
-                        .store(rel_ns.saturating_sub(entered_ns), Ordering::Relaxed);
-                    self.split_ns[rank]
-                        .wake
-                        .store(now_ns.saturating_sub(rel_ns), Ordering::Relaxed);
-                    return Ok(released_peer);
-                }
-                if (word & GATE_FLAG_FAILED) != 0 {
-                    break;
-                }
-                if yielding {
-                    if Instant::now() >= spin_until {
-                        break;
-                    }
-                    std::thread::yield_now();
-                } else {
-                    iter = iter.wrapping_add(1);
-                    if (iter & (SPIN_CHECK_STRIDE - 1)) == 0 {
-                        let now = Instant::now();
-                        if now >= spin_until {
-                            break;
-                        }
-                        if now >= tight_until {
-                            yielding = true;
-                            std::thread::yield_now();
-                            continue;
-                        }
-                    }
-                    std::hint::spin_loop();
-                }
+            if let Some(released_peer) = self.spin_for_release(rank, generation, entered, timeout) {
+                return Ok(released_peer);
             }
             state = self
                 .state
                 .lock()
                 .map_err(|_| anyhow::anyhow!("launch gate mutex poisoned"))?;
+            self.seal_or_sync_fast(&mut state, Some(generation));
         }
+        self.wait_parked_loop(state, entered, rank, identity, generation, timeout)
+    }
+
+    fn vote_slow_after_counted(
+        &self,
+        entered: Instant,
+        rank: usize,
+        identity: LaunchIdentity,
+        generation: u64,
+        timeout: Duration,
+    ) -> anyhow::Result<bool> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("launch gate mutex poisoned"))?;
+        self.seal_or_sync_fast(&mut state, Some(generation));
+        if state.aborted.is_none()
+            && state.failed.is_none()
+            && state.generation == generation
+            && state.waiting >= self.degree
+        {
+            return Ok(self.release_generation_locked(state, rank, entered));
+        }
+        self.wait_parked_loop(state, entered, rank, identity, generation, timeout)
+    }
+
+    fn wait_parked_loop(
+        &self,
+        mut state: std::sync::MutexGuard<'_, GateState>,
+        entered: Instant,
+        rank: usize,
+        identity: LaunchIdentity,
+        generation: u64,
+        timeout: Duration,
+    ) -> anyhow::Result<bool> {
+        let deadline = entered + timeout;
         loop {
             if let Some(error) = state.aborted.clone() {
-                leave_waiting(&mut state);
+                if state.generation == generation {
+                    leave_waiting(&mut state);
+                }
                 return Err(error.into());
             }
             if state.generation != generation {
@@ -1045,7 +1580,7 @@ impl LaunchGate {
         } else if state.aborted.is_none() {
             state.aborted = Some(error.clone());
         }
-        self.publish_fast(state);
+        self.publish_fast(state, true);
         self.cv.notify_all();
         error
     }
@@ -1072,16 +1607,20 @@ impl LaunchGate {
             if state.aborted.is_none() {
                 state.aborted = Some(error.clone());
             }
-            self.publish_fast(state);
+            self.publish_fast(state, true);
             self.cv.notify_all();
             return Some(error);
         }
         failed.consumed[rank] = true;
         let error = failed.error.clone();
-        if failed.consumed.iter().all(|taken| *taken) {
+        let skipped = if failed.consumed.iter().all(|taken| *taken) {
             skip_generation(state);
-        }
-        self.publish_fast(state);
+            self.fast.banks[(state.generation & 1) as usize].reset();
+            true
+        } else {
+            false
+        };
+        self.publish_fast(state, !skipped || state.parked_waiters > 0);
         self.cv.notify_all();
         Some(error)
     }
@@ -1105,7 +1644,7 @@ impl LaunchGate {
             timeout,
             rank,
             at: identity,
-            states: state.at.iter().copied().enumerate().collect(),
+            states: self.snapshot_last_entered(),
         };
         if counted {
             leave_waiting(state);
@@ -1113,7 +1652,7 @@ impl LaunchGate {
         if state.aborted.is_none() {
             state.aborted = Some(error.clone());
         }
-        self.publish_fast(state);
+        self.publish_fast(state, true);
         self.cv.notify_all();
         // The per-rank state is the payload of a gate timeout: the ranks that
         // never arrived are blocked somewhere else (a collective whose peer
@@ -1140,10 +1679,10 @@ impl LaunchGate {
     /// report names where every rank of the world is parked. A poisoned lock
     /// reports no entries.
     pub fn last_entered(&self) -> Vec<Option<LaunchIdentity>> {
-        self.state
-            .lock()
-            .map(|state| state.at.clone())
-            .unwrap_or_else(|_| vec![None; self.degree])
+        if self.state.is_poisoned() {
+            return vec![None; self.degree];
+        }
+        self.rank_at.iter().map(PaddedRankAt::load).collect()
     }
 
     /// Whether a failed generation is still waiting for a rank to take it.
@@ -1157,10 +1696,11 @@ impl LaunchGate {
     /// Fail every current and future wait.
     pub fn abort(&self, reason: impl Into<String>) {
         if let Ok(mut state) = self.state.lock() {
+            self.seal_or_sync_fast(&mut state, None);
             state
                 .aborted
                 .get_or_insert_with(|| LaunchGateError::Aborted(reason.into()));
-            self.publish_fast(&state);
+            self.publish_fast(&state, true);
             self.cv.notify_all();
         }
     }
@@ -1419,7 +1959,7 @@ mod launch_gate_tests {
         assert!(gate.is_aborted(), "a timed-out barrier must stay closed");
     }
 
-    /// A timed-out waiter used to stay counted, so one
+    /// Review 2298 finding 1: a timed-out waiter used to stay counted, so one
     /// later arrival completed a barrier whose peers never came. The gate must
     /// refuse both the timeout and every later wait.
     #[test]
@@ -1718,7 +2258,7 @@ mod launch_gate_tests {
         assert!(!LaunchGateError::Aborted("x".into()).wave_scoped());
     }
 
-    /// The interleaving behind the two wedged boots: after
+    /// The interleaving behind the two wedged boots on `#360`: after
     /// `--session-cache on` the maintenance snapshot is a per-lane, per-step
     /// gated launch whose admission depends on rank-local state. One rank
     /// launches it, its peers do not, so its next entry is one ordinal ahead.
@@ -1831,7 +2371,7 @@ mod launch_gate_tests {
         assert_eq!(five_groups, copy);
     }
 
-    /// (a): the fingerprint used to name only the lane count
+    /// Review 400 note (a): the fingerprint used to name only the lane count
     /// and group widths, so a lane-set change that preserved the count (one
     /// physical slot replaced by another) paired two ranks' different work.
     /// The slot set is now part of the shape, order-independent.
@@ -1931,11 +2471,12 @@ mod launch_gate_tests {
     }
 
     /// Exercises the bounded atomic spin fast path, condvar fallback past
-    /// the 200 µs default spin budget on both `vote` and `copy_barrier`, padded wait
+    /// the default spin budget on both `vote` and `copy_barrier`, padded wait
     /// split recording, and immediate wave-scoped recovery under active spin.
     #[test]
     fn four_rank_spin_and_parked_fallback_preserve_splits_and_recovery() {
-        let gate = LaunchGate::new(4, GENEROUS);
+        let spin = SpinBudget::from_us(200, 1_000);
+        let gate = LaunchGate::with_spin(4, GENEROUS, Duration::from_secs(30), None, spin);
         let shape = BatchFingerprint::unshaped();
         // 1. Lockstep fast path across 500 mixed plain & peer-copy launches.
         std::thread::scope(|s| {
@@ -1960,10 +2501,15 @@ mod launch_gate_tests {
         });
         assert_eq!(gate.generation(), 500);
 
-        // 2. Delayed arrival past the 200 µs default budget exercises condvar
-        //    fallback on both `vote` and `copy_barrier`, recording wait split.
+        // 2. Rank 0 must already be waiting when rank 3 starts its delay;
+        //    spawn order alone does not order their arrivals at the vote.
+        let at = LaunchIdentity::new(501, 501, "decode_w32");
+        let early = {
+            let g = Arc::clone(&gate);
+            spawn_parked(move || g.launch(0, at, shape, true, || Ok(()), || Ok(()), || Ok(())))
+        };
         std::thread::scope(|s| {
-            for rank in 0..4usize {
+            for rank in 1..4usize {
                 let g = Arc::clone(&gate);
                 s.spawn(move || {
                     if rank == 3 {
@@ -1971,9 +2517,9 @@ mod launch_gate_tests {
                     }
                     g.launch(
                         rank,
-                        LaunchIdentity::new(501, 501, "decode_w32"),
+                        at,
                         shape,
-                        rank == 0,
+                        false,
                         || {
                             if rank == 2 {
                                 std::thread::sleep(Duration::from_millis(2));
@@ -1992,11 +2538,12 @@ mod launch_gate_tests {
                 });
             }
         });
+        early.join().unwrap().unwrap();
         assert_eq!(gate.generation(), 501);
         let (wait_ns, _) = gate.last_wait_ns(0);
         assert!(
             wait_ns >= 500_000,
-            "expected >= 0.5 ms wait split on delayed rank, got {wait_ns} ns"
+            "expected >= 0.5 ms wait split on parked rank 0, got {wait_ns} ns"
         );
 
         // 3. Wave-scoped mismatch wakes spinning peers and recovers cleanly.
@@ -2057,5 +2604,373 @@ mod launch_gate_tests {
         gate2.note_copy_graph(1, "decode32", false);
         assert!(!cache.needs_sm(&gate2, "decode32"));
         assert!(cache.needs_sm(&gate1, "decode32"));
+    }
+
+    #[test]
+    fn lockfree_two_bank_vote_handles_tp4_bursts_slow_escalations_mismatches_and_abort() {
+        // This burst tests the no-park path. Let ranks yield until the vote
+        // deadline: a shorter spin budget would legitimately park a rank
+        // whenever the scheduler delays a peer beyond that budget.
+        let burst_spin = SpinBudget {
+            tight: Duration::from_micros(200),
+            total: GENEROUS,
+        };
+        let gate = LaunchGate::with_spin(4, GENEROUS, GENEROUS, None, burst_spin);
+        let shape_a = BatchFingerprint::new_with_slots(32, &[32], &[0, 1, 2, 3]);
+        let shape_b = BatchFingerprint::new_with_slots(16, &[8, 8], &[0, 2]);
+
+        // 1. 4,000 lockstep TP4 generations complete cleanly on the lock-free
+        //    2-bank fast path with alternating shapes, graphs, and peer flags.
+        std::thread::scope(|s| {
+            for rank in 0..4usize {
+                let g = Arc::clone(&gate);
+                s.spawn(move || {
+                    for ord in 1..=4_000u64 {
+                        let shape = if (ord & 1) == 0 { shape_a } else { shape_b };
+                        let graph = if (ord & 1) == 0 {
+                            "decode_w32"
+                        } else {
+                            "decode_w16"
+                        };
+                        let peer = (ord % 7 == 0) && rank == (ord as usize % 4);
+                        let saw_peer = g
+                            .vote(
+                                rank,
+                                LaunchIdentity::new(ord, ord, graph),
+                                shape,
+                                GENEROUS,
+                                peer,
+                            )
+                            .unwrap();
+                        assert_eq!(saw_peer, ord % 7 == 0, "ord={ord} rank={rank}");
+                    }
+                });
+            }
+        });
+        assert_eq!(gate.generation(), 4_000);
+        let expected_last = Some(LaunchIdentity::new(4_000, 4_000, "decode_w32"));
+        assert_eq!(gate.last_entered(), vec![expected_last; 4]);
+        // All matching votes completed without parking.
+        assert_eq!(
+            gate.parks(0) + gate.parks(1) + gate.parks(2) + gate.parks(3),
+            0
+        );
+
+        // 2. Tiny spin budget (1 µs) hammers concurrent fast-bank commits,
+        //    `seal_or_sync_fast` escalations (`GATE_FLAG_SLOW` vs
+        //    `GATE_FLAG_RELEASING`), condvar parks, and recovery back to fast
+        //    mode across 500 4-rank generations.
+        let race_gate =
+            LaunchGate::with_spin(4, GENEROUS, GENEROUS, None, SpinBudget::from_us(1, 1));
+        std::thread::scope(|s| {
+            for rank in 0..4usize {
+                let g = Arc::clone(&race_gate);
+                s.spawn(move || {
+                    for ord in 1..=500u64 {
+                        if ord % 13 == rank as u64 {
+                            std::thread::yield_now();
+                        }
+                        let peer = (ord % 5 == 0) && rank == 0;
+                        let saw_peer = g
+                            .vote(
+                                rank,
+                                LaunchIdentity::new(ord, ord, "decode_w32"),
+                                shape_a,
+                                GENEROUS,
+                                peer,
+                            )
+                            .unwrap();
+                        assert_eq!(saw_peer, ord % 5 == 0);
+                    }
+                });
+            }
+        });
+        assert_eq!(race_gate.generation(), 500);
+        assert!(!race_gate.is_aborted());
+
+        // 3. Wave-scoped shape mismatch escalated from fast bank recovers into
+        //    fast mode on the very next generation.
+        std::thread::scope(|s| {
+            for rank in 0..4usize {
+                let g = Arc::clone(&gate);
+                s.spawn(move || {
+                    let shape = if rank == 2 { shape_b } else { shape_a };
+                    let err = g
+                        .wait(rank, LaunchIdentity::new(4_001, 4_001, "decode_w32"), shape)
+                        .expect_err("shape mismatch must fail wave");
+                    assert!(matches!(typed(err), LaunchGateError::ShapeMismatch { .. }));
+                    g.wait(
+                        rank,
+                        LaunchIdentity::new(4_002, 4_002, "decode_w32"),
+                        shape_a,
+                    )
+                    .expect("next generation resumes cleanly");
+                });
+            }
+        });
+        assert_eq!(gate.generation(), 4_002);
+        assert!(!gate.is_aborted());
+
+        // 4. Concurrent `abort()` mid-burst poisons cleanly without rewinding `generation()`.
+        let spin = SpinBudget::from_us(200, 10_000);
+        let abort_gate = LaunchGate::with_spin(4, GENEROUS, GENEROUS, None, spin);
+        std::thread::scope(|s| {
+            for rank in 0..4usize {
+                let g = Arc::clone(&abort_gate);
+                s.spawn(move || {
+                    for ord in 1..=2_000u64 {
+                        if g.wait(rank, LaunchIdentity::new(ord, ord, "decode_w32"), shape_a)
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(2));
+                abort_gate.abort("injected mid-burst abort");
+            });
+        });
+        assert!(abort_gate.is_aborted());
+        let gen_after = abort_gate.generation();
+        assert!(gen_after <= 2_000);
+        // Further calls remain rejected and never advance generation.
+        let err = abort_gate
+            .wait(0, LaunchIdentity::new(9_999, 9_999, "decode_w32"), shape_a)
+            .unwrap_err();
+        assert!(matches!(typed(err), LaunchGateError::Aborted(_)));
+        assert_eq!(abort_gate.generation(), gen_after);
+    }
+
+    #[test]
+    fn panic_after_copy_barrier_poisons_copy_fault_and_wakes_peer_immediately() {
+        static FAULT_CALLBACKS: AtomicUsize = AtomicUsize::new(0);
+        FAULT_CALLBACKS.store(0, Ordering::SeqCst);
+        let gate = LaunchGate::with_copy_policy(
+            2,
+            GENEROUS,
+            Duration::from_secs(30),
+            Some(|_| {
+                FAULT_CALLBACKS.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        let peer_in_drain = Arc::new(std::sync::Barrier::new(2));
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            let g0 = Arc::clone(&gate);
+            let b0 = Arc::clone(&peer_in_drain);
+            let h0 = scope.spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = g0.launch::<()>(
+                        0,
+                        id(1, "prefill_peer"),
+                        BatchFingerprint::unshaped(),
+                        true,
+                        || Ok(()),
+                        || {
+                            b0.wait();
+                            panic!("simulated post-commit submit panic on rank 0");
+                        },
+                        || Ok(()),
+                    );
+                }))
+            });
+            let g1 = Arc::clone(&gate);
+            let b1 = Arc::clone(&peer_in_drain);
+            let h1 = scope.spawn(move || {
+                g1.launch(
+                    1,
+                    id(1, "prefill_peer"),
+                    BatchFingerprint::unshaped(),
+                    false,
+                    || Ok(()),
+                    || Ok(()),
+                    || {
+                        // Peer rank 1 reached post-submit drain while rank 0 panics.
+                        b1.wait();
+                        Ok(())
+                    },
+                )
+            });
+            assert!(
+                h0.join().unwrap().is_err(),
+                "rank 0 submit panic must unwind"
+            );
+            let peer_err = h1
+                .join()
+                .unwrap()
+                .expect_err("peer rank 1 must abort instead of confirming drain");
+            assert!(
+                matches!(typed(peer_err), LaunchGateError::Aborted(_)),
+                "peer rank 1 must receive Aborted after rank 0 unwind poison"
+            );
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "peer rank 1 waited for copy_timeout instead of waking on unwind poison"
+        );
+        assert!(gate.copy_faulted());
+        assert!(gate.is_aborted());
+        assert!(
+            FAULT_CALLBACKS.load(Ordering::SeqCst) >= 1,
+            "on_copy_fault callback must fire on unwind inside a protected peer-copy epoch"
+        );
+    }
+
+    #[test]
+    fn panic_in_drain_copies_poisons_copy_fault_and_wakes_peer_before_submit() {
+        static FAULT_CALLBACKS: AtomicUsize = AtomicUsize::new(0);
+        FAULT_CALLBACKS.store(0, Ordering::SeqCst);
+        let gate = LaunchGate::with_copy_policy(
+            2,
+            GENEROUS,
+            Duration::from_secs(30),
+            Some(|_| {
+                FAULT_CALLBACKS.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            let g0 = Arc::clone(&gate);
+            let h0 = scope.spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = g0.launch(
+                        0,
+                        id(1, "prefill_peer"),
+                        BatchFingerprint::unshaped(),
+                        true,
+                        || panic!("simulated drain_copies panic"),
+                        || Ok(()),
+                        || Ok(()),
+                    );
+                }))
+            });
+            let g1 = Arc::clone(&gate);
+            let h1 = scope.spawn(move || {
+                g1.launch::<()>(
+                    1,
+                    id(1, "prefill_peer"),
+                    BatchFingerprint::unshaped(),
+                    false,
+                    || Ok(()),
+                    || panic!("peer rank 1 must never submit after rank 0 drain_copies panic"),
+                    || panic!("peer rank 1 must never drain an unsubmitted graph"),
+                )
+            });
+            assert!(h0.join().unwrap().is_err());
+            let peer_err = h1
+                .join()
+                .unwrap()
+                .expect_err("peer rank 1 must fail at pre-submit copy_barrier");
+            assert!(matches!(typed(peer_err), LaunchGateError::Aborted(_)));
+        });
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(gate.copy_faulted());
+        assert!(gate.is_aborted());
+        assert!(FAULT_CALLBACKS.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn post_commit_submit_error_poisons_copy_fault_and_aborts_live_peer() {
+        static FAULT_CALLBACKS: AtomicUsize = AtomicUsize::new(0);
+        FAULT_CALLBACKS.store(0, Ordering::SeqCst);
+        let gate = LaunchGate::with_copy_policy(
+            2,
+            GENEROUS,
+            Duration::from_secs(30),
+            Some(|_| {
+                FAULT_CALLBACKS.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        let peer_committed = Arc::new(std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            let g0 = Arc::clone(&gate);
+            let b0 = Arc::clone(&peer_committed);
+            let h0 = scope.spawn(move || {
+                g0.launch::<()>(
+                    0,
+                    id(1, "prefill_peer"),
+                    BatchFingerprint::unshaped(),
+                    true,
+                    || Ok(()),
+                    || {
+                        // Wait until peer rank 1 has committed its graph before failing locally.
+                        b0.wait();
+                        anyhow::bail!("simulated post-commit cuGraphLaunch error on rank 0")
+                    },
+                    || panic!("failed rank 0 submit must not enter drain_graph"),
+                )
+            });
+            let g1 = Arc::clone(&gate);
+            let b1 = Arc::clone(&peer_committed);
+            let h1 = scope.spawn(move || {
+                g1.launch(
+                    1,
+                    id(1, "prefill_peer"),
+                    BatchFingerprint::unshaped(),
+                    false,
+                    || Ok(()),
+                    || {
+                        b1.wait();
+                        Ok(())
+                    },
+                    || Ok(()),
+                )
+            });
+            assert!(h0.join().unwrap().is_err());
+            let peer_err = h1
+                .join()
+                .unwrap()
+                .expect_err("live peer rank 1 must abort at post-submit copy_barrier");
+            assert!(matches!(typed(peer_err), LaunchGateError::Aborted(_)));
+        });
+        assert!(gate.copy_faulted());
+        assert!(gate.is_aborted());
+        assert!(FAULT_CALLBACKS.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn post_commit_timed_out_error_from_submit_still_invokes_on_copy_fault() {
+        static FAULT_CALLBACKS: AtomicUsize = AtomicUsize::new(0);
+        FAULT_CALLBACKS.store(0, Ordering::SeqCst);
+        let gate = LaunchGate::with_copy_policy(
+            1,
+            GENEROUS,
+            Duration::from_secs(5),
+            Some(|_| {
+                FAULT_CALLBACKS.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        let at = id(1, "prefill_peer");
+        let err = gate
+            .launch::<()>(
+                0,
+                at,
+                BatchFingerprint::unshaped(),
+                true,
+                || Ok(()),
+                || {
+                    Err(LaunchGateError::TimedOut {
+                        waiting: 1,
+                        degree: 1,
+                        timeout: Duration::from_millis(1),
+                        rank: 0,
+                        at,
+                        states: Vec::new(),
+                    }
+                    .into())
+                },
+                || Ok(()),
+            )
+            .expect_err("post-commit error must propagate");
+        assert!(matches!(typed(err), LaunchGateError::TimedOut { .. }));
+        assert!(gate.copy_faulted());
+        assert!(gate.is_aborted());
+        assert_eq!(
+            FAULT_CALLBACKS.load(Ordering::SeqCst),
+            1,
+            "post-commit error must never be downgraded to the pre-submit timeout path"
+        );
     }
 }

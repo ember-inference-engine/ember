@@ -1,5 +1,12 @@
 //! Cheapest per-step cover for a dense decode cohort.
 //!
+//! A captured `decodeN` graph samples every one of its `N` rows, so a cohort of
+//! `L` live lanes is served either by one wider launch with `N - L` dead rows
+//! staged and masked, or by a decomposition into exact-width launches. Which is
+//! cheaper depends on the capture, not on the row count: on the DSV41 gb202 TP4
+//! package a `decode16` at 5 live rows costs 14.71 ms of step time while the
+//! exact `4+1` decomposition costs 15.16 ms, and a `decode16` at 15 live rows is
+//! still cheaper than `8+4+2+1` (`docs/189`, `docs/187`).
 //!
 //! This module owns three things:
 //!
@@ -40,7 +47,22 @@ pub(crate) struct CoverLaunch {
 /// same graph with `width - live` dead rows. The values are the committed
 /// receipts' step/cycle p50s:
 ///
+/// * `(1,1) 6,380`, `(2,2) 7,270`, `(4,4) 8,780`, `(16,16) 17,650` — solved
+///   from the pre-#380 padded arm's measured C5/C6/C7 exact cycles (`4+1 =
+///   15.16`, `4+2 = 16.05`, `4+2+1 = 22.43`) and the C16 padded cycle
+///   (`docs/189-padded-decode-next-larger.md` §3);
+/// * `(8,8) 12,500`, `(32,32) 24,100` — the `#318` fast-gather step times
+///   (11.588 ms and 23.186 ms of device time) plus the measured 0.9 ms host
+///   tail (`docs/187-decode-step-remove-the-logits-all-gather.md` §1);
+/// * `(16,5) 14,710`, `(16,6) 15,130`, `(16,7) 15,510`, `(16,8) 15,880` — the
+///   padded `decode16` cycles at 5-8 live rows (`docs/189` §3).
 ///
+/// These are DSV41 gb202 TP4 values; another package starts on the nearest
+/// larger seed (a performance-only choice, never a correctness one) and seeds
+/// its own rows after measuring its launches (the doc's §2). hyperflare#542's
+/// ten-capacity ladder (1, 2, 4, 6, 8, 12, 16, 24, 32, 64) has no measured
+/// `decode6`/`12`/`24`/`64` row yet; [`exact_width_us`] prices them as upper
+/// bounds until a receipt adds the rows.
 ///
 /// A shape with no entry is priced at its graph's exact-width cost, which is an
 /// upper bound for a padded launch (activating dead rows is not free, but it is
@@ -116,6 +138,18 @@ fn seed_for(width: usize, live: usize) -> Option<u32> {
 
 /// The seeded price of one exact-width launch of `width` rows.
 ///
+/// A seeded width is its own exact-width entry. A width inside the table that
+/// the table does not name (`decode3`, hyperflare#542's `decode6`/`12`/`24`)
+/// is priced at the exact-width entry of the smallest larger seeded width, never
+/// at one of that graph's padded entries: a padded `decode16` at 5 live rows
+/// is not a bound for 12 live rows. A narrower capture of the same layers does
+/// no more work, so the larger exact-width row is an upper bound. A width above
+/// the widest seeded width is priced as whole launches of the widest:
+/// `decode64` is two `decode32`s. That holds while the marginal row stays
+/// cheaper than a whole `decode32` per 32 rows (753 us per row); the measured
+/// 16-to-32 slope is 403 us per row. Interpolating between two seeds could
+/// under-price an unmeasured width, and pricing a wider graph at the widest
+/// seed made a padded `decode64` look cheaper than `32+1`.
 #[inline]
 fn exact_width_us(width: usize) -> u64 {
     match width {
@@ -460,6 +494,8 @@ mod tests {
 
     #[test]
     fn the_seed_table_selects_the_expected_single_launch_per_cohort() {
+        // The ticket's expected map: one launch for every cohort size, the
+        // smallest captured width covering it.
         for (lanes, width) in [
             (1, 1),
             (2, 2),
@@ -577,6 +613,8 @@ mod tests {
         assert_eq!(costs.micros(64, 33), 48_200);
     }
 
+    /// hyperflare#542's batch capacities (`BATCH_CAPACITIES` in
+    /// `ignition/components/capacity.py`).
     const TEN_CAPACITIES: [usize; 10] = [1, 2, 4, 6, 8, 12, 16, 24, 32, 64];
 
     #[test]
@@ -637,6 +675,9 @@ mod tests {
 
     #[test]
     fn a_power_of_two_package_prices_and_covers_cohorts_up_to_32_as_before() {
+        // `1a828e72` declares decode1..decode64 in powers of two, and the
+        // multi-rank default `--max-batch 32` stops cohorts at 32 lanes. Every
+        // one of those cohorts keeps its cover and its priced step.
         const PACKAGE: [usize; 7] = [1, 2, 4, 8, 16, 32, 64];
         const STEP_US: [(usize, u64); 6] = [
             (1, 6_380),

@@ -47,7 +47,9 @@ pub(super) fn discount_factor(age: u32) -> f64 {
 
 /// Per-depth survival for a multi-lane packed round on agent text.
 ///
-pub(crate) const MULTI_LANE_AGENT_TEXT_PRIOR: [f32; super::MAX_SPECULATIVE_DRAFTS] = {
+/// The recorded yield is 87 emitted tokens over 18 packed one-lane P32 rounds
+/// (76 offered / 69 accepted / 87 emitted), 4.8333 emitted tokens at 7 drafts.
+const MULTI_LANE_AGENT_TEXT_PRIOR_INIT: [f32; super::MAX_SPECULATIVE_DRAFTS] = {
     const HEAD: [f32; 7] = [
         0.8488995, 0.72063037, 0.61174276, 0.5193081, 0.44084042, 0.3742292, 0.31768298,
     ];
@@ -65,6 +67,17 @@ pub(crate) const MULTI_LANE_AGENT_TEXT_PRIOR: [f32; super::MAX_SPECULATIVE_DRAFT
     }
     prior
 };
+
+/// A flat per-position `p` solving `1 + sum(p^k, k=1..=7) = 4.8333` is
+/// `p = 0.8488995`; each value is `p^depth` at draft depths 1..=7, extended
+/// smoothly by `0.8488995^(depth + 1)` up to `MAX_SPECULATIVE_DRAFTS`.
+/// Receipt: `david/ember#603` c35721, the main arm of `receipts/gpu-multi-lane-5`.
+///
+/// Exposed as a `static` rather than a `const` so `&MULTI_LANE_AGENT_TEXT_PRIOR`
+/// has a single canonical address across every compilation unit, guaranteeing the
+/// O(1) pointer-identity fast path in [`AcceptanceProfile::from_prior_at`].
+pub(crate) static MULTI_LANE_AGENT_TEXT_PRIOR: [f32; super::MAX_SPECULATIVE_DRAFTS] =
+    MULTI_LANE_AGENT_TEXT_PRIOR_INIT;
 
 /// One depth's acceptance mean and the weight of the evidence behind it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -108,12 +121,79 @@ impl PrefixEstimate {
 
 const INLINE_PREFIXES: usize = 7;
 
-fn cold_mean(depth: usize) -> f64 {
-    f64::from(0.5_f32.powi(depth as i32 + 1))
+/// Exact binary64 representations of `f64::from(0.5_f32.powi(depth + 1))`
+/// for the first 16 draft depths (`2^-1` through `2^-16`).
+const COLD_MEANS: [f64; 16] = [
+    0.5,
+    0.25,
+    0.125,
+    0.0625,
+    0.03125,
+    0.015625,
+    0.0078125,
+    0.00390625,
+    0.001953125,
+    0.0009765625,
+    0.00048828125,
+    0.000244140625,
+    0.0001220703125,
+    0.00006103515625,
+    0.000030517578125,
+    0.0000152587890625,
+];
+
+/// Exact binary64 widenings of [`MULTI_LANE_AGENT_TEXT_PRIOR`], enabling
+/// inline zero-allocation seeding for multi-lane cohorts without spilling a
+/// 127-depth `Vec<PrefixEstimate>` onto the heap per lane.
+const MULTI_LANE_AGENT_TEXT_MEANS: [f64; super::MAX_SPECULATIVE_DRAFTS] = {
+    let mut means = [0.0f64; super::MAX_SPECULATIVE_DRAFTS];
+    let mut depth = 0usize;
+    while depth < super::MAX_SPECULATIVE_DRAFTS {
+        means[depth] = MULTI_LANE_AGENT_TEXT_PRIOR_INIT[depth] as f64;
+        depth += 1;
+    }
+    means
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColdPrior {
+    Half,
+    MultiLaneAgentText,
 }
 
-fn cold_estimate(depth: usize, observed_at: u32) -> PrefixEstimate {
-    PrefixEstimate::new(cold_mean(depth), observed_at)
+impl ColdPrior {
+    #[inline]
+    fn mean(self, depth: usize) -> f64 {
+        match self {
+            Self::Half => half_cold_mean(depth),
+            Self::MultiLaneAgentText => MULTI_LANE_AGENT_TEXT_MEANS
+                .get(depth)
+                .copied()
+                .unwrap_or_else(|| half_cold_mean(depth)),
+        }
+    }
+
+    #[inline]
+    fn estimate(self, depth: usize, observed_at: u32) -> PrefixEstimate {
+        PrefixEstimate::new(self.mean(depth), observed_at)
+    }
+
+    #[inline]
+    fn means_slice(self) -> &'static [f64] {
+        match self {
+            Self::Half => &COLD_MEANS,
+            Self::MultiLaneAgentText => &MULTI_LANE_AGENT_TEXT_MEANS,
+        }
+    }
+}
+
+#[inline]
+fn half_cold_mean(depth: usize) -> f64 {
+    if let Some(&mean) = COLD_MEANS.get(depth) {
+        mean
+    } else {
+        f64::from(0.5_f32.powi(depth as i32 + 1))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -151,7 +231,7 @@ impl InlinePrefixes {
         self.as_slice().get(depth).copied()
     }
 
-    fn materialize_to(&mut self, needed: usize, cold_at: u32) {
+    fn materialize_to(&mut self, needed: usize, cold_at: u32, cold_prior: ColdPrior) {
         match self {
             Self::Inline { len, buf } => {
                 let cur = usize::from(*len);
@@ -160,14 +240,14 @@ impl InlinePrefixes {
                 }
                 if needed <= INLINE_PREFIXES {
                     for (depth, slot) in buf.iter_mut().enumerate().take(needed).skip(cur) {
-                        *slot = cold_estimate(depth, cold_at);
+                        *slot = cold_prior.estimate(depth, cold_at);
                     }
                     *len = needed as u8;
                 } else {
                     let mut vec = Vec::with_capacity(needed);
                     vec.extend_from_slice(&buf[..cur]);
                     for depth in cur..needed {
-                        vec.push(cold_estimate(depth, cold_at));
+                        vec.push(cold_prior.estimate(depth, cold_at));
                     }
                     *self = Self::Heap(vec);
                 }
@@ -177,7 +257,7 @@ impl InlinePrefixes {
                 if needed > cur {
                     vec.reserve(needed - cur);
                     for depth in cur..needed {
-                        vec.push(cold_estimate(depth, cold_at));
+                        vec.push(cold_prior.estimate(depth, cold_at));
                     }
                 }
             }
@@ -191,6 +271,7 @@ pub struct AcceptanceProfile {
     depths: InlinePrefixes,
     logical_len: usize,
     cold_at: u32,
+    cold_prior: ColdPrior,
     rounds: u64,
 }
 
@@ -224,6 +305,7 @@ impl AcceptanceProfile {
             depths: InlinePrefixes::empty(),
             logical_len: token_capacity.saturating_sub(1),
             cold_at: 0,
+            cold_prior: ColdPrior::Half,
             rounds: 0,
         }
     }
@@ -232,12 +314,36 @@ impl AcceptanceProfile {
     #[must_use]
     pub fn from_prior_at(prior: &[f32], generated: u32) -> Self {
         let logical_len = prior.len();
-        let mut trimmed_len = logical_len;
-        while trimmed_len > 0
-            && prior[trimmed_len - 1].to_bits() == 0.5_f32.powi(trimmed_len as i32).to_bits()
+        if logical_len == MULTI_LANE_AGENT_TEXT_PRIOR.len()
+            && std::ptr::eq(prior.as_ptr(), MULTI_LANE_AGENT_TEXT_PRIOR.as_ptr())
         {
-            trimmed_len -= 1;
+            return Self {
+                depths: InlinePrefixes::empty(),
+                logical_len,
+                cold_at: generated,
+                cold_prior: ColdPrior::MultiLaneAgentText,
+                rounds: 0,
+            };
         }
+        let (trimmed_len, cold_prior) = if logical_len > 0
+            && logical_len <= MULTI_LANE_AGENT_TEXT_PRIOR.len()
+            && prior[logical_len - 1].to_bits()
+                == MULTI_LANE_AGENT_TEXT_PRIOR[logical_len - 1].to_bits()
+        {
+            let mut len = logical_len;
+            while len > 0
+                && prior[len - 1].to_bits() == MULTI_LANE_AGENT_TEXT_PRIOR[len - 1].to_bits()
+            {
+                len -= 1;
+            }
+            (len, ColdPrior::MultiLaneAgentText)
+        } else {
+            let mut len = logical_len;
+            while len > 0 && prior[len - 1].to_bits() == 0.5_f32.powi(len as i32).to_bits() {
+                len -= 1;
+            }
+            (len, ColdPrior::Half)
+        };
         let depths = if trimmed_len <= INLINE_PREFIXES {
             let mut buf = [PrefixEstimate::new(0.0, 0); INLINE_PREFIXES];
             for (dst, &mean) in buf.iter_mut().zip(&prior[..trimmed_len]) {
@@ -259,6 +365,7 @@ impl AcceptanceProfile {
             depths,
             logical_len,
             cold_at: generated,
+            cold_prior,
             rounds: 0,
         }
     }
@@ -267,13 +374,100 @@ impl AcceptanceProfile {
         debug_assert!(depth < self.logical_len);
         self.depths
             .get(depth)
-            .unwrap_or_else(|| cold_estimate(depth, self.cold_at))
+            .unwrap_or_else(|| self.cold_prior.estimate(depth, self.cold_at))
     }
 
     /// The number of observed rounds.
     #[must_use]
     pub fn rounds(&self) -> u64 {
         self.rounds
+    }
+
+    /// Serialize the exact [`AcceptanceProfileSnapshot`] JSON without
+    /// allocating an intermediate `Vec<PrefixEstimateSnapshot>`.
+    ///
+    /// For the common `cold_at == 0` cold suffix (`0..=128`), emits a single
+    /// pre-formatted byte slice in one write.
+    pub(crate) fn write_snapshot_json<W: std::io::Write + ?Sized>(
+        &self,
+        out: &mut W,
+    ) -> std::io::Result<()> {
+        use crate::planner_ledger::json_wire::{write_u32, write_u64};
+        const COLD_TABLE_MAX: usize = 128;
+        struct ColdZeroTable {
+            bytes: Vec<u8>,
+            offsets: [usize; COLD_TABLE_MAX + 1],
+        }
+        static COLD_ZERO: std::sync::LazyLock<ColdZeroTable> = std::sync::LazyLock::new(|| {
+            let mut bytes = Vec::with_capacity(COLD_TABLE_MAX * 76);
+            let mut offsets = [0usize; COLD_TABLE_MAX + 1];
+            for (depth, slot) in offsets.iter_mut().enumerate().take(COLD_TABLE_MAX) {
+                *slot = bytes.len();
+                let est = ColdPrior::Half.estimate(depth, 0);
+                bytes.extend_from_slice(b",{\"mean_bits\":");
+                let _ = write_u64(&mut bytes, est.mean.to_bits());
+                bytes.extend_from_slice(b",\"weight_bits\":");
+                let _ = write_u64(&mut bytes, est.weight.to_bits());
+                bytes.extend_from_slice(b",\"observed_at\":0}");
+            }
+            offsets[COLD_TABLE_MAX] = bytes.len();
+            ColdZeroTable { bytes, offsets }
+        });
+
+        out.write_all(b"{\"prefixes\":[")?;
+        let slice = self.depths.as_slice();
+        let warm = slice.len().min(self.logical_len);
+        for (idx, estimate) in slice[..warm].iter().enumerate() {
+            if idx > 0 {
+                out.write_all(b",")?;
+            }
+            out.write_all(b"{\"mean_bits\":")?;
+            write_u64(out, estimate.mean.to_bits())?;
+            out.write_all(b",\"weight_bits\":")?;
+            write_u64(out, estimate.weight.to_bits())?;
+            out.write_all(b",\"observed_at\":")?;
+            write_u32(out, estimate.observed_at)?;
+            out.write_all(b"}")?;
+        }
+        if warm < self.logical_len {
+            if self.cold_at == 0 && self.cold_prior == ColdPrior::Half {
+                let table = &*COLD_ZERO;
+                let cached_end = self.logical_len.min(COLD_TABLE_MAX);
+                if warm < cached_end {
+                    let start = table.offsets[warm] + usize::from(warm == 0);
+                    let end = table.offsets[cached_end];
+                    out.write_all(&table.bytes[start..end])?;
+                }
+                for depth in cached_end.max(warm)..self.logical_len {
+                    if depth > 0 {
+                        out.write_all(b",")?;
+                    }
+                    let estimate = ColdPrior::Half.estimate(depth, 0);
+                    out.write_all(b"{\"mean_bits\":")?;
+                    write_u64(out, estimate.mean.to_bits())?;
+                    out.write_all(b",\"weight_bits\":")?;
+                    write_u64(out, estimate.weight.to_bits())?;
+                    out.write_all(b",\"observed_at\":0}")?;
+                }
+            } else {
+                for depth in warm..self.logical_len {
+                    if depth > 0 {
+                        out.write_all(b",")?;
+                    }
+                    let estimate = self.cold_prior.estimate(depth, self.cold_at);
+                    out.write_all(b"{\"mean_bits\":")?;
+                    write_u64(out, estimate.mean.to_bits())?;
+                    out.write_all(b",\"weight_bits\":")?;
+                    write_u64(out, estimate.weight.to_bits())?;
+                    out.write_all(b",\"observed_at\":")?;
+                    write_u32(out, estimate.observed_at)?;
+                    out.write_all(b"}")?;
+                }
+            }
+        }
+        out.write_all(b"],\"rounds\":")?;
+        write_u64(out, self.rounds)?;
+        out.write_all(b"}")
     }
 
     /// The exact state a planner decision read.
@@ -299,7 +493,6 @@ impl AcceptanceProfile {
     /// ([`AcceptanceProfileSnapshot`]); only the recorded bits, weights and
     /// observation positions are consumed. No token text or request identity
     /// is involved, and no decimal round-trip can move a bit.
-    #[cfg(test)]
     pub(crate) fn from_snapshot(snapshot: &AcceptanceProfileSnapshot) -> Self {
         let logical_len = snapshot.prefixes.len();
         let to_estimate = |prefix: &PrefixEstimateSnapshot| PrefixEstimate {
@@ -323,6 +516,7 @@ impl AcceptanceProfile {
             depths,
             logical_len,
             cold_at: 0,
+            cold_prior: ColdPrior::Half,
             rounds: snapshot.rounds,
         }
     }
@@ -342,6 +536,64 @@ impl AcceptanceProfile {
             *minimum = (*minimum).min(self.estimate_at(depth).mean());
             Some(*minimum)
         })
+    }
+
+    /// Fill `dst` with up to `min(dst.len(), self.logical_len)` values of the
+    /// monotone mean acceptance curve, returning the number of depths written.
+    ///
+    /// Bit-identical to `self.curve_iter().take(dst.len())` while resolving
+    /// inline-vs-heap storage once per lane and copying cold priors directly.
+    #[inline]
+    pub(crate) fn fill_curve_into(&self, dst: &mut [f64]) -> usize {
+        let count = dst.len().min(self.logical_len);
+        if count == 0 {
+            return 0;
+        }
+        let slice = self.depths.as_slice();
+        if slice.is_empty() {
+            let cold_slice = self.cold_prior.means_slice();
+            let cached = count.min(cold_slice.len());
+            dst[..cached].copy_from_slice(&cold_slice[..cached]);
+            for (offset, slot) in dst[cached..count].iter_mut().enumerate() {
+                *slot = self.cold_prior.mean(cached + offset);
+            }
+            return count;
+        }
+        let warm = slice.len().min(count);
+        let mut minimum = 1.0_f64;
+        for (slot, est) in dst[..warm].iter_mut().zip(&slice[..warm]) {
+            minimum = minimum.min(est.mean);
+            *slot = minimum;
+        }
+        for (offset, slot) in dst[warm..count].iter_mut().enumerate() {
+            minimum = minimum.min(self.cold_prior.mean(warm + offset));
+            *slot = minimum;
+        }
+        count
+    }
+
+    /// Fill `dst` with up to `min(dst.len(), self.logical_len)` raw means
+    /// (matching `self.mean_at(depth)` bit-for-bit, zero-filling past
+    /// `self.logical_len`), resolving inline-vs-heap storage once per lane.
+    #[inline]
+    pub(crate) fn fill_raw_means_into(&self, dst: &mut [f64]) {
+        let count = dst.len().min(self.logical_len);
+        let slice = self.depths.as_slice();
+        let warm = slice.len().min(count);
+        for (slot, est) in dst[..warm].iter_mut().zip(&slice[..warm]) {
+            *slot = est.mean;
+        }
+        if warm < count {
+            let cold_slice = self.cold_prior.means_slice();
+            let cold_cached = count.min(cold_slice.len());
+            if warm < cold_cached {
+                dst[warm..cold_cached].copy_from_slice(&cold_slice[warm..cold_cached]);
+            }
+            for (offset, slot) in dst[cold_cached.max(warm)..count].iter_mut().enumerate() {
+                *slot = self.cold_prior.mean(cold_cached.max(warm) + offset);
+            }
+        }
+        dst[count..].fill(0.0);
     }
 
     /// The raw mean at a zero-based `depth`, or zero when out of range.
@@ -364,10 +616,47 @@ impl AcceptanceProfile {
         if width == 0 {
             return 0.0;
         }
+        let count = (width - 1).min(self.logical_len);
+        if count == 0 {
+            return 1.0;
+        }
         let alpha = f64::from(alpha);
+        let slice = self.depths.as_slice();
+        let warm = slice.len().min(count);
+        let mut minimum = 1.0_f64;
         let mut draft_yield = 0.0;
-        for probability in self.curve_iter().take(width - 1) {
-            draft_yield += probability.powf(alpha);
+        let cold_slice = self.cold_prior.means_slice();
+        let cached_cold = count.min(cold_slice.len());
+        if alpha == 1.0 {
+            for est in &slice[..warm] {
+                minimum = minimum.min(est.mean);
+                draft_yield += minimum;
+            }
+            if warm < cached_cold {
+                for &raw in &cold_slice[warm..cached_cold] {
+                    minimum = minimum.min(raw);
+                    draft_yield += minimum;
+                }
+            }
+            for depth in cached_cold.max(warm)..count {
+                minimum = minimum.min(self.cold_prior.mean(depth));
+                draft_yield += minimum;
+            }
+        } else {
+            for est in &slice[..warm] {
+                minimum = minimum.min(est.mean);
+                draft_yield += minimum.powf(alpha);
+            }
+            if warm < cached_cold {
+                for &raw in &cold_slice[warm..cached_cold] {
+                    minimum = minimum.min(raw);
+                    draft_yield += minimum.powf(alpha);
+                }
+            }
+            for depth in cached_cold.max(warm)..count {
+                minimum = minimum.min(self.cold_prior.mean(depth));
+                draft_yield += minimum.powf(alpha);
+            }
         }
         1.0 + draft_yield
     }
@@ -387,7 +676,8 @@ impl AcceptanceProfile {
             .saturating_sub(1)
             .min(self.logical_len)
             .min(confidence.len());
-        self.depths.materialize_to(limit, self.cold_at);
+        self.depths
+            .materialize_to(limit, self.cold_at, self.cold_prior);
         let mut cumulative = 1.0_f32;
         for (estimate, &marginal) in self
             .depths
@@ -423,7 +713,8 @@ impl AcceptanceProfile {
         let accepted = accepted.min(offered);
         let observed = if rejected { offered } else { accepted };
         let observed = observed.min(self.logical_len);
-        self.depths.materialize_to(observed, self.cold_at);
+        self.depths
+            .materialize_to(observed, self.cold_at, self.cold_prior);
         for (index, estimate) in self
             .depths
             .as_mut_slice()
@@ -594,6 +885,303 @@ mod tests {
                     "capacity {capacity} depth {depth}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn fill_curve_into_matches_curve_iter_bits_for_cold_warm_and_wide_profiles() {
+        let mut partial = AcceptanceProfile::new(24);
+        partial.observe_round(4, 2, true, 10, None);
+        let mut full = AcceptanceProfile::from_prior_at(&[0.9, 0.95, 0.4, 0.6, 0.2, 0.1, 0.05], 5);
+        full.observe_confidence(&[0.8, 0.7, 0.9, 0.5, 0.4, 0.3, 0.2], 8, 20);
+        let mut wide = AcceptanceProfile::new(140);
+        wide.observe_round(18, 9, true, 30, None);
+        let profiles = [
+            AcceptanceProfile::new(1),
+            AcceptanceProfile::new(8),
+            AcceptanceProfile::new(32),
+            partial,
+            full,
+            wide,
+        ];
+        for profile in &profiles {
+            let expected: Vec<u64> = profile.curve_iter().map(f64::to_bits).collect();
+            for dst_len in [0usize, 1, 3, 7, 16, 24, 40, 150] {
+                let mut buf = vec![f64::NAN; dst_len];
+                let written = profile.fill_curve_into(&mut buf);
+                assert_eq!(written, dst_len.min(expected.len()));
+                let got: Vec<u64> = buf[..written].iter().map(|&v| v.to_bits()).collect();
+                assert_eq!(got, expected[..written], "dst_len={dst_len}");
+            }
+        }
+    }
+
+    #[test]
+    fn expected_tokens_and_raw_means_match_reference_bits() {
+        let mut partial = AcceptanceProfile::new(24);
+        partial.observe_round(4, 2, true, 10, None);
+        let mut full = AcceptanceProfile::from_prior_at(&[0.9, 0.95, 0.4, 0.6, 0.2, 0.1, 0.05], 5);
+        full.observe_confidence(&[0.8, 0.7, 0.9, 0.5, 0.4, 0.3, 0.2], 8, 20);
+        let mut wide = AcceptanceProfile::new(140);
+        wide.observe_round(18, 9, true, 30, None);
+        let profiles = [
+            AcceptanceProfile::new(1),
+            AcceptanceProfile::new(8),
+            AcceptanceProfile::new(128),
+            partial,
+            full,
+            wide,
+        ];
+        for profile in &profiles {
+            for alpha in [0.0f32, 0.6, 1.0, 1.3] {
+                for width in [0usize, 1, 2, 5, 8, 16, 40, 150] {
+                    let expected = if width == 0 {
+                        0.0
+                    } else {
+                        let a = f64::from(alpha);
+                        let mut sum = 0.0;
+                        for p in profile.curve_iter().take(width - 1) {
+                            sum += p.powf(a);
+                        }
+                        1.0 + sum
+                    };
+                    assert_eq!(
+                        profile.expected_tokens(width, alpha).to_bits(),
+                        expected.to_bits(),
+                        "width={width} alpha={alpha}"
+                    );
+                }
+            }
+            for dst_len in [0usize, 1, 7, 16, 40, 150] {
+                let mut raw = vec![f64::NAN; dst_len];
+                profile.fill_raw_means_into(&mut raw);
+                for (depth, &got) in raw.iter().enumerate() {
+                    assert_eq!(
+                        got.to_bits(),
+                        profile.mean_at(depth).to_bits(),
+                        "dst_len={dst_len} depth={depth}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn write_snapshot_json_matches_serde_byte_for_byte() {
+        let mut warm_inline = AcceptanceProfile::new(128);
+        warm_inline.observe_round(7, 4, true, 16, None);
+        warm_inline.observe_confidence(&[0.9f32; 7], 8, 32);
+
+        let mut cold_nonzero = AcceptanceProfile::from_prior_at(&[0.85, 0.72, 0.61], 19);
+        cold_nonzero.observe_round(2, 1, true, 25, None);
+
+        let mut warm_heap = AcceptanceProfile::new(145);
+        warm_heap.observe_round(12, 6, true, 40, None);
+
+        let cases = [
+            AcceptanceProfile::new(1),
+            AcceptanceProfile::new(2),
+            AcceptanceProfile::new(8),
+            AcceptanceProfile::new(128),
+            AcceptanceProfile::new(140),
+            warm_inline,
+            cold_nonzero,
+            warm_heap,
+        ];
+        for (idx, profile) in cases.iter().enumerate() {
+            let expected = serde_json::to_vec(&profile.snapshot()).unwrap();
+            let mut got = Vec::new();
+            profile.write_snapshot_json(&mut got).unwrap();
+            assert_eq!(got, expected, "profile case {idx}");
+        }
+    }
+
+    #[test]
+    fn multi_lane_agent_text_prior_stays_inline_and_matches_heap_reference_bit_for_bit() {
+        // Strictly monotone decreasing in (0, 1) so empty-slice `fill_curve_into`
+        // can copy `MULTI_LANE_AGENT_TEXT_MEANS` directly.
+        for depth in 0..MULTI_LANE_AGENT_TEXT_MEANS.len() {
+            assert!(
+                MULTI_LANE_AGENT_TEXT_MEANS[depth] < 1.0
+                    && MULTI_LANE_AGENT_TEXT_MEANS[depth] >= 0.0,
+                "depth {depth} out of [0, 1)"
+            );
+            if depth > 0 {
+                assert!(
+                    MULTI_LANE_AGENT_TEXT_MEANS[depth] <= MULTI_LANE_AGENT_TEXT_MEANS[depth - 1],
+                    "non-monotone at depth {depth}"
+                );
+            }
+        }
+
+        // Reference heap-materialized profile matching legacy `from_prior_at`.
+        let make_reference = |prior: &[f32], generated: u32| AcceptanceProfile {
+            depths: InlinePrefixes::Heap(
+                prior
+                    .iter()
+                    .map(|&m| PrefixEstimate::new(f64::from(m), generated))
+                    .collect(),
+            ),
+            logical_len: prior.len(),
+            cold_at: generated,
+            cold_prior: ColdPrior::Half,
+            rounds: 0,
+        };
+
+        for generated in [0u32, 17, 1024] {
+            let mut inline =
+                AcceptanceProfile::from_prior_at(&MULTI_LANE_AGENT_TEXT_PRIOR, generated);
+            assert!(matches!(
+                inline.depths,
+                InlinePrefixes::Inline { len: 0, .. }
+            ));
+            assert_eq!(inline.cold_prior, ColdPrior::MultiLaneAgentText);
+
+            // Cloned slice with the same bytes also stays inline (`len == 0`).
+            let copied_vec = MULTI_LANE_AGENT_TEXT_PRIOR.to_vec();
+            let from_copy = AcceptanceProfile::from_prior_at(&copied_vec, generated);
+            assert!(matches!(
+                from_copy.depths,
+                InlinePrefixes::Inline { len: 0, .. }
+            ));
+            assert_eq!(from_copy, inline);
+
+            let mut reference = make_reference(&MULTI_LANE_AGENT_TEXT_PRIOR, generated);
+            assert_eq!(inline, reference);
+
+            // Verify curve, fill_curve_into, fill_raw_means_into, expected_tokens, and JSON snapshot.
+            let check_parity = |a: &AcceptanceProfile, b: &AcceptanceProfile, label: &str| {
+                assert_eq!(a, b, "{label}: PartialEq");
+                assert_eq!(a.snapshot(), b.snapshot(), "{label}: snapshot");
+                let mut json_a = Vec::new();
+                let mut json_b = Vec::new();
+                a.write_snapshot_json(&mut json_a).unwrap();
+                b.write_snapshot_json(&mut json_b).unwrap();
+                assert_eq!(json_a, json_b, "{label}: write_snapshot_json");
+                assert_eq!(
+                    json_a,
+                    serde_json::to_vec(&b.snapshot()).unwrap(),
+                    "{label}: serde parity"
+                );
+                for dst_len in [0usize, 1, 7, 16, 64, 127, 140] {
+                    let mut ca = vec![f64::NAN; dst_len];
+                    let mut cb = vec![f64::NAN; dst_len];
+                    assert_eq!(a.fill_curve_into(&mut ca), b.fill_curve_into(&mut cb));
+                    assert_eq!(
+                        ca.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        cb.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "{label}: fill_curve_into dst_len={dst_len}"
+                    );
+                    let mut ra = vec![f64::NAN; dst_len];
+                    let mut rb = vec![f64::NAN; dst_len];
+                    a.fill_raw_means_into(&mut ra);
+                    b.fill_raw_means_into(&mut rb);
+                    assert_eq!(
+                        ra.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        rb.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "{label}: fill_raw_means_into dst_len={dst_len}"
+                    );
+                }
+                for alpha in [0.6f32, 1.0, 1.25] {
+                    for width in [0usize, 1, 2, 8, 16, 64, 128] {
+                        assert_eq!(
+                            a.expected_tokens(width, alpha).to_bits(),
+                            b.expected_tokens(width, alpha).to_bits(),
+                            "{label}: expected_tokens width={width} alpha={alpha}"
+                        );
+                    }
+                }
+            };
+
+            check_parity(&inline, &reference, "cold_agent_prior");
+
+            // Narrow observations (<= 7 drafts) must stay 100% inline and match bit-for-bit.
+            inline.observe_confidence(
+                &[0.92, 0.88, 0.81, 0.77, 0.70, 0.65, 0.60],
+                8,
+                generated + 4,
+            );
+            reference.observe_confidence(
+                &[0.92, 0.88, 0.81, 0.77, 0.70, 0.65, 0.60],
+                8,
+                generated + 4,
+            );
+            assert!(matches!(
+                inline.depths,
+                InlinePrefixes::Inline { len: 7, .. }
+            ));
+            check_parity(&inline, &reference, "warm_inline_agent_prior");
+
+            // Population prior mutated on depths 0..7 also stays inline!
+            let mut pop_prior = MULTI_LANE_AGENT_TEXT_PRIOR.to_vec();
+            AcceptanceProfile::observe_population(&mut pop_prior, &[0.95, 0.9, 0.85, 0.8], 5);
+            let from_pop = AcceptanceProfile::from_prior_at(&pop_prior, generated + 8);
+            let ref_pop = make_reference(&pop_prior, generated + 8);
+            assert!(matches!(
+                from_pop.depths,
+                InlinePrefixes::Inline { len, .. } if len <= INLINE_PREFIXES as u8
+            ));
+            check_parity(&from_pop, &ref_pop, "population_mutated_agent_prior");
+
+            // Wide observation (> 7 drafts) spills cleanly while keeping agent cold priors.
+            inline.observe_round(15, 9, true, generated + 12, None);
+            reference.observe_round(15, 9, true, generated + 12, None);
+            assert!(matches!(inline.depths, InlinePrefixes::Heap(_)));
+            check_parity(&inline, &reference, "wide_spilled_agent_prior");
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU release microbenchmark: run with --release -- --ignored --nocapture"]
+    fn bench_agent_prior_inline_vs_legacy_heap_c128_to_c1024() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for batch in [128usize, 512, 1024] {
+            let iters = if batch >= 1024 { 200 } else { 500 };
+
+            let t0 = Instant::now();
+            for iter in 0..iters {
+                let mut profiles = Vec::with_capacity(batch);
+                for lane in 0..batch {
+                    let generated = (iter + lane) as u32;
+                    let p = AcceptanceProfile {
+                        depths: InlinePrefixes::Heap(
+                            MULTI_LANE_AGENT_TEXT_PRIOR
+                                .iter()
+                                .map(|&m| PrefixEstimate::new(f64::from(m), generated))
+                                .collect(),
+                        ),
+                        logical_len: MULTI_LANE_AGENT_TEXT_PRIOR.len(),
+                        cold_at: generated,
+                        cold_prior: ColdPrior::Half,
+                        rounds: 0,
+                    };
+                    profiles.push(p.clone());
+                }
+                black_box(&profiles);
+            }
+            let legacy_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t1 = Instant::now();
+            for iter in 0..iters {
+                let mut profiles = Vec::with_capacity(batch);
+                for lane in 0..batch {
+                    let generated = (iter + lane) as u32;
+                    let p = AcceptanceProfile::from_prior_at(
+                        black_box(&MULTI_LANE_AGENT_TEXT_PRIOR),
+                        generated,
+                    );
+                    profiles.push(p.clone());
+                }
+                black_box(&profiles);
+            }
+            let inline_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            eprintln!(
+                "[bench_agent_prior_inline] C={batch:>4}: legacy_heap={legacy_us:>7.2} us/wave | inline={inline_us:>7.2} us/wave | speedup={:.2}x",
+                legacy_us / inline_us.max(1e-9)
+            );
         }
     }
 }

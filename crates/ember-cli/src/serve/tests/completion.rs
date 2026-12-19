@@ -1,3 +1,4 @@
+//! The `completion` serve tests; moved out of `serve.rs` unchanged (wave 3).
 use super::protocol::dsv41_package_sampling_with_temperature_range;
 use super::*;
 mod group;
@@ -460,9 +461,10 @@ pub(crate) fn completion_test_lane(
     };
     Live {
         sink: LaneSink::new(conn).at_slot(0),
-        req: plan.prompts[prompt_index].body.clone(),
+        lane_uid: crate::dual_mode::live::next_live_lane_uid(),
+        req: plan.prompts[prompt_index].body.clone().into(),
         reply: LaneReply::Chat,
-        ids: vec![1],
+        ids: vec![1].into(),
         budget: 8,
         eos: EosPolicy::default(),
         holdback: TokenHoldback::default(),
@@ -477,6 +479,7 @@ pub(crate) fn completion_test_lane(
         tool: false,
         native: None,
         reasoning_expected: false,
+        cache_salt: None,
 
         logprob_answer_started: true,
         streaming,
@@ -485,7 +488,16 @@ pub(crate) fn completion_test_lane(
         gone: false,
         cache_boundary: 0,
         session_boundary: 0,
+        own_session_boundary: 0,
+        replay_anchor: 0,
+        structural_shared_boundary: 0,
+        dual_checkpoint: None,
+        probed_trailing_anchor: None,
+        suppressed_trailing_anchor: None,
         exact_end_ok: false,
+        cold_reply_head: false,
+        cold_shared_head: false,
+        shared_head_pioneer: None,
         resume: wire_resume(0),
         prefix_ticket: None,
         hit_refused: false,
@@ -493,6 +505,9 @@ pub(crate) fn completion_test_lane(
         pages: Vec::new(),
         pool_lease: None,
         prefix_tag: 0,
+        published_prefix_pages: 0,
+        early_prefix_attempted: false,
+        early_prefix_slot: None,
         slot: 0,
         state_slot: 1,
         pending: -1,
@@ -507,6 +522,7 @@ pub(crate) fn completion_test_lane(
         reasoning_sent: 0,
         stream_keepalive: std::time::Duration::ZERO,
         include_usage,
+        include_timings: false,
         continuous_usage_stats: false,
         stream_usage_sent: 0,
         completion: Some(CompletionLane {
@@ -518,6 +534,7 @@ pub(crate) fn completion_test_lane(
             store_prefix: false,
             echo_sent: false,
         }),
+        chat_group: None,
         generated,
         prefill: None,
         per_request: RequestTiming::default(),
@@ -529,9 +546,15 @@ pub(crate) fn completion_test_lane(
         host_origin: None,
         prefill_cohort: 1,
         failure: None,
+        failure_bundle: None,
         active: None,
         lanes_at_admission: 0,
         session: None,
+        images: Vec::new(),
+        media: crate::modality::MediaSpans::default(),
+        had_images: false,
+        vision_feature_lease: None,
+        sharded_kv_active: false,
     }
 }
 
@@ -610,7 +633,7 @@ impl CompletionLaneOps for FakeCompletionOps {
             false,
             0,
         );
-        lane.ids = input.ids;
+        lane.ids = input.ids.into();
         lane.budget = input.budget.max(1) as u32;
         lane.slot = slot as i64;
         lane.state_slot = 1 + slot as i64;
@@ -861,6 +884,7 @@ impl CompletionLaneHost for RealCompletionOps {
         _streaming: bool,
         _reasoning_expected: bool,
         page_base: i64,
+        _cache_salt: Option<crate::prefix_cache::CacheSalt>,
     ) -> Result<PrefixAdmission, PrefixNoRow> {
         let (snapshot_slot, removed) = {
             let mut released = Vec::new();
@@ -920,7 +944,7 @@ impl CompletionLaneHost for RealCompletionOps {
                 page_tokens: self.page_tokens,
                 snapshot_row_lo: self.snapshot_row_lo,
                 snapshot_pages: &self.snapshot_pages,
-                max_batch: self.max_batch,
+                scratch_width: Some(self.max_batch),
                 cached: &mut self.cached,
                 reserved_snapshots: &mut self.reserved,
                 released: &mut released,
@@ -1225,6 +1249,7 @@ pub(crate) fn completion_test_inputs(plan: &CompletionPlan) -> Vec<CompletionInp
             reasoning_expected: false,
             session_boundary: 0,
             test: TestControls::default(),
+            cache_salt: None,
         })
         .collect()
 }
@@ -1285,6 +1310,7 @@ fn the_first_health_200_on_a_warming_boot_says_warming() {
     let (jobs, _work) = std::sync::mpsc::sync_channel::<Job>(1);
     static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let config = front::FrontConfig {
+        world: None,
         limit: std::sync::Arc::new(crate::accept::Limit::bounded(4).expect("limit")),
         read_timeout: std::time::Duration::from_secs(5),
         pending_limit: 4,
@@ -1298,6 +1324,8 @@ fn the_first_health_200_on_a_warming_boot_says_warming() {
         self_test: None,
         lane_witness: Default::default(),
         drain: &crate::serve::drain::GLOBAL,
+        dp_ep_pre_prep: None,
+        discovery: None,
     };
     // The production boot installs the plan when it opens the row sources,
     // before the front exists; this child installs it at the same point in its

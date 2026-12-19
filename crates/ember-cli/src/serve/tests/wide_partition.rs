@@ -1,10 +1,32 @@
+//! #998 FLEET FAULT — wide partition: a boundary whose live set names a lane
+//! that already finished must still plan, at every width and transition.
+//!
+//! The official gb202 package `a60e3d8728bf` ships the hf555 ladder (packed
+//! batches 1, 2, 4, 6, 8, 12, 16, 24, 32), so a mask-limit boot carries a wide
+//! decision for every cohort of 1..=32 lanes. A continuous boundary adopts a
+//! joiner whose prefill already produced its last token (`max_tokens` 1, or a
+//! first token that stops) straight into the live set; it is answered only
+//! after the plan. No leader decision can cover a finished lane, so a steady
+//! masked boundary failed `WideState { rank: 0 }` and the world aborted
+//! (`launch plan step 188: wide partition disagrees with rank 0's live rows`).
+//!
+//! The sweep runs four ranks through the real report path for 1..=32 decoding
+//! lanes and every grow/shrink-by-one transition the boundary can see: a
+//! fresh joiner, an adopted joiner that finished on its length or on a stop,
+//! in a fresh or a reused slot, a cancellation one rank or every rank
+//! observed, a lane one rank lost, and a finished joiner beside a
+//! cancellation. Each boundary must plan, and so must the fallback board the
+//! boundary asks for once the post-plan sweep removed its retired and
+//! finished lanes.
 use super::protocol::status_line;
 use super::*;
 use crate::mtp_serve::{RoundKind, SpecSampler, VerificationPolicy};
 
 const RANKS: usize = 4;
 
-const PACKED_RUNGS: [(usize, &[usize]); 9] = [
+/// The hf555 packed rungs (`batch`, prompt-token rungs) the package declares
+/// beside one `speculative{batch}x1` graph per batch.
+const HF555_RUNGS: [(usize, &[usize]); 9] = [
     (1, &[2, 3, 4, 6, 8]),
     (2, &[3, 4, 5, 7, 11, 16]),
     (4, &[5, 6, 8, 10, 13, 20, 25, 32]),
@@ -18,8 +40,8 @@ const PACKED_RUNGS: [(usize, &[usize]); 9] = [
 
 const EOS: u32 = 248044;
 
-fn packed_names() -> Vec<String> {
-    PACKED_RUNGS
+fn hf555_names() -> Vec<String> {
+    HF555_RUNGS
         .iter()
         .flat_map(|&(batch, rungs)| {
             std::iter::once(format!("speculative{batch}x1")).chain(
@@ -31,8 +53,11 @@ fn packed_names() -> Vec<String> {
         .collect()
 }
 
-fn packed_rank(rank: usize, vocabulary_parallel: bool, mask_limit: usize) -> Serving {
-    let names = packed_names();
+/// One rank of an hf555 boot. With the vocabulary-parallel verifier the boot
+/// masks every cohort the ladder covers (32); without it, the default cohort
+/// mask limit (4), the range main exposed before the wide ladder.
+fn hf555_rank(rank: usize, vocabulary_parallel: bool, mask_limit: usize) -> Serving {
+    let names = hf555_names();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let catalog =
         crate::mtp_serve::packed_device_catalog(&refs).with_sampler(if vocabulary_parallel {
@@ -105,7 +130,7 @@ fn live(socket: &TcpStream, slot: i64, kind: Lane) -> Live {
     live.sink.set_slot(slot);
     live.slot = slot;
     live.resume.generation = 100 + slot;
-    live.ids = vec![1; 16];
+    live.ids = vec![1; 16].into();
     live.budget = budget as u32;
     live.out = host.lane.text.clone();
     live.pending = host.lane.pending.map(i64::from).unwrap_or(-1);
@@ -229,7 +254,7 @@ fn sweep(vocabulary_parallel: bool, mask_limit: usize) -> Vec<String> {
     let (server, _client) = pair();
     for timing in ["cold", "packed-fast", "x1-fast"] {
         let mut ranks: Vec<Serving> = (0..RANKS)
-            .map(|rank| packed_rank(rank, vocabulary_parallel, mask_limit))
+            .map(|rank| hf555_rank(rank, vocabulary_parallel, mask_limit))
             .collect();
         match timing {
             "packed-fast" => measure_all(&mut ranks[0], 1_000, 100_000),

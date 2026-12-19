@@ -1,0 +1,7 @@
+<|im_start|>user
+Hello there!<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

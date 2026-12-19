@@ -3,7 +3,7 @@
 //! This is the composition layer over four already-merged contracts:
 //!
 //! * [`crate::rank::schedule`] derives one schedule per rank (reserve,
-//!   allocate/map, view from a validated per-rank section table;
+//!   allocate/map, view) from a validated per-rank section table;
 //! * [`crate::rank::transport`] establishes one pairwise [`RankLinks`] per rank;
 //! * [`crate::rank::tensor_transport`] moves one bounded tensor frame over an
 //!   established [`crate::rank::transport::PeerLink`];

@@ -19,8 +19,10 @@
 // A warp owns exactly one column, so no lane of an active warp is masked out
 // by the row/column guard below and the full-mask shuffles stay well defined.
 //
-// dsv41_fp8_gemv_ref_host uses the same scalar arithmetic and reduction tree
-// in plain host code.
+// The file also defines dsv41_fp8_gemv_ref_host: the same scalar arithmetic and
+// the same tree-reduction shape in plain host code, so the CPU numeric checker
+// (dsv41_fp8_gemv_check.cu) shares this translation unit's arithmetic instead
+// of re-deriving it.
 #ifndef DSV41_FP8_GEMV_CU
 #define DSV41_FP8_GEMV_CU
 

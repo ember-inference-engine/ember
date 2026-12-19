@@ -19,13 +19,17 @@ use crate::mtp_width::{WidthChoice, WidthController, WIDTH_COST_CALIBRATION_SAMP
 mod cohort_defaults;
 pub(crate) mod crowded;
 mod depth_history;
+pub(crate) mod dp_ep_split_depth;
 mod lane;
 mod one_lane;
 mod planner;
 mod policy;
+pub(crate) mod sa_tail;
 mod select;
 mod spec;
 pub(crate) mod split_depth;
+
+pub(crate) use self::dp_ep_split_depth::DpEpSplitMidpointState;
 
 #[rustfmt::skip]
 #[cfg(test)]
@@ -65,4 +69,4 @@ pub(crate) use self::select::{
 pub(crate) use self::spec::*;
 
 #[cfg(test)]
-pub(crate) use tests::{packed_catalog, packed_device_catalog};
+pub(crate) use tests::packed_device_catalog;

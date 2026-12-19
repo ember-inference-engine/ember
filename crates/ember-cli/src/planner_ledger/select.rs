@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::Cell;
 
+use crate::mtp_cohort::LaneMask;
 use crate::mtp_serve::{
     RoundCosts, RoundCostsSnapshot, RoundPlan, SelectionCatalog, ServingLane, ServingLaneSnapshot,
     VerificationPolicy,
@@ -59,7 +60,6 @@ impl MtpPolicySnapshot {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn to_policy(self) -> VerificationPolicy {
         VerificationPolicy {
             draft_tokens: self.draft_tokens,
@@ -149,7 +149,7 @@ pub(crate) struct MtpDecisionInput {
 pub(crate) struct MtpSelectedGroup {
     pub(crate) kind: String,
     pub(crate) graph: Option<String>,
-    pub(crate) mask: u64,
+    pub(crate) mask: LaneMask,
     pub(crate) lengths: Vec<usize>,
     pub(crate) submitted: Vec<usize>,
     pub(crate) total_rows: usize,
@@ -162,7 +162,7 @@ pub(crate) struct MtpSelectedGroup {
 pub(crate) struct MtpSelectedPlan {
     pub(crate) kind: String,
     pub(crate) graph: Option<String>,
-    pub(crate) mask: u64,
+    pub(crate) mask: LaneMask,
     pub(crate) lengths: Vec<usize>,
     pub(crate) submitted: Vec<usize>,
     pub(crate) total_rows: usize,
@@ -352,6 +352,16 @@ pub(crate) fn emit_select(select: &MtpSelect, role: &str) {
     remember(select, role);
 }
 
+/// Pack lane positions (`0..512`) into a [`LaneMask`].
+#[inline]
+pub(crate) fn lane_mask_from_positions(positions: &[usize]) -> LaneMask {
+    let mut mask = LaneMask::EMPTY;
+    for &position in positions {
+        mask.set(position);
+    }
+    mask
+}
+
 /// Convert a selected `RoundPlan` into the ledger's plan shape.
 pub(crate) fn selected_plan(
     plan: &RoundPlan,
@@ -365,10 +375,7 @@ pub(crate) fn selected_plan(
             _ => "packed".to_string(),
         },
         graph: Some(plan.named.name.clone()),
-        mask: plan
-            .submitted
-            .iter()
-            .fold(0u64, |mask, &index| mask | (1u64 << index.min(63))),
+        mask: lane_mask_from_positions(&plan.submitted),
         lengths: plan
             .lengths
             .iter()
@@ -529,6 +536,186 @@ pub(crate) fn build_input(
     }
 }
 
+/// Stream the exact [`MtpDecisionInput`] JSON directly into `out` without
+/// cloning catalogue graph names, building `Vec<PrefixEstimateSnapshot>`, or
+/// allocating a `BTreeMap<String, ShapeCostSnapshot>`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_input_json<W: std::io::Write + ?Sized>(
+    out: &mut W,
+    decision_id: u64,
+    catalog: &SelectionCatalog,
+    lanes: &[ServingLane],
+    policy: &VerificationPolicy,
+    costs: Option<&RoundCosts>,
+    prior_pin: Option<usize>,
+    now: std::time::Instant,
+    route: &PlanRouteFacts<'_>,
+) -> std::io::Result<()> {
+    use super::json_wire::{
+        write_bool, write_i64, write_json_str, write_opt_u32, write_opt_u64, write_opt_usize,
+        write_u32, write_u64, write_usize,
+    };
+    let ctx = context();
+    let live = route
+        .live
+        .unwrap_or_else(|| lanes.iter().filter(|lane| !lane.lane.is_finished()).count());
+    let max_batch = catalog
+        .graphs
+        .iter()
+        .map(|graph| graph.graph.batch)
+        .max()
+        .unwrap_or(0);
+    let max_drafts = catalog
+        .graphs
+        .iter()
+        .map(|graph| graph.graph.drafts)
+        .max()
+        .unwrap_or(0);
+
+    out.write_all(b"{\"decision_id\":")?;
+    write_u64(out, decision_id)?;
+    out.write_all(b",\"rank\":")?;
+    write_u32(out, ctx.rank)?;
+    out.write_all(b",\"step\":")?;
+    write_i64(out, ctx.step)?;
+    out.write_all(b",\"world_round\":")?;
+    write_i64(out, ctx.world_round)?;
+    out.write_all(b",\"attempt\":")?;
+    write_u64(out, ctx.attempt)?;
+    out.write_all(b",\"site\":")?;
+    write_json_str(out, route.site)?;
+    out.write_all(b",\"route\":{\"branch\":")?;
+    write_json_str(out, route.branch)?;
+    out.write_all(b",\"live\":")?;
+    write_usize(out, live)?;
+    out.write_all(b",\"mask_limit\":")?;
+    write_usize(out, route.mask_limit)?;
+    out.write_all(b",\"wide_floor\":")?;
+    write_usize(out, route.wide_floor)?;
+    out.write_all(b",\"c4\":")?;
+    write_bool(out, route.c4)?;
+    out.write_all(b",\"wide\":")?;
+    write_bool(out, route.wide)?;
+    out.write_all(b",\"deterministic\":")?;
+    write_bool(out, route.deterministic)?;
+    out.write_all(b",\"dense_decode\":")?;
+    write_bool(out, route.dense_decode)?;
+    out.write_all(b",\"no_sidecar\":")?;
+    write_bool(out, route.no_sidecar)?;
+    out.write_all(b",\"sidecar\":[")?;
+    for (idx, &has) in route.sidecar.iter().enumerate() {
+        if idx > 0 {
+            out.write_all(b",")?;
+        }
+        write_bool(out, has)?;
+    }
+    out.write_all(b"],\"pinned\":[")?;
+    for (idx, &pos) in route.pinned.iter().enumerate() {
+        if idx > 0 {
+            out.write_all(b",")?;
+        }
+        write_u32(out, pos)?;
+    }
+    out.write_all(b"],\"prior_pin\":")?;
+    write_opt_u32(
+        out,
+        prior_pin.map(|pin| u32::try_from(pin).unwrap_or(u32::MAX)),
+    )?;
+    out.write_all(b",\"calibration\":")?;
+    write_opt_u32(
+        out,
+        costs.and_then(|costs| costs.calibrated_one_lane().map(u32::from)),
+    )?;
+    out.write_all(b"},\"policy\":{\"draft_tokens\":")?;
+    write_usize(out, policy.draft_tokens)?;
+    out.write_all(b",\"adaptive\":")?;
+    write_bool(out, policy.adaptive)?;
+    out.write_all(b",\"max_verification_tokens\":")?;
+    write_usize(out, policy.max_verification_tokens)?;
+    out.write_all(b",\"alpha_bits\":")?;
+    write_u64(out, u64::from(policy.alpha.to_bits()))?;
+    out.write_all(b"},\"catalog\":{\"host_staged_engram\":")?;
+    write_bool(out, catalog.host_staged_engram)?;
+    out.write_all(b",\"max_batch\":")?;
+    write_usize(out, max_batch)?;
+    out.write_all(b",\"max_drafts\":")?;
+    write_usize(out, max_drafts)?;
+    out.write_all(b",\"graphs\":[")?;
+    for (idx, graph) in catalog.graphs.iter().enumerate() {
+        if idx > 0 {
+            out.write_all(b",")?;
+        }
+        out.write_all(b"{\"name\":")?;
+        write_json_str(out, &graph.name)?;
+        out.write_all(b",\"batch\":")?;
+        write_usize(out, graph.graph.batch)?;
+        out.write_all(b",\"width\":")?;
+        write_usize(out, graph.graph.width)?;
+        out.write_all(b",\"packed\":")?;
+        write_usize(out, graph.graph.packed)?;
+        out.write_all(b",\"drafts\":")?;
+        write_usize(out, graph.graph.drafts)?;
+        out.write_all(b",\"device_prefix\":")?;
+        write_bool(out, graph.device_prefix)?;
+        out.write_all(b",\"draft_bindings\":")?;
+        write_bool(out, graph.draft_bindings)?;
+        out.write_all(b",\"state_rows_per_request\":")?;
+        write_u64(out, graph.state_rows_per_request)?;
+        out.write_all(b",\"draft_cursor_lag\":")?;
+        write_opt_u64(out, graph.draft_cursor_lag)?;
+        out.write_all(b"}")?;
+    }
+    out.write_all(b"]},\"lanes\":[")?;
+    for (idx, lane) in lanes.iter().enumerate() {
+        if idx > 0 {
+            out.write_all(b",")?;
+        }
+        ServingLaneSnapshot::write_json(lane, out)?;
+    }
+    out.write_all(b"],\"costs\":")?;
+    match costs {
+        Some(costs) => costs.write_snapshot_json_at(now, out)?,
+        None => out.write_all(b"null")?,
+    }
+    out.write_all(b",\"dense\":{\"lane\":")?;
+    write_usize(out, route.dense.lane)?;
+    out.write_all(b",\"us\":")?;
+    write_opt_u64(out, route.dense.us)?;
+    out.write_all(b",\"window\":")?;
+    match route.dense.window {
+        Some(w) => {
+            out.write_all(b"{\"samples\":")?;
+            write_usize(out, w.samples)?;
+            out.write_all(b",\"micros\":")?;
+            write_u64(out, w.micros)?;
+            out.write_all(b",\"tokens\":")?;
+            write_u64(out, w.tokens)?;
+            out.write_all(b"}")?;
+        }
+        None => out.write_all(b"null")?,
+    }
+    out.write_all(b",\"measured_rate_bits\":")?;
+    write_opt_u64(out, route.dense.measured_rate_bits)?;
+    out.write_all(b",\"rate_bits\":")?;
+    write_opt_u64(out, route.dense.rate_bits)?;
+    out.write_all(b",\"trace\":")?;
+    write_bool(out, route.dense.trace)?;
+    out.write_all(b"},\"prior\":{\"prior_packed\":")?;
+    write_usize(out, catalog.prior_packed)?;
+    out.write_all(b",\"prior_override\":")?;
+    write_opt_usize(out, prior_pin)?;
+    out.write_all(b",\"forecast_prior_bits\":[")?;
+    for (idx, &value) in route.forecast_prior.iter().enumerate() {
+        if idx > 0 {
+            out.write_all(b",")?;
+        }
+        write_u64(out, u64::from(value.to_bits()))?;
+    }
+    out.write_all(b"],\"calibrated_one_lane_graph\":")?;
+    write_json_str(out, ember_core::payload2::ONE_LANE_CALIBRATED_GRAPH)?;
+    out.write_all(b"},\"pricing\":null}")
+}
+
 /// Run one plan-level choice under the ledger: the input event is written
 /// before the selector runs, candidates are attributed to it, and the plan
 /// carries its id.
@@ -542,22 +729,25 @@ pub(crate) fn plan_traced(
     route: &PlanRouteFacts<'_>,
 ) -> Result<(RoundPlan, f64, Option<u64>)> {
     let trace = SelectTrace::next(context());
-    let input = build_input(
-        trace.decision_id,
-        catalog,
-        lanes,
-        policy,
-        costs,
-        prior_pin,
-        now,
-        route,
-    );
-    emit_input(&input);
+    crate::planner_ledger::event_raw("mtp_input", |out| {
+        write_input_json(
+            out,
+            trace.decision_id,
+            catalog,
+            lanes,
+            policy,
+            costs,
+            prior_pin,
+            now,
+            route,
+        )
+    });
     let traced = SelectionCatalog {
         graphs: catalog.graphs,
         host_staged_engram: catalog.host_staged_engram,
         prior_packed: catalog.prior_packed,
         decision_id: Some(trace.decision_id),
+        sa_extension_depth: catalog.sa_extension_depth,
     };
     let (plan, value, duration) = match traced.select(lanes, policy, costs, prior_pin, now) {
         Ok(selected) => selected,

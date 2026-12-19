@@ -1,5 +1,5 @@
 //! The capped cohort-mask default: one to four live lanes mask, five and
-//! above take main's exact dense control.
+//! above take main's exact dense control (david/ember#603, MULTI-LANE 12).
 use super::*;
 use crate::mtp_cohort::DEFAULT_COHORT_MASK_LIMIT;
 

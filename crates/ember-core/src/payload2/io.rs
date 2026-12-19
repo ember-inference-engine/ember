@@ -200,6 +200,37 @@ impl Payload2 {
         Ok(out)
     }
 
+    /// Read one named frontend asset and verify its SHA-256 without requiring
+    /// `&mut Package`: materializes into the synthetic image on first read
+    /// (matching [`crate::Package::read_asset`]) and reads from a local handle
+    /// on subsequent reads.
+    pub fn read_asset_verified(&self, name: &str) -> Result<Vec<u8>> {
+        if let Some(bytes) = self.ensure_asset_and_read(name)? {
+            return Ok(bytes);
+        }
+        let mut file = File::open(self.synthetic_path())?;
+        self.read_asset(&mut file, name)
+    }
+
+    /// Read one named frontend asset, verify its SHA-256 against the signed
+    /// manifest, and return both the verified bytes and the 32-byte digest so
+    /// downstream tokenizer and grammar builders do not re-hash the same blob.
+    pub fn read_asset_verified_with_digest(&self, name: &str) -> Result<(Vec<u8>, [u8; 32])> {
+        let bytes = self.read_asset_verified(name)?;
+        let asset =
+            self.assets.iter().find(|a| a.name == name).ok_or_else(|| {
+                Error::Container(format!("no asset {name} in the payload package"))
+            })?;
+        let mut digest = [0u8; 32];
+        hex::decode_to_slice(&asset.sha256, &mut digest).map_err(|_| {
+            Error::Manifest(format!(
+                "asset {name} declares malformed sha256 {:?}",
+                asset.sha256
+            ))
+        })?;
+        Ok((bytes, digest))
+    }
+
     /// The frontend facts this package declares, in ember's shape.
     pub fn facts(&self) -> Facts {
         // The exact signed bytes the equivalent `Info` and `Info.f8` hold in
@@ -261,7 +292,7 @@ impl Payload2 {
     /// before the first request; any other launcher would replay tuned graphs
     /// against status and parameter buffers no producer has written.
     pub fn refuse_startup_tuning(&self, rank: u32) -> Result<()> {
-        let referenced = referenced_tuning_graphs(&self.directory_for_rank(rank)?);
+        let referenced = referenced_tuning_graphs(self.rank_directory(rank)?);
         if referenced.is_empty() {
             return Ok(());
         }

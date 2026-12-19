@@ -6,7 +6,9 @@
 //!
 //! Sources and licence (one line per fact group):
 //! * n-gram hash — `inference/engram.py::NgramHashState.forward` in the
-//!   DeepSeek-V4.1-Flash-1017 checkpoint release; MIT under the checkpoint's root LICENSE.
+//!   DeepSeek-V4.1-Flash-1017 checkpoint release; the release's `encoding/`
+//!   directory is MIT, but no licence for `inference/engram.py` is stated in
+//!   this repository; read 2026-11-27.
 //!
 //! Kernel-exact (c) arithmetic, proved against recorded rows and tensors:
 //! * the hashed rows — `hash_matches_the_reference_golden_vectors` (both
@@ -19,6 +21,8 @@
 //!   (a DEAD token taints every window reaching it and nothing earlier).
 //! * out-of-map blocking — `an_out_of_map_token_blocks_every_later_position_that_reaches_it`
 //!   (an id outside the token map is DEAD, not an error).
+//! * the recorded prompt's rows — `ple_independence` (the 44-token prompt's
+//!   704 row ids).
 
 use super::EngramTable;
 use crate::{Error, Result};

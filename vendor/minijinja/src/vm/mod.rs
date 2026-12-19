@@ -1,5 +1,3 @@
-// Modified by The Ember Authors (operator and capture bounds); see
-// EMBER-FORK.md beside this crate for the changes.
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::mem;

@@ -65,6 +65,10 @@ fn resume_kind_is_a_sampling_launch_like_the_writer_proof() {
     );
 }
 
+/// The official-package parity check's request (`gb202-reproduce-clients/1`,
+/// #998 c46256): raw prompt ids, legacy `logprobs: 5`, ids as `token_id:<n>`,
+/// a seed and one token, against the official package's table geometry. It
+/// must be admitted as a top-5 generation-logprob plan, not refused.
 #[test]
 fn the_official_parity_request_is_a_top5_token_id_plan() {
     let tokenizer = wire_tokenizer();
@@ -140,7 +144,7 @@ fn completions_logprobs_validate_then_map_their_named_refusals() {
         assert!(error.message.contains(needle), "{}", error.message);
     }
 
-    // An explicit `prompt_logprobs:false` used to erase the
+    // Review 2059: an explicit `prompt_logprobs:false` used to erase the
     // echo-derived control and let generation logprobs through. Both the
     // buffered and streaming shapes must refuse before any generation.
     for stream in [false, true] {

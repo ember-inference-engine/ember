@@ -1,0 +1,715 @@
+{
+ "description": "STABLE-64: the first 64 GSM8K items (short subset, dataset order) that the per-lane arm answered correctly in all three full C32 runs. Tier-1 gate set; do not edit.",
+ "source_runs": {
+  "per_lane_land289": "probes/land-289-2026-11-10/results/gsm8k-per-lane-c32.json",
+  "per_lane_fanout": "probes/fanout-overlap-2026-11-10/results/gsm8k-per-lane-c32.json",
+  "per_lane_fresh": "probes/reframe-nondeterminism-2026-11-10/results/c32-per-lane-fresh.json"
+ },
+ "derivation": "first 64 item_ids in dataset order present in the correct sets of per_lane_land289, per_lane_fanout and per_lane_fresh",
+ "count": 64,
+ "item_ids": [
+  "gsm8k-0000",
+  "gsm8k-0001",
+  "gsm8k-0002",
+  "gsm8k-0003",
+  "gsm8k-0005",
+  "gsm8k-0006",
+  "gsm8k-0007",
+  "gsm8k-0009",
+  "gsm8k-0010",
+  "gsm8k-0011",
+  "gsm8k-0014",
+  "gsm8k-0015",
+  "gsm8k-0017",
+  "gsm8k-0018",
+  "gsm8k-0019",
+  "gsm8k-0021",
+  "gsm8k-0022",
+  "gsm8k-0023",
+  "gsm8k-0024",
+  "gsm8k-0025",
+  "gsm8k-0026",
+  "gsm8k-0027",
+  "gsm8k-0028",
+  "gsm8k-0029",
+  "gsm8k-0030",
+  "gsm8k-0031",
+  "gsm8k-0032",
+  "gsm8k-0033",
+  "gsm8k-0034",
+  "gsm8k-0035",
+  "gsm8k-0036",
+  "gsm8k-0037",
+  "gsm8k-0038",
+  "gsm8k-0039",
+  "gsm8k-0040",
+  "gsm8k-0042",
+  "gsm8k-0043",
+  "gsm8k-0044",
+  "gsm8k-0046",
+  "gsm8k-0047",
+  "gsm8k-0048",
+  "gsm8k-0049",
+  "gsm8k-0050",
+  "gsm8k-0051",
+  "gsm8k-0052",
+  "gsm8k-0055",
+  "gsm8k-0056",
+  "gsm8k-0057",
+  "gsm8k-0058",
+  "gsm8k-0059",
+  "gsm8k-0060",
+  "gsm8k-0061",
+  "gsm8k-0063",
+  "gsm8k-0064",
+  "gsm8k-0065",
+  "gsm8k-0066",
+  "gsm8k-0067",
+  "gsm8k-0068",
+  "gsm8k-0069",
+  "gsm8k-0070",
+  "gsm8k-0071",
+  "gsm8k-0072",
+  "gsm8k-0073",
+  "gsm8k-0075"
+ ],
+ "reference_completion_tokens": {
+  "gsm8k-0000": {
+   "completion_tokens": {
+    "per_lane_land289": 165,
+    "per_lane_fanout": 149,
+    "per_lane_fresh": 162
+   },
+   "max_completion_tokens": 165,
+   "length_feasible_384": true
+  },
+  "gsm8k-0001": {
+   "completion_tokens": {
+    "per_lane_land289": 112,
+    "per_lane_fanout": 107,
+    "per_lane_fresh": 85
+   },
+   "max_completion_tokens": 112,
+   "length_feasible_384": true
+  },
+  "gsm8k-0002": {
+   "completion_tokens": {
+    "per_lane_land289": 747,
+    "per_lane_fanout": 473,
+    "per_lane_fresh": 925
+   },
+   "max_completion_tokens": 925,
+   "length_feasible_384": false
+  },
+  "gsm8k-0003": {
+   "completion_tokens": {
+    "per_lane_land289": 191,
+    "per_lane_fanout": 191,
+    "per_lane_fresh": 218
+   },
+   "max_completion_tokens": 218,
+   "length_feasible_384": true
+  },
+  "gsm8k-0005": {
+   "completion_tokens": {
+    "per_lane_land289": 232,
+    "per_lane_fanout": 235,
+    "per_lane_fresh": 201
+   },
+   "max_completion_tokens": 235,
+   "length_feasible_384": true
+  },
+  "gsm8k-0006": {
+   "completion_tokens": {
+    "per_lane_land289": 133,
+    "per_lane_fanout": 174,
+    "per_lane_fresh": 168
+   },
+   "max_completion_tokens": 174,
+   "length_feasible_384": true
+  },
+  "gsm8k-0007": {
+   "completion_tokens": {
+    "per_lane_land289": 339,
+    "per_lane_fanout": 311,
+    "per_lane_fresh": 270
+   },
+   "max_completion_tokens": 339,
+   "length_feasible_384": true
+  },
+  "gsm8k-0009": {
+   "completion_tokens": {
+    "per_lane_land289": 196,
+    "per_lane_fanout": 193,
+    "per_lane_fresh": 196
+   },
+   "max_completion_tokens": 196,
+   "length_feasible_384": true
+  },
+  "gsm8k-0010": {
+   "completion_tokens": {
+    "per_lane_land289": 191,
+    "per_lane_fanout": 188,
+    "per_lane_fresh": 193
+   },
+   "max_completion_tokens": 193,
+   "length_feasible_384": true
+  },
+  "gsm8k-0011": {
+   "completion_tokens": {
+    "per_lane_land289": 158,
+    "per_lane_fanout": 176,
+    "per_lane_fresh": 159
+   },
+   "max_completion_tokens": 176,
+   "length_feasible_384": true
+  },
+  "gsm8k-0014": {
+   "completion_tokens": {
+    "per_lane_land289": 184,
+    "per_lane_fanout": 185,
+    "per_lane_fresh": 199
+   },
+   "max_completion_tokens": 199,
+   "length_feasible_384": true
+  },
+  "gsm8k-0015": {
+   "completion_tokens": {
+    "per_lane_land289": 179,
+    "per_lane_fanout": 272,
+    "per_lane_fresh": 252
+   },
+   "max_completion_tokens": 272,
+   "length_feasible_384": true
+  },
+  "gsm8k-0017": {
+   "completion_tokens": {
+    "per_lane_land289": 192,
+    "per_lane_fanout": 190,
+    "per_lane_fresh": 194
+   },
+   "max_completion_tokens": 194,
+   "length_feasible_384": true
+  },
+  "gsm8k-0018": {
+   "completion_tokens": {
+    "per_lane_land289": 147,
+    "per_lane_fanout": 146,
+    "per_lane_fresh": 145
+   },
+   "max_completion_tokens": 147,
+   "length_feasible_384": true
+  },
+  "gsm8k-0019": {
+   "completion_tokens": {
+    "per_lane_land289": 261,
+    "per_lane_fanout": 250,
+    "per_lane_fresh": 278
+   },
+   "max_completion_tokens": 278,
+   "length_feasible_384": true
+  },
+  "gsm8k-0021": {
+   "completion_tokens": {
+    "per_lane_land289": 137,
+    "per_lane_fanout": 139,
+    "per_lane_fresh": 156
+   },
+   "max_completion_tokens": 156,
+   "length_feasible_384": true
+  },
+  "gsm8k-0022": {
+   "completion_tokens": {
+    "per_lane_land289": 137,
+    "per_lane_fanout": 137,
+    "per_lane_fresh": 137
+   },
+   "max_completion_tokens": 137,
+   "length_feasible_384": true
+  },
+  "gsm8k-0023": {
+   "completion_tokens": {
+    "per_lane_land289": 127,
+    "per_lane_fanout": 132,
+    "per_lane_fresh": 129
+   },
+   "max_completion_tokens": 132,
+   "length_feasible_384": true
+  },
+  "gsm8k-0024": {
+   "completion_tokens": {
+    "per_lane_land289": 173,
+    "per_lane_fanout": 173,
+    "per_lane_fresh": 173
+   },
+   "max_completion_tokens": 173,
+   "length_feasible_384": true
+  },
+  "gsm8k-0025": {
+   "completion_tokens": {
+    "per_lane_land289": 170,
+    "per_lane_fanout": 174,
+    "per_lane_fresh": 164
+   },
+   "max_completion_tokens": 174,
+   "length_feasible_384": true
+  },
+  "gsm8k-0026": {
+   "completion_tokens": {
+    "per_lane_land289": 200,
+    "per_lane_fanout": 152,
+    "per_lane_fresh": 155
+   },
+   "max_completion_tokens": 200,
+   "length_feasible_384": true
+  },
+  "gsm8k-0027": {
+   "completion_tokens": {
+    "per_lane_land289": 192,
+    "per_lane_fanout": 196,
+    "per_lane_fresh": 189
+   },
+   "max_completion_tokens": 196,
+   "length_feasible_384": true
+  },
+  "gsm8k-0028": {
+   "completion_tokens": {
+    "per_lane_land289": 134,
+    "per_lane_fanout": 135,
+    "per_lane_fresh": 125
+   },
+   "max_completion_tokens": 135,
+   "length_feasible_384": true
+  },
+  "gsm8k-0029": {
+   "completion_tokens": {
+    "per_lane_land289": 202,
+    "per_lane_fanout": 203,
+    "per_lane_fresh": 205
+   },
+   "max_completion_tokens": 205,
+   "length_feasible_384": true
+  },
+  "gsm8k-0030": {
+   "completion_tokens": {
+    "per_lane_land289": 145,
+    "per_lane_fanout": 144,
+    "per_lane_fresh": 138
+   },
+   "max_completion_tokens": 145,
+   "length_feasible_384": true
+  },
+  "gsm8k-0031": {
+   "completion_tokens": {
+    "per_lane_land289": 204,
+    "per_lane_fanout": 157,
+    "per_lane_fresh": 156
+   },
+   "max_completion_tokens": 204,
+   "length_feasible_384": true
+  },
+  "gsm8k-0032": {
+   "completion_tokens": {
+    "per_lane_land289": 88,
+    "per_lane_fanout": 107,
+    "per_lane_fresh": 120
+   },
+   "max_completion_tokens": 120,
+   "length_feasible_384": true
+  },
+  "gsm8k-0033": {
+   "completion_tokens": {
+    "per_lane_land289": 215,
+    "per_lane_fanout": 189,
+    "per_lane_fresh": 206
+   },
+   "max_completion_tokens": 215,
+   "length_feasible_384": true
+  },
+  "gsm8k-0034": {
+   "completion_tokens": {
+    "per_lane_land289": 133,
+    "per_lane_fanout": 134,
+    "per_lane_fresh": 133
+   },
+   "max_completion_tokens": 134,
+   "length_feasible_384": true
+  },
+  "gsm8k-0035": {
+   "completion_tokens": {
+    "per_lane_land289": 132,
+    "per_lane_fanout": 123,
+    "per_lane_fresh": 132
+   },
+   "max_completion_tokens": 132,
+   "length_feasible_384": true
+  },
+  "gsm8k-0036": {
+   "completion_tokens": {
+    "per_lane_land289": 154,
+    "per_lane_fanout": 174,
+    "per_lane_fresh": 149
+   },
+   "max_completion_tokens": 174,
+   "length_feasible_384": true
+  },
+  "gsm8k-0037": {
+   "completion_tokens": {
+    "per_lane_land289": 349,
+    "per_lane_fanout": 406,
+    "per_lane_fresh": 326
+   },
+   "max_completion_tokens": 406,
+   "length_feasible_384": false
+  },
+  "gsm8k-0038": {
+   "completion_tokens": {
+    "per_lane_land289": 304,
+    "per_lane_fanout": 218,
+    "per_lane_fresh": 223
+   },
+   "max_completion_tokens": 304,
+   "length_feasible_384": true
+  },
+  "gsm8k-0039": {
+   "completion_tokens": {
+    "per_lane_land289": 345,
+    "per_lane_fanout": 497,
+    "per_lane_fresh": 447
+   },
+   "max_completion_tokens": 497,
+   "length_feasible_384": false
+  },
+  "gsm8k-0040": {
+   "completion_tokens": {
+    "per_lane_land289": 539,
+    "per_lane_fanout": 198,
+    "per_lane_fresh": 540
+   },
+   "max_completion_tokens": 540,
+   "length_feasible_384": false
+  },
+  "gsm8k-0042": {
+   "completion_tokens": {
+    "per_lane_land289": 105,
+    "per_lane_fanout": 104,
+    "per_lane_fresh": 98
+   },
+   "max_completion_tokens": 105,
+   "length_feasible_384": true
+  },
+  "gsm8k-0043": {
+   "completion_tokens": {
+    "per_lane_land289": 179,
+    "per_lane_fanout": 242,
+    "per_lane_fresh": 179
+   },
+   "max_completion_tokens": 242,
+   "length_feasible_384": true
+  },
+  "gsm8k-0044": {
+   "completion_tokens": {
+    "per_lane_land289": 249,
+    "per_lane_fanout": 341,
+    "per_lane_fresh": 250
+   },
+   "max_completion_tokens": 341,
+   "length_feasible_384": true
+  },
+  "gsm8k-0046": {
+   "completion_tokens": {
+    "per_lane_land289": 153,
+    "per_lane_fanout": 147,
+    "per_lane_fresh": 144
+   },
+   "max_completion_tokens": 153,
+   "length_feasible_384": true
+  },
+  "gsm8k-0047": {
+   "completion_tokens": {
+    "per_lane_land289": 261,
+    "per_lane_fanout": 258,
+    "per_lane_fresh": 254
+   },
+   "max_completion_tokens": 261,
+   "length_feasible_384": true
+  },
+  "gsm8k-0048": {
+   "completion_tokens": {
+    "per_lane_land289": 76,
+    "per_lane_fanout": 76,
+    "per_lane_fresh": 70
+   },
+   "max_completion_tokens": 76,
+   "length_feasible_384": true
+  },
+  "gsm8k-0049": {
+   "completion_tokens": {
+    "per_lane_land289": 117,
+    "per_lane_fanout": 119,
+    "per_lane_fresh": 121
+   },
+   "max_completion_tokens": 121,
+   "length_feasible_384": true
+  },
+  "gsm8k-0050": {
+   "completion_tokens": {
+    "per_lane_land289": 176,
+    "per_lane_fanout": 162,
+    "per_lane_fresh": 160
+   },
+   "max_completion_tokens": 176,
+   "length_feasible_384": true
+  },
+  "gsm8k-0051": {
+   "completion_tokens": {
+    "per_lane_land289": 158,
+    "per_lane_fanout": 232,
+    "per_lane_fresh": 180
+   },
+   "max_completion_tokens": 232,
+   "length_feasible_384": true
+  },
+  "gsm8k-0052": {
+   "completion_tokens": {
+    "per_lane_land289": 177,
+    "per_lane_fanout": 177,
+    "per_lane_fresh": 184
+   },
+   "max_completion_tokens": 184,
+   "length_feasible_384": true
+  },
+  "gsm8k-0055": {
+   "completion_tokens": {
+    "per_lane_land289": 107,
+    "per_lane_fanout": 137,
+    "per_lane_fresh": 133
+   },
+   "max_completion_tokens": 137,
+   "length_feasible_384": true
+  },
+  "gsm8k-0056": {
+   "completion_tokens": {
+    "per_lane_land289": 114,
+    "per_lane_fanout": 129,
+    "per_lane_fresh": 117
+   },
+   "max_completion_tokens": 129,
+   "length_feasible_384": true
+  },
+  "gsm8k-0057": {
+   "completion_tokens": {
+    "per_lane_land289": 171,
+    "per_lane_fanout": 161,
+    "per_lane_fresh": 155
+   },
+   "max_completion_tokens": 171,
+   "length_feasible_384": true
+  },
+  "gsm8k-0058": {
+   "completion_tokens": {
+    "per_lane_land289": 656,
+    "per_lane_fanout": 683,
+    "per_lane_fresh": 733
+   },
+   "max_completion_tokens": 733,
+   "length_feasible_384": false
+  },
+  "gsm8k-0059": {
+   "completion_tokens": {
+    "per_lane_land289": 112,
+    "per_lane_fanout": 109,
+    "per_lane_fresh": 82
+   },
+   "max_completion_tokens": 112,
+   "length_feasible_384": true
+  },
+  "gsm8k-0060": {
+   "completion_tokens": {
+    "per_lane_land289": 251,
+    "per_lane_fanout": 245,
+    "per_lane_fresh": 250
+   },
+   "max_completion_tokens": 251,
+   "length_feasible_384": true
+  },
+  "gsm8k-0061": {
+   "completion_tokens": {
+    "per_lane_land289": 193,
+    "per_lane_fanout": 207,
+    "per_lane_fresh": 163
+   },
+   "max_completion_tokens": 207,
+   "length_feasible_384": true
+  },
+  "gsm8k-0063": {
+   "completion_tokens": {
+    "per_lane_land289": 173,
+    "per_lane_fanout": 203,
+    "per_lane_fresh": 173
+   },
+   "max_completion_tokens": 203,
+   "length_feasible_384": true
+  },
+  "gsm8k-0064": {
+   "completion_tokens": {
+    "per_lane_land289": 155,
+    "per_lane_fanout": 176,
+    "per_lane_fresh": 177
+   },
+   "max_completion_tokens": 177,
+   "length_feasible_384": true
+  },
+  "gsm8k-0065": {
+   "completion_tokens": {
+    "per_lane_land289": 165,
+    "per_lane_fanout": 180,
+    "per_lane_fresh": 180
+   },
+   "max_completion_tokens": 180,
+   "length_feasible_384": true
+  },
+  "gsm8k-0066": {
+   "completion_tokens": {
+    "per_lane_land289": 204,
+    "per_lane_fanout": 180,
+    "per_lane_fresh": 204
+   },
+   "max_completion_tokens": 204,
+   "length_feasible_384": true
+  },
+  "gsm8k-0067": {
+   "completion_tokens": {
+    "per_lane_land289": 130,
+    "per_lane_fanout": 137,
+    "per_lane_fresh": 137
+   },
+   "max_completion_tokens": 137,
+   "length_feasible_384": true
+  },
+  "gsm8k-0068": {
+   "completion_tokens": {
+    "per_lane_land289": 136,
+    "per_lane_fanout": 131,
+    "per_lane_fresh": 128
+   },
+   "max_completion_tokens": 136,
+   "length_feasible_384": true
+  },
+  "gsm8k-0069": {
+   "completion_tokens": {
+    "per_lane_land289": 115,
+    "per_lane_fanout": 111,
+    "per_lane_fresh": 123
+   },
+   "max_completion_tokens": 123,
+   "length_feasible_384": true
+  },
+  "gsm8k-0070": {
+   "completion_tokens": {
+    "per_lane_land289": 270,
+    "per_lane_fanout": 264,
+    "per_lane_fresh": 285
+   },
+   "max_completion_tokens": 285,
+   "length_feasible_384": true
+  },
+  "gsm8k-0071": {
+   "completion_tokens": {
+    "per_lane_land289": 102,
+    "per_lane_fanout": 100,
+    "per_lane_fresh": 107
+   },
+   "max_completion_tokens": 107,
+   "length_feasible_384": true
+  },
+  "gsm8k-0072": {
+   "completion_tokens": {
+    "per_lane_land289": 128,
+    "per_lane_fanout": 119,
+    "per_lane_fresh": 102
+   },
+   "max_completion_tokens": 128,
+   "length_feasible_384": true
+  },
+  "gsm8k-0073": {
+   "completion_tokens": {
+    "per_lane_land289": 481,
+    "per_lane_fanout": 247,
+    "per_lane_fresh": 238
+   },
+   "max_completion_tokens": 481,
+   "length_feasible_384": false
+  },
+  "gsm8k-0075": {
+   "completion_tokens": {
+    "per_lane_land289": 170,
+    "per_lane_fanout": 210,
+    "per_lane_fresh": 203
+   },
+   "max_completion_tokens": 210,
+   "length_feasible_384": true
+  }
+ },
+ "length_feasible_384": [
+  "gsm8k-0000",
+  "gsm8k-0001",
+  "gsm8k-0003",
+  "gsm8k-0005",
+  "gsm8k-0006",
+  "gsm8k-0007",
+  "gsm8k-0009",
+  "gsm8k-0010",
+  "gsm8k-0011",
+  "gsm8k-0014",
+  "gsm8k-0015",
+  "gsm8k-0017",
+  "gsm8k-0018",
+  "gsm8k-0019",
+  "gsm8k-0021",
+  "gsm8k-0022",
+  "gsm8k-0023",
+  "gsm8k-0024",
+  "gsm8k-0025",
+  "gsm8k-0026",
+  "gsm8k-0027",
+  "gsm8k-0028",
+  "gsm8k-0029",
+  "gsm8k-0030",
+  "gsm8k-0031",
+  "gsm8k-0032",
+  "gsm8k-0033",
+  "gsm8k-0034",
+  "gsm8k-0035",
+  "gsm8k-0036",
+  "gsm8k-0038",
+  "gsm8k-0042",
+  "gsm8k-0043",
+  "gsm8k-0044",
+  "gsm8k-0046",
+  "gsm8k-0047",
+  "gsm8k-0048",
+  "gsm8k-0049",
+  "gsm8k-0050",
+  "gsm8k-0051",
+  "gsm8k-0052",
+  "gsm8k-0055",
+  "gsm8k-0056",
+  "gsm8k-0057",
+  "gsm8k-0059",
+  "gsm8k-0060",
+  "gsm8k-0061",
+  "gsm8k-0063",
+  "gsm8k-0064",
+  "gsm8k-0065",
+  "gsm8k-0066",
+  "gsm8k-0067",
+  "gsm8k-0068",
+  "gsm8k-0069",
+  "gsm8k-0070",
+  "gsm8k-0071",
+  "gsm8k-0072",
+  "gsm8k-0075"
+ ],
+ "length_feasible_note": "max_tokens 384 cannot reproduce an item whose per-lane reference needed more than 384 tokens in any of the three full runs; those items are reported but excluded from the length-feasible gate. The ticket's STABLE-64 id list is unchanged."
+}

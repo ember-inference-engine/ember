@@ -157,6 +157,307 @@ fn a_cpu_replay_arms_no_speculative_bracket() {
     assert!(serving.spec_timeline_event_pool.is_none());
 }
 
+/// Regression for the `#2058` (`ccff0a15`) first-request SIGSEGV (`-11`) in
+/// `narrow_prefill_chain.rs` (`david/ember#2008`):
+///
+/// 1. `Serving::launch` MUST consume `timeline_launch` one-shot on every path
+///    (collective, DP-EP rank-local, and early refusal) so an armed
+///    `(begin, end)` pair can never outlive its single launch into a following
+///    un-armed launch (such as `narrow-packed-proposal1x8-drafts7` after a
+///    5+-rung `narrow_prefill_chain` destroys `begin` once `event_pool` hits
+///    its 8-event cap).
+#[test]
+fn launch_consumes_timeline_events_one_shot_preventing_destroyed_event_uaf() {
+    use std::sync::atomic::Ordering;
+    use std::sync::Mutex;
+
+    // 1. Collective launch path (models `narrow-terminal_prefill*` followed by
+    //    `narrow-packed-proposal1x8-drafts7` in `narrow_split.rs`):
+    let world_1 = crate::rank_group::RankWorld::new(vec![0]).expect("1-rank world");
+    let mut serving = replay_serving(false, &[], false);
+    serving.test_world = Some(Arc::clone(&world_1));
+    serving.generation = 1;
+    let pool = TimelineEventPool::probe();
+    let destroys = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hooks = crate::serve::sim4::Hooks {
+        world: Arc::clone(&world_1),
+        rank: 0,
+        ordinal: 0,
+        launches: Arc::new(Mutex::new(Vec::new())),
+        prefill_delay: Duration::ZERO,
+        decode_delay: Arc::new(|_| Duration::ZERO),
+        refuse_next_state: Cell::new(false),
+        perturbation: None,
+        perturb_calls: Cell::new(0),
+        perturb_fired: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    crate::serve::sim4::with_hooks(hooks, || {
+        // Run 6 rungs matching `real-59` (18,057 tokens -> >=5 narrow prefill
+        // rungs). Even if a caller omits `timeline_launch.set(None)`,
+        // `Serving::launch` must consume the armed pair before `begin` is
+        // retired/destroyed.
+        for rung in 0..6u64 {
+            let begin = DenseEvent::probe_pooled(
+                100 + rung * 2,
+                Arc::clone(&destroys),
+                pool.clone(),
+                Some(1_000),
+            );
+            let end = DenseEvent::probe_pooled(
+                101 + rung * 2,
+                Arc::clone(&destroys),
+                pool.clone(),
+                Some(1_000),
+            );
+            serving
+                .timeline_launch
+                .set(Some((begin.handle(), end.handle())));
+            serving
+                .launch(0, "narrow-terminal_prefill256")
+                .expect("collective launch succeeds under 1-rank SIM4 hook");
+            // Simulate `retire_event(begin)` destroying `begin` once
+            // `event_pool` reaches its 8-event cap (probed `DenseEvent` drops
+            // directly in `retire_event` because `is_cuda_reusable() == false`).
+            if let Some(old_end) = serving.retired_timeline_end.replace(end) {
+                serving.retire_event(old_end);
+            }
+            serving.retire_event(begin);
+            assert!(
+                serving.timeline_launch.get().is_none(),
+                "rung {rung}: `Serving::launch` left destroyed CUevent handle(s) {:?} armed in \
+                 `timeline_launch` for the next un-armed launch (`narrow-packed-proposal*`)",
+                serving.timeline_launch.get()
+            );
+        }
+        assert!(
+            destroys.load(Ordering::SeqCst) >= 6,
+            "all retired begin handles must have been destroyed"
+        );
+    });
+
+    // 2. DP-EP rank-local launch path (`init*` / `snapshot*`):
+    let dp_world = crate::rank_group::RankWorld::new(vec![0, 1, 2, 3]).expect("4-rank world");
+    dp_world
+        .install_parallelism(
+            ember_core::ParallelismContract::dp_ep(
+                4,
+                ember_core::EpCodec::Mxfp8,
+                ember_core::EpCodec::Mxfp8,
+                ember_core::EpExpertLayout::Interleaved,
+                false,
+            )
+            .expect("valid DP4-EP4 contract"),
+        )
+        .expect("install DP4-EP4 parallelism");
+    let mut dp_serving = replay_serving(false, &[], false);
+    dp_serving.contracts.model.graphs.clear();
+    dp_serving.test_world = Some(dp_world);
+    dp_serving.generation = 1;
+    let begin = DenseEvent::probe_pooled(201, Arc::clone(&destroys), pool.clone(), Some(1_000));
+    let end = DenseEvent::probe_pooled(202, Arc::clone(&destroys), pool.clone(), Some(1_000));
+    dp_serving
+        .timeline_launch
+        .set(Some((begin.handle(), end.handle())));
+    dp_serving
+        .launch(0, "init")
+        .expect("rank-local DP-EP init launch succeeds");
+    drop(begin);
+    drop(end);
+    assert!(
+        dp_serving.timeline_launch.get().is_none(),
+        "DP-EP rank-local launch must consume `timeline_launch` one-shot"
+    );
+
+    // 3. Early refusal path (untagged cohort generation == 0):
+    dp_serving.generation = 0;
+    dp_serving.timeline_launch.set(Some((301, 302)));
+    assert!(dp_serving.launch(0, "narrow-prefill4096").is_err());
+    assert!(
+        dp_serving.timeline_launch.get().is_none(),
+        "early launch refusal must still consume `timeline_launch`"
+    );
+}
+
+/// Regression for `c141774` / `c141927`: default boots (`EMBER_STEP_TIMELINE`
+/// unset, `step_timeline: None`) must record `ember_step_device_seconds`,
+/// `ember_step_idle_seconds`, `ember_step_collective_wait_seconds`, and
+/// `ember_step_collective_wait_share` from the single already-read event pair,
+/// resolve `> 32 ms` Wide steps inside finite buckets, honor `mark_timeline_gap`,
+/// and still respect an explicit `EMBER_STEP_TIMELINE=N` stride when set.
+#[test]
+fn always_on_spec_timeline_records_metrics_without_env_switch_and_honors_gaps() {
+    let mut serving = replay_serving(false, &[], false);
+    assert!(serving.step_timeline.is_none());
+    let pool = TimelineEventPool::probe();
+    let destroys = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    // Step 1 (no previous end): 60 ms device (> 32 ms old cap, <= 64 ms new bucket),
+    // 12 ms collective gate wait, no idle observation yet.
+    let b1 = DenseEvent::probe_pooled(10, Arc::clone(&destroys), pool.clone(), Some(60_000_000));
+    let e1 = DenseEvent::probe_pooled(11, Arc::clone(&destroys), pool.clone(), Some(60_000_000));
+    serving.close_spec_timeline(b1, e1, 12_000_000, true, 16, Shape::Dense);
+    assert_eq!(serving.metrics.step_device_seconds.count, 1);
+    assert!((serving.metrics.step_device_seconds.sum - 0.06).abs() < 1e-9);
+    // Bucket index 10 is `le="0.032"`, index 11 is `le="0.064"`.
+    assert_eq!(serving.metrics.step_device_seconds.buckets[10], 0);
+    assert_eq!(serving.metrics.step_device_seconds.buckets[11], 1);
+    assert_eq!(serving.metrics.step_idle_seconds.count, 0);
+    assert_eq!(serving.metrics.step_collective_wait_seconds.count, 1);
+    assert_eq!(serving.metrics.step_collective_wait_share, 0.0);
+
+    // Step 2 (consecutive): 20 ms device, 500 us idle, 200 us gate wait.
+    let b2 = DenseEvent::probe_pooled(12, Arc::clone(&destroys), pool.clone(), Some(500_000));
+    let e2 = DenseEvent::probe_pooled(13, Arc::clone(&destroys), pool.clone(), Some(20_000_000));
+    serving.close_spec_timeline(b2, e2, 200_000, true, 16, Shape::Dense);
+    assert_eq!(serving.metrics.step_device_seconds.count, 2);
+    assert_eq!(serving.metrics.step_idle_seconds.count, 1);
+    assert!((serving.metrics.step_idle_seconds.sum - 0.0005).abs() < 1e-9);
+    assert_eq!(serving.metrics.step_collective_wait_seconds.count, 2);
+    let expected_share = 200_000.0 / (500_000.0 + 20_000_000.0);
+    assert!(
+        (serving.metrics.step_collective_wait_share - expected_share).abs() < 1e-12,
+        "share {} != {expected_share}",
+        serving.metrics.step_collective_wait_share
+    );
+
+    // Step 3 after `mark_timeline_gap()` (e.g. DP-EP zero-live collective):
+    // records device + gate, skips idle, and preserves the last valid share.
+    serving.mark_timeline_gap();
+    assert!(serving.retired_timeline_end.is_none());
+    let b3 = DenseEvent::probe_pooled(14, Arc::clone(&destroys), pool.clone(), Some(900_000));
+    let e3 = DenseEvent::probe_pooled(15, Arc::clone(&destroys), pool.clone(), Some(10_000_000));
+    serving.close_spec_timeline(b3, e3, 50_000, true, 8, Shape::Dense);
+    assert_eq!(serving.metrics.step_device_seconds.count, 3);
+    assert_eq!(serving.metrics.step_idle_seconds.count, 1);
+    assert_eq!(serving.metrics.step_collective_wait_seconds.count, 3);
+    assert!((serving.metrics.step_collective_wait_share - expected_share).abs() < 1e-12);
+
+    // Explicit `EMBER_STEP_TIMELINE=2` stride still samples every 2nd step.
+    serving.step_timeline = Some(crate::step_timeline::StepTimeline::for_test(2));
+    let b4 = DenseEvent::probe_pooled(16, Arc::clone(&destroys), pool.clone(), Some(100_000));
+    let e4 = DenseEvent::probe_pooled(17, Arc::clone(&destroys), pool.clone(), Some(5_000_000));
+    serving.close_spec_timeline(b4, e4, 10_000, true, 4, Shape::Dense);
+    assert_eq!(
+        serving.metrics.step_device_seconds.count, 3,
+        "odd step under stride 2 must not record into histograms"
+    );
+    let b5 = DenseEvent::probe_pooled(18, Arc::clone(&destroys), pool.clone(), Some(250_000));
+    let e5 = DenseEvent::probe_pooled(19, Arc::clone(&destroys), pool.clone(), Some(8_000_000));
+    serving.close_spec_timeline(b5, e5, 25_000, true, 4, Shape::Dense);
+    assert_eq!(serving.metrics.step_device_seconds.count, 4);
+    assert_eq!(serving.metrics.step_idle_seconds.count, 2);
+}
+
+/// Dense `finish_step_timeline` records step metrics with `step_timeline: None`
+/// and suppresses the next idle reading if an armed `DenseTimelineStep` drops
+/// without draining.
+#[test]
+fn always_on_dense_finish_step_timeline_records_and_honors_dropped_gap() {
+    let mut serving = replay_serving(false, &[], false);
+    assert!(serving.step_timeline.is_none());
+    let pool = TimelineEventPool::probe();
+    let destroys = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    serving.retired_timeline_end = Some(DenseEvent::probe_pooled(
+        1,
+        Arc::clone(&destroys),
+        pool.clone(),
+        Some(1_000_000),
+    ));
+
+    let make_inflight = |begin: DenseEvent,
+                         end: DenseEvent,
+                         gate_ns: u64,
+                         gap: Arc<std::sync::atomic::AtomicBool>| {
+        DenseInflight {
+            sequence: 1,
+            frame: 0,
+            slots: vec![0, 1],
+            generations: vec![1, 1],
+            prefix_tags: vec![0, 0],
+            lease_tags: vec![0, 0],
+            event: Some(DenseEvent::probe(Arc::clone(&destroys))),
+            timeline: Some(DenseTimelineStep {
+                begin: Some(begin),
+                end: Some(end),
+                gate_ns,
+                events_ok: true,
+                gap: Some(gap),
+            }),
+            engram: None,
+            staged: None,
+            plan_us: 0,
+            stage_us: 0,
+            build_us: 0,
+            launch_us: 0,
+        }
+    };
+
+    // Normal drain with `step_timeline: None` records device, idle, and gate.
+    let mut inf1 = make_inflight(
+        DenseEvent::probe_pooled(2, Arc::clone(&destroys), pool.clone(), Some(300_000)),
+        DenseEvent::probe_pooled(3, Arc::clone(&destroys), pool.clone(), Some(15_000_000)),
+        150_000,
+        serving.timeline_gap_flag(),
+    );
+    serving.finish_step_timeline(&mut inf1);
+    assert_eq!(serving.metrics.step_device_seconds.count, 1);
+    assert_eq!(serving.metrics.step_idle_seconds.count, 1);
+    assert_eq!(serving.metrics.step_collective_wait_seconds.count, 1);
+    assert!((serving.metrics.step_collective_wait_share - 150_000.0 / 15_300_000.0).abs() < 1e-12);
+
+    // Dropping an armed `DenseTimelineStep` sets `timeline_gap`, so the next
+    // drained step records device + gate but omits `idle_ns`.
+    {
+        let _dropped = DenseTimelineStep {
+            begin: Some(DenseEvent::probe(Arc::clone(&destroys))),
+            end: Some(DenseEvent::probe(Arc::clone(&destroys))),
+            gate_ns: 0,
+            events_ok: true,
+            gap: Some(serving.timeline_gap_flag()),
+        };
+    }
+    let mut inf2 = make_inflight(
+        DenseEvent::probe_pooled(4, Arc::clone(&destroys), pool.clone(), Some(400_000)),
+        DenseEvent::probe_pooled(5, Arc::clone(&destroys), pool.clone(), Some(9_000_000)),
+        90_000,
+        serving.timeline_gap_flag(),
+    );
+    serving.finish_step_timeline(&mut inf2);
+    assert_eq!(serving.metrics.step_device_seconds.count, 2);
+    assert_eq!(
+        serving.metrics.step_idle_seconds.count, 1,
+        "idle gap across a dropped armed launch must be suppressed"
+    );
+    assert_eq!(serving.metrics.step_collective_wait_seconds.count, 2);
+}
+
+/// `finish_narrow_dense_timeline` closes `NarrowDecode` event pairs into both
+/// `step_*` histograms and `device_perf`, and marks a timeline gap on error.
+#[test]
+fn finish_narrow_dense_timeline_records_metrics_and_marks_gap_on_failure() {
+    let mut serving = replay_serving(false, &[], false);
+    let pool = TimelineEventPool::probe();
+    let destroys = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    serving.timeline_gate_ns.set(40_000);
+    serving.timeline_events_ok.set(true);
+    let b = DenseEvent::probe_pooled(20, Arc::clone(&destroys), pool.clone(), Some(100_000));
+    let e = DenseEvent::probe_pooled(21, Arc::clone(&destroys), pool.clone(), Some(7_000_000));
+    serving.timeline_launch.set(Some((b.handle(), e.handle())));
+    serving.finish_narrow_dense_timeline(Some((b, e)), 4, std::time::Instant::now(), true);
+    assert!(serving.timeline_launch.get().is_none());
+    assert_eq!(serving.metrics.step_device_seconds.count, 1);
+    assert_eq!(serving.metrics.step_collective_wait_seconds.count, 1);
+    assert!(serving.pending_perf.is_none());
+    assert!(serving.retired_timeline_end.is_some());
+
+    // Failure path invalidates `retired_timeline_end` and raises `timeline_gap`.
+    serving.finish_narrow_dense_timeline(None, 4, std::time::Instant::now(), false);
+    assert!(serving.retired_timeline_end.is_none());
+    assert!(serving
+        .timeline_gap_flag()
+        .load(std::sync::atomic::Ordering::Relaxed));
+}
+
 /// The generous bound every fake wait that should complete uses.
 const GENEROUS: Duration = Duration::from_secs(30);
 
@@ -249,6 +550,8 @@ fn a_query_error_propagates() {
     );
 }
 
+/// A query that never completes ends in a typed expiry at the bound — the
+/// decode path's last unbounded wait (#998).
 #[test]
 fn a_wait_with_no_completion_expires_at_its_bound() {
     let ledger = FenceLedger::with_virtual_time();

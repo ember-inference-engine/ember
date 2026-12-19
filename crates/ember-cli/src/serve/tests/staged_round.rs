@@ -157,7 +157,7 @@ fn host_boundary_staged(serving: &Serving) -> StagedSpecRound {
         .graphs()
         .iter()
         .find(|named| named.graph.width > 1)
-        .expect("test package declares a wide speculative graph")
+        .expect("gb202 declares a wide speculative graph")
         .clone();
     let length = named.graph.width;
     StagedSpecRound {
@@ -203,6 +203,10 @@ fn host_boundary_staged(serving: &Serving) -> StagedSpecRound {
     }
 }
 
+/// The board rendezvous is the work the redesign moves into the round's
+/// device window. A rank that has a round in flight must still be able to
+/// decide the next step: nothing in `prepare_step_plan` waits for the device,
+/// and the counter names the in-flight rendezvous for the receipt.
 #[test]
 fn the_board_runs_while_a_round_is_in_flight() {
     let world = crate::rank_group::RankWorld::with_gate_timeout(vec![0, 1], Duration::from_secs(5))
@@ -255,6 +259,10 @@ fn a_second_speculative_round_is_refused_before_the_driver() {
     let _ = serving.launch_staged_spec_round(staged, &lane);
 }
 
+/// A stop fence owns the staged successor: abandoning it drops the frame and
+/// its Engram ticket, and never launches it. The frame was staged on the
+/// staging stream, so the fence is also the point the host sources become
+/// disposable.
 #[test]
 fn a_stop_fences_the_staged_round() {
     let mut serving = replay_serving(false, &[], false);
@@ -388,6 +396,60 @@ fn a_recorded_round_has_no_board_or_frame_in_its_post_sync_tail() {
     );
     // The staged successor's frame is built and probed in the same window.
     serving.note_spec_frame_built(true);
+    let raw: &[u8] = include_bytes!("../../../../../fixtures/gb202-manifest.bin");
+    let meta = ember_core::Metadata::parse(raw, u64::MAX).expect("gb202 manifest");
+    let model = meta.model_contract().expect("model contract");
+    let dir = meta.directory().expect("directory");
+    let load_plan = ember_core::LoadPlan::build(&dir).expect("load plan");
+    let pkg = crate::contract_stage::PackageContracts {
+        path: std::path::PathBuf::from("gb202"),
+        model,
+        frontend: Default::default(),
+        max_sequence_tokens: 0,
+        serving_page_tokens: 0,
+        serving_concurrency: 0,
+        serving_model_id: String::new(),
+        serving_snapshots: 0,
+        prefill_chunk_size: 0,
+    };
+    let graph = pkg
+        .model
+        .graphs
+        .iter()
+        .find(|graph| {
+            ember_core::mtp::SpecGraph::from_name(&graph.name).is_some_and(|spec| spec.width > 1)
+        })
+        .expect("a wide speculative graph")
+        .name
+        .clone();
+    let width = ember_core::mtp::SpecGraph::from_name(&graph)
+        .expect("a captured speculative name")
+        .width;
+    let pages = [1i32, 2, 3];
+    crate::contract_spec::speculative_frame_outcome_independence(
+        &pkg,
+        &load_plan,
+        &graph,
+        crate::contract_stage::SpecStageLane {
+            row: 0,
+            slot: 0,
+            state_slot: 1,
+            generation: 1,
+            consumed: 8,
+            length: width,
+            pending: 700,
+            pages: &pages,
+            seed: 0,
+            top_k: 1,
+            eos_count: 0,
+        },
+        1,
+        16,
+        &ember_core::stage::Sampling::default(),
+        &[],
+        8,
+    )
+    .expect("the frame builds");
     // The sync ends the device window. The post-sync tail is typed: it has no
     // board and no frame operation, and exactly one read, commit and launch.
     serving.spec_inflight = false;
@@ -415,7 +477,7 @@ fn a_recorded_round_has_no_board_or_frame_in_its_post_sync_tail() {
 /// so `stage_began` reaches one round back. Pricing that span gave a width-3
 /// round that served three tokens in 9 ms the rate of a 19 ms one, and the
 /// arm window then read the whole speculative cell below the dense step and
-/// flipped the boot to the slow dense mode.
+/// flipped the boot to the slow dense mode (C1 BIMODAL, david/ember#603).
 #[test]
 fn a_pipelined_round_is_priced_from_its_launch_not_the_staged_predecessor() {
     let mut serving = replay_serving(false, &[], false);

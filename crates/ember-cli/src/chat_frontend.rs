@@ -37,9 +37,34 @@ use ember_core::dsml::{
 };
 use ember_core::tool_parser::NativeToolFormat;
 use ember_core::Package;
+use sha2::{Digest, Sha256};
 
 use crate::contract_stage::PackageContracts;
 use crate::grammar_serve::GrammarRefusal;
+
+/// The stale `frontend.assistant_marker` carried by the existing Gemma 4
+/// producer and control packages. It is the reference/Qwen marker, not a
+/// declaration of those packages' family: the authenticated `chat_template`
+/// beside it is Google's canonical Gemma 4 template.
+const STALE_GEMMA4_ASSISTANT_MARKER: &str = "<|im_start|>assistant\n";
+
+/// The exact authenticated canonical Gemma 4 `chat_template` identities that
+/// may use [`STALE_GEMMA4_ASSISTANT_MARKER`]. These are bytes, not a shape:
+/// a template that merely contains `<|turn>` and `<turn|>` is not Gemma.
+///
+/// The three digests cover the E2B checkpoint template, the annotated E2B
+/// template used by the shipped producer/control packages, and the 12B-it /
+/// 26B-A4B-it checkpoint template (the two are byte-identical). Tests include
+/// these full templates verbatim under `fixtures/chat-templates/` and pin the
+/// same digests.
+const CANONICAL_GEMMA4_TEMPLATE_SHA256: [&str; 3] = [
+    // E2B checkpoint `chat_template.jinja`, 18,569 bytes.
+    "0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5",
+    // Annotated E2B template used by the producer/control packages, 18,593 bytes.
+    "da76abd7d9f6d3fb5e095998c3a7d02b13d3ea0305a29270577c9086e622c153",
+    // 12B-it and 26B-A4B-it checkpoint `chat_template.jinja`, 18,683 bytes.
+    "ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4",
+];
 
 /// The package's executable chat frontend.
 #[derive(Clone)]
@@ -55,6 +80,7 @@ pub(crate) enum ChatFrontendKind {
 /// package can still serve raw completion routes whose prompt is not rendered
 /// by a chat template; any chat request that needs the template names the
 /// refusal.
+#[derive(Clone)]
 pub(crate) struct ChatFrontend {
     pub kind: ChatFrontendKind,
     pub style: TemplateStyle,
@@ -218,7 +244,7 @@ impl ChatFrontend {
 
     /// Select with a template that is present in the package but could not be
     /// read as UTF-8. That is a typed refusal, never a legacy fallback.
-    fn select_with_template_error(
+    pub(crate) fn select_with_template_error(
         template: Option<&str>,
         template_error: Option<&str>,
         assistant_marker: &str,
@@ -248,6 +274,31 @@ impl ChatFrontend {
                     "the package's chat template is present but cannot be used: {error}"
                 ))),
             };
+        }
+        // The stale marker is only a compatibility identity for the exact
+        // canonical Gemma 4 bytes. Anything else that carries both Gemma 4 turn
+        // tokens is a mixed-family template and must not reach the native
+        // DeepSeek/GLM detectors (which would otherwise turn a mixed template
+        // into an encoder or native template).
+        if assistant_marker == STALE_GEMMA4_ASSISTANT_MARKER {
+            if let Some(source) = template {
+                if has_gemma4_turn_pair(source) && !is_authenticated_canonical_gemma4(source) {
+                    return Self {
+                        kind: ChatFrontendKind::Legacy(ChatFormat::Unknown),
+                        style: TemplateStyle {
+                            format: ChatFormat::Unknown,
+                            ..TemplateStyle::default()
+                        },
+                        jinja: None,
+                        dsml: None,
+                        dsml_tag_separator: " ".to_owned(),
+                        refusal: Some(GrammarRefusal::template(
+                            "the frontend marker and the package's chat template name different \
+                             families; a prompt is not rendered with either set of markers",
+                        )),
+                    };
+                }
+            }
         }
         if assistant_marker == "<|assistant|>" || assistant_marker.starts_with("<|assistant|>") {
             let Some(source) = template else {
@@ -362,8 +413,19 @@ impl ChatFrontend {
             let format = classify_legacy(source);
             if format != ChatFormat::Unknown {
                 let marker_format = classify_marker(assistant_marker);
+                // The authenticated template is the authority. One exact
+                // compatibility carve-out exists for the already-shipped
+                // Gemma 4 packages: their signed marker is the stale reference
+                // value above, while the template is verified Gemma 4. Any
+                // other marker/template disagreement stays a typed refusal;
+                // the marker never selects Gemma markers and never overrides
+                // the template's own family.
+                let known_stale_gemma4_pair = assistant_marker == STALE_GEMMA4_ASSISTANT_MARKER
+                    && format == ChatFormat::Gemma4
+                    && is_authenticated_canonical_gemma4(source);
                 if !assistant_marker.is_empty()
                     && marker_format != format
+                    && !known_stale_gemma4_pair
                 {
                     return Self {
                         kind: ChatFrontendKind::Legacy(ChatFormat::Unknown),
@@ -628,6 +690,10 @@ impl ChatFrontend {
             ) => true,
             ChatFrontendKind::Legacy(ChatFormat::Unknown | ChatFormat::DeepSeek) => false,
             ChatFrontendKind::Native(ChatFamily::Qwen38) => true,
+            // DeepSeek V4.1's row-major image span is implemented for layout 7
+            // (docs/349). The encoder renders the image placeholder; serving
+            // expands it into the declared span and refuses if the package's
+            // layout or span is not staged.
             ChatFrontendKind::Native(ChatFamily::DeepSeekV41) => true,
             ChatFrontendKind::Native(_) => false,
         }
@@ -635,6 +701,16 @@ impl ChatFrontend {
 
     pub fn refusal(&self) -> Option<&GrammarRefusal> {
         self.refusal.as_ref()
+    }
+
+    /// The compiled native Jinja template when this frontend is healthy (no
+    /// template refusal). Callers check `!self.is_dsml()` before using
+    /// legacy-layout raw-JSON matching.
+    pub(crate) fn jinja(&self) -> Option<&JinjaChatTemplate> {
+        if self.refusal.is_some() {
+            return None;
+        }
+        self.jinja.as_deref()
     }
 
     /// Render a conversation through the selected frontend, with the
@@ -671,6 +747,7 @@ impl ChatFrontend {
                     // system preamble's end.
                     replay_end: None,
                     leading_system_end: None,
+                    shared_context_end: None,
                     // A Jinja render names no assistant markers, so it never
                     // carries exact-continue evidence.
                     continues_marker: false,
@@ -686,6 +763,7 @@ impl ChatFrontend {
     /// needs; a Jinja template has neither, so the caller never asks one for a
     /// prefix. A misuse is a typed refusal rather than a silently different
     /// prompt.
+    #[cfg(test)]
     pub fn render_prompt_continuing(
         &self,
         messages: &[Message],
@@ -708,6 +786,84 @@ impl ChatFrontend {
                     start,
                     opts,
                     prefix,
+                    prefix_last_role,
+                    declared_tools,
+                )
+                .map_err(|error| GrammarRefusal::template(format!("dsml encoder: {error}"))),
+            _ => Err(GrammarRefusal::template(
+                "a rendered-prefix continuation is native DSML only",
+            )),
+        }
+    }
+
+    /// Slice-backed variant of [`Self::render_prompt_continuing`] accepting
+    /// borrowed prefix text and special-token ranges directly.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_prompt_continuing_parts(
+        &self,
+        messages: &[Message],
+        start: usize,
+        opts: &RenderOptions,
+        prefix_text: &str,
+        prefix_ranges: &[std::ops::Range<usize>],
+        prefix_leading_system_end: Option<usize>,
+        prefix_last_role: Option<&str>,
+        declared_tools: bool,
+    ) -> Result<ember_core::dsml::RenderedPrompt, GrammarRefusal> {
+        if let Some(refusal) = &self.refusal {
+            return Err(refusal.clone());
+        }
+        match &self.kind {
+            ChatFrontendKind::Native(ChatFamily::DeepSeekV41) if self.dsml.is_some() => self
+                .dsml
+                .as_ref()
+                .expect("the guard checked the encoder is present")
+                .render_prompt_continuing_parts(
+                    messages,
+                    start,
+                    opts,
+                    prefix_text,
+                    prefix_ranges,
+                    prefix_leading_system_end,
+                    prefix_last_role,
+                    declared_tools,
+                )
+                .map_err(|error| GrammarRefusal::template(format!("dsml encoder: {error}"))),
+            _ => Err(GrammarRefusal::template(
+                "a rendered-prefix continuation is native DSML only",
+            )),
+        }
+    }
+
+    /// Suffix-only variant of [`Self::render_prompt_continuing_parts`] that
+    /// renders only the newly appended messages starting at `prefix_len` with
+    /// absolute byte offsets and zero prefix copying.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_prompt_continuing_suffix(
+        &self,
+        messages: &[Message],
+        start: usize,
+        opts: &RenderOptions,
+        prefix_len: usize,
+        prefix_leading_system_end: Option<usize>,
+        prefix_last_role: Option<&str>,
+        declared_tools: bool,
+    ) -> Result<ember_core::dsml::RenderedPromptSuffix, GrammarRefusal> {
+        if let Some(refusal) = &self.refusal {
+            return Err(refusal.clone());
+        }
+        match &self.kind {
+            ChatFrontendKind::Native(ChatFamily::DeepSeekV41) if self.dsml.is_some() => self
+                .dsml
+                .as_ref()
+                .expect("the guard checked the encoder is present")
+                .render_prompt_continuing_suffix(
+                    messages,
+                    start,
+                    opts,
+                    prefix_len,
+                    prefix_leading_system_end,
                     prefix_last_role,
                     declared_tools,
                 )
@@ -755,6 +911,15 @@ impl ChatFrontend {
 /// The template style the vendored DSML encoder renders with: thinking mode
 /// by default, an effort preamble in thinking mode, and the DSML turn markers.
 ///
+/// The prompt encoder's own Python entry point takes `thinking_mode` as an
+/// argument, and its `inference/generate.py` caller passes `"chat"`. The
+/// serving front end is a different caller: the official Flare runtime defaults
+/// both native DeepSeek encoders to thinking enabled and high effort
+/// (`spark-local-inference/docs/model-preparation.md`, "DeepSeek V4 Flash";
+/// `helios/src/frontend/deepseek.rs:156-157` inserts `thinking_mode: thinking`
+/// when the request names neither switch). Prompt format is part of the model
+/// contract, so an absent request control must produce the same prompt here.
+/// An explicit `thinking: false` (or `--no-thinking`) still renders chat mode.
 fn dsml_style() -> TemplateStyle {
     TemplateStyle {
         thinking_by_default: true,
@@ -768,6 +933,33 @@ fn family_label(family: ChatFamily) -> &'static str {
         ChatFamily::Glm53 => "GLM 5.3",
         ChatFamily::DeepSeekV41 => "DeepSeek V4.1",
     }
+}
+
+/// Whether this is one of the exact authenticated canonical Gemma 4
+/// templates. The digest is the acceptance rule; the structure checks are a
+/// defensive assertion that a pinned digest still names Gemma 4 and no other
+/// family's marker.
+fn is_authenticated_canonical_gemma4(source: &str) -> bool {
+    let digest = hex::encode(Sha256::digest(source.as_bytes()));
+    CANONICAL_GEMMA4_TEMPLATE_SHA256.contains(&digest.as_str())
+        && classify_legacy(source) == ChatFormat::Gemma4
+        && has_gemma4_turn_pair(source)
+        && !has_other_family_marker(source)
+}
+
+fn has_gemma4_turn_pair(source: &str) -> bool {
+    source.contains("<|turn>") && source.contains("<turn|>")
+}
+
+fn has_other_family_marker(source: &str) -> bool {
+    source.contains("<start_of_turn>")
+        || source.contains("<|im_start|>")
+        || source.contains("[INST]")
+        || source.contains("[gMASK]")
+        || source.contains("<|assistant|>")
+        || source.contains("DSML")
+        || source.contains("<｜Assistant｜>")
+        || source.contains("<function=example_function_name>")
 }
 
 /// Recognise only the legacy marker families. This is the exact set of

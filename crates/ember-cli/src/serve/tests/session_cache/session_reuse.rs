@@ -681,7 +681,7 @@ fn a_hit_extends_its_entry_in_the_reused_row() {
 ///
 /// An `--mtp` boot used to refuse a page-pool lease, so its session cache
 /// fell back to the static slices and an MTP hit could never grow its entry
-/// . With the pool wired through the speculative ladder the
+/// (docs/442 §4). With the pool wired through the speculative ladder the
 /// whole cycle is one conversation: turn 1 snapshots the last whole prompt
 /// page and stores it, turn 2 restores that row, prefills only the suffix
 /// and snapshots the next page boundary, and the hit finalizer adopts the
@@ -850,6 +850,7 @@ fn a_dense_arm_restores_a_speculative_entry_and_grows_it() {
             80,
             false,
             false,
+            false,
             true,
         )
         .expect("the dense arm plans");
@@ -999,6 +1000,16 @@ fn a_dense_arm_restores_a_speculative_entry_and_grows_it() {
     assert_eq!(read_back.resume.prefix_len, 80);
 }
 
+/// A C4 wave's dense checkpoint is stored and grows across turns.
+///
+/// C1 stores a speculative checkpoint because its turns are one-lane. A
+/// four-lane wave is dense by construction (`ArmReason::MultiLane`), so the
+/// old `dense_arm` gate suppressed every store and every cross-arm
+/// extension: the pool kept only the short C1 spans, and each C4 turn
+/// re-prefilled its growing suffix. The receipt (c29664) measures that as
+/// 529,494 prefill tokens against the default arm's 319,958, cached 28.9 %
+/// against 57.1 %, and nine `dense_arm` suppressions against zero. This is
+/// the same four-lane admission shape on CPU.
 #[test]
 fn an_mtp_boot_stores_and_grows_a_dense_wave_checkpoint_at_c4() {
     let page = 16usize;
@@ -1259,6 +1270,10 @@ fn a_bounded_mask_uses_the_admission_cohort() {
     assert_eq!(serving.cached[0].key.span(), 64);
 }
 
+/// The continuation-mode namespace is part of the cache identity: the same
+/// boot's ordinary namespace is not a candidate for a continuation entry,
+/// and vice versa. This is the dense-vs-speculative separation hyperflare's
+/// host store makes with its continuation-state byte.
 #[test]
 fn a_dense_namespace_does_not_restore_a_continuation_entry() {
     let page = 16usize;

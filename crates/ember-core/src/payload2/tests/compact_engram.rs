@@ -1,4 +1,4 @@
-//! Compact rank-local Engram staging tests.
+//! Compact rank-local Engram staging tests (rc#46).
 
 use super::*;
 
@@ -34,6 +34,11 @@ fn engram_buffer(
     }
 }
 
+/// A rank execution with one decode consumer and the five Engram buffers at
+/// `heads` hash columns per position. The request ring and upstream's
+/// advisory prefetch mailbox (hyperflare-inference #566: row ids, then count
+/// and sequence words) belong to the fixture's mapped-host `host-requests`
+/// allocation, the mailbox right after the ring.
 fn engram_execution(heads: u64, tokens: u64) -> Execution {
     Execution {
         abi_version: 5,
@@ -98,11 +103,11 @@ fn engram_execution(heads: u64, tokens: u64) -> Execution {
     }
 }
 
-/// The four-rank table-14 catalog as the signed wire declares it, with synthetic
+/// The Wave-6 table-14 catalog as the signed wire declares it, with synthetic
 /// shard planes inside one synthetic payload descriptor. Returns the catalog
 /// and the descriptor length that covers every plane.
-fn tp4_t14_engram() -> (EngramWire, u64) {
-    let (offsets, spans) = tp4_t14_layout();
+fn wave6_t14_engram() -> (EngramWire, u64) {
+    let (offsets, spans) = wave6_t14_layout();
     let rows: u64 = spans.iter().map(|span| span.1).sum();
     let total_weights: u64 = spans.iter().map(|span| span.1 * 256).sum();
     let total_scales: u64 = spans.iter().map(|span| span.1 * 8).sum();
@@ -151,7 +156,7 @@ fn tp4_t14_engram() -> (EngramWire, u64) {
             30921347202721,
             82619226485591,
         ],
-        primes: TP4_T14_PRIMES.to_vec(),
+        primes: WAVE6_T14_PRIMES.to_vec(),
         offsets: offsets.to_vec(),
         weight_buffer: "engram_14_weights".into(),
         scale_buffer: "engram_14_scales".into(),
@@ -191,7 +196,7 @@ fn compact_plan(engram: &EngramWire, rank: u32, execution: &Execution) -> Payloa
     .unwrap_or_else(|error| panic!("rank {rank} compact Engram plan: {error}"))
 }
 
-/// A four-rank payload-2 package whose planted Engram catalog is the four-rank
+/// A four-rank payload-2 package whose planted Engram catalog is the Wave-6
 /// table-14 geometry with rank-local compact buffers.
 ///
 /// The package is the signed two-rank ABI5 handoff fixture; this test plants
@@ -205,7 +210,7 @@ fn compact_world_package() -> (PathBuf, Payload2) {
     let layout = container::read_header(&mut file).unwrap();
     let mut p2 = Payload2::open(&path, &layout, &mut file).unwrap();
     let execution = engram_execution(COMPACT_HEADS, COMPACT_TOKENS);
-    let (engram, payload_len) = tp4_t14_engram();
+    let (engram, payload_len) = wave6_t14_engram();
     let templates = [p2.rank_views[0].clone(), p2.rank_views[1].clone()];
     let mut views = Vec::with_capacity(COMPACT_WORLD);
     for rank in 0..COMPACT_WORLD as u32 {
@@ -275,6 +280,55 @@ fn compact_six_head_package_is_admitted_and_planned_on_every_rank() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn packed_prefill_engram_consumers_use_the_shared_token_extent() {
+    let (dir, mut p2) = compact_world_package();
+    for (name, kind) in [
+        ("packed_prefill2x4", "prefill"),
+        ("terminal_packed_prefill2x4", "terminal_prefill"),
+    ] {
+        let graph = &mut p2.selected_rank.execution.as_mut().unwrap().graphs[0];
+        graph.name = name.into();
+        graph.kind = kind.into();
+        graph.batch_capacity = 2;
+        graph.packed_token_capacity = COMPACT_TOKENS;
+        // This is the rank's only consumer. Skipping its name or counting
+        // batch * token rows would both refuse the four-row Engram buffers.
+        p2.validate_engram_geometry().unwrap();
+    }
+    // Compact packed-terminal-prefill-b{B}-w{W}-p{P} and packed-prefill-b{B}-w{W}-p{P}
+    // (wide and narrow): batch=4, token=2, packed=4 (4 * 2 = 8 > 4) must validate
+    // against `packed` (4).
+    for (name, kind) in [
+        ("packed-terminal-prefill-b4-w2-p4", "terminal_prefill"),
+        (
+            "narrow-packed-terminal-prefill-b4-w2-p4",
+            "terminal_prefill",
+        ),
+        ("packed-prefill-b4-w2-p4", "prefill"),
+        ("narrow-packed-prefill-b4-w2-p4", "prefill"),
+    ] {
+        let graph = &mut p2.selected_rank.execution.as_mut().unwrap().graphs[0];
+        graph.name = name.into();
+        graph.kind = kind.into();
+        graph.batch_capacity = 4;
+        graph.token_capacity = 2;
+        graph.packed_token_capacity = COMPACT_TOKENS;
+        p2.validate_engram_geometry().unwrap();
+    }
+    // The Engram-only plan checks siblings' own signed descriptors too; a
+    // four-row hash buffer may not mask an eight-row graph on rank 3.
+    let graph = &mut p2.rank_views[3].body.execution.as_mut().unwrap().graphs[0];
+    graph.name = "packed_prefill2x8".into();
+    graph.kind = "prefill".into();
+    graph.batch_capacity = 2;
+    graph.token_capacity = 8;
+    graph.packed_token_capacity = COMPACT_TOKENS;
+    let err = p2.validate_engram_geometry().unwrap_err();
+    assert!(err.to_string().contains("packed_prefill2x8"), "{err}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A declared width that is neither canonical nor `canonical / world` is
 /// refused by name, not treated as either layout.
 #[test]
@@ -288,7 +342,7 @@ fn compact_widths_outside_the_recipe_are_refused_by_name() {
             token_map: vec![0, 1],
             pad_token_id: 0,
             compressed_vocabulary: 99_092,
-            tables: vec![tp4_table14_with(0, Some(width as usize))],
+            tables: vec![wave6_table14_with(0, Some(width as usize))],
         };
         p2.engram = Some(engram.clone());
         p2.rank_views[0].engram = Some(engram);
@@ -332,9 +386,9 @@ fn compact_sibling_ranks_must_agree_on_the_hash_width() {
 /// each named refusal is reachable without a package-shaped fixture.
 #[test]
 fn compact_staging_acceptance_matrix_is_fail_closed() {
-    let (engram, _) = tp4_t14_engram();
+    let (engram, _) = wave6_t14_engram();
     let wire = &engram.tables[0];
-    let (_, spans) = tp4_t14_layout();
+    let (_, spans) = wave6_t14_layout();
     let (first_row, rows) = spans[0];
     let total_rows: u64 = spans.iter().map(|span| span.1).sum();
 
@@ -390,7 +444,7 @@ fn compact_staging_acceptance_matrix_is_fail_closed() {
 
     // Rank 0 owns heads 0, 4, 8, 12, 16, 20; ending the span before head 20's
     // offset leaves five owned columns while six are declared.
-    let before_head_20 = TP4_T14_OFFSETS[20];
+    let before_head_20 = WAVE6_T14_OFFSETS[20];
     let error = super::parse::engram_staging(wire, 0, 0, before_head_20, 4, Some(6))
         .expect_err("declared width disagrees with owned columns");
     assert!(
@@ -454,12 +508,12 @@ fn compact_catalog_warm_extent_is_the_staged_weight_plane() {
 /// JSON is byte-identical to the pre-compact one.
 #[test]
 fn full_engram_plan_json_omits_the_compact_field() {
-    let full = serde_json::to_value(tp4_table14(0)).expect("full plan JSON");
+    let full = serde_json::to_value(wave6_table14(0)).expect("full plan JSON");
     assert!(
         full.get("staged_heads").is_none(),
         "full layout must not grow a staged_heads key: {full}"
     );
-    let compact = serde_json::to_value(tp4_table14_with(0, Some(6))).expect("compact plan JSON");
+    let compact = serde_json::to_value(wave6_table14_with(0, Some(6))).expect("compact plan JSON");
     assert_eq!(compact["staged_heads"], 6);
 }
 
@@ -552,6 +606,9 @@ fn engram_binding_mutations_are_refused_by_name() {
     );
 }
 
+/// Upstream's `EngramTable.prefetch_buffer` (field 16, hyperflare-inference
+/// #566) is a declared field: the reader carries the name, and a table without
+/// it reads as empty — the advisory path is absent, not malformed.
 #[test]
 fn the_prefetch_field_is_read_from_the_wire() {
     use crate::pb::{put_msg, put_str, put_u64};

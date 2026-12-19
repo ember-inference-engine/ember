@@ -1,8 +1,13 @@
 //! The declared context window: page spans and the checks that refuse
 //! a window the cache cannot back. Moved out of `contract_stage.rs` unchanged.
 use super::*;
+use std::borrow::Cow;
 /// A request whose page window runs past the cache pages this boot mapped.
 ///
+/// `page_window` is where a request's pages become physical ids, so it is the seam
+/// that has to refuse a request that would name a page nobody backed. The HTTP seam
+/// reports this as `400` / `context_limit` (`docs/35-http-error-contract.md`) and
+/// `docs/43-cache-budget.md` records why the bound exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextLimit {
     /// First page id the request would own.
@@ -76,6 +81,15 @@ pub fn check_page_window(
     Ok(())
 }
 
+/// A request whose prompt plus requested answer exceeds the sequence window
+/// this boot can address. Ember refuses it with a typed `400`; the route's wire
+/// code is `context_limit` on chat and `context_length_exceeded` on the
+/// non-chat routes (`docs/35-http-error-contract.md`). The value is the
+/// declared context bounded by the `page_tables` row when the package declares
+/// one (`Serving::context_limit_tokens`), so the message names the request
+/// window rather than claiming the package declared a smaller context. Ember's
+/// page bound (`docs/43`) is physical cache memory, not the model contract, so
+/// both checks are needed: pages can fit while the request window does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextWindow {
     pub prompt: u64,
@@ -200,9 +214,9 @@ pub fn validated_page_window(
     base: i64,
     backed: Option<u64>,
     leased: &[i32],
-) -> Result<Vec<i32>> {
+) -> Result<Cow<'_, [i32]>> {
     if leased.is_empty() {
-        return page_window(page_tokens, prompt_len, budget, base, backed);
+        return page_window(page_tokens, prompt_len, budget, base, backed).map(Cow::Owned);
     }
     let page_tokens = page_tokens.max(1);
     // Growth is lazy: the lease carries the prompt's pages and may carry the
@@ -228,5 +242,6 @@ pub fn validated_page_window(
             );
         }
     }
-    Ok(leased.to_vec())
+    Ok(Cow::Borrowed(leased))
 }
+

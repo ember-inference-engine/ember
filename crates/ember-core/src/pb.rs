@@ -1,7 +1,7 @@
 //! Minimal protobuf wire-format reader and writer.
 //!
 //! Flare ships no `.proto` files; every schema in this crate was recovered
-//! empirically. A generic decoder is therefore the
+//! empirically (see `docs/01-format.md`). A generic decoder is therefore the
 //! right primitive: it lets us parse what is there, tolerate fields we have
 //! not identified, and re-emit bytes exactly.
 

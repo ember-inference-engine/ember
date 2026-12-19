@@ -2,6 +2,9 @@
 //! package; a malformed graph inside a served family still refuses it.
 use super::*;
 
+mod dpep_catalog;
+mod dual_mode_boundary;
+
 fn scheduler_graph(
     name: &str,
     kind: &str,
@@ -15,7 +18,11 @@ fn scheduler_graph(
         sampling_mode: "general".to_string(),
         batch_capacity: batch,
         token_capacity: tokens,
-        packed_token_capacity: batch * tokens,
+        packed_token_capacity: if kind == "speculative" {
+            batch * tokens
+        } else {
+            0
+        },
         prefill_capacity: 0,
         draft_tokens: Some(tokens.saturating_sub(1)),
         verify_tokens: Some(tokens),
@@ -158,6 +165,114 @@ fn a_non_ember_speculative_name_is_set_aside_even_with_an_mtp_source() {
 }
 
 #[test]
+fn upstream_narrow_dual_catalog_matches_internal_graphs() {
+    let families = [
+        (
+            "narrow-packed-speculative4x8-drafts7-tokens16",
+            "packed-speculative4x8-drafts7-tokens16",
+            4,
+            8,
+            16,
+            7,
+        ),
+        (
+            "narrow-packed-speculative2x8-drafts3-tokens7",
+            "packed-speculative2x8-drafts3-tokens7",
+            2,
+            8,
+            7,
+            3,
+        ),
+        ("narrow-speculative4x8", "speculative4x8", 4, 8, 32, 7),
+    ];
+    for (narrow, internal, batch, tokens, packed, drafts) in families {
+        assert_eq!(strip_narrow_graph_prefix(narrow), Some(internal));
+        assert!(is_narrow_graph_name(narrow));
+        assert_eq!(is_served_graph_name(narrow), is_served_graph_name(internal));
+        assert!(is_served_graph_name(narrow));
+        assert_eq!(
+            crate::mtp::SpecGraph::from_any_name(strip_narrow_graph_prefix(narrow).unwrap()),
+            crate::mtp::SpecGraph::from_any_name(internal)
+        );
+
+        for name in [narrow, internal] {
+            let mut row = scheduler_graph(name, "speculative", batch, tokens, 1);
+            row.packed_token_capacity = packed;
+            row.draft_tokens = Some(drafts);
+            let dir = directory(vec![row], Vec::new());
+            let mut contract = contract(&[(name, 8)]);
+            contract.graphs[0].draft_cursor = Some("draft_cursor".to_string());
+            validate_execution_shape(&dir, &contract, 8)
+                .unwrap_or_else(|error| panic!("{name} must follow the speculative path: {error}"));
+            assert!(
+                unserved_graphs(&dir, &contract).is_empty(),
+                "{name} must not be logged as present, not used"
+            );
+        }
+    }
+
+    for (narrow, internal, kind, operation, batch, tokens) in [
+        ("narrow-resume4", "resume4", "resume", 6, 4, 1),
+        ("narrow-prefill128", "prefill128", "prefill", 4, 1, 128),
+        (
+            "narrow-terminal_prefill2048",
+            "terminal_prefill2048",
+            "terminal_prefill",
+            crate::contract::TERMINAL_PREFILL,
+            1,
+            2048,
+        ),
+    ] {
+        assert_eq!(strip_narrow_graph_prefix(narrow), Some(internal));
+        assert_eq!(is_served_graph_name(narrow), is_served_graph_name(internal));
+        for name in [narrow, internal] {
+            let dir = directory(
+                vec![scheduler_graph(name, kind, batch, tokens, 0)],
+                Vec::new(),
+            );
+            let contract = contract(&[(name, operation)]);
+            validate_execution_shape(&dir, &contract, 8)
+                .unwrap_or_else(|error| panic!("{name} must follow the {kind} path: {error}"));
+            assert!(unserved_graphs(&dir, &contract).is_empty());
+        }
+    }
+
+    let malformed = "narrow-speculative16x129";
+    let dir = directory(
+        vec![scheduler_graph(malformed, "speculative", 16, 129, 1)],
+        Vec::new(),
+    );
+    let error = validate_execution_shape(&dir, &contract(&[(malformed, 8)]), 8)
+        .expect_err("a narrow prefix must not hide a malformed speculative name");
+    assert!(
+        error.to_string().contains("not named speculative"),
+        "{error}"
+    );
+
+    let unsupported = "narrow-future-block";
+    let dir = directory(
+        vec![scheduler_graph(unsupported, "frobnicate", 4, 4, 0)],
+        Vec::new(),
+    );
+    let unsupported_contract = contract(&[(unsupported, 15)]);
+    validate_execution_shape(&dir, &unsupported_contract, 8).unwrap();
+    assert_eq!(
+        unserved_graphs(&dir, &unsupported_contract)[0].name,
+        unsupported
+    );
+
+    let nested = "narrow-narrow-prefill128";
+    assert_eq!(strip_narrow_graph_prefix(nested), None);
+    let dir = directory(
+        vec![scheduler_graph(nested, "prefill", 1, 128, 0)],
+        Vec::new(),
+    );
+    let nested_contract = contract(&[(nested, 4)]);
+    validate_execution_shape(&dir, &nested_contract, 8).unwrap();
+    assert_eq!(unserved_graphs(&dir, &nested_contract)[0].name, nested);
+}
+
+#[test]
 fn a_served_family_graph_keeps_every_check() {
     // A speculative name outside the 1..=128 horizon ceiling.
     let dir = directory(
@@ -223,6 +338,205 @@ fn a_served_family_graph_keeps_every_check() {
 }
 
 #[test]
+fn packed_prefill_geometry_is_checked_for_both_served_families() {
+    for (name, kind, operation) in [
+        ("packed_prefill4x4096", "prefill", 4),
+        (
+            "terminal_packed_prefill4x4096",
+            "terminal_prefill",
+            crate::contract::TERMINAL_PREFILL,
+        ),
+    ] {
+        let contract = contract(&[(name, operation)]);
+        for (batch, packed, valid) in [
+            (4, 4096, true),
+            (4, 0, true),
+            (1, 0, true),
+            (0, 4096, false),
+            (1, 4096, false),
+            (4, 4095, false),
+            (4, 16384, false),
+        ] {
+            let mut row = scheduler_graph(name, kind, batch, 4096, 0);
+            row.packed_token_capacity = packed;
+            let dir = directory(vec![row], Vec::new());
+            assert!(unserved_graphs(&dir, &contract).is_empty());
+            let result = validate_execution_shape(&dir, &contract, 8);
+            if valid {
+                result.unwrap();
+            } else {
+                let message = result.unwrap_err().to_string();
+                assert!(message.contains(name), "{message}");
+                assert!(message.contains("packed_token_capacity"), "{message}");
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_packed_terminal_prefill_geometry_is_validated_for_wide_and_narrow() {
+    for prefix in ["", "narrow-"] {
+        for (batch, width, packed) in [
+            (4u64, 128u64, 512u64),
+            (8, 128, 1024),
+            (16, 128, 1024),
+            (16, 128, 2048),
+        ] {
+            let name = format!("{prefix}packed-terminal-prefill-b{batch}-w{width}-p{packed}");
+            assert!(is_served_graph_name(&name), "{name} must be served");
+            assert_eq!(
+                is_narrow_graph_name(&name),
+                !prefix.is_empty(),
+                "{name} narrow classification mismatch"
+            );
+            let mut row = scheduler_graph(&name, "terminal_prefill", batch, width, 0);
+            row.packed_token_capacity = packed;
+            let dir = directory(vec![row], Vec::new());
+            let c = contract(&[(&name, crate::contract::TERMINAL_PREFILL)]);
+            assert!(unserved_graphs(&dir, &c).is_empty());
+            validate_execution_shape(&dir, &c, 8).unwrap();
+        }
+    }
+    // Reject wrong kind, zero packed capacity, name/descriptor mismatch, and out-of-bounds packed extent.
+    for (name, kind, batch, width, packed) in [
+        (
+            "packed-terminal-prefill-b4-w128-p512",
+            "prefill",
+            4,
+            128,
+            512,
+        ),
+        (
+            "packed-terminal-prefill-b4-w128-p512",
+            "terminal_prefill",
+            4,
+            128,
+            0,
+        ),
+        (
+            "packed-terminal-prefill-b8-w128-p1024",
+            "terminal_prefill",
+            4,
+            128,
+            1024,
+        ),
+        (
+            "packed-terminal-prefill-b4-w128-p1024",
+            "terminal_prefill",
+            4,
+            128,
+            1024,
+        ),
+        (
+            "packed-terminal-prefill-b4-w128-p64",
+            "terminal_prefill",
+            4,
+            128,
+            64,
+        ),
+        (
+            "packed-terminal-prefill-b1-w128-p128",
+            "terminal_prefill",
+            1,
+            128,
+            128,
+        ),
+        (
+            "packed-terminal-prefill-malformed",
+            "terminal_prefill",
+            4,
+            128,
+            512,
+        ),
+    ] {
+        let mut row = scheduler_graph(name, kind, batch, width, 0);
+        row.packed_token_capacity = packed;
+        let op = if kind == "terminal_prefill" {
+            crate::contract::TERMINAL_PREFILL
+        } else {
+            4
+        };
+        let dir = directory(vec![row], Vec::new());
+        let c = contract(&[(name, op)]);
+        assert!(
+            validate_execution_shape(&dir, &c, 8).is_err(),
+            "expected refusal for ({name}, {kind}, b={batch}, w={width}, p={packed})"
+        );
+    }
+}
+
+#[test]
+fn compact_packed_encoder_prefill_geometry_is_validated_for_wide_and_narrow() {
+    for prefix in ["", "narrow-"] {
+        for (batch, width, packed) in [
+            (2u64, 2048u64, 4096u64),
+            (4, 1024, 4096),
+            (8, 512, 4096),
+            (4, 128, 512),
+        ] {
+            let name = format!("{prefix}packed-prefill-b{batch}-w{width}-p{packed}");
+            assert!(is_served_graph_name(&name), "{name} must be served");
+            assert_eq!(
+                is_narrow_graph_name(&name),
+                !prefix.is_empty(),
+                "{name} narrow classification mismatch"
+            );
+            let mut row = scheduler_graph(&name, "prefill", batch, width, 0);
+            row.packed_token_capacity = packed;
+            let dir = directory(vec![row], Vec::new());
+            let c = contract(&[(&name, 4)]);
+            assert!(unserved_graphs(&dir, &c).is_empty());
+            validate_execution_shape(&dir, &c, 8).unwrap();
+        }
+    }
+    // Reject wrong kind, zero packed capacity, name/descriptor mismatch, and out-of-bounds packed extent.
+    for (name, kind, batch, width, packed) in [
+        (
+            "packed-prefill-b2-w2048-p4096",
+            "terminal_prefill",
+            2,
+            2048,
+            4096,
+        ),
+        ("packed-prefill-b2-w2048-p4096", "prefill", 2, 2048, 0),
+        ("packed-prefill-b4-w1024-p4096", "prefill", 2, 1024, 4096),
+        ("packed-prefill-b2-w2048-p8192", "prefill", 2, 2048, 8192),
+        ("packed-prefill-b4-w1024-p512", "prefill", 4, 1024, 512),
+        ("packed-prefill-b1-w2048-p2048", "prefill", 1, 2048, 2048),
+        ("packed-prefill-malformed", "prefill", 2, 2048, 4096),
+    ] {
+        let mut row = scheduler_graph(name, kind, batch, width, 0);
+        row.packed_token_capacity = packed;
+        let op = if kind == "terminal_prefill" {
+            crate::contract::TERMINAL_PREFILL
+        } else {
+            4
+        };
+        let dir = directory(vec![row], Vec::new());
+        let c = contract(&[(name, op)]);
+        assert!(
+            validate_execution_shape(&dir, &c, 8).is_err(),
+            "expected refusal for ({name}, {kind}, b={batch}, w={width}, p={packed})"
+        );
+    }
+}
+
+#[test]
+fn packed_prefill_capacity_is_not_a_general_token_override() {
+    for (name, kind, operation) in [("decode4", "decode", 5), ("init4", "init", 1)] {
+        let mut row = scheduler_graph(name, kind, 4, 1, 0);
+        row.packed_token_capacity = row.token_capacity;
+        let err = validate_execution_shape(
+            &directory(vec![row], Vec::new()),
+            &contract(&[(name, operation)]),
+            8,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("packed_token_capacity"), "{err}");
+    }
+}
+
+#[test]
 fn a_reserved_operation_outside_every_family_is_set_aside() {
     let dir = directory(
         vec![scheduler_graph("proposal32x8", "speculative", 32, 8, 1)],
@@ -238,7 +552,7 @@ fn a_completion_table_wider_than_eight_tokens_is_accepted() {
         vec![scheduler_graph("decode1", "decode", 1, 1, 0)],
         vec![completion_buffer(&[2, 16, 40])],
     );
-    validate_completion_geometry(&dir, 24).expect("the package declares 16 + 24 words per row");
+    validate_completion_geometry(&dir, 24).expect("#49 declares 16 + 24 words per row");
     // The declared row still has to match the declared capacity.
     let err =
         validate_completion_geometry(&dir, 8).expect_err("a 40-word row cannot be read as T = 8");
@@ -350,4 +664,114 @@ fn abi6_accepts_wide_packed_speculative_graph_and_completion_geometry_up_to_128(
     let err =
         validate_completion_geometry(&dir_abi5, 4).expect_err("ABI 5 rejects shallow 20-word rows");
     assert!(err.to_string().contains("ABI 5"), "{err}");
+}
+
+#[test]
+fn wide_coexec_prefill_graphs_validate_strictly_and_narrow_twins_stay_unserved() {
+    for (name, tokens) in [
+        ("coexec_prefill512", 512),
+        ("coexec_prefill1024", 1024),
+        ("coexec_prefill2048", 2048),
+        ("coexec_prefill4096", 4096),
+        ("coexec_prefill2048-no-mtp", 2048),
+    ] {
+        assert!(is_served_graph_name(name), "{name} must be served");
+        let dir = directory(
+            vec![scheduler_graph(name, "prefill", 1, tokens, 0)],
+            Vec::new(),
+        );
+        let c = contract(&[(name, 4)]);
+        validate_execution_shape(&dir, &c, 8)
+            .unwrap_or_else(|e| panic!("{name} must validate: {e}"));
+        assert!(unserved_graphs(&dir, &c).is_empty());
+    }
+
+    // Wide-only: `narrow-coexec_prefill*` is outside served families.
+    let narrow = "narrow-coexec_prefill2048";
+    assert!(!is_served_graph_name(narrow));
+    let dir_narrow = directory(
+        vec![scheduler_graph(narrow, "prefill", 1, 2048, 0)],
+        Vec::new(),
+    );
+    let c_narrow = contract(&[(narrow, 4)]);
+    validate_execution_shape(&dir_narrow, &c_narrow, 8).unwrap();
+    assert_eq!(unserved_graphs(&dir_narrow, &c_narrow)[0].name, narrow);
+
+    // Malformed / disagreeing coexec_prefill descriptors fail closed.
+    for (name, kind, batch, tokens, packed, op) in [
+        ("coexec_prefill", "prefill", 1, 512, 0, 4),
+        ("coexec_prefill0", "prefill", 1, 0, 0, 4),
+        ("coexec_prefill02048", "prefill", 1, 2048, 0, 4),
+        ("coexec_prefill02048-no-mtp", "prefill", 1, 2048, 0, 4),
+        ("coexec_prefill2048", "terminal_prefill", 1, 2048, 0, 14),
+        ("coexec_prefill2048", "prefill", 2, 2048, 0, 4),
+        ("coexec_prefill2048", "prefill", 1, 1024, 0, 4),
+        ("coexec_prefill2048", "prefill", 1, 2048, 2048, 4),
+    ] {
+        let mut row = scheduler_graph(name, kind, batch, tokens, 0);
+        row.packed_token_capacity = packed;
+        let dir = directory(vec![row], Vec::new());
+        let c = contract(&[(name, op)]);
+        assert!(
+            validate_execution_shape(&dir, &c, 8).is_err(),
+            "expected refusal for ({name}, {kind}, b={batch}, t={tokens}, p={packed})"
+        );
+    }
+}
+
+#[test]
+fn wide_cp_prefill_graphs_validate_strictly_and_narrow_twins_stay_unserved() {
+    for (name, tokens) in [
+        ("cp4_prefill4096", 4096),
+        ("cp4_prefill8192", 8192),
+        ("cp4_prefill16384", 16384),
+        ("cp4_prefill16384-no-mtp", 16384),
+        ("cp2_prefill4096", 4096),
+        ("cp2_prefill8192", 8192),
+        ("cp2_prefill8192-no-mtp", 8192),
+    ] {
+        assert!(is_served_graph_name(name), "{name} must be served");
+        let dir = directory(
+            vec![scheduler_graph(name, "prefill", 1, tokens, 0)],
+            Vec::new(),
+        );
+        let c = contract(&[(name, 4)]);
+        validate_execution_shape(&dir, &c, 8)
+            .unwrap_or_else(|e| panic!("{name} must validate: {e}"));
+        assert!(unserved_graphs(&dir, &c).is_empty());
+    }
+
+    // Wide-only: `narrow-cp4_prefill*` and `narrow-cp2_prefill*` remain unserved.
+    for narrow in ["narrow-cp4_prefill16384", "narrow-cp2_prefill8192"] {
+        assert!(!is_served_graph_name(narrow));
+        let dir_narrow = directory(
+            vec![scheduler_graph(narrow, "prefill", 1, 8192, 0)],
+            Vec::new(),
+        );
+        let c_narrow = contract(&[(narrow, 4)]);
+        validate_execution_shape(&dir_narrow, &c_narrow, 8).unwrap();
+        assert_eq!(unserved_graphs(&dir_narrow, &c_narrow)[0].name, narrow);
+    }
+
+    // Malformed / misaligned / disagreeing CP descriptors fail closed.
+    for (name, kind, batch, tokens, packed, op) in [
+        ("cp4_prefill", "prefill", 1, 4096, 0, 4),
+        ("cp4_prefill0", "prefill", 1, 0, 0, 4),
+        ("cp4_prefill04096", "prefill", 1, 4096, 0, 4),
+        ("cp4_prefill4092", "prefill", 1, 4092, 0, 4), // not divisible by 8
+        ("cp2_prefill4094", "prefill", 1, 4094, 0, 4), // not divisible by 4
+        ("cp4_prefill8192", "terminal_prefill", 1, 8192, 0, 14),
+        ("cp4_prefill8192", "prefill", 2, 8192, 0, 4),
+        ("cp4_prefill8192", "prefill", 1, 4096, 0, 4),
+        ("cp2_prefill8192", "prefill", 1, 8192, 8192, 4),
+    ] {
+        let mut row = scheduler_graph(name, kind, batch, tokens, 0);
+        row.packed_token_capacity = packed;
+        let dir = directory(vec![row], Vec::new());
+        let c = contract(&[(name, op)]);
+        assert!(
+            validate_execution_shape(&dir, &c, 8).is_err(),
+            "expected refusal for ({name}, {kind}, b={batch}, t={tokens}, p={packed})"
+        );
+    }
 }

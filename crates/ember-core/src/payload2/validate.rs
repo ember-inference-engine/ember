@@ -3,7 +3,49 @@
 //! The payload-2 format gates live in [`super::facts`]; the derivation,
 //! stored-byte and tuning logic below is Ember's own.
 
-pub use super::facts::is_served_graph_name;
+pub use super::facts::{
+    is_cp_decode_graph_name, is_served_graph_name, strip_cp_decode_graph_prefix,
+    NARROW_GRAPH_PREFIX,
+};
+
+/// Strip [`NARROW_GRAPH_PREFIX`] when `name` names a served graph inside the
+/// embedded TP-Attention + EP-MoE narrow graph family.
+///
+/// The returned logical name is the grammar and selection key used by the
+/// existing unprefixed serving path.
+#[must_use]
+pub fn strip_narrow_graph_prefix(name: &str) -> Option<&str> {
+    let tail = name.strip_prefix(NARROW_GRAPH_PREFIX)?;
+    if tail.starts_with(NARROW_GRAPH_PREFIX)
+        || tail.starts_with("coexec_prefill")
+        || tail.starts_with("cp4_")
+        || tail.starts_with("cp2_")
+    {
+        return None;
+    }
+    is_served_graph_name(tail).then_some(tail)
+}
+
+/// Strip either [`NARROW_GRAPH_PREFIX`] or a CP sharded-KV decode prefix
+/// (`cp2_`, `cp4_`) to obtain the underlying logical decode/speculative graph
+/// name.
+#[must_use]
+pub fn strip_logical_decode_graph_prefix(name: &str) -> &str {
+    if let Some(tail) = strip_narrow_graph_prefix(name) {
+        return tail;
+    }
+    if let Some((_, tail)) = strip_cp_decode_graph_prefix(name) {
+        return tail;
+    }
+    name
+}
+
+/// True when `name` names a served graph inside the embedded
+/// TP-Attention + EP-MoE `narrow-*` graph family.
+#[must_use]
+pub fn is_narrow_graph_name(name: &str) -> bool {
+    strip_narrow_graph_prefix(name).is_some()
+}
 // The gates below are re-exported for the existing `validate::` surface; this
 // module consumes most of them, and the glob keeps the fact set available here.
 #[allow(unused_imports)]
@@ -24,16 +66,16 @@ fn sorted_disjoint_spans_cover(spans: &[(u64, u64)], offset: u64, end: u64) -> b
 
 impl Payload2 {
     pub(super) fn validate_authenticated(&self) -> Result<()> {
-        self.validate_publisher()?;
         let envelope = Msg::new(&self.raw);
-        let package =
-            Msg::new(envelope.bytes(4)?.ok_or_else(|| {
-                Error::Manifest("payload envelope carries no package body".into())
-            })?);
+        let package_body = envelope
+            .bytes(4)?
+            .ok_or_else(|| Error::Manifest("payload envelope carries no package body".into()))?;
+        self.validate_publisher_body(package_body)?;
 
-        let mut deployment_ids = BTreeSet::new();
+        let mut deployment_ids: FastSet<&str> =
+            fast_set_with_capacity(self.package_commitments.len());
         for commitment in &self.package_commitments {
-            if !deployment_ids.insert(commitment.deployment_id.clone()) {
+            if !deployment_ids.insert(commitment.deployment_id.as_str()) {
                 return Err(Error::Manifest(format!(
                     "duplicate deployment id {:?} in the signed package body",
                     commitment.deployment_id
@@ -63,33 +105,35 @@ impl Payload2 {
                 "deployment architecture must name a compute capability".into(),
             ));
         }
-        let mut committed_ranks = BTreeSet::new();
         for (position, commitment) in deployment_body.rank_commitments.iter().enumerate() {
             if commitment.rank as usize != position {
                 return Err(Error::Manifest(
                     "rank commitments must be ordered from zero".into(),
                 ));
             }
-            if !committed_ranks.insert(commitment.rank) {
-                return Err(Error::Manifest("duplicate rank commitment".into()));
-            }
         }
-        if !committed_ranks.contains(&0) {
+        if deployment_body.rank_commitments.is_empty() {
             return Err(Error::Manifest(
                 "deployment signs no rank 0; this reader materializes rank 0".into(),
             ));
         }
 
-        let mut asset_names = BTreeSet::new();
-        let declared_assets = package.msgs(9)?.len();
+        let mut declared_assets = 0usize;
+        for field in crate::pb::iter_fields(package_body) {
+            let field = field?;
+            if field.num == 9 && field.as_bytes().is_some() {
+                declared_assets += 1;
+            }
+        }
         if declared_assets != self.asset_plans.len() {
             return Err(Error::Manifest(format!(
                 "package body declares {declared_assets} asset(s) but {} were parsed",
                 self.asset_plans.len()
             )));
         }
+        let mut asset_names: FastSet<&str> = fast_set_with_capacity(self.asset_plans.len());
         for plan in &self.asset_plans {
-            if !asset_names.insert(plan.name.clone()) {
+            if !asset_names.insert(plan.name.as_str()) {
                 return Err(Error::Manifest(format!(
                     "duplicate frontend asset name {:?}",
                     plan.name
@@ -116,7 +160,7 @@ impl Payload2 {
         &self,
         relocations: &[Relocation],
         extent: u64,
-        allocations: &BTreeMap<String, u64>,
+        allocations: &FastMap<&str, (usize, u64)>,
         owner_spans: Option<&[(u64, u64)]>,
     ) -> Result<()> {
         for relocation in relocations {
@@ -124,7 +168,7 @@ impl Payload2 {
                 .target
                 .as_ref()
                 .ok_or_else(|| Error::Manifest("relocation has no target".into()))?;
-            let target_extent = *allocations.get(allocation).ok_or_else(|| {
+            let &(_, target_extent) = allocations.get(allocation.as_str()).ok_or_else(|| {
                 Error::Manifest(format!("relocation names absent allocation {allocation:?}"))
             })?;
             if *target_offset >= target_extent {
@@ -272,7 +316,7 @@ impl Payload2 {
     /// into the synthetic image:
     ///
     /// * every payload slice a consumer materializes (initializers, module
-    ///   globals, Engram planes is re-hashed against its signed descriptor;
+    ///   globals, Engram planes) is re-hashed against its signed descriptor;
     /// * every executable resource's compressed chunk chain, signed payload
     ///   descriptor, single zstd frame and decoded length are verified;
     /// * every frontend asset is re-hashed against its second, independently
@@ -297,12 +341,11 @@ impl Payload2 {
     fn verify_stored_resource_jobs(
         &self,
         sources: &mut Sources,
-        resources: BTreeSet<(StepScope, usize)>,
+        jobs: Vec<(StepScope, usize)>,
     ) -> Result<()> {
-        if resources.is_empty() {
+        if jobs.is_empty() {
             return Ok(());
         }
-        let jobs: Vec<(StepScope, usize)> = resources.into_iter().collect();
         let workers = if sources.pacing.is_none() {
             self.pass_workers(jobs.len())
         } else {
@@ -467,46 +510,71 @@ impl Payload2 {
     ///
     /// A slice whose bytes are an earlier derivation's output is not stored
     /// at all; the derivation pass proves it.
-    fn stored_plan(&self) -> Result<StoredPlan> {
-        let derived: BTreeSet<&[u8]> = self
-            .derivations
-            .as_ref()
-            .map(|set| {
-                set.derivations
-                    .iter()
-                    .map(|d| d.target.as_slice())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut claims: BTreeMap<(Vec<u8>, u64), StepScope> = BTreeMap::new();
-        let mut resources: BTreeSet<(StepScope, usize)> = BTreeSet::new();
+    pub(super) fn stored_plan(&self) -> Result<StoredPlan> {
+        let derived: Option<FastSet<&[u8]>> = self.derivations.as_ref().map(|set| {
+            let mut s = fast_set_with_capacity(set.derivations.len());
+            for d in &set.derivations {
+                s.insert(d.target.as_slice());
+            }
+            s
+        });
+        let mut seen_scope_id: FastSet<(StepScope, &[u8])> = fast_set_with_capacity(32);
+        let mut claims: FastMap<(&[u8], u64), StepScope> = fast_map_with_capacity(32);
+        let mut last_scope_id: Option<(StepScope, &[u8])> = None;
+        let mut resources: Vec<(StepScope, usize)> = Vec::new();
+        let mut resources_sorted = true;
         for step in &self.steps {
             match &step.op {
                 MaterializeOp::Slice(source) => {
-                    if derived.contains(source.slice.payload_id.as_slice()) {
+                    let id = source.slice.payload_id.as_slice();
+                    if derived.as_ref().is_some_and(|set| set.contains(id)) {
+                        continue;
+                    }
+                    let scope_key = (step.scope, id);
+                    if last_scope_id == Some(scope_key) {
+                        continue;
+                    }
+                    last_scope_id = Some(scope_key);
+                    if !seen_scope_id.insert(scope_key) {
                         continue;
                     }
                     let size = self
                         .descriptors_for_scope(step.scope)?
-                        .get(source.slice.payload_id.as_slice())
+                        .get(id)
                         .copied()
                         .unwrap_or(0);
-                    claims
-                        .entry((source.slice.payload_id.clone(), size))
-                        .or_insert(step.scope);
+                    claims.entry((id, size)).or_insert(step.scope);
                 }
                 // An asset has its own signed digest; the asset pass below
                 // names a missing location as the asset.
                 MaterializeOp::Asset(_) => {}
                 MaterializeOp::Resource(index) => {
-                    resources.insert((step.scope, *index));
+                    let key = (step.scope, *index);
+                    if let Some(&prev) = resources.last() {
+                        if prev == key {
+                            continue;
+                        }
+                        if prev > key {
+                            resources_sorted = false;
+                        }
+                    }
+                    resources.push(key);
                 }
             }
         }
+        if !resources_sorted {
+            resources.sort_unstable();
+            resources.dedup();
+        }
+        let mut claim_entries: Vec<(&[u8], u64, StepScope)> = claims
+            .into_iter()
+            .map(|((id, size), scope)| (id, size, scope))
+            .collect();
+        claim_entries.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
         Ok(StoredPlan {
-            payloads: claims
+            payloads: claim_entries
                 .into_iter()
-                .map(|((id, _length), scope)| (id, scope))
+                .map(|(id, _length, scope)| (id.to_vec(), scope))
                 .collect(),
             resources,
         })
@@ -1004,9 +1072,9 @@ impl Payload2 {
 }
 
 /// The two stored-byte jobs one materialization plan produces.
-struct StoredPlan {
-    payloads: Vec<(Vec<u8>, StepScope)>,
-    resources: BTreeSet<(StepScope, usize)>,
+pub(super) struct StoredPlan {
+    pub(super) payloads: Vec<(Vec<u8>, StepScope)>,
+    pub(super) resources: Vec<(StepScope, usize)>,
 }
 
 /// SHA-256 over exactly one signed payload slice, streamed in bounded chunks.
@@ -1450,7 +1518,7 @@ fn push_run(
 ///
 /// Collapsing *all* absent offsets to `Device` is the defect this function
 /// fixes: a `kv-*` allocation with `nbytes == 0` then has no capacity row, so
-/// the declared-plane mapper sees zero bytes.
+/// the declared-plane mapper sees zero bytes (docs/142).
 pub(super) fn scheduler_buffers(execution: &Execution) -> Vec<SchedulerBuffer> {
     execution
         .buffers
@@ -1707,21 +1775,28 @@ fn unserved_contract_reason(graph: &SemanticGraph) -> String {
 /// catalogs is listed once, on its first declaration.
 #[must_use]
 pub fn unserved_graphs(directory: &Directory, contract: &SemanticContract) -> Vec<UnservedGraph> {
-    fn keep_seen(seen: &mut BTreeSet<String>, name: &str) -> bool {
-        seen.insert(name.to_owned())
-    }
     let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut seen: FastSet<&str> = fast_set_with_capacity(
+        directory
+            .scheduler
+            .as_ref()
+            .map_or(0, |s| s.graphs.len())
+            .max(contract.graphs.len()),
+    );
+    let mut contract_ops: Option<FastMap<&str, u64>> = None;
     if let Some(scheduler) = directory.scheduler.as_ref() {
         for graph in &scheduler.graphs {
-            if is_served_graph_name(&graph.name) || !keep_seen(&mut seen, &graph.name) {
+            if is_served_graph_name(&graph.name) || !seen.insert(graph.name.as_str()) {
                 continue;
             }
-            let operation = contract
-                .graphs
-                .iter()
-                .find(|candidate| candidate.name == graph.name)
-                .map(|candidate| candidate.kind);
+            let ops = contract_ops.get_or_insert_with(|| {
+                let mut m = fast_map_with_capacity(contract.graphs.len());
+                for candidate in &contract.graphs {
+                    m.entry(candidate.name.as_str()).or_insert(candidate.kind);
+                }
+                m
+            });
+            let operation = ops.get(graph.name.as_str()).copied();
             out.push(UnservedGraph {
                 name: graph.name.clone(),
                 reason: unserved_reason(
@@ -1734,7 +1809,7 @@ pub fn unserved_graphs(directory: &Directory, contract: &SemanticContract) -> Ve
         }
     }
     for graph in &contract.graphs {
-        if is_served_graph_name(&graph.name) || !keep_seen(&mut seen, &graph.name) {
+        if is_served_graph_name(&graph.name) || !seen.insert(graph.name.as_str()) {
             continue;
         }
         out.push(UnservedGraph {
@@ -1765,20 +1840,20 @@ impl Payload2 {
 /// the confidence output it was captured with; a host-allocated program keeps
 /// whatever the producer declared (an older ABI-5 pack may carry a nonzero
 /// descriptor without binding the output).
-pub(super) fn validate_speculative_agreement(
+pub(super) fn validate_speculative_agreement_with(
     graph: &ExecutionGraphRow,
-    contract: &SemanticContract,
+    semantic_graph: Option<&SemanticGraph>,
 ) -> Result<()> {
-    let (split_phase, spec) =
-        crate::mtp::SpecGraph::from_any_name(&graph.name).ok_or_else(|| {
-            Error::Manifest(format!(
-                "speculative graph {} is not named speculative{{B}}x{{W}}[p{{P}}], \
+    let logical = strip_logical_decode_graph_prefix(&graph.name);
+    let (split_phase, spec) = crate::mtp::SpecGraph::from_any_name(logical).ok_or_else(|| {
+        Error::Manifest(format!(
+            "speculative graph {} is not named speculative{{B}}x{{W}}[p{{P}}], \
              packed-speculative{{B}}x{{W}}-drafts{{D}}-tokens{{P}}, \
              packed-proposal{{B}}x{{W}}-drafts{{D}}, or \
              packed-verify{{B}}x{{W}}-drafts{{D}}-tokens{{P}}",
-                graph.name
-            ))
-        })?;
+            graph.name
+        ))
+    })?;
     let declared = (
         graph.batch_capacity,
         graph.token_capacity,
@@ -1817,16 +1892,12 @@ pub(super) fn validate_speculative_agreement(
             named.4
         )));
     }
-    let device_prefix = contract
-        .graphs
-        .iter()
-        .find(|candidate| candidate.name == graph.name)
-        .is_some_and(|candidate| {
-            candidate
-                .inputs
-                .iter()
-                .any(|input| input == crate::contract::SPECULATIVE_PREFIX_LIMIT_BUFFER)
-        });
+    let device_prefix = semantic_graph.is_some_and(|candidate| {
+        candidate
+            .inputs
+            .iter()
+            .any(|input| input == crate::contract::SPECULATIVE_PREFIX_LIMIT_BUFFER)
+    });
     // Phase-2 split verify graphs consume the persisted proposal state rather
     // than re-writing `proposal_confidence`, so `confidence_width == 0` is
     // legal alongside `spec.drafts`. Complete packed graphs and phase-1
@@ -1849,6 +1920,18 @@ pub(super) fn validate_speculative_agreement(
     Ok(())
 }
 
+/// The ABI 6 completion geometry, derived from the package's own signed
+/// declarations rather than matched to a kernel: a record row is
+/// [`COMPLETION_HEADER_WORDS`] i64 header words plus one token word for each
+/// slot of `Execution.completion_token_capacity` (field 7), the table has two
+/// fields and `concurrency.next_power_of_two()` lanes, and survival has one
+/// f32 per non-anchor draft (`T - 1`). A row needs at least one token slot.
+/// gb202 a60e3d87 declares capacity 8 and concurrency 32, so its tables are
+/// `completion_records` i64 `[2, 32, 24]` and
+/// `completion_speculative_survival` f32 `[2, 32, 7]`; the builder inspection
+/// c59409 confirms both, and
+/// `the_official_package_completion_geometry_is_derived_from_its_declaration`
+/// pins them.
 ///
 /// `T` is the package's declaration, bounded by `1..=MAX_RECORD_TOKENS` (128):
 /// a package may declare a wider table than a given graph uses, while every
@@ -2011,9 +2094,27 @@ pub(super) fn validate_tuning(directory: &Directory, contract: &SemanticContract
         .scheduler
         .as_ref()
         .ok_or_else(|| Error::Manifest("execution manifest carries no scheduler layout".into()))?;
-    let mut buffers: BTreeMap<&str, &SchedulerBuffer> = BTreeMap::new();
+    // Buffer names must be valid even in an untuned catalog. When both signed
+    // views are untuned, verify nonempty unique names in a compact `FastSet`
+    // without allocating a pointer map.
+    let untuned = scheduler.tuning_graphs.is_empty()
+        && scheduler.graphs.iter().all(|g| g.tuned_bindings.is_empty())
+        && contract.graphs.iter().all(|g| g.tuned_bindings.is_empty());
+    if untuned {
+        let mut seen: FastSet<&str> = fast_set_with_capacity(scheduler.buffers.len());
+        for buffer in &scheduler.buffers {
+            if buffer.name.is_empty() || !seen.insert(buffer.name.as_str()) {
+                return Err(Error::Manifest(
+                    "buffer names must be nonempty and unique".into(),
+                ));
+            }
+        }
+        return Ok(());
+    }
+    let mut buffers: FastMap<&str, &SchedulerBuffer> =
+        fast_map_with_capacity(scheduler.buffers.len());
     for buffer in &scheduler.buffers {
-        if buffer.name.is_empty() || buffers.insert(&buffer.name, buffer).is_some() {
+        if buffer.name.is_empty() || buffers.insert(buffer.name.as_str(), buffer).is_some() {
             return Err(Error::Manifest(
                 "buffer names must be nonempty and unique".into(),
             ));
@@ -2026,21 +2127,30 @@ pub(super) fn validate_tuning(directory: &Directory, contract: &SemanticContract
             .ok_or_else(|| Error::Manifest(format!("tuning references unknown buffer {name}")))
     };
 
-    let host_inputs: HashSet<&str> = scheduler
-        .graphs
-        .iter()
-        .flat_map(|g| g.input_bindings.iter().map(|b| b.buffer.as_str()))
-        .collect();
-    let catalog: HashSet<&str> = directory.graphs.iter().map(|g| g.name.as_str()).collect();
+    let mut host_inputs: FastSet<&str> = fast_set_with_capacity(scheduler.graphs.len() * 4);
+    for g in &scheduler.graphs {
+        for b in &g.input_bindings {
+            host_inputs.insert(b.buffer.as_str());
+        }
+    }
+    let mut catalog: FastSet<&str> = fast_set_with_capacity(directory.graphs.len());
+    for g in &directory.graphs {
+        catalog.insert(g.name.as_str());
+    }
 
     // Producers are ordinary executable graphs, so their names share the
     // scheduler graph namespace.
-    let mut graph_names: HashSet<&str> = scheduler.graphs.iter().map(|g| g.name.as_str()).collect();
-    let mut producers: BTreeMap<&str, &str> = BTreeMap::new();
-    let mut statuses: BTreeSet<&str> = BTreeSet::new();
+    let mut graph_names: FastSet<&str> =
+        fast_set_with_capacity(scheduler.graphs.len() + scheduler.tuning_graphs.len());
+    for g in &scheduler.graphs {
+        graph_names.insert(g.name.as_str());
+    }
+    let mut producers: FastMap<&str, &str> =
+        fast_map_with_capacity(scheduler.tuning_graphs.len() * 2);
+    let mut statuses: FastSet<&str> = fast_set_with_capacity(scheduler.tuning_graphs.len());
     for graph in &scheduler.tuning_graphs {
         if graph.name.is_empty()
-            || !graph_names.insert(&graph.name)
+            || !graph_names.insert(graph.name.as_str())
             || graph.outputs.is_empty()
             || !catalog.contains(graph.name.as_str())
         {
@@ -2050,14 +2160,17 @@ pub(super) fn validate_tuning(directory: &Directory, contract: &SemanticContract
         }
         let status = buffer(&graph.status_buffer)?;
         let well_formed = status.dtype == "int32" && status.shape == [1] && status.layout == [1];
-        if !well_formed || !statuses.insert(&graph.status_buffer) {
+        if !well_formed || !statuses.insert(graph.status_buffer.as_str()) {
             return Err(Error::Manifest(
                 "tuning status requires a unique int32[1] buffer".into(),
             ));
         }
         for output in &graph.outputs {
             buffer(output)?;
-            if producers.insert(output, &graph.name).is_some() {
+            if producers
+                .insert(output.as_str(), graph.name.as_str())
+                .is_some()
+            {
                 return Err(Error::Manifest(
                     "tuning outputs require exactly one producer".into(),
                 ));
@@ -2078,8 +2191,12 @@ pub(super) fn validate_tuning(directory: &Directory, contract: &SemanticContract
         ));
     }
 
+    let mut bound: FastSet<&str> = fast_set_with_capacity(8);
     for graph in &scheduler.graphs {
-        let mut bound = HashSet::new();
+        if graph.tuned_bindings.is_empty() {
+            continue;
+        }
+        bound.clear();
         for binding in &graph.tuned_bindings {
             if !bound.insert(binding.buffer.as_str())
                 || producers.get(binding.buffer.as_str()).copied()
@@ -2092,13 +2209,9 @@ pub(super) fn validate_tuning(directory: &Directory, contract: &SemanticContract
         }
     }
 
-    let protected: HashSet<&str> = producers
-        .keys()
-        .copied()
-        .chain(statuses.iter().copied())
-        .collect();
-    if !protected.is_empty() {
-        let mut request_state: HashSet<&str> = HashSet::with_capacity(
+    let protected_len = producers.len() + statuses.len();
+    if protected_len > 0 {
+        let mut request_state: FastSet<&str> = fast_set_with_capacity(
             contract.cache_regions.len()
                 + contract.page_tables.len()
                 + contract.graphs.len().saturating_mul(4),
@@ -2115,7 +2228,12 @@ pub(super) fn validate_tuning(directory: &Directory, contract: &SemanticContract
                 request_state.insert(name);
             }
         }
-        if protected.iter().any(|name| request_state.contains(name)) {
+        if producers
+            .keys()
+            .copied()
+            .chain(statuses.iter().copied())
+            .any(|name| request_state.contains(name))
+        {
             return Err(Error::Manifest(
                 "startup tuning storage overlaps request inputs or state".into(),
             ));
@@ -2124,29 +2242,38 @@ pub(super) fn validate_tuning(directory: &Directory, contract: &SemanticContract
 
     // The two signed views of a tuned binding must agree exactly; comparing
     // maps detects a differing producer and a repeated buffer at once.
-    let semantic: BTreeMap<&str, &SemanticGraph> = contract
-        .graphs
-        .iter()
-        .map(|g| (g.name.as_str(), g))
-        .collect();
+    let mut semantic: FastMap<&str, &SemanticGraph> = fast_map_with_capacity(contract.graphs.len());
+    for g in &contract.graphs {
+        semantic.insert(g.name.as_str(), g);
+    }
+    let mut physical: FastMap<&str, &str> = fast_map_with_capacity(8);
+    let mut semantic_map: FastMap<&str, &str> = fast_map_with_capacity(8);
     for graph in &scheduler.graphs {
-        let physical: BTreeMap<&str, &str> = graph
-            .tuned_bindings
-            .iter()
-            .map(|b| (b.buffer.as_str(), b.tuning_graph.as_str()))
-            .collect();
-        let declared = semantic.get(graph.name.as_str());
-        let semantic_map: BTreeMap<&str, &str> = declared
-            .map(|g| {
-                g.tuned_bindings
-                    .iter()
-                    .map(|b| (b.buffer.as_str(), b.tuning_graph.as_str()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let declared = semantic.get(graph.name.as_str()).copied();
+        let sem_bindings = declared.map_or(&[][..], |g| g.tuned_bindings.as_slice());
+        if graph.tuned_bindings.is_empty() && sem_bindings.is_empty() {
+            continue;
+        }
+        if graph.tuned_bindings.len() == 1 && sem_bindings.len() == 1 {
+            let p = &graph.tuned_bindings[0];
+            let s = &sem_bindings[0];
+            if p.buffer != s.buffer || p.tuning_graph != s.tuning_graph {
+                return Err(Error::Manifest(
+                    "semantic tuned bindings differ from the execution catalog".into(),
+                ));
+            }
+            continue;
+        }
+        physical.clear();
+        for b in &graph.tuned_bindings {
+            physical.insert(b.buffer.as_str(), b.tuning_graph.as_str());
+        }
+        semantic_map.clear();
+        for b in sem_bindings {
+            semantic_map.insert(b.buffer.as_str(), b.tuning_graph.as_str());
+        }
         let physical_complete = physical.len() == graph.tuned_bindings.len();
-        let semantic_complete =
-            declared.is_none_or(|g| semantic_map.len() == g.tuned_bindings.len());
+        let semantic_complete = semantic_map.len() == sem_bindings.len();
         if !physical_complete || !semantic_complete || physical != semantic_map {
             return Err(Error::Manifest(
                 "semantic tuned bindings differ from the execution catalog".into(),
@@ -2392,5 +2519,128 @@ mod derivation_tests {
                 assert_eq!(fast, linear, "spans={spans:?} range=[{offset}, {end})");
             }
         }
+    }
+
+    #[test]
+    fn narrow_graph_prefix_maps_to_the_served_logical_family() {
+        assert!(is_served_graph_name("narrow-packed-proposal4x8-drafts7"));
+        assert!(is_served_graph_name(
+            "narrow-packed-verify4x8-drafts7-tokens32"
+        ));
+        assert!(is_narrow_graph_name("narrow-packed-proposal4x8-drafts7"));
+        assert!(is_narrow_graph_name(
+            "narrow-packed-verify4x8-drafts7-tokens32"
+        ));
+        assert_eq!(
+            strip_narrow_graph_prefix("narrow-packed-proposal4x8-drafts7"),
+            Some("packed-proposal4x8-drafts7")
+        );
+        assert_eq!(
+            strip_narrow_graph_prefix("narrow-packed-verify4x8-drafts7-tokens32"),
+            Some("packed-verify4x8-drafts7-tokens32")
+        );
+        assert_eq!(
+            strip_narrow_graph_prefix("narrow-terminal_prefill4096"),
+            Some("terminal_prefill4096")
+        );
+        assert_eq!(
+            strip_narrow_graph_prefix("packed-proposal4x8-drafts7"),
+            None
+        );
+        assert!(!is_narrow_graph_name("packed-proposal4x8-drafts7"));
+        assert_eq!(strip_narrow_graph_prefix("narrow-unknown_family"), None);
+        assert_eq!(strip_narrow_graph_prefix("narrow-"), None);
+        assert!(!is_served_graph_name("narrow-narrow-prefill128"));
+        assert_eq!(strip_narrow_graph_prefix("narrow-narrow-prefill128"), None);
+        assert!(!is_narrow_graph_name("narrow-narrow-prefill128"));
+    }
+
+    #[test]
+    fn cp_decode_graph_prefix_validates_served_families_and_rejects_nested_or_prefill() {
+        for (name, group, tail) in [
+            ("cp4_decode1", 4, "decode1"),
+            ("cp4_decode4", 4, "decode4"),
+            ("cp4_speculative1x1", 4, "speculative1x1"),
+            ("cp4_speculative4x1", 4, "speculative4x1"),
+            (
+                "cp4_packed-speculative8x6-drafts5-tokens48",
+                4,
+                "packed-speculative8x6-drafts5-tokens48",
+            ),
+            (
+                "cp2_packed-speculative4x6-drafts5-tokens24",
+                2,
+                "packed-speculative4x6-drafts5-tokens24",
+            ),
+            (
+                "cp4_packed-proposal1x6-drafts5",
+                4,
+                "packed-proposal1x6-drafts5",
+            ),
+            (
+                "cp4_packed-verify1x6-drafts5-tokens6",
+                4,
+                "packed-verify1x6-drafts5-tokens6",
+            ),
+            (
+                "cp4_packed-verify1x16-drafts5-tokens16",
+                4,
+                "packed-verify1x16-drafts5-tokens16",
+            ),
+            ("cp2_decode2", 2, "decode2"),
+        ] {
+            assert!(is_served_graph_name(name), "{name}");
+            assert!(is_cp_decode_graph_name(name), "{name}");
+            assert!(!is_narrow_graph_name(name), "{name}");
+            assert_eq!(strip_cp_decode_graph_prefix(name), Some((group, tail)));
+            assert_eq!(strip_logical_decode_graph_prefix(name), tail);
+        }
+
+        // CP prefill stays disjoint from CP decode; nested/invalid prefixes fail closed.
+        assert!(is_served_graph_name("cp4_prefill16384"));
+        assert!(!is_cp_decode_graph_name("cp4_prefill16384"));
+        assert_eq!(strip_cp_decode_graph_prefix("cp4_prefill16384"), None);
+        for bad in [
+            "narrow-cp4_decode1",
+            "cp4_narrow-decode1",
+            "cp4_cp4_decode1",
+            "cp4_resume1",
+            "cp8_decode1",
+            "narrow-cp4_prefill16384",
+        ] {
+            assert!(!is_served_graph_name(bad), "unexpected served: {bad}");
+            assert!(!is_cp_decode_graph_name(bad), "unexpected cp decode: {bad}");
+            assert!(!is_narrow_graph_name(bad), "unexpected narrow: {bad}");
+        }
+
+        // validate_packed_capacity enforces exact kind and packed rules on CP decode graphs.
+        assert!(validate_packed_capacity("cp4_decode1", "decode", 1, 1, 0).is_ok());
+        assert!(validate_packed_capacity("cp4_decode1", "decode", 1, 1, 1).is_err());
+        assert!(validate_packed_capacity("cp4_decode1", "prefill", 1, 1, 0).is_err());
+        assert!(validate_packed_capacity(
+            "cp4_packed-speculative8x6-drafts5-tokens48",
+            "speculative",
+            8,
+            6,
+            48
+        )
+        .is_ok());
+        assert!(validate_packed_capacity(
+            "cp4_packed-speculative8x6-drafts5-tokens48",
+            "decode",
+            8,
+            6,
+            48
+        )
+        .is_err());
+        assert!(validate_packed_capacity(
+            "cp4_packed-verify1x16-drafts5-tokens16",
+            "speculative",
+            1,
+            16,
+            16
+        )
+        .is_ok());
+        assert!(validate_packed_capacity("cp4_speculative1x1", "decode", 1, 1, 0).is_err());
     }
 }

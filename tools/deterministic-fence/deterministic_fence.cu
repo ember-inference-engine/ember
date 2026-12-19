@@ -1,4 +1,4 @@
-// Collective departure fence for `--deterministic`.
+// The collective departure fence for `--deterministic` (docs/498 §3.2 D2).
 //
 // One CTA, one thread. Each rank owns one 64-bit counter in a peer-mapped
 // buffer; a fence increments the caller's own counter and returns only when

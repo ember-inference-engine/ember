@@ -19,6 +19,14 @@
 //! * the resolved block is validated: `temperature > 0`, `0 < top_p <= 1`,
 //!   `0 <= min_p <= 1`, `repetition_penalty > 0`, and normal positive FP32
 //!   values for the three strictly-positive parameters.
+//!
+//! `temperature: 0` (or `-0.0`) on the DSV41 `temperature-range` export
+//! (`0.01..=2.0`) is a per-request greedy lane, and a non-zero value outside
+//! that window is refused by name rather than clamped (`docs/637`). Every
+//! other package — including Qwen 3.8's `0.7..=1.0` and GLM 5.3's
+//! `0.95..=1.0` — resolves `0` through its clamp-or-pin rule and stays
+//! sampled.
+//!
 //! [`SamplingPolicy::fallback`] is Ember's own rule for a package that
 //! declares no sampling record: it keeps client values that are inside the
 //! sampler's domain instead of pinning them to defaults Ember invented.
@@ -68,7 +76,7 @@ pub struct ResolvedSampling {
     pub sampling: StagedSampling,
 }
 
-/// The declared window of the DSV41 `temperature-range` export.
+/// The declared window of the DSV41 `temperature-range` export. `docs/637`
 /// scopes the client refusal to that package (or this exact window); a package
 /// that merely declares another temperature range (Qwen 3.8 `0.7..=1.0`,
 /// GLM 5.3 `0.95..=1.0`) keeps the clamp rule.
@@ -88,7 +96,7 @@ impl SamplingPolicy {
     }
 
     /// True only on the DSV41 `temperature-range` export (`0.01..=2.0`): a raw
-    /// `temperature: 0` is then a per-request greedy lane. Every
+    /// `temperature: 0` is then a per-request greedy lane (`docs/637`). Every
     /// other package, including Qwen 3.8, GLM 5.3, the current DSV41 package
     /// and the fallback, resolves 0 through its clamp/pin rule and stays
     /// sampled.

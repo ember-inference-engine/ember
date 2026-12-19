@@ -19,9 +19,9 @@
 
 use crate::manifest::Directory;
 use crate::plan::LoadPlan;
+use crate::rank::plan::fast_map_with_capacity;
 use crate::Result;
 use serde::Serialize;
-use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UploadStep {
@@ -43,11 +43,11 @@ pub struct LoadSchedule {
 
 impl LoadSchedule {
     pub fn build(dir: &Directory, plan: &LoadPlan) -> Result<Self> {
-        let mut devices = HashMap::with_capacity(dir.devices.len());
+        let mut devices = fast_map_with_capacity(dir.devices.len());
         for device in &dir.devices {
             devices.entry(device.name.as_str()).or_insert(device);
         }
-        let mut files = HashMap::with_capacity(dir.files.len());
+        let mut files = fast_map_with_capacity(dir.files.len());
         for file in &dir.files {
             files.entry(file.name.as_str()).or_insert(file);
         }
@@ -129,7 +129,9 @@ impl LoadSchedule {
 
         // Upload in address order: it keeps the destination range monotone,
         // which is what a streaming loader wants.
-        steps.sort_by_key(|s| (s.va, s.dst_offset));
+        if !steps.is_sorted_by_key(|s| (s.va, s.dst_offset)) {
+            steps.sort_by_key(|s| (s.va, s.dst_offset));
+        }
         Ok(LoadSchedule {
             steps,
             bytes,
@@ -152,5 +154,128 @@ impl LoadSchedule {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Manifest;
+
+    fn dir() -> Directory {
+        let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+        let raw = std::fs::read(format!("{base}/gb202-manifest.bin")).unwrap();
+        Manifest::parse(&raw).unwrap().directory().unwrap()
+    }
+
+    #[test]
+    fn schedule_covers_every_stored_byte() {
+        let d = dir();
+        let plan = LoadPlan::build(&d).unwrap();
+        let s = LoadSchedule::build(&d, &plan).unwrap();
+        assert_eq!(s.steps.len(), 4181, "extent count");
+        assert_eq!(s.bytes, 77_781_188_999);
+        assert_eq!(s.empty_allocations, 603 - 544);
+        assert_eq!(plan.stored_bytes, s.bytes);
+    }
+
+    #[test]
+    fn a_destination_offset_overflow_is_refused_without_a_panic() {
+        let mut d = dir();
+        let device = d
+            .devices
+            .iter_mut()
+            .find(|device| !device.extents.is_empty())
+            .unwrap();
+        device.extents[0].dst_offset = u64::MAX;
+        let plan = LoadPlan::build(&d).unwrap();
+        let err = LoadSchedule::build(&d, &plan).unwrap_err();
+        assert!(matches!(err, crate::Error::Manifest(_)), "{err:?}");
+        assert!(err.to_string().contains("overflows u64"), "{err}");
+    }
+
+    #[test]
+    fn destinations_never_overflow_their_allocation() {
+        let d = dir();
+        let plan = LoadPlan::build(&d).unwrap();
+        let s = LoadSchedule::build(&d, &plan).unwrap();
+        for step in &s.steps {
+            let dev = d.device(&step.allocation).unwrap();
+            assert!(step.dst_offset + step.len <= dev.size.max(dev.size2));
+            assert!(step.va >= dev.va);
+        }
+    }
+
+    #[test]
+    fn coalescing_preserves_bytes() {
+        let d = dir();
+        let plan = LoadPlan::build(&d).unwrap();
+        let s = LoadSchedule::build(&d, &plan).unwrap();
+        let total: u64 = s
+            .coalesced()
+            .iter()
+            .map(|(_, v)| v.iter().map(|x| x.len).sum::<u64>())
+            .sum();
+        assert_eq!(total, s.bytes);
+    }
+
+    #[test]
+    fn duplicate_device_and_file_names_preserve_first_match_and_unsorted_stable_sort() {
+        let mut d = dir();
+        // Keep two payload-bearing devices and insert a duplicate name after the first.
+        let first_idx = d
+            .devices
+            .iter()
+            .position(|dev| !dev.extents.is_empty())
+            .unwrap();
+        let second_idx = d
+            .devices
+            .iter()
+            .enumerate()
+            .position(|(i, dev)| i != first_idx && !dev.extents.is_empty())
+            .unwrap();
+        let first_dev = d.devices[first_idx].clone();
+        let mut dup_dev = first_dev.clone();
+        // Give the duplicate a distinct size/va so choosing it would immediately diverge.
+        dup_dev.va = first_dev.va.wrapping_add(0x10_0000);
+        dup_dev.extents = vec![crate::manifest::Extent {
+            dst_offset: 0,
+            length: 1,
+        }];
+        let second_dev = d.devices[second_idx].clone();
+
+        let first_file = d
+            .files
+            .iter()
+            .find(|f| f.name == first_dev.storage)
+            .unwrap()
+            .clone();
+        let mut dup_file = first_file.clone();
+        dup_file.size = first_file.size.saturating_add(4096);
+        let second_file = d
+            .files
+            .iter()
+            .find(|f| f.name == second_dev.storage)
+            .unwrap()
+            .clone();
+
+        // Build a synthetic directory with unsorted VA order + duplicate names.
+        d.devices = vec![first_dev.clone(), dup_dev, second_dev.clone()];
+        d.files = vec![first_file.clone(), dup_file, second_file.clone()];
+
+        // Reverse `plan.allocations` so `(va, dst_offset)` is initially unsorted.
+        let mut plan = LoadPlan::build(&dir()).unwrap();
+        plan.allocations
+            .retain(|a| a.name == first_dev.name || a.name == second_dev.name);
+        plan.allocations.sort_by_key(|a| std::cmp::Reverse(a.va));
+
+        let sched = LoadSchedule::build(&d, &plan).expect("first-match duplicate names succeed");
+        assert!(sched.steps.is_sorted_by_key(|s| (s.va, s.dst_offset)));
+        assert_eq!(sched.bytes, first_file.size + second_file.size);
+        for step in &sched.steps {
+            if step.allocation == first_dev.name {
+                assert_eq!(step.va, first_dev.va, "must resolve first-match device");
+            }
+        }
     }
 }

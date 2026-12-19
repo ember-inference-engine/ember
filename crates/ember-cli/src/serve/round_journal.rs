@@ -35,7 +35,8 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::Arc;
+use std::io;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Serialize, Serializer};
@@ -43,14 +44,19 @@ use serde::{Serialize, Serializer};
 use super::round_trace::RoundArm;
 use crate::serve::active_lanes;
 use crate::serve::device_perf::Shape;
-use crate::serve::journal::Journal;
+use crate::serve::journal::wire::{
+    push_envelope_head, push_i64, push_json_str, push_opt_u32, push_u16, push_u32, push_u64,
+    push_usize,
+};
+use crate::serve::journal::{Journal, JournalWriter, Row, SCHEMA};
 
 /// Buffered lane-round rows before a batch is moved to the writer thread.
 const FLUSH_ROWS: usize = 1024;
 /// Longest a closed round's rows wait for company before a batch is submitted.
 const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
-/// Maximum physical slot index cached in the direct per-batch intern hint table.
-const MAX_SLOT_HINTS: usize = 256;
+/// Maximum physical slot index cached in the direct per-batch intern hint table
+/// (covers all 512 physical slots per rank at C2048).
+const MAX_SLOT_HINTS: usize = 512;
 /// Initial reservation for per-batch `rounds` and `launches` tables (a C=32
 /// batch flushes at 1024 rows = 32 rounds).
 const BATCH_META_RESERVE: usize = 36;
@@ -103,11 +109,16 @@ fn unix_us() -> u64 {
 }
 
 /// One executed signed speculative graph. A dense graph has no shape.
+///
+/// `family` names the executed graph's phase: the signed `(B, W, P)` alone
+/// cannot separate a split verifier from a fused graph that signs the same
+/// extents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct RoundShape {
     pub batch: u32,
     pub width: u32,
     pub packed: u32,
+    pub family: &'static str,
 }
 
 impl RoundShape {
@@ -118,6 +129,7 @@ impl RoundShape {
                 batch: u32::try_from(key.batch).unwrap_or(u32::MAX),
                 width: u32::try_from(key.width).unwrap_or(u32::MAX),
                 packed: u32::try_from(key.packed).unwrap_or(u32::MAX),
+                family: key.family.name(),
             }),
         }
     }
@@ -196,6 +208,148 @@ pub(crate) struct RoundBatch {
     pub rows: Vec<RoundRow>,
 }
 
+/// Reusable empty batch buffers returned by the writer thread after it
+/// serializes a `RoundBatch`, eliminating repeated `Vec` alloc/free cycles on
+/// steady-state C32+ waves.
+struct RoundBatchBuffers {
+    rounds: Vec<RoundMeta>,
+    requests: Vec<RoundName>,
+    launches: Vec<RoundLaunch>,
+    rows: Vec<RoundRow>,
+}
+
+struct RoundBatchRow {
+    ts_us: u64,
+    batch: RoundBatch,
+    recycle: Arc<Mutex<Option<RoundBatchBuffers>>>,
+}
+
+fn write_round_batch_line(buf: &mut Vec<u8>, ts_us: u64, batch: &RoundBatch) {
+    // Pre-size for typical ~140 B per lane-round row so one batch formats with
+    // zero reallocations.
+    buf.reserve(batch.rows.len().saturating_mul(148) + 256);
+    push_envelope_head(buf, SCHEMA, ts_us, "round");
+    buf.extend_from_slice(b"{\"rank\":");
+    push_usize(buf, batch.rank);
+    buf.extend_from_slice(b",\"origin_unix_us\":");
+    push_u64(buf, batch.origin_unix_us);
+    buf.extend_from_slice(b",\"rounds\":[");
+    for (idx, meta) in batch.rounds.iter().enumerate() {
+        if idx > 0 {
+            buf.push(b',');
+        }
+        buf.extend_from_slice(b"{\"step\":");
+        push_i64(buf, meta.step);
+        buf.extend_from_slice(b",\"at_us\":");
+        push_u64(buf, meta.at_us);
+        buf.extend_from_slice(b",\"lanes\":");
+        push_u16(buf, meta.lanes);
+        buf.extend_from_slice(b",\"active_requests\":");
+        push_u16(buf, meta.active_requests);
+        buf.push(b'}');
+    }
+    buf.extend_from_slice(b"],\"requests\":[");
+    for (idx, name) in batch.requests.iter().enumerate() {
+        if idx > 0 {
+            buf.push(b',');
+        }
+        push_json_str(buf, &name.0);
+    }
+    buf.extend_from_slice(b"],\"launches\":[");
+    for (idx, launch) in batch.launches.iter().enumerate() {
+        if idx > 0 {
+            buf.push(b',');
+        }
+        buf.extend_from_slice(b"{\"round\":");
+        push_u32(buf, launch.round);
+        buf.extend_from_slice(b",\"lanes\":");
+        push_u16(buf, launch.lanes);
+        buf.extend_from_slice(b",\"shape\":");
+        match launch.shape {
+            Some(shape) => {
+                buf.extend_from_slice(b"{\"batch\":");
+                push_u32(buf, shape.batch);
+                buf.extend_from_slice(b",\"width\":");
+                push_u32(buf, shape.width);
+                buf.extend_from_slice(b",\"packed\":");
+                push_u32(buf, shape.packed);
+                buf.extend_from_slice(b",\"family\":");
+                push_json_str(buf, shape.family);
+                buf.push(b'}');
+            }
+            None => buf.extend_from_slice(b"null"),
+        }
+        buf.extend_from_slice(b",\"device_us\":");
+        push_u32(buf, launch.device_us);
+        buf.extend_from_slice(b",\"wait_us\":");
+        push_u32(buf, launch.wait_us);
+        buf.extend_from_slice(b",\"wall_us\":");
+        push_u32(buf, launch.wall_us);
+        buf.push(b'}');
+    }
+    buf.extend_from_slice(b"],\"rows\":[");
+    for (idx, row) in batch.rows.iter().enumerate() {
+        if idx > 0 {
+            buf.push(b',');
+        }
+        buf.extend_from_slice(b"{\"round\":");
+        push_u32(buf, row.round);
+        buf.extend_from_slice(b",\"request\":");
+        push_u32(buf, row.request);
+        buf.extend_from_slice(b",\"generation\":");
+        push_i64(buf, row.generation);
+        buf.extend_from_slice(b",\"slot\":");
+        push_i64(buf, row.slot);
+        buf.extend_from_slice(match row.arm {
+            RoundArm::Dense => b",\"arm\":\"dense\",\"offered\":",
+            RoundArm::Spec => b",\"arm\":\"spec\",\"offered\":",
+        });
+        push_u16(buf, row.offered);
+        buf.extend_from_slice(b",\"accepted\":");
+        push_u16(buf, row.accepted);
+        buf.extend_from_slice(b",\"accepted_mask\":");
+        push_u64(buf, row.accepted_mask);
+        buf.extend_from_slice(b",\"emitted\":");
+        push_u32(buf, row.emitted);
+        buf.extend_from_slice(b",\"launch\":");
+        push_opt_u32(buf, row.launch);
+        buf.push(b'}');
+    }
+    buf.extend_from_slice(b"]}}");
+}
+
+impl Row for RoundBatchRow {
+    fn ts_us(&self) -> u64 {
+        self.ts_us
+    }
+
+    fn write(mut self: Box<Self>, out: &mut JournalWriter) -> io::Result<()> {
+        let res = out.write_line_with(|buf| {
+            write_round_batch_line(buf, self.ts_us, &self.batch);
+            Ok(())
+        });
+        let mut rounds = std::mem::take(&mut self.batch.rounds);
+        let mut requests = std::mem::take(&mut self.batch.requests);
+        let mut launches = std::mem::take(&mut self.batch.launches);
+        let mut rows = std::mem::take(&mut self.batch.rows);
+        rounds.clear();
+        requests.clear();
+        launches.clear();
+        rows.clear();
+        if let Ok(mut slot) = self.recycle.try_lock() {
+            if slot.is_none() {
+                *slot = Some(RoundBatchBuffers {
+                    rounds,
+                    requests,
+                    launches,
+                    rows,
+                });
+            }
+        }
+        res
+    }
+}
+
 /// The accumulator behind [`Serving`](crate::serve::Serving).
 pub(crate) struct RoundJournal {
     sink: Option<Arc<Journal>>,
@@ -220,6 +374,7 @@ pub(crate) struct RoundJournal {
     open_round: Option<u32>,
     rows: Vec<RoundRow>,
     launches: Vec<RoundLaunch>,
+    recycle: Arc<Mutex<Option<RoundBatchBuffers>>>,
     /// First row not yet assigned the next launch sample.
     unassigned_from: usize,
     /// A launch sample recorded before its rows were committed (the dense
@@ -245,6 +400,7 @@ impl Default for RoundJournal {
             open_round: None,
             rows: Vec::new(),
             launches: Vec::new(),
+            recycle: Arc::new(Mutex::new(None)),
             unassigned_from: 0,
             pending: None,
             round_seq: 0,
@@ -583,18 +739,31 @@ impl RoundJournal {
         // The serials are exactly the interned rows: names are appended only
         // immediately before their first row, so the table moves as-is and a
         // row's `request` is its position.
+        let recycled = self
+            .recycle
+            .try_lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let (next_rounds, next_names, next_launches, next_rows) = match recycled {
+            Some(bufs) => (bufs.rounds, bufs.requests, bufs.launches, bufs.rows),
+            None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+        };
         let batch = RoundBatch {
             rank: self.rank,
             origin_unix_us: self.origin_unix_us,
-            rounds: std::mem::take(&mut self.rounds),
-            requests: std::mem::take(&mut self.names),
-            launches: std::mem::take(&mut self.launches),
-            rows: std::mem::take(&mut self.rows),
+            rounds: std::mem::replace(&mut self.rounds, next_rounds),
+            requests: std::mem::replace(&mut self.names, next_names),
+            launches: std::mem::replace(&mut self.launches, next_launches),
+            rows: std::mem::replace(&mut self.rows, next_rows),
         };
         self.ids.clear();
         self.unassigned_from = 0;
         self.pending = None;
-        sink.submit("round", batch);
+        sink.submit_row(Box::new(RoundBatchRow {
+            ts_us: sink.submission_time_us(),
+            batch,
+            recycle: Arc::clone(&self.recycle),
+        }));
         self.advance_batch_epoch();
         self.last_flush = now;
     }
@@ -655,7 +824,7 @@ impl super::Serving {
         let active = active_lanes(&self.metrics);
         self.round_journal.note_row(
             arm,
-            &lane.chunk.id,
+            lane.public_id(),
             generation,
             lane.slot,
             lanes,
@@ -724,6 +893,7 @@ impl super::Serving {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::serve::device_perf::ShapeFamily;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -843,6 +1013,35 @@ mod tests {
         let rounds = data["rounds"].as_array().unwrap();
         assert_eq!(rounds.len(), 1);
         assert!(rounds[0]["step"].as_i64().unwrap() >= 0);
+    }
+
+    /// A split verifier can sign the fused graph's extents; the journal's
+    /// per-launch shape carries the family so the two rows stay distinct.
+    #[test]
+    fn a_split_verifier_and_a_fused_graph_keep_their_family() {
+        let temp = Temp::new();
+        let journal = Arc::new(Journal::open_in(&temp.0).unwrap());
+        let mut acc = RoundJournal::new(Some(Arc::clone(&journal)), 0);
+        acc.begin_round(6, 8);
+        acc.note_launch(RoundArm::Spec);
+        row(&mut acc, RoundArm::Spec, "fused", 1, 0, 7, 3, 4);
+        acc.note_perf(Shape::spec(6, 8, 48), 6, 100, 10, 200);
+        acc.note_launch(RoundArm::Spec);
+        row(&mut acc, RoundArm::Spec, "verify", 2, 0, 7, 3, 4);
+        acc.note_perf(Shape::split(ShapeFamily::Verify, 6, 8, 48), 6, 110, 10, 210);
+        acc.end_round(Instant::now());
+        acc.flush();
+        drop(acc);
+        drop(journal);
+
+        let events = temp.records();
+        let launches = events[0]["data"]["launches"].as_array().unwrap();
+        assert_eq!(launches.len(), 2);
+        assert_eq!(launches[0]["shape"]["family"], "fused");
+        assert_eq!(launches[0]["shape"]["batch"], 6);
+        assert_eq!(launches[1]["shape"]["family"], "verify");
+        assert_eq!(launches[1]["shape"]["batch"], 6);
+        assert_eq!(launches[1]["shape"]["packed"], 48);
     }
 
     #[test]
@@ -1089,6 +1288,99 @@ mod tests {
             serde_json::json!(["req-gamma"])
         );
         assert_eq!(events[2]["data"]["rows"][0]["request"], 0);
+    }
+
+    #[test]
+    fn round_batch_direct_wire_matches_serde_byte_for_byte() {
+        #[derive(Serialize)]
+        struct RefLine<'a> {
+            schema: &'static str,
+            ts_us: u64,
+            kind: &'static str,
+            data: &'a RoundBatch,
+        }
+        let batch = RoundBatch {
+            rank: 0,
+            origin_unix_us: 1_700_000_000_123_456,
+            rounds: vec![
+                RoundMeta {
+                    step: 0,
+                    at_us: 0,
+                    lanes: 1,
+                    active_requests: 1,
+                },
+                RoundMeta {
+                    step: 42,
+                    at_us: 18_500,
+                    lanes: 32,
+                    active_requests: 64,
+                },
+            ],
+            requests: vec![
+                RoundName(Arc::from("chatcmpl-c32-0")),
+                RoundName(Arc::from("req\"with\\escapes\n")),
+            ],
+            launches: vec![
+                RoundLaunch {
+                    round: 0,
+                    lanes: 1,
+                    shape: None,
+                    device_us: 2_100,
+                    wait_us: 90,
+                    wall_us: 2_300,
+                },
+                RoundLaunch {
+                    round: 1,
+                    lanes: 32,
+                    shape: Some(RoundShape {
+                        batch: 32,
+                        width: 8,
+                        packed: 128,
+                        family: "packed",
+                    }),
+                    device_us: 18_000,
+                    wait_us: 1_100,
+                    wall_us: 22_000,
+                },
+            ],
+            rows: vec![
+                RoundRow {
+                    round: 0,
+                    request: 0,
+                    generation: -1,
+                    slot: 0,
+                    arm: RoundArm::Dense,
+                    offered: 0,
+                    accepted: 0,
+                    accepted_mask: 0,
+                    emitted: 1,
+                    launch: None,
+                },
+                RoundRow {
+                    round: 1,
+                    request: 1,
+                    generation: 99,
+                    slot: 31,
+                    arm: RoundArm::Spec,
+                    offered: 7,
+                    accepted: 4,
+                    accepted_mask: 0b1111,
+                    emitted: 5,
+                    launch: Some(1),
+                },
+            ],
+        };
+        let ts_us = 1_700_000_001_000_000;
+        let expected = serde_json::to_vec(&RefLine {
+            schema: SCHEMA,
+            ts_us,
+            kind: "round",
+            data: &batch,
+        })
+        .unwrap();
+        let mut got = Vec::new();
+        write_round_batch_line(&mut got, ts_us, &batch);
+        assert_eq!(got, expected);
     }
 
     /// C32 producer + writer cost, no CUDA. Ignored: run explicitly with

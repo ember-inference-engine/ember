@@ -60,6 +60,12 @@ struct StoreInner {
 
 /// The id of one upload: a content address over the credential scope, the
 /// filename and the bytes.
+///
+/// A per-rank counter or wall clock cannot be part of it. Two ranks compare
+/// their 200 bodies, and `docs/348` §3 forbids a rank-local clock in an id; a
+/// rank whose history differed would mint a different id, the world front would
+/// read the two bodies as a disagreement and abort the world, and the id the
+/// client received would exist on one rank only.
 fn upload_id(scope: &str, filename: &str, bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(scope.as_bytes());

@@ -119,15 +119,18 @@ use super::*;
         assert!(work.waiting.is_empty(), "a finished ladder is not waiting");
     }
 
+    /// A step with no joining lane carries no work at all, so the no-join path
+    /// is byte-identical to #449's plan.
     #[test]
     fn a_step_with_no_joining_lane_carries_no_work() {
         let mut reports = Vec::new();
         for _ in 0..DEGREE {
             let mut report = report(1, &[lane(0, 0)]);
             report.cover = vec![CoverGroup {
-                slots: vec![0],
+                slots: vec![0].into(),
                 width: 1,
-            }];
+            }]
+            .into();
             reports.push(report);
         }
         let plan = plan_step(&reports);

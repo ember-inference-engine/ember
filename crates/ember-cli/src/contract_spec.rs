@@ -38,7 +38,9 @@ pub enum SpecFrameOutcome {
 
 /// The staged bytes of one speculative frame in a stable order, with a
 /// length-only write (which the enqueue path turns into a zero fill) compared
-/// as the zero bytes it means.
+/// as the zero bytes it means. Retained under `#[cfg(test)]` as the reference
+/// oracle for [`frames_writes_equal`].
+#[cfg(test)]
 fn canonical_spec_writes(frame: &Frame) -> Vec<(String, u64, usize, Vec<u8>)> {
     let mut writes: Vec<(String, u64, usize, Vec<u8>)> = frame
         .writes
@@ -50,6 +52,65 @@ fn canonical_spec_writes(frame: &Frame) -> Vec<(String, u64, usize, Vec<u8>)> {
         .collect();
     writes.sort_by(|left, right| (&left.0, left.1, left.2).cmp(&(&right.0, right.1, right.2)));
     writes
+}
+
+/// Zero-copy payload equality for two [`ember_core::FrameWrite`] records,
+/// treating a length-only (`data: None`) write as `len` zero bytes without
+/// allocating a zero buffer or cloning `data`.
+#[inline]
+fn write_bytes_equal(a: &ember_core::FrameWrite, b: &ember_core::FrameWrite) -> bool {
+    match (a.data.as_deref(), b.data.as_deref()) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => a.len == b.len,
+        (Some(x), None) => x.len() == b.len && x.iter().all(|&byte| byte == 0),
+        (None, Some(y)) => y.len() == a.len && y.iter().all(|&byte| byte == 0),
+    }
+}
+
+/// Canonical sort key for a [`ember_core::FrameWrite`], matching the reference
+/// order of `canonical_spec_writes`.
+#[inline]
+fn write_key(write: &ember_core::FrameWrite) -> (&str, u64, usize) {
+    (write.buffer.as_str(), write.offset, write.len)
+}
+
+/// Compare two speculative frames' staged writes without cloning `buffer`,
+/// cloning `data`, or materializing zero-fill buffers.
+///
+/// Exact semantic equivalence to `canonical_spec_writes(a) == canonical_spec_writes(b)`:
+/// - Fast path: when both frames emit the exact same sequence of
+///   `(buffer, offset, len)` keys (true whenever both come from the same
+///   deterministic staging plan), any stable sort keyed solely on those keys
+///   applies the identical permutation to both frames, so index-wise payload
+///   comparison is both necessary and sufficient with zero allocations.
+/// - Slow path: falls back to stably sorting index vectors by `(buffer, offset, len)`
+///   and comparing payloads by reference.
+pub(crate) fn frames_writes_equal(a: &Frame, b: &Frame) -> bool {
+    let n = a.writes.len();
+    if n != b.writes.len() {
+        return false;
+    }
+    let keys_aligned = a
+        .writes
+        .iter()
+        .zip(&b.writes)
+        .all(|(wa, wb)| write_key(wa) == write_key(wb));
+    if keys_aligned {
+        return a
+            .writes
+            .iter()
+            .zip(&b.writes)
+            .all(|(wa, wb)| write_bytes_equal(wa, wb));
+    }
+    let mut idx_a: Vec<usize> = (0..n).collect();
+    let mut idx_b: Vec<usize> = (0..n).collect();
+    idx_a.sort_by(|&i, &j| write_key(&a.writes[i]).cmp(&write_key(&a.writes[j])));
+    idx_b.sort_by(|&i, &j| write_key(&b.writes[i]).cmp(&write_key(&b.writes[j])));
+    idx_a.into_iter().zip(idx_b).all(|(ia, ib)| {
+        let wa = &a.writes[ia];
+        let wb = &b.writes[ib];
+        write_key(wa) == write_key(wb) && write_bytes_equal(wa, wb)
+    })
 }
 
 /// Build one speculative frame three times and report whether the accepted
@@ -71,7 +132,7 @@ pub fn speculative_frame_outcome_independence(
     eos: &[u32],
     execution_rows: u64,
 ) -> Result<SpecFrameOutcome> {
-    let build = |consumed: i64, pending: i64| -> Result<_> {
+    let build = |consumed: i64, pending: i64| -> Result<Frame> {
         let mut probe = lane;
         probe.consumed = consumed;
         probe.pending = pending;
@@ -86,12 +147,93 @@ pub fn speculative_frame_outcome_independence(
             eos,
             execution_rows,
         )
-        .map(|(frame, _)| canonical_spec_writes(&frame))
+        .map(|(frame, _)| frame)
     };
     let base = build(lane.consumed, lane.pending)?;
-    let widest = build(widest_consumed(&lane), lane.pending)?;
-    let pending = build(lane.consumed, next_pending(lane.pending))?;
-    Ok(verdict(&base, &widest, &pending))
+    let same_widest = {
+        let widest = build(widest_consumed(&lane), lane.pending)?;
+        frames_writes_equal(&base, &widest)
+    };
+    let same_pending = {
+        let pending = build(lane.consumed, next_pending(lane.pending))?;
+        frames_writes_equal(&base, &pending)
+    };
+    Ok(verdict(same_widest, same_pending))
+}
+
+/// Probe a slice of `(graph_name, width, execution_rows)` boot-catalog specs
+/// using up to `max_workers` scoped threads, returning verdicts in exact input
+/// order.
+pub(crate) fn probe_spec_graphs_parallel(
+    pkg: &PackageContracts,
+    plan: &LoadPlan,
+    eos: &[u32],
+    pages: &[i32],
+    graphs: &[(&str, usize, u64)],
+    max_workers: usize,
+) -> Vec<Result<SpecFrameOutcome>> {
+    if graphs.is_empty() {
+        return Vec::new();
+    }
+    let sampling = ember_core::stage::Sampling::default();
+    let probe_one = |(name, width, execution_rows): (&str, usize, u64)| {
+        let lane = SpecStageLane {
+            row: 0,
+            slot: 0,
+            state_slot: 1,
+            generation: 1,
+            consumed: 0,
+            length: width.max(1),
+            pending: 1,
+            pages,
+            seed: 0,
+            top_k: 1,
+            eos_count: 0,
+        };
+        speculative_frame_outcome_independence(
+            pkg,
+            plan,
+            name,
+            lane,
+            1,
+            16,
+            &sampling,
+            eos,
+            execution_rows,
+        )
+    };
+    let workers = max_workers.clamp(1, 8).min(graphs.len());
+    if workers <= 1 {
+        return graphs.iter().copied().map(probe_one).collect();
+    }
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<Result<SpecFrameOutcome>>>> = (0..graphs.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    std::thread::scope(|scope| {
+        let run_worker = || loop {
+            let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if idx >= graphs.len() {
+                break;
+            }
+            let res = probe_one(graphs[idx]);
+            *slots[idx]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
+        };
+        for _ in 1..workers {
+            scope.spawn(run_worker);
+        }
+        run_worker();
+    });
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .expect("every spec probe slot completed")
+        })
+        .collect()
 }
 
 /// The committed position after the widest accepted count this plan reserved.
@@ -109,16 +251,10 @@ fn next_pending(pending: i64) -> i64 {
     }
 }
 
-type CanonicalWrites = Vec<(String, u64, usize, Vec<u8>)>;
-
-fn verdict(
-    base: &CanonicalWrites,
-    widest: &CanonicalWrites,
-    pending: &CanonicalWrites,
-) -> SpecFrameOutcome {
-    if base != widest {
+fn verdict(same_widest: bool, same_pending: bool) -> SpecFrameOutcome {
+    if !same_widest {
         SpecFrameOutcome::BindsConsumed
-    } else if base != pending {
+    } else if !same_pending {
         SpecFrameOutcome::BindsPending
     } else {
         SpecFrameOutcome::Independent
@@ -160,15 +296,26 @@ impl SpecWaveInputs<'_> {
         )
     }
 
+    #[cfg(test)]
+    pub fn build(
+        &self,
+        pkg: &PackageContracts,
+        plan: &LoadPlan,
+        eos: &[u32],
+    ) -> Result<(Frame, Report)> {
+        self.build_with(pkg, plan, eos, self.lanes)
+    }
+
     /// Stage this wave while skipping unconstrained `sampling_grammar_mask`
     /// rows for physical slots already confirmed resident (`skip_masks` bit
-    /// `s` for slot `s < 64`). Passing `0` stages every mask as in [`Self::build_with`].
+    /// `s` for slot `s < 512`). Passing `SlotMask::EMPTY` is byte-identical
+    /// to [`Self::build`].
     pub(crate) fn build_with_resident_masks(
         &self,
         pkg: &PackageContracts,
         plan: &LoadPlan,
         eos: &[u32],
-        skip_masks: u64,
+        skip_masks: ember_core::stage_contract::SlotMask,
     ) -> Result<(Frame, Report)> {
         crate::contract_stage::speculative_batch_with_resident_masks(
             pkg,
@@ -194,30 +341,24 @@ pub fn speculative_batch_outcome_independence(
     eos: &[u32],
     wave: &SpecWaveInputs<'_>,
 ) -> Result<SpecFrameOutcome> {
-    let build = |lanes: &[SpecStageLane<'_>]| -> Result<CanonicalWrites> {
-        wave.build_with(pkg, plan, eos, lanes)
-            .map(|(frame, _)| canonical_spec_writes(&frame))
+    let (base, _) = wave.build_with(pkg, plan, eos, wave.lanes)?;
+    let mut probe_lanes: Vec<SpecStageLane<'_>> = wave.lanes.to_vec();
+    for lane in &mut probe_lanes {
+        lane.consumed = widest_consumed(lane);
+    }
+    let same_widest = {
+        let (widest, _) = wave.build_with(pkg, plan, eos, &probe_lanes)?;
+        frames_writes_equal(&base, &widest)
     };
-    let base = build(wave.lanes)?;
-    let widest: Vec<SpecStageLane<'_>> = wave
-        .lanes
-        .iter()
-        .map(|lane| SpecStageLane {
-            consumed: widest_consumed(lane),
-            ..*lane
-        })
-        .collect();
-    let next: Vec<SpecStageLane<'_>> = wave
-        .lanes
-        .iter()
-        .map(|lane| SpecStageLane {
-            pending: next_pending(lane.pending),
-            ..*lane
-        })
-        .collect();
-    let widest = build(&widest)?;
-    let pending = build(&next)?;
-    Ok(verdict(&base, &widest, &pending))
+    for (dst, src) in probe_lanes.iter_mut().zip(wave.lanes) {
+        dst.consumed = src.consumed;
+        dst.pending = next_pending(src.pending);
+    }
+    let same_pending = {
+        let (pending, _) = wave.build_with(pkg, plan, eos, &probe_lanes)?;
+        frames_writes_equal(&base, &pending)
+    };
+    Ok(verdict(same_widest, same_pending))
 }
 
 /// The bytes-determining inputs of one speculative wave frame except the two
@@ -358,9 +499,287 @@ impl SpecFrameKey {
     }
 }
 
+/// The measured gb202 contracts and load plan for crate-root tests.
+///
+/// This is the fixture the contract and serving seams use; it stays here so
+/// `contract_stage`'s test helper keeps its own module's visibility.
+#[cfg(test)]
+pub(crate) fn measured_gb202() -> (PackageContracts, LoadPlan) {
+    use ember_core::Metadata;
+
+    let raw: &'static [u8] = include_bytes!("../../../fixtures/gb202-manifest.bin");
+    let meta = Metadata::parse(raw, u64::MAX).expect("gb202 manifest");
+    let model = meta.model_contract().expect("model contract");
+    let dir = meta.directory().expect("directory");
+    let plan = LoadPlan::build(&dir).expect("load plan");
+    let pkg = PackageContracts {
+        path: std::path::PathBuf::from("gb202"),
+        model,
+        frontend: Default::default(),
+        max_sequence_tokens: 0,
+        serving_page_tokens: 0,
+        serving_concurrency: 0,
+        serving_model_id: String::new(),
+        serving_snapshots: 0,
+        prefill_chunk_size: 0,
+    };
+    (pkg, plan)
+}
+
+/// [`measured_gb202`] with its measured four-row graph reshaped into the
+/// ABI-6 packed family once per name in `names`: eight state rows per
+/// request, a device prefix-limit input in place of `query_lengths`, and one
+/// page-table region.
+#[cfg(test)]
+pub(crate) fn measured_packed_gb202(names: &[&str]) -> (PackageContracts, LoadPlan) {
+    let (mut pkg, mut plan) = measured_gb202();
+    let mut spec = pkg
+        .model
+        .graphs
+        .iter()
+        .find(|graph| graph.name == "speculative4x4")
+        .expect("the measured four-row graph")
+        .clone();
+    spec.inputs.retain(|input| {
+        matches!(input.source, 15 | 2 | 3 | 4 | 5 | 6 | 29)
+            || (input.source == 14 && input.name == "page_tables")
+    });
+    let length = spec
+        .inputs
+        .iter_mut()
+        .find(|input| input.name == "query_lengths")
+        .expect("the measured shape carries query_lengths");
+    length.name = ember_core::contract::SPECULATIVE_PREFIX_LIMIT_BUFFER.to_string();
+    length.source = ember_core::contract::SPECULATIVE_PREFIX_LIMIT;
+    spec.state_rows_per_request = 8;
+    for name in names {
+        let mut packed = spec.clone();
+        packed.name = (*name).to_string();
+        pkg.model.graphs.push(packed);
+    }
+    pkg.model
+        .cache
+        .page_tables
+        .retain(|view| view.buffer == "page_tables");
+    pkg.model.cache.regions = 1;
+    let backing = plan
+        .allocations
+        .first()
+        .map(|allocation| allocation.name.clone())
+        .expect("the measured plan has a device allocation");
+    let capacity = plan.concurrency.max(1);
+    plan.buffers.push(ember_core::plan::BufferBinding {
+        name: ember_core::contract::SPECULATIVE_PREFIX_LIMIT_BUFFER.to_string(),
+        capacity: capacity * 4,
+        dtype: "int32".to_string(),
+        shape: vec![capacity],
+        device: Some(backing),
+        offset: Some(0),
+        arena_selector: None,
+    });
+    (pkg, plan)
+}
+
+/// Add one host-staged counter binding, a submission row as wide as the
+/// package's request capacity, to a measured speculative graph. The probe
+/// must name the counter rather than call the frame outcome-independent.
+#[cfg(test)]
+pub(crate) fn bind_counter(
+    pkg: &mut PackageContracts,
+    plan: &mut LoadPlan,
+    graph: &str,
+    name: &str,
+    source: u64,
+) {
+    let rows = plan.concurrency.max(8);
+    let device = plan
+        .allocations
+        .first()
+        .map(|allocation| allocation.name.clone())
+        .expect("the measured plan maps a device allocation");
+    plan.buffers.push(ember_core::plan::BufferBinding {
+        name: name.to_string(),
+        capacity: 8 * rows,
+        dtype: "int64".to_string(),
+        shape: vec![rows],
+        device: Some(device),
+        offset: Some(0),
+        arena_selector: None,
+    });
+    let contract = pkg
+        .model
+        .graphs
+        .iter_mut()
+        .find(|contract| contract.name == graph)
+        .expect("the probed graph exists");
+    contract.inputs.push(ember_core::ContractInput {
+        name: name.to_string(),
+        source,
+        indexing: ember_core::stage_contract::indexing::SUBMISSION_ROW,
+        value_offset: 0,
+        padding: -1,
+        tensor: None,
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::contract_stage::kind;
+
+    /// The widest speculative graph gb202 declares, used by the frame-outcome
+    /// probe: the graph the one-lane C1 cell settles on after calibration.
+    fn a_wide_speculative_graph(pkg: &PackageContracts) -> (String, usize) {
+        let (name, width) = pkg
+            .model
+            .graphs
+            .iter()
+            .filter(|graph| graph.kind == kind::SPECULATIVE)
+            .filter_map(|graph| {
+                let spec = ember_core::mtp::SpecGraph::from_name(&graph.name)?;
+                (spec.width > 1).then_some((graph.name.clone(), spec.width))
+            })
+            .max_by_key(|(_, width)| *width)
+            .expect("gb202 declares a wide speculative graph");
+        (name, width)
+    }
+
+    fn spec_probe_lane<'a>(pages: &'a [i32], width: usize) -> SpecStageLane<'a> {
+        SpecStageLane {
+            row: 0,
+            slot: 0,
+            state_slot: 1,
+            generation: 3,
+            consumed: 40,
+            length: width,
+            pending: 700,
+            pages,
+            seed: 0,
+            top_k: 20,
+            eos_count: 0,
+        }
+    }
+
+    /// The three-build probe: the measured package's next speculative frame is
+    /// the same bytes for every acceptance outcome, because its captured graph
+    /// binds neither the committed position nor the pending token. This is what
+    /// lets the host build round N+1 while round N is on the device.
+    #[test]
+    fn the_next_frame_is_outcome_independent() {
+        let (pkg, plan) = measured_gb202();
+        let (graph, width) = a_wide_speculative_graph(&pkg);
+        let pages = [1i32, 2, 3];
+        let outcome = speculative_frame_outcome_independence(
+            &pkg,
+            &plan,
+            &graph,
+            spec_probe_lane(&pages, width),
+            9,
+            16,
+            &ember_core::stage::Sampling::default(),
+            &[248044],
+            8,
+        )
+        .expect("the probe stages the measured package");
+        assert_eq!(
+            outcome,
+            SpecFrameOutcome::Independent,
+            "{graph}: a staged next frame must not read the outcome counters"
+        );
+    }
+
+    /// The serving boot probes every captured graph with a page window as wide
+    /// as the package's page-table row. Every gb202 graph must stage (no
+    /// skipped `page_tables`) and answer independent; an empty window would
+    /// silently mark the whole catalogue unprobed and disable the redesign.
+    #[test]
+    fn the_boot_probe_enables_every_measured_speculative_graph() {
+        let (pkg, plan) = measured_gb202();
+        let page_row = plan
+            .buffers
+            .iter()
+            .find(|buffer| buffer.name == "page_tables")
+            .and_then(|buffer| buffer.shape.get(1).copied())
+            .unwrap_or(1) as usize;
+        let pages = vec![1i32; page_row.max(1)];
+        let mut probed = 0usize;
+        for graph in &pkg.model.graphs {
+            let Some(spec) = ember_core::mtp::SpecGraph::from_name(&graph.name) else {
+                continue;
+            };
+            let outcome = speculative_frame_outcome_independence(
+                &pkg,
+                &plan,
+                &graph.name,
+                spec_probe_lane(&pages, spec.width.max(1)),
+                9,
+                16,
+                &ember_core::stage::Sampling::default(),
+                &[248044],
+                8,
+            )
+            .unwrap_or_else(|error| panic!("{}: {error:#}", graph.name));
+            assert_eq!(
+                outcome,
+                SpecFrameOutcome::Independent,
+                "{}: the boot would keep the post-sync order",
+                graph.name
+            );
+            probed += 1;
+        }
+        assert!(probed > 0, "gb202 declares speculative graphs");
+    }
+
+    #[test]
+    fn a_graph_that_binds_the_committed_position_is_not_outcome_independent() {
+        let (mut pkg, mut plan) = measured_gb202();
+        let (graph, width) = a_wide_speculative_graph(&pkg);
+        bind_counter(&mut pkg, &mut plan, &graph, "consumed_tokens", 19);
+        let pages = [1i32, 2, 3];
+        let outcome = speculative_frame_outcome_independence(
+            &pkg,
+            &plan,
+            &graph,
+            spec_probe_lane(&pages, width),
+            9,
+            16,
+            &ember_core::stage::Sampling::default(),
+            &[248044],
+            8,
+        )
+        .expect("the probe stages the added binding");
+        assert_eq!(
+            outcome,
+            SpecFrameOutcome::BindsConsumed,
+            "the consumed counter reaches a staged byte"
+        );
+    }
+
+    #[test]
+    fn a_graph_that_binds_the_pending_token_is_not_outcome_independent() {
+        let (mut pkg, mut plan) = measured_gb202();
+        let (graph, width) = a_wide_speculative_graph(&pkg);
+        bind_counter(&mut pkg, &mut plan, &graph, "pending_token_ids", 8);
+        let pages = [1i32, 2, 3];
+        let outcome = speculative_frame_outcome_independence(
+            &pkg,
+            &plan,
+            &graph,
+            spec_probe_lane(&pages, width),
+            9,
+            16,
+            &ember_core::stage::Sampling::default(),
+            &[248044],
+            8,
+        )
+        .expect("the probe stages the added binding");
+        assert_eq!(
+            outcome,
+            SpecFrameOutcome::BindsPending,
+            "the pending token reaches a staged byte"
+        );
+    }
 
     const PACKED: &str = "packed-speculative4x8-drafts7-tokens32";
     const OTHER_PACKED: &str = "packed-speculative4x8-drafts7-tokens25";
@@ -410,6 +829,40 @@ mod tests {
 
     const BEFORE_CONSUMED: [i64; 4] = [40, 51, 62, 73];
     const BEFORE_PENDING: [i64; 4] = [700, 701, 702, 703];
+
+    /// The window builds round k+1's frame from round k's pre-commit lanes;
+    /// the boundary's inputs are the committed lanes, every position and
+    /// pending token moved by a different accepted count. Their keys are
+    /// equal, and the window frame and report are the committed wave's.
+    #[test]
+    fn a_window_frame_with_the_committed_wave_s_key_is_its_frame() {
+        let (pkg, plan) = measured_packed_gb202(&[PACKED]);
+        let pages = pages();
+        let sampling = ember_core::stage::Sampling::default();
+        let before = packed_lanes(&pages, BEFORE_CONSUMED, BEFORE_PENDING);
+        let committed = packed_lanes(&pages, [43, 59, 63, 78], [901, 17, 4402, -1]);
+        let window = packed_wave(&before, &sampling);
+        let boundary = packed_wave(&committed, &sampling);
+        assert_eq!(
+            speculative_batch_outcome_independence(&pkg, &plan, &[248044], &window)
+                .expect("the probe stages the packed wave"),
+            SpecFrameOutcome::Independent,
+        );
+        assert!(SpecFrameKey::new(&window).matches(&boundary));
+        assert_eq!(SpecFrameKey::new(&window), SpecFrameKey::new(&boundary));
+        let (window_frame, window_report) = window
+            .build(&pkg, &plan, &[248044])
+            .expect("the window stages");
+        let (frame, report) = boundary
+            .build(&pkg, &plan, &[248044])
+            .expect("the boundary stages");
+        assert!(!frame.writes.is_empty());
+        assert_eq!(
+            canonical_spec_writes(&window_frame),
+            canonical_spec_writes(&frame)
+        );
+        assert_eq!(format!("{window_report:?}"), format!("{report:?}"));
+    }
 
     /// Every input a build reads besides the counters is keyed: moving any
     /// one of them misses the window frame.
@@ -471,6 +924,33 @@ mod tests {
         }
     }
 
+    /// A packed graph that binds a counter as a submission row is never staged
+    /// in the window: the batch probe names the counter.
+    #[test]
+    fn a_packed_wave_that_binds_a_counter_is_not_outcome_independent() {
+        let pages = pages();
+        let sampling = ember_core::stage::Sampling::default();
+        let before = packed_lanes(&pages, BEFORE_CONSUMED, BEFORE_PENDING);
+        for (name, source, outcome) in [
+            ("consumed_tokens", 19, SpecFrameOutcome::BindsConsumed),
+            ("pending_token_ids", 8, SpecFrameOutcome::BindsPending),
+        ] {
+            let (mut pkg, mut plan) = measured_packed_gb202(&[PACKED]);
+            bind_counter(&mut pkg, &mut plan, PACKED, name, source);
+            assert_eq!(
+                speculative_batch_outcome_independence(
+                    &pkg,
+                    &plan,
+                    &[248044],
+                    &packed_wave(&before, &sampling),
+                )
+                .expect("the probe stages the added binding"),
+                outcome,
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn spec_frame_key_update_from_reuses_backing_and_matches_fresh_new() {
         let mut p = pages();
@@ -513,5 +993,184 @@ mod tests {
         assert_eq!(key, SpecFrameKey::new(&wave_c));
         assert_eq!(key.pages_flat.as_ptr(), ptr_before);
         assert_eq!(key.rows.as_ptr(), rows_ptr_before);
+    }
+
+    #[test]
+    fn frames_writes_equal_matches_canonical_spec_writes_oracle_across_edge_cases() {
+        use ember_core::FrameWrite;
+
+        let make_write =
+            |buffer: &str, offset: u64, len: usize, data: Option<Vec<u8>>| FrameWrite {
+                launch: 0,
+                buffer: buffer.to_string(),
+                offset,
+                alloc: None,
+                data,
+                len,
+                addr: 0,
+                synchronous: false,
+                stream: None,
+            };
+        let make_frame = |writes: Vec<FrameWrite>| Frame {
+            writes,
+            host: Vec::new(),
+            launch_streams: Vec::new(),
+            launches: 0,
+            unresolved: Vec::new(),
+        };
+
+        let cases: Vec<(&str, Frame, Frame, bool)> = vec![
+            (
+                "aligned_identical_and_zero_fill_equivalence",
+                make_frame(vec![
+                    make_write("b", 16, 4, None),
+                    make_write("a", 0, 3, Some(vec![1, 2, 3])),
+                ]),
+                make_frame(vec![
+                    make_write("b", 16, 4, Some(vec![0, 0, 0, 0])),
+                    make_write("a", 0, 3, Some(vec![1, 2, 3])),
+                ]),
+                true,
+            ),
+            (
+                "permuted_order_same_multiset",
+                make_frame(vec![
+                    make_write("b", 16, 4, None),
+                    make_write("a", 0, 3, Some(vec![1, 2, 3])),
+                ]),
+                make_frame(vec![
+                    make_write("a", 0, 3, Some(vec![1, 2, 3])),
+                    make_write("b", 16, 4, Some(vec![0, 0, 0, 0])),
+                ]),
+                true,
+            ),
+            (
+                "none_vs_nonzero_data_differs",
+                make_frame(vec![make_write("a", 0, 4, None)]),
+                make_frame(vec![make_write("a", 0, 4, Some(vec![0, 0, 1, 0]))]),
+                false,
+            ),
+            (
+                "none_vs_short_zero_vec_differs",
+                make_frame(vec![make_write("a", 0, 8, None)]),
+                make_frame(vec![make_write("a", 0, 8, Some(vec![0; 4]))]),
+                false,
+            ),
+            (
+                "tied_keys_preserve_stable_sort_order",
+                make_frame(vec![
+                    make_write("z", 0, 2, Some(vec![1, 2])),
+                    make_write("a", 0, 2, Some(vec![3, 4])),
+                    make_write("a", 0, 2, Some(vec![5, 6])),
+                ]),
+                make_frame(vec![
+                    make_write("a", 0, 2, Some(vec![5, 6])),
+                    make_write("z", 0, 2, Some(vec![1, 2])),
+                    make_write("a", 0, 2, Some(vec![3, 4])),
+                ]),
+                false,
+            ),
+            (
+                "tied_keys_same_relative_order_permuted_with_other_keys",
+                make_frame(vec![
+                    make_write("z", 0, 2, Some(vec![1, 2])),
+                    make_write("a", 0, 2, Some(vec![3, 4])),
+                    make_write("a", 0, 2, Some(vec![5, 6])),
+                ]),
+                make_frame(vec![
+                    make_write("a", 0, 2, Some(vec![3, 4])),
+                    make_write("z", 0, 2, Some(vec![1, 2])),
+                    make_write("a", 0, 2, Some(vec![5, 6])),
+                ]),
+                true,
+            ),
+            (
+                "different_counts_differ",
+                make_frame(vec![make_write("a", 0, 4, None)]),
+                make_frame(vec![
+                    make_write("a", 0, 4, None),
+                    make_write("b", 0, 4, None),
+                ]),
+                false,
+            ),
+            (
+                "different_offsets_differ",
+                make_frame(vec![make_write("a", 0, 4, None)]),
+                make_frame(vec![make_write("a", 4, 4, None)]),
+                false,
+            ),
+        ];
+
+        for (label, a, b, expected) in &cases {
+            let oracle = canonical_spec_writes(a) == canonical_spec_writes(b);
+            let fast = frames_writes_equal(a, b);
+            assert_eq!(oracle, *expected, "oracle mismatch for {label}");
+            assert_eq!(fast, oracle, "frames_writes_equal mismatch for {label}");
+            assert_eq!(
+                frames_writes_equal(b, a),
+                oracle,
+                "symmetry mismatch for {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_spec_graphs_parallel_matches_serial_order_and_errors() {
+        let (mut pkg, mut plan) = measured_gb202();
+        let mut names: Vec<(String, usize)> = pkg
+            .model
+            .graphs
+            .iter()
+            .filter(|g| g.kind == crate::contract_stage::kind::SPECULATIVE)
+            .filter_map(|g| {
+                ember_core::mtp::SpecGraph::from_name(&g.name)
+                    .map(|spec| (g.name.clone(), spec.width.max(1)))
+            })
+            .collect();
+        assert!(
+            names.len() >= 3,
+            "gb202 fixture has >= 3 speculative graphs"
+        );
+        let consumed_graph = names[0].0.clone();
+        let pending_graph = names[1].0.clone();
+        bind_counter(&mut pkg, &mut plan, &consumed_graph, "consumed_tokens", 19);
+        bind_counter(&mut pkg, &mut plan, &pending_graph, "pending_token_ids", 8);
+        names.push(("missing-speculative-graph".to_string(), 4));
+
+        let specs: Vec<(&str, usize, u64)> = names
+            .iter()
+            .map(|(name, width)| (name.as_str(), *width, (*width).max(1) as u64))
+            .collect();
+        let pages = vec![1i32; 64];
+        let serial = probe_spec_graphs_parallel(&pkg, &plan, &[248044], &pages, &specs, 1);
+        let parallel = probe_spec_graphs_parallel(&pkg, &plan, &[248044], &pages, &specs, 8);
+        assert_eq!(serial.len(), parallel.len());
+        assert_eq!(
+            serial[0].as_ref().ok(),
+            Some(&SpecFrameOutcome::BindsConsumed)
+        );
+        assert_eq!(
+            serial[1].as_ref().ok(),
+            Some(&SpecFrameOutcome::BindsPending)
+        );
+        assert_eq!(
+            serial[2].as_ref().ok(),
+            Some(&SpecFrameOutcome::Independent)
+        );
+        assert!(serial.last().expect("missing graph").is_err());
+
+        for (i, (s, p)) in serial.iter().zip(&parallel).enumerate() {
+            match (s, p) {
+                (Ok(sv), Ok(pv)) => assert_eq!(sv, pv, "verdict mismatch at index {i}"),
+                (Err(se), Err(pe)) => {
+                    assert_eq!(
+                        format!("{se:#}"),
+                        format!("{pe:#}"),
+                        "error mismatch at {i}"
+                    )
+                }
+                _ => panic!("ok/err mismatch at index {i}: serial={s:?}, parallel={p:?}"),
+            }
+        }
     }
 }

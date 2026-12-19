@@ -7,15 +7,15 @@ static EMPTY_RATE_WINDOW: RateWindow = RateWindow::empty();
 
 /// Sparse copy-on-write table of per-cohort [`RateWindow`]s (`1..=MAX_COHORT_LANES`).
 ///
-/// Most boots observe only a handful of cohort widths out of 64. Keeping the
-/// active widths in a shared `Arc<Vec<(u8, RateWindow)>>` with a single-slot
-/// inline `hot` overlay shrinks [`DenseFallbackPolicy`] from ~38.5 KiB to
-/// ~540 bytes while keeping steady-width updates zero-allocation and clones
-/// across `StepReport`/`StepPlan` O(1).
+/// Most boots observe only a handful of cohort widths out of `MAX_COHORT_LANES`.
+/// Keeping the active widths in a shared `Arc<Vec<(u16, RateWindow)>>` with a
+/// single-slot inline `hot` overlay shrinks [`DenseFallbackPolicy`] while
+/// keeping steady-width updates zero-allocation and clones across
+/// `StepReport`/`StepPlan` O(1).
 #[derive(Clone, Debug, Default)]
 pub struct ArmWindows {
-    entries: Option<Arc<Vec<(u8, RateWindow)>>>,
-    hot: Option<(u8, RateWindow)>,
+    entries: Option<Arc<Vec<(u16, RateWindow)>>>,
+    hot: Option<(u16, RateWindow)>,
 }
 
 impl ArmWindows {
@@ -26,7 +26,7 @@ impl ArmWindows {
         if lanes == 0 || lanes > MAX_COHORT_LANES {
             return None;
         }
-        let key = lanes as u8;
+        let key = lanes as u16;
         if let Some((hot_key, window)) = &self.hot {
             if *hot_key == key {
                 return (!window.is_empty()).then_some(window);
@@ -44,7 +44,7 @@ impl ArmWindows {
         if lanes == 0 || lanes > MAX_COHORT_LANES {
             return;
         }
-        let key = lanes as u8;
+        let key = lanes as u16;
         if let Some((hot_key, window)) = &mut self.hot {
             if *hot_key == key {
                 window.push(sample);
@@ -78,7 +78,7 @@ impl ArmWindows {
         if lanes == 0 || lanes > MAX_COHORT_LANES {
             return;
         }
-        let key = lanes as u8;
+        let key = lanes as u16;
         if self
             .hot
             .as_ref()
@@ -237,9 +237,13 @@ pub struct DenseFallbackPolicy {
     /// catalogue raised [`Self::cohort_mask_limit`] above four.
     pub wide_cohort: bool,
     /// Admit exactly four lawful speculative lanes with the measured verifier
-    /// and B4/W8/P8 capture. Device-prefix pricing chooses among legal rungs.
-    /// Without confidence data (and for the trace baseline), the capacity
-    /// rule prefers the smallest legal rung with four spare rows.
+    /// and a qualifying device-prefix B4 reserving capture (`B4/W8/P8/D7` on
+    /// W8 catalogues, or any legal `P >= 8` reserving rung within the
+    /// verification budget at `6 <= W <= max_width` with exact
+    /// `drafts == (W - 1).min(P - 1)` on non-W8 catalogues).
+    /// Device-prefix pricing chooses among legal rungs. Without confidence
+    /// data (and for the trace baseline), the capacity rule prefers the
+    /// smallest legal rung with four spare rows.
     pub c4_policy: bool,
 }
 
@@ -259,10 +263,21 @@ pub const ARM_SPEC_MIN_ROUNDS: usize = 64;
 /// guard above the measured throughput.
 pub const DEFAULT_SPECULATION_MARGIN: f32 = 1.10;
 
+/// Probe the losing arm after this many one-lane requests. Eight requests is
+/// long enough to observe a new steady state and short enough that a changed
+/// package or prompt distribution is re-priced while the cell runs.
 pub const DEFAULT_PROBE_INTERVAL: u32 = 8;
 
 /// A dense probe is skipped at most this many scheduled probes in a row.
 ///
+/// [`RateWindow::best_rate`] bounds the samples a dense window *holds*, not the
+/// sample a future request would add: one fast dense step can lift the
+/// aggregate over the margin. At C1 the only producers of a width-1 dense
+/// sample are the boot calibration and dense waves, and a skipped probe steers
+/// no request dense, so without a floor a sustained dense improvement could go
+/// unmeasured for the life of the cell. Three keeps three of every four
+/// scheduled probes skipped and re-measures dense at least every four
+/// intervals (32 one-lane requests at the default 8).
 pub const DENSE_PROBE_SKIP_LIMIT: u32 = 3;
 
 impl Default for DenseFallbackPolicy {
@@ -336,8 +351,18 @@ pub enum ArmReason {
     /// state. The cohort shrank after admission (a wave whose siblings left),
     /// so the arm table alone might have chosen speculative.
     DenseCheckpoint,
+    /// This rank is part of a world but the request has no step plan (the
+    /// single-request path). The arm is forced dense so no rank-local timing
+    /// table can choose a different speculative graph before the request is
+    /// planned (`docs/400` §8).
     WorldUnplanned,
+    /// The package declares no dense decode graph (a speculative-only
+    /// export), so the speculative arm is the only one that can decode. This
+    /// is a package fact, identical on every rank, and precedes every
+    /// measured or world-unplanned choice (`docs/design/mtp-only-packages.md`).
     SpeculativeOnly,
+    /// DSML masking needs proposal IDs and a target verification midpoint.
+    PackedGrammar,
 }
 
 impl ArmReason {
@@ -358,6 +383,7 @@ impl ArmReason {
             Self::DenseCheckpoint => "dense-checkpoint",
             Self::WorldUnplanned => "world-unplanned",
             Self::SpeculativeOnly => "speculative-only",
+            Self::PackedGrammar => "packed-grammar",
         }
     }
 }
@@ -442,8 +468,22 @@ impl DenseFallbackPolicy {
 
     /// Price the arm from the width controller's post-calibration window.
     ///
+    /// [`RoundCosts::arm_spec_rate_at`] is the served rate at the controller's
+    /// chosen width after that width's cost calibration. When it is `None` —
+    /// fewer than [`ARM_SPEC_MIN_ROUNDS`] rounds, or the window is older than
+    /// [`ROUND_COST_TTL`] — the arm has no measured speculative rate and
+    /// [`Self::arm`] serves the next one-lane request speculatively. The
+    /// aggregate `spec[1]` window is deliberately not a fallback: it holds the
+    /// sweep's rounds, and pricing it sent boot B of `SPLIT WAVE 0 GPU` dense
+    /// (`david/ember#603` comment 32084).
     #[must_use]
     pub fn with_width_model(&self, round_costs: &RoundCosts) -> Self {
+        if !round_costs.has_arm_spec_candidate() {
+            let mut priced = self.clone();
+            priced.measured_spec_rate = None;
+            priced.require_arm_window = true;
+            return priced;
+        }
         self.with_width_model_at(std::time::Instant::now(), round_costs)
     }
 
@@ -561,6 +601,16 @@ impl DenseFallbackPolicy {
     /// Within the mask limit the boundary guard, not a whole-request dense
     /// probe, samples the alternative.
     ///
+    /// A **dense** probe is skipped while the speculative rate clears the dense
+    /// window's best sample ([`RateWindow::best_rate`]) by
+    /// [`DenseFallbackPolicy::margin`]: that window cannot win the decision as
+    /// it stands, so the probe would spend a whole request on the arm it is
+    /// about to reject (at C1 a 365-token turn at 150.1 tok/s instead of 400,
+    /// the agent replay's p95 turn, `david/ember#603` c32762). The bound covers
+    /// the samples the window holds, not the sample a future request would add,
+    /// so the skip is capped at [`DENSE_PROBE_SKIP_LIMIT`] scheduled probes in
+    /// a row: a sustained dense improvement is still measured, and a dense
+    /// sample that could win reopens the cadence on the next interval.
     #[must_use]
     pub fn take_probe(&mut self, cohort: usize, active: SpecArm) -> Option<SpecArm> {
         if cohort == 0 || cohort > MAX_COHORT_LANES {
@@ -662,22 +712,12 @@ pub fn seeded_dense_fallback(
     verification: &VerificationPolicy,
     catalogue: Option<&SpeculativeCatalog>,
 ) -> (DenseFallbackPolicy, super::cohort_defaults::CohortReason) {
-    let margin = std::env::var("EMBER_MTP_SPEC_MARGIN")
-        .ok()
-        .and_then(|value| value.trim().parse::<f32>().ok())
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .unwrap_or(DEFAULT_SPECULATION_MARGIN);
-    let probe_interval = std::env::var("EMBER_MTP_PROBE_REQUESTS")
-        .ok()
-        .and_then(|value| value.trim().parse::<u32>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(DEFAULT_PROBE_INTERVAL);
     let (cohort_mask_limit, c4_policy, reason) =
         super::cohort_defaults::resolve(verification, catalogue);
     (
         DenseFallbackPolicy {
-            margin,
-            probe_interval,
+            margin: DEFAULT_SPECULATION_MARGIN,
+            probe_interval: DEFAULT_PROBE_INTERVAL,
             cohort_mask_limit,
             wide_cohort: cohort_mask_limit > crate::mtp_cohort::DEFAULT_COHORT_MASK_LIMIT,
             c4_policy,
@@ -723,7 +763,7 @@ impl VerificationPolicy {
             adaptive: packed,
             max_verification_tokens: if packed {
                 catalog
-                    .graphs()
+                    .planning_graphs()
                     .iter()
                     .map(|g| g.graph.packed)
                     .max()

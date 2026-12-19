@@ -1,5 +1,12 @@
 //! A fault-injection seam that fails one wave at a launch barrier on purpose.
 //!
+//! `EMBER_DEBUG_GATE_SKEW=<wave>:<rank>[:<entry>]` renames this rank's
+//! `entry`-th gated entry (1-based, default 1) of wave `wave` to a graph no
+//! peer names. Every rank reaches that entry with the same wave and ordinal,
+//! so the gate fails that one generation with a wave-scoped
+//! `IdentityMismatch` before any rank launched it: the lockstep pre-launch
+//! failure `david/ember#998` makes survivable. The next wave must serve.
+//!
 //! The switch is honoured only by a binary built with the `fault-injection`
 //! cargo feature. A shipped binary logs that it ignored the variable and
 //! never skews, so the live command cannot arm it by accident.

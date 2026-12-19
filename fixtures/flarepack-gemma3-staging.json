@@ -1,0 +1,62 @@
+{
+  "package": "flarepack gemma-3-4b-vision (inbox 2026-10-22)",
+  "package_id": "274ffdf61d5ffcb0b9718b18a8041f03379b5464d4286009dd300c78226df114",
+  "key_fingerprint": "d1f2c5b8510c8b06bce3af0e7e6a56d57c7c0ba2179a891ab6496c02a28cdb97",
+  "declared": {
+    "page_tokens": 16,
+    "vocabulary": 262208,
+    "image_layout": 8,
+    "image_preparation": 8,
+    "position_dimensions": 3,
+    "image_token": 262144,
+    "eos_token_ids": [1, 106],
+    "patches_per_feature": 16,
+    "features_per_request": 1024,
+    "patch_capacities": [256, 1024, 4096],
+    "graphs": 68
+  },
+  "text_request": {
+    "prompt": "The capital of France is",
+    "prompt_tokens": 14,
+    "answer": "The capital of France is **Paris**.",
+    "ladder": ["init1", "prefill128", "snapshot1", "decode1", "decode1", "decode1", "decode1", "decode1", "decode1", "decode1", "decode1", "decode1", "snapshot1"],
+    "total": {"writes": 191, "bytes": 1486828},
+    "per_graph": {
+      "init1": {"writes": 23, "bytes": 1082892},
+      "prefill128": {"writes": 16, "bytes": 33936},
+      "snapshot1": {"writes": 22, "bytes": 34520},
+      "decode1": {"writes": 12, "bytes": 33440}
+    }
+  },
+  "image_request": {
+    "prompt": "What colour is each of the four corners?",
+    "image": "quad.png 64x64 -> 896x896, 4096 patches, 256 image tokens",
+    "prompt_tokens": 275,
+    "answer": "Top Left: Red / Top Right: Green / Bottom Left: Blue / Bottom Right: White",
+    "ladder": ["init1", "vision4096", "prefill512", "snapshot1", "decode1 x7", "snapshot1"],
+    "total": {"writes": 178, "bytes": 11349240},
+    "per_graph": {
+      "init1": {"writes": 23, "bytes": 1082892},
+      "vision4096": {"writes": 11, "bytes": 9895976},
+      "prefill512": {"writes": 16, "bytes": 45624},
+      "snapshot1": {"writes": 22, "bytes": 45096},
+      "decode1": {"writes": 12, "bytes": 33508}
+    },
+    "vision_pixel_values": {
+      "bytes": 9633792,
+      "patches": 4096,
+      "floats_per_patch": 588,
+      "sha256": "4183e06bb5719a5eb0ac24f69376c6521a0edc7351b9e4991ce1576731bd8f83"
+    },
+    "image_right_context": {
+      "entries": 275,
+      "image_run": [14, 269],
+      "values": "255 down to 0 over the run (index 14 -> 255, index 269 -> 0), zero everywhere else",
+      "rule": "span_end - query_position with an inclusive span end"
+    }
+  },
+  "commands": {
+    "text": "ember infer pkg.safetensors --contract --publisher publishers.json --prompt 'The capital of France is' --max-new-tokens 10 --temperature 1e-8 --top-k 1 --top-p 1.0 --no-cache",
+    "image": "ember infer pkg.safetensors --contract --publisher publishers.json --image quad.png --prompt 'What colour is each of the four corners?' --max-new-tokens 60 --temperature 1e-8 --top-k 1 --top-p 1.0 --no-cache"
+  }
+}

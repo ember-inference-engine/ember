@@ -6,7 +6,7 @@
 //! the proposal survives, and where does the draft cache resume?
 //!
 //! The semantics are the ones `spec_accept_kernel` implements in the reference
-//! runtime (`packager_dense.cu`): row `i` of the verification logits is the
+//! runtime (`flarepack_dense.cu`): row `i` of the verification logits is the
 //! target distribution for the position that draft `i` guessed, so draft `i`
 //! is accepted iff its id equals `argmax(verify[i])`. The first mismatch stops
 //! the walk — that row's own argmax is the token the target would have emitted
@@ -114,7 +114,7 @@ const MAX_WIDTH: usize = u32::MAX as usize;
 ///
 /// Ties resolve to the **lowest id** through [`crate::tiebreak::argmax`], the
 /// single rule the sampler, top-k/top-p filtering and the reported
-/// `top_logprobs` order share. NaN
+/// `top_logprobs` order share (`docs/130-deterministic-tie-break.md`). NaN
 /// entries never win a comparison, so a row containing NaN still picks its best
 /// real value; a row with nothing better than `-inf` — all-NaN, all-`-inf` — has
 /// no token at all.

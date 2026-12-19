@@ -25,10 +25,12 @@
 //! Derivation { target=1, operations=2 }
 //! DerivationOp { copy=1, fill=2 }
 //! PreparedWeightCatalog { version=1, views=2, unavailable=3 }
-//! RankBody { rank=1, deployment_id=2, reservations=4, allocations=5,
-//!            initializers=6, descriptors=7, resources=8, modules=9,
-//!            functions=10, graphs=11, events=12, execution=14,
+//! RankBody { rank=1, deployment_id=2, context=3, reservations=4,
+//!            allocations=5, initializers=6, descriptors=7, resources=8,
+//!            modules=9, functions=10, graphs=11, events=12, execution=14,
 //!            prepared_weights=16 }
+//! CudaContext { flags=1, cache=2, limits=3 }
+//! CudaLimit { id=1, value=2 }
 //! ServingContract { model_id=1, identity=2, model_contract=3,
 //!                   max_sequence_tokens=4, prefill_chunk_size=5, pages=6,
 //!                   state_rows=7, snapshots=8, page_tokens=9,
@@ -58,6 +60,8 @@ use super::GraphExecution;
 /// encoding 2 is NVFP4 (160-wide rows, 16-value blocks, 80 + 10 per row). An
 /// unknown id stages nothing.
 ///
+/// Source: payload-2 `EngramTable.encoding` and the DeepSeek V4.1 checkpoint
+/// packing (`docs/136`), Apache-2.0 format facts.
 pub(crate) fn engram_encoding_geometry(encoding: u64) -> Option<(u32, u32, u64, u64)> {
     match encoding {
         1 => Some((256, 32, 256, 8)),
@@ -68,9 +72,13 @@ pub(crate) fn engram_encoding_geometry(encoding: u64) -> Option<(u32, u32, u64, 
 
 /// Physical target rows one execution graph covers: the graph's signed
 /// `packed_token_capacity`, or the rectangular `batch * token` shape when that
-/// capacity is zero. A `mixed` graph packs its prefill capacity plus
-/// `(batch - 1) * token` decode rows.
+/// capacity is zero. For grouped `prefill` and `terminal_prefill`, an explicit
+/// capacity is the total token rows shared across lanes, not rows per lane.
+/// A `mixed` graph must leave the signed capacity zero: its physical extent
+/// is `prefill_capacity + (batch - 1) * token`.
 ///
+/// Source: payload-2 `GraphDescriptor.packed_token_capacity` and the shape
+/// rules in `docs/01-format.md`; a format fact (a).
 pub(super) fn packed_tokens(graph: &GraphExecution) -> u64 {
     if graph.packed_token_capacity != 0 {
         return graph.packed_token_capacity;
@@ -276,6 +284,11 @@ pub(super) static S_PREPARED_WEIGHT_CATALOG: Schema = Schema {
     ],
 };
 
+pub(super) static S_COMPRESSED_PREPARED_WEIGHT_CATALOG: Schema = Schema {
+    name: "CompressedPreparedWeightCatalog",
+    fields: &[Field::bytes(1, "zstd"), Field::number(2, "decoded_nbytes")],
+};
+
 pub(super) static S_PREPARED_WEIGHT_VIEW: Schema = Schema {
     name: "PreparedWeightView",
     fields: &[
@@ -325,11 +338,26 @@ pub(super) static S_PAYLOAD_DESCRIPTOR: Schema = Schema {
     fields: &[Field::bytes(1, "id"), Field::number(2, "nbytes")],
 };
 
+pub(super) static S_CUDA_CONTEXT: Schema = Schema {
+    name: "CudaContext",
+    fields: &[
+        Field::number(1, "flags"),
+        Field::number(2, "cache"),
+        Field::message(3, "limits", &S_CUDA_LIMIT),
+    ],
+};
+
+pub(super) static S_CUDA_LIMIT: Schema = Schema {
+    name: "CudaLimit",
+    fields: &[Field::number(1, "id"), Field::number(2, "value")],
+};
+
 pub(super) static S_RANK_BODY: Schema = Schema {
     name: "RankBody",
     fields: &[
         Field::number(1, "rank"),
         Field::bytes(2, "deployment_id"),
+        Field::message(3, "context", &S_CUDA_CONTEXT),
         Field::message(4, "reservations", &S_RESERVATION),
         Field::message(5, "allocations", &S_ALLOCATION),
         Field::message(6, "initializers", &S_INITIALIZER),
@@ -341,6 +369,11 @@ pub(super) static S_RANK_BODY: Schema = Schema {
         Field::bytes(12, "events"),
         Field::message(14, "execution", &S_EXECUTION),
         Field::message(16, "prepared_weights", &S_PREPARED_WEIGHT_CATALOG),
+        Field::message(
+            17,
+            "compressed_prepared_weights",
+            &S_COMPRESSED_PREPARED_WEIGHT_CATALOG,
+        ),
     ],
 };
 
@@ -598,7 +631,7 @@ mod tests {
     use crate::pb::{put_bytes, put_tag, put_u64, put_varint};
     use crate::wire::{Message, Wire};
 
-    fn all() -> [&'static Schema; 48] {
+    fn all() -> [&'static Schema; 51] {
         [
             &S_LOCATION_SET,
             &S_LOCATION,
@@ -616,11 +649,14 @@ mod tests {
             &S_DERIVATION_COPY,
             &S_DERIVATION_FILL,
             &S_PREPARED_WEIGHT_CATALOG,
+            &S_COMPRESSED_PREPARED_WEIGHT_CATALOG,
             &S_PREPARED_WEIGHT_VIEW,
             &S_PREPARED_WEIGHT_SOURCE,
             &S_PREPARED_WEIGHT_RANGE,
             &S_PREPARED_WEIGHT_PIECE,
             &S_PAYLOAD_DESCRIPTOR,
+            &S_CUDA_CONTEXT,
+            &S_CUDA_LIMIT,
             &S_RANK_BODY,
             &S_RESERVATION,
             &S_ALLOCATION,

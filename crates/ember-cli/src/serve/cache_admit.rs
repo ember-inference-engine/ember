@@ -97,8 +97,7 @@ pub(crate) fn collect_page_tag_checks<'a>(
         let Some(row) = inflight.row_for(lane) else {
             continue;
         };
-        let page_tokens = page_tokens.max(1);
-        let restored = lane.resume.prefix_len / page_tokens;
+        let restored = lane.prefix_page_count(page_tokens);
         if restored > lane.pages.len() {
             anyhow::bail!(
                 "a pooled lane advertises {restored} prefix page(s) but stages only {}; \
@@ -150,7 +149,8 @@ pub(crate) fn compose_pool_window(
     }
     // `admission` holds only the suffix on a hit: the entry already owns the
     // prefix ids, so the pool never reserves a second copy.
-    let mut pages = prefix_pages.to_vec();
+    let mut pages = Vec::with_capacity(prefix_pages.len() + admission.ids.len());
+    pages.extend_from_slice(prefix_pages);
     pages.extend_from_slice(&admission.ids);
     Ok((pages, admission.lease))
 }
@@ -174,9 +174,12 @@ impl Serving {
             .cached
             .iter()
             .find(|entry| entry.slot == resume.prefix_slot)
-            .map(|entry| entry.pages.clone())
-            .unwrap_or_default();
-        compose_pool_window(self.page_tokens, resume, &prefix_pages, admission)
+            .map_or(&[][..], |entry| entry.pages.as_slice());
+        compose_pool_window(self.page_tokens, resume, prefix_pages, admission)
+    }
+
+    pub(super) fn snapshot_scratch_width(&self) -> Option<usize> {
+        (!self.mtp_catalog.as_ref().is_some_and(|cat| cat.abi6())).then_some(self.max_batch)
     }
 
     pub(super) fn fresh_snapshot_slot(
@@ -187,6 +190,23 @@ impl Serving {
         budget: u32,
         page_base: i64,
     ) -> Result<i64, PrefixNoRow> {
+        // ABI-6 dedicates the entire block below the snapshot ring to execution.
+        // Unlike the dense/ABI-4 layout it did not reserve B scratch rows.
+        // `alloc_slot_for` tries the physical GPU hot ring first and, when host-
+        // backed virtual snapshot destinations are active, spills seamlessly to
+        // a reserved virtual overflow row staged through the carved transfer row.
+        if self.snapshot_scratch_width().is_none() {
+            if let Some(row) = self.alloc_slot_for(lives, ids, budget, page_base) {
+                return Ok(row);
+            }
+            // A cache-off, unsplit publisher has no snapshot launch. Row 0
+            // denotes no destination and cannot release a sibling's row.
+            return if !self.prefix_cache && self.prefill_split == 0 {
+                Ok(0)
+            } else {
+                Err(PrefixNoRow)
+            };
+        }
         // `--snapshot-overflow`: a full hot tier moves its LRU movable exact
         // checkpoint out before the ring evicts or merges one.
         self.demote_for_room();
@@ -224,7 +244,7 @@ impl Serving {
         }
     }
 
-    /// One real prefix decision for one real request.
+    /// One real prefix decision for one real request (`docs/68` H1-H4, PX3).
     ///
     /// The policy decides first, from the route and the request facts. Only an
     /// eligible decision reaches the PX1 key comparison; a policy refusal or
@@ -302,8 +322,43 @@ impl Serving {
             ownership,
             fresh_page_base,
             allow_hit,
-            cohort,
-            false,
+            self.requires_spec_checkpoint(cohort, false, false),
+        )
+    }
+
+    /// [`Self::prefix_admit`] with an optional request-level [`CacheSalt`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prefix_admit_with_salt(
+        &mut self,
+        route: PrefixRoute,
+        lives: &[Live],
+        lane: usize,
+        ids: &[u32],
+        budget: u32,
+        streaming: bool,
+        reasoning_expected: bool,
+        images: &[ember_core::VisionInputs],
+        audio: bool,
+        ownership: PrefixOwnership,
+        fresh_page_base: i64,
+        allow_hit: bool,
+        cache_salt: Option<crate::prefix_cache::CacheSalt>,
+    ) -> Result<PrefixAdmission, PrefixNoRow> {
+        self.prefix_admit_with_cohort_arm_and_salt(
+            route,
+            lives,
+            lane,
+            ids,
+            budget,
+            streaming,
+            reasoning_expected,
+            images,
+            audio,
+            ownership,
+            fresh_page_base,
+            allow_hit,
+            self.requires_spec_checkpoint(1, false, false),
+            cache_salt,
         )
     }
 
@@ -325,8 +380,45 @@ impl Serving {
         ownership: PrefixOwnership,
         fresh_page_base: i64,
         allow_hit: bool,
-        cohort: usize,
-        dense_arm: bool,
+        requires_spec_checkpoint: bool,
+    ) -> Result<PrefixAdmission, PrefixNoRow> {
+        self.prefix_admit_with_cohort_arm_and_salt(
+            route,
+            lives,
+            lane,
+            ids,
+            budget,
+            streaming,
+            reasoning_expected,
+            images,
+            audio,
+            ownership,
+            fresh_page_base,
+            allow_hit,
+            requires_spec_checkpoint,
+            None,
+        )
+    }
+
+    /// [`Self::prefix_admit_with_cohort_arm`] scoped to an optional request
+    /// [`crate::prefix_cache::CacheSalt`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prefix_admit_with_cohort_arm_and_salt(
+        &mut self,
+        route: PrefixRoute,
+        lives: &[Live],
+        lane: usize,
+        ids: &[u32],
+        budget: u32,
+        streaming: bool,
+        reasoning_expected: bool,
+        images: &[ember_core::VisionInputs],
+        audio: bool,
+        ownership: PrefixOwnership,
+        fresh_page_base: i64,
+        allow_hit: bool,
+        requires_spec_checkpoint: bool,
+        cache_salt: Option<crate::prefix_cache::CacheSalt>,
     ) -> Result<PrefixAdmission, PrefixNoRow> {
         let owner = self.cache_events.begin_owner();
         let mut result = self.prefix_admit_inner(
@@ -342,8 +434,9 @@ impl Serving {
             ownership,
             fresh_page_base,
             allow_hit,
-            self.mtp && self.mtp_costs.mask_includes(cohort) && !dense_arm,
+            requires_spec_checkpoint,
             false,
+            cache_salt,
         );
         match result.as_mut() {
             Ok(admission) => admission.cache_owner = owner,
@@ -352,6 +445,24 @@ impl Serving {
         self.cache_events.end_owner(owner);
         self.note_session_admission(ids, &result);
         result
+    }
+
+    /// A packed DSML reader always stages a speculative sidecar, even at C64
+    /// or before the cost table has priced its arm. Speculative-only boots
+    /// (`self.speculative_only()`) likewise always execute speculative prefills
+    /// and decodes regardless of `cohort_mask_limit`. Reject incompatible dense
+    /// cache entries *during lookup*, so the request can take a normal full
+    /// prefill.
+    pub(super) fn requires_spec_checkpoint(
+        &self,
+        cohort: usize,
+        forced_dense: bool,
+        packed_dsml: bool,
+    ) -> bool {
+        packed_dsml
+            || (self.mtp
+                && (self.speculative_only() || self.mtp_costs.mask_includes(cohort))
+                && !forced_dense)
     }
 
     /// Whether this request's prefill must take the dense ladder for a routing
@@ -396,7 +507,7 @@ impl Serving {
                 reason: "identity",
             };
         };
-        admitted_lookup_with_tokens_for(
+        self.resident_chain_index.admitted_lookup_with_tokens_for(
             boot,
             &self.cached,
             live_meta,
@@ -427,6 +538,7 @@ impl Serving {
     /// speculative sampler cannot execute, and a generation-logprob request
     /// whose rows only the dense launches write. A request that is neither
     /// keeps exactly the pre-existing mask result.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prefix_admit_single(
         &mut self,
@@ -438,10 +550,47 @@ impl Serving {
         images: &[ember_core::VisionInputs],
         audio: bool,
         logprobs: bool,
+        packed_dsml: bool,
         ownership: PrefixOwnership,
         allow_hit: bool,
         test: TestControls,
         sampling: &ember_core::stage::Sampling,
+    ) -> Result<PrefixAdmission, PrefixNoRow> {
+        self.prefix_admit_single_with_salt(
+            route,
+            ids,
+            budget,
+            streaming,
+            reasoning_expected,
+            images,
+            audio,
+            logprobs,
+            packed_dsml,
+            ownership,
+            allow_hit,
+            test,
+            sampling,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prefix_admit_single_with_salt(
+        &mut self,
+        route: PrefixRoute,
+        ids: &[u32],
+        budget: u32,
+        streaming: bool,
+        reasoning_expected: bool,
+        images: &[ember_core::VisionInputs],
+        audio: bool,
+        logprobs: bool,
+        packed_dsml: bool,
+        ownership: PrefixOwnership,
+        allow_hit: bool,
+        test: TestControls,
+        sampling: &ember_core::stage::Sampling,
+        cache_salt: Option<crate::prefix_cache::CacheSalt>,
     ) -> Result<PrefixAdmission, PrefixNoRow> {
         let forced_dense = test.forces_dense() || self.prefills_dense(logprobs, sampling);
         let owner = self.cache_events.begin_owner();
@@ -458,8 +607,9 @@ impl Serving {
             ownership,
             0,
             allow_hit,
-            self.mtp && (1..=self.mtp_costs.cohort_mask_limit).contains(&1) && !forced_dense,
+            self.requires_spec_checkpoint(1, forced_dense, packed_dsml),
             test.bypasses_cache(),
+            cache_salt,
         );
         match result.as_mut() {
             Ok(admission) => admission.cache_owner = owner,
@@ -519,6 +669,7 @@ impl Serving {
         allow_hit: bool,
         dense_reader: bool,
         opt_out: bool,
+        cache_salt: Option<crate::prefix_cache::CacheSalt>,
     ) -> Result<PrefixAdmission, PrefixNoRow> {
         // Flare's row epoch belongs to the physical request slot, so a wave
         // admitting slots 0 and 1 stages generation 1 in both rows. Every
@@ -535,7 +686,7 @@ impl Serving {
         // survivor. Drawing that survivor's counter gave the joiner an epoch
         // the freed slot's device `Generation[slot]` had already passed, so
         // admission could not advance the row and the sampling prefill
-        // published nothing. The lane's own physical slot is the
+        // published nothing (docs/384). The lane's own physical slot is the
         // key.
         let request_slot = lane as i64;
         // Reuse off: today's inert path, no policy, no ticket, no prefix metric.
@@ -627,16 +778,49 @@ impl Serving {
             // and arm checks. Build the metadata key with an empty token vec
             // and borrow `ids` directly so admission never copies 170k-340k
             // prompt tokens per rank.
-            let live = boot.key(Vec::new(), render);
+            let live = boot.key_with_salt(Vec::new(), render, cache_salt);
             let mode = boot.mode;
-            let chain = self.session_cache.then(|| {
-                self.prompt_tokens
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .chain_for(ids, self.page_tokens.max(1), live.domain_digest())
-            });
-            let mut lookup =
-                self.resident_prefix_lookup(&live, ids, chain.clone(), budget, dense_reader);
+            let page_tokens = self.page_tokens.max(1);
+            let live_domain = live.domain_digest();
+            let reused = self
+                .session_cache
+                .then(|| {
+                    self.pending_resident_lookup.take().filter(|c| {
+                        c.ring_key == (self.cached.ring_id(), self.cached.epoch())
+                            && c.domain == live_domain
+                            && c.page_tokens == page_tokens
+                            && c.tokens_ptr == ids.as_ptr() as usize
+                            && c.tokens_len == ids.len()
+                            && c.dense_reader == dense_reader
+                            && c.budget == budget
+                    })
+                })
+                .flatten();
+            let (chain, mut lookup) = if let Some(cached) = reused {
+                self.pending_local_chain = None;
+                (Some(cached.chain), cached.lookup)
+            } else {
+                let precomputed_chain = self.pending_local_chain.take();
+                let chain = self.session_cache.then(|| {
+                    precomputed_chain
+                        .filter(|c| {
+                            c.block_tokens() == page_tokens
+                                && c.domain() == live_domain
+                                && c.tokens() == ids.len()
+                        })
+                        .unwrap_or_else(|| {
+                            crate::prompt_token_cache::PromptTokenCache::chain_for_mutex(
+                                &self.prompt_tokens,
+                                ids,
+                                page_tokens,
+                                live_domain,
+                            )
+                        })
+                });
+                let lookup =
+                    self.resident_prefix_lookup(&live, ids, chain.clone(), budget, dense_reader);
+                (chain, lookup)
+            };
             let floor = lookup.index.map_or(0, |i| self.cached[i].key.span());
             // A post-plan promotion re-admits the entry `host_restore_finish`
             // just published. Scanning the parked tier again could select a
@@ -648,37 +832,15 @@ impl Serving {
                 .filter(|_| !self.suppress_host_candidate && floor < ids.len())
             {
                 let exact = self.prefix_exact(true);
-                let candidate = self
-                    .host_candidates()
-                    .filter_map(|(id, entry)| {
-                        let span = entry.key.span();
-                        if span <= floor || span > ids.len() {
-                            return None;
-                        }
-                        // Reject unrelated sessions by their last whole block
-                        // before comparing potentially 100k shared token IDs.
-                        // Equality here is only a filter, never proof of a hit.
-                        if entry.chain.as_ref().is_some_and(|stored| {
-                            let blocks = stored.hashes();
-                            !blocks.is_empty()
-                                && live_chain.hashes().get(blocks.len() - 1) != blocks.last()
-                        }) {
-                            return None;
-                        }
-                        prefix_eligible_with_tokens(
-                            entry,
-                            &live,
-                            ids,
-                            ids.len(),
-                            self.page_tokens,
-                            mode,
-                            dense_reader,
-                            exact,
-                        )
-                        .ok()
-                        .and_then(|span| Some((span, id, entry.host_origin?, entry.arm)))
-                    })
-                    .max_by_key(|(span, _, _, _)| *span);
+                let candidate = self.select_best_host_candidate(
+                    &live,
+                    ids,
+                    live_chain,
+                    floor,
+                    mode,
+                    dense_reader,
+                    exact,
+                );
                 if let Some((span, id, origin, arm)) = candidate {
                     let route = host_restore_route(
                         self.host_restore_defer,
@@ -866,29 +1028,72 @@ impl Serving {
                             // unattributable.
                             miss_reason = "window_overlap";
                         } else {
+                            // Promote any `HostVmm`-demoted pages in this hit's
+                            // chain back into GDDR7 VRAM before claiming `in_use`
+                            // (preserving the urgent VRAM reserve plus this
+                            // request's upcoming suffix pages).
+                            if source_pooled {
+                                let suffix_pages = window
+                                    .total_pages
+                                    .saturating_sub(self.cached[index].pages.len());
+                                self.promote_cached_chain_on_hit(index, suffix_pages);
+                            }
                             // Promote and pin before allocating: `alloc_slot_for`
                             // may reclaim the row it returns, and it must never
                             // take this source.
-                            let mut entry = self.cached.remove(index).expect("selected entry");
-                            let shared_read = entry.in_use;
-                            let reuse_row =
-                                self.hit_reuses_entry_row(&entry, shared_read, route, ownership);
-                            entry.claim_reader();
-                            // The entry's own row is this request's destination:
-                            // no second reader may attach until the finalizer
-                            // commits the extension (or invalidates the entry).
-                            entry.row_reuse_inflight = reuse_row;
+                            let shared_read = self.cached[index].in_use;
+                            let reuse_row = self.hit_reuses_entry_row(
+                                &self.cached[index],
+                                shared_read,
+                                route,
+                                ownership,
+                            );
                             if shared_read {
                                 self.metrics.session_shared_reads += 1;
                             }
                             self.prefix_seq += 1;
-                            entry.last_used = self.prefix_seq;
-                            entry.last_active_ms = self.cache_now_ms();
-                            let (slot, page_base) = (entry.slot, window.page_base);
-                            let len = entry.key.span();
-                            let checkpoint_arm = entry.arm;
-                            let host_origin = entry.host_origin;
-                            self.cached.push_front(entry);
+                            let hit_seq = self.prefix_seq;
+                            let hit_now_ms = self.cache_now_ms();
+                            let (
+                                slot,
+                                len,
+                                checkpoint_arm,
+                                host_origin,
+                                was_reply,
+                                entry_seq,
+                                entry_page_base,
+                            ) = self.cached.promote_hit_to_front(
+                                index,
+                                &mut self.resident_chain_index,
+                                |entry| {
+                                    entry.claim_reader();
+                                    entry.mark_reused();
+                                    // The entry's own row is this request's destination:
+                                    // no second reader may attach until the finalizer
+                                    // commits the extension (or invalidates the entry).
+                                    entry.row_reuse_inflight = reuse_row;
+                                    entry.last_used = hit_seq;
+                                    entry.last_active_ms = hit_now_ms;
+                                    (
+                                        entry.slot,
+                                        entry.key.span(),
+                                        entry.arm,
+                                        entry.host_origin,
+                                        entry.is_reply(),
+                                        entry.seq,
+                                        entry
+                                            .pages
+                                            .first()
+                                            .map_or(entry.page_base.max(0), |p| i64::from(*p)),
+                                    )
+                                },
+                            );
+                            self.host_tier.record_prefix_hit(entry_seq);
+                            let page_base = if source_pooled {
+                                entry_page_base
+                            } else {
+                                window.page_base
+                            };
                             // A continued reply leaf frees its exact parent's
                             // row before this turn takes its destination row.
                             if !reuse_row {
@@ -901,6 +1106,9 @@ impl Serving {
                                 self.alloc_slot_for(lives, ids, budget, page_base)
                             };
                             if let Some(snapshot_slot) = destination {
+                                if was_reply {
+                                    self.reply_continue_gate.note_hit();
+                                }
                                 let ticket = self.prefix_hook.grant_hit();
                                 return Ok(PrefixAdmission {
                                     resume: crate::contract_stage::Resume {
@@ -1026,13 +1234,11 @@ impl Serving {
             return false;
         };
         let prefix_slot = resume.prefix_slot;
-        for entry in self
-            .cached
-            .iter_mut()
-            .filter(|entry| entry.slot == prefix_slot)
-        {
-            entry.row_reuse_inflight = false;
-        }
+        self.cached.mutate_metadata_for_slot_matches(
+            prefix_slot,
+            &mut self.resident_chain_index,
+            |entry| entry.row_reuse_inflight = false,
+        );
         resume.snapshot_slot = slot;
         serve_err!(
             "[  warn  ] Prefix.  hit at row {prefix_slot} keeps its checkpoint: this \
@@ -1107,9 +1313,18 @@ impl Serving {
         self.clear_released_entries_caused(victims, "ring");
         self.clear_released_entries_caused(released, "ring");
         if removed > 0 {
+            // Ring pressure, not capacity policy: the reused row's state was
+            // overwritten. Visible, never silent (docs/88 keeps it out of the
+            // eviction counter).
             self.prefix_hook.invalidated(removed as u64);
         }
-        slot
+        if slot.is_some() {
+            return slot;
+        }
+        // When every physical hot GPU ring row is reserved or pinned on an
+        // ABI-6 boot backed by host overflow rows, allocate a virtual overflow
+        // row staged through the carved transfer row instead of refusing 503.
+        self.alloc_virtual_snapshot_slot()
     }
 
     /// Check the candidate against every existing live lane before a fresh
@@ -1133,7 +1348,7 @@ impl Serving {
                 page_tokens: self.page_tokens,
                 snapshot_row_lo: self.snapshot_row_lo,
                 snapshot_pages: &self.snapshot_pages,
-                max_batch: self.max_batch,
+                scratch_width: self.snapshot_scratch_width(),
                 cached: &mut self.cached,
                 reserved_snapshots: &mut self.reserved_snapshots,
                 released: &mut released,
@@ -1156,13 +1371,51 @@ impl Serving {
     /// maintenance kernel publishes a completion record only for a command whose epoch
     /// matches the row's, so a server that always sent 1 admitted its first request and
     /// none after it (every later launch reported `valid=0` and sampled nothing).
+    ///
+    /// `slot` is the **physical** request slot. `Generation[slot]` is the
+    /// device's per-slot epoch; the reference admission kernel requires
+    /// `epoch > Generation[slot]`
+    /// (`ignition/components/sampling.py::_admission_validate`), and a request
+    /// that fails is not written to the row. Its sampling prefill then
+    /// publishes nothing and the lane ends in the typed
+    /// `sampling_no_publication` frame (docs/384). Every admission path
+    /// therefore calls this with the slot it was handed, never with a position
+    /// into the live-lane vector.
     pub(super) fn next_generation(&mut self, slot: i64) -> i64 {
         // The slot's row starts at generation 1, so its first request claims 1 -
         // not 2. A request whose generation does not match its row's is never
         // admitted: its launches report `valid=0` and the completion stays empty.
         // Per-slot, because a sibling admitted into another slot must not move
         // this row's epoch (Flare stages generation 1 for both fresh slots).
+        //
+        // On a dual-mode world (`dp_ep_narrow_lanes > 0`), synchronize per-slot
+        // epochs across ranks so narrow lockstep `init*`/`restore*` (including
+        // in-place owner Phase-2c `restore*`) and post-narrow Wide admissions
+        // strictly satisfy `_admission_validate`'s `epoch > Generation[slot]`.
+        let cur = self.generations.get(&slot).copied().unwrap_or(0);
+        if let Some(dm) = self.rank_world_ref().and_then(|w| w.dual_mode()) {
+            let next = dm.alloc_slot_epoch(slot, cur);
+            self.generations.insert(slot, next);
+            return next;
+        }
         advance_generation(self.generations.entry(slot).or_insert(0))
+    }
+
+    /// Record an externally agreed dual-mode `Generation[slot]` epoch (from
+    /// Phase-2c `restore*` or `NarrowJoin`) into this rank's local per-slot
+    /// issuer and regression detector so later Wide admissions advance past it.
+    pub(in crate::serve) fn record_slot_epoch(&mut self, slot: i64, epoch: i64) {
+        let local = self.generations.entry(slot).or_insert(0);
+        if epoch > *local {
+            *local = epoch;
+        }
+        let last = self.last_admitted_epoch.entry(slot).or_insert(0);
+        if epoch > *last {
+            *last = epoch;
+        }
+        if let Some(dm) = self.rank_world_ref().and_then(|w| w.dual_mode()) {
+            dm.observe_slot_epoch(slot, epoch);
+        }
     }
 
     /// Issue the epoch for an admission in `slot` and check that it advanced
@@ -1174,7 +1427,7 @@ impl Serving {
     /// advance the slot's last one is counted and named here instead of
     /// surfacing only as the client's typed `sampling_no_publication`: a
     /// position lookup that returns another lane's slot produced exactly this
-    ///
+    /// (docs/384).
     pub(super) fn admission_epoch(&mut self, slot: i64) -> i64 {
         let epoch = self.next_generation(slot);
         if let Some(previous) = self.last_admitted_epoch.insert(slot, epoch) {
@@ -1185,7 +1438,8 @@ impl Serving {
                     .saturating_add(1);
                 serve_err!(
                     "[  warn  ] Admission. slot {slot} epoch {epoch} does not advance \
-                     {previous}; the device refuses the row and the prefill cannot publish"
+                     {previous}; the device refuses the row and the prefill cannot publish \
+                     (docs/384)"
                 );
             }
         }
@@ -1243,7 +1497,7 @@ impl Serving {
     /// dense-staged entry is stored on every boot; a one-lane speculative
     /// admission that selects it is forced to the dense prefill by
     /// `ArmReason::DenseCheckpoint`, so the probe's span is restorable instead
-    /// of re-prefilled (`prefix_eligible`).
+    /// of re-prefilled (`prefix_eligible`, docs/442 §4.3).
     ///
     /// `dense_structural` is true when the store's multi-lane prefill ran
     /// dense by construction (`ArmReason::MultiLane`).
@@ -1265,7 +1519,7 @@ impl Serving {
         images: &[ember_core::VisionInputs],
         audio: bool,
     ) -> bool {
-        self.prefix_store_with_dense(
+        self.prefix_store_with_dense_and_salt(
             ids,
             cache_boundary,
             session_boundary,
@@ -1279,6 +1533,42 @@ impl Serving {
             images,
             audio,
             false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prefix_store_with_salt(
+        &mut self,
+        ids: &[u32],
+        cache_boundary: usize,
+        session_boundary: usize,
+        reasoning_expected: bool,
+        snapshot_slot: i64,
+        page_base: i64,
+        pages: &[i32],
+        lease: Option<&mut ember_core::PageLease>,
+        page_count: usize,
+        arm: StateArm,
+        images: &[ember_core::VisionInputs],
+        audio: bool,
+        cache_salt: Option<crate::prefix_cache::CacheSalt>,
+    ) -> bool {
+        self.prefix_store_with_dense_and_salt(
+            ids,
+            cache_boundary,
+            session_boundary,
+            reasoning_expected,
+            snapshot_slot,
+            page_base,
+            pages,
+            lease,
+            page_count,
+            arm,
+            images,
+            audio,
+            false,
+            cache_salt,
         )
     }
 
@@ -1331,6 +1621,22 @@ impl Serving {
         }
     }
 
+    /// Non-structural O(1) snapshot-alias claim for a stored prefix entry.
+    ///
+    /// Skips mutable `CachedRing` access completely when `alias` is `None`
+    /// (every pooled boot) and otherwise updates `snapshot_pages` via
+    /// [`CachedRing::mutate_metadata_by_slot`] so `structural_epoch`,
+    /// `ResidentChainIndex`, and `OverflowSyncCache` stay synchronized.
+    pub(super) fn claim_cached_snapshot(&mut self, slot: i64, alias: Option<std::ops::Range<u32>>) {
+        let Some(alias) = alias else {
+            return;
+        };
+        self.cached
+            .mutate_metadata_by_slot(slot, &mut self.resident_chain_index, |entry| {
+                entry.snapshot_pages = alias;
+            });
+    }
+
     /// Confirm a restore that completed. The hit counters and the reused
     /// tokens/pages move here and nowhere else, and the source pin and snapshot
     /// reservation are returned.
@@ -1347,26 +1653,53 @@ impl Serving {
         // ordinary. An extension commit already cleared it; a refusal
         // invalidated the entry before this call.
         if prefix_slot == snapshot_slot {
-            for entry in self
-                .cached
-                .iter_mut()
-                .filter(|entry| entry.slot == prefix_slot)
-            {
-                entry.row_reuse_inflight = false;
+            let mut cleared_reuse = false;
+            self.cached.mutate_metadata_for_slot_matches(
+                prefix_slot,
+                &mut self.resident_chain_index,
+                |entry| {
+                    if entry.row_reuse_inflight {
+                        cleared_reuse = true;
+                    }
+                    entry.row_reuse_inflight = false;
+                },
+            );
+            if cleared_reuse {
+                // `hit_reuses_entry_row` optimistically retired `prefix_slot`
+                // from `DualModeWorldState`; republish it if the row survived
+                // un-mutated.
+                self.resync_wide_parked_checkpoints();
             }
         }
-        finish_prefix_hit(
-            &mut self.prefix_hook,
-            &mut self.cached,
-            &mut self.reserved_snapshots,
-            ticket,
-            prefix_len,
-            prefix_slot,
-            snapshot_slot,
-            self.page_tokens as u32,
-        );
+        if self
+            .cached
+            .try_release_unpoisoned_reader(prefix_slot, &mut self.resident_chain_index)
+            .is_some()
+        {
+            if let Some(ticket) = ticket {
+                let _ = self
+                    .prefix_hook
+                    .hit(ticket, prefix_len, self.page_tokens as u32);
+            }
+            self.reserved_snapshots.remove(&snapshot_slot);
+        } else {
+            let mut released = Vec::new();
+            finish_prefix_hit_releasing(
+                &mut self.prefix_hook,
+                &mut self.cached,
+                &mut self.reserved_snapshots,
+                ticket,
+                prefix_len,
+                prefix_slot,
+                snapshot_slot,
+                self.page_tokens as u32,
+                &mut released,
+            );
+            self.retire_p2p_pinned_entries(&released);
+            drop(released);
+        }
         let alias = self.snapshot_alias(snapshot_slot);
-        claim_prefix_snapshot(&mut self.cached, snapshot_slot, alias);
+        self.claim_cached_snapshot(snapshot_slot, alias);
         self.strict_release_alias(snapshot_slot);
     }
 
@@ -1388,7 +1721,7 @@ impl Serving {
         has_media: bool,
         arm: StateArm,
     ) -> bool {
-        self.prefix_finish_hit_session_with_dense(
+        self.prefix_finish_hit_session_with_dense_and_salt(
             ticket,
             prefix_len,
             prefix_slot,
@@ -1402,6 +1735,42 @@ impl Serving {
             has_media,
             arm,
             false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prefix_finish_hit_session_with_salt(
+        &mut self,
+        ticket: Option<Ticket>,
+        prefix_len: usize,
+        prefix_slot: i64,
+        snapshot_slot: i64,
+        ids: &[u32],
+        cache_boundary: usize,
+        session_boundary: usize,
+        pages: &[i32],
+        lease: Option<&mut ember_core::PageLease>,
+        reasoning_expected: bool,
+        has_media: bool,
+        arm: StateArm,
+        cache_salt: Option<crate::prefix_cache::CacheSalt>,
+    ) -> bool {
+        self.prefix_finish_hit_session_with_dense_and_salt(
+            ticket,
+            prefix_len,
+            prefix_slot,
+            snapshot_slot,
+            ids,
+            cache_boundary,
+            session_boundary,
+            pages,
+            lease,
+            reasoning_expected,
+            has_media,
+            arm,
+            false,
+            cache_salt,
         )
     }
 
@@ -1464,14 +1833,29 @@ impl Serving {
             snapshot_slot,
             "its request was abandoned before the extension committed",
         );
-        abandon_prefix_admission(
-            &mut self.prefix_hook,
-            &mut self.cached,
-            &mut self.reserved_snapshots,
-            ticket,
-            prefix_slot,
-            snapshot_slot,
-        );
+        if self
+            .cached
+            .try_release_unpoisoned_reader(prefix_slot, &mut self.resident_chain_index)
+            .is_some()
+        {
+            if let Some(ticket) = ticket {
+                let _ = self.prefix_hook.release(ticket);
+            }
+            self.reserved_snapshots.remove(&snapshot_slot);
+        } else {
+            let mut released = Vec::new();
+            abandon_prefix_admission_releasing(
+                &mut self.prefix_hook,
+                &mut self.cached,
+                &mut self.reserved_snapshots,
+                ticket,
+                prefix_slot,
+                snapshot_slot,
+                &mut released,
+            );
+            self.retire_p2p_pinned_entries(&released);
+            drop(released);
+        }
         self.strict_release_alias(snapshot_slot);
     }
 
@@ -1491,14 +1875,29 @@ impl Serving {
             snapshot_slot,
             "its restore was refused before the extension committed",
         );
-        finish_prefix_refused(
-            &mut self.prefix_hook,
-            &mut self.cached,
-            &mut self.reserved_snapshots,
-            ticket,
-            prefix_slot,
-            snapshot_slot,
-        );
+        if self
+            .cached
+            .try_release_unpoisoned_reader(prefix_slot, &mut self.resident_chain_index)
+            .is_some()
+        {
+            if let Some(ticket) = ticket {
+                let _ = self.prefix_hook.release(ticket);
+            }
+            self.reserved_snapshots.remove(&snapshot_slot);
+        } else {
+            let mut released = Vec::new();
+            finish_prefix_refused_releasing(
+                &mut self.prefix_hook,
+                &mut self.cached,
+                &mut self.reserved_snapshots,
+                ticket,
+                prefix_slot,
+                snapshot_slot,
+                &mut released,
+            );
+            self.retire_p2p_pinned_entries(&released);
+            drop(released);
+        }
         self.strict_release_alias(snapshot_slot);
     }
 
@@ -1510,6 +1909,12 @@ impl Serving {
         let mut view =
             prefix_metrics_view_from(&self.cached, self.page_tokens, boot, &self.prefix_hook);
         view.snapshot_rows_reserved = self.reserved_snapshots.len() as u64;
+        view.snapshot_backing_pages = unique_snapshot_backing_pages(
+            &self.cached,
+            &self.reserved_snapshots,
+            self.snapshot_row_lo,
+            &self.snapshot_pages,
+        );
         view.session_cache = self.session_cache && self.contract;
         view.overflow = self.overflow_gauge();
         Some(view)
@@ -1534,7 +1939,7 @@ impl Serving {
     ///
     /// The dispatch thread calls this before the poll front starts and after
     /// every wave, so `GET /metrics` is answered on the front's own thread and
-    /// does not queue behind a cohort. Rendering is the same code
+    /// does not queue behind a cohort (`docs/520`). Rendering is the same code
     /// the rank route uses, so the two documents cannot drift.
     pub(super) fn publish_metrics_snapshot(&self) {
         let Some(snapshot) = self.metrics_snapshot.as_ref() else {
@@ -1574,7 +1979,15 @@ impl Serving {
     /// may have updated pages after the advertised prefix, but the prefix pages
     /// themselves remain the bytes the entry names, so the entry stays reusable.
     pub(super) fn release_prefix(&mut self, prefix_slot: i64) {
-        let retired = unpin_prefix(&mut self.cached, prefix_slot);
+        let mut released = Vec::new();
+        let retired = self
+            .cached
+            .try_release_unpoisoned_reader(prefix_slot, &mut self.resident_chain_index)
+            .unwrap_or_else(|| {
+                unpin_prefix_releasing(&mut self.cached, prefix_slot, &mut released)
+            });
+        self.retire_p2p_pinned_entries(&released);
+        drop(released);
         if retired != 0 {
             self.prefix_hook.invalidated(retired as u64);
         }
@@ -1609,6 +2022,53 @@ impl Serving {
         self.invalidate_prefix_entry(prefix_slot, reason);
         true
     }
+}
+
+/// Count unique KV pool page ids covered by a list of `[start, end)` alias ranges.
+pub(crate) fn unique_alias_range_pages(mut ranges: Vec<(u32, u32)>) -> u64 {
+    ranges.retain(|(start, end)| start < end);
+    if ranges.is_empty() {
+        return 0;
+    }
+    ranges.sort_unstable();
+    let mut total = 0u64;
+    let mut cur_start = ranges[0].0;
+    let mut cur_end = ranges[0].1;
+    for (start, end) in ranges.into_iter().skip(1) {
+        if start <= cur_end {
+            cur_end = cur_end.max(end);
+        } else {
+            total += u64::from(cur_end - cur_start);
+            cur_start = start;
+            cur_end = end;
+        }
+    }
+    total + u64::from(cur_end - cur_start)
+}
+
+/// Count unique KV pool page ids excluded by owned GPU snapshots (live cached
+/// entries plus in-flight reserved snapshot rows). Ranges are merged in
+/// O(S log S) without allocating a page bitmap, matching `flare_snapshot_backing_pages`.
+pub(crate) fn unique_snapshot_backing_pages(
+    cached: &std::collections::VecDeque<CachedPrefix>,
+    reserved_snapshots: &std::collections::BTreeSet<i64>,
+    snapshot_row_lo: i64,
+    snapshot_pages: &[std::ops::Range<u32>],
+) -> u64 {
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for entry in cached {
+        if entry.snapshot_pages.start < entry.snapshot_pages.end {
+            ranges.push((entry.snapshot_pages.start, entry.snapshot_pages.end));
+        }
+    }
+    for &slot in reserved_snapshots {
+        if let Some(alias) = snapshot_alias_at(snapshot_row_lo, snapshot_pages, slot) {
+            if alias.start < alias.end {
+                ranges.push((alias.start, alias.end));
+            }
+        }
+    }
+    unique_alias_range_pages(ranges)
 }
 
 #[cfg(test)]

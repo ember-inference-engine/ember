@@ -58,11 +58,152 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+struct ThreadQueueInner {
+    frames: std::collections::VecDeque<Vec<u8>>,
+    recycle: Vec<Vec<u8>>,
+    capacity: usize,
+    closed: bool,
+    exited: bool,
+    waiting: bool,
+}
+
+/// Single-lock bounded frame queue + recycled buffer pool for a dedicated
+/// writer thread (`StreamOutKind::Thread`).
+///
+/// Mirrors `stream_mux::MuxQueue`: one mutex guards both the frame FIFO and
+/// recycled buffers so `send_frame` refills `local_recycle` under the same
+/// lock, the writer swaps out all queued frames in one acquisition, and
+/// `Condvar::notify_one` is issued only when the writer is actually parked.
+pub(crate) struct ThreadQueue {
+    inner: std::sync::Mutex<ThreadQueueInner>,
+    cv: std::sync::Condvar,
+    failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ThreadQueue {
+    fn new(
+        capacity: usize,
+        failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            inner: std::sync::Mutex::new(ThreadQueueInner {
+                frames: std::collections::VecDeque::with_capacity(capacity.min(16)),
+                recycle: Vec::with_capacity(STREAM_RECYCLED_FRAMES),
+                capacity,
+                closed: false,
+                exited: false,
+                waiting: false,
+            }),
+            cv: std::sync::Condvar::new(),
+            failed,
+        })
+    }
+
+    fn drain_recycle(&self, dst: &mut Vec<Vec<u8>>) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while dst.len() < STREAM_RECYCLED_FRAMES {
+            let Some(buf) = inner.recycle.pop() else {
+                break;
+            };
+            dst.push(buf);
+        }
+    }
+
+    fn try_push_and_refill(
+        &self,
+        frame: Vec<u8>,
+        local_recycle: &mut Vec<Vec<u8>>,
+    ) -> std::io::Result<()> {
+        let wake = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if inner.closed || inner.exited {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "the stream queue is full or the writer left",
+                ));
+            }
+            if inner.frames.len() >= inner.capacity {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "the stream queue is full or the writer left",
+                ));
+            }
+            inner.frames.push_back(frame);
+            while local_recycle.len() < STREAM_RECYCLED_FRAMES {
+                let Some(buf) = inner.recycle.pop() else {
+                    break;
+                };
+                local_recycle.push(buf);
+            }
+            let wake = inner.waiting;
+            if wake {
+                inner.waiting = false;
+            }
+            wake
+        };
+        if wake {
+            self.cv.notify_one();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn deliver_batch(&self, frame: Vec<u8>) {
+        if self.failed.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let wake = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if inner.closed || inner.exited || inner.frames.len() >= inner.capacity {
+                drop(inner);
+                self.failed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return;
+            }
+            inner.frames.push_back(frame);
+            let wake = inner.waiting;
+            if wake {
+                inner.waiting = false;
+            }
+            wake
+        };
+        if wake {
+            self.cv.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        let wake = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.closed = true;
+            let wake = inner.waiting;
+            if wake {
+                inner.waiting = false;
+            }
+            wake
+        };
+        if wake {
+            self.cv.notify_one();
+        }
+    }
+}
+
 /// The writer side of one streamed lane.
 ///
 /// The decode step must never block on a client: a slow reader would otherwise
 /// stall every sibling lane in the wave for the socket's write timeout on every
-/// token. The step thread only enqueues a frame (`try_send`); a
+/// token (docs/94). The step thread only enqueues a frame (`try_send`); a
 /// dedicated writer task drains the queue in order. A full queue is a client
 /// that cannot keep up, so the lane is cancelled exactly like a disconnect and
 /// the step keeps its cadence. The writer task inherits the socket's write
@@ -70,9 +211,8 @@ thread_local! {
 /// enqueue reports the same cancellation.
 enum StreamOutKind {
     Thread {
-        tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+        queue: Option<std::sync::Arc<ThreadQueue>>,
         handle: Option<std::thread::JoinHandle<()>>,
-        recycle: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     },
     #[cfg(target_os = "linux")]
     Mux {
@@ -161,11 +301,10 @@ impl StreamOut {
         keepalive: std::time::Duration,
         mut write: impl FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
     ) -> Self {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(capacity);
         let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&failed);
-        let recycle = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let writer_recycle = std::sync::Arc::clone(&recycle);
+        let queue = ThreadQueue::new(capacity, std::sync::Arc::clone(&failed));
+        let worker_queue = std::sync::Arc::clone(&queue);
         #[cfg(test)]
         let mut idle_tick = IDLE_TICK.with(std::cell::Cell::take);
         let handle = std::thread::spawn(move || {
@@ -175,6 +314,8 @@ impl StreamOut {
             let mut published = false;
             #[cfg(test)]
             let mut waited_after_publication = false;
+            let mut batch = std::collections::VecDeque::with_capacity(capacity.min(16));
+            let mut recycled: Vec<Vec<u8>> = Vec::with_capacity(STREAM_RECYCLED_FRAMES);
             loop {
                 #[cfg(test)]
                 if published && idle_tick.is_some() {
@@ -186,77 +327,130 @@ impl StreamOut {
                     }
                     waited_after_publication = true;
                 }
-                let frame = if keepalive.is_zero() {
-                    match rx.recv() {
-                        Ok(frame) => frame,
-                        Err(_) => return,
+                let send_keepalive = {
+                    let mut inner = worker_queue
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for buf in recycled.drain(..) {
+                        if inner.recycle.len() < STREAM_RECYCLED_FRAMES {
+                            inner.recycle.push(buf);
+                        }
                     }
-                } else {
-                    match rx.recv_timeout(keepalive) {
-                        Ok(frame) => frame,
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !published => {
-                            if write(SSE_KEEPALIVE_FRAME).is_err() {
-                                flag.store(true, std::sync::atomic::Ordering::Release);
+                    let mut send_keepalive = false;
+                    let mut timed_out_published = false;
+                    if keepalive.is_zero() {
+                        while inner.frames.is_empty() {
+                            if inner.closed {
+                                inner.exited = true;
                                 return;
                             }
-                            continue;
+                            inner.waiting = true;
+                            inner = worker_queue
+                                .cv
+                                .wait(inner)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                         }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    } else {
+                        let deadline = std::time::Instant::now() + keepalive;
+                        while inner.frames.is_empty() {
+                            if inner.closed {
+                                inner.exited = true;
+                                return;
+                            }
+                            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                            if rem.is_zero() {
+                                if !published {
+                                    send_keepalive = true;
+                                } else {
+                                    timed_out_published = true;
+                                }
+                                break;
+                            }
+                            inner.waiting = true;
+                            let (guard, timeout) = worker_queue
+                                .cv
+                                .wait_timeout(inner, rem)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            inner = guard;
+                            if timeout.timed_out() && inner.frames.is_empty() {
+                                if !published {
+                                    send_keepalive = true;
+                                } else {
+                                    timed_out_published = true;
+                                }
+                                break;
+                            }
+                        }
                     }
+                    inner.waiting = false;
+                    if !send_keepalive && !timed_out_published {
+                        std::mem::swap(&mut batch, &mut inner.frames);
+                    }
+                    send_keepalive
                 };
-                published = true;
-                if write(&frame).is_err() {
-                    flag.store(true, std::sync::atomic::Ordering::Release);
-                    return;
+                if send_keepalive {
+                    if write(SSE_KEEPALIVE_FRAME).is_err() {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                        let mut inner = worker_queue
+                            .inner
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        inner.exited = true;
+                        return;
+                    }
+                    continue;
                 }
-                // The publisher built this buffer; give it back empty so the
-                // next publication does not allocate. A full pool drops the
-                // surplus rather than retaining memory for a fast lane.
-                let mut frame = frame;
-                frame.clear();
-                if let Ok(mut pool) = writer_recycle.lock() {
-                    if pool.len() < STREAM_RECYCLED_FRAMES {
-                        pool.push(frame);
+                if batch.is_empty() {
+                    continue;
+                }
+                for mut frame in batch.drain(..) {
+                    published = true;
+                    if write(&frame).is_err() {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                        let mut inner = worker_queue
+                            .inner
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        inner.exited = true;
+                        return;
+                    }
+                    // The publisher built this buffer; give it back empty so
+                    // the next publication does not allocate. A full pool drops
+                    // the surplus rather than retaining memory for a fast lane.
+                    frame.clear();
+                    if recycled.len() < STREAM_RECYCLED_FRAMES {
+                        recycled.push(frame);
                     }
                 }
             }
         });
         Self {
             kind: StreamOutKind::Thread {
-                tx: Some(tx),
+                queue: Some(queue),
                 handle: Some(handle),
-                recycle,
             },
             failed,
             local_recycle: Vec::new(),
         }
     }
 
-    /// An empty buffer for one frame. Serves lock-free from `local_recycle`
-    /// first, then batch-drains buffers returned by the writer/multiplexer in
-    /// one lock acquisition so a steady lane builds every frame in place
-    /// without per-frame mutex traffic.
+    /// An empty buffer for one frame. For multiplexed sockets this serves
+    /// lock-free from the rank thread's shared SSE frame pool (batch-refilled
+    /// from `StreamMux` once per 64 frames, zero per-lane `MuxQueue::inner`
+    /// locks on the GPU critical path). For thread-backed writers it drains
+    /// `local_recycle` first.
     pub(crate) fn frame(&mut self) -> Vec<u8> {
+        #[cfg(target_os = "linux")]
+        if matches!(self.kind, StreamOutKind::Mux { .. }) {
+            return super::stream_mux::take_frame();
+        }
         if let Some(buf) = self.local_recycle.pop() {
             return buf;
         }
-        match &self.kind {
-            StreamOutKind::Thread { recycle, .. } => {
-                if let Ok(mut pool) = recycle.lock() {
-                    while self.local_recycle.len() < STREAM_RECYCLED_FRAMES {
-                        let Some(buf) = pool.pop() else {
-                            break;
-                        };
-                        self.local_recycle.push(buf);
-                    }
-                }
-            }
-            #[cfg(target_os = "linux")]
-            StreamOutKind::Mux { queue } => {
-                if let Some(queue) = queue.as_ref() {
-                    queue.drain_recycle(&mut self.local_recycle);
-                }
+        if let StreamOutKind::Thread { queue, .. } = &self.kind {
+            if let Some(queue) = queue.as_ref() {
+                queue.drain_recycle(&mut self.local_recycle);
             }
         }
         self.local_recycle.pop().unwrap_or_default()
@@ -264,6 +458,11 @@ impl StreamOut {
 
     /// Give an unqueued buffer back to the lane's lock-free local pool.
     pub(crate) fn recycle_frame(&mut self, mut frame: Vec<u8>) {
+        #[cfg(target_os = "linux")]
+        if matches!(self.kind, StreamOutKind::Mux { .. }) {
+            super::stream_mux::recycle_frame(frame);
+            return;
+        }
         frame.clear();
         if self.local_recycle.len() < STREAM_RECYCLED_FRAMES {
             self.local_recycle.push(frame);
@@ -282,19 +481,14 @@ impl StreamOut {
             ));
         }
         match &self.kind {
-            StreamOutKind::Thread { tx, .. } => {
-                let Some(tx) = tx.as_ref() else {
+            StreamOutKind::Thread { queue, .. } => {
+                let Some(queue) = queue.as_ref() else {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
                         "the stream writer is closed",
                     ));
                 };
-                tx.try_send(frame).map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "the stream queue is full or the writer left",
-                    )
-                })
+                queue.try_push_and_refill(frame, &mut self.local_recycle)
             }
             #[cfg(target_os = "linux")]
             StreamOutKind::Mux { queue } => {
@@ -304,7 +498,7 @@ impl StreamOut {
                         "the stream writer is closed",
                     ));
                 };
-                queue.try_push_and_refill(frame, &mut self.local_recycle)
+                queue.try_push(frame)
             }
         }
     }
@@ -325,8 +519,10 @@ impl StreamOut {
                 }
                 true
             }
-            StreamOutKind::Thread { tx, handle, .. } => {
-                drop(tx.take());
+            StreamOutKind::Thread { queue, handle } => {
+                if let Some(q) = queue.take() {
+                    q.close();
+                }
                 if let Some(h) = handle.take() {
                     let _ = h.join();
                 }
@@ -345,8 +541,10 @@ impl StreamOut {
                     q.drain_blocking();
                 }
             }
-            StreamOutKind::Thread { tx, handle, .. } => {
-                drop(tx.take());
+            StreamOutKind::Thread { queue, handle } => {
+                if let Some(q) = queue.take() {
+                    q.close();
+                }
                 if let Some(h) = handle.take() {
                     let _ = h.join();
                 }
@@ -357,7 +555,7 @@ impl StreamOut {
     /// Whether the writer still accepts new frames.
     pub(crate) fn is_open(&self) -> bool {
         match &self.kind {
-            StreamOutKind::Thread { tx, .. } => tx.is_some(),
+            StreamOutKind::Thread { queue, .. } => queue.is_some(),
             #[cfg(target_os = "linux")]
             StreamOutKind::Mux { queue } => queue.is_some(),
         }
@@ -388,14 +586,26 @@ impl StreamOut {
         self.failed.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Whether this writer is monitored by the background Linux `StreamMux`
+    /// (`POLLRDHUP` + non-blocking sends).
+    pub(crate) fn is_mux(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            matches!(self.kind, StreamOutKind::Mux { .. })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     /// The queue the publication thread delivers this lane's batched frames
     /// into. `None` once the writer is closed.
     pub(crate) fn queue(&self) -> Option<super::round_publisher::LaneQueue> {
         let kind = match &self.kind {
-            StreamOutKind::Thread { tx, .. } => super::round_publisher::LaneQueueKind::Channel {
-                tx: tx.clone()?,
-                failed: std::sync::Arc::clone(&self.failed),
-            },
+            StreamOutKind::Thread { queue, .. } => super::round_publisher::LaneQueueKind::Thread(
+                std::sync::Arc::clone(queue.as_ref()?),
+            ),
             #[cfg(target_os = "linux")]
             StreamOutKind::Mux { queue } => {
                 super::round_publisher::LaneQueueKind::Mux(std::sync::Arc::clone(queue.as_ref()?))
@@ -428,8 +638,10 @@ impl Drop for StreamOut {
                     q.close(false);
                 }
             }
-            StreamOutKind::Thread { tx, handle, .. } => {
-                drop(tx.take());
+            StreamOutKind::Thread { queue, handle } => {
+                if let Some(q) = queue.take() {
+                    q.close();
+                }
                 if let Some(handle) = handle.take() {
                     let _ = handle.join();
                 }
@@ -449,9 +661,11 @@ impl Drop for StreamOut {
 /// frame can never be split by a late keep-alive. `pause` is idempotent, and the
 /// sink calls it before its first write; the request's exits call it before the
 /// tail or the terminal error frame.
-#[derive(Clone)]
 pub(crate) struct StreamKeepAlive {
-    pub(crate) inner: Option<std::sync::Arc<KeepAliveInner>>,
+    // The sink and its terminal path share this guard on the request thread.
+    // Retire it at the first publication instead of locking an empty timer
+    // for every subsequent token.
+    inner: std::cell::Cell<Option<std::sync::Arc<KeepAliveInner>>>,
 }
 
 pub(crate) struct KeepAliveInner {
@@ -465,7 +679,7 @@ impl StreamKeepAlive {
     /// A no-op guard for a non-streaming request, an interval of zero, or a
     /// client that already left.
     pub(crate) fn disabled() -> Self {
-        Self { inner: None }
+        Self { inner: None.into() }
     }
 
     /// Start the timer on a socket clone. The frame is the wire shape of the
@@ -537,13 +751,15 @@ impl StreamKeepAlive {
         if let Ok(mut handle) = inner.handle.lock() {
             *handle = Some(timer);
         }
-        Self { inner: Some(inner) }
+        Self {
+            inner: Some(inner).into(),
+        }
     }
 
     /// Stop the timer and wait for any in-flight keep-alive write. After this
     /// returns, no keep-alive byte can reach the socket.
     pub(crate) fn pause(&self) {
-        let Some(inner) = self.inner.as_ref() else {
+        let Some(inner) = self.inner.take() else {
             return;
         };
         // Dropping the sender wakes `recv_timeout` immediately; taking the
@@ -596,6 +812,10 @@ pub(crate) fn single_request_stream_text<'a>(
 /// test-only projection helper.
 pub(crate) struct SingleRequestNonLogprobSink<'a> {
     pub(crate) stream: &'a mut dyn std::io::Write,
+    /// The request's one frame buffer: each publication serializes in place
+    /// and hands the whole buffer to the writer, so a warmed publication adds
+    /// no allocation. The batch lane recycles frames the same way.
+    pub(crate) frame: &'a mut Vec<u8>,
     pub(crate) tokenizer: &'a ember_core::Tokenizer,
     pub(crate) chunk: &'a ChunkMeta,
     pub(crate) stops: &'a [String],
@@ -633,7 +853,7 @@ impl SingleRequestNonLogprobSink<'_> {
         if plain_chat && self.reasoning_expected {
             self.publication
                 .visible
-                .ingest(self.tokenizer, ids, finalizing)?;
+                .ingest_with_ends::<false>(self.tokenizer, ids, finalizing)?;
             let text = self.publication.visible.text();
             let answer = self
                 .publication
@@ -641,8 +861,10 @@ impl SingleRequestNonLogprobSink<'_> {
                 .update(self.tokenizer, ids, text, finalizing)?;
             let channel_seen = self.publication.answer.channel_open;
             let before = (*self.sent, *self.reasoning_sent);
-            let result = publish_chat_reasoning(
-                self.stream,
+            self.frame.clear();
+            let result = super::render::publish_chat_reasoning_with_cached_head_into(
+                self.frame,
+                &mut self.publication.cached_head,
                 text,
                 self.chunk,
                 self.stops,
@@ -655,7 +877,8 @@ impl SingleRequestNonLogprobSink<'_> {
                 self.sent,
                 self.role_sent,
                 usage,
-            );
+            )
+            .and_then(|()| self.write_frame());
             if *self.sent > before.0 && self.first_content.is_none() {
                 *self.first_content = Some(std::time::Instant::now());
             }
@@ -665,6 +888,51 @@ impl SingleRequestNonLogprobSink<'_> {
                 }
             }
             return result;
+        }
+        if plain_chat {
+            self.publication
+                .visible
+                .ingest_with_ends::<false>(self.tokenizer, ids, finalizing)?;
+            let text = self.publication.visible.text();
+            let (_cut, safe_end) = self
+                .publication
+                .stops
+                .cut_and_safe_end(text, self.stops, finalizing, 0);
+            let delta = text.get(*self.sent..safe_end).unwrap_or("");
+            *self.sent = (*self.sent).max(safe_end);
+            if delta.is_empty() {
+                if let Some(usage) = usage {
+                    self.frame.clear();
+                    write_sse_usage_with_cached_head_into(
+                        self.frame,
+                        &mut self.publication.cached_head,
+                        self.chunk,
+                        usage,
+                    );
+                    self.write_frame()?;
+                    *self.usage_sent = usage.completion_tokens;
+                }
+                return Ok(());
+            }
+            if self.first_content.is_none() {
+                *self.first_content = Some(std::time::Instant::now());
+            }
+            self.frame.clear();
+            write_sse_delta_with_cached_head_into::<serde_json::Value>(
+                self.frame,
+                &mut self.publication.cached_head,
+                delta,
+                self.chunk,
+                !*self.role_sent,
+                None,
+                usage,
+            )?;
+            self.write_frame()?;
+            if let Some(usage) = usage {
+                *self.usage_sent = usage.completion_tokens;
+            }
+            *self.role_sent = true;
+            return Ok(());
         }
         let delta: &str = if self.responses_stream.is_some() {
             self.publication.protocol_stream_delta_str(
@@ -687,21 +955,17 @@ impl SingleRequestNonLogprobSink<'_> {
         } else {
             self.publication
                 .visible
-                .ingest(self.tokenizer, ids, finalizing)?;
+                .ingest_with_ends::<false>(self.tokenizer, ids, finalizing)?;
             let text = self.publication.visible.text();
-            let cut = self.publication.stops.cut(text, self.stops, 0);
-            let safe_end = stream_safe_end(text, self.stops, cut, finalizing, 0);
+            let (_cut, safe_end) = self
+                .publication
+                .stops
+                .cut_and_safe_end(text, self.stops, finalizing, 0);
             let slice = text.get(*self.sent..safe_end).unwrap_or("");
             *self.sent = (*self.sent).max(safe_end);
             slice
         };
         if delta.is_empty() {
-            if plain_chat {
-                if let Some(usage) = usage {
-                    write_sse_usage(self.stream, self.chunk, usage)?;
-                    *self.usage_sent = usage.completion_tokens;
-                }
-            }
             return Ok(());
         }
         if self.first_content.is_none() {
@@ -721,7 +985,7 @@ impl SingleRequestNonLogprobSink<'_> {
                 self.chunk,
                 0,
                 delta,
-                None,
+                None::<&serde_json::Value>,
                 plan.request.include_usage,
                 (plan.request.include_usage && plan.request.continuous_usage_stats)
                     .then(|| {
@@ -733,22 +997,22 @@ impl SingleRequestNonLogprobSink<'_> {
             {
                 return Err(client_gone());
             }
-        } else if write_sse_delta(
-            self.stream,
-            delta,
-            self.chunk,
-            !*self.role_sent,
-            None,
-            usage,
-        )
-        .is_err()
-        {
-            return Err(client_gone());
-        } else if let Some(usage) = usage {
-            *self.usage_sent = usage.completion_tokens;
         }
         *self.role_sent = true;
         Ok(())
+    }
+
+    /// Hand the frame this publication built to the writer. One `write_all` per
+    /// frame keeps the sink's one-frame-per-queue-slot contract; an empty frame
+    /// (no reasoning and no answer bytes yet) writes nothing.
+    fn write_frame(&mut self) -> Result<()> {
+        if self.frame.is_empty() {
+            return Ok(());
+        }
+        self.stream
+            .write_all(self.frame.as_slice())
+            .and_then(|()| self.stream.flush())
+            .map_err(|_| client_gone())
     }
 }
 
@@ -775,23 +1039,15 @@ pub(crate) fn projected_logprobs_wire<'a>(
     request: &ChatLogprobRequest,
     tokenizer: &'a ember_core::Tokenizer,
 ) -> Result<ember_core::logprobs::ChatContentWire<'a, impl Fn(u32) -> Option<&'a [u8]>>> {
-    let mut stack = [0u32; 16];
-    let published_heap;
-    let published: &[u32] = if entries.len() <= stack.len() {
-        for (slot, entry) in stack.iter_mut().zip(entries) {
-            *slot = entry.token;
-        }
-        &stack[..entries.len()]
-    } else {
-        published_heap = entries.iter().map(|entry| entry.token).collect::<Vec<_>>();
-        &published_heap
-    };
-    Ok(crate::logprobs_serve::chat_logprobs_wire(
-        entries,
-        published,
-        request.response_options(),
-        move |id| tokenizer.token_bytes_slice(id),
-    )?)
+    crate::logprobs_serve::ensure_finite(entries)?;
+    Ok(
+        ember_core::logprobs::chat_content_wire(entries, request.response_options(), move |id| {
+            tokenizer.token_bytes_slice(id)
+        })
+        .map_err(|error| {
+            crate::logprobs_serve::LogprobHttpError::invalid_output(error.to_string())
+        })?,
+    )
 }
 
 /// Drain the entries one SSE delta (or a stop-closed frame) must carry. `None`
@@ -886,11 +1142,11 @@ pub(crate) fn flush_completion_logprob_stream(
     if text.is_empty() && owed.is_empty() {
         return Ok(());
     }
-    let (value, used) = crate::logprobs_serve::legacy_logprobs_value(
+    let (wire, used) = crate::logprobs_serve::legacy_logprobs_wire(
         &owed,
         *offset,
         request.response_options(),
-        &|id| tokenizer.token_bytes(id),
+        |id| tokenizer.token_bytes_slice(id),
     )?;
     *offset += used;
     let include_usage = false;
@@ -899,7 +1155,7 @@ pub(crate) fn flush_completion_logprob_stream(
         chunk,
         0,
         &text,
-        Some(&value),
+        Some(&wire),
         include_usage,
         None,
     )
@@ -960,8 +1216,10 @@ pub(crate) fn flush_logprob_stream(
         let delta = full[*sent..limit].to_string();
         *sent = limit;
         let entries = stream.take_pending();
-        let value = projected_logprobs_value(&entries, request, tokenizer)?;
-        if write_sse_delta(writer, &delta, chunk, !*role_sent, Some(value), usage).is_err() {
+        let wire = projected_logprobs_wire(&entries, request, tokenizer)?;
+        if write_sse_delta_with_logprobs(writer, &delta, chunk, !*role_sent, Some(&wire), usage)
+            .is_err()
+        {
             *gone = true;
             serve_err!("[  warn  ] client hung up before the final logprob delta");
             return Ok(());
@@ -971,8 +1229,10 @@ pub(crate) fn flush_logprob_stream(
     }
     let entries = stream.take_pending();
     if !entries.is_empty() {
-        let value = projected_logprobs_value(&entries, request, tokenizer)?;
-        if write_sse_delta(writer, "", chunk, !*role_sent, Some(value), usage).is_err() {
+        let wire = projected_logprobs_wire(&entries, request, tokenizer)?;
+        if write_sse_delta_with_logprobs(writer, "", chunk, !*role_sent, Some(&wire), usage)
+            .is_err()
+        {
             *gone = true;
             serve_err!("[  warn  ] client hung up before the final logprob frame");
             return Ok(());
@@ -1221,7 +1481,7 @@ pub(crate) fn stream_completion_delta(
         .get_or_insert_with(|| stop_strings(&live.req));
     live.publication
         .visible
-        .ingest(tokenizer, &live.out, finalizing)?;
+        .ingest_with_ends::<false>(tokenizer, &live.out, finalizing)?;
     let text = live.publication.visible.text();
     // A stop string may straddle tokens, and a byte once written cannot be
     // retracted. Hold back a suffix that is still a proper prefix of a stop
@@ -1229,10 +1489,13 @@ pub(crate) fn stream_completion_delta(
     // (release). Without this, the stream publishes bytes the buffered reply
     // cuts away. The cursor searches only bytes that arrived since the last
     // publication.
-    let cut = live.publication.stops.cut(text, stops, 0);
+    let (cut, ac_safe_end) = live
+        .publication
+        .stops
+        .cut_and_safe_end(text, stops, finalizing, 0);
     let mut safe_end = cut.unwrap_or(text.len());
     if cut.is_none() && !stops.is_empty() {
-        safe_end = stream_safe_end(text, stops, None, finalizing, 0);
+        safe_end = ac_safe_end;
         if safe_end < live.sent {
             // Already-published bytes cannot be retracted; never rewind.
             return Ok(());
@@ -1254,8 +1517,9 @@ pub(crate) fn stream_completion_delta(
         )
     };
     let mut frame = live.sink.frame();
-    let _ = write_completions_delta(
+    write_completions_delta_with_cached_head_into(
         &mut frame,
+        &mut live.publication.cached_head,
         &live.chunk,
         index,
         delta,
@@ -1324,7 +1588,10 @@ pub(crate) fn publish_completion_choice(
     if lane.sink.is_held() {
         return None;
     }
-    let index = lane.completion.as_ref()?.index;
+    let (index, first_choice) = {
+        let meta = lane.completion.as_ref()?;
+        (meta.index, meta.first_choice)
+    };
     let chunk = lane.chunk.clone();
     let generated = lane.usage_generated();
     let mut state = group.borrow_mut();
@@ -1332,6 +1599,7 @@ pub(crate) fn publish_completion_choice(
         return None;
     }
     state.set_generated(index, generated);
+    state.note_lane_timing(first_choice, &lane.per_request, &lane.timing);
     state.record_choice(index, text, finish);
     let complete = state.finished == state.total;
     let include_usage = state.include_usage;
@@ -1405,10 +1673,12 @@ pub(crate) fn publish_completion_choice(
 /// Send one content-free cumulative-usage chunk and record it.
 fn publish_chat_usage_only(live: &mut Live, usage: super::wire::ChatUsage) -> Result<()> {
     let mut frame = live.sink.frame();
-    if write_sse_usage(&mut frame, &live.chunk, usage).is_err() {
-        live.sink.recycle_frame(frame);
-        return Err(client_gone());
-    }
+    write_sse_usage_with_cached_head_into(
+        &mut frame,
+        &mut live.publication.cached_head,
+        &live.chunk,
+        usage,
+    );
     if live
         .sink
         .send_frame(LaneReplyRoute::ChatDelta, frame)
@@ -1437,6 +1707,9 @@ pub(crate) fn stream_delta(
     }
     if live.completion.is_some() {
         return stream_completion_delta(live, tokenizer, finalizing);
+    }
+    if live.chat_group.is_some() {
+        return stream_chat_group_delta(live, tokenizer, finalizing);
     }
     if !live.streaming || live.gone {
         return Ok(());
@@ -1501,9 +1774,15 @@ fn stream_chat_delta(
         .publication
         .cached_stops
         .get_or_insert_with(|| stop_strings(&live.req));
-    live.publication
-        .visible
-        .ingest(tokenizer, &live.out, finalizing)?;
+    if live.logprobs.is_some() {
+        live.publication
+            .visible
+            .ingest(tokenizer, &live.out, finalizing)?;
+    } else {
+        live.publication
+            .visible
+            .ingest_with_ends::<false>(tokenizer, &live.out, finalizing)?;
+    }
     let text = live.publication.visible.text();
     let answer = if live.logprobs.is_some() || live.reasoning_expected {
         live.publication
@@ -1514,6 +1793,7 @@ fn stream_chat_delta(
             start: 0,
             marker_seen: false,
             marker: None,
+            pending_close: None,
         }
     };
     if live.reasoning_expected && live.logprobs.is_none() {
@@ -1524,8 +1804,9 @@ fn stream_chat_delta(
         let channel_seen = live.publication.answer.channel_open;
         let sent_before = live.sent;
         let mut frame = live.sink.frame();
-        let result = publish_chat_reasoning_into(
+        let result = super::render::publish_chat_reasoning_with_cached_head_into(
             &mut frame,
+            &mut live.publication.cached_head,
             text,
             &live.chunk,
             stops,
@@ -1599,7 +1880,10 @@ fn stream_chat_delta(
         // them too instead of publishing them as answer content.
         live.sent = content_start;
     }
-    let stop_char = live.publication.stops.cut(text, stops, content_start);
+    let (stop_char, ac_safe_end) =
+        live.publication
+            .stops
+            .cut_and_safe_end(text, stops, finalizing, content_start);
     if live.logprobs.is_some() {
         live.stream_logprobs.offer_ends(
             tokenizer,
@@ -1621,7 +1905,7 @@ fn stream_chat_delta(
     // truncate the answer. `finalizing` releases an unmatched suffix so the
     // stream ends with the buffered answer.
     if stop_char.is_none() && live.logprobs.is_none() && !stops.is_empty() {
-        safe_end = stream_safe_end(text, stops, None, finalizing, content_start.min(text.len()));
+        safe_end = ac_safe_end;
         if safe_end < live.sent {
             // The safe boundary moved behind the cursor. This is only possible
             // when a later publication completed a stop whose prefix was
@@ -1654,8 +1938,9 @@ fn stream_chat_delta(
             // A token clipped by a stop string publishes no text; its entry goes
             // on a content-empty frame so the streamed list matches the JSON list.
             let mut frame = live.sink.frame();
-            let _ = write_sse_delta_with_logprobs_into(
+            let _ = write_sse_delta_with_cached_head_into(
                 &mut frame,
+                &mut live.publication.cached_head,
                 "",
                 &live.chunk,
                 !live.sent_role,
@@ -1681,8 +1966,9 @@ fn stream_chat_delta(
     let mut frame = live.sink.frame();
     match (live.logprobs.as_ref(), logprobs.as_ref()) {
         (Some(_), Some(value)) => {
-            let _ = write_sse_delta_with_logprobs_into(
+            let _ = write_sse_delta_with_cached_head_into(
                 &mut frame,
+                &mut live.publication.cached_head,
                 delta,
                 &live.chunk,
                 !live.sent_role,
@@ -1698,8 +1984,9 @@ fn stream_chat_delta(
             .into());
         }
         (Some(_), None) => {
-            let _ = write_sse_delta_with_logprobs_into(
+            let _ = write_sse_delta_with_cached_head_into(
                 &mut frame,
+                &mut live.publication.cached_head,
                 delta,
                 &live.chunk,
                 !live.sent_role,
@@ -1708,8 +1995,9 @@ fn stream_chat_delta(
             );
         }
         _ => {
-            let _ = write_sse_delta_with_logprobs_into::<serde_json::Value>(
+            let _ = write_sse_delta_with_cached_head_into::<serde_json::Value>(
                 &mut frame,
+                &mut live.publication.cached_head,
                 delta,
                 &live.chunk,
                 !live.sent_role,
@@ -1747,6 +2035,8 @@ pub(crate) fn stream_protocol_delta(
     tokenizer: &ember_core::Tokenizer,
     finalizing: bool,
 ) -> Result<()> {
+    let ids_len = live.ids.len() as u64;
+    let cached = live.reported_cached_tokens() as u64;
     let stops: &[String] = live
         .publication
         .cached_responses_stops
@@ -1778,8 +2068,6 @@ pub(crate) fn stream_protocol_delta(
     // A non-empty Messages/Responses delta is published answer content, never
     // answer-channel framing.
     live.timing.note_content_now();
-    let ids_len = live.ids.len() as u64;
-    let cached = live.resume.prefix_len as u64;
     let mut bytes = live.sink.frame();
     match &mut live.reply {
         LaneReply::Chat => {}

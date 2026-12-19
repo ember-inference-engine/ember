@@ -1,3 +1,4 @@
+//! The `mtp` tests, moved out of `mtp.rs` unchanged.
 mod ledger;
 mod wide;
 use super::*;
@@ -375,6 +376,8 @@ fn admission_counts_and_publishes_the_prefill_token() {
     assert_eq!(ln.pending, Some(EOS));
 }
 
+// ---- the ticket's cases ------------------------------------------
+
 /// A rejected draft never reaches text or committed state.
 #[test]
 fn rejected_draft_never_reaches_text_or_state() {
@@ -436,7 +439,7 @@ fn eos_clips_inside_the_accepted_prefix() {
     let g = SpecGraph::from_name("speculative1x6").unwrap();
     let mut dev = DeviceLane::new(7, 6, 53, 900, &lim);
     let mut ln = lane(&lim, 900);
-    // Drafts [10, EOS, 12,...]: two accepted, the terminal second.
+    // Drafts [10, EOS, 12, ...]: two accepted, the terminal second.
     let rec = dev.round(&g, &lim, &[10, EOS, 12, 13, 14], 2, 99);
     assert_eq!(rec.emitted, 2, "device clips at the terminal draft");
     assert_eq!(rec.accepted, 2, "accepted == emitted on an EOS clip");
@@ -460,7 +463,7 @@ fn eos_clips_inside_the_accepted_prefix() {
 
 /// `ignore_eos` and `min_tokens` on the speculative path: the terminal
 /// stays pending as the next input, is counted, and never publishes as
-/// content; the policy decides when it finishes.
+/// content; the policy decides when it finishes (`docs/186`).
 #[test]
 fn eos_policy_suppresses_the_terminal_and_continues() {
     let g = SpecGraph::from_name("speculative1x6").unwrap();
@@ -620,7 +623,7 @@ fn min_tokens_suppresses_a_pending_terminal_then_honours_it() {
     assert_eq!(ln.generated, 5);
 }
 
-/// The earlier check's B1 probe: an honored stop in the middle of a
+/// The #447 review's B1 probe: an honored stop in the middle of a
 /// multi-token vector ends the lane at that element, and gated usage counts
 /// only through it. `min_tokens = 1` lets a terminal at position 1 end the
 /// request; the device (staged with `admission_eos_count = 0`) still emits
@@ -732,7 +735,7 @@ fn output_budget_clips_the_round() {
 /// A pending word is the sample after the vector. On a round that spent
 /// the budget it is beyond the request, so its value cannot change the
 /// end or the pending input: a rank that copied a stale EOS there commits
-/// what its peers commit.
+/// what its peers commit (#998).
 #[test]
 fn a_pending_eos_past_the_budget_does_not_turn_length_into_stop() {
     let lim = limits(6);
@@ -1422,7 +1425,7 @@ fn end_reasons_are_explicit() {
     assert_eq!(p.end.and_then(End::finish_reason), None);
 }
 
-/// B4: grammar completion is a normal end; only committed
+/// B4: grammar completion is a normal end (`docs/59`); only committed
 /// tokens advance the grammar, so the note lands after the commit and the
 /// next round is refused.
 #[test]
@@ -1445,7 +1448,7 @@ fn grammar_completion_finishes_the_lane() {
     assert_eq!(
             ln.end.and_then(End::finish_reason),
             None,
-            "schema completion is stop and tool completion is tool_calls:              the model cannot see the request, so S4 maps it"
+            "schema completion is stop and tool completion is tool_calls (docs/59:87):              the model cannot see the request, so S4 maps it"
         );
     assert_eq!(lane_ceiling(&ln, &lim, &g1), 0);
     let again = dev.round(&g1, &lim, &[], 0, 43);
@@ -1545,6 +1548,177 @@ fn context_end_finishes_the_lane() {
     ln.consumed = 54;
     assert_eq!(lane_ceiling(&ln, &lim, &g), 0);
     assert_eq!(lane_ceiling(&lane(&lim, 900), &lim, &g), 1);
+}
+
+// ---- the fixture: catalog and a scripted transcript ---------------
+
+/// The reference package's declared speculative catalog and a scripted
+/// host transcript, both from `fixtures/mtp-catalog-and-rounds.json`.
+#[test]
+fn fixture_catalog_and_scripted_rounds() {
+    let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+    let text = std::fs::read_to_string(format!("{base}/mtp-catalog-and-rounds.json")).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+
+    // The catalog: every declared graph parses to its descriptor extents.
+    // The artifact carries names only — D and P here are the name parser's
+    // rectangular default, not measured descriptor fields (docs/55 §10 Q2).
+    let graphs = doc["graphs"].as_array().unwrap();
+    assert_eq!(
+        graphs.len(),
+        19,
+        "the package declares 19 speculative graphs"
+    );
+    let max_rows = doc["package"]["max_rows"].as_u64().unwrap() as usize;
+    let mut widest = 0;
+    for g in graphs {
+        let name = g["name"].as_str().unwrap();
+        let spec = SpecGraph::from_name(name)
+            .unwrap_or_else(|| panic!("{name} does not parse as a speculative graph"));
+        assert_eq!(spec.batch as u64, g["batch"].as_u64().unwrap(), "{name} B");
+        assert_eq!(spec.width as u64, g["width"].as_u64().unwrap(), "{name} W");
+        assert_eq!(
+            spec.drafts as u64,
+            g["drafts"].as_u64().unwrap(),
+            "{name} D"
+        );
+        assert_eq!(
+            spec.packed as u64,
+            g["packed"].as_u64().unwrap(),
+            "{name} P"
+        );
+        assert_eq!(spec.rows(), spec.packed, "rectangular programs: P = B x W");
+        assert!(spec.packed <= max_rows, "{name} exceeds the declared P");
+        widest = widest.max(spec.drafts);
+    }
+    assert_eq!(widest, 5, "the captured widths top out at W=6");
+    assert_eq!(
+        doc["staging"]["copy_token_slots"].as_u64().unwrap(),
+        7,
+        "the copy row reserves seven slots, wider than the captured catalog"
+    );
+
+    // The capture: a round stages `query_lengths = W`, W rows of PLE
+    // weights and scales, and the package's fixed copy-slot row.
+    let st = &doc["staging"];
+    let weight_row = st["ple_weight_row_bytes"].as_u64().unwrap();
+    let scale_row = st["ple_scale_row_bytes"].as_u64().unwrap();
+    for (w, weights, scales) in [
+        (
+            st["first_width"].as_u64().unwrap(),
+            st["first_ple_weights_bytes"].as_u64().unwrap(),
+            st["first_ple_scales_bytes"].as_u64().unwrap(),
+        ),
+        (
+            st["second_width"].as_u64().unwrap(),
+            st["second_ple_weights_bytes"].as_u64().unwrap(),
+            st["second_ple_scales_bytes"].as_u64().unwrap(),
+        ),
+    ] {
+        assert_eq!(weights, w * weight_row, "PLE weights are W rows");
+        assert_eq!(scales, w * scale_row, "PLE scales are W rows");
+    }
+
+    // The transcript: run the oracle, commit through the host rules, and
+    // compare every published token and counter with the script.
+    for lane_doc in doc["lanes"].as_array().unwrap() {
+        let lim = Limits {
+            max_new_tokens: lane_doc["limits"]["max_new_tokens"].as_u64().unwrap() as usize,
+            context_tokens: lane_doc["limits"]["context_tokens"].as_u64().unwrap() as usize,
+            eos_ids: lane_doc["limits"]["eos_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u32)
+                .collect(),
+            eos: EosPolicy::default(),
+            lag_tokens: lane_doc["limits"]["lag_tokens"]
+                .as_u64()
+                .map(|v| v as usize),
+            vocab: lane_doc["limits"]["vocab"].as_u64().unwrap() as u32,
+        };
+        let generation = lane_doc["generation"].as_i64().unwrap();
+        let prompt = lane_doc["prompt_tokens"].as_u64().unwrap() as usize;
+        let first = lane_doc["first_token"].as_u64().unwrap() as u32;
+        let mut ln = Lane::admit(generation, prompt, first, &lim);
+        ln.grammar = lane_doc["grammar"].as_bool().unwrap();
+        ln.stop_strings = lane_doc["stop_strings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                s.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_u64().unwrap() as u32)
+                    .collect()
+            })
+            .collect();
+        let mut dev = DeviceLane::new(generation, 6, prompt, first, &lim);
+        assert_eq!(dev.lag_tokens, lim.lag_tokens);
+
+        for round in lane_doc["rounds"].as_array().unwrap() {
+            let graph = SpecGraph::from_name(round["graph"].as_str().unwrap()).unwrap();
+            let drafts: Vec<u32> = round["drafts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u32)
+                .collect();
+            let accepted = round["accepted"].as_u64().unwrap() as usize;
+            let sample = round["sample"].as_u64().unwrap() as u32;
+            let planned = lane_ceiling(&ln, &lim, &graph);
+            let rec = dev.round(&graph, &lim, &drafts, accepted, sample);
+            let expect = &round["expect"];
+            if let Some(fault) = expect["fault"].as_str() {
+                let got =
+                    commit_round(&mut ln, &lim, &graph, planned, &rec, rec.sampled).unwrap_err();
+                let named = match got {
+                    RoundFault::NoTransition => "NoTransition",
+                    RoundFault::Inactive => "Inactive",
+                    other => panic!("unexpected fault {other}"),
+                };
+                assert_eq!(named, fault, "{fault}");
+                continue;
+            }
+            let p = commit_round(&mut ln, &lim, &graph, planned, &rec, rec.sampled)
+                .unwrap_or_else(|e| panic!("{} round refused: {e}", round["graph"]));
+            let published: Vec<u32> = expect["published"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u32)
+                .collect();
+            assert_eq!(p.published, published);
+            assert_eq!(ln.consumed as u64, expect["consumed"].as_u64().unwrap());
+            assert_eq!(ln.generated as u64, expect["generated"].as_u64().unwrap());
+            let want_end = match expect["end"].as_str() {
+                Some("Stop") => Some(End::Stop),
+                Some("Length") => Some(End::Length),
+                Some("Grammar") => Some(End::Grammar),
+                Some("Device") => Some(End::Device),
+                None => None,
+                other => panic!("unknown end {other:?}"),
+            };
+            assert_eq!(p.end, want_end);
+            assert_eq!(ln.is_finished(), want_end.is_some());
+            assert_eq!(ln.pending.map(u64::from), expect["pending"].as_u64());
+        }
+
+        let fin = &lane_doc["expect_final"];
+        let text: Vec<u32> = fin["text"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        assert_eq!(ln.text, text);
+        assert_eq!(ln.consumed as u64, fin["consumed"].as_u64().unwrap());
+        assert_eq!(ln.generated as u64, fin["generated"].as_u64().unwrap());
+        assert_eq!(ln.is_finished(), fin["end"].is_string());
+        assert_eq!(ln.pending.map(u64::from), fin["pending"].as_u64());
+        assert_eq!(ln.snapshot_point(), ln.consumed);
+    }
 }
 
 #[test]

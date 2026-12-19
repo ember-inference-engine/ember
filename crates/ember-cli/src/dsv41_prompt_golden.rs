@@ -1,11 +1,22 @@
 //! Prompt conformance for DeepSeek V4.1 Flash against the official runtime.
 //!
+//! The fixture in `fixtures/dsv41-prompt-golden/` is the output of
+//! `NVIDIA/hyperflare-inference` at `18b16e17` (`helios/src/frontend/
+//! deepseek.rs` plus the server lowering), run on CPU with the checkpoint's
+//! V4.1 tokenizer. Every expected token id and every expected error text in
+//! `expected.json` was produced by that code; the harness that produced them
+//! is committed as `tools/dsv41-prompt-golden/`. Stable `972e28e4` is
+//! byte-identical for the frontend, role-normalisation, stop and request
+//! files, so the rows apply to both commits (only `model/contract.rs` differs,
+//! in contract validation).
 //!
-//! `client-controls.json` declares the one place where Ember deliberately
-//! follows the model vendor's Chat Completions contract instead of that
-//! baseline: the top-level `thinking` object. The official row stays in
-//! `expected.json` as provenance; the client row names the equivalent golden
-//! case Ember reproduces, and the test fails if the baseline ever catches up.
+//! `client-controls.json` declares where Ember deliberately diverges from the
+//! `18b16e17` baseline to follow the model vendor's Chat Completions contract
+//! (`thinking`) or later official `hyperflare-inference` protocol normalization
+//! (`708be5b64e`: top-level `reasoning_effort` `none`/`minimal`/`medium`). The
+//! `18b16e17` row stays in `expected.json` as provenance; the client row names
+//! the equivalent golden case Ember reproduces, and the test fails if the
+//! baseline ever catches up.
 //!
 //! The test drives the same functions the HTTP route uses: route admission,
 //! the official stop validation, `apply_reasoning_controls`,
@@ -27,7 +38,7 @@ use serde_json::Value;
 
 fn fixture(name: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/deepseek/prompt-golden")
+        .join("../../fixtures/dsv41-prompt-golden")
         .join(name)
 }
 
@@ -156,13 +167,10 @@ fn client_control_rows_are_live_and_diverge_from_the_baseline() {
             .as_str()
             .unwrap_or_else(|| panic!("{id}: client control needs `equals`"));
         assert!(live(equals), "{id}: {equals} names a request case");
-        for case in [id.as_str(), equals] {
-            let row = &want[case];
-            assert!(
-                row.get("error").is_none(),
-                "{case}: a client-control row is not an official refusal"
-            );
-        }
+        assert!(
+            want[equals].get("error").is_none(),
+            "{equals}: the equivalent target row must render, not refuse"
+        );
         assert_ne!(
             want[id.as_str()],
             want[equals],
@@ -222,6 +230,9 @@ fn push_special(text: &mut String, ranges: &mut Vec<std::ops::Range<usize>>, spe
     ranges.push(start..text.len());
 }
 
+/// #454 identity: the suffix-reuse cache must return the ids and replay
+/// boundary of a full `encode_prompt_split` for every `#412` golden render,
+/// including a realistic next turn and pseudo-random cuts through it.
 ///
 /// The next-turn row proves the shape the fleet actually sends: the previous
 /// render is a byte prefix of the next turn's, so only the appended answer and
@@ -268,7 +279,7 @@ fn dsv41_suffix_token_reuse_is_identical_to_a_full_encode() {
         let (cached, cached_at) = cache
             .encode(&tokenizer, text.clone(), ranges.clone(), boundary)
             .expect("a full encode is cached");
-        if cached != full.ids {
+        if *cached != full.ids {
             failures.push(format!("{id}: the cache changed the first encode"));
             continue;
         }
@@ -297,7 +308,7 @@ fn dsv41_suffix_token_reuse_is_identical_to_a_full_encode() {
         let (want, want_at) = tokenizer
             .encode_prompt_split(&next, &next_ranges, next_boundary)
             .expect("the next turn's full encode");
-        if reused != want {
+        if *reused != want {
             failures.push(format!(
                 "{id}: the next turn's ids differ from a full encode at {}",
                 first_difference(&reused, &want)
@@ -352,7 +363,7 @@ fn dsv41_suffix_token_reuse_is_identical_to_a_full_encode() {
             let (want, want_at) = tokenizer
                 .encode_prompt_split(&modified, &modified_ranges, modified_boundary)
                 .expect("the modified prompt's full encode");
-            if got != want {
+            if *got != want {
                 failures.push(format!(
                     "{id} cut {cut}: ids differ from a full encode at {}",
                     first_difference(&got, &want)

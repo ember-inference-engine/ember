@@ -58,7 +58,7 @@ fn an_inline_tower_invalidates_only_the_queued_text_prefix_hits_it_overwrites() 
     assert_eq!(resumes[2].snapshot_slot, disjoint.snapshot_slot);
 }
 
-/// First half: a paged boot must not run the
+/// Review 178 blocking 2, first half: a paged boot must not run the
 /// static-slice base-0 tower test over a composed id list. The entry holds
 /// ids 0..2 through its own lease, the hit's suffix ids are leased by the
 /// lane, and the tower's own lease is disjoint, so no lane is stale. The

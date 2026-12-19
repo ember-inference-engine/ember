@@ -75,7 +75,7 @@ fn script_boundary(serving: &mut Serving, body: &serde_json::Value) -> (usize, V
         .as_mut()
         .expect("the replay is scripted")
         .cache_boundary = boundary;
-    (boundary, input.ids)
+    (boundary, std::sync::Arc::unwrap_or_clone(input.ids))
 }
 
 /// Bound the loopback buffers so the handler cannot flush the scripted stream
@@ -293,6 +293,9 @@ fn keep_prefill_cut_without_a_checkpoint_leaves_no_reusable_prefix() {
     assert_eq!(next, 0, "a checkpointless cut must not be reusable");
 }
 
+/// The world abort seam is a release, not a publication: a lane a failed wave
+/// abandons returns its ticket and row even when its prompt boundary was
+/// staged, and a real admission lookup for that prompt is a miss.
 #[test]
 fn keep_prefill_cut_wave_abort_releases_and_publishes_nothing() {
     let mut serving = session_store_serving(PAGE);
@@ -300,7 +303,7 @@ fn keep_prefill_cut_wave_abort_releases_and_publishes_nothing() {
     let ids: Vec<u32> = (0..64).collect();
     let (conn, _client) = pair();
     let mut lane = test_live(conn);
-    lane.ids = ids.clone();
+    lane.ids = ids.clone().into();
     lane.resume = crate::contract_stage::Resume {
         prefix_len: 0,
         prefix_slot: 0,

@@ -1,3 +1,4 @@
+//! The `publication` controls tests; split out of `publication.rs` unchanged.
 use super::*;
 
 /// The reasoning gate must follow what the renderer did, not the request's
@@ -7,7 +8,7 @@ use super::*;
 /// a normal turn with no control follows the thinking-on default.
 #[test]
 fn the_reasoning_gate_follows_the_rendered_control() {
-    let asset = include_str!("../../../../../../fixtures/deepseek/encoder/deepseek_encoder.json");
+    let asset = include_str!("../../../../../../fixtures/deepseek-encoder/deepseek_encoder.json");
     let chat =
         crate::chat_frontend::ChatFrontend::select(None, "<｜Assistant｜>", Some(asset.as_bytes()));
     let thinking_true = serde_json::json!({"thinking": true});
@@ -32,8 +33,8 @@ fn the_reasoning_gate_follows_the_rendered_control() {
     );
     // The top-level `thinking` object is a control on every route. The
     // NVIDIA Chat decoder ignores it, but DeepSeek's own Chat Completions
-    // API documents it and every deployment client sends it for off
-    // .
+    // API documents it and every fleet client sends it for off
+    // (`david/ember#456` row 23).
     assert!(!reasoning_preamble_expected(
         &chat,
         false,
@@ -109,6 +110,24 @@ fn the_reasoning_gate_follows_the_rendered_control() {
         &chat,
         false,
         false,
+        false,
+        &serde_json::json!({"reasoning_effort": "none"}),
+        Some(true)
+    )
+    .expect("DSML none effort disables thinking"));
+    assert!(!reasoning_preamble_expected(
+        &chat,
+        false,
+        false,
+        true,
+        &serde_json::json!({"reasoning_effort": "none"}),
+        Some(true)
+    )
+    .expect("DSML tool turn none effort disables thinking"));
+    assert!(!reasoning_preamble_expected(
+        &chat,
+        false,
+        false,
         true,
         &serde_json::json!({"enable_thinking": false}),
         Some(true)
@@ -170,7 +189,7 @@ fn a_named_tool_choice_filters_declarations_only_for_dsml() {
         "a non-DSML template keeps every declaration: {qwen_prompt}"
     );
 
-    let asset = include_str!("../../../../../../fixtures/deepseek/encoder/deepseek_encoder.json");
+    let asset = include_str!("../../../../../../fixtures/deepseek-encoder/deepseek_encoder.json");
     let dsml =
         crate::chat_frontend::ChatFrontend::select(None, "<｜Assistant｜>", Some(asset.as_bytes()));
     let mut opts = ember_core::RenderOptions {
@@ -289,9 +308,22 @@ fn reasoning_controls_accept_the_three_client_spellings() {
     );
 }
 
+/// The DSML effort surface matches Flare `708be5b64e`: top-level Chat
+/// `reasoning_effort` normalizes `"none"` (disable thinking, withhold effort),
+/// `"minimal"` -> `"low"`, and `"medium"` -> `"high"` alongside `"low"`,
+/// `"high"`, `"xhigh"`, `"max"`, and integer `1..=100`, while explicit
+/// `chat_template_kwargs.reasoning_effort` bypasses normalization and enforces
+/// `helios/src/frontend/deepseek.rs:191-219` directly.
 #[test]
 fn dsml_reasoning_effort_is_the_official_label_or_integer_set() {
-    for effort in ["low", "high", "xhigh", "max"] {
+    for (effort, want_level) in [
+        ("minimal", "low"),
+        ("low", "low"),
+        ("medium", "high"),
+        ("high", "high"),
+        ("xhigh", "xhigh"),
+        ("max", "max"),
+    ] {
         let mut opts = ember_core::RenderOptions::default();
         apply_reasoning_controls(
             &mut opts,
@@ -299,10 +331,76 @@ fn dsml_reasoning_effort_is_the_official_label_or_integer_set() {
             true,
         )
         .unwrap_or_else(|error| panic!("{effort}: {error}"));
-        assert_eq!(opts.enable_thinking, Some(true));
-        assert_eq!(opts.reasoning_effort.as_deref(), Some(effort));
+        assert_eq!(opts.enable_thinking, Some(true), "{effort}");
+        assert_eq!(
+            opts.reasoning_effort.as_deref(),
+            Some(want_level),
+            "{effort}"
+        );
     }
-    for effort in ["none", "off", "minimal", "medium", "ultra", "42"] {
+    // Top-level `"none"` disables thinking (unless explicitly overridden) and
+    // withholds `reasoning_effort` from the DSML encoder, matching Flare.
+    let mut opts = ember_core::RenderOptions {
+        enable_thinking: Some(true),
+        reasoning_effort: Some("low".into()),
+        ..ember_core::RenderOptions::default()
+    };
+    apply_reasoning_controls(
+        &mut opts,
+        &serde_json::json!({"reasoning_effort": "none"}),
+        true,
+    )
+    .expect("top-level reasoning_effort none");
+    assert_eq!(opts.enable_thinking, Some(false));
+    assert_eq!(opts.reasoning_effort, None);
+
+    // Explicit thinking controls still override top-level `"none"`, while
+    // keeping `reasoning_effort` withheld (matching Flare decode.rs:2926-2936).
+    for override_req in [
+        serde_json::json!({"reasoning_effort": "none", "enable_thinking": true}),
+        serde_json::json!({"reasoning_effort": "none", "thinking": true}),
+        serde_json::json!({"reasoning_effort": "none", "thinking": {"type": "enabled"}}),
+        serde_json::json!({
+            "reasoning_effort": "none",
+            "chat_template_kwargs": {"enable_thinking": true}
+        }),
+        serde_json::json!({
+            "reasoning_effort": "none",
+            "chat_template_kwargs": {"thinking_mode": "thinking"}
+        }),
+    ] {
+        let mut opts = ember_core::RenderOptions::default();
+        apply_reasoning_controls(&mut opts, &override_req, true)
+            .unwrap_or_else(|error| panic!("{override_req}: {error}"));
+        assert_eq!(opts.enable_thinking, Some(true), "{override_req}");
+        assert_eq!(opts.reasoning_effort, None, "{override_req}");
+    }
+
+    // `tool_choice: "required"` with `reasoning_effort: "none"` frames a
+    // non-thinking call block just like `enable_thinking: false`.
+    let asset = include_str!("../../../../../../fixtures/deepseek-encoder/deepseek_encoder.json");
+    let dsml =
+        crate::chat_frontend::ChatFrontend::select(None, "<｜Assistant｜>", Some(asset.as_bytes()));
+    let tool_req = serde_json::json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}],
+        "tool_choice": "required",
+        "reasoning_effort": "none"
+    });
+    let plan = crate::grammar_serve::tool_plan(&tool_req)
+        .expect("tool plan")
+        .expect("required plan");
+    let base_render = ember_core::RenderOptions {
+        style: dsml.style,
+        ..ember_core::RenderOptions::default()
+    };
+    assert_eq!(
+        native_choice_frame(&dsml, &base_render, &plan, &tool_req).expect("choice frame"),
+        ChoiceFrame::CallBlock
+    );
+
+    // Non-normalized labels and quoted integers stay refused at top level.
+    for effort in ["off", "ultra", "42"] {
         let mut opts = ember_core::RenderOptions::default();
         let error = apply_reasoning_controls(
             &mut opts,
@@ -317,6 +415,41 @@ fn dsml_reasoning_effort_is_the_official_label_or_integer_set() {
             "{effort}: {error}"
         );
     }
+
+    // Explicit `chat_template_kwargs.reasoning_effort` bypasses protocol
+    // normalization and enforces `frontend/deepseek.rs:191-219` directly.
+    for effort in ["none", "off", "minimal", "medium", "ultra", "42"] {
+        let mut opts = ember_core::RenderOptions::default();
+        let error = apply_reasoning_controls(
+            &mut opts,
+            &serde_json::json!({"chat_template_kwargs": {"reasoning_effort": effort}}),
+            true,
+        )
+        .expect_err("chat_template_kwargs bypasses protocol normalization");
+        assert!(
+            error
+                .to_string()
+                .contains("integer from 1 through 100 or low, high, xhigh, or max"),
+            "kwargs {effort}: {error}"
+        );
+    }
+    for effort in ["low", "high", "xhigh", "max"] {
+        let mut opts = ember_core::RenderOptions::default();
+        apply_reasoning_controls(
+            &mut opts,
+            &serde_json::json!({"chat_template_kwargs": {"reasoning_effort": effort}}),
+            true,
+        )
+        .unwrap_or_else(|error| panic!("kwargs {effort}: {error}"));
+        assert_eq!(opts.enable_thinking, Some(true), "kwargs {effort}");
+        assert_eq!(
+            opts.reasoning_effort.as_deref(),
+            Some(effort),
+            "kwargs {effort}"
+        );
+    }
+    // Numeric JSON is the recipe's score spelling; the boundaries are the
+    // official 1..=100 (`helios/src/frontend/deepseek.rs:203-211`).
     for score in [1, 42, 100] {
         let mut opts = ember_core::RenderOptions::default();
         apply_reasoning_controls(
@@ -438,6 +571,8 @@ fn thinking_controls_read_the_official_spellings() {
     assert_eq!(error.len(), 1, "{error:?}");
     assert!(error[0].contains("thinking_mode"), "{error:?}");
 
+    // A null recognized kwarg is absent, not a type error: the official
+    // DSV41 encoder filters it (`helios/src/frontend/deepseek.rs:155-219`).
     for kwargs in [
         serde_json::json!({"thinking_mode": null}),
         serde_json::json!({"reasoning_effort": null}),
@@ -454,6 +589,9 @@ fn thinking_controls_read_the_official_spellings() {
         assert_eq!(opts.reasoning_effort, None);
     }
 
+    // The two vLLM/SGLang spellings are not in the official DSV41 option
+    // list; the official encoder refuses them by name rather than
+    // silently ignoring them (`helios/src/frontend/deepseek.rs:130-159`).
     for (key, value) in [
         ("thinking", serde_json::json!(false)),
         ("preserve_thinking", serde_json::json!(true)),
@@ -481,4 +619,153 @@ fn thinking_controls_read_the_official_spellings() {
         )
         .unwrap_or_else(|error| panic!("jinja {key}: {error}"));
     }
+}
+
+/// Double-spelled `reasoning_effort` provenance follows Flare's merge order
+/// (`helios/src/server/protocol/decode.rs:888-904`): `chat_template_kwargs`
+/// overwrites top-level fields and carries its own JSON type (integer vs
+/// string) into `frontend/deepseek.rs:191-219`. Non-normalized strings such as
+/// `"off"` are not withheld by Flare's Chat decoder (`decode.rs:872-891`) and
+/// stay a 400 on DSML while disabling thinking on legacy templates.
+#[test]
+fn double_spelled_effort_provenance_and_off_match_flare_precedence() {
+    // Kwargs quoted string wins over top-level integer -> DSML refuses `"50"`.
+    let mut opts = ember_core::RenderOptions::default();
+    let error = apply_reasoning_controls(
+        &mut opts,
+        &serde_json::json!({
+            "reasoning_effort": 50,
+            "chat_template_kwargs": {"reasoning_effort": "50"}
+        }),
+        true,
+    )
+    .expect_err("chat_template_kwargs string \"50\" must override top-level integer 50");
+    assert!(
+        error
+            .to_string()
+            .contains("integer from 1 through 100 or low, high, xhigh, or max"),
+        "{error}"
+    );
+
+    // Kwargs integer wins over top-level quoted string -> DSML accepts 50.
+    let mut opts = ember_core::RenderOptions::default();
+    apply_reasoning_controls(
+        &mut opts,
+        &serde_json::json!({
+            "reasoning_effort": "50",
+            "chat_template_kwargs": {"reasoning_effort": 50}
+        }),
+        true,
+    )
+    .expect("chat_template_kwargs integer 50 must override top-level string \"50\"");
+    assert_eq!(opts.enable_thinking, Some(true));
+    assert_eq!(opts.reasoning_effort.as_deref(), Some("50"));
+
+    // Kwargs unnormalized alias wins over top-level normalized alias -> DSML refuses.
+    for alias in ["none", "minimal", "medium"] {
+        let mut opts = ember_core::RenderOptions::default();
+        let error = apply_reasoning_controls(
+            &mut opts,
+            &serde_json::json!({
+                "reasoning_effort": alias,
+                "chat_template_kwargs": {"reasoning_effort": alias}
+            }),
+            true,
+        )
+        .expect_err("chat_template_kwargs alias must bypass top-level normalization");
+        assert!(
+            error
+                .to_string()
+                .contains("integer from 1 through 100 or low, high, xhigh, or max"),
+            "{alias}: {error}"
+        );
+    }
+
+    // Differing values between top-level `reasoning_effort` and
+    // `chat_template_kwargs.reasoning_effort` let `chat_template_kwargs` win
+    // (matching Flare's `options.template.extend(kwargs)`), while conflicting
+    // non-kwargs spellings (`thinking.effort` vs top-level `reasoning_effort`)
+    // still refuse with a 400 conflict.
+    let mut opts = ember_core::RenderOptions::default();
+    apply_reasoning_controls(
+        &mut opts,
+        &serde_json::json!({
+            "reasoning_effort": "medium",
+            "chat_template_kwargs": {"reasoning_effort": "high"}
+        }),
+        true,
+    )
+    .expect("chat_template_kwargs high must override differing top-level medium");
+    assert_eq!(opts.enable_thinking, Some(true));
+    assert_eq!(opts.reasoning_effort.as_deref(), Some("high"));
+
+    let mut opts = ember_core::RenderOptions::default();
+    let err = apply_reasoning_controls(
+        &mut opts,
+        &serde_json::json!({
+            "reasoning_effort": "high",
+            "chat_template_kwargs": {"reasoning_effort": "medium"}
+        }),
+        true,
+    )
+    .expect_err(
+        "chat_template_kwargs medium must override top-level high and bypass normalization",
+    );
+    assert!(
+        err.to_string()
+            .contains("integer from 1 through 100 or low, high, xhigh, or max"),
+        "{err}"
+    );
+
+    let mut opts = ember_core::RenderOptions::default();
+    apply_reasoning_controls(
+        &mut opts,
+        &serde_json::json!({
+            "reasoning_effort": "low",
+            "chat_template_kwargs": {"reasoning_effort": 50}
+        }),
+        true,
+    )
+    .expect("chat_template_kwargs integer 50 must override differing top-level low");
+    assert_eq!(opts.enable_thinking, Some(true));
+    assert_eq!(opts.reasoning_effort.as_deref(), Some("50"));
+
+    let conflict = reasoning_control_errors(
+        &serde_json::json!({
+            "thinking": {"type": "enabled", "effort": "low"},
+            "reasoning_effort": "high"
+        }),
+        true,
+    );
+    assert_eq!(conflict.len(), 1, "{conflict:?}");
+    assert!(
+        conflict[0].contains("conflicts with another reasoning_effort"),
+        "{conflict:?}"
+    );
+
+    // Top-level `"off"` is intentionally not normalized on DSML (matching
+    // Flare `decode.rs:808-824,872-891` where `withheld_chat_effort = false`),
+    // while legacy templates continue to map `"off"` to thinking disabled.
+    let mut dsml_opts = ember_core::RenderOptions::default();
+    let off_err = apply_reasoning_controls(
+        &mut dsml_opts,
+        &serde_json::json!({"reasoning_effort": "off"}),
+        true,
+    )
+    .expect_err("DSML refuses top-level \"off\" for Flare decode.rs parity");
+    assert!(
+        off_err
+            .to_string()
+            .contains("integer from 1 through 100 or low, high, xhigh, or max"),
+        "{off_err}"
+    );
+    let mut legacy_opts = ember_core::RenderOptions::default();
+    apply_reasoning_controls(
+        &mut legacy_opts,
+        &serde_json::json!({"reasoning_effort": "off"}),
+        false,
+    )
+    .expect("legacy templates still map \"off\" to thinking disabled");
+    assert_eq!(legacy_opts.enable_thinking, Some(false));
+    assert_eq!(legacy_opts.reasoning_effort, None);
 }

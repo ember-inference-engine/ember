@@ -32,7 +32,7 @@ impl LegacyDecision {
 
 /// A narrow-lane legacy decision carried by the step plan.
 ///
-/// Unlike the [`CohortPlan`], this is the **original full-live**
+/// Unlike the #841 [`CohortPlan`], this is the **original full-live**
 /// [`RoundPlan`], including `None` lengths for lanes outside the reference's
 /// partial mask and its submission order. The executor passes it to
 /// `decode_spec_group` with every live lane, exactly as the historical grouped

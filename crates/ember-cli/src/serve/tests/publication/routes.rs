@@ -1,7 +1,10 @@
+//! The `publication` routes tests; split out of `publication.rs` unchanged.
 use super::*;
 
 #[test]
 fn production_handle_request_empty_stop_is_a_named_400() {
+    // `helios/src/server/stops.rs:63-72`: an empty stop string is not a
+    // stop; the official request is 400, not an immediate cut at byte 0.
     let (tokenizer, ids) = replay_tokenizer();
     let tokens = ["h", "i", " ", "S", "T", "O", "P"]
         .iter()
@@ -76,6 +79,9 @@ pub(crate) fn has_cors_grant(reply: &str) -> bool {
 
 #[test]
 fn gzip_and_other_official_request_encodings_reach_the_route() {
+    // Expected statuses and messages: `helios/src/server/http.rs:70-107`.
+    // The body is decoded before JSON parsing, so a valid gzip chat body is
+    // the same request as its identity spelling.
     let (_tokenizer, ids) = replay_tokenizer();
     let tokens = vec![ids[&'h'], ids[&'i']];
     let body = serde_json::json!({
@@ -121,6 +127,10 @@ fn gzip_and_other_official_request_encodings_reach_the_route() {
 
 #[test]
 fn chunked_gzip_request_is_decoded_by_the_front_and_the_route() {
+    // The two layers compose: the front hands dispatch the decoded chunk
+    // bytes and the header block; the handler then applies
+    // `Content-Encoding: gzip`. Both sides cite the official transport
+    // (`helios/src/server/http.rs:70-107,155-163`).
     use super::front::{Progress, RequestReader};
     let (_tokenizer, ids) = replay_tokenizer();
     let tokens = vec![ids[&'h'], ids[&'i']];
@@ -181,6 +191,10 @@ fn the_removed_chat_page_is_a_404() {
 
 #[test]
 fn cors_is_opt_in_and_preflights_only_listed_origins() {
+    // Default off: an agent client sends no `Origin`, and an OPTIONS
+    // request is not a route. Configuring an origin answers the browser
+    // preflight for the headers chat-demo sends; an unlisted origin is
+    // refused without a grant.
     let (_tokenizer, ids) = replay_tokenizer();
     let mut serving = replay_serving(false, &ids.values().copied().collect::<Vec<_>>(), true);
     let preflight = "Origin: http://ui.example\r\n\
@@ -239,7 +253,7 @@ fn cors_is_opt_in_and_preflights_only_listed_origins() {
     );
     assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
     assert!(!has_cors_grant(&refused), "{refused}");
-    // the refusal is the shared error envelope, not a bare status.
+    // docs/35: the refusal is the shared error envelope, not a bare status.
     let body = json_body(&refused);
     assert_eq!(body["error"]["code"], "cors_origin_refused", "{refused}");
     assert_eq!(body["error"]["type"], "invalid_request_error", "{refused}");
@@ -430,6 +444,9 @@ fn a_batch_lane_stream_carries_the_configured_cors_grant() {
 
 #[test]
 fn a_wrong_method_on_a_post_route_is_405_with_allow() {
+    // Axum's router answers 405 before the handler
+    // (`helios/src/server.rs:417-423`); its body is empty and `Allow` names
+    // the one method the route defines.
     let (_tokenizer, ids) = replay_tokenizer();
     let mut serving = replay_serving(false, &ids.values().copied().collect::<Vec<_>>(), true);
     for (method, path, allow) in [
@@ -455,6 +472,10 @@ fn a_wrong_method_on_a_post_route_is_405_with_allow() {
 
 #[test]
 fn get_on_an_ollama_generation_route_is_405_with_post_allow() {
+    // `/api/chat` and `/api/generate` are POST handlers in this dispatch;
+    // a known path with the wrong method is the router's empty 405 before
+    // any handler (`helios/src/server.rs:417-425`), never the structured
+    // 404 a missing route gets.
     let (_tokenizer, ids) = replay_tokenizer();
     let mut serving = replay_serving(false, &ids.values().copied().collect::<Vec<_>>(), true);
     for path in ["/api/chat", "/api/generate"] {
@@ -550,6 +571,9 @@ fn head_borrows_the_get_headers_and_writes_no_body() {
 
 #[test]
 fn a_negative_seed_is_a_400_naming_the_nonnegative_integer_rule() {
+    // `helios/src/server/request.rs:483,553-565` requires a nonnegative
+    // integer; `chat_input` reads the seed with `as_u64()`, so without
+    // this gate a negative seed would answer 200 as if it were unseeded.
     let (_tokenizer, ids) = replay_tokenizer();
     let tokens = vec![ids[&'h'], ids[&'i']];
     let mut serving = replay_serving(false, &tokens, true);
@@ -586,7 +610,7 @@ fn a_negative_seed_is_a_400_naming_the_nonnegative_integer_rule() {
 
 #[test]
 fn mis_typed_new_controls_are_a_400_on_chat() {
-    //  accepts `return_token_ids`, `functions` and `function_call`, but
+    // #402 accepts `return_token_ids`, `functions` and `function_call`, but
     // the acceptance is typed: a wrong JSON type must not look like an
     // honored control.
     let (_tokenizer, ids) = replay_tokenizer();
@@ -615,6 +639,12 @@ fn mis_typed_new_controls_are_a_400_on_chat() {
 
 #[test]
 fn a_seed_difference_does_not_split_a_cohort_or_refuse_a_wave() {
+    // The official runtime seeds per slot
+    // (`helios/src/server/request.rs:314-315`); Ember stages each lane's
+    // resolved seed through its own `SamplingSeed` input rather than the
+    // shared six-float block, so two lanes whose only difference is the
+    // seed are one cohort. A difference in the shared block still refuses
+    // the wave.
     let (_tokenizer, ids) = replay_tokenizer();
     let tokens = vec![ids[&'h']];
     let serving = replay_serving(false, &tokens, true);
@@ -666,6 +696,8 @@ fn a_seed_difference_does_not_split_a_cohort_or_refuse_a_wave() {
 
 #[test]
 fn generation_responses_echo_or_generate_x_request_id() {
+    // Official header: `helios/src/server/http.rs:39-43`; it is attached to
+    // a buffered response and to the committed SSE response.
     let (_tokenizer, ids) = replay_tokenizer();
     let tokens = vec![ids[&'h'], ids[&'i']];
     let body = serde_json::json!({
@@ -740,6 +772,9 @@ fn row_32_controls_are_accepted_and_seed_reaches_sampling() {
 
 #[test]
 fn token_stops_are_validated_and_cut_the_answer() {
+    // `helios/src/server/stops.rs:14-33,63-77`: sixteen nonempty sequences
+    // of at most 64 in-vocabulary ids; a string stop and a token stop are
+    // mutually exclusive. The generated script is "hi STOP".
     let (_tokenizer, ids) = replay_tokenizer();
     let tokens = ["h", "i", " ", "S", "T", "O", "P"]
         .iter()
@@ -800,6 +835,11 @@ fn token_stops_are_validated_and_cut_the_answer() {
 
 #[test]
 fn prompt_logprobs_without_a_scored_prefill_graph_is_the_official_400() {
+    // `helios/src/server/protocol/decode.rs:692-704` admits the control on
+    // chat/completions and `helios/src/server/request.rs:100-105` refuses it
+    // when the package has no `ScoredPrefill` graph. That is the same
+    // package-surface decision Ember reports; producing the table needs a
+    // graph that writes `prompt_logprobs` (docs/87, row 13).
     let (_tokenizer, ids) = replay_tokenizer();
     let tokens = vec![ids[&'h'], ids[&'i']];
     let mut serving = replay_serving(false, &tokens, true);
@@ -825,6 +865,8 @@ fn prompt_logprobs_without_a_scored_prefill_graph_is_the_official_400() {
 
 #[test]
 fn output_limits_above_i32_max_are_a_400_on_every_route() {
+    // `helios/src/server/request.rs:438-452`: u32 narrowing then the
+    // 1..=i32::MAX rule. Both 2^31 and 2^32 are outside it.
     let (_tokenizer, ids) = replay_tokenizer();
     let tokens = vec![ids[&'h'], ids[&'i']];
     let mut serving = replay_serving(false, &tokens, true);
@@ -897,7 +939,7 @@ fn production_handle_request_cross_token_stop_matches_buffered_reply() {
 
 #[test]
 fn streamed_token_stop_sequence_never_publishes_the_stop() {
-    // The earlier check's reproducer: a four-token `stop_token_sequences` over a
+    // The reviewer's reproducer: a four-token `stop_token_sequences` over a
     // scripted "hi STOP" ladder with `stream: true`. Before the hold-back
     // the cut shrank the buffer the SSE sink had already consumed and the
     // rank panicked at `IncrementalVisibleText::update`; even clamped, the
@@ -1038,7 +1080,7 @@ fn production_handle_request_releases_unmatched_stop_prefix_at_finalization() {
     assert_eq!(finish.as_deref(), Some("length"));
 }
 
-/// `/v1/completions` reclaims idle cached prefixes before its
+/// Review B2: `/v1/completions` reclaims idle cached prefixes before its
 /// full-window pool lease. The request needs three pages; an idle entry
 /// holds two of the three pool pages, so without the eviction this is the
 /// documented `503 kv_pool_exhausted` even though the entry is evictable.

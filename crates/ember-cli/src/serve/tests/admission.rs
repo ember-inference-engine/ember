@@ -1,3 +1,4 @@
+//! The `admission` serve tests; moved out of `serve.rs` unchanged (wave 3).
 use super::protocol::status_line;
 use super::*;
 mod errors;
@@ -45,7 +46,7 @@ pub(crate) fn armed_successor_blocking(
 
 /// [`armed_successor_blocking`] with the host staging frame an asynchronous
 /// launch carries: the frame owns the sources of its `copy_htod_async`
-/// calls, so a fence that drops the record frees them,
+/// calls, so a fence that drops the record frees them (review 3469,
 /// blocker 2). Three writes stand in for a decode block.
 #[cfg(test)]
 pub(crate) fn armed_successor_blocking_staged(
@@ -188,6 +189,7 @@ fn spawn_pre_handoff_front(
     let (tx, work) = std::sync::mpsc::sync_channel(capacity);
     let delivery = std::sync::Arc::new(WaveDelivery::default());
     let config = front::FrontConfig {
+        world: None,
         limit,
         read_timeout: std::time::Duration::from_secs(5),
         pending_limit: capacity,
@@ -201,6 +203,8 @@ fn spawn_pre_handoff_front(
         self_test: None,
         lane_witness: Default::default(),
         drain: &crate::serve::drain::GLOBAL,
+        dp_ep_pre_prep: None,
+        discovery: None,
     };
     std::thread::spawn(move || {
         front::TEST_READ_AGE.set(Some(read_age));

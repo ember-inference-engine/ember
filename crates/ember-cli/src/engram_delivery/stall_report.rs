@@ -1,4 +1,12 @@
-
+//! The Engram half of a serving-stream stall report (#998, restore hang).
+//!
+//! A graph that consumes Engram rows waits on device for each table's
+//! readiness event, and the transfer stream that records it waits on the
+//! frame's mapped staging flag (`cuStreamWaitValue32` EQ the ticket's
+//! generation). When the serving stream does not drain, this names what that
+//! chain looks like on this rank: the armed tickets, whether each table's
+//! readiness event completed, and the flag words the transfer stream and the
+//! worker handshake read. It only reads host-visible state and queries events.
 
 use super::*;
 use std::fmt::Write as _;
@@ -74,6 +82,8 @@ impl MailboxDelivery {
 mod stall_report_tests {
     use super::MailboxDelivery;
 
+    /// The report names the armed ticket the stalled launch is waiting on, so
+    /// a hung `terminal_prefill` shows which sequence and frame it consumed.
     #[test]
     fn the_stall_report_names_the_armed_ticket() {
         let mut delivery = MailboxDelivery::empty_for_test();

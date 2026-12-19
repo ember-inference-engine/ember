@@ -1,3 +1,6 @@
+//! The serve unit tests, split by subject; moved out of `serve.rs` unchanged
+//! (wave 3). The hub re-exports the parent scope and the helpers shared
+//! across subject files.
 pub(super) use super::*;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -6,24 +9,31 @@ mod admission;
 mod admission_spans;
 mod alloc_probe;
 mod arm_calibration;
+mod batch_prep_cost;
 mod budget;
+mod catalogue;
 mod census;
 mod cohort_fuzz;
 mod cohort_fuzz_caps;
 mod cohort_fuzz_degrade;
 mod cohort_fuzz_lane_cap;
 mod cohort_step;
+mod cold_start_burst;
 mod completion;
 mod cpu_step_bench;
 mod dense_pending_page;
 mod digest;
+mod dogfood_multiturn;
+mod dp_ep_lockstep;
+mod dp_ep_prep;
+mod dual_mode_live;
 mod exact_continue;
+mod exact_continue_ladder;
 mod exact_resume;
-mod forced_decode;
 mod gate_degrade;
 mod holdback;
 mod host_stop;
-mod host_tier;
+mod identity_preflight;
 mod join;
 mod join_promotion;
 mod join_slice;
@@ -37,6 +47,7 @@ mod no_dense;
 mod no_join_word;
 mod prefill_staging;
 mod prefix_cache;
+mod premerge_invariants;
 mod protocol;
 mod publication;
 mod publish_after_launch;
@@ -45,31 +56,38 @@ mod queued_join;
 mod queued_launch;
 mod reasoning;
 mod reply_continue;
+mod reply_divergence;
 mod restore;
 mod round_account;
 mod round_rate;
 mod round_wait;
 mod sampling;
+mod scan_eviction_ladder;
 mod session_cache;
 mod snapshot_overflow;
 mod snapshot_overflow_demotion;
+mod snapshot_overflow_ladder;
+mod spec_contract;
 mod spec_reject;
 mod spec_wave_frame;
 mod staged_round;
 mod survive_wave;
 mod test_requests;
-mod restore_readback;
+mod virtual_snapshot_ring;
+mod wave57_readback;
 mod wide_partition;
 mod world_boundary;
 mod world_fuzz;
 pub(super) use self::admission::{
-    armed_successor, armed_successor_blocking, armed_successor_blocking_staged, model2_without_numeric,
+    armed_successor, armed_successor_blocking, armed_successor_blocking_staged, backed_pages,
+    model2_without_numeric,
 };
 pub(super) use self::completion::{
     completion_test_group, completion_test_inputs, completion_test_lane, data_frames,
     declare_restore_graph, mtp_chunked_ladder, mtp_report, mtp_staged_ladder, serving_facts,
     session_store_serving, session_store_serving_with, FakeCompletionOps,
 };
+pub(super) use self::dp_ep_lockstep::assert_dp_ep_round_named;
 pub(super) use self::join::{
     join_boundary, join_prompt, join_restore_serving, pending_prefill_ladder, store_join_prefix,
 };
@@ -100,7 +118,7 @@ pub(super) use self::publication::{
     handle_buffered_and_stream, has_cors_grant, incremental_text_tokenizer, named_sse_events,
     replay_contracts, replay_dsv41_live_serving, replay_dsv41_serving, replay_plan, replay_serving,
     replay_tokenizer, response_body, response_headers, run_handle_request, run_handle_request_raw,
-    run_handle_request_with_headers, sse_completion_text,
+    run_handle_request_with_headers, sse_completion_text, sse_finish, sse_frames,
 };
 pub(super) use self::restore::{text_tokens, transfer_graph, transfer_report, transfer_resume};
 pub(super) use self::session_cache::{
@@ -204,19 +222,4 @@ fn fuzz_gate_serial() -> std::sync::MutexGuard<'static, ()> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
-
-/// Declare the dense widths used by multi-lane planning tests.
-fn set_dense_test_widths(serving: &mut Serving) {
-    let graphs = &mut serving.contracts.model.graphs;
-    let one = graphs
-        .iter()
-        .find(|g| g.name == "decode1")
-        .expect("the replay package declares a single-lane decode graph")
-        .clone();
-    for width in [2, 4, 8, 16] {
-        graphs.push(ember_core::GraphContract {
-            name: format!("decode{width}"),
-            ..one.clone()
-        });
-    }
-}
+mod host_tier;

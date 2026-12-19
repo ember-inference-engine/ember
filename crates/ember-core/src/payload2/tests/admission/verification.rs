@@ -1,5 +1,114 @@
 //! Admission, receipts and background-verification tests from `admission.rs`.
 use super::*;
+#[test]
+fn the_exported_abi5_manifest_verifies_all_signed_bodies() {
+    let raw = exported_manifest();
+    let env = Msg::new(&raw);
+    let package_id = fixed_digest(env.bytes(2).unwrap().unwrap(), "package id").unwrap();
+    let signer = fixed_digest(env.bytes(3).unwrap().unwrap(), "signer").unwrap();
+    assert_eq!(signer, sha256(&EXPORTED_PUBLISHER));
+    let package_body = env.bytes(4).unwrap().unwrap();
+    let package_sig = env.bytes(5).unwrap().unwrap();
+    crate::crypto::verify_signature_v5(
+        &package_id,
+        &signer,
+        1,
+        0,
+        0,
+        package_body,
+        package_sig,
+        &EXPORTED_PUBLISHER,
+    )
+    .unwrap();
+
+    let commitments = Msg::new(package_body).msgs(10).unwrap();
+    assert_eq!(commitments.len(), 1);
+    let commitment = &commitments[0];
+    let deployment_id = commitment.str_or(1, "").unwrap();
+    let digest = fixed_digest(
+        commitment.bytes(2).unwrap().unwrap(),
+        "deployment body digest",
+    )
+    .unwrap();
+    let deployments = env.msgs(6).unwrap();
+    assert_eq!(deployments.len(), 1);
+    let signed = &deployments[0];
+    let index = signed.u64_or(1, 0).unwrap() as usize;
+    let deployment_body = signed.bytes(2).unwrap().unwrap();
+    assert_eq!(index, 0);
+    assert_eq!(sha256(deployment_body), digest);
+    assert_eq!(
+        Msg::new(deployment_body).str_or(1, "").unwrap(),
+        deployment_id
+    );
+    crate::crypto::verify_signature_v5(
+        &package_id,
+        &signer,
+        2,
+        index as u32,
+        0,
+        deployment_body,
+        signed.bytes(3).unwrap().unwrap(),
+        &EXPORTED_PUBLISHER,
+    )
+    .unwrap();
+
+    let ranks = env.msgs(7).unwrap();
+    assert_eq!(ranks.len(), 1);
+    let rank = &ranks[0];
+    let rank_id = rank.u64_or(2, 0).unwrap() as u32;
+    let rank_body = rank.bytes(3).unwrap().unwrap();
+    let rank_commitment = Msg::new(deployment_body).msgs(9).unwrap();
+    assert_eq!(rank_commitment.len(), 1);
+    let committed = fixed_digest(
+        rank_commitment[0].bytes(2).unwrap().unwrap(),
+        "rank body digest",
+    )
+    .unwrap();
+    assert_eq!(sha256(rank_body), committed);
+    assert_eq!(Msg::new(rank_body).u64_or(1, 0).unwrap() as u32, rank_id);
+    crate::crypto::verify_signature_v5(
+        &package_id,
+        &signer,
+        3,
+        index as u32,
+        rank_id,
+        rank_body,
+        rank.bytes(4).unwrap().unwrap(),
+        &EXPORTED_PUBLISHER,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_flipped_byte_in_the_exported_package_body_is_refused() {
+    let raw = exported_manifest();
+    let env = Msg::new(&raw);
+    let package_id = fixed_digest(env.bytes(2).unwrap().unwrap(), "package id").unwrap();
+    let signer = fixed_digest(env.bytes(3).unwrap().unwrap(), "signer").unwrap();
+    let mut package_body = env.bytes(4).unwrap().unwrap().to_vec();
+    let signature = env.bytes(5).unwrap().unwrap();
+    // "google/gemma-4-E2B-it" is the signed model identity (PackageBody.f3).
+    let needle = b"google/gemma-4-E2B-it";
+    let at = package_body
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .unwrap();
+    package_body[at] ^= 1;
+    let err = crate::crypto::verify_signature_v5(
+        &package_id,
+        &signer,
+        1,
+        0,
+        0,
+        &package_body,
+        signature,
+        &EXPORTED_PUBLISHER,
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Crypto(_)), "{err:?}");
+    assert!(err.to_string().contains("payload-format-2"), "{err}");
+}
 
 #[test]
 fn a_valid_payload2_package_verifies_for_serving() {
@@ -158,6 +267,44 @@ fn a_tampered_payload2_weight_byte_is_refused() {
 }
 
 #[test]
+fn repeated_serving_rank_admission_still_checks_key_rank_and_live_package_body() {
+    let (_dir, path) = write(&fixture(&Opts::good()).bytes);
+    let key = signing_key().verifying_key().to_bytes();
+    let mut first = crate::Package::open(&path).unwrap();
+    first
+        .admit_serving_rank(&key, 0, AdmissionOptions::paranoid())
+        .unwrap();
+    let mut view = first.payload2_shared().unwrap();
+    let mut next = crate::Package::from_payload2(&path, view.clone()).unwrap();
+    let wrong_key = next
+        .admit_serving_rank(&[0xaa; 32], 0, AdmissionOptions::fast())
+        .unwrap_err();
+    assert!(matches!(wrong_key, Error::Crypto(_)), "{wrong_key}");
+    let unsigned = next
+        .admit_serving_rank(&key, 1, AdmissionOptions::fast())
+        .unwrap_err();
+    assert!(
+        unsigned.to_string().contains("no signed rank group covers rank 1"),
+        "{unsigned}"
+    );
+    drop(next);
+    drop(first);
+
+    // The public raw envelope is mutable when we own the last strong handle.
+    // Change an actual signed package-body byte, retaining its framing, key,
+    // package id, path, and admission state.
+    let p2 = std::sync::Arc::get_mut(&mut view).unwrap();
+    let body = Msg::new(&p2.raw).bytes(4).unwrap().unwrap();
+    let end = body.as_ptr() as usize - p2.raw.as_ptr() as usize + body.len();
+    p2.raw[end - 1] ^= 1;
+    let mut changed = crate::Package::from_payload2(&path, view).unwrap();
+    let error = changed
+        .admit_serving_rank(&key, 0, AdmissionOptions::fast())
+        .unwrap_err();
+    assert!(matches!(error, Error::Crypto(_)), "{error}");
+}
+
+#[test]
 fn fast_admission_does_not_read_a_weight_and_background_verification_poisons_it() {
     let fixture = fixture(&Opts::good());
     let (_dir, path) = write(&fixture.bytes);
@@ -170,7 +317,7 @@ fn fast_admission_does_not_read_a_weight_and_background_verification_poisons_it(
     let p2 = pkg.payload2_shared().unwrap();
     let hold = p2.foreground_hold();
     let report = pkg
-        .admit_payload2(&key, AdmissionOptions::fast())
+        .admit_serving_rank(&key, 0, AdmissionOptions::fast())
         .expect("signature-gated admission must not hash the tampered weight");
     assert_eq!(report.mode, AdmissionMode::Fast);
     assert!(report.deferred, "{report:?}");
@@ -184,6 +331,13 @@ fn fast_admission_does_not_read_a_weight_and_background_verification_poisons_it(
     let read_error = pkg.read_payload(0, 4).unwrap_err();
     assert!(matches!(read_error, Error::Admission(_)), "{read_error:?}");
     assert!(read_error.to_string().contains("poisoned"), "{read_error}");
+    let admission_error = pkg
+        .admit_serving_rank(&key, 0, AdmissionOptions::fast())
+        .unwrap_err();
+    assert!(
+        matches!(admission_error, Error::Admission(_)),
+        "{admission_error}"
+    );
 }
 
 #[test]
@@ -266,6 +420,8 @@ fn an_install_seal_skips_the_next_cold_background_pass() {
     assert_eq!(entry["sealed"], true);
     drop(pkg);
 
+    // The first serving boot sees the sealed receipt and starts no byte
+    // pass; this is the install-time skip the ticket asks for.
     let pkg = crate::Package::open(&path).unwrap();
     let report = pkg
         .admit_payload2(&key, AdmissionOptions::fast_with_receipts(&receipts))
@@ -335,6 +491,7 @@ fn readonly_admission_without_a_receipt_runs_the_full_pass() {
     );
     drop(pkg);
 
+    // The same process re-opened next pays nothing: the receipt is warm.
     let pkg = crate::Package::open(&path).unwrap();
     let warm = pkg
         .admit_payload2(&key, AdmissionOptions::readonly(Some(receipts.clone())))
@@ -391,6 +548,8 @@ fn readonly_admission_reuses_a_same_content_receipt_under_another_package_id() {
 
 #[test]
 fn readonly_admission_refuses_a_receipt_for_another_content_id() {
+    // Both fixtures are signed by the same key. The v2.1 fixture declares a
+    // different content id, so the v2 receipt must not prove it.
     let key = authenticity_key();
     let first = fixture_package("content-id-v2");
     let second = fixture_package("content-id-v21");
@@ -508,6 +667,80 @@ fn a_changed_weight_invalidates_the_receipt_and_poisons_the_world() {
 }
 
 #[test]
+fn a_hard_link_keeps_the_receipt_warm_and_a_changed_byte_still_invalidates_it() {
+    let fixture = fixture(&Opts::good());
+    let (dir, path) = write(&fixture.bytes);
+    let receipts = dir.join("receipts.json");
+    let key = signing_key().verifying_key().to_bytes();
+    let pkg = crate::Package::open(&path).unwrap();
+    pkg.seal_payload2(&key, &receipts).unwrap();
+    drop(pkg);
+
+    // A `--reuse-weights` pack hard-links its package's stored files instead
+    // of copying them: the shared inode's ctime changes, no byte does.
+    let link = dir.join("reused-weights.safetensors");
+    std::fs::hard_link(&path, &link).unwrap();
+
+    let pkg = crate::Package::open(&path).unwrap();
+    let report = pkg
+        .admit_payload2(&key, AdmissionOptions::fast_with_receipts(&receipts))
+        .unwrap();
+    assert_eq!(report.receipts, ReceiptStatus::Sealed, "{report:?}");
+    assert!(!report.deferred, "{report:?}");
+    assert_eq!(report.bytes_hashed, 0, "{report:?}");
+    drop(pkg);
+
+    flip_tensor_byte(&link, "weights.0", 5);
+    let pkg = crate::Package::open(&path).unwrap();
+    let report = pkg
+        .admit_payload2(&key, AdmissionOptions::fast_with_receipts(&receipts))
+        .unwrap();
+    match &report.receipts {
+        ReceiptStatus::Invalid(reason) => {
+            assert!(reason.contains("changed"), "{reason}");
+        }
+        other => panic!("expected an invalidated receipt, got {other:?}"),
+    }
+    let p2 = pkg.payload2_shared().unwrap();
+    let error = assert_poisoned(p2.wait_for_verification(Duration::from_secs(20)));
+    assert!(error.contains("content verification failed"), "{error}");
+}
+
+#[test]
+fn a_receipt_with_the_old_ctime_stamp_still_loads_warm() {
+    let fixture = fixture(&Opts::good());
+    let (dir, path) = write(&fixture.bytes);
+    let receipts = dir.join("receipts.json");
+    let key = signing_key().verifying_key().to_bytes();
+    let pkg = crate::Package::open(&path).unwrap();
+    pkg.seal_payload2(&key, &receipts).unwrap();
+    drop(pkg);
+
+    // A book written by a binary whose span stamp still carried `ctime` must
+    // keep loading: the extra keys are ignored, so this upgrade does not
+    // cold-start every package once.
+    let mut book: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&receipts).unwrap()).unwrap();
+    let mut stamped = 0;
+    for package in book["packages"].as_object_mut().unwrap().values_mut() {
+        for span in package["spans"].as_object_mut().unwrap().values_mut() {
+            span["stamp"]["ctime_s"] = serde_json::json!(1_700_000_000_i64);
+            span["stamp"]["ctime_ns"] = serde_json::json!(1_i64);
+            stamped += 1;
+        }
+    }
+    assert!(stamped > 0, "the sealed book records at least one span");
+    std::fs::write(&receipts, serde_json::to_vec(&book).unwrap()).unwrap();
+
+    let pkg = crate::Package::open(&path).unwrap();
+    let report = pkg
+        .admit_payload2(&key, AdmissionOptions::fast_with_receipts(&receipts))
+        .unwrap();
+    assert_eq!(report.receipts, ReceiptStatus::Sealed, "{report:?}");
+    assert_eq!(report.bytes_hashed, 0, "{report:?}");
+}
+
+#[test]
 fn a_weight_change_after_a_warm_boot_poisons_the_next_read() {
     let fixture = fixture(&Opts::good());
     let (dir, path) = write(&fixture.bytes);
@@ -516,10 +749,14 @@ fn a_weight_change_after_a_warm_boot_poisons_the_next_read() {
     let pkg = crate::Package::open(&path).unwrap();
     pkg.admit_payload2(&key, AdmissionOptions::fast_with_receipts(&receipts))
         .unwrap();
+    let p2 = pkg.payload2_shared().unwrap();
+    // The cold verifier publishes its verdict after writing the receipt.
     assert_eq!(
-        pkg.payload2_shared()
-            .unwrap()
-            .wait_for_verification(Duration::from_secs(20)),
+        *p2.verification_ready
+            .wait_while(p2.verification.lock().unwrap(), |status| {
+                matches!(status, VerificationStatus::Deferred)
+            })
+            .unwrap(),
         VerificationStatus::Verified
     );
     drop(pkg);
@@ -655,6 +892,7 @@ fn warm_and_sealed_receipt_packed_resource_reads_skip_whole_payload_rehash_and_k
     let receipts = dir.join("receipts.json");
     let key = signing_key().verifying_key().to_bytes();
 
+    // Seal once, then open fresh under the sealed receipt (`VerificationStatus::Cached`).
     {
         let pkg = crate::Package::open(&path).unwrap();
         pkg.seal_payload2(&key, &receipts).unwrap();
@@ -730,6 +968,8 @@ fn warm_and_sealed_receipt_packed_resource_reads_skip_whole_payload_rehash_and_k
         "unexpected error: {err}"
     );
 
+    // 3. Explicit `authenticate` / paranoid audit on the same package ignores
+    //    the cached receipt and hashes every stored payload descriptor.
     let paranoid = pkg
         .admit_payload2(&key, AdmissionOptions::paranoid())
         .unwrap();
@@ -743,6 +983,8 @@ fn warm_and_sealed_receipt_packed_resource_reads_skip_whole_payload_rehash_and_k
     );
     drop(pkg);
 
+    // 4. Post-admission modification of the packed payload on disk must still
+    //    poison and refuse the next warm-receipt resource read.
     let mut pkg_tamper = crate::Package::open(&path).unwrap();
     let warm = pkg_tamper
         .admit_payload2(&key, AdmissionOptions::fast_with_receipts(&receipts))
@@ -761,5 +1003,53 @@ fn warm_and_sealed_receipt_packed_resource_reads_skip_whole_payload_rehash_and_k
     );
     assert!(p2_tamper.is_poisoned());
     assert!(!p2_tamper.trusts_receipt_whole_payload());
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn parallel_resource_batch_decodes_parity_and_poisons_on_post_admission_tamper() {
+    let built = fixture(&Opts {
+        shared_module_spans: 8,
+        ..Opts::good()
+    });
+    let (dir, path) = write(&built.bytes);
+    let key = signing_key().verifying_key().to_bytes();
+
+    let mut pkg = crate::Package::open(&path).unwrap();
+    pkg.verify_serving(&key).unwrap();
+    let p2 = pkg.payload2_shared().unwrap();
+    let dir0 = p2.directory_for_rank(0).unwrap();
+    let spans: Vec<(u64, u64)> = dir0
+        .modules
+        .iter()
+        .map(|m| {
+            let f = dir0.file(&m.cubin).unwrap();
+            (f.offset, f.size)
+        })
+        .collect();
+    assert!(spans.len() >= 8);
+
+    // 1. Parallel batch matches single-resource read byte-for-byte.
+    let batch = p2
+        .try_read_resources_parallel_with_max_workers(&spans, 4)
+        .unwrap();
+    assert_eq!(batch.len(), spans.len());
+    for (i, (&(off, len), item)) in spans.iter().zip(batch).enumerate() {
+        let got = item.unwrap().expect("resource span");
+        let want = p2.read_resource(off, len).unwrap();
+        assert_eq!(got, want, "resource {i} parity mismatch");
+    }
+
+    // 2. Post-admission file tampering is caught by the deduplicated batch stamp
+    //    check and poisons the Payload2 before worker dispatch.
+    flip_tensor_byte(&path, "payloads.1", built.module_frames[0].0 as u64);
+    let err = p2
+        .try_read_resources_parallel_with_max_workers(&spans, 4)
+        .expect_err("tampered file must fail parallel resource batch");
+    assert!(
+        matches!(err, Error::Admission(_)) && err.to_string().contains("changed after admission"),
+        "unexpected error: {err}"
+    );
+    assert!(p2.is_poisoned());
     std::fs::remove_dir_all(dir).ok();
 }

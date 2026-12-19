@@ -7,13 +7,37 @@
 //! the two descending cumulative curves until new evidence invalidates them.
 
 use super::{Pair, Pricing, D};
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 
 /// Cap on queued incremental ring updates before falling back to a single
 /// rebuild on next query. Strictly below `HISTORY` (256), so a pair cannot be
 /// both added and evicted before `apply_curve_delta` consumes its delta, and
 /// unqueried tables keep bounded memory.
 const MAX_INCREMENTAL_OPS: usize = 64;
+
+/// Store the key used by `f64::total_cmp` once, rather than reconstructing it
+/// on every comparison in both sorts and the incremental history merge. The
+/// sign-dependent flip is its own inverse (it leaves the sign bit alone).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Mass(i64);
+
+impl Mass {
+    fn flip(bits: i64) -> i64 {
+        bits ^ ((bits >> 63) as u64 >> 1) as i64
+    }
+
+    fn new(value: f64) -> Self {
+        Self(Self::flip(value.to_bits() as i64))
+    }
+
+    fn value(self) -> f64 {
+        f64::from_bits(Self::flip(self.0) as u64)
+    }
+
+    fn from_sample(value: f32) -> Self {
+        Self::new(f64::from(value))
+    }
+}
 
 /// One depth's descending cumulative mass curves.
 ///
@@ -26,16 +50,16 @@ pub(super) struct Table {
     pub(super) ready: bool,
     initialized: bool,
     samples: usize,
-    actual_sorted: Vec<f64>,
-    host_sorted: Vec<f64>,
+    actual_sorted: Vec<Mass>,
+    host_sorted: Vec<Mass>,
     actual_prefix: Vec<f64>,
     host_prefix: Vec<f64>,
     pending_ops: usize,
-    add_actual: Vec<f64>,
-    del_actual: Vec<f64>,
-    add_host: Vec<f64>,
-    del_host: Vec<f64>,
-    merge_scratch: Vec<f64>,
+    add_actual: Vec<Mass>,
+    del_actual: Vec<Mass>,
+    add_host: Vec<Mass>,
+    del_host: Vec<Mass>,
+    merge_scratch: Vec<Mass>,
 }
 
 impl Table {
@@ -60,11 +84,11 @@ impl Table {
         }
         self.ready = false;
         self.pending_ops += 1;
-        self.add_actual.push(added.0);
-        self.add_host.push(added.1);
+        self.add_actual.push(Mass::new(added.0));
+        self.add_host.push(Mass::new(added.1));
         if let Some((ev_actual, ev_host)) = evicted {
-            self.del_actual.push(ev_actual);
-            self.del_host.push(ev_host);
+            self.del_actual.push(Mass::new(ev_actual));
+            self.del_host.push(Mass::new(ev_host));
         }
     }
 
@@ -88,14 +112,15 @@ impl Table {
         self.pending_ops += 1;
         if let Some((add_actual, add_host)) = added {
             self.add_actual
-                .extend(add_actual.iter().copied().map(f64::from));
+                .extend(add_actual.iter().copied().map(Mass::from_sample));
             self.add_host
-                .extend(add_host.iter().copied().map(f64::from));
+                .extend(add_host.iter().copied().map(Mass::from_sample));
         }
         if let Some((ev_actual, ev_host)) = evicted {
             self.del_actual
-                .extend(ev_actual.iter().copied().map(f64::from));
-            self.del_host.extend(ev_host.iter().copied().map(f64::from));
+                .extend(ev_actual.iter().copied().map(Mass::from_sample));
+            self.del_host
+                .extend(ev_host.iter().copied().map(Mass::from_sample));
         }
     }
 
@@ -148,15 +173,15 @@ impl Table {
             self.actual_sorted.reserve(one.len());
             self.host_sorted.reserve(one.len());
             for &(actual, host) in one {
-                self.actual_sorted.push(f64::from(actual));
-                self.host_sorted.push(f64::from(host));
+                self.actual_sorted.push(Mass::from_sample(actual));
+                self.host_sorted.push(Mass::from_sample(host));
             }
         } else {
             for pair in deep.iter().filter(|pair| pair.depth >= depth) {
                 self.actual_sorted
-                    .extend(pair.actual[..depth].iter().copied().map(f64::from));
+                    .extend(pair.actual[..depth].iter().copied().map(Mass::from_sample));
                 self.host_sorted
-                    .extend(pair.host[..depth].iter().copied().map(f64::from));
+                    .extend(pair.host[..depth].iter().copied().map(Mass::from_sample));
             }
         }
         self.samples = self.actual_sorted.len() / depth;
@@ -193,14 +218,14 @@ impl Table {
 }
 
 /// Sort one flat population descending and build its zero-anchored prefix sums.
-fn sort_and_prefix(sorted: &mut [f64], prefix: &mut Vec<f64>) {
-    sorted.sort_unstable_by(|left, right| right.total_cmp(left));
+fn sort_and_prefix(sorted: &mut [Mass], prefix: &mut Vec<f64>) {
+    sorted.sort_unstable_by_key(|&mass| Reverse(mass));
     prefix.clear();
     prefix.reserve(sorted.len() + 1);
     prefix.push(0.0);
     let mut running = 0.0;
     for &value in sorted.iter() {
-        running += value;
+        running += value.value();
         prefix.push(running);
     }
 }
@@ -208,111 +233,77 @@ fn sort_and_prefix(sorted: &mut [f64], prefix: &mut Vec<f64>) {
 /// Merge `add` and `del` into descending `sorted` and refresh `prefix` from the
 /// earliest touched index onward in exact left-to-right IEEE-754 order.
 fn apply_curve_delta(
-    sorted: &mut Vec<f64>,
+    sorted: &mut Vec<Mass>,
     prefix: &mut Vec<f64>,
-    add: &mut Vec<f64>,
-    del: &mut Vec<f64>,
-    scratch: &mut Vec<f64>,
+    add: &mut Vec<Mass>,
+    del: &mut Vec<Mass>,
+    scratch: &mut Vec<Mass>,
 ) -> bool {
     if add.is_empty() && del.is_empty() {
         return true;
     }
-    add.sort_unstable_by(|left, right| right.total_cmp(left));
-    del.sort_unstable_by(|left, right| right.total_cmp(left));
+    add.sort_unstable_by_key(|&mass| Reverse(mass));
+    del.sort_unstable_by_key(|&mass| Reverse(mass));
 
-    // Cancel identical bit patterns between added and deleted entries so
-    // repeated values (e.g. clamped 1.0s) shrink the touched suffix.
-    let (mut aw, mut dw, mut ai, mut di) = (0usize, 0usize, 0usize, 0usize);
-    while ai < add.len() && di < del.len() {
-        match del[di].total_cmp(&add[ai]) {
-            Ordering::Equal => {
-                ai += 1;
-                di += 1;
-            }
-            Ordering::Less => {
-                add[aw] = add[ai];
-                aw += 1;
-                ai += 1;
-            }
-            Ordering::Greater => {
-                del[dw] = del[di];
-                dw += 1;
-                di += 1;
-            }
-        }
-    }
-    while ai < add.len() {
-        add[aw] = add[ai];
-        aw += 1;
-        ai += 1;
-    }
-    while di < del.len() {
-        del[dw] = del[di];
-        dw += 1;
-        di += 1;
-    }
-    add.truncate(aw);
-    del.truncate(dw);
-    if add.is_empty() && del.is_empty() {
+    // Leading cancellations leave the prefix sums above the first real
+    // change intact. Cancel later equal keys as we merge, without a
+    // separate pass that compacts both ordered queues.
+    let common = add
+        .iter()
+        .zip(del.iter())
+        .take_while(|(a, d)| a == d)
+        .count();
+    let (adds, dels) = (&add[common..], &del[common..]);
+    let Some(&max_changed) = adds.first().max(dels.first()) else {
+        add.clear();
+        del.clear();
         return true;
-    }
-
-    let max_changed = match (add.first().copied(), del.first().copied()) {
-        (Some(a), Some(d)) => {
-            if a.total_cmp(&d).is_ge() {
-                a
-            } else {
-                d
-            }
-        }
-        (Some(a), None) => a,
-        (None, Some(d)) => d,
-        (None, None) => return true,
     };
-    let lo = sorted.partition_point(|x| x.total_cmp(&max_changed).is_gt());
+    let lo = sorted.partition_point(|x| *x > max_changed);
 
     scratch.clear();
+    scratch.extend_from_slice(&sorted[..lo]);
     let mut si = lo;
     let mut ai = 0usize;
     let mut di = 0usize;
-    while ai < add.len() || di < del.len() {
-        if di < del.len() && si < sorted.len() && sorted[si].to_bits() == del[di].to_bits() {
+    loop {
+        let (change, deleting) = match (adds.get(ai), dels.get(di)) {
+            (Some(a), Some(d)) if a == d => {
+                ai += 1;
+                di += 1;
+                continue;
+            }
+            (Some(a), Some(d)) if a > d => (*a, false),
+            (_, Some(d)) => (*d, true),
+            (Some(a), None) => (*a, false),
+            (None, None) => break,
+        };
+        let start = si;
+        while si < sorted.len() && sorted[si] > change {
+            si += 1;
+        }
+        scratch.extend_from_slice(&sorted[start..si]);
+        if deleting {
+            if si == sorted.len() || sorted[si] != change {
+                return false;
+            }
             si += 1;
             di += 1;
-        } else if ai < add.len() && (si >= sorted.len() || add[ai].total_cmp(&sorted[si]).is_gt()) {
-            scratch.push(add[ai]);
-            ai += 1;
-        } else if si < sorted.len() {
-            scratch.push(sorted[si]);
-            si += 1;
         } else {
-            return false;
+            scratch.push(change);
+            ai += 1;
         }
     }
 
-    let old_span = si - lo;
-    let new_span = scratch.len();
-    if new_span == old_span {
-        sorted[lo..si].copy_from_slice(scratch);
-    } else if new_span < old_span {
-        let tail_len = sorted.len() - si;
-        sorted[lo..lo + new_span].copy_from_slice(scratch);
-        sorted.copy_within(si..si + tail_len, lo + new_span);
-        sorted.truncate(lo + new_span + tail_len);
-    } else {
-        let grow = new_span - old_span;
-        let old_len = sorted.len();
-        sorted.resize(old_len + grow, 0.0);
-        sorted.copy_within(si..old_len, si + grow);
-        sorted[lo..lo + new_span].copy_from_slice(scratch);
-    }
+    scratch.extend_from_slice(&sorted[si..]);
+    std::mem::swap(sorted, scratch);
     add.clear();
     del.clear();
 
     prefix.resize(sorted.len() + 1, 0.0);
     let mut running = prefix[lo];
     for (dst, &val) in prefix[lo + 1..].iter_mut().zip(&sorted[lo..]) {
-        running += val;
+        running += val.value();
         *dst = running;
     }
     true
@@ -349,5 +340,74 @@ impl Pricing {
             }
         }
         1.0
+    }
+}
+
+#[cfg(test)]
+mod mass_tests {
+    use super::Mass;
+
+    #[test]
+    fn ordered_mass_preserves_total_order_and_exact_value_bits() {
+        let values = [
+            f64::from_bits(0xfff8_0000_0000_0001),
+            f64::NEG_INFINITY,
+            -1.0,
+            -0.0,
+            0.0,
+            f64::from_bits(1),
+            1.0,
+            f64::INFINITY,
+            f64::from_bits(0x7ff0_0000_0000_0001),
+            f64::NAN,
+        ];
+        for &left in &values {
+            assert_eq!(Mass::new(left).value().to_bits(), left.to_bits());
+            for &right in &values {
+                assert_eq!(
+                    Mass::new(left).cmp(&Mass::new(right)),
+                    left.total_cmp(&right)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merged_changes_cancel_duplicates_without_losing_retained_runs() {
+        let masses = |values: &[f64]| values.iter().copied().map(Mass::new).collect::<Vec<_>>();
+        let mut sorted = masses(&[1., 0.9, 0.8, 0.7, 0.6, 0.6, 0.5, 0.4, 0.3, 0., -0.]);
+        let mut prefix = Vec::new();
+        super::sort_and_prefix(&mut sorted, &mut prefix);
+        let mut add = masses(&[0.7, 0.3, 0.6, 0.45, 0.7, 0.9, 0.3, 0.2, 0.]);
+        let mut del = masses(&[0.9, 0.8, 0.7, 0.6, 0.6, 0.3, 0., -0.]);
+        let mut scratch = Vec::new();
+        assert!(super::apply_curve_delta(
+            &mut sorted,
+            &mut prefix,
+            &mut add,
+            &mut del,
+            &mut scratch
+        ));
+        let mut expected = masses(&[1., 0.9, 0.7, 0.7, 0.6, 0.5, 0.45, 0.4, 0.3, 0.3, 0.2, 0.]);
+        let mut sums = Vec::new();
+        super::sort_and_prefix(&mut expected, &mut sums);
+        assert_eq!(sorted, expected);
+        assert!(prefix
+            .iter()
+            .map(|p| p.to_bits())
+            .eq(sums.iter().map(|p| p.to_bits())));
+
+        // The absent deletion below the leading pair must still request a
+        // cold rebuild; do not install a partially merged population.
+        add.push(Mass::new(0.9));
+        del.extend(masses(&[0.9, -0.]));
+        assert!(!super::apply_curve_delta(
+            &mut sorted,
+            &mut prefix,
+            &mut add,
+            &mut del,
+            &mut scratch
+        ));
+        assert_eq!(sorted, expected);
     }
 }

@@ -1,6 +1,6 @@
 //! Token-exact conformance against `deepseek-ai/deepseek-recipe`.
 //!
-//! The fixtures in `fixtures/deepseek/recipe/` are frozen output of the recipe
+//! The fixtures in `fixtures/deepseek-recipe/` are frozen output of the recipe
 //! encoder and stream processor at commit
 //! `935817c66f5d6e64838f419692545f06787e485f` (MIT). This test runs in the
 //! normal suite without the recipe crates installed.
@@ -21,7 +21,7 @@ use ember_core::tool_parser::{NativeEvent, NativeParser, NativeToolFormat, Parse
 
 pub(crate) fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/deepseek/recipe")
+        .join("../../fixtures/deepseek-recipe")
         .join(name)
 }
 
@@ -48,7 +48,7 @@ pub(crate) fn tokenizer() -> ember_core::Tokenizer {
 }
 
 pub(crate) fn dsml_frontend() -> crate::chat_frontend::ChatFrontend {
-    let encoder = include_str!("../../../fixtures/deepseek/encoder/deepseek_encoder.json");
+    let encoder = include_str!("../../../fixtures/deepseek-encoder/deepseek_encoder.json");
     let front = crate::chat_frontend::ChatFrontend::select(
         None,
         "<｜Assistant｜>",
@@ -197,17 +197,7 @@ const KNOWN_FEATURE_GAPS: &[(&str, &str)] = &[
          converter opens a required call block",
     ),
     (
-        "reasoning_effort_medium",
-        "helios's DSV41 encoder accepts only low/high/xhigh/max or an integer 1..=100; the \
-         recipe corpus was generated with the older converter's aliases",
-    ),
-    (
         "reasoning_effort_ultra",
-        "helios's DSV41 encoder accepts only low/high/xhigh/max or an integer 1..=100; the \
-         recipe corpus was generated with the older converter's aliases",
-    ),
-    (
-        "reasoning_effort_none",
         "helios's DSV41 encoder accepts only low/high/xhigh/max or an integer 1..=100; the \
          recipe corpus was generated with the older converter's aliases",
     ),
@@ -575,6 +565,12 @@ fn streaming_events_match_the_recipe_fixture() {
     assert!(checked >= 4 * 18, "only {checked} stream checks");
 }
 
+/// Indented text tokenizes as the publisher's `tokenizer.json` does: a space
+/// run before a word leaves its last space to the word, digits and CJK are
+/// split before the word pattern runs. The ids are HuggingFace `tokenizers`
+/// 0.23.3 on deepseek-recipe `6d09e9be` `static/tokenizers/v41/tokenizer.json`.
+/// Ember encoded `"  log"` as `ĠĠ log` instead of `Ġ Ġlog`, 33 tokens more
+/// than the publisher on a first agent turn (#998 c47852).
 #[test]
 fn indented_text_tokenizes_as_the_publisher_does() {
     let ids = tokenizer()

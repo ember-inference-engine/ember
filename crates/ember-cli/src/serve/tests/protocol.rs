@@ -1,3 +1,4 @@
+//! The `protocol` serve tests; moved out of `serve.rs` unchanged (wave 3).
 use super::*;
 #[rustfmt::skip]
 mod formats;
@@ -40,16 +41,16 @@ pub(crate) const OLLAMA_CREATED_AT: &str = "2026-10-28T12:34:56.123456789Z";
 pub(crate) fn fixture_json(path: &str) -> serde_json::Value {
     let text = match path {
         "responses/ollama.generate.json" => {
-            include_str!("../../../../../fixtures/api/responses/ollama.generate.json")
+            include_str!("../../../../../fixtures/api-compat/responses/ollama.generate.json")
         }
         "responses/ollama.chat.json" => {
-            include_str!("../../../../../fixtures/api/responses/ollama.chat.json")
+            include_str!("../../../../../fixtures/api-compat/responses/ollama.chat.json")
         }
         "streams/ollama.generate.ndjson" => {
-            include_str!("../../../../../fixtures/api/streams/ollama.generate.ndjson")
+            include_str!("../../../../../fixtures/api-compat/streams/ollama.generate.ndjson")
         }
         "streams/ollama.chat.ndjson" => {
-            include_str!("../../../../../fixtures/api/streams/ollama.chat.ndjson")
+            include_str!("../../../../../fixtures/api-compat/streams/ollama.chat.ndjson")
         }
         other => panic!("unknown fixture {other}"),
     };
@@ -59,10 +60,10 @@ pub(crate) fn fixture_json(path: &str) -> serde_json::Value {
 pub(crate) fn fixture_ndjson(path: &str) -> Vec<serde_json::Value> {
     let text = match path {
         "streams/ollama.generate.ndjson" => {
-            include_str!("../../../../../fixtures/api/streams/ollama.generate.ndjson")
+            include_str!("../../../../../fixtures/api-compat/streams/ollama.generate.ndjson")
         }
         "streams/ollama.chat.ndjson" => {
-            include_str!("../../../../../fixtures/api/streams/ollama.chat.ndjson")
+            include_str!("../../../../../fixtures/api-compat/streams/ollama.chat.ndjson")
         }
         other => panic!("unknown fixture {other}"),
     };
@@ -230,9 +231,9 @@ pub(crate) fn publish_batch_responses(
         },
         stream: None,
     };
-    live.req = serde_json::json!({"stream": true});
+    live.req = serde_json::json!({"stream": true}).into();
     live.reasoning_expected = reasoning_expected;
-    live.ids = ids.to_vec();
+    live.ids = ids.to_vec().into();
     let mut at = 0usize;
     for &end in steps {
         live.out.extend_from_slice(&ids[at..end]);
@@ -279,9 +280,10 @@ pub(crate) fn deferred_pair() -> (NetConn, TcpStream) {
 pub(crate) fn test_live(conn: NetConn) -> Live {
     Live {
         sink: LaneSink::new(conn).at_slot(0),
-        req: serde_json::json!({}),
+        lane_uid: crate::dual_mode::live::next_live_lane_uid(),
+        req: serde_json::json!({}).into(),
         reply: LaneReply::Chat,
-        ids: vec![1],
+        ids: vec![1].into(),
         budget: 1,
         eos: EosPolicy::default(),
         holdback: TokenHoldback::default(),
@@ -296,6 +298,7 @@ pub(crate) fn test_live(conn: NetConn) -> Live {
         tool: false,
         native: None,
         reasoning_expected: false,
+        cache_salt: None,
         logprob_answer_started: true,
         streaming: true,
         sent: 0,
@@ -303,7 +306,16 @@ pub(crate) fn test_live(conn: NetConn) -> Live {
         gone: false,
         cache_boundary: 0,
         session_boundary: 0,
+        own_session_boundary: 0,
+        replay_anchor: 0,
+        structural_shared_boundary: 0,
+        dual_checkpoint: None,
+        probed_trailing_anchor: None,
+        suppressed_trailing_anchor: None,
         exact_end_ok: false,
+        cold_reply_head: false,
+        cold_shared_head: false,
+        shared_head_pioneer: None,
         resume: crate::contract_stage::Resume {
             prefix_len: 0,
             prefix_slot: 0,
@@ -317,6 +329,9 @@ pub(crate) fn test_live(conn: NetConn) -> Live {
         pages: Vec::new(),
         pool_lease: None,
         prefix_tag: 0,
+        published_prefix_pages: 0,
+        early_prefix_attempted: false,
+        early_prefix_slot: None,
         slot: 0,
         state_slot: 1,
         pending: -1,
@@ -331,6 +346,7 @@ pub(crate) fn test_live(conn: NetConn) -> Live {
         reasoning_sent: 0,
         stream_keepalive: std::time::Duration::ZERO,
         include_usage: false,
+        include_timings: false,
         continuous_usage_stats: false,
         stream_usage_sent: 0,
         mtp: None,
@@ -342,12 +358,19 @@ pub(crate) fn test_live(conn: NetConn) -> Live {
         prefill_cohort: 1,
         failure: None,
         completion: None,
+        chat_group: None,
         generated: 0,
         prefill: None,
         per_request: RequestTiming::default(),
         active: None,
         lanes_at_admission: 0,
         session: None,
+        images: Vec::new(),
+        media: crate::modality::MediaSpans::default(),
+        had_images: false,
+        vision_feature_lease: None,
+        sharded_kv_active: false,
+        failure_bundle: None,
     }
 }
 
@@ -386,6 +409,7 @@ pub(crate) fn mtp_test_sidecar() -> crate::mtp_serve::ServingLane {
 }
 
 pub(crate) fn dsv41_package_sampling() -> ember_core::manifest::Sampling {
+    // `ignition/recipes/deepseek41/recipe.py:55-56`, commit `18b16e17`.
     ember_core::manifest::Sampling {
         temperature: 1.0,
         top_p: 1.0,
@@ -433,7 +457,7 @@ pub(crate) fn test_defaults() -> Defaults {
 
 pub(crate) fn chat_input_of(sampling: ember_core::stage::Sampling, budget: i64) -> ChatInput {
     ChatInput {
-        ids: vec![1],
+        ids: vec![1].into(),
         budget,
         eos: EosPolicy::default(),
         token_stops: Vec::new(),
@@ -444,6 +468,9 @@ pub(crate) fn chat_input_of(sampling: ember_core::stage::Sampling, budget: i64) 
         native: None,
         reasoning_expected: false,
         session_boundary: 0,
+        own_session_boundary: 0,
+        replay_anchor: 0,
+        structural_shared_boundary: 0,
         exact_end_ok: false,
         shared_head: false,
         images: Vec::new(),
@@ -451,8 +478,11 @@ pub(crate) fn chat_input_of(sampling: ember_core::stage::Sampling, budget: i64) 
         media: crate::modality::MediaSpans::default(),
         streaming: false,
         include_usage: false,
+        include_timings: false,
         continuous_usage_stats: false,
         test: TestControls::default(),
+        cache_salt: None,
+        n: 1,
     }
 }
 
@@ -464,7 +494,7 @@ pub(crate) fn wave_candidates(count: usize) -> Vec<WaveCandidate> {
                 stamp: RequestStamp::now(),
                 session: None,
                 conn,
-                req: serde_json::json!({}),
+                req: serde_json::json!({}).into(),
                 reply: LaneReply::Chat,
                 input: chat_input_of(ember_core::stage::Sampling::default(), 1),
                 ownership: PrefixOwnership::Batch {
@@ -479,18 +509,11 @@ pub(crate) fn wave_candidates(count: usize) -> Vec<WaveCandidate> {
         .collect()
 }
 
-const NATIVE_TEST_TEMPLATE: &str = "\
-{% for message in messages %}<|im_start|>{{ message.role }}\n\
-{{ message.content }}\n\
-<|im_end|>\n\
-{% endfor %}{% if tools %}<tools>{% for tool in tools %}\
-{{ tool.function.name }} {{ tool|tojson }}\n\
-{% endfor %}</tools>{% endif %}\
-<function=example_function_name><|im_start|>assistant\n";
-
 pub(crate) fn native_qwen_frontend() -> crate::chat_frontend::ChatFrontend {
     crate::chat_frontend::ChatFrontend::select(
-        Some(NATIVE_TEST_TEMPLATE),
+        Some(include_str!(
+            "../../../../ember-core/tests/chat_templates/qwen38.jinja"
+        )),
         "<|im_start|>assistant\n",
         None,
     )
@@ -498,7 +521,9 @@ pub(crate) fn native_qwen_frontend() -> crate::chat_frontend::ChatFrontend {
 
 pub(crate) fn native_glm_frontend() -> crate::chat_frontend::ChatFrontend {
     crate::chat_frontend::ChatFrontend::select(
-        Some("[gMASK]<sop>{% for message in messages %}{% if message.role == 'tool' %}<|observation|>{% else %}<|{{ message.role }}|>{% endif %}{{ message.content }}{% for wrapper in message.tool_calls|default([]) %}{% set call = wrapper.function|default(wrapper) %}<tool_call>{{ call.name }}{% for key, value in call.arguments|items %}<arg_key>{{ key }}</arg_key><arg_value>{{ value }}</arg_value>{% endfor %}</tool_call>{% endfor %}{% endfor %}<|assistant|>"),
+        Some(include_str!(
+            "../../../../ember-core/tests/chat_templates/glm53.jinja"
+        )),
         "<|assistant|>",
         None,
     )

@@ -45,6 +45,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// The catalog the fuzzer prices against. The checked-in gb202 manifest
+/// predates the ML8 packed catalogue, so the replay installs the graph names
+/// the mask cells run, on the fixture's bindings.
 const FUZZ_GRAPHS: [&str; 9] = [
     "speculative8x1",
     "speculative16x1",
@@ -64,6 +67,8 @@ const LANE_DRAWS: [usize; 11] = [2, 3, 4, 5, 8, 12, 15, 16, 17, 24, 32];
 /// A hard cap so a join cannot walk past the widest batch.
 const MAX_LANES: usize = 32;
 
+/// A desync is typed at once, so a generous deadline costs nothing on the
+/// agreeing path; the ticket fixes it at five seconds.
 const GATE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// SplitMix64: a seed is reproducible from this state alone.
@@ -184,6 +189,8 @@ fn fresh_lane(rng: &mut Rng, next_slot: &mut i64, join_at: usize) -> LaneSpec {
     }
 }
 
+/// The catalog the replay prices: the fixture's bindings under the ML8 graph
+/// names. Built once per run; every rank clones it.
 fn fuzz_catalog() -> crate::mtp_serve::SpeculativeCatalog {
     let mut catalog = mtp_seam_catalog();
     let template = catalog.graphs[0].clone();
@@ -247,7 +254,7 @@ fn fuzz_lane(conn: &RankConn, spec: &LaneSpec) -> Live {
     let mut live = test_live(conn.lane());
     live.sink.set_slot(spec.slot);
     live.slot = spec.slot;
-    live.ids = vec![1; spec.prompt];
+    live.ids = vec![1; spec.prompt].into();
     live.budget = spec.budget as u32;
     live.out = host.lane.text.clone();
     live.pending = host.lane.pending.map(i64::from).unwrap_or(-1);
@@ -262,6 +269,8 @@ fn fuzz_lane(conn: &RankConn, spec: &LaneSpec) -> Live {
     live
 }
 
+/// The four-rank serving fixture. The checked-in gb202 manifest names the dense
+/// decode ladder; the fuzz catalogue names the speculative shapes.
 fn fuzz_serving(
     rank: usize,
     world: &Arc<crate::rank_group::RankWorld>,
@@ -269,6 +278,7 @@ fn fuzz_serving(
     round_costs: &crate::mtp_serve::RoundCosts,
     dense_costs: &crate::mtp_serve::DenseFallbackPolicy,
 ) -> Serving {
+    let manifest = include_bytes!("../../../../../fixtures/gb202-manifest.bin");
     let mut serving = replay_serving(false, &[], false);
     serving.mtp = true;
     serving.mtp_catalog = Some(catalog.clone());
@@ -283,7 +293,10 @@ fn fuzz_serving(
     serving.generation = 11;
     serving.world = true;
     serving.test_world = Some(Arc::clone(world));
-    set_dense_test_widths(&mut serving);
+    serving.contracts.model = ember_core::Metadata::parse(manifest, u64::MAX)
+        .expect("the gb202 manifest")
+        .model_contract()
+        .expect("a model contract");
     serving
 }
 

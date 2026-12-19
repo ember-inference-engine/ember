@@ -71,7 +71,7 @@ use super::*;
                 &usage,
             ),
         ];
-        let expected = include_str!("../../../../../fixtures/api/streams/completions.sse");
+        let expected = include_str!("../../../../../fixtures/api-compat/streams/completions.sse");
         let built: Vec<(Option<String>, Value)> =
             frames.into_iter().map(|data| (None, data)).collect();
         assert_eq!(fixture_frames(expected), built);
@@ -159,7 +159,7 @@ use super::*;
                 &usage,
             ),
         ];
-        let expected = include_str!("../../../../../fixtures/api/streams/completions.multi.sse");
+        let expected = include_str!("../../../../../fixtures/api-compat/streams/completions.multi.sse");
         let built: Vec<(Option<String>, Value)> =
             frames.into_iter().map(|data| (None, data)).collect();
         assert_eq!(fixture_frames(expected), built);
@@ -172,7 +172,7 @@ use super::*;
         let mut frames = stream.start();
         frames.extend(stream.delta("Hello"));
         frames.extend(stream.finish("end_turn", None, &messages_usage(8, 1, 0)));
-        let expected = include_str!("../../../../../fixtures/api/streams/messages.sse");
+        let expected = include_str!("../../../../../fixtures/api-compat/streams/messages.sse");
         assert_eq!(builder_frames(frames), fixture_frames(expected));
         assert!(!expected.contains("[DONE]"));
     }
@@ -195,7 +195,7 @@ use super::*;
             Some(&responses_usage(3, 1, 0, 0)),
             None,
         ));
-        let expected = include_str!("../../../../../fixtures/api/streams/responses.sse");
+        let expected = include_str!("../../../../../fixtures/api-compat/streams/responses.sse");
         assert_eq!(builder_frames(frames), fixture_frames(expected));
         assert!(!expected.contains("[DONE]"));
     }

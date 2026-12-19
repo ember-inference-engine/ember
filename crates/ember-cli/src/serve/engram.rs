@@ -6,6 +6,14 @@ impl Serving {
         self.engram_mode.full()
     }
 
+    /// Whether a stop-form Engram abort ran without syncing transfer streams,
+    /// meaning queued H2D copies may still read pinned host planes.
+    pub(crate) fn engram_staging_unproven(&self) -> bool {
+        self.engram_delivery
+            .as_ref()
+            .is_some_and(crate::engram_delivery::MailboxDelivery::staging_unproven)
+    }
+
     /// Whether this graph is one of the official runtime's Engram-consuming
     /// kinds (prefill, scored prefill, decode, speculative, mixed).
     pub(crate) fn engram_consumes(&self, graph: &str) -> bool {
@@ -171,17 +179,24 @@ impl Serving {
                 self.launch_with_engram_armed(exec, graph, guard)
             }
             PrearmedEngram::Gathered {
-                graph: armed_graph,
+                graph: _,
                 sequence,
                 pending,
             } => {
+                let tokens = if pending.has_consumed_prefix() {
+                    self.engram_rows_for(graph)?
+                } else {
+                    pending.tokens_capacity()
+                };
                 let guard = {
                     let Some(delivery) = self.engram_delivery.as_mut() else {
                         return Err(anyhow::anyhow!(
                             "an Engram lookahead has no delivery to complete"
                         ));
                     };
-                    match delivery.complete_prefetch(&self.s, &armed_graph, sequence, pending) {
+                    match delivery
+                        .complete_prefetch_for_tokens(&self.s, graph, sequence, tokens, pending)
+                    {
                         Ok(generation) => delivery.guard(generation),
                         Err(error) => {
                             delivery.abort();
@@ -192,6 +207,139 @@ impl Serving {
                 self.launch_with_engram_armed(exec, graph, guard)
             }
         }
+    }
+
+    /// Launch a graph using a strict contiguous prefix slice (`slice_tokens`)
+    /// from an already-gathered non-CP [`crate::engram_delivery::PendingPrefetch`],
+    /// advancing `pending`'s consumed offset without releasing its prefetch slot.
+    ///
+    /// The caller MUST keep `pending` alive until after the returned
+    /// [`crate::engram_delivery::EngramTicketGuard`] finishes or aborts.
+    pub(crate) fn launch_with_engram_prefix_prearmed(
+        &mut self,
+        exec: u64,
+        graph: &str,
+        sequence: i64,
+        tokens: usize,
+        pending: &mut crate::engram_delivery::PendingPrefetch,
+        slice_tokens: usize,
+    ) -> Result<Option<crate::engram_delivery::EngramTicketGuard>> {
+        let guard = {
+            let Some(delivery) = self.engram_delivery.as_mut() else {
+                return Err(anyhow::anyhow!(
+                    "an Engram prefix sub-slice has no delivery to complete"
+                ));
+            };
+            match delivery.complete_prefetch_prefix_slice(
+                &self.s,
+                graph,
+                sequence,
+                tokens,
+                pending,
+                slice_tokens,
+            ) {
+                Ok(generation) => delivery.guard(generation),
+                Err(error) => {
+                    delivery.abort();
+                    return Err(error);
+                }
+            }
+        };
+        self.launch_with_engram_armed(exec, graph, guard)
+    }
+
+    /// Launch a multi-lane packed prefill graph whose Engram frame was
+    /// prefetched as one cohort on the host while the previous launch ran.
+    pub(crate) fn launch_with_engram_packed_prearmed(
+        &mut self,
+        exec: u64,
+        graph: &str,
+        sequence: i64,
+        tokens: usize,
+        pending: crate::engram_delivery::PendingPrefetch,
+    ) -> Result<Option<crate::engram_delivery::EngramTicketGuard>> {
+        let guard = {
+            let Some(delivery) = self.engram_delivery.as_mut() else {
+                return Err(anyhow::anyhow!(
+                    "a packed Engram lookahead has no delivery to complete"
+                ));
+            };
+            match delivery.complete_prefetch_for_tokens(&self.s, graph, sequence, tokens, pending) {
+                Ok(generation) => delivery.guard(generation),
+                Err(error) => {
+                    delivery.abort();
+                    return Err(error);
+                }
+            }
+        };
+        self.launch_with_engram_armed(exec, graph, guard)
+    }
+
+    /// Launch a multi-lane packed prefill graph by stitching already-gathered
+    /// per-lane admission prefetches into one Engram upload.
+    pub(crate) fn launch_with_engram_prearmed_concat(
+        &mut self,
+        exec: u64,
+        graph: &str,
+        sequence: i64,
+        tokens: usize,
+        pendings: Vec<crate::engram_delivery::PendingPrefetch>,
+    ) -> Result<Option<crate::engram_delivery::EngramTicketGuard>> {
+        let guard = {
+            let Some(delivery) = self.engram_delivery.as_mut() else {
+                return Err(anyhow::anyhow!(
+                    "a concatenated Engram lookahead has no delivery to complete"
+                ));
+            };
+            match delivery.complete_prefetch_concat(&self.s, graph, sequence, tokens, pendings) {
+                Ok(generation) => delivery.guard(generation),
+                Err(error) => {
+                    delivery.abort();
+                    return Err(error);
+                }
+            }
+        };
+        self.launch_with_engram_armed(exec, graph, guard)
+    }
+
+    /// Arm a deferred multi-lane host lookahead for the next predicted packed
+    /// prefill cohort while the current packed cohort executes on the device.
+    pub(crate) fn prefetch_packed_prefill_lookahead(
+        &mut self,
+        graph: &str,
+        key: crate::engram_delivery::PackedLookaheadKey,
+        windows: &[crate::engram_delivery::PackedPromptWindow<'_>],
+    ) -> Result<bool> {
+        if !self.engram_full() || !self.engram_consumes(graph) || windows.is_empty() {
+            return Ok(false);
+        }
+        let tokens = self.engram_rows_for(graph)?;
+        let Some(delivery) = self.engram_delivery.as_mut() else {
+            return Ok(false);
+        };
+        delivery.arm_packed_prefill_lookahead(graph, key, tokens, windows)
+    }
+
+    /// Drop any armed packed-prefill lookahead so its prefetch slot is freed
+    /// once a drained cohort burst finishes.
+    pub(crate) fn clear_packed_engram_lookahead(&mut self) {
+        if let Some(delivery) = self.engram_delivery.as_mut() {
+            delivery.clear_packed_lookahead();
+        }
+    }
+
+    /// Resolve the rank-local Zig-Zag CP Engram shard plan expected for
+    /// `(graph, tokens, live_tokens)`, or `None` when CP shard-only delivery
+    /// does not apply.
+    pub(crate) fn expected_cp_engram_shard(
+        &self,
+        graph: &str,
+        tokens: usize,
+        live_tokens: usize,
+    ) -> Option<crate::engram_delivery::CpShardPlan> {
+        self.engram_delivery
+            .as_ref()
+            .and_then(|delivery| delivery.cp_shard_for_launch(graph, tokens, live_tokens))
     }
 
     /// Record the just-launched graph as the consumer of its Engram frame.
@@ -229,14 +377,14 @@ impl Serving {
     /// critical path; the transfer stream still waits on this graph's consumer
     /// event before it overwrites the one device compact plane.
     ///
-    /// This is the default prefill Engram arm on both prefill
+    /// This is the default prefill Engram arm (`docs/564`) on both prefill
     /// ladders: the dense one and the publisher's MTP one. It leaves every
     /// launch and graph untouched and only fills the same compact planes
     /// earlier. A whole ladder queues the next rung's HtoD behind this graph's
     /// consumer event. A chunk-stepped continuous join (`whole_ladder == false`)
     /// interleaves decode launches, so it gathers into a host lookahead buffer
     /// instead and copies it into a frame at the rung's own launch
-    ///. Ineligible rungs retain the captured mailbox handshake.
+    /// (`docs/492` §7). Ineligible rungs retain the captured mailbox handshake.
     pub(crate) fn prefetch_prefill_lookahead(
         &mut self,
         ids: &[u32],
@@ -287,7 +435,8 @@ impl Serving {
                 });
             }
             crate::engram_delivery::PrefillLookahead::Deferred => {
-                let Some(pending) = delivery.prefetch_prefill_rows_deferred(
+                let Some(pending) = delivery.prefetch_prefill_rows_deferred_for_graph(
+                    graph,
                     tokens,
                     live_tokens,
                     ids,
@@ -339,7 +488,7 @@ impl Serving {
     /// A chunk-stepped continuous join interleaves decode launches before its
     /// first rung, so `whole_ladder == false` selects the deferred arm: the
     /// rows stay in the host lookahead buffer until the rung's own launch
-    ///. The callers are `prefill_begin`,
+    /// (`docs/492` §7). The callers are `prefill_begin`,
     /// `prefill_begin_with_cap` and `mtp_prefill_lane`.
     pub(crate) fn prefetch_first_engram_rung(
         &mut self,
@@ -454,8 +603,7 @@ impl Serving {
         // request may take, so a stuck sampler ends as `length` rather than
         // looping forever.
         let mut decode_launches = 0usize;
-        let trace = std::env::var("EMBER_TRACE_RESUME").is_ok();
-        let skip_staging = std::env::var_os("EMBER_SKIP_STAGING").is_some();
+        let trace = crate::serve_log::trace_resume_enabled();
         // `run_frame_with_engram` writes staging buffers directly; invalidate
         // the grouped-wave shadow so later waves cannot trust stale entries.
         self.wave_resident.invalidate();
@@ -467,12 +615,7 @@ impl Serving {
 
         for (k, name) in names[..launches].iter().enumerate() {
             block_writes.clear();
-            unskipped_into(
-                launch_index.indices(k).iter().map(|&i| &fr.writes[i]),
-                &self.s.dir,
-                skip_staging,
-                &mut block_writes,
-            );
+            block_writes.extend(launch_index.indices(k).iter().map(|&i| &fr.writes[i]));
             let mut max_zero = 0usize;
             for w in &block_writes {
                 if w.data.is_none() {
@@ -779,14 +922,11 @@ impl Serving {
             let sub_bytes = sub.to_le_bytes();
             if !decode_template_built {
                 block_writes.clear();
-                unskipped_into(
+                block_writes.extend(
                     launch_index
                         .indices(fr.launches - 1)
                         .iter()
                         .map(|&i| &fr.writes[i]),
-                    &self.s.dir,
-                    skip_staging,
-                    &mut block_writes,
                 );
                 let mut max_zero = zero_buf.len();
                 decode_template.reserve(block_writes.len());
@@ -1136,10 +1276,7 @@ impl Serving {
             // exists, `frame_for` always builds a `ResumeSpec` (a refused hit
             // resumes at zero), and a resume carries its own generation.
             generation: 1,
-            page_slot: std::env::var("EMBER_PAGE_SLOT")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0),
+            page_slot: 0,
             tokens: ids,
             max_new_tokens: budget.max(1) as u32,
             sampling: sampling.clone(),

@@ -10,15 +10,43 @@
 //! reset only after the serving stream's sync proved the previous round's
 //! copies consumed. A round that cannot prove that reuse takes the pageable
 //! path instead; the wave never refuses to serve over a missing lock.
-use std::collections::{BTreeMap, HashMap};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 use ember_core::frame::Frame;
+use ember_core::stage_contract::SlotMask;
 
 use crate::serve::Serving;
+#[cfg(test)]
+use crate::session::staging_va;
 use crate::session::RoundUploadArena;
 
+pub(crate) mod admission_resident;
 mod direct;
+#[cfg(test)]
+mod direct_resident_tests;
+mod local;
+pub(crate) mod local_resident;
+#[cfg(test)]
+mod page_table_tests;
+#[cfg(test)]
+mod prefill_resident_tests;
+mod resident_cache;
+pub(in crate::serve) mod simd_diff;
+
+pub(crate) use resident_cache::is_resident_eligible;
+
+#[cfg(test)]
+use local_resident::{diff_subrange_appended, diff_subrange_patched};
+use resident_cache::{
+    decode_canonical_live_state_row, fill_live_state_row_bytes, LiveStateTableCache,
+    UniformTableCache,
+};
+
+#[cfg(test)]
+use simd_diff::first_not_byte_scalar;
+use simd_diff::{first_diff_bytes, first_not_byte, is_all_byte, last_diff_bytes, last_not_byte};
 
 /// Where a speculative wave's host staging bytes already live when
 /// [`Serving::wave_frame`] returns to [`Serving::stage_spec_wave`].
@@ -35,264 +63,32 @@ pub(crate) enum PackedSlot {
     Active,
 }
 
-/// Strict fail-closed whitelist of pure host-written, GPU read-only
-/// speculative control buffers eligible for resident device-image elision.
-///
-/// Executor-reserved per-launch words (`submission_sequence`, `frame_index`),
-/// state commands, dual-owner device-written buffers, and any unknown/future
-/// buffer are never whitelisted and are always uploaded verbatim.
-///
-/// Specifically, `query_lengths` is intentionally **excluded**: on ABI-6
-/// packed speculative graphs (`packed-speculative*`), the host stages
-/// `speculative_prefix_limits` while the device kernel
-/// `PreparedCausalPrefixAllocation` writes the admitted lengths directly into
-/// device `query_lengths`. A grouped decode that
-/// transitions width-one -> packed -> width-one without an intervening prefill
-/// therefore observes device-mutated `query_lengths` and must always upload
-/// width-one's `query_lengths` verbatim.
-pub(crate) fn is_resident_eligible(buffer: &str) -> bool {
-    matches!(
-        buffer,
-        "sampling_grammar_mask"
-            | "request_state_rows"
-            | "page_tables"
-            | "draft_page_tables"
-            | "row_slot_ids"
-            | "row_generations"
-            | "live_rows"
-            | "sample_enabled"
-            | "speculative_prefix_limits"
-            | "copy_token_ids"
-            | "copy_token_count"
-            | "copy_expected_consumed"
-            | "copy_generation"
-            | "copy_grammar_mask"
-            | "copy_grammar_mask_count"
-    )
-}
-
 /// Compact shadow of a resident device-memory span.
 ///
-/// Unconstrained `sampling_grammar_mask` and copy
+/// Unconstrained `sampling_grammar_mask` (up to 517,120 B on DSV4.1) and copy
 /// no-proposal rows store only their uniform fill kind and byte length rather
 /// than duplicating half a megabyte of `0xFF` bytes on the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ResidentValue {
     AllOnes(usize),
     AllZeros(usize),
+    /// Inline canonical `request_state_rows` entry (`state_slot + c` for
+    /// `0..live_cols`, zero-padded to `len` bytes, with `state_slot >= 0`),
+    /// avoiding per-slot heap `Vec<u8>` allocations and `memcmp` scans.
+    LiveStateRow {
+        state_slot: i64,
+        live_cols: u32,
+        len: u32,
+    },
+    /// Compact padded `page_tables[slot]` row: `prefix` bytes (active page IDs,
+    /// typically `16..=256 B`) followed by `0xFF` (`-1i32`) padding out to
+    /// `total_len` (`8,192 B` on DSV4.1), avoiding 8 KiB host copies and
+    /// `0xFF`-tail scans on every local-state burst, prefill, and decode step.
+    PaddedOnes {
+        prefix: Vec<u8>,
+        total_len: usize,
+    },
     Bytes(Vec<u8>),
-}
-
-#[inline(always)]
-fn load_le_u64_4(block: &[u8; 32]) -> [u64; 4] {
-    let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17, b18, b19, b20, b21, b22, b23, b24, b25, b26, b27, b28, b29, b30, b31] =
-        *block;
-    [
-        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
-        u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]),
-        u64::from_le_bytes([b16, b17, b18, b19, b20, b21, b22, b23]),
-        u64::from_le_bytes([b24, b25, b26, b27, b28, b29, b30, b31]),
-    ]
-}
-
-/// 16 KiB uniform reference pages kept hot in L1 cache so `first_not_byte` on
-/// unconstrained `0xFF` grammar masks and `0x00` zero buffers dispatches to
-/// glibc's runtime AVX2/AVX-512 `memcmp` instead of a scalar loop.
-static ALL_FF_PAGE: [u8; 16384] = [0xFF; 16384];
-static ALL_00_PAGE: [u8; 16384] = [0x00; 16384];
-
-#[inline]
-fn first_not_byte_scalar(bytes: &[u8], fill: u8) -> Option<usize> {
-    let word = u64::from_le_bytes([fill; 8]);
-    let (wide, tail) = bytes.as_chunks::<32>();
-    for (i, block) in wide.iter().enumerate() {
-        let [w0, w1, w2, w3] = load_le_u64_4(block);
-        let d0 = w0 ^ word;
-        let d1 = w1 ^ word;
-        let d2 = w2 ^ word;
-        let d3 = w3 ^ word;
-        if (d0 | d1 | d2 | d3) != 0 {
-            let base = i * 32;
-            if d0 != 0 {
-                return Some(base + (d0.trailing_zeros() as usize / 8));
-            }
-            if d1 != 0 {
-                return Some(base + 8 + (d1.trailing_zeros() as usize / 8));
-            }
-            if d2 != 0 {
-                return Some(base + 16 + (d2.trailing_zeros() as usize / 8));
-            }
-            return Some(base + 24 + (d3.trailing_zeros() as usize / 8));
-        }
-    }
-    let base = wide.len() * 32;
-    let (chunks, rem) = tail.as_chunks::<8>();
-    for (i, c) in chunks.iter().enumerate() {
-        let diff = u64::from_le_bytes(*c) ^ word;
-        if diff != 0 {
-            return Some(base + i * 8 + (diff.trailing_zeros() as usize / 8));
-        }
-    }
-    let rem_base = base + chunks.len() * 8;
-    rem.iter()
-        .position(|&b| b != fill)
-        .map(|off| rem_base + off)
-}
-
-#[inline]
-fn first_not_byte(bytes: &[u8], fill: u8) -> Option<usize> {
-    if bytes.len() >= 64 && (fill == 0xFF || fill == 0x00) {
-        let ref_page = if fill == 0xFF {
-            &ALL_FF_PAGE[..]
-        } else {
-            &ALL_00_PAGE[..]
-        };
-        let mut offset = 0usize;
-        while offset < bytes.len() {
-            let take = (bytes.len() - offset).min(ref_page.len());
-            let chunk = &bytes[offset..offset + take];
-            if chunk != &ref_page[..take] {
-                return first_not_byte_scalar(chunk, fill).map(|rel| offset + rel);
-            }
-            offset += take;
-        }
-        return None;
-    }
-    first_not_byte_scalar(bytes, fill)
-}
-
-#[inline]
-fn last_not_byte(bytes: &[u8], fill: u8) -> usize {
-    let word = u64::from_le_bytes([fill; 8]);
-    let (wide, tail) = bytes.as_chunks::<32>();
-    let base = wide.len() * 32;
-    let (chunks, rem) = tail.as_chunks::<8>();
-    let rem_base = base + chunks.len() * 8;
-    if let Some(off) = rem.iter().rposition(|&b| b != fill) {
-        return rem_base + off;
-    }
-    for (i, c) in chunks.iter().enumerate().rev() {
-        let diff = u64::from_le_bytes(*c) ^ word;
-        if diff != 0 {
-            return base + i * 8 + (7 - (diff.leading_zeros() as usize / 8));
-        }
-    }
-    for (i, block) in wide.iter().enumerate().rev() {
-        let [w0, w1, w2, w3] = load_le_u64_4(block);
-        let d0 = w0 ^ word;
-        let d1 = w1 ^ word;
-        let d2 = w2 ^ word;
-        let d3 = w3 ^ word;
-        if (d0 | d1 | d2 | d3) != 0 {
-            let block_base = i * 32;
-            if d3 != 0 {
-                return block_base + 24 + (7 - (d3.leading_zeros() as usize / 8));
-            }
-            if d2 != 0 {
-                return block_base + 16 + (7 - (d2.leading_zeros() as usize / 8));
-            }
-            if d1 != 0 {
-                return block_base + 8 + (7 - (d1.leading_zeros() as usize / 8));
-            }
-            return block_base + (7 - (d0.leading_zeros() as usize / 8));
-        }
-    }
-    unreachable!("prefix was not uniform")
-}
-
-#[inline]
-fn first_diff_bytes(a: &[u8], b: &[u8]) -> Option<usize> {
-    debug_assert_eq!(a.len(), b.len());
-    // Fast path: glibc's runtime-dispatched AVX2/AVX-512 `memcmp` proves the
-    // common unchanged case (`a == b`) far faster than a scalar loop.
-    if a.len() >= 64 && a == b {
-        return None;
-    }
-    let (wide_a, tail_a) = a.as_chunks::<32>();
-    let (wide_b, tail_b) = b.as_chunks::<32>();
-    for (i, (ba, bb)) in wide_a.iter().zip(wide_b).enumerate() {
-        let [a0, a1, a2, a3] = load_le_u64_4(ba);
-        let [b0, b1, b2, b3] = load_le_u64_4(bb);
-        let d0 = a0 ^ b0;
-        let d1 = a1 ^ b1;
-        let d2 = a2 ^ b2;
-        let d3 = a3 ^ b3;
-        if (d0 | d1 | d2 | d3) != 0 {
-            let base = i * 32;
-            if d0 != 0 {
-                return Some(base + (d0.trailing_zeros() as usize / 8));
-            }
-            if d1 != 0 {
-                return Some(base + 8 + (d1.trailing_zeros() as usize / 8));
-            }
-            if d2 != 0 {
-                return Some(base + 16 + (d2.trailing_zeros() as usize / 8));
-            }
-            return Some(base + 24 + (d3.trailing_zeros() as usize / 8));
-        }
-    }
-    let base = wide_a.len() * 32;
-    let (chunks_a, rem_a) = tail_a.as_chunks::<8>();
-    let (chunks_b, rem_b) = tail_b.as_chunks::<8>();
-    for (i, (ca, cb)) in chunks_a.iter().zip(chunks_b).enumerate() {
-        let diff = u64::from_le_bytes(*ca) ^ u64::from_le_bytes(*cb);
-        if diff != 0 {
-            return Some(base + i * 8 + (diff.trailing_zeros() as usize / 8));
-        }
-    }
-    let rem_base = base + chunks_a.len() * 8;
-    rem_a
-        .iter()
-        .zip(rem_b)
-        .position(|(x, y)| x != y)
-        .map(|off| rem_base + off)
-}
-
-#[inline]
-fn last_diff_bytes(a: &[u8], b: &[u8]) -> usize {
-    debug_assert_eq!(a.len(), b.len());
-    let (wide_a, tail_a) = a.as_chunks::<32>();
-    let (wide_b, tail_b) = b.as_chunks::<32>();
-    let base = wide_a.len() * 32;
-    let (chunks_a, rem_a) = tail_a.as_chunks::<8>();
-    let (chunks_b, rem_b) = tail_b.as_chunks::<8>();
-    let rem_base = base + chunks_a.len() * 8;
-    if let Some(off) = rem_a.iter().zip(rem_b).rposition(|(x, y)| x != y) {
-        return rem_base + off;
-    }
-    for (i, (ca, cb)) in chunks_a.iter().zip(chunks_b).enumerate().rev() {
-        let diff = u64::from_le_bytes(*ca) ^ u64::from_le_bytes(*cb);
-        if diff != 0 {
-            return base + i * 8 + (7 - (diff.leading_zeros() as usize / 8));
-        }
-    }
-    for (i, (ba, bb)) in wide_a.iter().zip(wide_b).enumerate().rev() {
-        let [a0, a1, a2, a3] = load_le_u64_4(ba);
-        let [b0, b1, b2, b3] = load_le_u64_4(bb);
-        let d0 = a0 ^ b0;
-        let d1 = a1 ^ b1;
-        let d2 = a2 ^ b2;
-        let d3 = a3 ^ b3;
-        if (d0 | d1 | d2 | d3) != 0 {
-            let block_base = i * 32;
-            if d3 != 0 {
-                return block_base + 24 + (7 - (d3.leading_zeros() as usize / 8));
-            }
-            if d2 != 0 {
-                return block_base + 16 + (7 - (d2.leading_zeros() as usize / 8));
-            }
-            if d1 != 0 {
-                return block_base + 8 + (7 - (d1.leading_zeros() as usize / 8));
-            }
-            return block_base + (7 - (d0.leading_zeros() as usize / 8));
-        }
-    }
-    unreachable!("slices differed")
-}
-
-#[inline]
-fn is_all_byte(bytes: &[u8], target: u8) -> bool {
-    first_not_byte(bytes, target).is_none()
 }
 
 impl ResidentValue {
@@ -305,9 +101,43 @@ impl ResidentValue {
         }
     }
 
+    pub(super) fn from_live_state_slice(bytes: &[u8]) -> Self {
+        if let Some((state_slot, live_cols, len)) = decode_canonical_live_state_row(bytes) {
+            return Self::LiveStateRow {
+                state_slot,
+                live_cols,
+                len,
+            };
+        }
+        Self::from_slice(bytes)
+    }
+
+    #[inline]
+    fn uniform_kind(&self) -> Option<(u8, usize)> {
+        match *self {
+            Self::AllOnes(len) => Some((0xFF, len)),
+            Self::AllZeros(len) => Some((0x00, len)),
+            Self::LiveStateRow { .. } | Self::PaddedOnes { .. } | Self::Bytes(_) => None,
+        }
+    }
+
+    #[inline]
+    fn live_state_tuple(&self) -> Option<(i64, u32, u32)> {
+        match *self {
+            Self::LiveStateRow {
+                state_slot,
+                live_cols,
+                len,
+            } => Some((state_slot, live_cols, len)),
+            Self::AllOnes(_) | Self::AllZeros(_) | Self::PaddedOnes { .. } | Self::Bytes(_) => None,
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::AllOnes(n) | Self::AllZeros(n) => *n,
+            Self::LiveStateRow { len, .. } => *len as usize,
+            Self::PaddedOnes { total_len, .. } => *total_len,
             Self::Bytes(v) => v.len(),
         }
     }
@@ -321,26 +151,51 @@ impl ResidentValue {
         match self {
             Self::AllOnes(prev_len) => diff_uniform(*prev_len, 0xFF, new),
             Self::AllZeros(prev_len) => diff_uniform(*prev_len, 0x00, new),
-            Self::Bytes(prev) => {
-                let common = prev.len().min(new.len());
-                match first_diff_bytes(&prev[..common], &new[..common]) {
-                    None => {
-                        if new.len() <= prev.len() {
-                            None
-                        } else {
-                            Some((prev.len(), new.len()))
-                        }
-                    }
-                    Some(first) => {
-                        let last = if new.len() > prev.len() {
-                            new.len()
-                        } else {
-                            first + last_diff_bytes(&prev[first..common], &new[first..common]) + 1
-                        };
-                        Some((first, last))
-                    }
+            Self::LiveStateRow {
+                state_slot,
+                live_cols,
+                len,
+            } => {
+                let prev_len = *len as usize;
+                if prev_len <= 256 {
+                    let mut buf = [0u8; 256];
+                    fill_live_state_row_bytes(
+                        &mut buf[..prev_len],
+                        *state_slot,
+                        *live_cols as usize,
+                    );
+                    diff_bytes_slices(&buf[..prev_len], new)
+                } else {
+                    let mut buf = vec![0u8; prev_len];
+                    fill_live_state_row_bytes(&mut buf, *state_slot, *live_cols as usize);
+                    diff_bytes_slices(&buf, new)
                 }
             }
+            Self::PaddedOnes { prefix, total_len } => {
+                local_resident::diff_padded_ones(prefix, *total_len, new)
+            }
+            Self::Bytes(prev) => diff_bytes_slices(prev, new),
+        }
+    }
+}
+
+fn diff_bytes_slices(prev: &[u8], new: &[u8]) -> Option<(usize, usize)> {
+    let common = prev.len().min(new.len());
+    match first_diff_bytes(&prev[..common], &new[..common]) {
+        None => {
+            if new.len() <= prev.len() {
+                None
+            } else {
+                Some((prev.len(), new.len()))
+            }
+        }
+        Some(first) => {
+            let last = if new.len() > prev.len() {
+                new.len()
+            } else {
+                first + last_diff_bytes(&prev[first..common], &new[first..common]) + 1
+            };
+            Some((first, last))
         }
     }
 }
@@ -381,67 +236,13 @@ pub(super) fn le_i32_bytes(vals: &[i32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), std::mem::size_of_val(vals)) }
 }
 
-/// Fast SplitMix64 hasher for aligned `u64` device virtual addresses in
-/// `WaveResident::in_flight`, avoiding 15-round SipHash-1-3 on every write.
-#[derive(Default)]
-struct U64MixHasher(u64);
-
-impl std::hash::Hasher for U64MixHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ self.0;
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        self.0 = h;
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        let mut z = i.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        self.0 = z ^ (z >> 31);
-    }
-}
-
-type U64MixBuildHasher = std::hash::BuildHasherDefault<U64MixHasher>;
-type VaMap<V> = HashMap<u64, V, U64MixBuildHasher>;
-
+#[cfg(target_endian = "little")]
 #[inline]
-fn update_mask_cache_bit(
-    cache: &std::cell::Cell<Option<(u64, usize, u64, u64)>>,
-    va: u64,
-    all_ones_len: Option<usize>,
-) {
-    let Some((base_va, row_bytes, slots, mut mask)) = cache.get() else {
-        return;
-    };
-    let row_bytes_u64 = row_bytes as u64;
-    let Some(span) = slots.checked_mul(row_bytes_u64) else {
-        cache.set(None);
-        return;
-    };
-    if va < base_va {
-        return;
-    }
-    let rel = va - base_va;
-    if rel >= span || !rel.is_multiple_of(row_bytes_u64) {
-        return;
-    }
-    let bit = 1u64 << (rel / row_bytes_u64);
-    if all_ones_len.is_some_and(|len| len >= row_bytes) {
-        mask |= bit;
-    } else {
-        mask &= !bit;
-    }
-    cache.set(Some((base_va, row_bytes, slots, mask)));
+pub(super) fn le_u32_bytes(vals: &[u32]) -> &[u8] {
+    // SAFETY: `u32` has no padding or uninitialized bytes, `u8` has alignment 1,
+    // `std::mem::size_of_val(vals) <= isize::MAX` for any live Rust slice, and
+    // little-endian memory representation matches `u32::to_le_bytes`.
+    unsafe { std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), std::mem::size_of_val(vals)) }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -539,7 +340,7 @@ pub(super) enum PendingResidentOp {
 
 /// Overlay entry for the round currently on the serving stream.
 #[derive(Debug)]
-enum InFlightEntry {
+pub(super) enum InFlightEntry {
     Full(ResidentValue),
     Patch {
         full_len: usize,
@@ -581,23 +382,44 @@ enum LookupView<'a> {
 
 /// Linear-merge cursor over `WaveResident::committed` for ascending,
 /// non-wrapping, pairwise-disjoint `(va, len)` queries — avoids `O(W log R)`
-/// per-write BTree root-to-leaf descents in steady multi-lane waves.
+/// per-write BTree root-to-leaf descents in steady multi-lane waves and
+/// re-seeks in `O(log R)` after table-level skipped runs.
 struct CommittedCursor<'a> {
-    iter: std::iter::Peekable<std::collections::btree_map::Iter<'a, u64, ResidentValue>>,
+    committed: &'a BTreeMap<u64, ResidentValue>,
+    iter: std::iter::Peekable<std::collections::btree_map::Range<'a, u64, ResidentValue>>,
     prev_end: u64,
+    pending_skips: usize,
 }
 
 impl<'a> CommittedCursor<'a> {
     fn new(committed: &'a BTreeMap<u64, ResidentValue>) -> Self {
         Self {
-            iter: committed.iter().peekable(),
+            committed,
+            iter: committed.range(..).peekable(),
             prev_end: 0,
+            pending_skips: 0,
         }
+    }
+
+    #[inline]
+    pub(super) fn note_skipped(&mut self, count: usize) {
+        self.pending_skips = self.pending_skips.saturating_add(count);
     }
 
     #[inline]
     fn lookup(&mut self, va: u64, len: usize) -> LookupView<'a> {
         let end = va.saturating_add(len as u64);
+        if self.pending_skips >= 32 {
+            self.pending_skips = 0;
+            if self.iter.peek().is_some_and(|(&k, _)| k < va) {
+                self.iter = self.committed.range(va..).peekable();
+                self.prev_end = self
+                    .committed
+                    .range(..va)
+                    .next_back()
+                    .map_or(0, |(&k, v)| k.saturating_add(v.len() as u64));
+            }
+        }
         while let Some(&(&k, _)) = self.iter.peek() {
             if k < va {
                 let (k, v) = self.iter.next().expect("peeked entry exists");
@@ -634,10 +456,16 @@ impl<'a> CommittedCursor<'a> {
 /// Borrowed view of an effective (`in_flight` overlaid on `committed`) resident
 /// buffer, without cloning or materializing patched or appended buffers during
 /// window pre-pack diffing.
-enum EffectiveRef<'a> {
+pub(super) enum EffectiveRef<'a> {
     Value(&'a ResidentValue),
     Patched {
         base: &'a [u8],
+        offset: usize,
+        patch: &'a [u8],
+    },
+    PatchedPaddedOnes {
+        prefix: &'a [u8],
+        total_len: usize,
         offset: usize,
         patch: &'a [u8],
     },
@@ -655,96 +483,20 @@ impl<'a> EffectiveRef<'a> {
                 base,
                 offset,
                 patch,
-            } => diff_subrange_patched(base, *offset, patch, new),
-            Self::Appended { base, tail } => diff_subrange_appended(base, tail, new),
+            } => local_resident::diff_subrange_patched(base, *offset, patch, new),
+            Self::PatchedPaddedOnes {
+                prefix,
+                total_len,
+                offset,
+                patch,
+            } => local_resident::diff_subrange_patched_padded_ones(
+                prefix, *total_len, *offset, patch, new,
+            ),
+            Self::Appended { base, tail } => {
+                local_resident::diff_subrange_appended(base, tail, new)
+            }
         }
     }
-}
-
-/// Exact `[lo, hi)` diff of `new` against `base` followed immediately by `tail`,
-/// without allocating a concatenated buffer.
-fn diff_subrange_appended(base: &[u8], tail: &[u8], new: &[u8]) -> Option<(usize, usize)> {
-    if new.is_empty() {
-        return None;
-    }
-    let prev_len = base.len() + tail.len();
-    let b_common = base.len().min(new.len());
-    let t_common = prev_len.min(new.len()).saturating_sub(base.len());
-
-    let first = first_diff_bytes(&base[..b_common], &new[..b_common]).or_else(|| {
-        first_diff_bytes(&tail[..t_common], &new[base.len()..base.len() + t_common])
-            .map(|off| base.len() + off)
-    });
-
-    let Some(first) = first else {
-        return (new.len() > prev_len).then_some((prev_len, new.len()));
-    };
-    if new.len() > prev_len {
-        return Some((first, new.len()));
-    }
-    let t_start = first.max(base.len());
-    let t_end = base.len() + t_common;
-    if t_start < t_end
-        && first_diff_bytes(&tail[t_start - base.len()..t_common], &new[t_start..t_end]).is_some()
-    {
-        return Some((
-            first,
-            t_start
-                + last_diff_bytes(&tail[t_start - base.len()..t_common], &new[t_start..t_end])
-                + 1,
-        ));
-    }
-    Some((
-        first,
-        first + last_diff_bytes(&base[first..b_common], &new[first..b_common]) + 1,
-    ))
-}
-
-/// Exact `[lo, hi)` diff of `new` against `base` with `[patch_off..patch_off + patch.len())`
-/// overlaid by `patch`, without allocating a materialized patched copy.
-fn diff_subrange_patched(
-    base: &[u8],
-    patch_off: usize,
-    patch: &[u8],
-    new: &[u8],
-) -> Option<(usize, usize)> {
-    if new.is_empty() {
-        return None;
-    }
-    let common = base.len().min(new.len());
-    let p0 = patch_off.min(common);
-    let p1 = patch_off.saturating_add(patch.len()).min(common);
-
-    let first = first_diff_bytes(&base[..p0], &new[..p0])
-        .or_else(|| first_diff_bytes(&patch[..p1 - p0], &new[p0..p1]).map(|off| p0 + off))
-        .or_else(|| first_diff_bytes(&base[p1..common], &new[p1..common]).map(|off| p1 + off));
-
-    let Some(first) = first else {
-        return (new.len() > base.len()).then_some((base.len(), new.len()));
-    };
-    if new.len() > base.len() {
-        return Some((first, new.len()));
-    }
-    let c_start = first.max(p1);
-    if c_start < common && first_diff_bytes(&base[c_start..common], &new[c_start..common]).is_some()
-    {
-        return Some((
-            first,
-            c_start + last_diff_bytes(&base[c_start..common], &new[c_start..common]) + 1,
-        ));
-    }
-    let b_start = first.max(p0);
-    if b_start < p1 && first_diff_bytes(&patch[b_start - p0..p1 - p0], &new[b_start..p1]).is_some()
-    {
-        return Some((
-            first,
-            b_start + last_diff_bytes(&patch[b_start - p0..p1 - p0], &new[b_start..p1]) + 1,
-        ));
-    }
-    Some((
-        first,
-        first + last_diff_bytes(&base[first..p0], &new[first..p0]) + 1,
-    ))
 }
 
 /// Return whether any disjoint span in `map` with key `k != va` overlaps
@@ -809,20 +561,28 @@ fn btree_collect_overlapping<V>(
 #[derive(Debug)]
 pub(crate) struct WaveResident {
     committed: BTreeMap<u64, ResidentValue>,
-    /// Overlay for the round currently on the serving stream: `Full(val)` sets
-    /// `va` to `val`, `Patch` overlays a localized subrange on `committed[va]`,
-    /// and `Cleared` tombstones a key cleared by an overlapping write so window
-    /// pre-packs never read stale `committed` bytes. Promoted directly into
-    /// `committed` on `commit_synced` without cloning.
-    in_flight: VaMap<InFlightEntry>,
-    /// Disjoint live effective spans (`committed` overlaid with `in_flight`),
-    /// mapping `va -> end_va` so overlap queries and `ClearOverlap` stay
-    /// O(log R) instead of scanning both maps.
-    effective_spans: BTreeMap<u64, u64>,
-    /// Incrementally maintained `(base_va, row_bytes, slots, mask)` cache for
-    /// `committed` grammar-mask `AllOnes` slots, eliminating 64 BTree descents
-    /// per round in `resident_all_ones_mask_slots_indexed`.
-    committed_mask_cache: std::cell::Cell<Option<(u64, usize, u64, u64)>>,
+    /// Ascending-VA sorted overlay for the round currently on the serving
+    /// stream (`Full`, `Patch`, `Append`, `TombstonedForPrepack`, or `Cleared`).
+    /// Typically holds only the ~4-20 entries modified in the active round,
+    /// allowing zero-hash lockstep merge with `committed` and eliminating a
+    /// duplicate 2,560-node `effective_spans` BTreeMap.
+    in_flight: Vec<(u64, InFlightEntry)>,
+    /// Second-slot FIFO overlay for depth-2 pipelined direct prefills: when
+    /// rung `k` is in `in_flight` and rung `k + 1` is packed against
+    /// `committed + in_flight` and enqueued before rung `k`'s event completes,
+    /// rung `k + 1`'s raw ops wait here until `commit_one_in_flight` or
+    /// `commit_synced` promotes `in_flight` into `committed` first.
+    next_in_flight: Option<Vec<PendingResidentOp>>,
+    /// Number of uncommitted direct prefill / wave uploads currently tracked
+    /// (`0`, `1`, or `2`), ensuring even a zero-op elided rung occupies its
+    /// FIFO slot across depth-2 event retirements.
+    in_flight_depth: u8,
+    /// Incrementally maintained per-table caches for uniform (`0xFF` / `0x00`)
+    /// `REQUEST_ROW` buffers in `committed`.
+    uniform_caches: RefCell<UniformTableCache>,
+    /// Lazily allocated slot-indexed cache for canonical `request_state_rows`
+    /// entries in `committed`.
+    live_state_cache: RefCell<Option<LiveStateTableCache>>,
     /// Reusable scratch buffer for overlap-victim VA collection.
     victims_scratch: Vec<u64>,
     epoch: u64,
@@ -832,6 +592,12 @@ pub(crate) struct WaveResident {
     /// resident while any prefill, MTP, contract, abort, or external write
     /// still invalidates the dense shadow immediately.
     non_dense_epoch: u64,
+    /// Monotonic counter incremented only when `clear_entries()` resets the
+    /// resident FIFO (`invalidate`, `invalidate_for_dense`, or fail-closed
+    /// `invalidate_spans`/`record_prefill_in_flight`), never on normal pushes.
+    invalidation_epoch: u64,
+    admission: admission_resident::AdmissionResident,
+    pending_local: Option<local_resident::LocalStateBurstShadow>,
     enabled: bool,
 }
 
@@ -845,23 +611,24 @@ impl WaveResident {
     pub(crate) fn new(enabled: bool) -> Self {
         Self {
             committed: BTreeMap::new(),
-            in_flight: VaMap::default(),
-            effective_spans: BTreeMap::new(),
-            committed_mask_cache: std::cell::Cell::new(None),
+            in_flight: Vec::new(),
+            next_in_flight: None,
+            in_flight_depth: 0,
+            uniform_caches: RefCell::new(UniformTableCache::default()),
+            live_state_cache: RefCell::new(None),
             victims_scratch: Vec::new(),
             epoch: 1,
             non_dense_epoch: 1,
+            invalidation_epoch: 1,
+            admission: admission_resident::AdmissionResident::default(),
+            pending_local: None,
             enabled,
         }
     }
 
-    /// Boot constructor: enabled on non-deterministic boots unless
-    /// `EMBER_SKIP_STAGING` is set.
+    /// Boot constructor: enabled on all non-deterministic boots.
     pub(crate) fn from_boot(deterministic: bool) -> Self {
-        let skip_staging = std::env::var("EMBER_SKIP_STAGING")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty());
-        Self::new(!deterministic && !skip_staging)
+        Self::new(!deterministic)
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -874,6 +641,173 @@ impl WaveResident {
 
     pub(crate) fn non_dense_epoch(&self) -> u64 {
         self.non_dense_epoch
+    }
+
+    pub(super) fn invalidation_epoch(&self) -> u64 {
+        self.invalidation_epoch
+    }
+
+    /// Whether any uncommitted upload overlay is currently in flight.
+    #[inline]
+    pub(super) fn has_in_flight(&self) -> bool {
+        !self.in_flight.is_empty()
+    }
+
+    /// Whether a direct prefill/resume/zero-live packer can safely diff
+    /// against `WaveResident` (resident elision enabled and at most one rung
+    /// currently in flight, since `DirectWavePacker` overlays `in_flight` on
+    /// `committed`).
+    #[inline]
+    pub(super) fn can_diff_prefill_in_flight(&self) -> bool {
+        self.enabled && self.in_flight_depth <= 1 && self.next_in_flight.is_none()
+    }
+
+    #[inline]
+    pub(super) fn in_flight_get(&self, va: u64) -> Option<&InFlightEntry> {
+        let slice = self.in_flight.as_slice();
+        let first = slice.first()?.0;
+        if va < first || va > slice[slice.len() - 1].0 {
+            return None;
+        }
+        slice
+            .binary_search_by_key(&va, |&(k, _)| k)
+            .ok()
+            .map(|i| &slice[i].1)
+    }
+
+    #[inline]
+    fn in_flight_upsert(&mut self, va: u64, entry: InFlightEntry) {
+        if self.in_flight.last().is_none_or(|&(k, _)| va > k) {
+            self.in_flight.push((va, entry));
+            return;
+        }
+        match self.in_flight.binary_search_by_key(&va, |&(k, _)| k) {
+            Ok(idx) => self.in_flight[idx].1 = entry,
+            Err(idx) => self.in_flight.insert(idx, (va, entry)),
+        }
+    }
+
+    /// Resolve a single `in_flight` entry against its optional `committed`
+    /// base, returning `(visible_end, EffectiveRef)` if visible to pre-packs.
+    #[inline]
+    fn resolve_in_flight<'a>(
+        va: u64,
+        entry: &'a InFlightEntry,
+        committed_val: Option<&'a ResidentValue>,
+    ) -> Option<(u64, EffectiveRef<'a>)> {
+        match entry {
+            InFlightEntry::Full(val) => Some((
+                va.saturating_add(val.len() as u64),
+                EffectiveRef::Value(val),
+            )),
+            InFlightEntry::Patch {
+                full_len,
+                offset,
+                bytes,
+            } => match committed_val {
+                Some(ResidentValue::Bytes(base))
+                    if base.len() == *full_len
+                        && offset.saturating_add(bytes.len()) <= base.len() =>
+                {
+                    Some((
+                        va.saturating_add(*full_len as u64),
+                        EffectiveRef::Patched {
+                            base: base.as_slice(),
+                            offset: *offset,
+                            patch: bytes.as_slice(),
+                        },
+                    ))
+                }
+                Some(ResidentValue::PaddedOnes { prefix, total_len })
+                    if *total_len == *full_len
+                        && offset.saturating_add(bytes.len()) <= *total_len =>
+                {
+                    Some((
+                        va.saturating_add(*full_len as u64),
+                        EffectiveRef::PatchedPaddedOnes {
+                            prefix: prefix.as_slice(),
+                            total_len: *total_len,
+                            offset: *offset,
+                            patch: bytes.as_slice(),
+                        },
+                    ))
+                }
+                _ => None,
+            },
+            InFlightEntry::Append { prev_len, tail } => match committed_val {
+                Some(ResidentValue::Bytes(base)) if base.len() == *prev_len => Some((
+                    va.saturating_add(prev_len.saturating_add(tail.len()) as u64),
+                    EffectiveRef::Appended {
+                        base: base.as_slice(),
+                        tail: tail.as_slice(),
+                    },
+                )),
+                _ => None,
+            },
+            InFlightEntry::TombstonedForPrepack(_) | InFlightEntry::Cleared => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn in_flight_visible_end(&self, va: u64, entry: &InFlightEntry) -> Option<u64> {
+        match entry {
+            InFlightEntry::Full(val) => Some(va.saturating_add(val.len() as u64)),
+            InFlightEntry::Patch {
+                full_len,
+                offset,
+                bytes,
+            } => {
+                let valid = match self.committed.get(&va) {
+                    Some(ResidentValue::Bytes(base)) => {
+                        base.len() == *full_len && offset.saturating_add(bytes.len()) <= base.len()
+                    }
+                    Some(ResidentValue::PaddedOnes { total_len, .. }) => {
+                        *total_len == *full_len && offset.saturating_add(bytes.len()) <= *total_len
+                    }
+                    _ => false,
+                };
+                valid.then(|| va.saturating_add(*full_len as u64))
+            }
+            InFlightEntry::Append { prev_len, tail } => matches!(
+                self.committed.get(&va),
+                Some(ResidentValue::Bytes(base)) if base.len() == *prev_len
+            )
+            .then(|| va.saturating_add(prev_len.saturating_add(tail.len()) as u64)),
+            InFlightEntry::TombstonedForPrepack(_) | InFlightEntry::Cleared => None,
+        }
+    }
+
+    /// Return the rightmost visible effective `(va, end_va, view)` with
+    /// `va < limit`, merging `committed` and `in_flight` without a duplicate
+    /// span map.
+    pub(super) fn rightmost_effective_before(
+        &self,
+        limit: u64,
+    ) -> Option<(u64, u64, EffectiveRef<'_>)> {
+        let pos = self.in_flight.partition_point(|&(k, _)| k < limit);
+        let mut best_if: Option<(u64, u64, EffectiveRef<'_>)> = None;
+        for &(k, ref entry) in self.in_flight[..pos].iter().rev() {
+            let committed_val = match entry {
+                InFlightEntry::Patch { .. } | InFlightEntry::Append { .. } => {
+                    self.committed.get(&k)
+                }
+                _ => None,
+            };
+            if let Some((end, view)) = Self::resolve_in_flight(k, entry, committed_val) {
+                best_if = Some((k, end, view));
+                break;
+            }
+        }
+        let min_k = best_if.as_ref().map_or(0, |&(k, _, _)| k);
+        for (&k, v) in self.committed.range(..limit).rev() {
+            if best_if.is_some() && k <= min_k {
+                break;
+            }
+            if self.in_flight_get(k).is_none() {
+                return Some((k, k.saturating_add(v.len() as u64), EffectiveRef::Value(v)));
+            }
+        }
+        best_if
     }
 
     /// Drop every resident assumption and bump both epochs so neither a
@@ -895,16 +829,20 @@ impl WaveResident {
     /// `DenseResident`), and fails closed to full [`Self::invalidate`] if an
     /// in-flight speculative round is still uncommitted or any span overflows.
     pub(crate) fn invalidate_spans(&mut self, spans: &[(u64, usize, usize)]) {
-        if !self.in_flight.is_empty() {
+        if self.in_flight_depth > 0 || !self.in_flight.is_empty() || self.next_in_flight.is_some() {
             self.invalidate();
             return;
         }
         if !self.committed.is_empty() {
+            let mut uniform_caches = self.uniform_caches.borrow_mut();
+            let mut live_state_cache = self.live_state_cache.borrow_mut();
             for &(va, _, len) in spans {
                 if len == 0 {
                     continue;
                 }
                 let Some(end) = va.checked_add(len as u64) else {
+                    drop(uniform_caches);
+                    drop(live_state_cache);
                     self.invalidate();
                     return;
                 };
@@ -917,11 +855,15 @@ impl WaveResident {
                 );
                 for &k in &self.victims_scratch {
                     self.committed.remove(&k);
-                    self.effective_spans.remove(&k);
-                    update_mask_cache_bit(&self.committed_mask_cache, k, None);
+                    uniform_caches.update_committed(k, None);
+                    if let Some(cache) = live_state_cache.as_mut() {
+                        cache.update_committed(k, None);
+                    }
                 }
             }
         }
+        self.admission.invalidate_spans(spans);
+        self.pending_local = None;
         self.epoch = self.epoch.wrapping_add(1);
         self.non_dense_epoch = self.non_dense_epoch.wrapping_add(1);
     }
@@ -935,21 +877,23 @@ impl WaveResident {
     }
 
     fn clear_entries(&mut self) {
-        if !self.committed.is_empty()
-            || !self.in_flight.is_empty()
-            || !self.effective_spans.is_empty()
-        {
+        if !self.committed.is_empty() || !self.in_flight.is_empty() {
             self.committed.clear();
             self.in_flight.clear();
-            self.effective_spans.clear();
         }
-        self.committed_mask_cache.set(None);
+        self.next_in_flight = None;
+        self.in_flight_depth = 0;
+        self.invalidation_epoch = self.invalidation_epoch.wrapping_add(1);
+        self.uniform_caches.borrow_mut().clear();
+        *self.live_state_cache.borrow_mut() = None;
+        self.admission.clear();
+        self.pending_local = None;
     }
 
     #[cfg(test)]
     fn effective(&self, va: u64, include_in_flight: bool) -> Option<&ResidentValue> {
         if include_in_flight {
-            if let Some(entry) = self.in_flight.get(&va) {
+            if let Some(entry) = self.in_flight_get(va) {
                 return match entry {
                     InFlightEntry::Full(val) => Some(val),
                     InFlightEntry::Patch { .. }
@@ -962,83 +906,16 @@ impl WaveResident {
         self.committed.get(&va)
     }
 
-    /// Resolve the effective resident view at `va` using an already-positioned
-    /// `committed_val` (used by `EffectiveSpanCursor` to avoid per-write BTree
-    /// root-to-leaf descents).
-    #[inline]
-    fn effective_view_with_committed<'a>(
-        &'a self,
-        va: u64,
-        committed_val: Option<&'a ResidentValue>,
-    ) -> Option<EffectiveRef<'a>> {
-        if let Some(entry) = self.in_flight.get(&va) {
-            return match entry {
-                InFlightEntry::Full(val) => Some(EffectiveRef::Value(val)),
-                InFlightEntry::Patch {
-                    full_len,
-                    offset,
-                    bytes,
-                } => match committed_val {
-                    Some(ResidentValue::Bytes(base))
-                        if base.len() == *full_len
-                            && offset.saturating_add(bytes.len()) <= base.len() =>
-                    {
-                        Some(EffectiveRef::Patched {
-                            base: base.as_slice(),
-                            offset: *offset,
-                            patch: bytes.as_slice(),
-                        })
-                    }
-                    _ => None,
-                },
-                InFlightEntry::Append { prev_len, tail } => match committed_val {
-                    Some(ResidentValue::Bytes(base)) if base.len() == *prev_len => {
-                        Some(EffectiveRef::Appended {
-                            base: base.as_slice(),
-                            tail: tail.as_slice(),
-                        })
-                    }
-                    _ => None,
-                },
-                InFlightEntry::TombstonedForPrepack(_) | InFlightEntry::Cleared => None,
-            };
-        }
-        committed_val.map(EffectiveRef::Value)
-    }
-
     fn effective_view(&self, va: u64, include_in_flight: bool) -> Option<EffectiveRef<'_>> {
         if include_in_flight {
-            if let Some(entry) = self.in_flight.get(&va) {
-                return match entry {
-                    InFlightEntry::Full(val) => Some(EffectiveRef::Value(val)),
-                    InFlightEntry::Patch {
-                        full_len,
-                        offset,
-                        bytes,
-                    } => match self.committed.get(&va) {
-                        Some(ResidentValue::Bytes(base))
-                            if base.len() == *full_len
-                                && offset.saturating_add(bytes.len()) <= base.len() =>
-                        {
-                            Some(EffectiveRef::Patched {
-                                base: base.as_slice(),
-                                offset: *offset,
-                                patch: bytes.as_slice(),
-                            })
-                        }
-                        _ => None,
-                    },
-                    InFlightEntry::Append { prev_len, tail } => match self.committed.get(&va) {
-                        Some(ResidentValue::Bytes(base)) if base.len() == *prev_len => {
-                            Some(EffectiveRef::Appended {
-                                base: base.as_slice(),
-                                tail: tail.as_slice(),
-                            })
-                        }
-                        _ => None,
-                    },
-                    InFlightEntry::TombstonedForPrepack(_) | InFlightEntry::Cleared => None,
+            if let Some(entry) = self.in_flight_get(va) {
+                let committed_val = match entry {
+                    InFlightEntry::Patch { .. } | InFlightEntry::Append { .. } => {
+                        self.committed.get(&va)
+                    }
+                    _ => None,
                 };
+                return Self::resolve_in_flight(va, entry, committed_val).map(|(_, view)| view);
             }
         }
         self.committed.get(&va).map(EffectiveRef::Value)
@@ -1072,21 +949,20 @@ impl WaveResident {
                 }
             }
         } else {
-            let mut rev = self.effective_spans.range(..end).rev();
-            match rev.next() {
+            match self.rightmost_effective_before(end) {
                 None => LookupView::Absent,
-                Some((&k, _)) if k == va => {
-                    if rev.next().is_some_and(|(_, &pe)| pe > va) {
+                Some((k, _, view)) if k == va => {
+                    if self
+                        .rightmost_effective_before(va)
+                        .is_some_and(|(_, pe, _)| pe > va)
+                    {
                         LookupView::OtherOverlap
                     } else {
-                        match self.effective_view(va, true) {
-                            Some(view) => LookupView::Present(view),
-                            None => LookupView::Absent,
-                        }
+                        LookupView::Present(view)
                     }
                 }
-                Some((_, &e)) => {
-                    if e > va {
+                Some((_, k_end, _)) => {
+                    if k_end > va {
                         LookupView::OtherOverlap
                     } else {
                         LookupView::Absent
@@ -1106,7 +982,13 @@ impl WaveResident {
                 end,
             )
         } else {
-            btree_has_other_overlap(&self.effective_spans, |_, &e| e, va, end)
+            match self.rightmost_effective_before(end) {
+                None => false,
+                Some((k, _, _)) if k == va => self
+                    .rightmost_effective_before(va)
+                    .is_some_and(|(_, pe, _)| pe > va),
+                Some((_, k_end, _)) => k_end > va,
+            }
         }
     }
 
@@ -1114,25 +996,22 @@ impl WaveResident {
     /// launched, taking ownership by draining `ops` with zero clones and
     /// preserving `ops`'s capacity for the next round.
     pub(super) fn set_in_flight_drain(&mut self, ops: &mut Vec<PendingResidentOp>) {
-        // Restore any uncommitted previous `in_flight` keys in `effective_spans`
-        // back to `committed` in O(|in_flight| log R).
-        for (k, _) in self.in_flight.drain() {
-            match self.committed.get(&k) {
-                Some(v) => {
-                    self.effective_spans
-                        .insert(k, k.saturating_add(v.len() as u64));
-                }
-                None => {
-                    self.effective_spans.remove(&k);
-                }
-            }
+        if self.next_in_flight.is_some() || self.in_flight_depth > 1 {
+            ops.clear();
+            self.invalidate();
+            return;
         }
+        self.pending_local = None;
+        self.apply_in_flight_ops(ops);
+        self.in_flight_depth = u8::from(!self.in_flight.is_empty());
+    }
+
+    fn apply_in_flight_ops(&mut self, ops: &mut Vec<PendingResidentOp>) {
+        self.in_flight.clear();
         for op in ops.drain(..) {
             match op {
                 PendingResidentOp::Set(va, val) => {
-                    let end = va.saturating_add(val.len() as u64);
-                    self.in_flight.insert(va, InFlightEntry::Full(val));
-                    self.effective_spans.insert(va, end);
+                    self.in_flight_upsert(va, InFlightEntry::Full(val));
                 }
                 PendingResidentOp::Patch {
                     va,
@@ -1140,15 +1019,19 @@ impl WaveResident {
                     offset,
                     bytes,
                 } => {
-                    let matches_committed = matches!(
-                        self.committed.get(&va),
-                        Some(ResidentValue::Bytes(base))
-                            if base.len() == full_len
+                    let matches_committed = match self.committed.get(&va) {
+                        Some(ResidentValue::Bytes(base)) => {
+                            base.len() == full_len
                                 && offset.saturating_add(bytes.len()) <= base.len()
-                    );
-                    if matches_committed && !self.in_flight.contains_key(&va) {
-                        let end = va.saturating_add(full_len as u64);
-                        self.in_flight.insert(
+                        }
+                        Some(ResidentValue::PaddedOnes { total_len, .. }) => {
+                            *total_len == full_len
+                                && offset.saturating_add(bytes.len()) <= *total_len
+                        }
+                        _ => false,
+                    };
+                    if matches_committed && self.in_flight_get(va).is_none() {
+                        self.in_flight_upsert(
                             va,
                             InFlightEntry::Patch {
                                 full_len,
@@ -1156,10 +1039,8 @@ impl WaveResident {
                                 bytes,
                             },
                         );
-                        self.effective_spans.insert(va, end);
                     } else {
-                        self.effective_spans.remove(&va);
-                        self.in_flight.insert(va, InFlightEntry::Cleared);
+                        self.in_flight_upsert(va, InFlightEntry::Cleared);
                     }
                 }
                 PendingResidentOp::Append { va, prev_len, tail } => {
@@ -1167,30 +1048,26 @@ impl WaveResident {
                         self.committed.get(&va),
                         Some(ResidentValue::Bytes(base)) if base.len() == prev_len
                     );
-                    if matches_committed && !self.in_flight.contains_key(&va) {
-                        let new_len = prev_len.saturating_add(tail.len());
-                        let end = va.saturating_add(new_len as u64);
-                        self.in_flight
-                            .insert(va, InFlightEntry::Append { prev_len, tail });
-                        self.effective_spans.insert(va, end);
+                    if matches_committed && self.in_flight_get(va).is_none() {
+                        self.in_flight_upsert(va, InFlightEntry::Append { prev_len, tail });
                     } else {
-                        self.effective_spans.remove(&va);
-                        self.in_flight.insert(va, InFlightEntry::Cleared);
+                        self.in_flight_upsert(va, InFlightEntry::Cleared);
                     }
                 }
                 PendingResidentOp::ClearOverlap(va, len) => {
                     let end = va.saturating_add(len as u64);
-                    btree_collect_overlapping(
-                        &self.effective_spans,
-                        |_, &e| e,
-                        va,
-                        end,
-                        &mut self.victims_scratch,
-                    );
-                    for &k in &self.victims_scratch {
-                        self.effective_spans.remove(&k);
-                        self.in_flight.insert(k, InFlightEntry::Cleared);
+                    // 1. Clear any currently visible `in_flight` span overlapping `[va, end)`.
+                    let hi = self.in_flight.partition_point(|&(k, _)| k < end);
+                    for i in 0..hi {
+                        let k = self.in_flight[i].0;
+                        if self
+                            .in_flight_visible_end(k, &self.in_flight[i].1)
+                            .is_some_and(|k_end| k_end > va)
+                        {
+                            self.in_flight[i].1 = InFlightEntry::Cleared;
+                        }
                     }
+                    // 2. Clear or tombstone any `committed` span overlapping `[va, end)`.
                     btree_collect_overlapping(
                         &self.committed,
                         |k, v| k.saturating_add(v.len() as u64),
@@ -1199,36 +1076,39 @@ impl WaveResident {
                         &mut self.victims_scratch,
                     );
                     for &k in &self.victims_scratch {
-                        self.effective_spans.remove(&k);
-                        match self.in_flight.remove(&k) {
-                            Some(
-                                existing @ (InFlightEntry::Full(_)
-                                | InFlightEntry::Patch { .. }
-                                | InFlightEntry::Append { .. }
-                                | InFlightEntry::TombstonedForPrepack(_)),
-                            ) => {
-                                // Only preserve `existing` for sequential commit if
-                                // its own (shrunk) span does not overlap `[va, end)`.
-                                let overlaps_new = existing.span_len().is_some_and(|new_len| {
-                                    let k_end = k.saturating_add(new_len as u64);
-                                    k < end && k_end > va
-                                });
-                                if overlaps_new {
-                                    self.in_flight.insert(k, InFlightEntry::Cleared);
-                                } else {
-                                    let wrapped = match existing {
-                                        InFlightEntry::TombstonedForPrepack(inner) => {
-                                            InFlightEntry::TombstonedForPrepack(inner)
+                        match self.in_flight.binary_search_by_key(&k, |&(ek, _)| ek) {
+                            Ok(pos) => {
+                                let existing = std::mem::replace(
+                                    &mut self.in_flight[pos].1,
+                                    InFlightEntry::Cleared,
+                                );
+                                match existing {
+                                    existing @ (InFlightEntry::Full(_)
+                                    | InFlightEntry::Patch { .. }
+                                    | InFlightEntry::Append { .. }
+                                    | InFlightEntry::TombstonedForPrepack(_)) => {
+                                        let overlaps_new =
+                                            existing.span_len().is_some_and(|new_len| {
+                                                let k_end = k.saturating_add(new_len as u64);
+                                                k < end && k_end > va
+                                            });
+                                        if !overlaps_new {
+                                            let wrapped = match existing {
+                                                InFlightEntry::TombstonedForPrepack(inner) => {
+                                                    InFlightEntry::TombstonedForPrepack(inner)
+                                                }
+                                                other => InFlightEntry::TombstonedForPrepack(
+                                                    Box::new(other),
+                                                ),
+                                            };
+                                            self.in_flight[pos].1 = wrapped;
                                         }
-                                        other => {
-                                            InFlightEntry::TombstonedForPrepack(Box::new(other))
-                                        }
-                                    };
-                                    self.in_flight.insert(k, wrapped);
+                                    }
+                                    InFlightEntry::Cleared => {}
                                 }
                             }
-                            _ => {
-                                self.in_flight.insert(k, InFlightEntry::Cleared);
+                            Err(pos) => {
+                                self.in_flight.insert(pos, (k, InFlightEntry::Cleared));
                             }
                         }
                     }
@@ -1244,68 +1124,153 @@ impl WaveResident {
         self.set_in_flight_drain(&mut ops);
     }
 
-    /// The serving-stream sync succeeded: promote `in_flight` directly into
-    /// `committed` without bumping `epoch` and without cloning resident buffers.
+    /// Record a resident-tracked direct prefill/resume/zero-live upload just
+    /// enqueued on `self.stream`, supporting depth-2 pipelining (`in_flight` +
+    /// `next_in_flight`). Always invalidates overlapping `AdmissionResident`
+    /// spans and bumps both epochs so pre-packed speculative windows and
+    /// `DenseResident` never survive across a prefill upload.
+    pub(super) fn record_prefill_in_flight(
+        &mut self,
+        ops: &mut Vec<PendingResidentOp>,
+        copies: &[(u64, usize, usize)],
+    ) {
+        if !self.enabled {
+            ops.clear();
+            self.invalidate_spans(copies);
+            return;
+        }
+        match self.in_flight_depth {
+            0 => {
+                self.apply_in_flight_ops(ops);
+                self.in_flight_depth = 1;
+            }
+            1 if self.next_in_flight.is_none() => {
+                let mut queued = Vec::new();
+                std::mem::swap(&mut queued, ops);
+                self.next_in_flight = Some(queued);
+                self.in_flight_depth = 2;
+            }
+            _ => {
+                ops.clear();
+                self.invalidate();
+                return;
+            }
+        }
+        self.admission.invalidate_spans(copies);
+        self.pending_local = None;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.non_dense_epoch = self.non_dense_epoch.wrapping_add(1);
+    }
+
+    /// One depth-2 pipelined prefill rung finished cleanly on its CUDA event:
+    /// promote the oldest in-flight overlay (`in_flight`) into `committed`,
+    /// then install any second-slot `next_in_flight` ops as the new `in_flight`
+    /// overlay against the freshly committed base.
+    pub(crate) fn commit_one_in_flight(&mut self) {
+        if self.in_flight_depth == 0 && self.in_flight.is_empty() && self.next_in_flight.is_none() {
+            return;
+        }
+        self.commit_current_in_flight();
+        if let Some(mut next) = self.next_in_flight.take() {
+            self.apply_in_flight_ops(&mut next);
+            self.in_flight_depth = 1;
+        } else {
+            self.in_flight_depth = self.in_flight_depth.saturating_sub(1);
+        }
+    }
+
+    /// The serving-stream sync succeeded: promote `in_flight` (and any queued
+    /// depth-2 `next_in_flight` overlay) directly into `committed` without
+    /// bumping `epoch` and without cloning resident buffers.
     pub(crate) fn commit_synced(&mut self) {
-        for (va, entry) in self.in_flight.drain() {
-            let (entry, restore_span) = match entry {
-                InFlightEntry::TombstonedForPrepack(inner) => (*inner, true),
-                other => (other, false),
+        self.commit_current_in_flight();
+        if let Some(mut next) = self.next_in_flight.take() {
+            self.apply_in_flight_ops(&mut next);
+            self.commit_current_in_flight();
+        }
+        self.in_flight_depth = 0;
+        self.commit_pending_local_state();
+    }
+
+    fn commit_current_in_flight(&mut self) {
+        if self.in_flight.is_empty() {
+            return;
+        }
+        let mut in_flight = std::mem::take(&mut self.in_flight);
+        let mut uniform_caches = self.uniform_caches.borrow_mut();
+        let mut live_state_cache = self.live_state_cache.borrow_mut();
+        for (va, entry) in in_flight.drain(..) {
+            let entry = match entry {
+                InFlightEntry::TombstonedForPrepack(inner) => *inner,
+                other => other,
             };
             match entry {
                 InFlightEntry::Full(val) => {
-                    let all_ones = match &val {
-                        ResidentValue::AllOnes(len) => Some(*len),
-                        _ => None,
-                    };
-                    if restore_span {
-                        self.effective_spans
-                            .insert(va, va.saturating_add(val.len() as u64));
-                    }
+                    let uniform = val.uniform_kind();
+                    let live_row = val.live_state_tuple();
                     self.committed.insert(va, val);
-                    update_mask_cache_bit(&self.committed_mask_cache, va, all_ones);
+                    uniform_caches.update_committed(va, uniform);
+                    if let Some(cache) = live_state_cache.as_mut() {
+                        cache.update_committed(va, live_row);
+                    }
                 }
                 InFlightEntry::Patch {
                     full_len,
                     offset,
                     bytes,
                 } => {
-                    if let Some(ResidentValue::Bytes(dst)) = self.committed.get_mut(&va) {
-                        if dst.len() == full_len && offset.saturating_add(bytes.len()) <= dst.len()
+                    match self.committed.get_mut(&va) {
+                        Some(ResidentValue::Bytes(dst))
+                            if dst.len() == full_len
+                                && offset.saturating_add(bytes.len()) <= dst.len() =>
                         {
                             dst[offset..offset + bytes.len()].copy_from_slice(bytes.as_slice());
-                            if restore_span {
-                                self.effective_spans
-                                    .insert(va, va.saturating_add(full_len as u64));
-                            }
                             continue;
                         }
+                        Some(ResidentValue::PaddedOnes { prefix, total_len })
+                            if *total_len == full_len
+                                && offset.saturating_add(bytes.len()) <= *total_len =>
+                        {
+                            let end = offset + bytes.len();
+                            if end > prefix.len() {
+                                prefix.resize(end, 0xFF);
+                            }
+                            prefix[offset..end].copy_from_slice(bytes.as_slice());
+                            continue;
+                        }
+                        _ => {}
                     }
                     self.committed.remove(&va);
-                    self.effective_spans.remove(&va);
-                    update_mask_cache_bit(&self.committed_mask_cache, va, None);
+                    uniform_caches.update_committed(va, None);
+                    if let Some(cache) = live_state_cache.as_mut() {
+                        cache.update_committed(va, None);
+                    }
                 }
                 InFlightEntry::Append { prev_len, tail } => {
                     if let Some(ResidentValue::Bytes(dst)) = self.committed.get_mut(&va) {
                         if dst.len() == prev_len {
                             dst.extend_from_slice(tail.as_slice());
-                            if restore_span {
-                                self.effective_spans
-                                    .insert(va, va.saturating_add(dst.len() as u64));
-                            }
                             continue;
                         }
                     }
                     self.committed.remove(&va);
-                    self.effective_spans.remove(&va);
-                    update_mask_cache_bit(&self.committed_mask_cache, va, None);
+                    uniform_caches.update_committed(va, None);
+                    if let Some(cache) = live_state_cache.as_mut() {
+                        cache.update_committed(va, None);
+                    }
                 }
                 InFlightEntry::TombstonedForPrepack(_) | InFlightEntry::Cleared => {
                     self.committed.remove(&va);
-                    update_mask_cache_bit(&self.committed_mask_cache, va, None);
+                    uniform_caches.update_committed(va, None);
+                    if let Some(cache) = live_state_cache.as_mut() {
+                        cache.update_committed(va, None);
+                    }
                 }
             }
         }
+        drop(uniform_caches);
+        drop(live_state_cache);
+        self.in_flight = in_flight;
     }
 
     fn all_ones_mask_for_table(
@@ -1314,80 +1279,69 @@ impl WaveResident {
         row_bytes: usize,
         slots: u64,
         include_in_flight: bool,
-    ) -> u64 {
-        if !self.enabled || row_bytes == 0 || slots == 0 {
-            return 0;
-        }
-        let slots = slots.min(64);
-        let row_bytes_u64 = row_bytes as u64;
-        let end_va = slots
-            .checked_mul(row_bytes_u64)
-            .and_then(|span| base_va.checked_add(span));
-        let Some(end_va) = end_va else {
-            let mut mask = 0u64;
-            for slot in 0..slots {
-                let slot_va = base_va + slot * row_bytes_u64;
-                if matches!(
-                    self.effective_view(slot_va, include_in_flight),
-                    Some(EffectiveRef::Value(ResidentValue::AllOnes(len))) if *len >= row_bytes
-                ) {
-                    mask |= 1u64 << slot;
-                }
-            }
-            return mask;
-        };
-        let mut mask = match self.committed_mask_cache.get() {
-            Some((cb, cr, cs, cached)) if cb == base_va && cr == row_bytes && cs == slots => cached,
-            _ => {
-                let mut computed = 0u64;
-                for (&va, val) in self.committed.range(base_va..end_va) {
-                    if let ResidentValue::AllOnes(len) = val {
-                        if *len >= row_bytes {
-                            let rel = va - base_va;
-                            if rel.is_multiple_of(row_bytes_u64) {
-                                computed |= 1u64 << (rel / row_bytes_u64);
-                            }
-                        }
-                    }
-                }
-                self.committed_mask_cache
-                    .set(Some((base_va, row_bytes, slots, computed)));
-                computed
-            }
-        };
-        if include_in_flight && !self.in_flight.is_empty() {
-            for (&va, entry) in &self.in_flight {
-                if va >= base_va && va < end_va {
-                    let rel = va - base_va;
-                    if rel.is_multiple_of(row_bytes_u64) {
-                        let bit = 1u64 << (rel / row_bytes_u64);
-                        if matches!(
-                            entry,
-                            InFlightEntry::Full(ResidentValue::AllOnes(len)) if *len >= row_bytes
-                        ) {
-                            mask |= bit;
-                        } else {
-                            mask &= !bit;
-                        }
-                    }
-                }
-            }
-        }
-        mask
+    ) -> SlotMask {
+        self.uniform_table_mask(base_va, row_bytes, slots, 0xFF, include_in_flight)
     }
 
-    /// Bitmask of physical slots whose grammar-mask rows are already all ones.
+    /// O(1) indexed version of [`Self::resident_all_ones_mask_slots`] using the
+    /// session's precomputed [`crate::session::StagingIndex`].
     pub(crate) fn resident_all_ones_mask_slots_indexed(
         &self,
         staging: &crate::session::StagingIndex,
         include_in_flight: bool,
-    ) -> u64 {
+    ) -> SlotMask {
         let Some((base_va, row_bytes, slots)) = staging.grammar_mask else {
-            return 0;
+            return SlotMask::EMPTY;
         };
         self.all_ones_mask_for_table(base_va, row_bytes, slots, include_in_flight)
     }
 
+    /// Bitmask of physical slots `< 512` whose `sampling_grammar_mask` row in
+    /// device memory is already confirmed `AllOnes(row_bytes)`.
+    #[cfg(test)]
+    pub(crate) fn resident_all_ones_mask_slots(
+        &self,
+        plan: &ember_core::LoadPlan,
+        include_in_flight: bool,
+    ) -> SlotMask {
+        if !self.enabled {
+            return SlotMask::EMPTY;
+        }
+        let Some(buffer) = plan
+            .buffers
+            .iter()
+            .find(|b| b.name == "sampling_grammar_mask")
+        else {
+            return SlotMask::EMPTY;
+        };
+        let (Some(device), Some(offset)) = (buffer.device.as_deref(), buffer.offset) else {
+            return SlotMask::EMPTY;
+        };
+        let Some(alloc) = plan.allocations.iter().find(|a| a.name == device) else {
+            return SlotMask::EMPTY;
+        };
+        let width = ember_core::plan::dtype_width(&buffer.dtype);
+        if !matches!(width, 1 | 4 | 8) {
+            return SlotMask::EMPTY;
+        }
+        let row = buffer
+            .shape
+            .get(1..)
+            .map_or(1, |s| s.iter().product::<u64>())
+            .max(1);
+        let Some(row_bytes_u64) = row.checked_mul(width) else {
+            return SlotMask::EMPTY;
+        };
+        let Ok(row_bytes) = usize::try_from(row_bytes_u64) else {
+            return SlotMask::EMPTY;
+        };
+        if row_bytes == 0 || row_bytes_u64 > buffer.capacity {
+            return SlotMask::EMPTY;
+        }
+        let base_va = alloc.va + offset;
+        let slots = plan.concurrency.min(SlotMask::CAPACITY as u64);
+        self.all_ones_mask_for_table(base_va, row_bytes, slots, include_in_flight)
+    }
 }
 
 /// Reusable pack piece descriptor referencing a write in `frame.writes` so
@@ -1462,13 +1416,34 @@ pub(crate) struct WaveUpload {
     /// proven them consumed since. A round that starts in this state must not
     /// reset the arena: the previous round's bytes may still be in flight.
     unsynced: bool,
+    /// Whether the direct prefill/resume/zero-live copies currently packed in
+    /// this upload were diffed against `WaveResident` (`pending_resident` holds
+    /// the matching updates for `record_prefill_in_flight`).
+    resident_tracked: bool,
+    /// `WaveResident::epoch()` observed when `resident_tracked` was packed.
+    resident_epoch: u64,
+    /// `WaveResident::epoch()` pushed into `WaveResident`'s in-flight FIFO
+    /// when this bank was enqueued (`None` for non-direct/untracked banks).
+    resident_in_flight_epoch: Option<u64>,
+    #[cfg(test)]
+    pub(in crate::serve) leak_witness: Option<std::rc::Rc<()>>,
+}
+
+impl WaveUpload {
+    #[inline]
+    pub(super) fn clear_resident_tracking(&mut self) {
+        self.pending_resident.clear();
+        self.resident_tracked = false;
+        self.resident_epoch = 0;
+        self.resident_in_flight_epoch = None;
+    }
 }
 
 impl Drop for WaveUpload {
     fn drop(&mut self) {
         // If copies from the persistent pinned arena were enqueued and never
         // proven consumed by a stream sync, leak the arena rather than calling
-        // `cuMemFreeHost` while DMA may still read it.
+        // `cuMemFreeHost` while DMA may still read it (#563).
         if self.unsynced {
             std::mem::forget(self.arena.take());
         }
@@ -1551,7 +1526,7 @@ pub(crate) fn push_coalesced_copy(
 /// Returns `(packed_opt, None)` on success (caller keeps `packed_opt` and
 /// `writes` alive until the stream/event completes), or `(enqueued_packed_opt,
 /// Some(err))` on error so the caller drains the stream or leaks the packed
-/// buffer if the drain fails.
+/// buffer per `#563` if the drain fails.
 pub(crate) fn enqueue_writes_coalesced_pageable_with<F, G>(
     writes: &[&ember_core::frame::FrameWrite],
     mut resolve: F,
@@ -1673,16 +1648,16 @@ where
 }
 
 impl WaveUpload {
-    /// Minimum initial locked arena size (128 KiB covers four-lane speculative
-    /// waves; a wider first round such as the 179,436-byte prefill rung
-    /// locks `total.max(CAPACITY).next_power_of_two()` = 256 KiB up front
-    /// with no replacement allocation, and any later growth refusal falls back
-    /// to pageable copies).
-    const CAPACITY: usize = 128 << 10;
+    /// Minimum initial locked arena size (1 MiB covers C1 through C64
+    /// speculative waves and wide prefill rungs up front without triggering
+    /// mid-serve `cuMemHostAlloc` global CUDA synchronization stalls; any
+    /// later growth refusal still falls back to pageable copies).
+    const CAPACITY: usize = 1 << 20;
 
     /// A successful serving-stream sync proved this round's copies consumed.
     pub(crate) fn synced(&mut self) {
         self.unsynced = false;
+        self.resident_in_flight_epoch = None;
     }
 
     /// Whether the pinned staging arena has already been locked and is ready
@@ -1699,7 +1674,7 @@ impl WaveUpload {
     ///
     /// Marks `self.unsynced = true` before the first driver copy so any partial
     /// enqueue error leaves `WaveUpload::drop` leaking the arena rather than
-    /// freeing host memory DMA may still read.
+    /// freeing host memory DMA may still read (#563).
     pub(super) fn enqueue_copies_on(
         &mut self,
         cuda: &ember_cuda::Cuda,
@@ -1714,11 +1689,8 @@ impl WaveUpload {
             .arena
             .as_ref()
             .expect("the round was packed into the arena");
-        for &(va, offset, len) in &self.copies {
-            cuda.copy_htod_async(stream, va, arena.get(offset, len))
-                .with_context(|| format!("{label} at {va:#x}"))?;
-        }
-        Ok(())
+        cuda.copy_htod_batch_async(stream, arena.staged_bytes(), &self.copies)
+            .context(label)
     }
 
     pub(super) fn take_pending_resident(&mut self) -> Vec<PendingResidentOp> {
@@ -1780,6 +1752,9 @@ impl WaveUpload {
         }
         self.copies.clear();
         self.skipped = 0;
+        self.resident_tracked = false;
+        self.resident_epoch = 0;
+        self.resident_in_flight_epoch = None;
         Ok(true)
     }
 
@@ -1819,6 +1794,47 @@ impl WaveUpload {
         Ok(())
     }
 
+    /// Pack one generated write of `len` bytes directly into the arena via
+    /// `fill` (zero intermediate heap buffer) and extend this round's copy list.
+    fn put_with(&mut self, va: u64, len: usize, fill: impl FnOnce(&mut [u8])) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let arena = self
+            .arena
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("wave upload arena used before its round began"))?;
+        let offset = arena.put_with(len, fill)?;
+        if let Some((prev_va, prev_offset, prev_len)) = self.copies.last_mut() {
+            if (*prev_va).saturating_add(*prev_len as u64) == va
+                && (*prev_offset).saturating_add(*prev_len) == offset
+            {
+                *prev_len += len;
+                return Ok(());
+            }
+        }
+        self.copies.push((va, offset, len));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn pack_frame(
+        &mut self,
+        frame: &Frame,
+        plan: &ember_core::LoadPlan,
+        dir: &ember_core::Directory,
+    ) -> Result<bool> {
+        self.pending_resident.clear();
+        let writes = frame.writes.iter().filter(|write| write.launch == 0);
+        let total = writes.clone().fold(0usize, |n, w| {
+            n.saturating_add(w.data.as_ref().map_or(w.len, Vec::len))
+        });
+        self.pack(
+            total,
+            writes.map(|w| Ok((staging_va(w, plan, dir)?, w.data.as_deref(), w.len))),
+        )
+    }
+
     /// Pack launch-0 writes of a speculative wave, eliding any whitelisted
     /// host-written-only control bytes (or matching prefix/suffix sub-ranges)
     /// already confirmed resident in `resident`.
@@ -1837,6 +1853,20 @@ impl WaveUpload {
     ) -> Result<bool> {
         self.pack_frame_resident_with(frame, resident, include_in_flight, |w| {
             staging.staging_va(w)
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn pack_frame_resident(
+        &mut self,
+        frame: &Frame,
+        plan: &ember_core::LoadPlan,
+        dir: &ember_core::Directory,
+        resident: &WaveResident,
+        include_in_flight: bool,
+    ) -> Result<bool> {
+        self.pack_frame_resident_with(frame, resident, include_in_flight, |w| {
+            staging_va(w, plan, dir)
         })
     }
 
@@ -1946,16 +1976,29 @@ impl WaveUpload {
                                 total = total.saturating_add(delta);
                                 self.pack_scratch
                                     .push((va + lo as u64, PackPiece::Bytes { write_idx, lo, hi }));
-                                let prev_bytes_len = match prev {
-                                    EffectiveRef::Value(ResidentValue::Bytes(b)) => Some(b.len()),
-                                    EffectiveRef::Patched { base, .. } => Some(base.len()),
-                                    EffectiveRef::Appended { base, tail } => {
-                                        Some(base.len() + tail.len())
+                                let (prev_bytes_len, can_append) = match prev {
+                                    EffectiveRef::Value(ResidentValue::Bytes(b)) => {
+                                        (Some(b.len()), true)
                                     }
-                                    _ => None,
+                                    EffectiveRef::Value(ResidentValue::PaddedOnes {
+                                        total_len,
+                                        ..
+                                    }) => (Some(*total_len), false),
+                                    EffectiveRef::Patched { base, .. } => (Some(base.len()), true),
+                                    EffectiveRef::PatchedPaddedOnes { total_len, .. } => {
+                                        (Some(total_len), false)
+                                    }
+                                    EffectiveRef::Appended { base, tail } => {
+                                        (Some(base.len() + tail.len()), true)
+                                    }
+                                    _ => (None, false),
                                 };
                                 if let Some(prev_len) = prev_bytes_len {
-                                    if lo == prev_len && hi == data.len() && data.len() > prev_len {
+                                    if can_append
+                                        && lo == prev_len
+                                        && hi == data.len()
+                                        && data.len() > prev_len
+                                    {
                                         // Pure tail append onto an existing non-uniform
                                         // `Bytes` entry (e.g. +4 B KV page-table growth).
                                         self.pending_resident.push(PendingResidentOp::Append {
@@ -1965,18 +2008,22 @@ impl WaveUpload {
                                         });
                                         continue;
                                     }
-                                    if prev_len == data.len() && delta * 2 < data.len() {
+                                    if data.len() <= prev_len
+                                        && hi <= prev_len
+                                        && delta * 2 < prev_len
+                                    {
                                         let patch_slice = &data[lo..hi];
-                                        let maybe_becomes_uniform = (data[0] == 0xFF
-                                            && patch_slice[0] == 0xFF
-                                            && is_all_byte(patch_slice, 0xFF))
-                                            || (data[0] == 0x00
-                                                && patch_slice[0] == 0x00
-                                                && is_all_byte(patch_slice, 0x00));
+                                        let maybe_becomes_uniform = data.len() == prev_len
+                                            && ((data[0] == 0xFF
+                                                && patch_slice[0] == 0xFF
+                                                && is_all_byte(patch_slice, 0xFF))
+                                                || (data[0] == 0x00
+                                                    && patch_slice[0] == 0x00
+                                                    && is_all_byte(patch_slice, 0x00)));
                                         if !maybe_becomes_uniform {
                                             self.pending_resident.push(PendingResidentOp::Patch {
                                                 va,
-                                                full_len: data.len(),
+                                                full_len: prev_len,
                                                 offset: lo,
                                                 bytes: DeltaBytes::from_slice(patch_slice),
                                             });
@@ -2122,16 +2169,29 @@ impl WaveUpload {
                                 total = total.saturating_add(delta);
                                 self.pack_scratch
                                     .push((va + lo as u64, PackPiece::Bytes { write_idx, lo, hi }));
-                                let prev_bytes_len = match prev {
-                                    EffectiveRef::Value(ResidentValue::Bytes(b)) => Some(b.len()),
-                                    EffectiveRef::Patched { base, .. } => Some(base.len()),
-                                    EffectiveRef::Appended { base, tail } => {
-                                        Some(base.len() + tail.len())
+                                let (prev_bytes_len, can_append) = match prev {
+                                    EffectiveRef::Value(ResidentValue::Bytes(b)) => {
+                                        (Some(b.len()), true)
                                     }
-                                    _ => None,
+                                    EffectiveRef::Value(ResidentValue::PaddedOnes {
+                                        total_len,
+                                        ..
+                                    }) => (Some(*total_len), false),
+                                    EffectiveRef::Patched { base, .. } => (Some(base.len()), true),
+                                    EffectiveRef::PatchedPaddedOnes { total_len, .. } => {
+                                        (Some(total_len), false)
+                                    }
+                                    EffectiveRef::Appended { base, tail } => {
+                                        (Some(base.len() + tail.len()), true)
+                                    }
+                                    _ => (None, false),
                                 };
                                 if let Some(prev_len) = prev_bytes_len {
-                                    if lo == prev_len && hi == data.len() && data.len() > prev_len {
+                                    if can_append
+                                        && lo == prev_len
+                                        && hi == data.len()
+                                        && data.len() > prev_len
+                                    {
                                         self.pending_resident.push(PendingResidentOp::Append {
                                             va,
                                             prev_len,
@@ -2139,18 +2199,22 @@ impl WaveUpload {
                                         });
                                         continue;
                                     }
-                                    if prev_len == data.len() && delta * 2 < data.len() {
+                                    if data.len() <= prev_len
+                                        && hi <= prev_len
+                                        && delta * 2 < prev_len
+                                    {
                                         let patch_slice = &data[lo..hi];
-                                        let maybe_becomes_uniform = (data[0] == 0xFF
-                                            && patch_slice[0] == 0xFF
-                                            && is_all_byte(patch_slice, 0xFF))
-                                            || (data[0] == 0x00
-                                                && patch_slice[0] == 0x00
-                                                && is_all_byte(patch_slice, 0x00));
+                                        let maybe_becomes_uniform = data.len() == prev_len
+                                            && ((data[0] == 0xFF
+                                                && patch_slice[0] == 0xFF
+                                                && is_all_byte(patch_slice, 0xFF))
+                                                || (data[0] == 0x00
+                                                    && patch_slice[0] == 0x00
+                                                    && is_all_byte(patch_slice, 0x00)));
                                         if !maybe_becomes_uniform {
                                             self.pending_resident.push(PendingResidentOp::Patch {
                                                 va,
-                                                full_len: data.len(),
+                                                full_len: prev_len,
                                                 offset: lo,
                                                 bytes: DeltaBytes::from_slice(patch_slice),
                                             });
@@ -2245,6 +2309,7 @@ impl WaveUpload {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub(super) fn pack_launch_indexed(
         &mut self,
         frame: &Frame,
@@ -2252,9 +2317,24 @@ impl WaveUpload {
         extra: Option<(u64, &[u8])>,
         staging: &crate::session::StagingIndex,
     ) -> Result<bool> {
-        self.pack_launch_with(frame, launch, extra, |w| staging.staging_va(w))
+        self.pack_launch_with_page_table_indexed(frame, launch, None, extra, staging)
     }
 
+    #[cfg(test)]
+    pub(super) fn pack_launch_with_page_table_indexed(
+        &mut self,
+        frame: &Frame,
+        launch: usize,
+        page_table: Option<(u64, &[i32], usize)>,
+        extra: Option<(u64, &[u8])>,
+        staging: &crate::session::StagingIndex,
+    ) -> Result<bool> {
+        self.pack_launch_with_page_table(frame, launch, page_table, extra, |w| {
+            staging.staging_va(w)
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn pack_writes_indexed(
         &mut self,
         writes: &[&ember_core::frame::FrameWrite],
@@ -2297,6 +2377,7 @@ impl WaveUpload {
         }
     }
 
+    #[cfg(test)]
     fn pack_writes_with<F>(
         &mut self,
         writes: &[&ember_core::frame::FrameWrite],
@@ -2348,6 +2429,20 @@ impl WaveUpload {
         frame: &Frame,
         launch: usize,
         extra: Option<(u64, &[u8])>,
+        resolve: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(&ember_core::frame::FrameWrite) -> Result<u64>,
+    {
+        self.pack_launch_with_page_table(frame, launch, None, extra, resolve)
+    }
+
+    fn pack_launch_with_page_table<F>(
+        &mut self,
+        frame: &Frame,
+        launch: usize,
+        page_table: Option<(u64, &[i32], usize)>,
+        extra: Option<(u64, &[u8])>,
         mut resolve: F,
     ) -> Result<bool>
     where
@@ -2358,6 +2453,13 @@ impl WaveUpload {
         }
         self.pack_order.clear();
         let mut total = 0usize;
+        if let Some((va, _, entries)) = page_table {
+            let len = entries.saturating_mul(4);
+            if len > 0 {
+                total = total.saturating_add(len);
+                self.pack_order.push((va, len, 0));
+            }
+        }
         for (idx, w) in frame.writes.iter().enumerate() {
             if w.launch != launch {
                 continue;
@@ -2368,7 +2470,7 @@ impl WaveUpload {
                 continue;
             }
             total = total.saturating_add(len);
-            self.pack_order.push((va, len, idx));
+            self.pack_order.push((va, len, idx + 1));
         }
         if let Some((va, bytes)) = extra {
             if !bytes.is_empty() {
@@ -2382,11 +2484,16 @@ impl WaveUpload {
         self.coalesce_pack_order();
         for i in 0..self.pack_order.len() {
             let (va, len, tag) = self.pack_order[i];
-            if tag == usize::MAX {
+            if tag == 0 {
+                let (_, pages, entries) = page_table.expect("tag 0 requires page_table");
+                self.put_with(va, len, |dst| {
+                    crate::session::fill_page_table_row_bytes(pages, entries, dst);
+                })?;
+            } else if tag == usize::MAX {
                 let (_, bytes) = extra.expect("extra tag requires extra slice");
                 self.put(va, Some(bytes), bytes.len())?;
             } else {
-                let w = &frame.writes[tag];
+                let w = &frame.writes[tag - 1];
                 self.put(va, w.data.as_deref(), len)?;
             }
         }
@@ -2415,7 +2522,7 @@ impl WaveUpload {
     }
 }
 
-/// Host-owned backing for asynchronous pageable prefill uploads.
+/// Host-owned backing for asynchronous pageable prefill uploads (#563).
 ///
 /// Copies *every* submitted slice (nonzero frame payloads, local grammar masks,
 /// zero fills, and any trailing state override) into one contiguous host buffer
@@ -2465,9 +2572,24 @@ impl Drop for PageableUploadOwner {
 /// first `copy` call runs, `owner.enqueued` is armed. On any mid-loop driver
 /// error, the armed owner is returned alongside the error so the caller can
 /// reclaim the buffer if a bounded recovery drain succeeds, while still
-/// leaking automatically via [`Drop`] if the drain is skipped or fails.
+/// leaking automatically via [`Drop`] if the drain is skipped or fails (#563).
+#[cfg(test)]
 fn enqueue_prefill_pageable_with<'a, F, G>(
     writes: impl IntoIterator<Item = &'a ember_core::frame::FrameWrite>,
+    extra: Option<(u64, [u8; 4])>,
+    resolve: F,
+    copy: G,
+) -> std::result::Result<PageableUploadOwner, (PageableUploadOwner, anyhow::Error)>
+where
+    F: FnMut(&ember_core::frame::FrameWrite) -> Result<u64>,
+    G: FnMut(u64, &[u8]) -> Result<()>,
+{
+    enqueue_prefill_pageable_with_page_table(writes, None, extra, resolve, copy)
+}
+
+fn enqueue_prefill_pageable_with_page_table<'a, F, G>(
+    writes: impl IntoIterator<Item = &'a ember_core::frame::FrameWrite>,
+    page_table: Option<(u64, &[i32], usize)>,
     extra: Option<(u64, [u8; 4])>,
     mut resolve: F,
     mut copy: G,
@@ -2478,6 +2600,14 @@ where
 {
     let mut staged: Vec<(u64, Option<&'a [u8]>, usize)> = Vec::new();
     let mut total = 0usize;
+    let first_is_pt = page_table.is_some_and(|(_, _, entries)| entries > 0);
+    if let Some((va, _, entries)) = page_table {
+        let len = entries.saturating_mul(4);
+        if len > 0 {
+            total = total.saturating_add(len);
+            staged.push((va, None, len));
+        }
+    }
     for write in writes {
         let va = match resolve(write) {
             Ok(va) => va,
@@ -2503,7 +2633,15 @@ where
     let last_idx = staged.len() - 1;
     for (idx, (va, data, len)) in staged.into_iter().enumerate() {
         let offset = bytes.len();
-        if last_is_extra && idx == last_idx {
+        if first_is_pt && idx == 0 {
+            let (_, pages, entries) = page_table.expect("first_is_pt requires page_table");
+            bytes.resize(offset + len, 0);
+            crate::session::fill_page_table_row_bytes(
+                pages,
+                entries,
+                &mut bytes[offset..offset + len],
+            );
+        } else if last_is_extra && idx == last_idx {
             let (_, extra_bytes) = extra.expect("last_is_extra requires extra");
             bytes.extend_from_slice(&extra_bytes);
         } else if let Some(slice) = data {
@@ -2547,7 +2685,7 @@ where
 /// Settle a pageable upload result using a stop-aware bounded `drain` before
 /// returning, so callers (`mtp.rs`, `reply_continue.rs`) never hold an unproven
 /// pageable buffer across subsequent `ensure_built`, launch, or tail-drain
-/// errors. Reclaims the buffer on a successful recovery drain after a
+/// errors (#563). Reclaims the buffer on a successful recovery drain after a
 /// partial enqueue error; leaks via `Drop` if `drain` fails or is skipped.
 fn settle_pageable_prefill_with_drain(
     staged: std::result::Result<PageableUploadOwner, (PageableUploadOwner, anyhow::Error)>,
@@ -2633,31 +2771,13 @@ impl Serving {
             // byte sum walks the copies, so untraced rounds skip it.
             self.spec_upload_counts = self.wave_upload.counts();
         }
-        if self.wave_upload.copies.is_empty() {
-            self.wave_resident
-                .set_in_flight_drain(&mut self.wave_upload.pending_resident);
-            return Ok(Vec::new());
-        }
-        // The arena may now hold bytes a driver copy is about to read; it must
-        // not be reset until a successful stream sync proves them consumed.
-        // Marked before the first enqueue so a failed copy also counts.
-        self.wave_upload.unsynced = true;
-        let wave = &self.wave_upload;
-        let arena = wave
-            .arena
-            .as_ref()
-            .expect("the round was packed into the arena");
-        for &(va, offset, len) in &wave.copies {
-            if let Err(err) = self
-                .s
-                .cuda
-                .copy_htod_async(self.stream, va, arena.get(offset, len))
-                .with_context(|| format!("MTP wave staging at {va:#x}"))
-            {
-                self.wave_upload.pending_resident.clear();
-                self.wave_resident.invalidate();
-                return Err(err);
-            }
+        if let Err(err) =
+            self.wave_upload
+                .enqueue_copies_on(&self.s.cuda, self.stream, "MTP wave staging")
+        {
+            self.wave_upload.pending_resident.clear();
+            self.wave_resident.invalidate();
+            return Err(err);
         }
         self.wave_resident
             .set_in_flight_drain(&mut self.wave_upload.pending_resident);
@@ -2667,9 +2787,9 @@ impl Serving {
     /// Enqueue one prefill or reply-snapshot launch's frame writes on the
     /// serving stream using the persistent pinned [`WaveUpload`] arena.
     ///
-    /// Contiguous device destinations merge into fewer `cuMemcpyHtoDAsync`
-    /// calls out of locked host memory, and no pre-launch stream sync runs:
-    /// `self.stream` FIFO-orders these copies before the launch graph, and the
+    /// Contiguous device destinations merge before batched submission from
+    /// locked host memory, and no pre-launch stream sync runs: `self.stream`
+    /// FIFO-orders these copies before the launch graph, and the
     /// post-launch serving-stream drain proves the arena consumed before the
     /// next rung resets it. An optional trailing `(va, bytes)` override (for
     /// legacy `stage_state_words`) is packed in the same stream-ordered batch.
@@ -2677,21 +2797,32 @@ impl Serving {
     /// sync, the pageable fallback owns all submitted bytes and joins
     /// `self.stream` via a stop-aware bounded sync before returning so no
     /// unproven host pointer escapes into callers (`mtp.rs`, `reply_continue.rs`)
-    /// across subsequent `ensure_built`, launch, or tail-drain errors.
-    pub(crate) fn enqueue_prefill_frame(
+    /// across subsequent `ensure_built`, launch, or tail-drain errors (#563).
+    pub(crate) fn enqueue_prefill_frame_with_page_table(
         &mut self,
         frame: &Frame,
         launch: usize,
+        page_table: Option<(usize, &[i32])>,
         extra: Option<(u64, [u8; 4])>,
         label: &'static str,
     ) -> Result<Vec<Vec<u8>>> {
+        let pt_target = match page_table {
+            Some((slot, pages)) => crate::session::page_table_row_target(&self.s, slot, pages)?
+                .map(|(va, entries)| (va, pages, entries)),
+            None => None,
+        };
         let extra_slice = extra.as_ref().map(|(va, bytes)| (*va, bytes.as_slice()));
-        let packed = match self.prefill_upload.pack_launch_indexed(
-            frame,
-            launch,
-            extra_slice,
-            &self.s.staging,
-        ) {
+        let mut adm_shadow = self.wave_resident.begin_admission_burst();
+        let packed = match self
+            .prefill_upload
+            .pack_launch_with_page_table_indexed_admission(
+                frame,
+                launch,
+                pt_target,
+                extra_slice,
+                &self.s.staging,
+                &mut adm_shadow,
+            ) {
             Ok(packed) => packed,
             Err(error) => {
                 self.wave_resident.invalidate();
@@ -2702,6 +2833,7 @@ impl Serving {
             self.wave_resident.invalidate();
             let staged = self.enqueue_prefill_iter_pageable(
                 frame.writes.iter().filter(|write| write.launch == launch),
+                pt_target,
                 extra,
                 label,
             );
@@ -2726,7 +2858,10 @@ impl Serving {
             settled?;
             return Ok(Vec::new());
         }
-        if let Err(error) = self.submit_prefill_upload(label) {
+        if let Err(error) = self
+            .prefill_upload
+            .enqueue_copies_on(&self.s.cuda, self.stream, label)
+        {
             self.wave_resident.invalidate();
             return Err(error);
         }
@@ -2736,77 +2871,87 @@ impl Serving {
         // `copy_*` rows resident while bumping both epochs.
         self.wave_resident
             .invalidate_spans(&self.prefill_upload.copies);
+        self.wave_resident.set_pending_admission(adm_shadow);
         Ok(Vec::new())
     }
 
-    /// Enqueue a pre-indexed slice of dense/batched prefill writes (such as
-    /// `LaunchIndex::indices(k)` plus grammar extra writes) through the
-    /// persistent pinned [`WaveUpload`] arena with disjoint VA coalescing.
-    ///
-    /// Returns a [`PageableUploadOwner`] holding 100% of submitted bytes on the
-    /// pageable fallback path (or [`PageableUploadOwner::empty`] on the pinned
-    /// arena path, where bytes live in `self.prefill_upload` until
-    /// [`WaveUpload::synced`]). On a partial pageable enqueue error, the armed
-    /// owner is returned alongside the error so the caller can reclaim it if a
-    /// bounded recovery drain succeeds, or let [`Drop`] leak it otherwise.
     pub(crate) fn enqueue_prefill_writes(
         &mut self,
         writes: &[&ember_core::frame::FrameWrite],
         extra: Option<(u64, [u8; 4])>,
         label: &'static str,
     ) -> std::result::Result<PageableUploadOwner, (PageableUploadOwner, anyhow::Error)> {
-        let extra_slice = extra.as_ref().map(|(va, bytes)| (*va, bytes.as_slice()));
-        let packed =
-            match self
-                .prefill_upload
-                .pack_writes_indexed(writes, extra_slice, &self.s.staging)
-            {
-                Ok(packed) => packed,
-                Err(error) => {
-                    self.wave_resident.invalidate();
-                    return Err((PageableUploadOwner::empty(), error));
+        self.enqueue_prefill_writes_with_page_table(writes, None, extra, label)
+    }
+
+    pub(crate) fn enqueue_prefill_writes_with_page_table(
+        &mut self,
+        writes: &[&ember_core::frame::FrameWrite],
+        page_table: Option<(usize, &[i32])>,
+        extra: Option<(u64, [u8; 4])>,
+        label: &'static str,
+    ) -> std::result::Result<PageableUploadOwner, (PageableUploadOwner, anyhow::Error)> {
+        let pt_target = match page_table {
+            Some((slot, pages)) => {
+                match crate::session::page_table_row_target(&self.s, slot, pages) {
+                    Ok(target) => target.map(|(va, entries)| (va, pages, entries)),
+                    Err(error) => {
+                        self.wave_resident.invalidate();
+                        return Err((PageableUploadOwner::empty(), error));
+                    }
                 }
-            };
+            }
+            None => None,
+        };
+        let extra_slice = extra.as_ref().map(|(va, bytes)| (*va, bytes.as_slice()));
+        let mut adm_shadow = self.wave_resident.begin_admission_burst();
+        let packed = match self
+            .prefill_upload
+            .pack_writes_with_page_table_indexed_admission(
+                writes,
+                pt_target,
+                extra_slice,
+                &self.s.staging,
+                &mut adm_shadow,
+            ) {
+            Ok(packed) => packed,
+            Err(error) => {
+                self.wave_resident.invalidate();
+                return Err((PageableUploadOwner::empty(), error));
+            }
+        };
         if !packed {
             self.wave_resident.invalidate();
-            return self.enqueue_prefill_iter_pageable(writes.iter().copied(), extra, label);
+            return self.enqueue_prefill_iter_pageable(
+                writes.iter().copied(),
+                pt_target,
+                extra,
+                label,
+            );
         }
-        if let Err(error) = self.submit_prefill_upload(label) {
+        if let Err(error) = self
+            .prefill_upload
+            .enqueue_copies_on(&self.s.cuda, self.stream, label)
+        {
             self.wave_resident.invalidate();
             return Err((PageableUploadOwner::empty(), error));
         }
         self.wave_resident
             .invalidate_spans(&self.prefill_upload.copies);
+        self.wave_resident.set_pending_admission(adm_shadow);
         Ok(PageableUploadOwner::empty())
-    }
-
-    fn submit_prefill_upload(&mut self, label: &'static str) -> Result<()> {
-        if self.prefill_upload.copies.is_empty() {
-            return Ok(());
-        }
-        self.prefill_upload.unsynced = true;
-        let upload = &self.prefill_upload;
-        let arena = upload
-            .arena
-            .as_ref()
-            .expect("the prefill launch was packed into the arena");
-        for &(va, offset, len) in &upload.copies {
-            self.s
-                .cuda
-                .copy_htod_async(self.stream, va, arena.get(offset, len))
-                .with_context(|| format!("{label} at {va:#x}"))?;
-        }
-        Ok(())
     }
 
     fn enqueue_prefill_iter_pageable<'a>(
         &self,
         writes: impl IntoIterator<Item = &'a ember_core::frame::FrameWrite>,
+        page_table: Option<(u64, &[i32], usize)>,
         extra: Option<(u64, [u8; 4])>,
         label: &'static str,
     ) -> std::result::Result<PageableUploadOwner, (PageableUploadOwner, anyhow::Error)> {
-        enqueue_prefill_pageable_with(
+        enqueue_prefill_pageable_with_page_table(
             writes,
+            page_table,
             extra,
             |write| self.s.staging.staging_va(write),
             |va, data| {
@@ -2930,7 +3075,9 @@ mod tests {
         // Round two: a zero write over round one's non-zero bytes (stale arena
         // catches a missing reset), its contiguous neighbour (merges), and a
         // write larger than the initial capacity (the arena must grow).
-        let large: Vec<u8> = (0..(160 << 10)).map(|index| index as u8).collect();
+        let large: Vec<u8> = (0..(WaveUpload::CAPACITY + (64 << 10)))
+            .map(|index| index as u8)
+            .collect();
         assert!(large.len() > WaveUpload::CAPACITY);
         let after = b"5555".to_vec();
         let round_two: Vec<(u64, Option<&[u8]>, usize)> = vec![
@@ -3663,6 +3810,17 @@ mod tests {
     }
 
     #[test]
+    fn in_flight_page_append_allows_shorter_equal_or_changed_page_prefix() {
+        let base = [1, 0, 0, 0, 2, 0, 0, 0];
+        let tail = [3, 0, 0, 0];
+        assert_eq!(diff_subrange_appended(&base, &tail, &base[..4]), None);
+        assert_eq!(
+            diff_subrange_appended(&base, &tail, &[7, 0, 0, 0]),
+            Some((0, 1))
+        );
+    }
+
+    #[test]
     fn wide_diff_subrange_matches_byte_oracle_across_alignments() {
         fn oracle_diff(prev: &ResidentValue, new: &[u8]) -> Option<(usize, usize)> {
             if new.is_empty() {
@@ -3671,6 +3829,21 @@ mod tests {
             let prev_bytes: Vec<u8> = match prev {
                 ResidentValue::AllOnes(n) => vec![0xFF; *n],
                 ResidentValue::AllZeros(n) => vec![0x00; *n],
+                ResidentValue::LiveStateRow {
+                    state_slot,
+                    live_cols,
+                    len,
+                } => {
+                    let mut out = vec![0u8; *len as usize];
+                    fill_live_state_row_bytes(&mut out, *state_slot, *live_cols as usize);
+                    out
+                }
+                ResidentValue::PaddedOnes { prefix, total_len } => {
+                    let mut out = vec![0xFFu8; *total_len];
+                    let n = prefix.len().min(*total_len);
+                    out[..n].copy_from_slice(&prefix[..n]);
+                    out
+                }
                 ResidentValue::Bytes(v) => v.clone(),
             };
             let common = prev_bytes.len().min(new.len());
@@ -4071,7 +4244,7 @@ mod tests {
             })
             .unwrap());
         assert_eq!(resolve_calls, 0);
-        // Dropping an unsynced `WaveUpload` leaks its pinned arena safely.
+        // Dropping an unsynced `WaveUpload` leaks its pinned arena safely (#563).
         drop(upload);
 
         let mut lock_failed = WaveUpload::default();
@@ -4090,7 +4263,7 @@ mod tests {
         // 1. Nonzero payload (e.g. local `sampling_grammar_mask` Vec) + zero
         //    fill + trailing override are copied into `PageableUploadOwner` so
         //    no submitted slice borrows caller storage, and all bytes stay owned
-        //    through either `mark_drained()` or an unproven drop.
+        //    through either `mark_drained()` or an unproven drop (#563).
         let mut submitted_ptrs: Vec<(usize, usize, u64, Vec<u8>)> = Vec::new();
         let owner = {
             let grammar_mask = vec![0xA5u8; 4096];
@@ -4160,7 +4333,7 @@ mod tests {
 
         // 3. Partial mid-loop copy failure returns the armed owner alongside
         //    the error so a successful recovery drain reclaims it cleanly, while
-        //    a failed drain leaves it armed to leak safely via `Drop`.
+        //    a failed drain leaves it armed to leak safely via `Drop` (#563).
         let w2 = [
             make_frame_write("first_nonzero", 0x5000_0000, Some(vec![0x33u8; 512]), 512),
             make_frame_write("second_nonzero", 0x6000_0000, Some(vec![0x44u8; 512]), 512),
@@ -4262,6 +4435,109 @@ mod tests {
         .unwrap_err();
         assert!(err_d.to_string().contains("partial copy err D"));
         assert_eq!(drained_callbacks, 2);
+    }
+
+    #[test]
+    fn gb202_prefill4096_indexed_packer_and_pageable_match_frame_order_reference() {
+        use ember_core::{LoadPlan, Metadata};
+
+        const GB202: &[u8] = include_bytes!("../../../../../fixtures/gb202-manifest.bin");
+        let meta = Metadata::parse(GB202, u64::MAX).expect("gb202 manifest");
+        let model = meta.model_contract().expect("model contract");
+        let dir = meta.directory().expect("directory");
+        let plan = LoadPlan::build(&dir).expect("load plan");
+        let pkg = crate::contract_stage::PackageContracts {
+            path: std::path::PathBuf::from("gb202"),
+            model,
+            frontend: Default::default(),
+            max_sequence_tokens: 0,
+            serving_page_tokens: 0,
+            serving_concurrency: 0,
+            serving_model_id: String::new(),
+            serving_snapshots: 0,
+            prefill_chunk_size: 0,
+        };
+        let ids: Vec<u32> = (0..4096).collect();
+        let names = ["prefill4096"];
+        let (frame, reports) = crate::contract_stage::ladder(
+            &pkg,
+            &plan,
+            &names,
+            &ids,
+            None,
+            8,
+            &ember_core::stage::Sampling::default(),
+            &[],
+            &[Some((0, 4096))],
+            crate::contract_stage::Placement::default(),
+        )
+        .expect("real gb202 prefill4096 ladder stages");
+        assert_eq!(reports.len(), 1);
+
+        // Reference device image in exact frame order via `staging_va`.
+        let mut expected = DeviceImage::new();
+        let block = frame.block(0);
+        assert_eq!(block.len(), 17);
+        for w in &block {
+            let va = staging_va(w, &plan, &dir).expect("frame write resolves");
+            match w.data.as_deref() {
+                Some(bytes) => apply(&mut expected, va, bytes),
+                None => apply_zero(&mut expected, va, w.len),
+            }
+        }
+        assert_eq!(expected.len(), 179_436);
+
+        // Production `StagingIndex` + `LaunchIndex` + `pack_writes_indexed`.
+        let staging = crate::session::StagingIndex::new(&plan, &dir);
+        let launch_index = frame.launch_index();
+        let indexed_writes: Vec<&ember_core::frame::FrameWrite> = launch_index
+            .indices(0)
+            .iter()
+            .map(|&i| &frame.writes[i])
+            .collect();
+        let mut upload = WaveUpload::default();
+        assert!(upload
+            .pack_writes_indexed(&indexed_writes, None, &staging)
+            .unwrap());
+        let mut got_indexed = DeviceImage::new();
+        {
+            let arena = upload.arena.as_ref().unwrap();
+            for &(va, off, len) in &upload.copies {
+                apply(&mut got_indexed, va, arena.get(off, len));
+            }
+        }
+        assert_eq!(got_indexed, expected);
+        assert!(upload.copies.len() <= block.len());
+        upload.synced();
+
+        // Production `StagingIndex` + `pack_launch_indexed`.
+        assert!(upload
+            .pack_launch_indexed(&frame, 0, None, &staging)
+            .unwrap());
+        let mut got_launch = DeviceImage::new();
+        {
+            let arena = upload.arena.as_ref().unwrap();
+            for &(va, off, len) in &upload.copies {
+                apply(&mut got_launch, va, arena.get(off, len));
+            }
+        }
+        assert_eq!(got_launch, expected);
+        upload.synced();
+
+        // Production `StagingIndex` + `enqueue_prefill_pageable_with` owning all bytes.
+        let mut got_pageable = DeviceImage::new();
+        let mut owner = enqueue_prefill_pageable_with(
+            indexed_writes,
+            None,
+            |w| staging.staging_va(w),
+            |va, data| {
+                apply(&mut got_pageable, va, data);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(got_pageable, expected);
+        owner.mark_drained();
     }
 
     #[test]
@@ -4369,7 +4645,7 @@ mod tests {
         assert_eq!(&mem[..8], &[0xBB; 8]);
 
         // Mid-loop error after a packed copy was enqueued must return `Some(buf)`
-        // so callers can drain or leak it.
+        // so callers can drain or leak it per #563.
         let mut calls = 0usize;
         let (buf, err) = enqueue_writes_coalesced_pageable_with(
             &refs,
@@ -4385,7 +4661,7 @@ mod tests {
         assert!(err.is_some());
         assert!(
             buf.is_some(),
-            "enqueued packed buffer must be returned for a recovery drain"
+            "enqueued packed buffer must be returned for #563 drain"
         );
 
         // Up-front VA resolution failure returns `(None, Some(err))` with 0 copies.
@@ -4699,3 +4975,8 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, not(feature = "cuda")))]
+mod direct_spec_override_tests;
+#[cfg(all(test, not(feature = "cuda")))]
+mod window_test;

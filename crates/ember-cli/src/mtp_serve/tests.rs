@@ -262,7 +262,7 @@ fn lane(
     Ok((host, device))
 }
 
-pub(crate) fn packed_catalog(names: &[&str]) -> SpeculativeCatalog {
+fn packed_catalog(names: &[&str]) -> SpeculativeCatalog {
     let PackageEligibility::Eligible(catalog) =
         SpeculativeCatalog::classify(&model(names.iter().map(|name| speculative(name)).collect()))
     else {
@@ -499,6 +499,48 @@ fn packed_speculative_with_a_non_speculative_kind_is_corrupt() {
         SpeculativeCatalog::classify(&model(vec![wrong_kind])),
         PackageEligibility::Unusable(SpecRefusal::CorruptGraph { .. })
     ));
+}
+
+#[test]
+fn real_catalog_geometry_drives_graph_selection() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/mtp-catalog-and-rounds.json"
+    ))
+    .unwrap();
+    let names: Vec<String> = fixture["graphs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|graph| graph["name"].as_str().unwrap().to_string())
+        .collect();
+    let PackageEligibility::Eligible(catalog) =
+        SpeculativeCatalog::classify(&model(names.iter().map(|name| speculative(name)).collect()))
+    else {
+        panic!("the measured 19-graph catalog must be eligible");
+    };
+    assert_eq!(catalog.graphs().len(), 19);
+    assert_eq!(catalog.max_batch(), 16);
+    assert_eq!(
+        catalog.graph_for(1, 6, false).unwrap().name,
+        "speculative1x6"
+    );
+    assert_eq!(
+        catalog.graph_for(3, 6, false).unwrap().name,
+        "speculative4x4"
+    );
+    assert_eq!(
+        catalog.graph_for(5, 6, false).unwrap().name,
+        "speculative8x2"
+    );
+    assert_eq!(
+        catalog.graph_for(9, 6, false).unwrap().name,
+        "speculative16x1"
+    );
+    assert_eq!(
+        catalog.graph_for(2, 6, true).unwrap().name,
+        "speculative2x1"
+    );
+    assert!(catalog.graph_for(17, 6, false).is_err());
 }
 
 #[test]
@@ -891,6 +933,11 @@ fn acceptance_survival_is_monotone_and_preserves_observed_depth() {
 /// The arm prices the rung the width chooser would run, not the aggregate
 /// window that still holds a retired faster rung.
 ///
+/// The #615 post-merge A/B (`david/ember#615` comment 28133) is the
+/// receipt: C1 `ab-ba` ran 127 of 285 rounds on `speculative1x1` (131.5
+/// tok/s) while the dense arm served 142.6. The aggregate spec window was
+/// faster because it still held wide-rung rounds the chooser had left; the
+/// best measured rung is the one the arm must compare.
 #[test]
 fn the_dense_arm_is_not_beaten_by_a_retired_faster_rung() {
     let mut policy = DenseFallbackPolicy::default();
@@ -1121,6 +1168,12 @@ fn a_late_fast_outlier_cannot_flip_the_windowed_rate() {
 
 #[test]
 fn a_variable_token_arm_is_priced_by_its_served_rate() {
+    // The C1 ladder's 7-draft round: 15,769 us p50, 1 token emitted on 27 %
+    // of rounds and 2 on another 27 % (issue #564, comment 24442). A
+    // nine-round window of that shape has a median round of two tokens
+    // (126.8 tok/s) while the arm served 25 tokens in 141,921 us =
+    // 176.2 tok/s. Pricing the median round would keep the 147.8 tok/s
+    // dense step; pricing the served rate takes the 17 % faster arm.
     let mut policy = DenseFallbackPolicy::default();
     for _ in 0..RATE_WINDOW {
         policy.observe_dense(1, 6_767, RoundKind::Steady);
@@ -1163,6 +1216,11 @@ fn a_slower_speculative_arm_stays_dense() {
 
 #[test]
 fn a_graph_build_is_not_a_rate_sample() {
+    // A cold 16-token request speculates four rounds; each is the first
+    // launch of a shape and pays its capture (issue #564, comment 24872:
+    // four `spec round` lines in the 41k cell, then seven `measured-dense`
+    // requests; comment 24442: 185-201 ms with `stage_us` 156-173 ms).
+    // Those rounds are one-time, not rates.
     let mut policy = DenseFallbackPolicy::default();
     for micros in [185_000, 191_000, 197_000, 201_000] {
         policy.observe_spec(1, 1, micros, RoundKind::Build);
@@ -1344,6 +1402,8 @@ fn one_lane_acceptance_updates_only_the_offered_depths() {
     assert_eq!(costs.width_estimate().rounds(), before);
 }
 
+/// The P8 arm's post-sweep round p50 per rung (`david/ember#603` comment
+/// 30846), microseconds. The synthetic planner only needs the ordering.
 fn agent_cost(width: usize) -> u64 {
     match width {
         2 => 8_620,
@@ -1414,6 +1474,10 @@ fn the_controller_plans_from_its_own_rounds() {
     );
 }
 
+/// The DSV4.1 export names its one-lane rungs below eight tokens
+/// `drafts{T-1}` (#998 c92303), so the ladder mixes depths at width eight.
+/// Every rung still plans its full extent `T`, the calibration visits all of
+/// them, and a low-acceptance stretch still moves the choice narrow.
 #[test]
 fn a_mixed_depth_one_lane_ladder_plans_every_rung_at_its_extent() {
     let names: Vec<String> = (2..=8)
@@ -1508,6 +1572,60 @@ fn calibrated_one_lane_does_not_pin_a_foreign_boot_or_a_cohort() {
         let plan = |c| cohort.plan_with_costs(&lanes, &policy, c).unwrap();
         assert_eq!(plan(&costs), plan(&foreign));
     }
+}
+
+#[test]
+#[ignore = "CPU graph-selection replay of the on-disk real-agent pool"]
+fn calibrated_one_lane_real_pool() {
+    #[derive(serde::Deserialize)]
+    struct Trace {
+        turns: Vec<Turn>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Turn {
+        max_tokens: usize,
+        recorded: Recorded,
+    }
+    #[derive(serde::Deserialize)]
+    struct Recorded {
+        prompt_tokens: usize,
+    }
+
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/agent-replay/traces");
+    let (catalog, policy, _) = recorded_c1_choice();
+    let costs = ml19_costs();
+    let (mut traces, mut turns, mut positions) = (0, 0, 0);
+    for entry in dir.read_dir().unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if !(name.starts_with("real-") && name.ends_with(".json.gz")) {
+            continue;
+        }
+        let reader = flate2::read::GzDecoder::new(std::fs::File::open(path).unwrap());
+        let trace: Trace = serde_json::from_reader(std::io::BufReader::new(reader)).unwrap();
+        traces += 1;
+        for turn in trace.turns {
+            turns += 1;
+            let budget = turn.max_tokens;
+            let prompt = turn.recorded.prompt_tokens;
+            let (mut host, _) = lane(1, prompt, 1, budget, prompt + budget).unwrap();
+            // Visit every possible decode start: the traces have budgets but
+            // no per-round accept/reject outcomes. Do not invent a token stream.
+            for generated in 1..budget {
+                host.lane.generated = generated;
+                host.lane.consumed = prompt + generated - 1;
+                let plan = catalog
+                    .plan_with_costs(std::slice::from_ref(&host), &policy, &costs)
+                    .unwrap();
+                assert_eq!(plan.named.graph.packed, 7);
+                assert_eq!(plan.lengths, [Some((budget - generated).min(7))]);
+                positions += 1;
+            }
+        }
+    }
+    assert!(positions > 0 && traces > 0);
+    println!("{traces} traces, {turns} turns, {positions} legal decode starts: all P7");
 }
 
 #[test]
@@ -1658,6 +1776,9 @@ fn a_forecast_seeded_at_the_current_generation_carries_full_weight() {
 
 #[test]
 fn a_slower_speculative_model_makes_every_step_dense() {
+    // The ticket's acceptance test: after both one-lane rates are measured
+    // and speculation is slower, every admission — every step of a stream
+    // or of a multi-lane wave — chooses dense.
     let mut policy = DenseFallbackPolicy::default();
     policy.observe_spec(1, 1, 23_000, RoundKind::Steady);
     policy.observe_dense(1, 6_500, RoundKind::Steady);
@@ -1707,6 +1828,396 @@ fn arm_reasons_are_distinct_trace_words() {
     );
     assert_eq!(ArmReason::ProbeSpeculative.as_str(), "probe-speculative");
     assert_eq!(ArmReason::ProbeDense.as_str(), "probe-dense");
+}
+
+/// The measured gb202 manifest, its load plan and the signed facts. No
+/// package payload and no device: the manifest carries the plan, graph
+/// contracts and BaseModel/ServingContract records.
+fn gb202() -> (ModelContract, LoadPlan, SpecPackageFacts) {
+    let raw: &'static [u8] = include_bytes!("../../../../fixtures/gb202-manifest.bin");
+    let meta = Metadata::parse(raw, u64::MAX).expect("gb202 manifest");
+    let model = meta.model_contract().expect("model contract");
+    let dir = meta.directory().expect("directory");
+    let plan = LoadPlan::build(&dir).expect("load plan");
+    let facts = SpecPackageFacts::from_metadata(&meta, VOCAB);
+    (model, plan, facts)
+}
+
+fn push_buffer(plan: &mut LoadPlan, name: &str, shape: &[u64], dtype: &str) {
+    plan.buffers.push(ember_core::plan::BufferBinding {
+        name: name.to_string(),
+        capacity: shape.iter().product::<u64>() * 4,
+        dtype: dtype.to_string(),
+        shape: shape.to_vec(),
+        device: Some("device-test".to_string()),
+        offset: None,
+        arena_selector: None,
+    });
+}
+
+#[test]
+fn the_measured_gb202_package_passes_the_package_matrix() {
+    let (model, plan, facts) = gb202();
+    assert_eq!(facts.manifest_version, 4);
+    assert_eq!(facts.base_vocabulary, VOCAB as u64);
+    assert_eq!(facts.base_spec, "mtp");
+    assert!(!facts.base_model.is_empty());
+    assert!(!facts.base_commit.is_empty());
+    assert_eq!(facts.declared_widths, vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(facts.eos_ids, vec![248046, 248044]);
+    assert_eq!(facts.tokenizer_id_space, VOCAB);
+
+    let eligibility = SpeculativeCatalog::validate_package(&model, &plan, &facts)
+        .expect("the measured gb202 surface validates");
+    let PackageEligibility::Eligible(catalog) = eligibility else {
+        panic!("gb202 must be eligible");
+    };
+    assert_eq!(catalog.graphs().len(), 19);
+    assert_eq!(catalog.max_batch(), 16);
+    assert_eq!(catalog.max_width(), 6);
+}
+
+#[test]
+fn payload2_abi6_contract3_accepts_the_measured_surface() {
+    let (model, plan, facts) = gb202();
+    let facts = SpecPackageFacts {
+        manifest_version: 2,
+        execution_abi: Some(6),
+        contract_version: Some(3),
+        package_identity: "gb202-package".to_string(),
+        serving_model_id: "gb202".to_string(),
+        serving_identity: "ab".repeat(32),
+        pages: 64,
+        state_rows: 16,
+        page_tokens: 128,
+        proposal_source: "mtp".to_string(),
+        ..facts
+    };
+    assert_eq!(facts.declared_widths, vec![1, 2, 3, 4, 5, 6]);
+    let eligibility = SpeculativeCatalog::validate_package(&model, &plan, &facts)
+        .expect("a payload-2 ABI 6 / contract 3 surface validates");
+    let PackageEligibility::Eligible(catalog) = eligibility else {
+        panic!("payload-2 ABI 6 with contract 3 must be eligible");
+    };
+    assert_eq!(catalog.graphs().len(), 19);
+    assert_eq!(catalog.max_batch(), 16);
+    assert_eq!(catalog.max_width(), 6);
+}
+
+#[test]
+fn a_dense_package_is_a_fallback_not_a_refusal() {
+    let dense = GraphContract {
+        pending_token: None,
+        name: "decode1".to_string(),
+        kind: 5,
+        state_rows_per_request: 1,
+        draft_cursor_lag: None,
+        inputs: Vec::new(),
+    };
+    let (_, plan, _) = gb202();
+    // A format-6 package with no speculative surface still falls back; the
+    // refusal is only for a v6 package that claims one.
+    let facts = SpecPackageFacts {
+        manifest_version: 6,
+        ..SpecPackageFacts::default()
+    };
+    assert_eq!(
+        SpeculativeCatalog::validate_package(&model(vec![dense]), &plan, &facts)
+            .expect("a dense package is not a refusal"),
+        PackageEligibility::NoSpeculativeGraphs
+    );
+}
+
+#[test]
+fn structural_refusals_are_typed() {
+    let (model_v4, plan, facts) = gb202();
+    let mut missing = speculative("speculative1x3");
+    missing
+        .inputs
+        .retain(|input| input.name != "draft_page_tables");
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&model(vec![missing]), &plan, &facts),
+        Err(SpecRefusal::MissingDraft { .. })
+    ));
+
+    let mut corrupt = speculative("speculative1x3");
+    corrupt.inputs[0].indexing = 2;
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&model(vec![corrupt]), &plan, &facts),
+        Err(SpecRefusal::CorruptGraph { .. })
+    ));
+
+    let mut extra = speculative("speculative1x3");
+    extra.inputs.push(ContractInput {
+        name: "surprise".to_string(),
+        source: 99,
+        indexing: 1,
+        value_offset: 0,
+        padding: 0,
+        tensor: None,
+    });
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&model(vec![extra]), &plan, &facts),
+        Err(SpecRefusal::CorruptGraph { .. })
+    ));
+
+    let mut graphs = model_v4.graphs.clone();
+    graphs.push(speculative("speculative1x3"));
+    let duplicate = ModelContract {
+        graphs,
+        ..model_v4.clone()
+    };
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&duplicate, &plan, &facts),
+        Err(SpecRefusal::DuplicateGraph { .. })
+    ));
+
+    // A separate proposal/verification graph is a different ABI, but a graph
+    // outside every served name family is present/not used: it must not refuse
+    // the package that also captures the complete operation.
+    let mut graphs = model_v4.graphs.clone();
+    graphs.push(GraphContract {
+        pending_token: None,
+        name: "proposal1".to_string(),
+        kind: 10,
+        state_rows_per_request: 1,
+        draft_cursor_lag: None,
+        inputs: Vec::new(),
+    });
+    let proposal = ModelContract {
+        graphs,
+        ..model_v4.clone()
+    };
+    let PackageEligibility::Eligible(catalog) =
+        SpeculativeCatalog::validate_package(&proposal, &plan, &facts)
+            .expect("an unserved proposal graph does not refuse the package")
+    else {
+        panic!("the complete speculative graphs must stay eligible");
+    };
+    assert!(catalog
+        .graphs()
+        .iter()
+        .all(|graph| graph.name != "proposal1"));
+}
+
+#[test]
+fn width_base_vocab_and_abi_refusals_are_typed() {
+    let (model_v4, plan, facts) = gb202();
+
+    let mut narrow = facts.clone();
+    narrow.declared_widths = vec![1, 2];
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&model_v4, &plan, &narrow),
+        Err(SpecRefusal::WrongWidth { .. })
+    ));
+
+    let mut wider = facts.clone();
+    wider.declared_widths.push(7);
+    assert!(
+        matches!(
+            SpeculativeCatalog::validate_package(&model_v4, &plan, &wider),
+            Ok(PackageEligibility::Eligible(_))
+        ),
+        "a declared width without a captured graph is a ceiling"
+    );
+
+    let mut no_widths = facts.clone();
+    no_widths.declared_widths.clear();
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&model_v4, &plan, &no_widths),
+        Err(SpecRefusal::WrongWidth { .. })
+    ));
+
+    let mut stale = facts.clone();
+    stale.base_commit.clear();
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&model_v4, &plan, &stale),
+        Err(SpecRefusal::StaleBase { .. })
+    ));
+
+    let mut not_mtp = facts.clone();
+    not_mtp.base_spec = "dense".to_string();
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&model_v4, &plan, &not_mtp),
+        Err(SpecRefusal::StaleBase { .. })
+    ));
+
+    let mut base_vocab = facts.clone();
+    base_vocab.base_vocabulary = 1;
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&model_v4, &plan, &base_vocab),
+        Err(SpecRefusal::MismatchedVocab { .. })
+    ));
+
+    let mut tokenizer = facts.clone();
+    tokenizer.tokenizer_id_space = VOCAB + 1;
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&model_v4, &plan, &tokenizer),
+        Err(SpecRefusal::MismatchedVocab { .. })
+    ));
+
+    let mut eos = facts.clone();
+    eos.eos_ids.push(VOCAB as u64 + 4);
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&model_v4, &plan, &eos),
+        Err(SpecRefusal::MismatchedVocab { .. })
+    ));
+
+    let mut v6 = facts.clone();
+    v6.manifest_version = 6;
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&model_v4, &plan, &v6),
+        Err(SpecRefusal::UnsupportedAbi { .. })
+    ));
+
+    let mut short = plan.clone();
+    short
+        .buffers
+        .iter_mut()
+        .find(|buffer| buffer.name == "completion_records")
+        .expect("measured completion table")
+        .shape = vec![2, 16, 8];
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&model_v4, &short, &facts),
+        Err(SpecRefusal::UnsupportedAbi { .. })
+    ));
+
+    let mut wrong_dtype = plan.clone();
+    wrong_dtype
+        .buffers
+        .iter_mut()
+        .find(|buffer| buffer.name == "completion_records")
+        .expect("measured completion table")
+        .dtype = "float32".to_string();
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&model_v4, &wrong_dtype, &facts),
+        Err(SpecRefusal::UnsupportedAbi { .. })
+    ));
+
+    let mut absent = plan.clone();
+    absent
+        .buffers
+        .retain(|buffer| buffer.name != "completion_records");
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&model_v4, &absent, &facts),
+        Err(SpecRefusal::UnsupportedAbi { .. })
+    ));
+
+    let mut missing_input = plan.clone();
+    missing_input
+        .buffers
+        .retain(|buffer| buffer.name != "query_lengths");
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&model_v4, &missing_input, &facts),
+        Err(SpecRefusal::CorruptGraph { .. })
+    ));
+
+    let mut violated = plan;
+    violated.violations.push("synthetic violation".to_string());
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&model_v4, &violated, &facts),
+        Err(SpecRefusal::CorruptGraph { .. })
+    ));
+}
+
+#[test]
+fn completion_layout_reads_the_declared_capacity() {
+    let (model, mut plan, _) = gb202();
+    plan.buffers
+        .iter_mut()
+        .find(|buffer| buffer.name == "completion_records")
+        .expect("measured completion table")
+        .shape = vec![2, 16, 21];
+    let layout = completion_layout(&plan, 5).expect("T=5 is a complete 21-word row");
+    assert_eq!(
+        (layout.lanes(), layout.words(), layout.token_capacity()),
+        (16, 21, Some(5))
+    );
+
+    // A declared T=8 table is not the package's T=5 geometry.
+    let error = completion_layout(&plan, 8).unwrap_err().to_string();
+    assert!(error.contains("21"), "{error}");
+    assert!(error.contains("completion_token_capacity 8"), "{error}");
+    // Zero has no token slot. A T=9 row is legal (an unserved wide graph can
+    // force one); it simply is not this package's 21-word geometry.
+    let error = completion_layout(&plan, 0).unwrap_err().to_string();
+    assert!(error.contains("completion_token_capacity is 0"), "{error}");
+    let error = completion_layout(&plan, 9).unwrap_err().to_string();
+    assert!(error.contains("25"), "{error}");
+    assert!(error.contains("completion_token_capacity 9"), "{error}");
+
+    // The survival frame follows the declared depth: T-1 = 4.
+    let PackageEligibility::Eligible(catalog) = SpeculativeCatalog::classify(&model) else {
+        panic!("the gb202 catalogue must classify");
+    };
+    let mut survival = plan.clone();
+    push_buffer(
+        &mut survival,
+        "completion_speculative_survival",
+        &[2, 16, 4],
+        "float32",
+    );
+    validate_confidence(&survival, layout, &catalog, 5).unwrap();
+    let mut too_deep = survival;
+    if let Some(buffer) = too_deep
+        .buffers
+        .iter_mut()
+        .find(|buffer| buffer.name == "completion_speculative_survival")
+    {
+        buffer.shape = vec![2, 16, 7];
+    }
+    let error = validate_confidence(&too_deep, layout, &catalog, 5)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("[2, 16, 4]"), "{error}");
+}
+
+#[test]
+fn confidence_frames_are_validated_when_present() {
+    let (model_v4, plan, facts) = gb202();
+
+    let mut malformed = plan.clone();
+    push_buffer(
+        &mut malformed,
+        "completion_speculative_survival",
+        &[2, 16, 6],
+        "float32",
+    );
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&model_v4, &malformed, &facts),
+        Err(SpecRefusal::MalformedConfidenceFrame { .. })
+    ));
+
+    let mut wrong_type = plan.clone();
+    push_buffer(
+        &mut wrong_type,
+        "completion_speculative_survival",
+        &[2, 16, 7],
+        "bfloat16",
+    );
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&model_v4, &wrong_type, &facts),
+        Err(SpecRefusal::MalformedConfidenceFrame { .. })
+    ));
+
+    let mut unknown = plan.clone();
+    push_buffer(&mut unknown, "proposal_confidence", &[2, 16, 7], "float32");
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&model_v4, &unknown, &facts),
+        Err(SpecRefusal::UnsupportedAbi { .. })
+    ));
+
+    let mut valid = plan;
+    push_buffer(
+        &mut valid,
+        "completion_speculative_survival",
+        &[2, 16, 7],
+        "float32",
+    );
+    assert!(matches!(
+        SpeculativeCatalog::validate_package(&model_v4, &valid, &facts),
+        Ok(PackageEligibility::Eligible(_))
+    ));
 }
 
 #[test]
@@ -2078,7 +2589,7 @@ fn page_and_context_bounds_are_per_lane_not_wave_shared() {
 
 fn fixture_key() -> [u8; 32] {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/packages/publisher-abi5-fixture.json");
+        .join("../../fixtures/publisher-abi5-fixture.json");
     let raw = std::fs::read(path).expect("publisher profile");
     let value: serde_json::Value = serde_json::from_slice(&raw).expect("publisher JSON");
     let entry = value.as_array().map(|a| a[0].clone()).unwrap_or(value);
@@ -2092,7 +2603,7 @@ fn fixture_key() -> [u8; 32] {
 
 fn fixture_eligibility(name: &str) -> PackageEligibility {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/packages")
+        .join("../../fixtures")
         .join(name);
     let mut pkg = ember_core::Package::open(&path).expect("fixture opens");
     let raw = pkg.manifest_raw.clone();
@@ -2167,7 +2678,7 @@ fn abi5_speculative_surface_refusals_are_typed() {
     // guard adds; the eligibility cases above still cover the MTP-specific
     // refusals.
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/packages/abi5-ple-spec-bad-completion.safetensors");
+        .join("../../fixtures/abi5-ple-spec-bad-completion.safetensors");
     let mut pkg = ember_core::Package::open(&path).expect("fixture opens");
     let error = pkg
         .verify_serving(&fixture_key())
@@ -2409,6 +2920,8 @@ fn continuation(name: &str, device_prefix: bool) -> GraphContract {
     }
 }
 
+/// The upstream recipes #48 packed copy shape: today's eight ABI-6 inputs plus
+/// the four copy-proposal rows the recipe appends to every packed graph.
 fn continuation_copy(name: &str, device_prefix: bool) -> GraphContract {
     let mut graph = continuation(name, device_prefix);
     for required in REQUIRED_INPUTS
@@ -2438,6 +2951,9 @@ fn dsv41_abi6_model(graphs: Vec<GraphContract>) -> ModelContract {
     model
 }
 
+/// The synthetic ABI-6 load plan. With `with_copy` the four copy buffers use
+/// recipes #48's dtypes and row widths: int64 ids at `[slots, copy_width]`,
+/// int32 count, int64 consumed and generation, one row per request slot.
 fn dsv41_abi6_plan(graphs: &[GraphContract], with_copy: bool) -> LoadPlan {
     let mut plan = synthetic_plan(graphs, true, true, &[2, 16, 7], "int32");
     if with_copy {
@@ -2529,6 +3045,11 @@ fn dsv41_eight_input_catalog_is_eligible_and_selects_the_speculative_family() {
     assert_eq!(plan.lengths, vec![Some(1)]);
 }
 
+/// recipes #48 appends four copy-proposal inputs to every packed DSV4.1
+/// speculative graph: the eight ABI-6 forward inputs plus copy_token_ids (31),
+/// copy_token_count (32), copy_expected_consumed (33) and copy_generation (34).
+/// The package is still ABI 6 and selects the same graphs as today's
+/// eight-input catalogue; only the declared rows and their buffers differ.
 #[test]
 fn dsv41_twelve_input_copy_catalog_selects_the_same_graphs_as_the_eight() {
     let facts = payload2_facts();
@@ -3231,15 +3752,14 @@ fn split_catalog_classifies_ab_split_only_and_refuses_unpaired_or_missing_confid
     assert_eq!(split_cat.max_batch(), 4);
     assert_eq!(split_cat.max_width(), 8);
     assert_eq!(split_cat.max_drafts(), 7);
-    assert_eq!(
-        split_cat.wide_cohort_cap(&VerificationPolicy {
-            draft_tokens: 7,
-            max_verification_tokens: 0,
-            adaptive: true,
-            alpha: 1.0,
-        }),
-        4
+    let policy = VerificationPolicy::for_catalog(&split_cat);
+    assert_eq!(policy.max_verification_tokens, 16);
+    assert_eq!(split_cat.wide_cohort_cap(&policy), 4);
+    let (_, c4, _) = cohort_defaults::resolve(
+        &policy,
+        Some(&split_cat.clone().with_sampler(SpecSampler::VocabularyUnfiltered)),
     );
+    assert!(c4, "B4/P8 is present even without a fused target");
     assert!(
         split_cat
             .planning_graphs()

@@ -103,7 +103,7 @@ pub(crate) struct NetConn {
     /// identical and the body is suppressed (`write_http_with_id`).
     pub(crate) head: bool,
     /// The generated or echoed `x-request-id` for a generation response
-    ///. `None` on non-generation routes,
+    /// (`helios/src/server/http.rs:39-43`). `None` on non-generation routes,
     /// exactly where the official router has no such handler.
     pub(crate) request_id: Option<String>,
     /// The request's `Origin` when `--cors-origin` lists it. Every response
@@ -399,7 +399,7 @@ pub(crate) fn write_http<W: std::io::Write + ?Sized>(
 
 /// [`write_http`] plus the transport extensions a generation response owns: a
 /// `HEAD` request sends the same headers without the body, the official
-/// `x-request-id` header is added when the
+/// `x-request-id` header (`helios/src/server/http.rs:39-43`) is added when the
 /// route minted or echoed one, and `cors` is the already-rendered CORS grant
 /// (empty unless `--cors-origin` matched this request's `Origin`).
 pub(crate) fn write_http_with_id<W: std::io::Write + ?Sized>(
@@ -581,11 +581,769 @@ pub(crate) fn http_response_bytes(
     out
 }
 
+#[inline(always)]
+fn idspace_is_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+#[inline(always)]
+fn idspace_skip_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && idspace_is_ws(bytes[*pos]) {
+        *pos += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn idspace_has_avx2() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let yes = std::arch::is_x86_feature_detected!("avx2");
+            STATE.store(if yes { 1 } else { 2 }, Ordering::Relaxed);
+            yes
+        }
+    }
+}
+
+/// # Safety
+/// Caller must verify `is_x86_feature_detected!("avx2")`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn idspace_ascii_prefix_avx2(bytes: &[u8]) -> usize {
+    use std::arch::x86_64::*;
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    let mut i = 0usize;
+    while i + 64 <= len {
+        // SAFETY: `i + 64 <= len` guarantees 64 readable bytes at `ptr.add(i)`.
+        let v0 = unsafe { _mm256_loadu_si256(ptr.add(i).cast::<__m256i>()) };
+        // SAFETY: `i + 64 <= len` guarantees 32 readable bytes at `ptr.add(i + 32)`.
+        let v1 = unsafe { _mm256_loadu_si256(ptr.add(i + 32).cast::<__m256i>()) };
+        if _mm256_movemask_epi8(_mm256_or_si256(v0, v1)) != 0 {
+            break;
+        }
+        i += 64;
+    }
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len` guarantees 32 readable bytes at `ptr.add(i)`.
+        let v = unsafe { _mm256_loadu_si256(ptr.add(i).cast::<__m256i>()) };
+        if _mm256_movemask_epi8(v) != 0 {
+            break;
+        }
+        i += 32;
+    }
+    i
+}
+
+#[inline]
+fn idspace_is_valid_utf8_fast(bytes: &[u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len() >= 32 && idspace_has_avx2() {
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            // SAFETY: `idspace_has_avx2()` confirmed AVX2 support.
+            pos += unsafe { idspace_ascii_prefix_avx2(&bytes[pos..]) };
+            while pos < bytes.len() && bytes[pos] < 0x80 {
+                pos += 1;
+            }
+            if pos == bytes.len() {
+                return true;
+            }
+            let start = pos;
+            while pos < bytes.len() && bytes[pos] >= 0x80 {
+                pos += 1;
+            }
+            if std::str::from_utf8(&bytes[start..pos]).is_err() {
+                return false;
+            }
+        }
+        return true;
+    }
+    std::str::from_utf8(bytes).is_ok()
+}
+
+#[inline(always)]
+fn idspace_find_string_special_swar(bytes: &[u8], mut pos: usize) -> (usize, bool) {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const CTRL: u64 = u64::from_ne_bytes([0x20; 8]);
+    const QUOTES: u64 = u64::from_ne_bytes([b'"'; 8]);
+    const SLASHES: u64 = u64::from_ne_bytes([b'\\'; 8]);
+    let mut hi_or = 0u64;
+    while pos + 8 <= bytes.len() {
+        let word = u64::from_ne_bytes(bytes[pos..pos + 8].try_into().expect("8 bytes"));
+        let q = word ^ QUOTES;
+        let s = word ^ SLASHES;
+        let hits = (q.wrapping_sub(LO) & !q & HI)
+            | (s.wrapping_sub(LO) & !s & HI)
+            | (word.wrapping_sub(CTRL) & !word & HI);
+        if hits != 0 {
+            #[cfg(target_endian = "little")]
+            {
+                let lane = (hits.trailing_zeros() as usize) >> 3;
+                let prefix_mask = if lane == 0 {
+                    0
+                } else {
+                    u64::MAX >> (64 - lane * 8)
+                };
+                hi_or |= (word & prefix_mask) & HI;
+                return (pos + lane, hi_or != 0);
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                break;
+            }
+        }
+        hi_or |= word & HI;
+        pos += 8;
+    }
+    let mut non_ascii = hi_or != 0;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b == b'"' || b == b'\\' || b < 0x20 {
+            return (pos, non_ascii);
+        }
+        if b >= 0x80 {
+            non_ascii = true;
+        }
+        pos += 1;
+    }
+    (pos, non_ascii)
+}
+
+/// # Safety
+/// Caller must verify `is_x86_feature_detected!("avx2")`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn idspace_find_string_special_avx2(bytes: &[u8], mut pos: usize) -> (usize, bool) {
+    use std::arch::x86_64::*;
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    let v_ctrl_hi = _mm256_set1_epi8(0x1f);
+    let v_quot = _mm256_set1_epi8(b'"' as i8);
+    let v_bslash = _mm256_set1_epi8(b'\\' as i8);
+    let mut hi_or = _mm256_setzero_si256();
+    while pos + 32 <= len {
+        // SAFETY: `pos + 32 <= len` guarantees 32 readable bytes at `ptr.add(pos)`.
+        let v = unsafe { _mm256_loadu_si256(ptr.add(pos).cast::<__m256i>()) };
+        let is_ctrl = _mm256_cmpeq_epi8(_mm256_max_epu8(v, v_ctrl_hi), v_ctrl_hi);
+        let is_quot = _mm256_cmpeq_epi8(v, v_quot);
+        let is_bslash = _mm256_cmpeq_epi8(v, v_bslash);
+        let any = _mm256_or_si256(is_ctrl, _mm256_or_si256(is_quot, is_bslash));
+        let mask = _mm256_movemask_epi8(any) as u32;
+        if mask != 0 {
+            let lane = mask.trailing_zeros();
+            let prefix_hi = if lane == 0 {
+                0
+            } else {
+                (_mm256_movemask_epi8(v) as u32) & ((1u32 << lane) - 1)
+            };
+            let non_ascii = _mm256_movemask_epi8(hi_or) != 0 || prefix_hi != 0;
+            return (pos + lane as usize, non_ascii);
+        }
+        hi_or = _mm256_or_si256(hi_or, v);
+        pos += 32;
+    }
+    let prev_na = _mm256_movemask_epi8(hi_or) != 0;
+    let (hit, tail_na) = idspace_find_string_special_swar(bytes, pos);
+    (hit, prev_na || tail_na)
+}
+
+#[inline(always)]
+fn idspace_find_string_special(bytes: &[u8], pos: usize) -> (usize, bool) {
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len().saturating_sub(pos) >= 32 && idspace_has_avx2() {
+        // SAFETY: `idspace_has_avx2()` confirmed AVX2 support.
+        return unsafe { idspace_find_string_special_avx2(bytes, pos) };
+    }
+    idspace_find_string_special_swar(bytes, pos)
+}
+
+#[inline(always)]
+fn idspace_hex4(bytes: &[u8], pos: usize) -> Option<u16> {
+    if pos + 4 > bytes.len() {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in &bytes[pos..pos + 4] {
+        let nib = match b {
+            b'0'..=b'9' => u16::from(b - b'0'),
+            b'a'..=b'f' => u16::from(b - b'a' + 10),
+            b'A'..=b'F' => u16::from(b - b'A' + 10),
+            _ => return None,
+        };
+        val = (val << 4) | nib;
+    }
+    Some(val)
+}
+
+fn idspace_skip_string(bytes: &[u8], pos: &mut usize) -> Option<(std::ops::Range<usize>, bool)> {
+    if bytes.get(*pos) != Some(&b'"') {
+        return None;
+    }
+    *pos += 1;
+    let start = *pos;
+    let mut escaped = false;
+    let mut saw_non_ascii = false;
+    loop {
+        let (hit, non_ascii) = idspace_find_string_special(bytes, *pos);
+        saw_non_ascii |= non_ascii;
+        if hit >= bytes.len() {
+            return None;
+        }
+        match bytes[hit] {
+            b'"' => {
+                if saw_non_ascii && !idspace_is_valid_utf8_fast(&bytes[start..hit]) {
+                    return None;
+                }
+                *pos = hit + 1;
+                return Some((start..hit, escaped));
+            }
+            b'\\' => {
+                escaped = true;
+                let esc = *bytes.get(hit + 1)?;
+                match esc {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                        *pos = hit + 2;
+                    }
+                    b'u' => {
+                        let code = idspace_hex4(bytes, hit + 2)?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if bytes.get(hit + 6) != Some(&b'\\')
+                                || bytes.get(hit + 7) != Some(&b'u')
+                            {
+                                return None;
+                            }
+                            let low = idspace_hex4(bytes, hit + 8)?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return None;
+                            }
+                            *pos = hit + 12;
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return None;
+                        } else {
+                            *pos = hit + 6;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn idspace_skip_number(bytes: &[u8], pos: &mut usize) -> Option<()> {
+    let start = *pos;
+    if bytes.get(*pos) == Some(&b'-') {
+        *pos += 1;
+    }
+    let int_start = *pos;
+    match *bytes.get(*pos)? {
+        b'0' => *pos += 1,
+        b'1'..=b'9' => {
+            *pos += 1;
+            while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
+                *pos += 1;
+            }
+        }
+        _ => return None,
+    }
+    let int_digits = *pos - int_start;
+    let mut is_float = false;
+    if bytes.get(*pos) == Some(&b'.') {
+        is_float = true;
+        *pos += 1;
+        let frac_start = *pos;
+        while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
+            *pos += 1;
+        }
+        if *pos == frac_start {
+            return None;
+        }
+    }
+    let has_exp = matches!(bytes.get(*pos), Some(b'e' | b'E'));
+    if has_exp {
+        is_float = true;
+        *pos += 1;
+        if matches!(bytes.get(*pos), Some(b'+' | b'-')) {
+            *pos += 1;
+        }
+        let exp_start = *pos;
+        while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
+            *pos += 1;
+        }
+        if *pos == exp_start {
+            return None;
+        }
+    }
+    if *pos - start > 64 {
+        return None;
+    }
+    if has_exp {
+        serde_json::from_slice::<serde_json::Number>(&bytes[start..*pos]).ok()?;
+    } else if !is_float && int_digits > 18 {
+        return None;
+    }
+    Some(())
+}
+
+fn idspace_skip_value(bytes: &[u8], pos: &mut usize) -> Option<()> {
+    idspace_skip_value_depth(bytes, pos, 0)
+}
+
+fn idspace_skip_value_depth(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
+    const MAX_DEPTH: usize = 64;
+    if depth >= MAX_DEPTH {
+        return None;
+    }
+    idspace_skip_ws(bytes, pos);
+    match *bytes.get(*pos)? {
+        b'"' => {
+            idspace_skip_string(bytes, pos)?;
+            Some(())
+        }
+        b'-' | b'0'..=b'9' => idspace_skip_number(bytes, pos),
+        b't' => {
+            if bytes.get(*pos..*pos + 4) == Some(b"true") {
+                *pos += 4;
+                Some(())
+            } else {
+                None
+            }
+        }
+        b'f' => {
+            if bytes.get(*pos..*pos + 5) == Some(b"false") {
+                *pos += 5;
+                Some(())
+            } else {
+                None
+            }
+        }
+        b'n' => {
+            if bytes.get(*pos..*pos + 4) == Some(b"null") {
+                *pos += 4;
+                Some(())
+            } else {
+                None
+            }
+        }
+        b'{' => {
+            *pos += 1;
+            idspace_skip_ws(bytes, pos);
+            if bytes.get(*pos) == Some(&b'}') {
+                *pos += 1;
+                return Some(());
+            }
+            loop {
+                idspace_skip_string(bytes, pos)?;
+                idspace_skip_ws(bytes, pos);
+                if bytes.get(*pos) != Some(&b':') {
+                    return None;
+                }
+                *pos += 1;
+                idspace_skip_value_depth(bytes, pos, depth + 1)?;
+                idspace_skip_ws(bytes, pos);
+                match *bytes.get(*pos)? {
+                    b',' => {
+                        *pos += 1;
+                        idspace_skip_ws(bytes, pos);
+                    }
+                    b'}' => {
+                        *pos += 1;
+                        return Some(());
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            *pos += 1;
+            idspace_skip_ws(bytes, pos);
+            if bytes.get(*pos) == Some(&b']') {
+                *pos += 1;
+                return Some(());
+            }
+            loop {
+                idspace_skip_value_depth(bytes, pos, depth + 1)?;
+                idspace_skip_ws(bytes, pos);
+                match *bytes.get(*pos)? {
+                    b',' => {
+                        *pos += 1;
+                        idspace_skip_ws(bytes, pos);
+                    }
+                    b']' => {
+                        *pos += 1;
+                        return Some(());
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn idspace_parse_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+    let first = *bytes.get(*pos)?;
+    let d0 = first.wrapping_sub(b'0');
+    if d0 > 9 {
+        return None;
+    }
+    *pos += 1;
+    let mut val = u32::from(d0);
+    if first == b'0' {
+        if let Some(&next) = bytes.get(*pos) {
+            if next.is_ascii_digit() || matches!(next, b'.' | b'e' | b'E') {
+                return None;
+            }
+        }
+        return Some(0);
+    }
+    let mut digits = 1usize;
+    while let Some(&b) = bytes.get(*pos) {
+        let d = b.wrapping_sub(b'0');
+        if d <= 9 {
+            if digits < 9 {
+                val = val * 10 + u32::from(d);
+            } else {
+                val = val.checked_mul(10)?.checked_add(u32::from(d))?;
+            }
+            digits += 1;
+            *pos += 1;
+        } else if matches!(b, b'.' | b'e' | b'E') {
+            return None;
+        } else {
+            break;
+        }
+    }
+    Some(val)
+}
+
+/// Strictly validate and skip `model.merges` (`["a b", ...]` or
+/// `[["a","b"], ...]`) with full RFC 8259 and UTF-8 checks on every entry.
+fn idspace_skip_merges_array(bytes: &[u8], pos: &mut usize) -> Option<()> {
+    if bytes.get(*pos) != Some(&b'[') {
+        return idspace_skip_value(bytes, pos);
+    }
+    let arr_start = *pos;
+    *pos += 1;
+    idspace_skip_ws(bytes, pos);
+    match *bytes.get(*pos)? {
+        b']' => {
+            *pos += 1;
+            Some(())
+        }
+        b'"' => loop {
+            idspace_skip_string(bytes, pos)?;
+            idspace_skip_ws(bytes, pos);
+            match *bytes.get(*pos)? {
+                b',' => {
+                    *pos += 1;
+                    idspace_skip_ws(bytes, pos);
+                    if bytes.get(*pos) != Some(&b'"') {
+                        return None;
+                    }
+                }
+                b']' => {
+                    *pos += 1;
+                    return Some(());
+                }
+                _ => return None,
+            }
+        },
+        b'[' => loop {
+            if bytes.get(*pos) != Some(&b'[') {
+                return None;
+            }
+            *pos += 1;
+            idspace_skip_ws(bytes, pos);
+            idspace_skip_string(bytes, pos)?;
+            idspace_skip_ws(bytes, pos);
+            if bytes.get(*pos) != Some(&b',') {
+                return None;
+            }
+            *pos += 1;
+            idspace_skip_ws(bytes, pos);
+            idspace_skip_string(bytes, pos)?;
+            idspace_skip_ws(bytes, pos);
+            if bytes.get(*pos) != Some(&b']') {
+                return None;
+            }
+            *pos += 1;
+            idspace_skip_ws(bytes, pos);
+            match *bytes.get(*pos)? {
+                b',' => {
+                    *pos += 1;
+                    idspace_skip_ws(bytes, pos);
+                }
+                b']' => {
+                    *pos += 1;
+                    return Some(());
+                }
+                _ => return None,
+            }
+        },
+        _ => {
+            *pos = arr_start;
+            idspace_skip_value(bytes, pos)
+        }
+    }
+}
+
+/// Zero-allocation strict RFC 8259 + UTF-8 scanner for `tokenizer_id_space`:
+/// scans `added_tokens[].id` and `model.vocab` directly while strictly
+/// validating all skipped fields and `model.merges` via AVX2 string/UTF-8
+/// helpers. Returns `None` on any unusual or invalid input so the caller falls
+/// back to `serde_json` / `Tokenizer::from_json` with exact diagnostics.
+fn tokenizer_id_space_fast(bytes: &[u8]) -> Option<u32> {
+    let mut pos = 0usize;
+    idspace_skip_ws(bytes, &mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return None;
+    }
+    pos += 1;
+
+    let mut max_id: Option<u32> = None;
+    let mut seen_added = false;
+    let mut seen_model = false;
+    let mut seen_vocab = false;
+
+    loop {
+        idspace_skip_ws(bytes, &mut pos);
+        match *bytes.get(pos)? {
+            b'}' => {
+                pos += 1;
+                break;
+            }
+            b'"' => {}
+            _ => return None,
+        }
+        let (key_range, key_esc) = idspace_skip_string(bytes, &mut pos)?;
+        idspace_skip_ws(bytes, &mut pos);
+        if bytes.get(pos) != Some(&b':') {
+            return None;
+        }
+        pos += 1;
+        idspace_skip_ws(bytes, &mut pos);
+        let key = &bytes[key_range];
+
+        if !key_esc && key == b"added_tokens" {
+            if seen_added || bytes.get(pos) != Some(&b'[') {
+                return None;
+            }
+            seen_added = true;
+            pos += 1;
+            idspace_skip_ws(bytes, &mut pos);
+            if bytes.get(pos) == Some(&b']') {
+                pos += 1;
+            } else {
+                loop {
+                    idspace_skip_ws(bytes, &mut pos);
+                    if bytes.get(pos) != Some(&b'{') {
+                        return None;
+                    }
+                    pos += 1;
+                    let mut entry_id: Option<u32> = None;
+                    let mut has_content = false;
+                    loop {
+                        idspace_skip_ws(bytes, &mut pos);
+                        match *bytes.get(pos)? {
+                            b'}' => {
+                                pos += 1;
+                                break;
+                            }
+                            b'"' => {}
+                            _ => return None,
+                        }
+                        let (ak_range, ak_esc) = idspace_skip_string(bytes, &mut pos)?;
+                        idspace_skip_ws(bytes, &mut pos);
+                        if bytes.get(pos) != Some(&b':') {
+                            return None;
+                        }
+                        pos += 1;
+                        idspace_skip_ws(bytes, &mut pos);
+                        let ak = &bytes[ak_range];
+                        if !ak_esc && ak == b"id" {
+                            if entry_id.is_some() {
+                                return None;
+                            }
+                            entry_id = Some(idspace_parse_u32(bytes, &mut pos)?);
+                        } else if !ak_esc && ak == b"content" {
+                            if has_content {
+                                return None;
+                            }
+                            has_content = true;
+                            idspace_skip_value(bytes, &mut pos)?;
+                        } else {
+                            idspace_skip_value(bytes, &mut pos)?;
+                        }
+                        idspace_skip_ws(bytes, &mut pos);
+                        match *bytes.get(pos)? {
+                            b',' => {
+                                pos += 1;
+                                idspace_skip_ws(bytes, &mut pos);
+                                if bytes.get(pos) == Some(&b'}') {
+                                    return None;
+                                }
+                            }
+                            b'}' => {
+                                pos += 1;
+                                break;
+                            }
+                            _ => return None,
+                        }
+                    }
+                    let id = entry_id?;
+                    if !has_content {
+                        return None;
+                    }
+                    max_id = Some(max_id.map_or(id, |cur| cur.max(id)));
+                    idspace_skip_ws(bytes, &mut pos);
+                    match *bytes.get(pos)? {
+                        b',' => {
+                            pos += 1;
+                            idspace_skip_ws(bytes, &mut pos);
+                            if bytes.get(pos) == Some(&b']') {
+                                return None;
+                            }
+                        }
+                        b']' => {
+                            pos += 1;
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        } else if !key_esc && key == b"model" {
+            if seen_model || bytes.get(pos) != Some(&b'{') {
+                return None;
+            }
+            seen_model = true;
+            pos += 1;
+            loop {
+                idspace_skip_ws(bytes, &mut pos);
+                match *bytes.get(pos)? {
+                    b'}' => {
+                        pos += 1;
+                        break;
+                    }
+                    b'"' => {}
+                    _ => return None,
+                }
+                let (mk_range, mk_esc) = idspace_skip_string(bytes, &mut pos)?;
+                idspace_skip_ws(bytes, &mut pos);
+                if bytes.get(pos) != Some(&b':') {
+                    return None;
+                }
+                pos += 1;
+                idspace_skip_ws(bytes, &mut pos);
+                let mk = &bytes[mk_range];
+                if !mk_esc && mk == b"vocab" {
+                    if seen_vocab || bytes.get(pos) != Some(&b'{') {
+                        return None;
+                    }
+                    seen_vocab = true;
+                    pos += 1;
+                    idspace_skip_ws(bytes, &mut pos);
+                    if bytes.get(pos) == Some(&b'}') {
+                        pos += 1;
+                    } else {
+                        loop {
+                            idspace_skip_string(bytes, &mut pos)?;
+                            idspace_skip_ws(bytes, &mut pos);
+                            if bytes.get(pos) != Some(&b':') {
+                                return None;
+                            }
+                            pos += 1;
+                            idspace_skip_ws(bytes, &mut pos);
+                            let id = idspace_parse_u32(bytes, &mut pos)?;
+                            max_id = Some(max_id.map_or(id, |cur| cur.max(id)));
+                            idspace_skip_ws(bytes, &mut pos);
+                            match *bytes.get(pos)? {
+                                b',' => {
+                                    pos += 1;
+                                    idspace_skip_ws(bytes, &mut pos);
+                                    if bytes.get(pos) == Some(&b'}') {
+                                        return None;
+                                    }
+                                }
+                                b'}' => {
+                                    pos += 1;
+                                    break;
+                                }
+                                _ => return None,
+                            }
+                        }
+                    }
+                } else if !mk_esc && mk == b"merges" {
+                    idspace_skip_merges_array(bytes, &mut pos)?;
+                } else {
+                    idspace_skip_value(bytes, &mut pos)?;
+                }
+                idspace_skip_ws(bytes, &mut pos);
+                match *bytes.get(pos)? {
+                    b',' => {
+                        pos += 1;
+                        idspace_skip_ws(bytes, &mut pos);
+                        if bytes.get(pos) == Some(&b'}') {
+                            return None;
+                        }
+                    }
+                    b'}' => {
+                        pos += 1;
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+        } else {
+            idspace_skip_value(bytes, &mut pos)?;
+        }
+
+        idspace_skip_ws(bytes, &mut pos);
+        match *bytes.get(pos)? {
+            b',' => {
+                pos += 1;
+                idspace_skip_ws(bytes, &mut pos);
+                if bytes.get(pos) == Some(&b'}') {
+                    return None;
+                }
+            }
+            b'}' => {
+                pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    if !seen_vocab {
+        return None;
+    }
+    idspace_skip_ws(bytes, &mut pos);
+    if pos != bytes.len() {
+        return None;
+    }
+    Some(max_id.unwrap_or(0).saturating_add(1))
+}
+
 /// Compute `Tokenizer::id_space()` directly from raw `tokenizer.json` bytes
 /// without building the vocabulary `HashMap`, BPE merge tables, `DirectVocab`,
-/// or regexes. Falls back to [`ember_core::Tokenizer::from_json`] on any
-/// unexpected schema/parse failure so error messages on malformed files match.
+/// or regexes. Uses a zero-allocation strict RFC 8259 + UTF-8 byte scanner
+/// (AVX2 / SWAR string scanning) and falls back to `serde_json` /
+/// [`ember_core::Tokenizer::from_json`] on any unexpected schema/parse failure
+/// so error messages on malformed files match.
 pub(crate) fn tokenizer_id_space(bytes: &[u8]) -> Result<u32> {
+    if let Some(id_space) = tokenizer_id_space_fast(bytes) {
+        return Ok(id_space);
+    }
     use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
     struct MaxVocabId(Option<u32>);
@@ -666,7 +1424,9 @@ pub(crate) fn tokenizer_id_space(bytes: &[u8]) -> Result<u32> {
         model: ModelIdOnly,
     }
 
-    match serde_json::from_slice::<TokenizerIdOnly>(bytes) {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| anyhow::anyhow!("tokenizer.json is not valid UTF-8: {e}"))?;
+    match serde_json::from_str::<TokenizerIdOnly>(text) {
         Ok(parsed) => {
             let max_id = match (parsed.model.vocab.0, parsed.added_tokens.0) {
                 (Some(a), Some(b)) => a.max(b),
@@ -893,7 +1653,7 @@ fn preflight_cache_key(
 ///
 /// `prepare_session_with_required` opens, verifies and plans the package, then
 /// creates the CUDA context and maps cache pages. A `--mtp` request on an
-/// incompatible package must be refused before that point, so this
+/// incompatible package must be refused before that point (`docs/92`), so this
 /// function performs the same package-only reads first: manifest, signed model
 /// and serving contracts, load plan, tokenizer id space and the ABI-4 tables.
 /// Signature verification still happens in `prepare_session`; a refusal here is
@@ -983,12 +1743,34 @@ fn preflight_mtp_uncached(
     }
     let dir = meta.directory()?;
     let plan = ember_core::LoadPlan::build(&dir)?;
-    let id_space = tokenizer_id_space(&pkg.read_blob("tokenizer")?)?;
+    let mut stashed_key: Option<([u8; 32], [u8; 32])> = None;
+    let id_space = if let Some(p2) = meta.as_payload2() {
+        // Read & verify the Payload-2 tokenizer once and hand the manifest-bound
+        // verified `(Arc<[u8]>, sha256)` straight to `BootOverlap::spawn`
+        // (cleared immediately if `validate_package` refuses below) so cold
+        // `--mtp` boots never read or hash `tokenizer.json` twice.
+        let (blob, digest) = p2.read_asset_verified_with_digest("tokenizer")?;
+        let id_space = tokenizer_id_space(&blob)?;
+        crate::serve::boot_overlap::stash_verified_tokenizer(
+            p2.package_id,
+            std::sync::Arc::from(blob),
+            digest,
+        );
+        stashed_key = Some((p2.package_id, digest));
+        id_space
+    } else {
+        tokenizer_id_space(&pkg.read_blob("tokenizer")?)?
+    };
     let facts = SpecPackageFacts::from_metadata(&meta, id_space);
-    Ok((
-        SpeculativeCatalog::validate_package(&contracts.model, &plan, &facts)?,
-        is_payload2,
-    ))
+    match SpeculativeCatalog::validate_package(&contracts.model, &plan, &facts) {
+        Ok(eligibility) => Ok((eligibility, is_payload2)),
+        Err(err) => {
+            if let Some((pkg_id, digest)) = stashed_key {
+                crate::serve::boot_overlap::clear_stashed_verified_tokenizer(pkg_id, digest);
+            }
+            Err(err.into())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -998,8 +1780,14 @@ mod tests {
     #[test]
     fn tokenizer_id_space_matches_full_tokenizer_across_fixtures_and_edge_cases() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let repro_bytes = std::fs::read(root.join("fixtures/repro/tokenizer.json")).unwrap();
+        let repro_full = ember_core::Tokenizer::from_json(&repro_bytes)
+            .unwrap()
+            .id_space();
+        assert_eq!(tokenizer_id_space(&repro_bytes).unwrap(), repro_full);
+
         let dsv_zst =
-            std::fs::read(root.join("fixtures/deepseek/recipe/tokenizer.json.zst")).unwrap();
+            std::fs::read(root.join("fixtures/deepseek-recipe/tokenizer.json.zst")).unwrap();
         let dsv_bytes = zstd::stream::decode_all(dsv_zst.as_slice()).unwrap();
         let dsv_full = ember_core::Tokenizer::from_json(&dsv_bytes)
             .unwrap()
@@ -1115,5 +1903,147 @@ mod tests {
         };
         drop(guard);
         assert!(matches!(cache.acquire(key2), PreflightTicket::Leader(_)));
+    }
+
+    #[test]
+    #[ignore = "CPU release A/B benchmark for tokenizer_id_space on 128k DSV41 & 248k synthetic"]
+    fn bench_tokenizer_id_space_cold_boot() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let zst = std::fs::read(root.join("fixtures/deepseek-recipe/tokenizer.json.zst"))
+            .expect("dsv41 fixture");
+        let dsv128 = zstd::stream::decode_all(zst.as_slice()).expect("zstd");
+
+        let mut synth248 = Vec::with_capacity(9 * 1024 * 1024);
+        synth248.extend_from_slice(
+            br#"{"version":"1.0","added_tokens":[{"id":248068,"content":"<|im_start|>","special":true},{"id":248069,"content":"<|im_end|>","special":true}],"model":{"type":"BPE","vocab":{"#,
+        );
+        for id in 0..248_068u32 {
+            if id > 0 {
+                synth248.push(b',');
+            }
+            synth248.extend_from_slice(format!("\"\u{0120}tok{id}\":{id}").as_bytes());
+        }
+        synth248.extend_from_slice(br#"},"merges":["#);
+        for r in 0..248_000u32 {
+            if r > 0 {
+                synth248.push(b',');
+            }
+            synth248
+                .extend_from_slice(format!("\"\u{0120}a{} b{}\"", r & 1023, r >> 10).as_bytes());
+        }
+        synth248.extend_from_slice(br#"]}}"#);
+
+        for (label, bytes) in [
+            ("dsv128k", dsv128.as_slice()),
+            ("synth248k", synth248.as_slice()),
+        ] {
+            let expected = tokenizer_id_space(black_box(bytes)).expect("id_space");
+            let iters = 15usize;
+            let mut times = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                let got = tokenizer_id_space(black_box(bytes)).expect("id_space");
+                times.push(t0.elapsed().as_secs_f64() * 1e3);
+                assert_eq!(got, expected);
+            }
+            times.sort_by(f64::total_cmp);
+            eprintln!(
+                "IDSPACE_BENCH {label} ({} B): median={:.2} ms | min={:.2} ms | id_space={expected}",
+                bytes.len(),
+                times[iters / 2],
+                times[0],
+            );
+        }
+    }
+
+    #[test]
+    fn tokenizer_id_space_fast_matches_oracle_across_layouts_and_anomalies() {
+        // Valid cases that MUST hit the fast zero-alloc scanner.
+        let valid_cases: &[(&[u8], u32)] = &[
+            (
+                br#"{"version":"1.0","added_tokens":[{"id":9,"content":"<eos>","special":true}],"model":{"type":"BPE","vocab":{"a":0,"0},":4,"\uD83D\uDE00":7},"merges":["a b"]}}"#,
+                10,
+            ),
+            // Model BEFORE added_tokens, with a trailing object ending in `] } }` —
+            // must NOT shortcut over `added_tokens`!
+            (
+                br#"{"model":{"vocab":{"a":0,"b":2},"merges":["a b"]},"added_tokens":[{"id":99,"content":"<hi>"}],"tail":{"arr":[1]}}"#,
+                100,
+            ),
+            // Empty vocab + empty added_tokens -> id_space == 1.
+            (br#"{"added_tokens":[],"model":{"vocab":{},"merges":[]}}"#, 1),
+            // Missing added_tokens -> vocab max + 1.
+            (br#"{"model":{"vocab":{"x":5,"y":12},"merges":[]}}"#, 13),
+        ];
+        for (idx, (raw, expected)) in valid_cases.iter().enumerate() {
+            assert_eq!(
+                tokenizer_id_space_fast(raw),
+                Some(*expected),
+                "case {idx} must hit fast path with exact id_space"
+            );
+            assert_eq!(tokenizer_id_space(raw).unwrap(), *expected);
+        }
+
+        // Real 128k DSV41 fixture must hit fast path and match Tokenizer::from_json().id_space().
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let zst = std::fs::read(root.join("fixtures/deepseek-recipe/tokenizer.json.zst"))
+            .expect("dsv41 fixture");
+        let dsv128 = zstd::stream::decode_all(zst.as_slice()).expect("zstd");
+        let tok_oracle = ember_core::Tokenizer::from_json(&dsv128)
+            .unwrap()
+            .id_space();
+        assert_eq!(tokenizer_id_space_fast(&dsv128), Some(tok_oracle));
+        assert_eq!(tokenizer_id_space(&dsv128).unwrap(), tok_oracle);
+
+        // Anomalies (including malformed skipped fields, invalid UTF-8 outside
+        // `added_tokens`/`model.vocab`, malformed `model.merges`, and >4 KiB
+        // corrupt merges ending with `] } }`) must return None from fast path
+        // so fallback reports exact errors.
+        let mut big_bad_merges =
+            br#"{"added_tokens":[],"model":{"vocab":{"a":0},"merges":["a b","#.to_vec();
+        for _ in 0..600 {
+            big_bad_merges.extend_from_slice(br#""c d","#);
+        }
+        big_bad_merges.extend_from_slice(br#"truX,"e f"]}}"#);
+        let mut big_bad_utf8_merges =
+            br#"{"added_tokens":[],"model":{"vocab":{"a":0},"merges":["a b","#.to_vec();
+        for _ in 0..600 {
+            big_bad_utf8_merges.extend_from_slice(br#""c d","#);
+        }
+        big_bad_utf8_merges.push(b'"');
+        big_bad_utf8_merges.push(0xFF);
+        big_bad_utf8_merges.extend_from_slice(br#""]}}"#);
+        for (idx, bad) in [
+            br#"{"added_tokens":[{"id":1,"id":2,"content":"x"}],"model":{"vocab":{"a":0}}}"#
+                .as_slice(),
+            br#"{"added_tokens":[],"model":{"vocab":{"a":0,}}}"#.as_slice(),
+            br#"{"added_tokens":[],"model":{"vocab":{"a":0},}}"#.as_slice(),
+            br#"{"added_tokens":[],"model":{"vocab":{"a":0}},}"#.as_slice(),
+            br#"{"added_tokens":[],"model":{"vocab":{"\uD800":0}}}"#.as_slice(),
+            br#"{"added_tokens":[],"model":{"vocab":{"a":01}}}"#.as_slice(),
+            b"{\"added_tokens\":[],\"model\":{\"vocab\":{\"a\xFF\":0}}}",
+            b"{\"extra\":\"bad\xFFutf8\",\"added_tokens\":[],\"model\":{\"vocab\":{\"a\":0}}}",
+            br#"{"pre_tokenizer":{],"added_tokens":[],"model":{"vocab":{"a":0}}}"#.as_slice(),
+            br#"{"normalizer":{"bad":truX},"added_tokens":[],"model":{"vocab":{"a":0}}}"#
+                .as_slice(),
+            br#"{"added_tokens":[],"model":{"vocab":{"a":0},"merges":["a",]}}"#.as_slice(),
+            big_bad_merges.as_slice(),
+            big_bad_utf8_merges.as_slice(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(
+                tokenizer_id_space_fast(bad).is_none(),
+                "malformed input {idx} must fall back"
+            );
+            assert!(
+                tokenizer_id_space(bad).is_err(),
+                "malformed input {idx} must error via oracle"
+            );
+        }
     }
 }

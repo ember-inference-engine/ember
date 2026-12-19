@@ -1378,6 +1378,11 @@ pub(super) fn flavor_chat_frames(flavor: Flavor) -> Vec<u8> {
     ])
 }
 
+/// A chat reply carrying the fields #402 added to a response: the
+/// `x-request-id` header (owned by the rank wrapper) and, when the request
+/// asked, the three `return_token_ids` body fields. The measured durations
+/// still differ, exactly as on a real four-rank world; the front's stamp
+/// keeps the ids and clocks identical.
 pub(super) fn request_id_reply(streaming: bool, flavor: Flavor) -> (&'static str, Vec<u8>) {
     let id = format!("chatcmpl-ember-{}", flavor.id);
     if streaming {

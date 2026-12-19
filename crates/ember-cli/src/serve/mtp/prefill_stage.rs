@@ -2,9 +2,10 @@
 //!
 //! A text lane stages the publisher ladder (`contract_stage::mtp_prefill_ladder`).
 //! An image request reaches the speculative arm only on a package with no dense
-//! decode graphs: the one-request path stages the
+//! decode graphs (david/ember#998, `1a828e72`): the one-request path stages the
 //! media prefill (`contract_stage::mtp_media_prefill_ladder`) and the
-//! speculative rounds decode from its admission record.
+//! speculative rounds decode from its admission record
+//! (`docs/design/mtp-only-packages.md`).
 use super::*;
 
 /// The media a lane's prefill stages: its images and the vision feature slot
@@ -44,54 +45,100 @@ impl Serving {
         cohort: usize,
     ) -> Result<MtpPrefillState> {
         // The publisher's own prefill expects the request's page table row to
-        // exist before the first launch. The single-request path writes the
-        // whole table from row 0; a batch lane writes only its own row. A CPU
-        // replay has no session, so it stages the frame without the device
-        // write (the page ids are the same list the replay asserts on).
-        #[cfg(not(test))]
-        crate::session::write_page_table_row(&mut self.s, slot.max(0) as usize, window)?;
-        #[cfg(test)]
-        if self.scripted.is_none() {
-            crate::session::write_page_table_row(&mut self.s, slot.max(0) as usize, window)?;
+        // exist before the first launch. Validate bounds purely on the host
+        // here (preserving staging-time refusals) and fuse the row copy into
+        // launch 0's stream-ordered pinned H2D batch instead of issuing a
+        // synchronous legacy stream-0 copy before the ladder launches.
+        if let Some(s) = self.s.session.as_ref() {
+            let _ = crate::session::page_table_row_target(s, slot.max(0) as usize, window)?;
         }
         let refs: Vec<&str> = names.iter().map(|name| name.as_str()).collect();
-        // `--snapshot-overflow`: a hit on a virtual row stages its restore
-        // through the turn's own destination row (`stage_overflow_restore`);
-        // the state keeps the entry's virtual slot for the finalizer.
+        // `--snapshot-overflow`: translate virtual overflow restore/snapshot
+        // slots to valid physical `state_pool` indices (using the carved
+        // transfer row for launch-time `HtoD`/`DtoH` when `snapshot_slot` is
+        // virtual, or preserving `stage_overflow_restore` when physical).
+        // `state.resume` keeps the logical virtual slots for finalization.
         let mut staged = resume;
-        self.stage_overflow_restore(&mut staged);
-        let (frame, reports) = crate::contract_stage::ladder(
-            &self.contracts,
-            self.load_plan(),
-            &refs,
-            ids,
-            Some(staged),
+        let virtual_transfers = self.stage_overflow_transfers(&mut staged)?;
+        let backed_pages = self.backed_pages();
+        let elide_neutral_hist = !self.deterministic;
+        let (contracts, plan, _, cache) = self.contract_stage_parts();
+        let (frame, local_launches, reports) =
+            crate::contract_stage::ladder_compiled_serving_deferred(
+                cache,
+                contracts,
+                plan,
+                &refs,
+                ids,
+                Some(staged),
+                budget,
+                sampling,
+                media.images,
+                windows,
+                crate::contract_stage::Placement {
+                    slot,
+                    state_slot,
+                    execution_rows: execution_rows.max(1),
+                    page_base: resume.page_base,
+                    pages: window,
+                    backed_pages,
+                    // Logprobs and grammar are refused before an MTP admission,
+                    // and a batch lane is text-only (media is deferred off the
+                    // batch path): it stages the dense batch prefill's "no feature
+                    // slot", never slot 0. A one-request media lane stages the
+                    // slot its request leased.
+                    feature_slot: media.feature_slot,
+                    audio_feature_slot: -1,
+                    // The admission launch writes the request state every
+                    // speculative round reads. The official `ignore_eos` spelling
+                    // is `admission_eos_count = 0`; `min_tokens` has no device
+                    // control, so it takes the same count and the host enforces the
+                    // window at the completion record.
+                    eos_count: (policy.ignore_eos || policy.min_tokens > 0).then_some(0),
+                },
+                elide_neutral_hist,
+            )?;
+        let mut state = self.finalize_mtp_prefill_state(
+            frame,
+            local_launches,
+            reports,
+            !media.images.is_empty(),
+            ids.len(),
             budget,
-            sampling,
-            media.images,
-            windows,
-            crate::contract_stage::Placement {
-                slot,
-                state_slot,
-                execution_rows: execution_rows.max(1),
-                page_base: resume.page_base,
-                pages: window.to_vec(),
-                backed_pages: self.backed_pages(),
-                // Logprobs and grammar are refused before an MTP admission,
-                // and a batch lane is text-only (media is deferred off the
-                // batch path): it stages the dense batch prefill's "no feature
-                // slot", never slot 0. A one-request media lane stages the
-                // slot its request leased.
-                feature_slot: media.feature_slot,
-                audio_feature_slot: -1,
-                // The admission launch writes the request state every
-                // speculative round reads. The official `ignore_eos` spelling
-                // is `admission_eos_count = 0`; `min_tokens` has no device
-                // control, so it takes the same count and the host enforces the
-                // window at the completion record.
-                eos_count: (policy.ignore_eos || policy.min_tokens > 0).then_some(0),
-            },
+            resume,
+            window.len(),
+            slot,
+            state_slot,
+            execution_rows,
+            policy,
+            host_stop,
+            cohort,
         )?;
+        state.virtual_transfers = virtual_transfers;
+        Ok(state)
+    }
+
+    /// Finalize an already-staged `(frame, reports)` pair into an
+    /// [`MtpPrefillState`], computing `last_prefill` and per-launch Engram row
+    /// counts identically for single-checkpoint and dual-checkpoint MTP ladders.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finalize_mtp_prefill_state(
+        &self,
+        frame: ember_core::Frame,
+        local_launches: crate::contract_stage::DeferredLocalLaunches,
+        reports: Vec<crate::contract_stage::Report>,
+        media: bool,
+        prompt_len: usize,
+        budget: u32,
+        resume: crate::contract_stage::Resume,
+        page_table_window_len: usize,
+        slot: i64,
+        state_slot: i64,
+        execution_rows: u64,
+        policy: EosPolicy,
+        host_stop: bool,
+        cohort: usize,
+    ) -> Result<MtpPrefillState> {
         // The fitted report list is authoritative: `fit_prefill_windows` can
         // split a window the named graph cannot hold, so the last suffix
         // prefill may be a report the name list does not enumerate. Use the
@@ -133,6 +180,7 @@ impl Serving {
         }
         Ok(MtpPrefillState {
             frame,
+            local_launches,
             reports,
             next: 0,
             last_prefill,
@@ -140,7 +188,7 @@ impl Serving {
             slot,
             state_slot,
             execution_rows: execution_rows.max(1),
-            prompt_len: ids.len(),
+            prompt_len,
             budget,
             eos: policy,
             host_stop,
@@ -149,13 +197,69 @@ impl Serving {
             first_token: -1,
             engram_rows,
             prearmed: None,
-            whole_ladder: true,
+            // A DP-EP rung may be interrupted by a peer's collective; keep
+            // Engram lookahead host-deferred until this lane actually launches.
+            whole_ladder: !self.is_dp_ep_world(),
             cohort,
             hit_refused: false,
             refusal: None,
-            media: !media.images.is_empty(),
+            media,
             published: None,
+            page_table_window_len,
+            virtual_transfers: Default::default(),
         })
+    }
+
+    /// Stage a media MTP prefill ladder for a wave/join lane or single request
+    /// (`init* -> vision* -> [terminal_]prefill*`, no snapshot or prefix store).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_mtp_media_lane(
+        &mut self,
+        media: MtpMedia<'_>,
+        ids: &[u32],
+        budget: u32,
+        resume: crate::contract_stage::Resume,
+        window: &[i32],
+        slot: i64,
+        state_slot: i64,
+        execution_rows: u64,
+        sampling: &ember_core::stage::Sampling,
+        policy: EosPolicy,
+        host_stop: bool,
+        cohort: usize,
+    ) -> Result<MtpPrefillState> {
+        anyhow::ensure!(
+            !media.images.is_empty(),
+            "stage_mtp_media_lane requires at least one image"
+        );
+        // Media owns its page window and never restores a text prefix
+        // (`plan_ladder` refuses the same shape for the dense ladder).
+        anyhow::ensure!(
+            resume.prefix_len == 0,
+            "image requests cannot resume a text prefix; the media path must start fresh"
+        );
+        self.ensure_images_servable(media.images)?;
+        let (names, windows) = crate::contract_stage::mtp_media_prefill_ladder(
+            &self.contracts,
+            ids.len(),
+            media.images,
+        )?;
+        self.stage_mtp_ladder(
+            &names,
+            &windows,
+            media,
+            ids,
+            budget,
+            resume,
+            window,
+            slot,
+            state_slot,
+            execution_rows,
+            sampling,
+            policy,
+            host_stop,
+            cohort,
+        )
     }
 
     /// Stage the one-request path's MTP prefill: the media ladder for a
@@ -192,21 +296,7 @@ impl Serving {
                 0,
             );
         }
-        // Media owns its page window and never restores a text prefix
-        // (`plan_ladder` refuses the same shape for the dense ladder).
-        anyhow::ensure!(
-            resume.prefix_len == 0,
-            "image requests cannot resume a text prefix; the media path must start fresh"
-        );
-        self.ensure_images_servable(media.images)?;
-        let (names, windows) = crate::contract_stage::mtp_media_prefill_ladder(
-            &self.contracts,
-            ids.len(),
-            media.images,
-        )?;
-        self.stage_mtp_ladder(
-            &names,
-            &windows,
+        self.stage_mtp_media_lane(
             media,
             ids,
             budget,
@@ -298,5 +388,128 @@ impl Serving {
         let stopped = script_stopped || host_stopped;
         let generated = out.len();
         Ok((out, stopped, generated, 0, resume, false))
+    }
+
+    /// Stage and enqueue MTP prefill rung `k`, streaming deferred direct-eligible
+    /// text prefill rungs straight into `self.prefill_upload`'s pinned arena via
+    /// [`Self::stage_single_prefill_into_upload`] with zero intermediate
+    /// `FrameWrite` heap allocations, or using `state.frame` for eagerly staged
+    /// rungs (`init*`, `restore*`, `snapshot*`, media, or non-direct graphs).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enqueue_mtp_prefill_rung_direct_or_frame(
+        &mut self,
+        state: &MtpPrefillState,
+        k: usize,
+        ids: &[u32],
+        pages: &[i32],
+        sampling: &ember_core::stage::Sampling,
+        page_table: Option<(usize, &[i32])>,
+        state_override: Option<(u64, [u8; 4])>,
+        label: &'static str,
+    ) -> Result<()> {
+        if let Some(local_writes) = state.local_launches.get(k) {
+            self.enqueue_local_stage_writes_with_page_table(
+                local_writes,
+                page_table,
+                state_override,
+                label,
+            )?;
+            return Ok(());
+        }
+        let report = &state.reports[k];
+        let is_deferred_direct = report.bytes > 0
+            && !state.media
+            && report.prompt_end > report.prompt_start
+            && report.prompt_end <= ids.len()
+            && self.contracts.model.graphs.iter().any(|g| {
+                g.name == report.graph
+                    && matches!(
+                        g.kind,
+                        crate::contract_stage::kind::PREFILL
+                            | crate::contract_stage::kind::TERMINAL_PREFILL
+                    )
+            })
+            && !state
+                .frame
+                .writes
+                .iter()
+                .any(|w| w.launch == k && w.buffer != "sampling_grammar_mask");
+        if !is_deferred_direct {
+            self.enqueue_prefill_frame_with_page_table(
+                &state.frame,
+                k,
+                page_table,
+                state_override,
+                label,
+            )?;
+            return Ok(());
+        }
+        let eos_count = if state.eos.ignore_eos || state.eos.min_tokens > 0 {
+            0
+        } else {
+            self.eos.len()
+        };
+        let lane_ref = crate::contract_stage::PrefillBatchLaneRef {
+            slot: state.slot,
+            state_slot: state.state_slot,
+            generation: state.resume.generation,
+            tokens: &ids[report.prompt_start..report.prompt_end],
+            consumed: report.prompt_start as i64,
+            pages,
+            sampling,
+            budget: state.budget,
+            eos_count,
+            sample: report.sample,
+        };
+        let has_mask_overlay = state.frame.writes.iter().any(|w| w.launch == k);
+        if !has_mask_overlay {
+            let allow_direct = page_table.is_none() && state_override.is_none();
+            let (fallback_frame, _) = self.stage_single_prefill_into_upload(
+                &report.graph,
+                &lane_ref,
+                ids,
+                report.sequence,
+                state.execution_rows,
+                allow_direct,
+            )?;
+            if let Some(frame) = fallback_frame {
+                self.enqueue_prefill_frame_with_page_table(
+                    &frame,
+                    0,
+                    page_table,
+                    state_override,
+                    label,
+                )?;
+            } else {
+                self.enqueue_packed_prefill_upload(label)
+                    .map_err(|(_, err)| err)?;
+            }
+            return Ok(());
+        }
+        let (fallback_frame, _) = self.stage_single_prefill_into_upload(
+            &report.graph,
+            &lane_ref,
+            ids,
+            report.sequence,
+            state.execution_rows,
+            false,
+        )?;
+        let mut frame = fallback_frame.expect("allow_direct=false always returns fallback Frame");
+        for overlay in state.frame.writes.iter().filter(|w| w.launch == k) {
+            let mut w = overlay.clone();
+            w.launch = 0;
+            if let Some(old) = frame.writes.iter_mut().rev().find(|old| {
+                old.launch == 0
+                    && old.buffer == w.buffer
+                    && old.offset == w.offset
+                    && old.len == w.len
+            }) {
+                *old = w;
+            } else {
+                frame.writes.push(w);
+            }
+        }
+        self.enqueue_prefill_frame_with_page_table(&frame, 0, page_table, state_override, label)?;
+        Ok(())
     }
 }

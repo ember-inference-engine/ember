@@ -1,3 +1,22 @@
+//! `--snapshot-overflow` (david/ember#998, docs/1112-snapshot-overflow.md):
+//! the reply-leaf half of the CPU battery, carried over from #1106's reply
+//! ring (docs/1106-reply-ring.md §3). The boot carves the transfer rows and
+//! keys reply leaves on virtual rows above the pre-carve top; these tests
+//! hold the two invariants that make the replies safe beside a full package
+//! ring:
+//!
+//! - an exact allocator never grants a virtual id or a carved transfer row,
+//!   and a reply leaf never holds a package row, so the two rings cannot
+//!   displace each other's rows;
+//! - every device-facing use of a virtual id translates through a transfer
+//!   row (the staged `prefix_slot` is the scratch, never the virtual id), and
+//!   a busy scratch degrades exactly as the design says: the exact-P parent
+//!   serves the turn, the store skips as `no_scratch`.
+//!
+//! The fixtures reuse `reply_continue.rs`'s helpers (`publish_reply`,
+//! `finish_hit`, `fill_ring`) so the stores and finishes run the production
+//! paths; only the device copies are absent, as on every CPU replay.
+
 use super::exact_resume::{admit, spans};
 use super::reply_continue::{
     chain_below_head, fill_ring, finish_hit, lease, prompt, publish_reply, reply_continue_serving,
@@ -80,6 +99,7 @@ fn overflow_bitset_inline_and_heap_tiers_match_btreeset_reference() {
                 stored_turns: 0,
                 had_child: false,
                 shared_or_forked: false,
+                reused: false,
             }),
         };
         // Empty tier: lowest free row is base + 1.
@@ -145,6 +165,9 @@ fn converse(
     (exact, leaf, continuing)
 }
 
+/// The row account the card's counters close (docs/1049 §Row account): every
+/// stored leaf is resident, was continued (fold; the takeover is gone with
+/// the ring on), or was released by a named path or `other`.
 pub(super) fn assert_row_account(serving: &Serving) {
     let hook = serving.prefix_hook.metrics();
     assert_eq!(
@@ -215,6 +238,163 @@ fn exact_allocators_never_grant_a_virtual_or_transfer_row() {
             1
         );
     }
+}
+
+#[test]
+fn abi6_full_hot_ring_never_lends_another_lanes_live_state_as_scratch() {
+    let mut serving = reply_continue_serving();
+    let wide = crate::serve::sim4::SimWideSpec::rehearsal();
+    let execution = wide.catalogue.execution_rows();
+    assert!(wide.catalogue.abi6());
+    wide.install(&mut serving);
+    serving.max_batch = 32;
+    serving.state_block_rows = execution as i64;
+    let (lo, hi) = snapshot_ring_for_boot(true, 5, serving.max_batch, Some(execution)).unwrap();
+    serving.slot_lo = lo;
+    serving.slot_hi = hi;
+    serving.snapshot_row_lo = lo;
+    serving.next_slot = lo;
+    let transfer = install_overflow(&mut serving, 8, 0);
+    assert_eq!(transfer, hi);
+    assert_eq!(serving.slot_hi, hi - 1);
+    // Four active turns hold all four hot rows. There's room for another
+    // request slot and no idle checkpoint the overflow tier can demote.
+    let ids = prompt(PAGE);
+    for lane in 1..=4 {
+        let row = serving
+            .fresh_snapshot_slot(&[], lane, &ids, 8, 0)
+            .expect("a free hot row");
+        assert!((lo..hi).contains(&row));
+        assert!(serving.reserved_snapshots.contains(&row));
+    }
+    assert_eq!(
+        crate::serve::pages::scratch_snapshot_row(32, 0),
+        serving.live_state_slot(4),
+        "the legacy fallback would snapshot over slot 4's live row"
+    );
+    assert!(serving.fresh_snapshot_slot(&[], 0, &ids, 8, 0).is_err());
+    assert_eq!(serving.overflow_gauge().unwrap().scratch_admissions, 0);
+    serving.reserved_snapshots.remove(&lo);
+    assert_eq!(serving.fresh_snapshot_slot(&[], 0, &ids, 8, 0).unwrap(), lo);
+}
+
+#[test]
+fn c64_abi6_simultaneous_snapshot_destinations_stay_above_the_last_live_block() {
+    const LANES: usize = 64;
+    let mut serving = reply_continue_serving();
+    let wide = crate::serve::sim4::SimWideSpec::rehearsal();
+    let execution = wide.catalogue.execution_rows();
+    assert!(wide.catalogue.abi6());
+    assert_eq!(execution, 8);
+    wide.install(&mut serving);
+    serving.max_batch = LANES;
+    serving.state_block_rows = execution as i64;
+    assert_eq!(serving.live_state_slot(63), 505);
+    assert_eq!(serving.snapshot_scratch_width(), None);
+
+    let rows = cache_state_rows_for(true, LANES, 256, 256, true, Some(execution))
+        .unwrap()
+        .unwrap();
+    assert_eq!((rows.execution, rows.rows, rows.aliased), (513, 769, false));
+    let (lo, hi) = snapshot_ring_for_boot(true, 256, LANES, Some(execution)).unwrap();
+    assert_eq!((lo, hi), (513, 768));
+    // Model a mapper that backed 65 of the declared destinations. Overflow
+    // holds the last one for transfers, leaving exactly one hot row per lane.
+    serving.slot_lo = lo;
+    serving.snapshot_row_lo = lo;
+    serving.next_slot = lo;
+    serving.slot_hi = backed_snapshot_hi(lo, hi, Some(65));
+    let transfer = install_overflow(&mut serving, 8, 0);
+    assert_eq!(transfer, 577);
+    let ids = prompt(PAGE);
+    for lane in 0..LANES {
+        let row = serving.fresh_snapshot_slot(&[], lane, &ids, 8, 0).unwrap();
+        assert_eq!(row, lo + lane as i64);
+    }
+    assert_eq!(serving.reserved_snapshots, (lo..=transfer).collect());
+    assert!(matches!(
+        serving.fresh_snapshot_slot(&[], 63, &ids, 8, 0),
+        Err(PrefixNoRow)
+    ));
+    assert_eq!(serving.overflow_gauge().unwrap().scratch_admissions, 0);
+    assert!(serving.reserved_snapshots.remove(&(transfer - 1)));
+    assert_eq!(
+        serving.fresh_snapshot_slot(&[], 63, &ids, 8, 0).unwrap(),
+        transfer - 1
+    );
+}
+
+#[test]
+fn abi6_static_alias_conflict_keeps_the_survivors_reserved_row() {
+    let mut serving = reply_continue_serving();
+    let wide = crate::serve::sim4::SimWideSpec::rehearsal();
+    let execution = wide.catalogue.execution_rows();
+    wide.install(&mut serving);
+    serving.kv_pool = None;
+    serving.max_batch = 32;
+    let (lo, _) = snapshot_ring_for_boot(true, 5, serving.max_batch, Some(execution)).unwrap();
+    serving.snapshot_row_lo = lo;
+    serving.snapshot_pages = std::iter::once(100..104).collect();
+    let mut survivor = test_live(pair().0);
+    survivor.resume.page_base = 0;
+    survivor.pages = vec![0];
+    survivor.resume.snapshot_slot = lo;
+    serving.reserved_snapshots.insert(lo);
+    let mut candidate = survivor.resume;
+    candidate.page_base = 100;
+    candidate.snapshot_slot = lo + 1;
+    let err = serving
+        .lease_admission(
+            std::slice::from_mut(&mut survivor),
+            &[1],
+            1,
+            &mut candidate,
+            None,
+        )
+        .unwrap_err();
+    assert!(err.is::<PageLeaseBusy>());
+    assert_eq!(survivor.resume.snapshot_slot, lo);
+    assert!(serving.reserved_snapshots.contains(&lo));
+}
+
+#[test]
+fn abi6_cache_off_without_a_backed_row_only_admits_a_snapshotless_ladder() {
+    let mut serving = reply_continue_serving();
+    crate::serve::sim4::SimWideSpec::rehearsal().install(&mut serving);
+    serving.prefix_cache = false;
+    serving.session_cache = false;
+    serving.max_batch = 32;
+    serving.slot_lo = 257;
+    serving.slot_hi = 256;
+    let ids = prompt(PAGE);
+    let row = serving.fresh_snapshot_slot(&[], 0, &ids, 8, 0).unwrap();
+    assert_eq!(row, 0);
+    let resume = crate::contract_stage::Resume {
+        prefix_len: 0,
+        prefix_slot: 0,
+        snapshot_slot: row,
+        generation: 1,
+        page_base: 0,
+    };
+    let (names, _) = serving
+        .plan_ladder(
+            ids.len(),
+            8,
+            &resume,
+            &[],
+            None,
+            false,
+            true,
+            0,
+            false,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+    assert!(!names.iter().any(|name| name.starts_with("snapshot")));
+    serving.prefill_split = 64;
+    assert!(serving.fresh_snapshot_slot(&[], 0, &ids, 8, 0).is_err());
 }
 
 /// With the ring on, a stored reply leaf holds a virtual row above the
@@ -478,7 +658,7 @@ fn a_virtual_leaf_restore_stages_through_the_destinations_row() {
     let head_tokens = prompt(PAGE);
     let g: Vec<u32> = (1_000_000..1_000_100).collect();
     converse(&mut serving, head, &head_tokens, 30_000..30_172, &g);
-    let row = serving.reply_row().expect("a virtual row");
+    let row = serving.reply_row(Some(head)).expect("a virtual row");
     assert!(serving.overflow_virtual(row));
     let held = serving
         .overflow
@@ -570,6 +750,7 @@ fn a_failed_reply_store_strands_no_ember_row() {
         prompt: &p,
         reply: &g,
         reasoning_expected: false,
+        cache_salt: None,
         page_base: 0,
         pages: &lane_pages,
     };
@@ -577,12 +758,14 @@ fn a_failed_reply_store_strands_no_ember_row() {
         // The snapshot exits (no transfer row, a refused or failed launch)
         // drop the row before any store.
         let row = serving
-            .reply_row()
+            .reply_row(None)
             .expect("a virtual row after a failed store");
         assert_eq!(row, base + 1, "attempt {attempt}: the lowest row again");
         // A store refusal (`no_lease` here; `page_capacity`, `budget` and a
         // non-store insert outcome exit the same way) after the snapshot.
-        let plan = serving.reply_plan(&turn).expect("the exact-P parent");
+        let plan = serving
+            .reply_plan(&turn, p.len())
+            .expect("the exact-P parent");
         assert_eq!(
             serving.store_reply_row(row, &turn, plan, None),
             Err("no_lease")
@@ -603,6 +786,12 @@ fn a_failed_reply_store_strands_no_ember_row() {
     assert_row_account(&serving);
 }
 
+/// A `--snapshot-overflow` count whose bytes wrap `u64` must not size the
+/// device buffer from the wrapped product (review of #1112 at 1390b4a9):
+/// `6,060,352,736,580 × 3,043,840` B wraps to 2,115,584 B, under any room, so
+/// an unchecked product skipped the clamp and booted ~6e12 rows over a buffer
+/// shorter than one row. With a free-memory reading the count clamps to the
+/// room; without one the tier refuses to build.
 #[test]
 fn an_overflowing_tier_count_clamps_or_refuses_never_wraps() {
     const STRIDE: u64 = 3_043_840;
@@ -703,6 +892,7 @@ fn overflow_bitset_2816_inline_and_3200_heap_host_gauge_exact() {
                 stored_turns: 0,
                 had_child: false,
                 shared_or_forked: false,
+                reused: false,
             }),
         };
 
@@ -783,6 +973,7 @@ fn overflow_out_of_order_child_before_parent_and_ties_protect_parents() {
                     stored_turns: 1,
                     had_child: false,
                     shared_or_forked: false,
+                    reused: false,
                 }),
             }
         };
@@ -820,7 +1011,7 @@ fn overflow_out_of_order_child_before_parent_and_ties_protect_parents() {
 
     // Reply allocation must skip base+1 (parent of earlier child base+2) and
     // base+3 (self-parent), and evict base+4 (last_used=50 < 60).
-    let chosen = serving.overflow_reply_row();
+    let chosen = serving.overflow_reply_row(None);
     assert_eq!(chosen, Some(base + 4));
     assert!(serving.cached.iter().any(|e| e.slot == base + 1));
     assert!(serving.cached.iter().any(|e| e.slot == base + 3));
@@ -895,6 +1086,7 @@ fn demote_for_room_eviction_modes_and_reserved_victim_safety() {
                     stored_turns: 1,
                     had_child: false,
                     shared_or_forked: false,
+                    reused: false,
                 }),
             });
         }
@@ -953,7 +1145,7 @@ fn demote_for_room_eviction_modes_and_reserved_victim_safety() {
         (base_val + 3, None, true, 5, 30, true),
     ]);
     s4.reserved_snapshots.insert(base4 + 1);
-    assert_eq!(s4.overflow_reply_row(), None);
+    assert_eq!(s4.overflow_reply_row(None), None);
 }
 
 /// Serializes the tests that register deferred host rows: the pending sum is
@@ -978,6 +1170,10 @@ fn roomy_host() -> ember_core::engram::resident::HostMemory {
     }
 }
 
+/// `EMBER_ENGRAM_PLACEMENT=cards` (#998 R2, L1): the boot registers the host
+/// rows, so the host session tier's budget counts them before they pin; the
+/// tier serves on its device rows alone until the pin lands, and the next
+/// safe point adopts them, after the warm or at the warm wait's timeout.
 #[test]
 fn a_deferred_host_pin_counts_as_pending_and_lands_at_the_next_safe_point() {
     let _lock = pending_pin_lock();

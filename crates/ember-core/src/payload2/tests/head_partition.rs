@@ -1,6 +1,8 @@
+//! Head-partition layout tests, moved out of `tests.rs` unchanged.
+
 use super::*;
 /// Four partitions of rows `[10, 12, 9, 11]` with eight heads, head `h` owned
-/// by partition `h % 4` and packed in head order (four-rank's TP4 layout).
+/// by partition `h % 4` and packed in head order (Wave-6's TP4 layout).
 fn head_partitioned_table() -> (Payload2EngramTable, Vec<EngramShardWire>) {
     let primes = vec![5u64, 7, 2, 5, 5, 5, 7, 6];
     let mut offsets = vec![0u64; primes.len()];
@@ -59,7 +61,7 @@ fn head_partitions_hold_whole_heads_and_every_partition_owns_one() {
         shards.iter().map(|s| s.rows).collect::<Vec<_>>(),
         [10, 12, 9, 11]
     );
-    validate::validate_head_partitions(&table, &shards, true).expect("four-rank layout");
+    validate::validate_head_partitions(&table, &shards, true).expect("Wave-6 layout");
 
     // The same layout behind the GPU mailbox (no token map) is refused: the
     // `PleTable` reader indexes span-local rows and has no head remap.

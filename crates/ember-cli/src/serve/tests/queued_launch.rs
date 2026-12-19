@@ -86,7 +86,7 @@ fn a_decoded_stop_attaches_to_the_last_commit_not_a_new_round() {
     live.sink = LaneSink::new(conn).at_slot(0);
     live.streaming = false;
     live.out = vec![1, 2]; // "hi there"
-    live.req = serde_json::json!({"stop": [" there"]});
+    live.req = serde_json::json!({"stop": [" there"]}).into();
     let committed = &live.mtp.as_ref().unwrap().lane;
     let (generation, sequence) = (committed.generation, committed.last_sequence.unwrap());
     let mut failure = None;
@@ -184,7 +184,7 @@ fn gone_client(lane: &mut Live) {
     lane.sink = LaneSink::new(conn).at_slot(0);
 }
 
-/// The schedule: R's publication finds the client gone while Q is already
+/// The #783 schedule: R's publication finds the client gone while Q is already
 /// on the device. Q is waited out and dropped; its completion is never read
 /// and the committed prefix stays R's.
 #[test]
@@ -427,6 +427,12 @@ fn a_round_is_not_queued_past_what_the_running_round_can_spend() {
     );
 }
 
+/// #998 (MAILBOX TIMEOUT): a `max_tokens` 16 lane's first round R leaves less
+/// than the successor S reserves, so S is refused behind R
+/// (`LengthOverCeiling`) and stays staged for the next boundary. S must not
+/// hold an Engram ticket then: a ticket armed for a graph nobody launched
+/// parks the table's mailbox worker on the ring until `MAILBOX_TIMEOUT`, and
+/// S's own launch at the next step reports that timeout and aborts the world.
 #[test]
 fn a_successor_refused_behind_the_running_round_holds_no_engram_ticket() {
     let mut serving = replay_serving(false, &[], false);
@@ -560,7 +566,7 @@ fn the_queued_schedule_commits_the_serial_schedules_tokens() {
 /// are outside both probes. Measure allocator traffic and wall time on
 /// separate passes so allocation counting is never inside the clock.
 #[test]
-#[ignore = "C1 pipeline settle sample; run optimized with --ignored --nocapture"]
+#[ignore = "C1 pipeline settle receipt; run optimized with --ignored --nocapture"]
 fn c1_pipeline_settle_cost() {
     // Four published tokens per round. Sample 64 rounds near short, medium
     // and long real completions rather than pricing every round at 8k.
@@ -778,7 +784,7 @@ fn a_failed_queued_launch_keeps_the_staged_bytes() {
     );
 }
 
-/// The fault that killed was a launch of the executable the running
+/// The fault that killed #613 was a launch of the executable the running
 /// round holds. The alternation never names it.
 #[test]
 fn the_successor_never_launches_the_running_executable() {
@@ -830,6 +836,18 @@ fn a_fresh_launch_never_overtakes_a_queued_round() {
     let _ = serving.launch_staged_spec_round(staged, &lane);
 }
 
+/// A boot with no legacy mailbox table need not access the session at all
+/// when staging speculative decode. The replay's empty SessionSlot panics on
+/// dereference, so it also catches a per-round package metadata re-probe.
+#[test]
+fn absent_boot_ple_table_needs_no_session_for_speculative_rounds() {
+    let mut serving = replay_serving(false, &[], false);
+    assert!(serving.table.is_none());
+    for width in [1, 8, 1] {
+        serving.mtp_fetch_ple(width).unwrap();
+    }
+}
+
 /// A boot that could not build every twin queues nothing, and says why; so
 /// does a step with no announced successor boundary.
 #[test]
@@ -847,7 +865,7 @@ fn a_boot_without_every_twin_never_queues() {
     assert_eq!(serving.queue_refusal(&lane), Some(QueueRefusal::NoNextStep));
 }
 
-/// tp4's schedule, with a client that closed in
+/// tp4's schedule (`david/ember#603` c39079), with a client that closed in
 /// place of its failed writer: one rank finds the client gone at R while
 /// three peers stay healthy, with Q already launched on all four. The gone
 /// rank drops Q and still answers the step's vote; the peers commit Q, and
@@ -1174,7 +1192,7 @@ fn settle_with(
     (Ok((lane.out.clone(), generated)), left)
 }
 
-/// With relaxed ordering on, a lane failed with `submission
+/// EMBER 5 on #603: with relaxed ordering on, a lane failed with `submission
 /// sequence 1293 did not advance past 1293`, the previous round's row. A copy
 /// that shows the previous sequence is copied again, and the round commits
 /// what a clean read commits, with or without a round queued behind it.
@@ -1235,7 +1253,7 @@ fn pooled_edge_lane(serving: &mut Serving, slot: i64, pages: usize, generated: u
     lane.budget = 4096;
     lane.pending = 0;
     lane.streaming = false;
-    lane.ids = vec![1; 91];
+    lane.ids = vec![1; 91].into();
     lane.generated = generated;
     lane.mtp = Some(mtp_test_sidecar());
     let lease = serving
@@ -1254,6 +1272,7 @@ fn pooled_c1_serving(pool_pages: usize) -> Serving {
     serving.page_tokens = 128;
     serving.kv_pool = Some(PagePool::new(pool_pages));
     let mut catalog = mtp_seam_catalog();
+    // The fixture predates the official K7 ladder; use the graph from c48334.
     let name = "packed-speculative1x8-drafts7-tokens8";
     let mut graphs = catalog.graphs().to_vec();
     graphs.push(crate::mtp_serve::NamedSpecGraph {
@@ -1288,6 +1307,21 @@ fn grow_and_prefund(
     exhausted
 }
 
+/// c48334's recorded page-edge hole, entered from a wide boundary.
+///
+/// Recorded from `REPAIR-ee52b095.tgz` (fresh queued `server.log`, wave 1):
+/// prompt 91 tokens, 128-token pages, max width 8, and the leader's successor
+/// refusal runs from step 430 (1046 decode emissions after the admission
+/// token, so committed 1047) through step 435 (`emitted` 1,1,1,1,1,2), with
+/// `successor_queued=1` resuming at step 436.
+///
+/// Inferred, not observed in the trace: the survivor owned nine pages. The
+/// page arithmetic is the only source (91 prompt + 1047 committed + 8 max
+/// width fits nine 128-token pages; the successor's second step needs ten).
+///
+/// Constructed for this test: the wide phase is four pooled lanes (the
+/// receipt was C32) and the survivor is one of them at nonzero slot 3, with
+/// its page table sized to the inferred nine pages.
 #[test]
 fn a_lone_c1_lane_prefunds_the_recorded_page_edge_after_a_wide_boundary() {
     const RECORDED_PROMPT: usize = 91;
@@ -1480,6 +1514,8 @@ fn prefunding_skips_serial_only_or_unfundable_boundaries() {
         drop(live);
     }
 
+    // This rank's pre-boundary join sample is not the world's fact: on its
+    // own it neither blocks nor grants the page (#998 cause (a)).
     serving.admission_join_active = true;
     let mut live = vec![pooled_edge_lane(&mut serving, 5, 9, 1047)];
     let free = pool_free(&serving);
@@ -1492,6 +1528,8 @@ fn prefunding_skips_serial_only_or_unfundable_boundaries() {
     serving.admission_join_active = false;
     drop(live);
 
+    // The world free count, not this rank's: a peer short of the page keeps
+    // this rank's table too (#998 cause (b)).
     let mut live = vec![pooled_edge_lane(&mut serving, 5, 9, 1047)];
     serving.prefund_lone_c1_successor(&mut live, 0, &Default::default(), Some(0));
     assert_eq!(live[0].pages.len(), 9, "a short peer keeps the page");
@@ -1517,6 +1555,16 @@ fn prefunding_skips_serial_only_or_unfundable_boundaries() {
     assert_eq!(live[0].pages.len(), 9, "no eviction for the successor page");
 }
 
+/// #998 cause (b): #1031's successor pre-fund read this rank's free page
+/// count, so on a world where one rank's pool was short only the ranks with a
+/// spare page grew the lone lane's table. Those ranks then voted the pipelined
+/// round and the short rank refused it with `PooledPage`: a pipelining split,
+/// and page rows that differ in the dense inputs the vote compares.
+///
+/// Four ranks run the boundary in production order (ordinary growth, the
+/// real plan board, the pre-fund from the plan's world free count). With
+/// rank 2 short every rank keeps nine pages and refuses `PooledPage`; with a
+/// page everywhere every rank funds the tenth and refuses nothing.
 #[test]
 fn four_ranks_prefund_the_successor_page_together_or_not_at_all() {
     const RANKS: usize = 4;
@@ -1594,6 +1642,15 @@ fn twin_rounds(
     (running, successor)
 }
 
+/// #998 one-lane window: a lane whose round is queued crosses the recorded
+/// page edge without leaving the queue.
+///
+/// The boundary pre-fund is off while a round is queued, so the successor
+/// used to refuse `PooledPage` until the one-step growth crossed the page.
+/// The window now leases the page between the successor's board and its
+/// frame: the successor's row holds the running round's widest outcome and
+/// its own reservation, the queued launch is legal, and the next boundary's
+/// ordinary growth has nothing to add, so the queued round is not fenced.
 #[test]
 fn a_queued_lane_at_a_page_edge_funds_its_successor_in_the_window() {
     let mut serving = pooled_c1_serving(64);
@@ -2123,6 +2180,11 @@ fn configure_split_c1_serving(
     }
 }
 
+/// Regression for david/ember#998 (c91987): pipelined split C1 queues
+/// `packed-proposal(t+1)` behind `packed-verify(t)` on `self.stream`, selects
+/// narrow `P=2` on low draft confidence and wide `P=8` on high draft
+/// confidence at each round's midpoint, and drains any queued split proposal
+/// cleanly unread when round `t` ends on EOS.
 #[test]
 fn pipelined_split_c1_queues_proposal_behind_verify_and_selects_depth_by_confidence() {
     let (cat, proposal, verifiers) = split_c1_catalog_and_graphs();
@@ -2358,6 +2420,9 @@ fn pipelined_split_c1_lockstep_discards_queued_proposal_when_one_rank_lane_is_go
     }
 }
 
+/// Regression for david/ember#998 (`c91987` `1b-At`'s 1,920 `survival depth 0
+/// is -1` lines): `settle_spec_round` must read `completion_speculative_survival`
+/// at physical `lane.slot`, not hardcoded row 0.
 #[test]
 fn settle_spec_round_reads_survival_from_lanes_physical_slot_not_row_zero() {
     let mut serving = replay_serving(false, &[], false);
@@ -2423,6 +2488,11 @@ fn settle_spec_round_reads_survival_from_lanes_physical_slot_not_row_zero() {
     );
 }
 
+/// Regression for david/ember#998 (`c91987`'s remaining EOS-bonus `survival
+/// invalid` lines): when the rejected/bonus target token is EOS, published
+/// `round_tokens == accepted` while `device_emitted == accepted + 1`. The host
+/// must use `device_emitted > accepted` so `rejected == true` matches the GPU's
+/// full `0..offered` survival extent.
 #[test]
 fn settle_spec_round_treats_eos_bonus_token_as_rejected_for_survival_extent() {
     let mut serving = replay_serving(false, &[], false);

@@ -194,6 +194,7 @@ pub(crate) fn rung_keys(
     }
 }
 
+/// What the M22 plan does across the positions one cache bucket covers.
 ///
 /// The graph cache key names only the position bucket, not the exact position,
 /// so a bucket may share one executable only when every position in its range

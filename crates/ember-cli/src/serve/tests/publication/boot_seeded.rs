@@ -1,3 +1,4 @@
+//! The `publication` boot_seeded tests; split out of `publication.rs` unchanged.
 use super::*;
 
 /// A boot-seeded ladder must make `ensure_built` a pure cache hit for every
@@ -175,7 +176,7 @@ fn the_restore_prebuild_targets_only_restoring_boots() {
 /// not the capped ladder's names while plain rungs exist, so they are not
 /// seeded (doubling the boot's resident graphs for nothing), and a cap above
 /// `MAX_SEEDED_PREFILL_CHUNK` does not widen the set: the reference
-/// package's wide rungs are the ones records as never finishing
+/// package's wide rungs are the ones `docs/28` records as never finishing
 /// instantiation, so they stay on the lazy first-use path.
 #[test]
 fn the_joiner_ladder_names_the_capped_prefill_buckets_of_continuous_boots() {
@@ -235,6 +236,9 @@ fn the_joiner_ladder_names_the_capped_prefill_buckets_of_continuous_boots() {
     );
 }
 
+/// The speculative ladder's target set, pinned against the measured gb202
+/// catalog: the one-lane family a serving round can launch, under the
+/// resolved policy's width ceiling and verification budget.
 #[test]
 fn the_speculative_ladder_targets_the_one_lane_family_of_an_mtp_boot() {
     let mut serving = replay_serving(false, &[], false);
@@ -306,7 +310,7 @@ fn the_speculative_ladder_targets_the_one_lane_family_of_an_mtp_boot() {
 /// Before the seed, `built` held no speculative key on any boot: the
 /// first speculative request after an `--mtp` boot entered the builder
 /// inside its own round, the +0.419–0.891 s one-time term over its
-/// steady-round model. `replay_serving` has no
+/// steady-round model (`david/ember#603` c25905). `replay_serving` has no
 /// CUDA session, so a key miss in `ensure_built` would panic in
 /// `SessionSlot::deref` when the builder ran; every graph returning its
 /// seeded executable proves the round finds the boot's graph and never
@@ -618,6 +622,25 @@ fn split_speculative_ladder_seeds_proposal_and_verifiers_while_fused_default_unc
     };
     serving.mtp_catalog = Some(ab_cat.clone());
     serving.mtp_split_enabled = true;
+    serving.contracts.model = ab_model;
+    let seed_keys = |serving: &Serving| {
+        serving
+            .catalogue_seed_plan()
+            .into_iter()
+            .map(|seed| {
+                assert!(seed.deferred);
+                seed.key
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let expected: std::collections::BTreeSet<_> = serving
+        .contracts
+        .model
+        .graphs
+        .iter()
+        .map(|g| serving.speculative_launch_key(&g.name))
+        .collect();
+    assert_eq!(seed_keys(&serving), expected);
 
     let split_ladder = serving.speculative_ladder();
     assert_eq!(
@@ -655,9 +678,292 @@ fn split_speculative_ladder_seeds_proposal_and_verifiers_while_fused_default_unc
     // Disabling split (as `EMBER_MTP_SPLIT=0` does) restores the fused ladder
     // and returns `None` from `split_round_graphs`.
     serving.mtp_split_enabled = false;
+    let expected = ab_cat
+        .graphs()
+        .iter()
+        .map(|g| serving.speculative_launch_key(&g.name))
+        .collect();
+    assert_eq!(seed_keys(&serving), expected);
     assert!(serving.split_round_graphs(&ab_cat, &ab_plan).is_none());
     assert!(serving
         .speculative_ladder()
         .iter()
         .all(|name| !name.starts_with("packed-proposal") && !name.starts_with("packed-verify")));
+}
+
+/// Regression for david/ember#998 (c91874): `Serving::wave_frame` (called by
+/// `stage_split_spec_wave` on wave 1 of `serve --contract --max-batch 1` and
+/// `--max-batch 4`) must compile and stage `packed-proposal{1,4}x8-drafts7`
+/// through `CompiledSpecCache` and produce the exact same bytes as
+/// `contract_stage::speculative_batch`.
+#[test]
+fn split_wave_frame_stages_c1_and_c4_proposals_via_compiled_cache() {
+    let split_names = [
+        "packed-speculative1x8-drafts7-tokens8",
+        "packed-proposal1x8-drafts7",
+        "packed-verify1x8-drafts7-tokens2",
+        "packed-verify1x8-drafts7-tokens3",
+        "packed-verify1x8-drafts7-tokens4",
+        "packed-verify1x8-drafts7-tokens6",
+        "packed-verify1x8-drafts7-tokens8",
+        "packed-speculative4x8-drafts7-tokens32",
+        "packed-proposal4x8-drafts7",
+        "packed-verify4x8-drafts7-tokens5",
+        "packed-verify4x8-drafts7-tokens8",
+        "packed-verify4x8-drafts7-tokens13",
+        "packed-verify4x8-drafts7-tokens20",
+        "packed-verify4x8-drafts7-tokens32",
+    ];
+    let (mut pkg, plan) = crate::contract_spec::measured_packed_gb202(&split_names);
+    pkg.model
+        .graphs
+        .retain(|g| split_names.contains(&g.name.as_str()));
+    let crate::mtp_serve::PackageEligibility::Eligible(catalog) =
+        crate::mtp_serve::SpeculativeCatalog::classify(&pkg.model)
+    else {
+        panic!("measured split package must classify as eligible");
+    };
+
+    let mut serving = replay_serving(false, &[], false);
+    serving.contracts = pkg;
+    serving.plan_override = Some(plan);
+    serving.mtp = true;
+    serving.mtp_confidence = true;
+    serving.mtp_split_enabled = true;
+    serving.mtp_policy = crate::mtp_serve::VerificationPolicy {
+        draft_tokens: 7,
+        max_verification_tokens: 0,
+        adaptive: true,
+        alpha: 1.0,
+    };
+    serving.mtp_catalog = Some(catalog.clone());
+
+    // C1 wave 1 (`--contract --max-batch 1`): resolve split pair, build
+    // `proposal_plan` (`packed-proposal1x8-drafts7`), and stage via `wave_frame`.
+    let (mut c1_live, _, _) = mtp_advanced_live(41, 7, 512, &[]);
+    c1_live.slot = 0;
+    c1_live.pages = vec![3, 4];
+    let c1_lane = c1_live.mtp.clone().unwrap();
+    let fused_c1 = catalog
+        .graphs()
+        .iter()
+        .find(|g| g.name == "packed-speculative1x8-drafts7-tokens8")
+        .unwrap()
+        .clone();
+    let seed_c1 = crate::mtp_serve::RoundPlan {
+        named: fused_c1,
+        lengths: vec![Some(8)],
+        submitted: vec![0],
+        total_rows: 8,
+        width_reason: None,
+        probe: false,
+        ledger_decision: None,
+    };
+    let (proposal_c1, verifiers_c1) = serving
+        .split_round_graphs(&catalog, &seed_c1)
+        .expect("C1 split pair resolves");
+    assert_eq!(proposal_c1.name, "packed-proposal1x8-drafts7");
+    assert_eq!(
+        verifiers_c1
+            .iter()
+            .map(|v| v.graph.packed)
+            .collect::<Vec<_>>(),
+        vec![2, 3, 4, 6, 8]
+    );
+    let proposal_plan_c1 =
+        Serving::split_proposal_plan(&proposal_c1, &seed_c1, std::slice::from_ref(&c1_lane));
+    let exec_rows = catalog.execution_rows_for(&proposal_c1);
+    let seq = serving.wave_sequence(std::slice::from_ref(&c1_lane));
+    let (c1_frame, c1_report, c1_slot, _) = serving
+        .wave_frame(
+            &proposal_plan_c1,
+            std::slice::from_ref(&c1_lane),
+            std::slice::from_ref(&c1_live),
+            exec_rows,
+            seq,
+        )
+        .expect("C1 split wave_frame must stage packed-proposal1x8-drafts7 without aborting");
+    assert_eq!(c1_report.graph, "packed-proposal1x8-drafts7");
+    assert_eq!(c1_slot, crate::serve::mtp::wave_upload::PackedSlot::None);
+    // CompiledSpecCache must have compiled & cached the split proposal (not
+    // missed and fallen through to uncompiled staging).
+    assert!(
+        serving
+            .wide_stage
+            .has_compiled_spec("packed-proposal1x8-drafts7"),
+        "CompiledSpecCache must compile and cache packed-proposal1x8-drafts7"
+    );
+    let plan_ref = serving.plan_override.as_ref().unwrap();
+    let (ref_c1_frame, ref_c1_report) = crate::contract_stage::speculative_batch(
+        &serving.contracts,
+        plan_ref,
+        "packed-proposal1x8-drafts7",
+        &[crate::contract_stage::SpecStageLane {
+            row: 0,
+            slot: c1_live.slot,
+            state_slot: crate::contract_stage::speculative_state_slot(c1_live.slot, exec_rows),
+            generation: c1_lane.lane.generation,
+            consumed: c1_lane.lane.consumed as i64,
+            length: proposal_plan_c1.lengths[0].unwrap(),
+            pending: c1_lane.lane.pending.map(i64::from).unwrap_or(-1),
+            pages: &c1_live.pages,
+            seed: c1_live.sampling.seed,
+            top_k: c1_live.sampling.top_k,
+            eos_count: c1_lane.device_eos_count(),
+        }],
+        seq,
+        c1_live.budget,
+        &c1_live.sampling,
+        &serving.eos,
+        exec_rows,
+    )
+    .expect("uncompiled speculative_batch stages packed-proposal1x8-drafts7");
+    assert_eq!(c1_report.bytes, ref_c1_report.bytes);
+    assert_eq!(c1_report.frame, ref_c1_report.frame);
+    assert_eq!(c1_frame.writes, ref_c1_frame.writes);
+
+    // C4 wave (`--contract --max-batch 4`): `packed-proposal4x8-drafts7`.
+    let c4_lives: Vec<Live> = (0..4usize)
+        .map(|slot| {
+            let (mut l, _, _) = mtp_advanced_live(41 + slot, 7, 512, &[]);
+            l.slot = slot as i64;
+            l.pages = vec![10 + slot as i32, 20 + slot as i32];
+            l
+        })
+        .collect();
+    let c4_lanes: Vec<_> = c4_lives.iter().map(|l| l.mtp.clone().unwrap()).collect();
+    let fused_c4 = catalog
+        .graphs()
+        .iter()
+        .find(|g| g.name == "packed-speculative4x8-drafts7-tokens32")
+        .unwrap()
+        .clone();
+    let seed_c4 = crate::mtp_serve::RoundPlan {
+        named: fused_c4,
+        lengths: vec![Some(8); 4],
+        submitted: vec![0, 1, 2, 3],
+        total_rows: 32,
+        width_reason: None,
+        probe: false,
+        ledger_decision: None,
+    };
+    let (proposal_c4, verifiers_c4) = serving
+        .split_round_graphs(&catalog, &seed_c4)
+        .expect("C4 split pair resolves");
+    assert_eq!(proposal_c4.name, "packed-proposal4x8-drafts7");
+    assert_eq!(
+        verifiers_c4
+            .iter()
+            .map(|v| v.graph.packed)
+            .collect::<Vec<_>>(),
+        vec![5, 8, 13, 20, 32]
+    );
+    let proposal_plan_c4 = Serving::split_proposal_plan(&proposal_c4, &seed_c4, &c4_lanes);
+    let seq_c4 = serving.wave_sequence(&c4_lanes);
+    let (_c4_frame, c4_report, _, _) = serving
+        .wave_frame(&proposal_plan_c4, &c4_lanes, &c4_lives, exec_rows, seq_c4)
+        .expect("C4 split wave_frame must stage packed-proposal4x8-drafts7 without aborting");
+    assert_eq!(c4_report.graph, "packed-proposal4x8-drafts7");
+    assert!(
+        serving
+            .wide_stage
+            .has_compiled_spec("packed-proposal4x8-drafts7"),
+        "CompiledSpecCache must compile and cache packed-proposal4x8-drafts7"
+    );
+}
+
+#[test]
+fn split_only_default_resolves_signed_target_rungs_before_and_after_a_row_cap() {
+    use crate::mtp_serve::split_depth::SplitLaneInput;
+    use crate::mtp_serve::{RoundCosts, VerificationPolicy};
+
+    // Reshape the signed gb202 fixture as for the wave-frame staging test.
+    // Width-one continuations are real launches, but are not the packing limit.
+    let names = [
+        "speculative1x1",
+        "speculative4x1",
+        "packed-proposal1x8-drafts7",
+        "packed-verify1x8-drafts7-tokens2",
+        "packed-verify1x8-drafts7-tokens8",
+        "packed-proposal4x8-drafts7",
+        "packed-verify4x8-drafts7-tokens8",
+        "packed-verify4x8-drafts7-tokens16",
+        "packed-speculative1x8-drafts7-tokens8",
+    ];
+    let (mut pkg, _) = crate::contract_spec::measured_packed_gb202(&names);
+    // The original continuations share names with the reshaped contracts
+    // but use the older binding layout. Keep only the reshaped rows.
+    let original = pkg.model.graphs.len() - names.len();
+    pkg.model.graphs.drain(..original);
+    let classify = |model: &ember_core::ModelContract| {
+        let crate::mtp_serve::PackageEligibility::Eligible(catalog) =
+            crate::mtp_serve::SpeculativeCatalog::classify(model)
+        else {
+            panic!("expected an eligible ABI-6 catalog")
+        };
+        catalog
+    };
+    let both = classify(&pkg.model);
+    // The unmatched B4 split family must not inflate a mixed package's policy,
+    // including on a split-disabled boot.
+    assert_eq!(
+        VerificationPolicy::for_catalog(&both).max_verification_tokens,
+        8
+    );
+    pkg.model
+        .graphs
+        .retain(|g| !g.name.starts_with("packed-speculative"));
+    let catalog = classify(&pkg.model);
+    let default = VerificationPolicy::for_catalog(&catalog);
+    assert_eq!(default.max_verification_tokens, 16);
+    let mut serving = replay_serving(false, &[], false);
+    serving.mtp_split_enabled = true;
+    serving.mtp_confidence = true;
+    for (n, cap, target_rungs) in [
+        (1, 16, &[2, 8][..]),
+        (4, 16, &[8, 16][..]),
+        (4, 8, &[8][..]),
+    ] {
+        serving.mtp_policy = VerificationPolicy {
+            max_verification_tokens: cap,
+            ..default
+        };
+        let lanes: Vec<_> = (0..n)
+            .map(|slot| {
+                let (mut lane, _) = mtp_seam_lane(slot as i64 + 1, 41, 7, 512, 4096);
+                lane.skipped = crate::mtp_cohort::MAX_COHORT_SKIP_ROUNDS;
+                lane
+            })
+            .collect();
+        let plan = catalog
+            .plan_with_costs(&lanes, &serving.mtp_policy, &RoundCosts::default())
+            .expect("every lane has a legal draft-bearing anchor");
+        assert_eq!(plan.submitted.len(), n);
+        let (proposal, verifiers) = serving.split_round_graph_refs(&catalog, &plan).unwrap();
+        assert_eq!(proposal.name, format!("packed-proposal{n}x8-drafts7"));
+        assert_eq!(
+            verifiers.iter().map(|v| v.graph.packed).collect::<Vec<_>>(),
+            target_rungs
+        );
+        let inputs: Vec<_> = lanes
+            .iter()
+            .enumerate()
+            .map(|(slot, lane)| SplitLaneInput {
+                slot,
+                generation: lane.lane.generation,
+                ceiling: 8,
+                confidence: &[0.9; 7],
+            })
+            .collect();
+        let choice = serving
+            .mtp_split_depth
+            .choose_verify_graph(n, &inputs, &verifiers);
+        assert_eq!(
+            verifiers[choice.index].name,
+            format!(
+                "packed-verify{n}x8-drafts7-tokens{}",
+                target_rungs.last().copied().unwrap()
+            )
+        );
+    }
 }

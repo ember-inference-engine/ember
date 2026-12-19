@@ -1,6 +1,6 @@
 //! The audio ladder surface and its refusals. Moved out of `contract_stage.rs` unchanged.
 use super::{
-    audio_graph, decode_batch, decode_binds_shared_sampling, validate_audio_graphs,
+    audio_graph, decode_batch, decode_binds_shared_sampling, kind, validate_audio_graphs,
     validate_audio_request, BatchLane, DecodeStaging, PackageContracts,
 };
 use ember_core::contract::{ContractInput, GraphContract, ModelContract};
@@ -59,7 +59,7 @@ fn graph(name: &str, kind: u64) -> GraphContract {
 }
 
 /// A graph with the given operation and no field-2 inputs: the shape
-/// packaged gives its audio towers.
+/// flarepack gives its audio towers.
 fn bare(name: &str, kind: u64) -> GraphContract {
     GraphContract {
         pending_token: None,
@@ -118,6 +118,13 @@ fn package(graphs: Vec<GraphContract>, audio: Option<AudioCapacity>) -> PackageC
 /// The dense staging is Flare's dense staging: one state row per request,
 /// not the catalogue-wide eight that the packed-speculative graphs declare.
 ///
+/// Official Flare's live dense arm stages `request_state_rows`
+/// `[1, 0 x 7]` at row 0 (Init, left in place by
+/// `Prefill lanes [(0, 116)]`) and `[2, 0 x 7]` at row 1
+/// (`Prefill lanes [(1, 1)]` and `[(1, 116)]`), in
+/// `docs/receipts/state-row-stride-refutation-2026-11-09/logs/flare-dense-stage.log`.
+/// The ticket's proposed `[1, 2, ..., 8]` block does not exist on the dense
+/// path and does not fix row 0; this test pins the measured layout.
 #[test]
 fn dense_decode_stages_one_state_row_per_request_like_flare() {
     let mut dense = graph("decode2", 5);
@@ -654,7 +661,7 @@ fn audio_named_graphs_are_version_checked_only_with_a_surface() {
 }
 
 /// A text ladder must never choose an audio tower as its decode graph.
-/// packaged labels `audio64..750` kind `Decode`; `audio64` has twin key
+/// flarepack labels `audio64..750` kind `Decode`; `audio64` has twin key
 /// `(64, 0)`, so it beats `decode128` and is the only *plain* decode in a
 /// package that ships just `decode1-no-mtp`. Staging it would launch the
 /// audio tower with no inputs and sample from it.
@@ -707,6 +714,63 @@ fn a_text_ladder_never_selects_an_audio_record_as_decode() {
             "{decode} binds no shared sampling"
         );
     }
+}
+
+/// The load path, not just `validate_audio_graphs`, must accept P2. The
+/// fixture is the exact model-contract envelope from the package; loading it
+/// must keep all 52 graphs, carry no audio surface, and still pick a real
+/// text decode for the ladder.
+#[test]
+fn the_p2_fixture_loads_and_never_decodes_with_an_audio_graph() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/flarepack-gemma4-audio-contract.bin"
+    );
+    let pkg =
+        PackageContracts::load_tail_for_test(std::path::Path::new(fixture)).expect("P2 loads");
+    assert_eq!(pkg.model.version, 1);
+    assert_eq!(pkg.model.vocabulary, 262_144);
+    assert_eq!(pkg.model.graphs.len(), 52);
+    assert!(pkg.model.audio.is_none());
+    assert_eq!(
+        pkg.model
+            .graphs
+            .iter()
+            .filter(|g| g.name.starts_with("audio"))
+            .count(),
+        5
+    );
+    let ladder = super::default_ladder(&pkg, 4, 2).expect("text ladder");
+    assert!(
+        ladder.iter().all(|name| !name.starts_with("audio")),
+        "{ladder:?}"
+    );
+    assert!(ladder.iter().any(|name| name == "decode1"), "{ladder:?}");
+}
+
+/// A package with no complete speculative graph must serve the same dense
+/// ladder with or without `--mtp`; the fallback in `plan_ladder` is not a
+/// second planning path. This is the host half of the M1 dense-control
+/// requirement; output parity still needs the GPU arm in `docs/92`.
+#[test]
+fn a_zero_speculative_graph_package_plans_the_same_dense_ladder() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/flarepack-qwen35-contract.bin"
+    );
+    let pkg = PackageContracts::load_tail_for_test(std::path::Path::new(fixture))
+        .expect("qwen3.5 contract loads");
+    assert!(
+        pkg.model
+            .graphs
+            .iter()
+            .all(|graph| graph.kind != kind::SPECULATIVE),
+        "the fixture must have no speculative graph"
+    );
+    let dense = super::default_ladder(&pkg, 53, 8).expect("dense ladder");
+    let fallback = super::default_ladder_with_images(&pkg, 53, 8, &[], None)
+        .expect("no-MTP image path with an empty image list");
+    assert_eq!(dense, fallback);
 }
 
 #[test]

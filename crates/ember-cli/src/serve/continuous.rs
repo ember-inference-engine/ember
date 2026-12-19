@@ -241,6 +241,15 @@ impl Serving {
     /// Hand the promoted cohort's held and prepared jobs back to the admission
     /// queue before the failed wave abandons its rows.
     ///
+    /// `promoted` is [`crate::continuous::WorldAdmission::promote_pending_joins`]'s
+    /// full initial set. A job of one of those waves is still the request the
+    /// front wrote and has no answer yet; answering it with the failed wave's
+    /// error is exactly the #998 defect. Its original wave tag and arrival
+    /// stamp survive, so the next dispatch starts the cohort with the same
+    /// wave id the front is waiting on. A prepared proposal is converted with
+    /// [`Self::prepared_join_into_job`], which releases the tenant it staged
+    /// (its prefix ticket, pages and first prefill rung) before requeueing.
+    ///
     /// Every other held/prepared row stays for `abandon_wave_and_clear`.
     pub(crate) fn requeue_promoted(
         &mut self,
@@ -274,6 +283,12 @@ impl Serving {
 
     /// Promote a failed continuous wave's unadopted join cohorts and hand their
     /// held and prepared jobs back to the admission queue.
+    ///
+    /// This is the rank-side half of #998 item 5. It runs before the wave's
+    /// abort answers its rows, and only for a failure that does not abort the
+    /// world: a world abort already poisons every waiter and will not dispatch
+    /// the next initial. A shutdown is the operator's stop, not a wave
+    /// failure: its rows get the typed shutdown answer.
     pub(crate) fn promote_failed_wave(
         &mut self,
         held: &mut std::collections::VecDeque<Job>,
@@ -439,27 +454,12 @@ impl Serving {
         // commit's `slot_is_next` check then discards the proposal and admits
         // the request through the ordinary path. Subtracting it here would
         // make one prepared lane deadlock the very decision that can adopt it.
-        let free = if self.max_batch <= 64 {
-            let mut occupied = 0u64;
-            for lane in lives.iter() {
-                if let Ok(slot) = usize::try_from(lane.slot) {
-                    if slot < self.max_batch {
-                        occupied |= 1u64 << slot;
-                    }
-                }
-            }
-            self.max_batch
-                .saturating_sub(occupied.count_ones() as usize)
-        } else {
-            (0..self.max_batch)
-                .filter(|slot| !lives.iter().any(|lane| lane.slot == *slot as i64))
-                .count()
-        };
+        let free = count_free_slots(self.max_batch, lives);
         // A parked media/non-chat row needs the state row and page window a
         // live lane holds. While every rank reports one, offer no free lanes
         // to the boundary decision: the world adopts no further joins, so the
         // running cohort is finite and drains. The step plan then reports the
-        // world idle and the parked row runs. The decision is
+        // world idle and the parked row runs (docs/481 §3). The decision is
         // world-agreed because the round takes the minimum of every rank's
         // free count, and every rank derives this flag from the same park.
         //
@@ -474,20 +474,32 @@ impl Serving {
         } else {
             free
         };
-        let mut local: std::collections::BTreeSet<LaneKey> = held
-            .iter()
-            .filter_map(|job| job.wave.map(|tag| LaneKey::new(tag.id, tag.lane)))
-            .collect();
-        local.extend(self.prepared_joins.iter().map(|prepared| prepared.key));
-        if behind_queue && !local.is_empty() {
+        if behind_queue
+            && (!self.prepared_joins.is_empty() || held.iter().any(|job| job.wave.is_some()))
+        {
             self.admission_join_active = true;
+        }
+        if self.is_leader() && !self.deterministic {
+            if let Some(cost_us) = self.prefill_rung_costs.join_turn_cost_us() {
+                ctx.admission.observe_join_turn_cost_us(cost_us);
+            }
         }
         let peers = crate::continuous::JoinPeers {
             decoding: local_decoding,
         };
         let decision = ctx
             .admission
-            .boundary(ctx.rank, *step, free, &local, peers)
+            .boundary_with_local(
+                ctx.rank,
+                *step,
+                free,
+                || {
+                    held.iter()
+                        .filter_map(|job| job.wave.map(|tag| LaneKey::new(tag.id, tag.lane)))
+                        .chain(self.prepared_joins.iter().map(|prepared| prepared.key))
+                },
+                peers,
+            )
             .map_err(anyhow::Error::new)?;
         let split = ctx.admission.last_wait_ns(ctx.rank)[0];
         self.acct_split(RoundSpan::AdmitWait, RoundSpan::AdmitWake, split);
@@ -576,30 +588,58 @@ impl Serving {
         // The delta is taken by value below; remember whether the world named
         // any lane before that move.
         let has_delta = !decision.admit.is_empty();
+        let mut admitted_prepared = if has_delta {
+            extract_admitted_from_vec(&mut self.prepared_joins, &decision.admit, |prepared| {
+                Some(prepared.key)
+            })
+        } else {
+            Vec::new()
+        };
+        let mut admitted_jobs = if has_delta {
+            let skip_from_prepared: Vec<bool> =
+                admitted_prepared.iter().map(Option::is_some).collect();
+            extract_admitted_from_deque(held, &decision.admit, &skip_from_prepared, |job| {
+                job.wave.map(|tag| LaneKey::new(tag.id, tag.lane))
+            })
+        } else {
+            Vec::new()
+        };
         if decision.admit.len() > 1 {
-            if let Some(degree) = self.rank_world().map(|w| w.degree()).filter(|&d| d > 1) {
-                for (idx, key) in decision.admit.iter().enumerate() {
-                    if idx % degree != self.rank {
-                        continue;
+            if let Some(degree) = self
+                .rank_world()
+                .filter(|w| !w.parallelism().is_dp_ep())
+                .map(|w| w.degree())
+                .filter(|&d| d > 1)
+            {
+                let mut prep_targets: Vec<(&str, &str, &[u8], &str)> =
+                    Vec::with_capacity(decision.admit.len());
+                for job in admitted_jobs.iter().flatten() {
+                    if let Some((method, path, body, headers)) = job.request.as_ref() {
+                        prep_targets.push((
+                            method.as_str(),
+                            path.as_str(),
+                            body.as_slice(),
+                            headers.as_str(),
+                        ));
                     }
-                    if self.prepared_joins.iter().any(|p| p.key == *key) {
-                        continue;
-                    }
-                    if let Some(job) = held.iter().find(|job| {
-                        job.wave
-                            .is_some_and(|tag| tag.id == key.wave && tag.lane == key.lane)
+                }
+                if prep_targets.len() > 1 {
+                    for idx in lpt_worksteal_order(prep_targets.len(), self.rank, degree, |i| {
+                        prep_targets[i].2.len()
                     }) {
-                        if let Some((method, path, body, headers)) = job.request.as_ref() {
-                            self.note_plan_progress();
-                            pre_prepare_batch_lane_for_cache(self, method, path, body, headers);
-                        }
+                        let (method, path, body, headers) = prep_targets[idx];
+                        self.note_plan_progress();
+                        pre_prepare_batch_lane_for_cache(self, method, path, body, headers);
                     }
                 }
             }
         }
+        let lives_before = lives.len();
+        let mut slot_tracker =
+            has_delta.then(|| OccupiedSlotTracker::from_lives(lives, self.max_batch));
         let mut pending: Vec<PendingAdmission> = Vec::with_capacity(decision.admit.len());
         let mut results: Vec<(LaneKey, Outcome)> = Vec::with_capacity(decision.admit.len());
-        for key in decision.admit {
+        for (admit_idx, key) in decision.admit.into_iter().enumerate() {
             // One joining lane's tokenizer, page lease and state row is the
             // work the step plan waits behind; publish it per lane.
             self.note_plan_progress();
@@ -609,18 +649,14 @@ impl Serving {
                 std::time::Instant,
                 Option<WaveTag>,
             )> = None;
-            if let Some(index) = self
-                .prepared_joins
-                .iter()
-                .position(|prepared| prepared.key == key)
+            if let Some(PreparedJoin {
+                enqueued_at,
+                wave,
+                request,
+                outcome,
+                ..
+            }) = admitted_prepared[admit_idx].take()
             {
-                let PreparedJoin {
-                    enqueued_at,
-                    wave,
-                    request,
-                    outcome,
-                    ..
-                } = self.prepared_joins.remove(index);
                 match outcome {
                     PreparedOutcome::Lane(mut lane) => {
                         let slot = lane.slot;
@@ -644,9 +680,13 @@ impl Serving {
                             results.push((key, Outcome::Admitted));
                             continue;
                         }
-                        let slot_is_next = usize::try_from(slot).ok().is_some_and(|slot| {
-                            free_slot_for_lanes(lives, self.max_batch) == Some(slot)
-                        });
+                        let next_free = slot_tracker
+                            .as_mut()
+                            .expect("slot_tracker built when has_delta")
+                            .next_free_slot();
+                        let slot_is_next = usize::try_from(slot)
+                            .ok()
+                            .is_some_and(|slot| next_free == Some(slot));
                         // The proposal's prebuilt first rung is keyed by its
                         // physical slot: `page_tables`, `request_state_rows`
                         // and the row-slot rows were copied at `slot * row`
@@ -679,7 +719,11 @@ impl Serving {
                         // for a ticket that will never reach Ready.
                         let host_ticket_live = !lane.host_return_pending()
                             || self.host_restore_pending_for(lane.slot).is_some();
-                        if lives.iter().any(|live| live.slot == slot)
+                        let slot_occupied = slot_tracker
+                            .as_ref()
+                            .expect("slot_tracker built when has_delta")
+                            .is_occupied(slot, lives);
+                        if slot_occupied
                             || !slot_is_next
                             || !slot_epoch_unchanged
                             || !host_ticket_live
@@ -716,6 +760,10 @@ impl Serving {
                                 let _ = begin_lane_stream(&mut lane);
                             }
                             lives.push(lane);
+                            slot_tracker
+                                .as_mut()
+                                .expect("slot_tracker built when has_delta")
+                                .mark_occupied(slot);
                             pending.push(PendingAdmission {
                                 key,
                                 enqueued_at,
@@ -765,24 +813,21 @@ impl Serving {
             let (stream, request, enqueued_at, wave) = match prepared_fallback {
                 Some(fallback) => fallback,
                 None => {
-                    let Some(position) = held.iter().position(|job| {
-                        job.wave
-                            .is_some_and(|tag| tag.id == key.wave && tag.lane == key.lane)
-                    }) else {
-                        anyhow::bail!(
-                            "the boundary handed out lane {}:{} that this rank does not hold",
-                            key.wave,
-                            key.lane
-                        );
-                    };
-                    let Job {
+                    let Some(Job {
                         stream,
                         request,
                         enqueued_at,
                         wave,
                         wave_checked: _,
                         permit: _,
-                    } = held.remove(position).expect("position found");
+                    }) = admitted_jobs[admit_idx].take()
+                    else {
+                        anyhow::bail!(
+                            "the boundary handed out lane {}:{} that this rank does not hold",
+                            key.wave,
+                            key.lane
+                        );
+                    };
                     (
                         stream,
                         request.expect("a requestless job is canceled before the boundary"),
@@ -792,7 +837,11 @@ impl Serving {
                 }
             };
             let (method, path, body, headers) = request;
-            let Some(slot) = free_slot_for_lanes(lives, self.max_batch) else {
+            let Some(slot) = slot_tracker
+                .as_mut()
+                .expect("slot_tracker built when has_delta")
+                .next_free_slot()
+            else {
                 pending.push(PendingAdmission {
                     key,
                     enqueued_at,
@@ -815,6 +864,14 @@ impl Serving {
                 slot,
                 lives,
                 RefusalReply::Deferred,
+                // A join takes its rank-local reservation here: the boundary
+                // admits it from whatever this rank's cache holds and stages
+                // its ladder from that span. The next plan requires all four
+                // ranks' restored prefixes to agree; a disagreement demotes the
+                // lane to token zero and re-stages it at the following
+                // boundary, because the ladder is staged before the plan. The
+                // hit fast lane is reachable only through this path (slice 2
+                // of `docs/458-plan-work-and-hit-lane.md`).
                 true,
                 self.host_pacing_armed,
                 Some(enqueued_at),
@@ -842,6 +899,10 @@ impl Serving {
                             let _ = begin_lane_stream(&mut lane);
                         }
                         lives.push(lane);
+                        slot_tracker
+                            .as_mut()
+                            .expect("slot_tracker built when has_delta")
+                            .mark_occupied(slot);
                         pending.push(PendingAdmission {
                             key,
                             enqueued_at,
@@ -887,7 +948,7 @@ impl Serving {
                     // itself. `.max(1)` counted an empty world as two lanes,
                     // so the lone joiner took `MultiLane`/dense before any
                     // table was read -- the same defect the mid-wave site
-                    // fixed, on the path the GPU receipt names.
+                    // fixed, on the path the GPU receipt names (`docs/440`).
                     let cohort = lives.len() + 1;
                     #[cfg(test)]
                     self.join_cohorts.push(cohort);
@@ -963,6 +1024,10 @@ impl Serving {
                             } else {
                                 let slot = lane.slot;
                                 lives.push(lane);
+                                slot_tracker
+                                    .as_mut()
+                                    .expect("slot_tracker built when has_delta")
+                                    .mark_occupied(slot);
                                 PendingOutcome::Resident { slot }
                             };
                             pending.push(PendingAdmission {
@@ -1052,14 +1117,29 @@ impl Serving {
             }
         };
         self.note_admission_class("join", confirmation.admitted.len());
-        let admitted: std::collections::BTreeSet<LaneKey> =
-            confirmation.admitted.iter().copied().collect();
-        let retried: std::collections::BTreeSet<LaneKey> =
-            confirmation.retry.iter().copied().collect();
+        let mut admit_pos = 0usize;
+        let mut retry_pos = 0usize;
+        let mut resident_cursor = lives_before;
         let mut retries: Vec<Job> = Vec::new();
         for entry in pending {
             let key = entry.key;
-            if admitted.contains(&key) {
+            let is_admitted = if confirmation.admitted.get(admit_pos) == Some(&key) {
+                admit_pos += 1;
+                true
+            } else {
+                confirmation.admitted[admit_pos..].contains(&key)
+            };
+            let is_retried = if !is_admitted {
+                if confirmation.retry.get(retry_pos) == Some(&key) {
+                    retry_pos += 1;
+                    true
+                } else {
+                    confirmation.retry[retry_pos..].contains(&key)
+                }
+            } else {
+                false
+            };
+            if is_admitted {
                 *admitted_here += 1;
                 let at = entry.enqueued_at;
                 *oldest_admitted = Some(oldest_admitted.map_or(at, |old| old.min(at)));
@@ -1069,10 +1149,19 @@ impl Serving {
                         // succeeded, so every later admission in this decision
                         // already saw its slot/page/row. Only the buffered SSE
                         // header still waits for the world's confirmation.
-                        let Some(index) = lives.iter().position(|lane| lane.slot == slot) else {
-                            anyhow::bail!(
-                                "admitted lane at slot {slot} is missing from the live set"
-                            );
+                        let index = if lives
+                            .get(resident_cursor)
+                            .is_some_and(|lane| lane.slot == slot)
+                        {
+                            resident_cursor
+                        } else {
+                            let Some(index) = lives.iter().position(|lane| lane.slot == slot)
+                            else {
+                                anyhow::bail!(
+                                    "admitted lane at slot {slot} is missing from the live set"
+                                );
+                            };
+                            index
                         };
                         if lives[index].host_return_pending() {
                             // A prepared deferred return kept its slot visible
@@ -1080,10 +1169,16 @@ impl Serving {
                             // staged ladder, so it leaves the decode set for
                             // `joining` before this boundary's plan report.
                             let mut lane = lives.remove(index);
+                            if index < resident_cursor {
+                                resident_cursor -= 1;
+                            }
                             release_lane_deferred(&mut lane);
                             joining.push(lane);
                         } else {
                             release_lane_deferred(&mut lives[index]);
+                            if index == resident_cursor {
+                                resident_cursor += 1;
+                            }
                         }
                     }
                     PendingOutcome::Lane(mut lane) => {
@@ -1128,7 +1223,7 @@ impl Serving {
                         anyhow::bail!(reason);
                     }
                 }
-            } else if retried.contains(&key) {
+            } else if is_retried {
                 match entry.outcome {
                     PendingOutcome::Lane(mut lane) => {
                         // A rank-local capacity difference: withdraw the
@@ -1157,7 +1252,7 @@ impl Serving {
                         // The lane was already staged into `lives`; withdraw
                         // its slot, page window and snapshot row before the
                         // request is re-queued for a later boundary.
-                        let mut lane = take_admitted_lane(lives, slot)?;
+                        let mut lane = take_resident_at_cursor(lives, slot, &mut resident_cursor)?;
                         let ticket = lane.prefix_ticket.take();
                         self.prefix_abandon_lane(
                             lane.slot,
@@ -1227,7 +1322,7 @@ impl Serving {
                         // Defensive: a lane reported admitted locally should
                         // not be refused by the world, but if it is, its lease
                         // returns exactly as a failed lane's does.
-                        let mut lane = take_admitted_lane(lives, slot)?;
+                        let mut lane = take_resident_at_cursor(lives, slot, &mut resident_cursor)?;
                         let ticket = lane.prefix_ticket.take();
                         self.prefix_abandon_lane(
                             lane.slot,
@@ -1309,11 +1404,16 @@ impl Serving {
     /// repeated for a second slice. The tier fences the slice before returning,
     /// so no DMA outlives the round.
     pub(crate) fn advance_host_return(&mut self, round: u64, lives: &[Live]) {
+        let shadow_remaining = self.host_restore_take_shadow_remaining(round);
         if !self.host_restore_has_pending() {
             return;
         }
-        let quantum = self.host_restore_quantum().max(1);
-        let _ = self.host_restore_advance(quantum, round, lives);
+        let budget = match shadow_remaining {
+            Some(0) => return,
+            Some(rem) => rem,
+            None => self.host_restore_quantum().max(1),
+        };
+        let _ = self.host_restore_advance(budget, round, lives);
     }
 
     /// Feed one bounded slice on an iteration that ran no local decode launch
@@ -1325,11 +1425,16 @@ impl Serving {
     /// The slice is still bounded — not a whole-image catch-up — so even a
     /// peer that reaches the next boundary is not held for the full image.
     pub(crate) fn advance_host_return_uncredited(&mut self, lives: &[Live]) {
+        let shadow_remaining = self.host_restore_take_uncredited_shadow_remaining();
         if !self.host_restore_has_pending() {
             return;
         }
-        let quantum = self.host_restore_quantum().max(1);
-        let _ = self.host_restore_advance(quantum, u64::MAX, lives);
+        let budget = match shadow_remaining {
+            Some(0) => return,
+            Some(rem) => rem,
+            None => self.host_restore_quantum().max(1),
+        };
+        let _ = self.host_restore_advance(budget, u64::MAX, lives);
     }
 
     /// Apply the all-Ready vote: publish every deferred return the plan named,
@@ -1388,16 +1493,30 @@ impl Serving {
     /// supports. Routine failures fall back to the miss path and stay in the
     /// joining set; only a staging fault that cannot produce any ladder is
     /// returned to fail the step.
-    fn promote_host_return(
+    pub(crate) fn promote_host_return(
+        &mut self,
+        lane: Live,
+        siblings: &mut [Live],
+        cohort: usize,
+    ) -> std::result::Result<Live, Box<(Live, anyhow::Error)>> {
+        self.promote_host_return_with_defer(lane, siblings, cohort, false)
+    }
+
+    /// Publish one deferred return and stage the ladder its promoted entry
+    /// supports, optionally deferring promotion on transient `PrefixNoRow`
+    /// (`snapshot_capacity`) instead of demoting/failing an already-200-OK
+    /// DP-EP stream while active non-pending siblings are still retiring.
+    pub(crate) fn promote_host_return_with_defer(
         &mut self,
         mut lane: Live,
         siblings: &mut [Live],
         cohort: usize,
+        defer_on_snapshot_capacity: bool,
     ) -> std::result::Result<Live, Box<(Live, anyhow::Error)>> {
         if !lane.host_return_pending() {
             return Ok(lane);
         }
-        if !self.host_restore_finish_for(lane.slot) {
+        if !lane.host_return_published() && !self.host_restore_finish_for(lane.slot) {
             // The ticket rolled back (an incomplete/failed fence). This rank
             // can only run the miss ladder; the plan's next prefix vote makes
             // that the world's decision too.
@@ -1411,7 +1530,7 @@ impl Serving {
         // but never scan the parked tier again: this is the voted publication.
         let slot = lane.slot;
         self.suppress_host_candidate = true;
-        let admission = self.prefix_admit_with_cohort_arm(
+        let admission = self.prefix_admit_with_cohort_arm_and_salt(
             lane.reply.prefix_route(),
             siblings,
             slot as usize,
@@ -1428,13 +1547,25 @@ impl Serving {
             },
             lane.resume.page_base,
             true,
-            cohort,
-            self.prefills_dense(lane.logprobs.is_some(), &lane.sampling),
+            self.requires_spec_checkpoint(
+                cohort,
+                self.prefills_dense(lane.logprobs.is_some(), &lane.sampling),
+                lane.needs_packed_mask(),
+            ),
+            lane.cache_salt,
         );
         self.suppress_host_candidate = false;
         let admission = match admission {
             Ok(admission) => admission,
             Err(PrefixNoRow) => {
+                if defer_on_snapshot_capacity {
+                    // Keep the freshly published entry resident in `self.cached`
+                    // and retry promotion after an active sibling retires and
+                    // frees a destination snapshot row.
+                    lane.resume.prefix_slot = HOST_RETURN_PENDING_SLOT;
+                    lane.resume.snapshot_slot = HOST_RETURN_PUBLISHED_SNAPSHOT_SLOT;
+                    return Ok(lane);
+                }
                 // The published entry is not consumable here (no row for the
                 // hit's destination). Run the miss; the peer plan demotes.
                 return self.demote_host_return_or_hold(lane, siblings, cohort);
@@ -1487,7 +1618,7 @@ impl Serving {
     /// If even that admission cannot be staged, keep the lane with its typed
     /// failure: the next step plan retires it on every rank instead of
     /// aborting the world for one rank-local capacity refusal.
-    fn demote_host_return_or_hold(
+    pub(crate) fn demote_host_return_or_hold(
         &mut self,
         lane: Live,
         siblings: &mut [Live],
@@ -1525,13 +1656,7 @@ impl Serving {
                 restored,
                 true,
             );
-            if self
-                .kv_pool
-                .as_ref()
-                .is_some_and(|pool| pool.free_pages() < want)
-            {
-                self.evict_idle_prefixes_until(want);
-            }
+            self.ensure_live_kv_headroom(want);
         }
         let pool_admission = match self.kv_pool.as_ref() {
             Some(pool) => match kv_pool_lease_growable_request_for(
@@ -1597,7 +1722,7 @@ impl Serving {
     /// pin, row and window are returned, a fresh miss admission takes the whole
     /// window, and the ladder re-stages from zero. The next boundary's plan
     /// prices the miss ladder's first rung — the two-boundary handshake the
-    /// staged-before-plan order forces.
+    /// staged-before-plan order forces (`docs/458-plan-work-and-hit-lane.md`).
     ///
     /// The lanes are re-staged against one combined view, exactly as the
     /// boundary's own admission saw them, so a new window cannot overlap a
@@ -1679,10 +1804,22 @@ impl Serving {
         let staged = if self.scripted.is_some() {
             Ok(true)
         } else {
-            self.prefill_begin_with_cap(&mut lane, cap, cohort)
+            let stage_res = if lane.pages.is_empty() {
+                self.stage_batch(std::slice::from_mut(&mut lane))
+            } else {
+                Ok(())
+            };
+            stage_res.and_then(|()| self.prefill_begin_with_cap(&mut lane, cap, cohort))
         };
         #[cfg(not(test))]
-        let staged = self.prefill_begin_with_cap(&mut lane, cap, cohort);
+        let staged = {
+            let stage_res = if lane.pages.is_empty() {
+                self.stage_batch(std::slice::from_mut(&mut lane))
+            } else {
+                Ok(())
+            };
+            stage_res.and_then(|()| self.prefill_begin_with_cap(&mut lane, cap, cohort))
+        };
         match staged {
             Ok(_) => Ok(lane),
             Err(error) => Err(Box::new((lane, error))),
@@ -1755,11 +1892,7 @@ impl Serving {
         lane.pending = -1;
         if self.kv_pool.is_none() {
             let ceiling = self.lane_page_ceiling(lane.slot as usize);
-            let ids = std::mem::take(&mut lane.ids);
-            let leased =
-                self.lease_admission(siblings, &ids, lane.budget, &mut lane.resume, ceiling);
-            lane.ids = ids;
-            leased?;
+            self.lease_admission(siblings, &lane.ids, lane.budget, &mut lane.resume, ceiling)?;
         } else {
             // The growable pooled lease a hit took reserved only the suffix.
             // The miss owns every prompt page; take the quantum (or the prompt
@@ -1772,13 +1905,7 @@ impl Serving {
                 restored,
                 true,
             );
-            if self
-                .kv_pool
-                .as_ref()
-                .is_some_and(|pool| pool.free_pages() < want)
-            {
-                self.evict_idle_prefixes_until(want);
-            }
+            self.ensure_live_kv_headroom(want);
             let mut admission = match self.kv_pool.as_ref() {
                 Some(pool) => kv_pool_lease_growable_request_for(
                     pool,
@@ -1851,7 +1978,7 @@ impl Serving {
         // A join fact at this boundary makes the decode step refuse the
         // speculative pipeline (`spec_pipeline_refusal` -> `JoinPending`) and
         // fence the lone lane's staged successor. Do it before any planned
-        // rung launches: the successor can never launch at this
+        // rung launches (#998): the successor can never launch at this
         // boundary, so its staged frame is retired before the joiner's rungs
         // rather than after them. The successor holds no Engram ticket
         // (`stage_spec_round` arms none), so no mailbox job of it can hold the
@@ -1935,7 +2062,7 @@ impl Serving {
                     // the wait is the plan's decision, not a rank-local one:
                     // keep the lane joining, and the next plan adopts it once
                     // no rank reports a fact. A refused snapshot costs that
-                    // turn's checkpoint, not its answer.
+                    // turn's checkpoint, not its answer (docs/405 §1.6).
                     still.push(lane);
                     continue;
                 }
@@ -2018,81 +2145,28 @@ impl Serving {
         // across ranks after a lane completes.
         let cross_rank = self.world && self.rank_world().is_some_and(|world| world.degree() > 1);
         let mut advanced: Vec<i64> = Vec::with_capacity(work.prefill.len());
-        for turn in &work.prefill {
-            let Some(index) = joining.iter().position(|lane| lane.slot == turn.slot) else {
-                anyhow::bail!(
-                    "launch plan: prefill turn for slot {} but this rank does not stage it",
-                    turn.slot
-                );
-            };
-            // The rung the plan priced is the rung this rank staged. A lane
-            // whose ladder moved since the report would launch a different
-            // shape on this rank than on its peers. A staged MTP ladder uses
-            // the same window; the plan owns its positions too.
-            let staged = if let Some(state) = joining[index].mtp_prefill.as_ref() {
-                state.reports.get(state.next)
-            } else {
-                joining[index]
-                    .prefill
-                    .as_ref()
-                    .and_then(|state| state.reports.get(state.next))
-            };
-            let staged = staged.map(|r| (r.prompt_start, r.prompt_end));
-            if staged != Some((turn.start, turn.end)) {
-                // A lane's later turn follows a rung this boundary already
-                // launched, and that rung can have changed what is staged.
-                //
-                // The ladder ended there: its sampling rung completed the
-                // lane's grammar or failed the lane by name (`prefill_publish`
-                // reports the ladder finished and `prefill_step` drops it),
-                // with a rung such as the trailing snapshot still planned. The
-                // drained path stops at the same rung on every rank, so the
-                // slice ends here on every rank too; the lane is answered
-                // below or by the next plan, and its siblings keep their
-                // turns.
-                //
-                // The window moved: only a rank that decides alone ends or
-                // re-stages a ladder at a state transfer inside a slice (a
-                // refusal, `apply_state_transfer_decision`); its slice ends,
-                // and the next plan prices what it stages now. Across ranks
-                // the ladder stays lockstep, so a moved window is still a
-                // failure.
-                if advanced.contains(&turn.slot) && (staged.is_none() || !cross_rank) {
-                    continue;
+        if self.prefill_batch != PrefillBatch::Off
+            && !self.prefill_batches.is_empty()
+            && work.prefill.len() >= 2
+        {
+            self.run_planned_prefill_turns(joining, work, cross_rank, &mut advanced)?;
+        } else {
+            let mut turn_idx = 0usize;
+            while turn_idx < work.prefill.len() {
+                let slot = work.prefill[turn_idx].slot;
+                let mut run_end = turn_idx + 1;
+                while run_end < work.prefill.len() && work.prefill[run_end].slot == slot {
+                    run_end += 1;
                 }
-                anyhow::bail!(
-                    "launch plan: slot {} plans prefill window [{}, {}) but this rank staged \
-                     {staged:?}",
-                    turn.slot,
-                    turn.start,
-                    turn.end
-                );
+                self.run_planned_serial_prefill_run(
+                    joining,
+                    &work.prefill[turn_idx..run_end],
+                    work.budget.runnable_joiners,
+                    cross_rank,
+                    &mut advanced,
+                )?;
+                turn_idx = run_end;
             }
-            #[cfg(test)]
-            self.prefill_turns.push(turn.slot);
-            // The lookahead's ledger, frames and plane are one per package, not
-            // one per lane, and this ladder advances a planned slice per
-            // boundary with decode steps between slices. The launch after a
-            // slice is therefore not this ladder's next rung, so every rung
-            // of a slice launches as it does alone: it clears `whole_ladder`
-            // to select the deferred arm (host gather, frame copy at the rung's
-            // own launch); the captured mailbox is now only the opt-out and the
-            // busy-slot fallback. A rung that follows its
-            // predecessor inside a slice waits at its own launch for the gather
-            // that predecessor armed. A drained run executes the whole ladder
-            // and stays eligible; this is the only chunk-stepped caller.
-            if let Some(state) = joining[index].prefill.as_mut() {
-                state.whole_ladder = false;
-            }
-            if let Some(state) = joining[index].mtp_prefill.as_mut() {
-                state.whole_ladder = false;
-            }
-            let timing = &mut joining[index].per_request;
-            if timing.join_runnable == 0 {
-                timing.join_runnable = work.budget.runnable_joiners;
-            }
-            self.prefill_step(&mut joining[index])?;
-            advanced.push(turn.slot);
         }
         // A lane that finished its ladder on the one rung it launched here
         // (its only turn, or the first turn of a slice the ladder ended)
@@ -2182,6 +2256,99 @@ impl Serving {
         Ok(())
     }
 
+    /// Execute one contiguous run of planned serial prefill turns targeting the
+    /// same joining `slot`. When two or more consecutive turns target a dense
+    /// ladder on a live non-deterministic device boot, routes them through
+    /// depth-2 event-fenced slice pipelining (`drain_dense_prefill_slice`),
+    /// draining synchronously on the slice's final turn before yielding to
+    /// decode; single turns, CPU replays, and `--deterministic` take the exact
+    /// per-turn serial `prefill_step` path.
+    pub(super) fn run_planned_serial_prefill_run(
+        &mut self,
+        joining: &mut [Live],
+        turns: &[crate::launch_plan::PrefillTurn],
+        runnable_joiners: usize,
+        cross_rank: bool,
+        advanced: &mut Vec<i64>,
+    ) -> Result<()> {
+        let Some(first) = turns.first() else {
+            return Ok(());
+        };
+        let Some(index) = joining.iter().position(|lane| lane.slot == first.slot) else {
+            anyhow::bail!(
+                "launch plan: prefill turn for slot {} but this rank does not stage it",
+                first.slot
+            );
+        };
+        if turns.len() >= 2
+            && self.s.session.is_some()
+            && !self.deterministic
+            && !joining[index].restore_refused()
+        {
+            if joining[index].mtp_prefill.is_some() {
+                return self.drain_mtp_prefill_slice(
+                    &mut joining[index],
+                    turns,
+                    runnable_joiners,
+                    cross_rank,
+                    advanced,
+                );
+            }
+            if joining[index].prefill.is_some() {
+                return self.drain_dense_prefill_slice(
+                    &mut joining[index],
+                    turns,
+                    runnable_joiners,
+                    cross_rank,
+                    advanced,
+                );
+            }
+        }
+        for turn in turns {
+            let staged = if let Some(state) = joining[index].mtp_prefill.as_ref() {
+                state.reports.get(state.next)
+            } else {
+                joining[index]
+                    .prefill
+                    .as_ref()
+                    .and_then(|state| state.reports.get(state.next))
+            };
+            let staged = staged.map(|r| (r.prompt_start, r.prompt_end));
+            if staged != Some((turn.start, turn.end)) {
+                if advanced.contains(&turn.slot) && (staged.is_none() || !cross_rank) {
+                    continue;
+                }
+                anyhow::bail!(
+                    "launch plan: slot {} plans prefill window [{}, {}) but this rank staged \
+                     {staged:?}",
+                    turn.slot,
+                    turn.start,
+                    turn.end
+                );
+            }
+            #[cfg(test)]
+            self.prefill_turns.push(turn.slot);
+            // The lookahead's ledger, frames and plane are one per package, not
+            // one per lane, and this ladder advances a planned slice per
+            // boundary with decode steps between slices. Clearing `whole_ladder`
+            // selects the deferred arm (host gather, frame copy at the rung's
+            // own launch) across boundaries (`docs/492` §7).
+            if let Some(state) = joining[index].prefill.as_mut() {
+                state.whole_ladder = false;
+            }
+            if let Some(state) = joining[index].mtp_prefill.as_mut() {
+                state.whole_ladder = false;
+            }
+            let timing = &mut joining[index].per_request;
+            if timing.join_runnable == 0 {
+                timing.join_runnable = runnable_joiners;
+            }
+            self.prefill_step(&mut joining[index])?;
+            advanced.push(turn.slot);
+        }
+        Ok(())
+    }
+
     /// The drained fast path: no lane is decoding, so every joining lane the
     /// plan lists runs its stored ladder whole, in the plan's launch order.
     /// This mirrors a wave's `prepare_live` and is what keeps a drained
@@ -2206,6 +2373,12 @@ impl Serving {
         // a lane adopted before it would decode (and publish) a state the
         // world is about to retire while its peers answer the retirement.
         // `prefill_joiner_turns` adopts the completed lanes after that plan.
+        if self.prefill_batch != PrefillBatch::Off
+            && !self.prefill_batches.is_empty()
+            && work.prefill.len() >= 2
+        {
+            return self.run_drained_prefill_cohorts(joining, work);
+        }
         for turn in &work.prefill {
             let Some(index) = joining.iter().position(|lane| lane.slot == turn.slot) else {
                 anyhow::bail!(
@@ -2224,9 +2397,20 @@ impl Serving {
             }
             #[cfg(test)]
             self.prefill_turns.push(turn.slot);
-            while joining[index].prefill.is_some() || joining[index].mtp_prefill.is_some() {
-                self.prefill_step(&mut joining[index])?;
+            if self.s.session.is_some() && !self.deterministic {
+                // No decode step can interleave during a drained prefill burst:
+                // re-enable `whole_ladder` in case an earlier non-drained
+                // boundary cleared it before active decoders finished, so
+                // `drain_staged_prefill_ladder` uses depth-2 event-fenced
+                // pipelining across all remaining chunks (MTP and dense).
+                if let Some(state) = joining[index].prefill.as_mut() {
+                    state.whole_ladder = true;
+                }
+                if let Some(state) = joining[index].mtp_prefill.as_mut() {
+                    state.whole_ladder = true;
+                }
             }
+            self.drain_staged_prefill_ladder(&mut joining[index])?;
         }
         Ok(())
     }
@@ -2259,5 +2443,818 @@ impl Serving {
         _first_error: &mut Option<anyhow::Error>,
     ) {
         lives.push(lane);
+    }
+}
+
+/// Remove an admitted resident lane from `lives` in O(1) when it sits at the
+/// monotonic `resident_cursor` (preserving exact `take_admitted_lane` error
+/// semantics and falling back to a full scan otherwise).
+fn take_resident_at_cursor(
+    lives: &mut Vec<Live>,
+    slot: i64,
+    resident_cursor: &mut usize,
+) -> anyhow::Result<Live> {
+    if lives
+        .get(*resident_cursor)
+        .is_some_and(|lane| lane.slot == slot)
+    {
+        return Ok(lives.remove(*resident_cursor));
+    }
+    let lane = take_admitted_lane(lives, slot)?;
+    *resident_cursor = (*resident_cursor).min(lives.len());
+    Ok(lane)
+}
+
+/// Bitset storage backing [`OccupiedSlotTracker`]: inline `[u64; 8]` avoids
+/// heap allocation up to `max_batch <= 512`, scaling to a compact `Vec<u64>`
+/// for wider batches (`C1024+`).
+enum OccupiedSlotBits {
+    Inline([u64; 8]),
+    Heap(Vec<u64>),
+}
+
+impl OccupiedSlotBits {
+    #[inline]
+    fn words(&self) -> &[u64] {
+        match self {
+            Self::Inline(arr) => arr,
+            Self::Heap(vec) => vec,
+        }
+    }
+
+    #[inline]
+    fn words_mut(&mut self) -> &mut [u64] {
+        match self {
+            Self::Inline(arr) => arr,
+            Self::Heap(vec) => vec,
+        }
+    }
+}
+
+/// Monotonic occupied-slot tracker for the push-only admission loop inside
+/// `continuous_boundary`. Replaces repeated `O(B * L)` `free_slot_for_lanes`
+/// and `O(L)` `lives.iter().any` scans with amortized `O(1)` bitset queries.
+struct OccupiedSlotTracker {
+    max_batch: usize,
+    bits: OccupiedSlotBits,
+    next_free: usize,
+    has_out_of_range: bool,
+}
+
+impl OccupiedSlotTracker {
+    fn from_lives(lives: &[Live], max_batch: usize) -> Self {
+        let bits = if max_batch <= 512 {
+            OccupiedSlotBits::Inline([0u64; 8])
+        } else {
+            OccupiedSlotBits::Heap(vec![0u64; max_batch.div_ceil(64)])
+        };
+        let mut tracker = Self {
+            max_batch,
+            bits,
+            next_free: 0,
+            has_out_of_range: false,
+        };
+        for lane in lives {
+            tracker.mark_occupied(lane.slot);
+        }
+        tracker
+    }
+
+    #[inline]
+    fn mark_occupied(&mut self, slot: i64) {
+        if let Ok(idx) = usize::try_from(slot) {
+            if idx < self.max_batch {
+                let words = self.bits.words_mut();
+                words[idx >> 6] |= 1u64 << (idx & 63);
+                return;
+            }
+        }
+        self.has_out_of_range = true;
+    }
+
+    #[inline]
+    fn is_occupied(&self, slot: i64, lives: &[Live]) -> bool {
+        if let Ok(idx) = usize::try_from(slot) {
+            if idx < self.max_batch {
+                return (self.bits.words()[idx >> 6] & (1u64 << (idx & 63))) != 0;
+            }
+        }
+        self.has_out_of_range && lives.iter().any(|live| live.slot == slot)
+    }
+
+    #[inline]
+    fn next_free_slot(&mut self) -> Option<usize> {
+        if self.next_free >= self.max_batch {
+            return None;
+        }
+        let words = self.bits.words();
+        let word_limit = self.max_batch.div_ceil(64);
+        let mut word_idx = self.next_free >> 6;
+        let bit_off = self.next_free & 63;
+        while word_idx < word_limit {
+            let mut w = words[word_idx];
+            if word_idx == (self.next_free >> 6) && bit_off != 0 {
+                w |= (1u64 << bit_off) - 1;
+            }
+            let inverted = !w;
+            if inverted != 0 {
+                let cand = (word_idx << 6) + inverted.trailing_zeros() as usize;
+                if cand < self.max_batch {
+                    self.next_free = cand;
+                    return Some(cand);
+                }
+                self.next_free = self.max_batch;
+                return None;
+            }
+            word_idx += 1;
+        }
+        self.next_free = self.max_batch;
+        None
+    }
+}
+
+/// Extract the first entry matching each key in `keys` from `items` in
+/// `O(|items| + |keys|)`, preserving exact order of remaining entries.
+fn extract_admitted_from_vec<T>(
+    items: &mut Vec<T>,
+    keys: &[crate::continuous::LaneKey],
+    key_of: impl Fn(&T) -> Option<crate::continuous::LaneKey>,
+) -> Vec<Option<T>> {
+    let mut out: Vec<Option<T>> = (0..keys.len()).map(|_| None).collect();
+    if items.is_empty() || keys.is_empty() {
+        return out;
+    }
+    if keys.len() <= 4 {
+        for (idx, &target) in keys.iter().enumerate() {
+            if let Some(pos) = items.iter().position(|item| key_of(item) == Some(target)) {
+                out[idx] = Some(items.remove(pos));
+            }
+        }
+        return out;
+    }
+    let mut index_by_key: std::collections::HashMap<crate::continuous::LaneKey, usize> =
+        std::collections::HashMap::with_capacity(keys.len());
+    for (idx, &key) in keys.iter().enumerate() {
+        index_by_key.entry(key).or_insert(idx);
+    }
+    if index_by_key.len() < keys.len() {
+        for (idx, &target) in keys.iter().enumerate() {
+            if let Some(pos) = items.iter().position(|item| key_of(item) == Some(target)) {
+                out[idx] = Some(items.remove(pos));
+            }
+        }
+        return out;
+    }
+    let drained = std::mem::take(items);
+    let mut kept = Vec::with_capacity(drained.len());
+    for item in drained {
+        if let Some(key) = key_of(&item) {
+            if let Some(&idx) = index_by_key.get(&key) {
+                if out[idx].is_none() {
+                    out[idx] = Some(item);
+                    continue;
+                }
+            }
+        }
+        kept.push(item);
+    }
+    *items = kept;
+    out
+}
+
+/// Extract the first entry matching each unskipped key in `keys` from `items`
+/// in `O(|items| + |keys|)`, preserving exact FIFO order of remaining entries.
+fn extract_admitted_from_deque<T>(
+    items: &mut std::collections::VecDeque<T>,
+    keys: &[crate::continuous::LaneKey],
+    skip: &[bool],
+    key_of: impl Fn(&T) -> Option<crate::continuous::LaneKey>,
+) -> Vec<Option<T>> {
+    let mut out: Vec<Option<T>> = (0..keys.len()).map(|_| None).collect();
+    if items.is_empty() || keys.is_empty() {
+        return out;
+    }
+    let needed = skip.iter().filter(|&&s| !s).count();
+    if needed == 0 {
+        return out;
+    }
+    if needed <= 4 {
+        for (idx, &target) in keys.iter().enumerate() {
+            if skip[idx] {
+                continue;
+            }
+            if let Some(pos) = items.iter().position(|item| key_of(item) == Some(target)) {
+                out[idx] = items.remove(pos);
+            }
+        }
+        return out;
+    }
+    let mut index_by_key: std::collections::HashMap<crate::continuous::LaneKey, usize> =
+        std::collections::HashMap::with_capacity(needed);
+    for (idx, &key) in keys.iter().enumerate() {
+        if !skip[idx] {
+            index_by_key.entry(key).or_insert(idx);
+        }
+    }
+    if index_by_key.len() < needed {
+        for (idx, &target) in keys.iter().enumerate() {
+            if skip[idx] {
+                continue;
+            }
+            if let Some(pos) = items.iter().position(|item| key_of(item) == Some(target)) {
+                out[idx] = items.remove(pos);
+            }
+        }
+        return out;
+    }
+    let drained = std::mem::take(items);
+    let mut kept = std::collections::VecDeque::with_capacity(drained.len().saturating_sub(needed));
+    for item in drained {
+        if let Some(key) = key_of(&item) {
+            if let Some(&idx) = index_by_key.get(&key) {
+                if out[idx].is_none() {
+                    out[idx] = Some(item);
+                    continue;
+                }
+            }
+        }
+        kept.push_back(item);
+    }
+    *items = kept;
+    out
+}
+
+/// Count unoccupied slots in `0..max_batch` in O(lives + max_batch/64) with
+/// zero heap allocation up to 512 slots (`u64` fast path for `<= 64`,
+/// `[u64; 8]` for `<= 512`, and a compact `Vec<u64>` bitset above 512),
+/// avoiding an O(max_batch * lives) nested scan on wide waves (`C1024+`).
+#[inline]
+fn count_free_slots(max_batch: usize, lives: &[Live]) -> usize {
+    if max_batch <= 64 {
+        let mut occupied = 0u64;
+        for lane in lives {
+            if let Ok(slot) = usize::try_from(lane.slot) {
+                if slot < max_batch {
+                    occupied |= 1u64 << slot;
+                }
+            }
+        }
+        max_batch.saturating_sub(occupied.count_ones() as usize)
+    } else if max_batch <= 512 {
+        let mut occupied = [0u64; 8];
+        for lane in lives {
+            if let Ok(slot) = usize::try_from(lane.slot) {
+                if slot < max_batch {
+                    occupied[slot >> 6] |= 1u64 << (slot & 63);
+                }
+            }
+        }
+        let used: usize = occupied.iter().map(|w| w.count_ones() as usize).sum();
+        max_batch.saturating_sub(used)
+    } else {
+        let mut occupied = vec![0u64; max_batch.div_ceil(64)];
+        for lane in lives {
+            if let Ok(slot) = usize::try_from(lane.slot) {
+                if slot < max_batch {
+                    occupied[slot >> 6] |= 1u64 << (slot & 63);
+                }
+            }
+        }
+        let used: usize = occupied.iter().map(|w| w.count_ones() as usize).sum();
+        max_batch.saturating_sub(used)
+    }
+}
+
+#[cfg(test)]
+mod free_slot_count_tests {
+    use super::*;
+
+    #[test]
+    fn count_free_slots_matches_reference_across_64_512_and_overflow() {
+        let reference = |max_batch: usize, slots: &[i64]| -> usize {
+            (0..max_batch)
+                .filter(|slot| !slots.contains(&(*slot as i64)))
+                .count()
+        };
+        let make_lives = |slots: &[i64]| -> Vec<Live> {
+            slots
+                .iter()
+                .map(|&slot| {
+                    let (tx, _rx) = crate::serve::tests::pair();
+                    let mut lane = crate::serve::tests::test_live(tx);
+                    lane.slot = slot;
+                    lane
+                })
+                .collect()
+        };
+        for max_batch in [1usize, 64, 65, 128, 256, 512, 520] {
+            let slots: Vec<i64> = vec![
+                -1,
+                0,
+                1,
+                63,
+                64,
+                127,
+                128,
+                255,
+                256,
+                511,
+                511, // duplicate must only count once
+                512,
+                max_batch as i64,
+            ];
+            let lives = make_lives(&slots);
+            assert_eq!(
+                count_free_slots(max_batch, &lives),
+                reference(max_batch, &slots),
+                "max_batch={max_batch}"
+            );
+        }
+    }
+
+    #[test]
+    fn mtp_prefill_slice_pipelines_interior_rungs_and_drains_terminal_and_special_rungs() {
+        use super::super::prefill::pipeline::{
+            can_pipeline_prefill_rung, is_state_transfer_graph, plan_slice_turn,
+            PrefillPipelineEligibility, SliceTurnPlan,
+        };
+        use crate::contract_stage::kind;
+
+        let graphs = vec![
+            ember_core::GraphContract {
+                name: "init1".into(),
+                kind: kind::INIT,
+                state_rows_per_request: 8,
+                draft_cursor_lag: None,
+                pending_token: None,
+                inputs: Vec::new(),
+            },
+            ember_core::GraphContract {
+                name: "prefill4096".into(),
+                kind: kind::PREFILL,
+                state_rows_per_request: 8,
+                draft_cursor_lag: None,
+                pending_token: None,
+                inputs: Vec::new(),
+            },
+            ember_core::GraphContract {
+                name: "terminal_prefill4096".into(),
+                kind: kind::TERMINAL_PREFILL,
+                state_rows_per_request: 8,
+                draft_cursor_lag: None,
+                pending_token: None,
+                inputs: Vec::new(),
+            },
+            ember_core::GraphContract {
+                name: "snapshot1".into(),
+                kind: kind::SNAPSHOT,
+                state_rows_per_request: 8,
+                draft_cursor_lag: None,
+                pending_token: None,
+                inputs: Vec::new(),
+            },
+        ];
+
+        // 10-rung MTP ladder: init, 7 interior prefill4096, terminal_prefill4096 (last_prefill=8), snapshot1.
+        let ladder: [(&str, bool); 10] = [
+            ("init1", false),
+            ("prefill4096", false),
+            ("prefill4096", false),
+            ("prefill4096", false),
+            ("prefill4096", false),
+            ("prefill4096", false),
+            ("prefill4096", false),
+            ("prefill4096", false),
+            ("terminal_prefill4096", true),
+            ("snapshot1", false),
+        ];
+        let last_prefill = 8usize;
+
+        let eval_slice = |start_k: usize, slice_len: usize, mismatch_at: Option<usize>| {
+            let mut pipelined = Vec::with_capacity(slice_len);
+            let mut staged_engram = Vec::with_capacity(slice_len);
+            for turn_idx in 0..slice_len {
+                let k = start_k + turn_idx;
+                let (graph, sample) = ladder[k];
+                let next_matches = turn_idx + 1 < slice_len && mismatch_at != Some(turn_idx);
+                let mode = plan_slice_turn(turn_idx, slice_len, next_matches);
+                let elig = PrefillPipelineEligibility {
+                    deterministic: false,
+                    has_session: true,
+                    whole_ladder: mode.allow_pipeline,
+                    state_write_enabled: false,
+                    has_next_rung: k + 1 < ladder.len(),
+                    is_sampling: k == last_prefill || sample,
+                    is_state_transfer: is_state_transfer_graph(&graphs, graph),
+                    has_events: true,
+                    alt_upload_unsynced: false,
+                    next_engram_unarmed: false,
+                    shutdown_requested: false,
+                    next_blocks_overlap: false,
+                };
+                pipelined.push(can_pipeline_prefill_rung(&elig));
+                staged_engram.push(mode.arm_staged_engram);
+            }
+            (pipelined, staged_engram)
+        };
+
+        // Slice 0: [init, p0, p1, p2] -> init syncs; p0 & p1 pipeline; p2 drains with Deferred Engram.
+        let (p0, s0) = eval_slice(0, 4, None);
+        assert_eq!(p0, vec![false, true, true, false]);
+        assert_eq!(s0, vec![true, true, true, false]);
+
+        // Slice 1: [p3, p4, p5, p6, term, snap] -> p3..p6 pipeline; term & snap drain synchronously.
+        let (p1, s1) = eval_slice(4, 6, None);
+        assert_eq!(p1, vec![true, true, true, true, false, false]);
+        assert_eq!(s1, vec![true, true, true, true, true, false]);
+
+        // Mismatched next turn forces serial drain & Deferred Engram on the preceding turn.
+        let (pm, sm) = eval_slice(1, 4, Some(1));
+        assert_eq!(pm, vec![true, false, true, false]);
+        assert_eq!(sm, vec![true, false, true, false]);
+
+        // Refused restore always forces serial mode with Deferred Engram.
+        assert_eq!(
+            SliceTurnPlan::serial(false),
+            SliceTurnPlan {
+                allow_pipeline: false,
+                arm_staged_engram: false,
+            }
+        );
+    }
+
+    #[test]
+    fn drain_mtp_prefill_slice_advances_partial_and_final_slices_and_refuses_window_mismatch() {
+        use crate::launch_plan::{LaneClass, PrefillTurn};
+        use crate::serve::tests::{pair, replay_serving, test_live};
+        use std::sync::Arc;
+
+        let mut serving = replay_serving(false, &[], false);
+        serving.contracts.model.vocabulary = 248_320;
+        let mut live = test_live(pair().0);
+        live.slot = 0;
+        live.state_slot = 1;
+        live.streaming = false;
+        live.ids = Arc::new(vec![7u32; 3584]);
+        live.budget = 64;
+
+        let mk_report = |graph: &str, start: usize, end: usize, sample: bool, seq: i64| {
+            crate::contract_stage::Report {
+                graph: graph.to_string(),
+                bytes: end.saturating_sub(start) * 4,
+                skipped: Vec::new(),
+                sample,
+                pending_input: false,
+                prompt_start: start,
+                prompt_end: end,
+                frame: (seq as usize) % 2,
+                sequence: seq,
+                boundary: None,
+            }
+        };
+        let reports = vec![
+            mk_report("init1", 0, 0, false, 1),
+            mk_report("prefill1024", 0, 1024, false, 2),
+            mk_report("prefill1024", 1024, 2048, false, 3),
+            mk_report("prefill1024", 2048, 3072, false, 4),
+            mk_report("terminal_prefill512", 3072, 3584, true, 5),
+        ];
+        let last_prefill = reports.len() - 1;
+        let engram_rows = vec![0; reports.len()];
+        live.mtp_prefill = Some(Box::new(MtpPrefillState {
+            frame: ember_core::Frame {
+                writes: Vec::new(),
+                host: Vec::new(),
+                launch_streams: Vec::new(),
+                launches: reports.len(),
+                unresolved: Vec::new(),
+            },
+            local_launches: Default::default(),
+            reports,
+            next: 0,
+            last_prefill,
+            resume: live.resume,
+            slot: 0,
+            state_slot: 1,
+            execution_rows: 8,
+            prompt_len: live.ids.len(),
+            budget: live.budget,
+            eos: live.eos,
+            host_stop: false,
+            cache_boundary: 0,
+            admission: None,
+            first_token: -1,
+            engram_rows,
+            prearmed: None,
+            whole_ladder: true,
+            cohort: 4,
+            hit_refused: false,
+            refusal: None,
+            media: false,
+            published: None,
+            page_table_window_len: 0,
+            virtual_transfers: Default::default(),
+        }));
+
+        let mk_turn = |start: usize, end: usize| PrefillTurn {
+            slot: 0,
+            start,
+            end,
+            tokens: end.saturating_sub(start),
+            cost_us: 100,
+            class: LaneClass::Cold,
+        };
+
+        // Boundary 1: 3-turn partial slice leaves remaining 2 rungs with `whole_ladder == false`.
+        let slice1 = [mk_turn(0, 0), mk_turn(0, 1024), mk_turn(1024, 2048)];
+        let mut advanced = Vec::new();
+        serving
+            .drain_mtp_prefill_slice(&mut live, &slice1, 4, true, &mut advanced)
+            .expect("partial MTP slice succeeds");
+        assert_eq!(advanced, vec![0, 0, 0]);
+        assert_eq!(serving.prefill_turns, vec![0, 0, 0]);
+        assert_eq!(live.per_request.join_runnable, 4);
+        assert!(live.mtp.is_none());
+        let st = live.mtp_prefill.as_ref().expect("remaining rungs staged");
+        assert_eq!(st.next, 3);
+        assert!(
+            !st.whole_ladder,
+            "cross-boundary slice must keep whole_ladder false"
+        );
+
+        // Mismatched planned window on cross-rank boundary fails closed without advancing `next`.
+        let bad = [mk_turn(9999, 10000)];
+        let err = serving
+            .drain_mtp_prefill_slice(&mut live, &bad, 4, true, &mut Vec::new())
+            .expect_err("mismatched window refused");
+        assert!(
+            format!("{err:#}").contains("plans prefill window [9999, 10000)"),
+            "{err:#}"
+        );
+        assert_eq!(live.mtp_prefill.as_ref().unwrap().next, 3);
+
+        // Boundary 2: final 2-turn slice finishes the ladder and installs the MTP sidecar.
+        let slice2 = [mk_turn(2048, 3072), mk_turn(3072, 3584)];
+        serving
+            .drain_mtp_prefill_slice(&mut live, &slice2, 4, true, &mut advanced)
+            .expect("final MTP slice succeeds");
+        assert_eq!(advanced, vec![0, 0, 0, 0, 0]);
+        assert!(live.mtp_prefill.is_none(), "ladder finished");
+        assert!(live.mtp.is_some(), "MTP sidecar installed");
+        assert!(live.per_request.prefill_measured);
+    }
+
+    #[test]
+    fn occupied_slot_tracker_and_batch_extract_randomized_differential_parity() {
+        use std::collections::VecDeque;
+
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+        }
+
+        // 1. OccupiedSlotTracker parity vs free_slot_for_lanes + lives.iter().any
+        //    across inline (<=512) and heap (>512) max_batch, including negative and
+        //    out-of-range slots.
+        let mut rng = SplitMix64(0xabcd_1234_5678_9ef0);
+        for max_batch in [1usize, 64, 65, 512, 513, 1024] {
+            let init_count = (max_batch / 8).clamp(1, 48);
+            let mut lives: Vec<Live> = (0..init_count)
+                .map(|i| {
+                    let (tx, _rx) = crate::serve::tests::pair();
+                    let mut lane = crate::serve::tests::test_live(tx);
+                    lane.slot = if i == 0 {
+                        -1
+                    } else if i == 1 {
+                        max_batch as i64 + 7
+                    } else {
+                        (rng.next() as usize % max_batch) as i64
+                    };
+                    lane
+                })
+                .collect();
+            let mut tracker = OccupiedSlotTracker::from_lives(&lives, max_batch);
+            for probe in [
+                -1i64,
+                0,
+                1,
+                63,
+                64,
+                max_batch as i64 - 1,
+                max_batch as i64 + 7,
+            ] {
+                assert_eq!(
+                    tracker.is_occupied(probe, &lives),
+                    lives.iter().any(|l| l.slot == probe),
+                    "is_occupied mismatch max_batch={max_batch} probe={probe}"
+                );
+            }
+            for step in 0..32usize {
+                let got_next = tracker.next_free_slot();
+                let want_next = free_slot_for_lanes(&lives, max_batch);
+                assert_eq!(
+                    got_next, want_next,
+                    "next_free_slot mismatch max_batch={max_batch} step={step}"
+                );
+                // Calling next_free_slot without mark_occupied must be idempotent.
+                assert_eq!(tracker.next_free_slot(), want_next);
+                if let Some(s) = got_next {
+                    if step % 3 != 0 {
+                        let (tx, _rx) = crate::serve::tests::pair();
+                        let mut lane = crate::serve::tests::test_live(tx);
+                        lane.slot = s as i64;
+                        lives.push(lane);
+                        tracker.mark_occupied(s as i64);
+                    }
+                }
+            }
+        }
+
+        // 2. count_free_slots parity at C1024 (heap bitset branch) including duplicates and OOB.
+        {
+            let slots: Vec<i64> = vec![-2, 0, 63, 64, 511, 512, 777, 777, 1023, 1024, 2048];
+            let lives: Vec<Live> = slots
+                .iter()
+                .map(|&s| {
+                    let (tx, _rx) = crate::serve::tests::pair();
+                    let mut lane = crate::serve::tests::test_live(tx);
+                    lane.slot = s;
+                    lane
+                })
+                .collect();
+            let reference = (0..1024usize)
+                .filter(|s| !slots.contains(&(*s as i64)))
+                .count();
+            assert_eq!(count_free_slots(1024, &lives), reference);
+        }
+
+        // 3. extract_admitted_from_vec & extract_admitted_from_deque parity vs legacy
+        //    `.iter().position().remove()` across small, large, missing, skipped, and
+        //    duplicate-key edge cases.
+        for trial in 0..300usize {
+            let n_items = (rng.next() % 48) as usize;
+            let n_keys = (rng.next() % 24) as usize;
+            let items_init: Vec<(Option<crate::continuous::LaneKey>, usize)> = (0..n_items)
+                .map(|i| {
+                    let k = if rng.next().is_multiple_of(6) {
+                        None
+                    } else {
+                        Some(crate::continuous::LaneKey::new(
+                            1 + (rng.next() % 4),
+                            (rng.next() % 10) as usize,
+                        ))
+                    };
+                    (k, i)
+                })
+                .collect();
+            let keys: Vec<crate::continuous::LaneKey> = (0..n_keys)
+                .map(|_| {
+                    crate::continuous::LaneKey::new(
+                        1 + (rng.next() % 4),
+                        (rng.next() % 12) as usize,
+                    )
+                })
+                .collect();
+            let skip: Vec<bool> = (0..n_keys).map(|_| rng.next().is_multiple_of(4)).collect();
+
+            // Vec extraction parity
+            let mut got_vec = items_init.clone();
+            let mut want_vec = items_init.clone();
+            let got_out = extract_admitted_from_vec(&mut got_vec, &keys, |&(k, _)| k);
+            let mut want_out = Vec::with_capacity(keys.len());
+            for &k in &keys {
+                if let Some(pos) = want_vec.iter().position(|&(ik, _)| ik == Some(k)) {
+                    want_out.push(Some(want_vec.remove(pos)));
+                } else {
+                    want_out.push(None);
+                }
+            }
+            assert_eq!(got_out, want_out, "vec extract mismatch trial={trial}");
+            assert_eq!(got_vec, want_vec, "vec remainder mismatch trial={trial}");
+
+            // VecDeque extraction parity (with skip mask)
+            let mut got_deq: VecDeque<_> = items_init.iter().copied().collect();
+            let mut want_deq: VecDeque<_> = items_init.iter().copied().collect();
+            let got_dout = extract_admitted_from_deque(&mut got_deq, &keys, &skip, |&(k, _)| k);
+            let mut want_dout = Vec::with_capacity(keys.len());
+            for (idx, &k) in keys.iter().enumerate() {
+                if skip[idx] {
+                    want_dout.push(None);
+                } else if let Some(pos) = want_deq.iter().position(|&(ik, _)| ik == Some(k)) {
+                    want_dout.push(want_deq.remove(pos));
+                } else {
+                    want_dout.push(None);
+                }
+            }
+            assert_eq!(got_dout, want_dout, "deque extract mismatch trial={trial}");
+            assert_eq!(got_deq, want_deq, "deque remainder mismatch trial={trial}");
+        }
+    }
+
+    /// Host-specific, non-gating CPU microbenchmark for `count_free_slots` at `C1024`,
+    /// per-boundary slot allocation (`C512`), and batch `held` queue extraction (`C512`).
+    #[test]
+    #[ignore = "host-specific non-gating CPU A/B benchmark; run with --release --ignored --nocapture --test-threads=1"]
+    fn bench_serve_continuous_slot_and_held_ab() {
+        use std::collections::VecDeque;
+        use std::time::Instant;
+
+        // 1. count_free_slots at C1024 with 384 occupied lanes (<= 384 FDs).
+        {
+            let lives_1024: Vec<Live> = (0..384i64)
+                .map(|i| {
+                    let (tx, _rx) = crate::serve::tests::pair();
+                    let mut lane = crate::serve::tests::test_live(tx);
+                    lane.slot = (i * 8) / 3;
+                    lane
+                })
+                .collect();
+            let t0 = Instant::now();
+            let mut crc_cnt = 0xcbf2_9ce4_8422_2325u64;
+            for _ in 0..2000 {
+                let free = count_free_slots(1024, &lives_1024);
+                crc_cnt = crc_cnt.wrapping_mul(0x1000_0000_01b3) ^ free as u64;
+            }
+            let cnt_ms = t0.elapsed().as_secs_f64() * 1e3;
+            println!(
+                "BENCH count_free_slots_c1024: {cnt_ms:.3} ms (2000 iters, crc=0x{crc_cnt:016x})"
+            );
+        }
+
+        // 2. Per-boundary slot selection for 128 admissions into 256/512 occupied lives (384 FDs total).
+        {
+            let mut lives: Vec<Live> = (0..256i64)
+                .map(|i| {
+                    let (tx, _rx) = crate::serve::tests::pair();
+                    let mut lane = crate::serve::tests::test_live(tx);
+                    lane.slot = i * 2;
+                    lane
+                })
+                .collect();
+            let mut incoming: Vec<Live> = (0..128)
+                .map(|_| {
+                    let (tx, _rx) = crate::serve::tests::pair();
+                    crate::serve::tests::test_live(tx)
+                })
+                .collect();
+            let t1 = Instant::now();
+            let mut crc_slot = 0xcbf2_9ce4_8422_2325u64;
+            for _ in 0..300 {
+                let mut tracker = OccupiedSlotTracker::from_lives(&lives, 512);
+                while let Some(mut lane) = incoming.pop() {
+                    let next = tracker.next_free_slot().expect("free slot");
+                    assert!(!tracker.is_occupied(next as i64, &lives));
+                    lane.slot = next as i64;
+                    lives.push(lane);
+                    tracker.mark_occupied(next as i64);
+                    crc_slot = crc_slot.wrapping_mul(0x1000_0000_01b3) ^ next as u64;
+                }
+                incoming.extend(lives.drain(256..));
+            }
+            let slot_ms = t1.elapsed().as_secs_f64() * 1e3;
+            println!(
+                "BENCH slot_assign_c512_admit128: {slot_ms:.3} ms (300 iters, crc=0x{crc_slot:016x})"
+            );
+        }
+
+        // 3. Batch held extraction: 128 admitted keys out of 512 held entries (reversed/interleaved).
+        let keys_512: Vec<crate::continuous::LaneKey> = (0..512)
+            .map(|i| crate::continuous::LaneKey::new(10 + (i as u64 / 32), i % 32))
+            .collect();
+        let admit_128: Vec<crate::continuous::LaneKey> =
+            (0..128).map(|i| keys_512[(i * 4 + 3) % 512]).collect();
+        let skip_none = vec![false; admit_128.len()];
+        let t2 = Instant::now();
+        let mut crc_held = 0xcbf2_9ce4_8422_2325u64;
+        for _ in 0..2000 {
+            let mut held: VecDeque<(crate::continuous::LaneKey, u32)> = keys_512
+                .iter()
+                .enumerate()
+                .map(|(i, &k)| (k, i as u32))
+                .collect();
+            let extracted =
+                extract_admitted_from_deque(&mut held, &admit_128, &skip_none, |&(k, _)| Some(k));
+            for slot in extracted {
+                let (_, payload) = slot.expect("held");
+                crc_held = crc_held.wrapping_mul(0x1000_0000_01b3) ^ u64::from(payload);
+            }
+            crc_held = crc_held.wrapping_mul(0x1000_0000_01b3) ^ held.len() as u64;
+            if let Some((_, first_rem)) = held.front() {
+                crc_held = crc_held.wrapping_mul(0x1000_0000_01b3) ^ u64::from(*first_rem);
+            }
+            if let Some((_, last_rem)) = held.back() {
+                crc_held = crc_held.wrapping_mul(0x1000_0000_01b3) ^ u64::from(*last_rem);
+            }
+        }
+        let held_ms = t2.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "BENCH held_extract_c512_admit128: {held_ms:.3} ms (2000 iters, crc=0x{crc_held:016x})"
+        );
     }
 }

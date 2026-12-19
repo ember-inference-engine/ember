@@ -1,3 +1,10 @@
+//! The cohort-mask boundary that does not pack (david/ember#603 COHORT MASK 3).
+//!
+//! helios never runs a decode lane as `Decode` while MTP is on
+//! (`policy.rs:280-289`): a boundary that does not verify drafts runs
+//! `speculative{B}x1`, which still absorbs the MTP feedback, so the next
+//! boundary can pack again. The rows here are the real gb202 manifest's
+//! (`fixtures/gb202-manifest.bin`).
 use super::*;
 use crate::mtp_cohort::DEFAULT_COHORT_MASK_LIMIT;
 use crate::mtp_serve::{RoundKind, ServingLane, VerificationPolicy, ROUND_COST_MIN_SAMPLES};
@@ -11,10 +18,10 @@ mod wide_successor;
 mod world_width;
 
 /// A newly joined eighth lane takes the fallback board, not the already-voted
-/// steady route. Identical forecasts and differently aged B2/P9 samples
+/// steady #841 route. Identical forecasts and differently aged B2/P9 samples
 /// must not produce different launch identities on this boundary.
 #[test]
-fn post_join_skewed_ranks_choose_one_exact_graph_and_mask() {
+fn ml9_post_join_skewed_ranks_choose_one_exact_graph_and_mask() {
     use std::time::{Duration, Instant};
 
     let small = "packed-speculative2x8-drafts7-tokens9";
@@ -272,6 +279,8 @@ fn c4_policy_votes_one_tight_graph_only_for_four_lawful_lanes() {
     );
     assert_eq!(spec.submitted, [0, 1, 2, 3]);
 
+    // At the same lawful boundary default pricing explores P25, not
+    // #1015's fixed P8. The trace comparison must include the override.
     serving.crowded_pricing =
         crate::mtp_serve::crowded::Pricing::for_boot(true, true, serving.mtp_catalog.as_ref());
     let untraced = vote(&mut serving, four).wide_round.unwrap();
@@ -359,6 +368,9 @@ const B8_P64: &str = "packed-speculative8x8-drafts7-tokens64";
 
 fn wide_replay() -> Serving {
     let mut catalog = mtp_seam_catalog();
+    // The checked-in manifest predates the ML8 packed catalogue. Replay the
+    // actual graph names on the pr-b2 ramp and its width-one alternative,
+    // not an invented timing table for the other package variants.
     let template = catalog.graphs[0].clone();
     catalog.graphs = [
         "speculative8x1",
@@ -386,7 +398,11 @@ fn wide_replay() -> Serving {
     serving.mtp_catalog = Some(catalog);
     serving.mtp_costs.cohort_mask_limit = usize::MAX;
     serving.decode_wave = DecodeWave::Batched;
-    set_dense_test_widths(&mut serving);
+    let manifest = include_bytes!("../../../../../fixtures/gb202-manifest.bin");
+    serving.contracts.model = ember_core::Metadata::parse(manifest, u64::MAX)
+        .unwrap()
+        .model_contract()
+        .unwrap();
     serving
 }
 
@@ -412,7 +428,7 @@ fn recorded_wide_wave(ceilings: [usize; 8]) -> Vec<Live> {
 /// Fails before the fix: the guard's only alternative was main's `decode2`
 /// (`cohort_mask_priced_better` false), and `demote_dense_wave` dropped both
 /// sidecars, so neither lane entered a packed round again for the rest of its
-/// request.
+/// request (the c34604 mask arm measured 94.2 tok/s per lane, main 95.0).
 #[test]
 fn a_cohort_boundary_that_does_not_pack_takes_the_width_one_step() {
     let catalog = mtp_seam_catalog();
@@ -631,7 +647,7 @@ fn a_filtered_catalogue_entry_does_not_shift_the_priced_shape() {
         .graphs
         .iter()
         .find(|named| named.graph.width > 1)
-        .expect("test package captures a packed graph")
+        .expect("gb202 captures a packed graph")
         .clone();
     catalog.graphs = std::iter::once(wide_graph)
         .chain(catalog.graphs().iter().cloned())
@@ -732,6 +748,9 @@ fn a_cold_wide_boot_prices_dense_from_the_legal_boot_table() {
     );
 }
 
+/// ML8 pr-b1 and pr-b2 step 4: a join grew each wave to eight. The vote
+/// precedes prefill and cannot include the new sidecars. After prefill the
+/// guard may pack those lanes; a cold probe isn't a measured win.
 #[test]
 fn postjoin_eight_lane_guard_prices_the_cold_dense_cover() {
     for (ceilings, joined) in [([3, 8, 8, 8, 8, 8, 8, 8], 3), ([8; 8], 2)] {
@@ -769,6 +788,9 @@ fn postjoin_eight_lane_guard_prices_the_cold_dense_cover() {
     }
 }
 
+/// ML8 pr-b2 step 5: the steady report can vote all eight positions. Replay
+/// the previous B8 execution and the observed ceilings, not unlogged logits
+/// or rejected prices. No device launch is needed to verify trace attribution.
 #[test]
 fn steady_eight_lane_round_reports_the_packed_arm_it_attempted() {
     let mut serving = wide_replay();

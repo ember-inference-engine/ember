@@ -57,16 +57,25 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// Read `EMBER_PROFILE` from the environment. Any non-empty value other
-    /// than `0` enables profiling.
+    /// Cached process-lifetime check for `EMBER_PROFILE`. Any non-empty value
+    /// other than `0` enables per-request profiling.
+    #[inline]
+    pub fn env_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("EMBER_PROFILE")
+                .map(|v| {
+                    let v = v.trim();
+                    !v.is_empty() && v != "0"
+                })
+                .unwrap_or(false)
+        })
+    }
+
+    /// Read `EMBER_PROFILE` from the process-lifetime cache.
+    #[inline]
     pub fn detect() -> Self {
-        let on = std::env::var("EMBER_PROFILE")
-            .map(|v| {
-                let v = v.trim();
-                !v.is_empty() && v != "0"
-            })
-            .unwrap_or(false);
-        Self::from_enabled(on)
+        Self::from_enabled(Self::env_enabled())
     }
 
     pub fn from_enabled(enabled: bool) -> Self {

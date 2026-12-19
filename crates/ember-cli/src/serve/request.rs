@@ -14,7 +14,7 @@ use super::*;
 
 /// A stream write that makes no progress for this long is a client that is not
 /// reading. The write timeout bounds the dispatch thread's stall and turns the
-/// stalled stream into a normal client-gone cancellation. The
+/// stalled stream into a normal client-gone cancellation (`docs/94`). The
 /// kernel send buffer remains the only user-space-free queue, so memory stays
 /// bounded by the socket, not by the answer length.
 pub(crate) const STREAM_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -31,6 +31,14 @@ pub(crate) const MAX_DECODED_IMAGE_BYTES: u64 = 256 << 20;
 
 /// The most image entries one request may read and decode, whatever the package
 /// declares.
+///
+/// `vision.max_images` is the package's own count and stays the admission
+/// dimension; this is the seam's rail, so a package that omits the field (zero
+/// means "undeclared") cannot make the seam read an unbounded list before
+/// admission refuses it, and a package that declares a wider count cannot make
+/// it read one either. It is a policy bound, not a measured package limit: 16 is
+/// far above the image counts measured here (`docs/28` measured two, this PR's
+/// tests three) and far below what a 32 MiB body can carry.
 pub(crate) const MAX_REQUEST_IMAGES: usize = 16;
 
 /// The most decoded pixel bytes one request may hold across all of its images.
@@ -52,7 +60,7 @@ pub(crate) enum MessagePartLayout {
     /// The pre-existing flattening: text parts concatenated without a
     /// separator; image parts travel through their own request field.
     Legacy,
-    /// The official DeepSeek V4.1 lowering:
+    /// The official DeepSeek V4.1 lowering (`helios/src/frontend/deepseek.rs:29-79`):
     /// a content array's parts are joined with `\n\n`, and an image part is an
     /// image placeholder at its own position.
     OfficialDsv41,
@@ -128,7 +136,7 @@ fn merge_official_instruction_turn(
 }
 
 /// The official `template_messages` instruction merge
-///: when any message has role
+/// (`helios/src/server/inference.rs:225-260`): when any message has role
 /// `developer`, every `system` and `developer` message is hoisted into one
 /// leading system turn and the rest keep their order. With more than one
 /// instruction, or a developer turn, each section is labelled with its role.
@@ -182,7 +190,33 @@ pub(crate) fn request_messages_for_dsml(
     audio_message: Option<usize>,
     keep_empty_assistant: bool,
 ) -> Result<Vec<ember_core::Message>> {
+    let (messages, _) =
+        request_messages_for_dsml_inner(req, fallback, audio_message, keep_empty_assistant, false)?;
+    Ok(messages)
+}
+
+/// Same as [`request_messages_for_dsml`], also recording the exact raw JSON
+/// strings of string-encoded `tool_calls[].function.arguments` for each kept
+/// message so subsequent turns can match the render cache without re-parsing
+/// historical tool call arguments.
+pub(crate) fn request_messages_for_dsml_with_raw(
+    req: &serde_json::Value,
+    fallback: &str,
+    audio_message: Option<usize>,
+    keep_empty_assistant: bool,
+) -> Result<(Vec<ember_core::Message>, Vec<Vec<Option<Box<str>>>>)> {
+    request_messages_for_dsml_inner(req, fallback, audio_message, keep_empty_assistant, true)
+}
+
+fn request_messages_for_dsml_inner(
+    req: &serde_json::Value,
+    fallback: &str,
+    audio_message: Option<usize>,
+    keep_empty_assistant: bool,
+    capture_raw: bool,
+) -> Result<(Vec<ember_core::Message>, Vec<Vec<Option<Box<str>>>>)> {
     let image_offset = request_level_image_count(req);
+    let mut raw_args = Vec::new();
     let mut messages = if let Some(list) = req.get("messages").and_then(|v| v.as_array()) {
         if let Some(merged_system) = merge_official_instruction_turn(list)? {
             let mut refs: Vec<&serde_json::Value> = Vec::with_capacity(list.len());
@@ -193,36 +227,87 @@ pub(crate) fn request_messages_for_dsml(
                     Some("system" | "developer")
                 )
             }));
-            parse_request_messages_with_layout(
+            parse_request_messages_core(
                 refs,
+                0,
                 image_offset,
                 fallback,
                 audio_message,
                 keep_empty_assistant,
                 MessagePartLayout::OfficialDsv41,
+                true,
+                capture_raw.then_some(&mut raw_args),
             )?
         } else {
-            parse_request_messages_with_layout(
+            parse_request_messages_core(
                 list.iter(),
+                0,
                 image_offset,
                 fallback,
                 audio_message,
                 keep_empty_assistant,
                 MessagePartLayout::OfficialDsv41,
+                true,
+                capture_raw.then_some(&mut raw_args),
             )?
         }
     } else {
-        parse_request_messages_with_layout(
+        parse_request_messages_core(
             std::iter::empty(),
+            0,
             image_offset,
             fallback,
             audio_message,
             keep_empty_assistant,
             MessagePartLayout::OfficialDsv41,
+            true,
+            capture_raw.then_some(&mut raw_args),
         )?
     };
+    let before = messages.len();
     append_official_response_instruction(&mut messages, req)?;
-    Ok(messages)
+    if capture_raw && messages.len() > before {
+        raw_args.insert(0, Vec::new());
+    }
+    Ok((messages, raw_args))
+}
+
+/// Convert only the uncached suffix of a raw DSML `messages` array starting at
+/// `index_offset` (preserving exact 0-based message indices in validation
+/// errors). Returns `Ok(None)` if any suffix message was dropped as empty so
+/// callers fail closed to full conversion.
+pub(crate) fn parse_dsml_raw_suffix(
+    suffix: &[serde_json::Value],
+    index_offset: usize,
+) -> Result<Option<(Vec<ember_core::Message>, Vec<Vec<Option<Box<str>>>>)>> {
+    let mut raw_args = Vec::with_capacity(suffix.len());
+    let messages = parse_request_messages_core(
+        suffix.iter(),
+        index_offset,
+        0,
+        "",
+        None,
+        true,
+        MessagePartLayout::OfficialDsv41,
+        false,
+        Some(&mut raw_args),
+    )?;
+    if messages.len() != suffix.len() {
+        return Ok(None);
+    }
+    Ok(Some((messages, raw_args)))
+}
+
+/// Whether [`append_official_response_instruction`] would mutate `messages`.
+pub(crate) fn has_official_response_instruction(req: &serde_json::Value) -> bool {
+    let Some(format) = req.get("response_format") else {
+        return false;
+    };
+    format.get("type").and_then(|value| value.as_str()) == Some("json_schema")
+        && format
+            .get("json_schema")
+            .and_then(|value| value.get("schema"))
+            .is_some()
 }
 
 /// The official JSON-schema lowering: a `json_schema` response format is an
@@ -289,6 +374,64 @@ pub(crate) fn request_messages_with_audio(
     )
 }
 
+/// Same as [`request_messages_with_audio`], also recording the exact raw JSON
+/// strings of string-encoded `tool_calls[].function.arguments` for each kept
+/// message so subsequent turns on native Jinja frontends can match the render
+/// cache without re-parsing historical tool call arguments.
+pub(crate) fn request_messages_with_audio_and_raw(
+    req: &serde_json::Value,
+    fallback: &str,
+    audio_message: Option<usize>,
+    keep_empty_assistant: bool,
+) -> Result<(Vec<ember_core::Message>, Vec<Vec<Option<Box<str>>>>)> {
+    let image_offset = request_level_image_count(req);
+    let list = req
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut raw_args = Vec::new();
+    let messages = parse_request_messages_core(
+        list.iter(),
+        0,
+        image_offset,
+        fallback,
+        audio_message,
+        keep_empty_assistant,
+        MessagePartLayout::Legacy,
+        true,
+        Some(&mut raw_args),
+    )?;
+    Ok((messages, raw_args))
+}
+
+/// Convert only the uncached suffix of a raw Legacy-layout `messages` array
+/// (`keep_empty_assistant = false`, no audio) starting at `index_offset`
+/// (preserving exact 0-based message indices in validation errors). Returns
+/// `Ok(None)` if any suffix message was dropped as empty so callers fail closed
+/// to full conversion.
+pub(crate) fn parse_legacy_raw_suffix(
+    suffix: &[serde_json::Value],
+    index_offset: usize,
+) -> Result<Option<(Vec<ember_core::Message>, Vec<Vec<Option<Box<str>>>>)>> {
+    let mut raw_args = Vec::with_capacity(suffix.len());
+    let messages = parse_request_messages_core(
+        suffix.iter(),
+        index_offset,
+        0,
+        "",
+        None,
+        false,
+        MessagePartLayout::Legacy,
+        false,
+        Some(&mut raw_args),
+    )?;
+    if messages.len() != suffix.len() {
+        return Ok(None);
+    }
+    Ok(Some((messages, raw_args)))
+}
+
 pub(crate) fn request_messages_with_layout(
     req: &serde_json::Value,
     fallback: &str,
@@ -320,38 +463,58 @@ fn parse_request_messages_with_layout<'a>(
     keep_empty_assistant: bool,
     layout: MessagePartLayout,
 ) -> Result<Vec<ember_core::Message>> {
+    parse_request_messages_core(
+        list,
+        0,
+        image_offset,
+        fallback,
+        audio_message,
+        keep_empty_assistant,
+        layout,
+        true,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_request_messages_core<'a>(
+    list: impl IntoIterator<Item = &'a serde_json::Value>,
+    index_offset: usize,
+    image_offset: usize,
+    fallback: &str,
+    audio_message: Option<usize>,
+    keep_empty_assistant: bool,
+    layout: MessagePartLayout,
+    insert_fallback: bool,
+    mut raw_out: Option<&mut Vec<Vec<Option<Box<str>>>>>,
+) -> Result<Vec<ember_core::Message>> {
     let mut image_index = 0usize;
     let mut text_of = |v: &serde_json::Value| -> Result<String> {
         match v {
             serde_json::Value::String(s) => Ok(s.clone()),
             serde_json::Value::Array(parts) => {
+                use std::borrow::Cow;
                 let mut texts = Vec::with_capacity(parts.len());
                 for part in parts {
                     match layout {
-                        MessagePartLayout::Legacy => {
-                            texts.push(
-                                part.get("text")
-                                    .and_then(|t| t.as_str())
-                                    .unwrap_or("")
-                                    .to_string(),
-                            );
-                        }
+                        MessagePartLayout::Legacy => texts.push(Cow::Borrowed(
+                            part.get("text").and_then(|t| t.as_str()).unwrap_or(""),
+                        )),
                         MessagePartLayout::OfficialDsv41 => {
                             match part.get("type").and_then(|v| v.as_str()) {
-                                Some("text") => texts.push(
-                                    part.get("text")
-                                        .and_then(|t| t.as_str())
-                                        .ok_or_else(|| {
-                                            anyhow::anyhow!("text content must be a string")
-                                        })?
-                                        .to_string(),
-                                ),
-                                Some("image_url") => {
+                                Some("text" | "input_text" | "output_text") => {
+                                    texts.push(Cow::Borrowed(
+                                        part.get("text").and_then(|t| t.as_str()).ok_or_else(
+                                            || anyhow::anyhow!("text content must be a string"),
+                                        )?,
+                                    ))
+                                }
+                                Some("image_url" | "image") => {
                                     let placeholder = ember_core::chat::image_placeholder(
                                         image_offset + image_index,
                                     );
                                     image_index += 1;
-                                    texts.push(placeholder);
+                                    texts.push(Cow::Owned(placeholder));
                                 }
                                 _ => anyhow::bail!("unsupported DeepSeek content block"),
                             }
@@ -367,8 +530,13 @@ fn parse_request_messages_with_layout<'a>(
         }
     };
     let iter = list.into_iter();
-    let mut out = Vec::with_capacity(iter.size_hint().0);
-    for (index, m) in iter.enumerate() {
+    let cap = iter.size_hint().0;
+    let mut out = Vec::with_capacity(cap);
+    if let Some(raw_vec) = raw_out.as_deref_mut() {
+        raw_vec.reserve(cap);
+    }
+    for (offset, m) in iter.enumerate() {
+        let index = index_offset + offset;
         let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
         // The deprecated pre-tool_calls shape carries a call the
         // renderer cannot show; dropping it would answer as if the
@@ -383,10 +551,14 @@ fn parse_request_messages_with_layout<'a>(
             content.push_str(ember_core::chat::AUDIO_PLACEHOLDER);
         }
         let mut tool_calls = Vec::new();
+        let mut msg_raw_args = Vec::new();
         if let Some(calls) = m.get("tool_calls").filter(|value| !value.is_null()) {
             let Some(calls) = calls.as_array() else {
                 anyhow::bail!("message {index} tool_calls must be an array");
             };
+            if raw_out.is_some() && !calls.is_empty() {
+                msg_raw_args.reserve(calls.len());
+            }
             for call in calls {
                 match call.get("type") {
                     // `null` is absent on this surface, as elsewhere.
@@ -411,6 +583,7 @@ fn parse_request_messages_with_layout<'a>(
                 let Some(name) = function.get("name").and_then(|value| value.as_str()) else {
                     anyhow::bail!("message {index} tool_calls function.name must be a string");
                 };
+                let mut raw_arg_str: Option<Box<str>> = None;
                 let arguments = match function.get("arguments") {
                     Some(serde_json::Value::String(text)) => {
                         let value: serde_json::Value =
@@ -420,6 +593,9 @@ fn parse_request_messages_with_layout<'a>(
                                      valid JSON: {error}"
                                 )
                             })?;
+                        if raw_out.is_some() {
+                            raw_arg_str = Some(text.as_str().into());
+                        }
                         value
                     }
                     Some(value @ serde_json::Value::Object(_)) => value.clone(),
@@ -444,13 +620,32 @@ fn parse_request_messages_with_layout<'a>(
                     name: name.to_string(),
                     arguments,
                 });
+                if raw_out.is_some() {
+                    msg_raw_args.push(raw_arg_str);
+                }
             }
         }
-        let reasoning = match m.get("reasoning_content").filter(|value| !value.is_null()) {
+        let (reasoning_key, reasoning_val) = if role == "assistant" {
+            ["reasoning_content", "thinking", "reasoning"]
+                .into_iter()
+                .find_map(|key| {
+                    m.get(key)
+                        .filter(|value| !value.is_null())
+                        .map(|value| (key, value))
+                })
+                .unzip()
+        } else {
+            m.get("reasoning_content")
+                .filter(|value| !value.is_null())
+                .map(|value| ("reasoning_content", value))
+                .unzip()
+        };
+        let reasoning = match reasoning_val {
             None => None,
             Some(serde_json::Value::String(text)) => Some(text.clone()),
             Some(_) => {
-                anyhow::bail!("message {index} reasoning_content must be a string")
+                let key = reasoning_key.unwrap_or("reasoning_content");
+                anyhow::bail!("message {index} {key} must be a string")
             }
         };
         // The DSML renderer needs an empty assistant turn (recipe
@@ -472,16 +667,400 @@ fn parse_request_messages_with_layout<'a>(
                     .and_then(|value| value.as_str())
                     .map(str::to_string),
             });
+            if let Some(raw_vec) = raw_out.as_deref_mut() {
+                raw_vec.push(msg_raw_args);
+            }
         }
     }
-    if out.is_empty() {
+    if insert_fallback && out.is_empty() {
         out.push(ember_core::Message::user(fallback));
+        if let Some(raw_vec) = raw_out {
+            raw_vec.push(Vec::new());
+        }
     }
     Ok(out)
 }
 
+/// Outcome of attempting to resolve a non-DSML native Jinja chat prompt via
+/// zero-parse raw-JSON cache lookup before full `Message` conversion.
+pub(crate) enum JinjaRawOutcome {
+    /// Prompt was resolved and plain-tokenized directly (exact repeat or
+    /// verified raw-prefix continuation).
+    Resolved {
+        ids: Arc<Vec<u32>>,
+        max_id: Option<u32>,
+        handle: Option<ember_core::chat_jinja::JinjaRenderHandle>,
+    },
+    /// Raw lookup missed or failed closed; caller falls back to full message
+    /// conversion and [`render_jinja_full_with_raw`].
+    Fallback,
+}
+
+/// Complete a verified [`ember_core::chat_jinja::JinjaRawLookup`] (produced
+/// either by [`ember_core::chat_jinja::JinjaChatTemplate::lookup_raw`] or by
+/// [`ember_core::chat_jinja::JinjaRenderHandle::resolve_prematched`]) given
+/// only the uncached `raw_suffix` messages (empty on exact matches).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_jinja_raw_lookup(
+    jinja: &ember_core::chat_jinja::JinjaChatTemplate,
+    prompt_tokens: &Arc<std::sync::Mutex<crate::prompt_token_cache::PromptTokenCache>>,
+    tokenizer: &ember_core::Tokenizer,
+    lookup: ember_core::chat_jinja::JinjaRawLookup,
+    raw_suffix: &[serde_json::Value],
+    tools: Option<&[serde_json::Value]>,
+    opts: &ember_core::RenderOptions,
+    cache_id: u64,
+) -> Result<JinjaRawOutcome> {
+    use crate::prompt_token_cache::{PlainProvenance, PromptTokenCache};
+    use ember_core::chat_jinja::JinjaRawLookup;
+
+    match lookup {
+        JinjaRawLookup::ExactTokenized {
+            ids,
+            max_id,
+            rendered_bytes,
+        } => {
+            prompt_tokens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .note_plain_exact_hit(ids.len(), rendered_bytes);
+            Ok(JinjaRawOutcome::Resolved {
+                ids,
+                max_id: Some(max_id),
+                handle: None,
+            })
+        }
+        JinjaRawLookup::ExactRendered { rendered, handle } => {
+            prompt_tokens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .note_render_use(rendered.len());
+            let (encoded, plain_max_id) = PromptTokenCache::encode_plain_shared_arc(
+                prompt_tokens,
+                tokenizer,
+                rendered,
+                PlainProvenance::default(),
+            )?;
+            if let Some(max_id) = plain_max_id {
+                handle.attach_tokenized(cache_id, Arc::clone(&encoded), max_id);
+            }
+            Ok(JinjaRawOutcome::Resolved {
+                ids: encoded,
+                max_id: plain_max_id,
+                handle: Some(handle),
+            })
+        }
+        JinjaRawLookup::Prefix(raw_hit) => {
+            let Some((suffix_msgs, suffix_raw_args)) =
+                parse_legacy_raw_suffix(raw_suffix, raw_hit.prefix_len())?
+            else {
+                return Ok(JinjaRawOutcome::Fallback);
+            };
+            let suffix_aligned = super::raw_body_cache::raw_messages_structurally_aligned(
+                raw_suffix,
+                &suffix_msgs,
+                false,
+                false,
+            );
+            let shared = jinja
+                .render_with_raw_prefix_shared(&raw_hit, &suffix_msgs, suffix_raw_args, tools, opts)
+                .map_err(|error| {
+                    anyhow::Error::new(crate::grammar_serve::GrammarRefusal::template(format!(
+                        "chat template: {error}"
+                    )))
+                })?;
+            let provenance = PlainProvenance {
+                parent_ids: raw_hit.parent_ids_hint(),
+                proven_prefix: shared.proven_prefix.as_ref().map(|(p, n)| (p, *n)),
+            };
+            let (encoded, plain_max_id) = PromptTokenCache::encode_plain_shared_arc(
+                prompt_tokens,
+                tokenizer,
+                shared.rendered,
+                provenance,
+            )?;
+            if let (Some(handle), Some(max_id)) = (shared.handle.as_ref(), plain_max_id) {
+                handle.attach_tokenized(cache_id, Arc::clone(&encoded), max_id);
+            }
+            Ok(JinjaRawOutcome::Resolved {
+                ids: encoded,
+                max_id: plain_max_id,
+                handle: suffix_aligned.then_some(shared.handle).flatten(),
+            })
+        }
+        JinjaRawLookup::Miss => Ok(JinjaRawOutcome::Fallback),
+    }
+}
+
+/// Attempt to satisfy a text-only, parallel-default non-DSML native Jinja
+/// request (`Qwen38`, `Glm53`, `Gemma4`) directly from raw request JSON
+/// messages via [`ember_core::chat_jinja::JinjaChatTemplate::lookup_raw`] and
+/// [`crate::prompt_token_cache::PromptTokenCache::encode_plain_shared_with_hint`].
+///
+/// Fails closed (`Ok(JinjaRawOutcome::Fallback)`) on any dropped empty message,
+/// malformed prefix entry, or cache miss so callers run full conversion and
+/// emit byte-identical ids and error text.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_resolve_jinja_raw(
+    jinja: &ember_core::chat_jinja::JinjaChatTemplate,
+    prompt_tokens: &Arc<std::sync::Mutex<crate::prompt_token_cache::PromptTokenCache>>,
+    tokenizer: &ember_core::Tokenizer,
+    raw_list: &[serde_json::Value],
+    tools: Option<&[serde_json::Value]>,
+    opts: &ember_core::RenderOptions,
+    cache_id: u64,
+) -> Result<JinjaRawOutcome> {
+    let lookup = jinja.lookup_raw(raw_list, tools, opts, cache_id);
+    let raw_suffix = match &lookup {
+        ember_core::chat_jinja::JinjaRawLookup::Prefix(hit) => &raw_list[hit.prefix_len()..],
+        _ => &[],
+    };
+    resolve_jinja_raw_lookup(
+        jinja,
+        prompt_tokens,
+        tokenizer,
+        lookup,
+        raw_suffix,
+        tools,
+        opts,
+        cache_id,
+    )
+}
+
+/// Render and plain-encode a full converted conversation on a text-only
+/// non-DSML native Jinja frontend, recording `raw_args` and attaching
+/// finalized `(ids, max_id)` to the cached render handle for subsequent turns
+/// and TP sibling ranks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_jinja_full_with_raw(
+    jinja: &ember_core::chat_jinja::JinjaChatTemplate,
+    prompt_tokens: &Arc<std::sync::Mutex<crate::prompt_token_cache::PromptTokenCache>>,
+    tokenizer: &ember_core::Tokenizer,
+    messages: &[ember_core::Message],
+    raw_args: Vec<Vec<Option<Box<str>>>>,
+    tools: Option<&[serde_json::Value]>,
+    opts: &ember_core::RenderOptions,
+    cache_id: u64,
+) -> Result<(
+    Arc<Vec<u32>>,
+    Option<u32>,
+    Option<ember_core::chat_jinja::JinjaRenderHandle>,
+)> {
+    let shared = jinja
+        .render_with_raw_args_shared(messages, Some(raw_args), tools, opts)
+        .map_err(|error| {
+            anyhow::Error::new(crate::grammar_serve::GrammarRefusal::template(format!(
+                "chat template: {error}"
+            )))
+        })?;
+    let provenance = crate::prompt_token_cache::PlainProvenance {
+        parent_ids: None,
+        proven_prefix: shared.proven_prefix.as_ref().map(|(p, n)| (p, *n)),
+    };
+    let (encoded, plain_max_id) =
+        crate::prompt_token_cache::PromptTokenCache::encode_plain_shared_arc(
+            prompt_tokens,
+            tokenizer,
+            shared.rendered,
+            provenance,
+        )?;
+    if let (Some(handle), Some(max_id)) = (shared.handle.as_ref(), plain_max_id) {
+        handle.attach_tokenized(cache_id, Arc::clone(&encoded), max_id);
+    }
+    Ok((encoded, plain_max_id, shared.handle))
+}
+
+/// A control present with the wrong JSON type is refused, not silently read as
+/// absent: `{"n": "4"}` answering 200 with one completion looks like an honored
+/// control to a client that misconfigured it. `null` counts as absent everywhere.
+pub(crate) fn type_errors(req: &serde_json::Value) -> Vec<String> {
+    const NAMES_EXPECTED: [(&str, &str); 42] = [
+        ("n", "an integer"),
+        ("max_tokens", "an integer"),
+        ("max_completion_tokens", "an integer"),
+        ("temperature", "a number"),
+        ("top_p", "a number"),
+        ("top_k", "an integer"),
+        ("frequency_penalty", "a number"),
+        ("presence_penalty", "a number"),
+        ("repetition_penalty", "a number"),
+        ("min_p", "a number"),
+        ("stream", "a boolean"),
+        ("reasoning_effort", "a string or a number"),
+        ("chat_template_kwargs", "an object"),
+        ("ignore_eos", "a boolean"),
+        ("continue_final_message", "a boolean"),
+        ("min_tokens", "a non-negative integer"),
+        ("logit_bias", "an object"),
+        ("tools", "an array"),
+        ("tool_choice", "a string or an object"),
+        ("parallel_tool_calls", "a boolean"),
+        ("stop", "a string or an array of strings"),
+        ("messages", "an array"),
+        ("model", "a string"),
+        ("user", "a string"),
+        ("metadata", "an object"),
+        ("prompt_cache_key", "a string"),
+        ("service_tier", "a string"),
+        ("store", "a boolean"),
+        ("return_token_ids", "a boolean"),
+        ("functions", "an array"),
+        ("function_call", "a string or an object"),
+        ("response_format", "an object"),
+        ("stream_options", "an object"),
+        ("logprobs", "a boolean"),
+        ("top_logprobs", "an integer"),
+        ("prompt_logprobs", "an integer"),
+        ("reasoning", "an object"),
+        ("modalities", "an array of strings"),
+        ("web_search_options", "an object"),
+        ("cache_salt", "a string"),
+        ("timings", "a boolean"),
+        ("include_timings", "a boolean"),
+    ];
+    let Some(obj) = req.as_object() else {
+        return Vec::new();
+    };
+    let mut bad_mask = 0u64;
+    for (key, v) in obj {
+        if v.is_null() {
+            continue;
+        }
+        let check: Option<(u32, bool)> = match key.as_str() {
+            "n" => Some((0, v.is_i64() || v.is_u64())),
+            // The seed is typed by `sampling_value_errors`: `u64`, and `null` is
+            // *not* an absent control there (the official `integer()` does not
+            // filter null, `request.rs:553-565`).
+            "max_tokens" => Some((1, v.is_i64() || v.is_u64())),
+            "max_completion_tokens" => Some((2, v.is_i64() || v.is_u64())),
+            "temperature" => Some((3, v.is_number())),
+            "top_p" => Some((4, v.is_number())),
+            "top_k" => Some((5, v.is_i64() || v.is_u64())),
+            "frequency_penalty" => Some((6, v.is_number())),
+            "presence_penalty" => Some((7, v.is_number())),
+            "repetition_penalty" => Some((8, v.is_number())),
+            "min_p" => Some((9, v.is_number())),
+            "stream" => Some((10, v.is_boolean())),
+            "reasoning_effort" => Some((11, v.is_string() || v.is_number())),
+            "chat_template_kwargs" => Some((12, v.is_object())),
+            "ignore_eos" => Some((13, v.is_boolean())),
+            "continue_final_message" => Some((14, v.is_boolean())),
+            "min_tokens" => Some((15, v.is_u64() || v.as_i64().is_some_and(|n| n >= 0))),
+            "logit_bias" => Some((16, v.is_object())),
+            "tools" => Some((17, v.is_array())),
+            "tool_choice" => Some((18, v.is_string() || v.is_object())),
+            "parallel_tool_calls" => Some((19, v.is_boolean())),
+            "stop" => Some((
+                20,
+                v.is_string()
+                    || v.as_array()
+                        .is_some_and(|a| a.iter().all(serde_json::Value::is_string)),
+            )),
+            "messages" => Some((21, v.is_array())),
+            "model" => Some((22, v.is_string())),
+            "user" => Some((23, v.is_string())),
+            "metadata" => Some((24, v.is_object())),
+            "prompt_cache_key" => Some((25, v.is_string())),
+            "service_tier" => Some((26, v.is_string())),
+            "store" => Some((27, v.is_boolean())),
+            "return_token_ids" => Some((28, v.is_boolean())),
+            "functions" => Some((29, v.is_array())),
+            "function_call" => Some((30, v.is_string() || v.is_object())),
+            "response_format" => Some((31, v.is_object())),
+            "stream_options" => Some((32, v.is_object())),
+            "logprobs" => Some((33, v.is_boolean())),
+            "top_logprobs" => Some((34, v.is_i64() || v.is_u64())),
+            "prompt_logprobs" => Some((35, v.is_i64() || v.is_u64())),
+            "reasoning" => Some((36, v.is_object())),
+            "modalities" => Some((
+                37,
+                v.as_array()
+                    .is_some_and(|a| !a.is_empty() && a.iter().all(serde_json::Value::is_string)),
+            )),
+            "web_search_options" => Some((38, v.is_object())),
+            "cache_salt" => Some((39, v.is_string())),
+            "timings" => Some((40, v.is_boolean())),
+            "include_timings" => Some((41, v.is_boolean())),
+            _ => None,
+        };
+        if let Some((slot, ok)) = check {
+            if !ok {
+                bad_mask |= 1u64 << slot;
+            }
+        }
+    }
+    if bad_mask == 0 {
+        return Vec::new();
+    }
+    let mut errors = Vec::with_capacity(bad_mask.count_ones() as usize);
+    let mut rem = bad_mask;
+    while rem != 0 {
+        let idx = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        let (name, expected) = NAMES_EXPECTED[idx];
+        errors.push(format!("{name} must be {expected}"));
+    }
+    errors
+}
+
+/// Top-level JSON field carrying an optional per-request prefix-cache salt.
+pub(crate) const CACHE_SALT_FIELD: &str = "cache_salt";
+
+/// HTTP request header carrying an optional transport/tenant prefix-cache salt.
+pub(crate) const CACHE_SALT_HEADER: &str = "x-ember-cache-salt";
+
+/// Parse and validate the optional JSON `"cache_salt"` field.
+///
+/// Absent, `null`, or `""` resolves to `Ok(None)`; a non-empty string hashes
+/// into [`crate::prefix_cache::CacheSalt`]; any other JSON type fails closed
+/// with a 400 error message.
+pub(crate) fn parse_cache_salt_json(
+    req: &serde_json::Value,
+) -> Result<Option<crate::prefix_cache::CacheSalt>, String> {
+    let Some(value) = req.get(CACHE_SALT_FIELD).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(raw) = value.as_str() else {
+        return Err(format!("{CACHE_SALT_FIELD} must be a string"));
+    };
+    Ok(crate::prefix_cache::CacheSalt::from_raw(raw))
+}
+
+/// Extract the optional `X-Ember-Cache-Salt` header value (case-insensitive),
+/// trimming ASCII whitespace. Absent or blank resolves to `None`.
+pub(crate) fn parse_cache_salt_header(headers: &str) -> Option<crate::prefix_cache::CacheSalt> {
+    let raw = super::header_value(headers, CACHE_SALT_HEADER)?;
+    crate::prefix_cache::CacheSalt::from_raw(raw.trim())
+}
+
+/// Copy a present non-null `"cache_salt"` field from a client request body
+/// into a canonicalized chat body so downstream admission sees one spelling.
+pub(crate) fn carry_cache_salt(from: &serde_json::Value, to: &mut serde_json::Value) {
+    if let Some(value) = from.get(CACHE_SALT_FIELD).filter(|v| !v.is_null()) {
+        if let Some(obj) = to.as_object_mut() {
+            obj.insert(CACHE_SALT_FIELD.to_string(), value.clone());
+        }
+    }
+}
+
+/// Combine an outer `X-Ember-Cache-Salt` header (when present) into a parsed
+/// [`super::ChatInput`], preserving single-source parity while preventing an
+/// inner JSON `"cache_salt"` from escaping a proxy-injected header namespace.
+pub(crate) fn apply_header_cache_salt(input: &mut super::ChatInput, headers: &str) {
+    if let Some(header_salt) = parse_cache_salt_header(headers) {
+        input.cache_salt =
+            crate::prefix_cache::CacheSalt::combine(Some(header_salt), input.cache_salt);
+    }
+}
+
 /// Fold the leading `system`/`developer` turns into one system message for the
 /// legacy text renderers.
+///
+/// OpenAI clients (and `omp` in particular) send a base system prompt and a
+/// second environment/system reminder. The legacy renderers have one system
+/// slot: `ImStart` refuses the second turn and Gemma/Gemma4 would emit it with
+/// a role their checkpoints were not trained on. The DSML recipe and the native
+/// Jinja templates render each message themselves, so they are not merged.
 pub(crate) fn merge_legacy_system_turns(messages: &mut Vec<ember_core::Message>) {
     let leading = messages
         .iter()
@@ -520,43 +1099,19 @@ pub(crate) enum ChoiceFrame {
     /// an opened call block, so the output starts at the first invoke.
     CallBlock,
     /// Thinking on with `tool_choice: "required"`: the choice is `auto`, as
-    /// in the official encoder,
+    /// in the official encoder (`helios/src/frontend/deepseek.rs:275-280`),
     /// and a prose answer completes normally.
     RequiredAsAuto,
 }
 
-/// Build the immutable per-request native parser plan. The lane constructs a
-/// parser from this; the plan itself owns no mutable state.
-///
-/// `frame` is how the rendered prompt framed the choice ([`ChoiceFrame`]). A
-/// DSML call is bounded by the official 1 MiB complete-call limit.
+/// Test callers that retain their plan. Production transfers its schemas once.
+#[cfg(test)]
 pub(crate) fn native_parser_config(
     plan: &crate::grammar_serve::ToolPlan,
     format: ember_core::tool_parser::NativeToolFormat,
     frame: ChoiceFrame,
 ) -> ember_core::tool_parser::ParserConfig {
-    let dsml = matches!(
-        format,
-        ember_core::tool_parser::NativeToolFormat::Dsml { .. }
-    );
-    let mut config = ember_core::tool_parser::ParserConfig::new(format);
-    config.reject_duplicate_parameters = true;
-    config.declared_tools = Some(plan.tools.iter().map(|decl| decl.name.clone()).collect());
-    config.selected_tool = plan.selected_name().map(str::to_string);
-    config.require_call =
-        (plan.required && frame != ChoiceFrame::RequiredAsAuto) || plan.selected_name().is_some();
-    config.allow_parallel = plan.parallel.unwrap_or(true);
-    config.schemas = Some(
-        plan.tools
-            .iter()
-            .map(|decl| (decl.name.clone(), decl.parameters.clone()))
-            .collect(),
-    );
-    config.starts_in_tool_calls = frame == ChoiceFrame::CallBlock && dsml;
-    if dsml {
-        config.max_call_bytes = Some(ember_core::tool_parser::DSML_MAX_CALL_BYTES);
-    }
-    config
+    native_parser_config_take_schemas(&mut plan.clone(), format, frame)
 }
 
 /// The number of image entries the raw request names, without reading or
@@ -1077,7 +1632,7 @@ pub(crate) fn request_audio_with_floor(
         {
             let kind = part.get("type").and_then(|v| v.as_str());
             match kind {
-                Some("text" | "image_url" | "image") => continue,
+                Some("text" | "input_text" | "output_text" | "image_url" | "image") => continue,
                 Some("audio") => {
                     anyhow::bail!("unsupported audio content type; use input_audio")
                 }
@@ -1175,7 +1730,7 @@ pub(crate) fn images_require_template_chat(
 /// `input_vocabulary` field, and does not need one: every internal id it can
 /// emit is one of the four declared image ids.
 pub(crate) fn prepared_prompt_vocabulary(
-    serving: &Serving,
+    contracts: &crate::contract_stage::PackageContracts,
     images: &[ember_core::VisionInputs],
     base: usize,
 ) -> usize {
@@ -1183,14 +1738,14 @@ pub(crate) fn prepared_prompt_vocabulary(
         return base;
     }
     let mut bound = base;
-    if let Some(token) = serving.contracts.model.frontend.image_token {
+    if let Some(token) = contracts.model.frontend.image_token {
         bound = bound.max(
             usize::try_from(token)
                 .unwrap_or(usize::MAX)
                 .saturating_add(1),
         );
     }
-    if let Some(span) = serving.contracts.model.frontend.image_span.as_ref() {
+    if let Some(span) = contracts.model.frontend.image_span.as_ref() {
         for token in [
             Some(span.start_token),
             Some(span.end_token),
@@ -1218,19 +1773,19 @@ pub(crate) fn prepared_prompt_vocabulary(
 pub(crate) fn expand_request_image_spans(
     ids: Vec<u32>,
     images: &[ember_core::VisionInputs],
-    serving: &Serving,
+    contracts: &crate::contract_stage::PackageContracts,
 ) -> Result<Vec<u32>> {
     if !images.iter().any(|image| image.row_major().is_some()) {
         return Ok(ids);
     }
-    let Some(marker) = serving.contracts.frontend.image_placeholder_token else {
+    let Some(marker) = contracts.frontend.image_placeholder_token else {
         return Err(anyhow::Error::new(crate::modality::ModalityRefusal::bad(
             "unsupported_span_order",
             "the package declares a row-major image layout but no image placeholder token; \
              the rendered image cannot be expanded",
         )));
     };
-    let image_token = crate::contract_stage::image_token(&serving.contracts);
+    let image_token = crate::contract_stage::image_token(contracts);
     ember_core::stage::expand_image_spans(&ids, images, image_token, marker).map_err(|error| {
         anyhow::Error::new(crate::modality::ModalityRefusal::bad(
             "unsupported_span_order",
@@ -1249,7 +1804,7 @@ pub(crate) fn trace_image_layout(
     images: &[ember_core::VisionInputs],
     image_token: u32,
 ) {
-    if images.is_empty() || std::env::var("EMBER_TRACE_IMAGE").is_err() {
+    if images.is_empty() || !crate::serve_log::trace_image_enabled() {
         return;
     }
     let layout = ember_core::stage::token_layout(ids, images, image_token, 0);
@@ -1464,6 +2019,139 @@ mod request_opt_parity_tests {
     }
 
     #[test]
+    fn official_dsv41_layout_accepts_image_and_image_url_parts_in_user_and_tool_turns() {
+        let req = serde_json::json!({
+            "model": "dsv41",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "check screen"},
+                        {"type": "image", "image_url": {"url": "data:image/png;base64,AA=="}}
+                    ]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": [
+                        {"type": "text", "text": "captured"},
+                        {"type": "image", "image_url": {"url": "data:image/png;base64,AA=="}},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+                    ]
+                }
+            ]
+        });
+        let msgs = request_messages_with_layout(
+            &req,
+            "fallback",
+            None,
+            true,
+            MessagePartLayout::OfficialDsv41,
+        )
+        .expect("OfficialDsv41 must accept both image and image_url blocks");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(
+            msgs[0].content,
+            format!("check screen\n\n{}", ember_core::chat::image_placeholder(0))
+        );
+        assert_eq!(
+            msgs[1].content,
+            format!(
+                "captured\n\n{}\n\n{}",
+                ember_core::chat::image_placeholder(1),
+                ember_core::chat::image_placeholder(2)
+            )
+        );
+    }
+
+    #[test]
+    fn chat_messages_accept_assistant_reasoning_aliases_and_input_output_text_parts() {
+        let req = serde_json::json!({
+            "messages": [
+                {
+                    "role": "user",
+                    "thinking": "non-assistant thinking is ignored",
+                    "reasoning": 42,
+                    "content": [
+                        {"type": "input_text", "text": "hello"},
+                        {"type": "text", "text": "world"}
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "reasoning_content": null,
+                    "thinking": "thought via thinking",
+                    "reasoning": "ignored lower priority",
+                    "content": [{"type": "output_text", "text": "answer 1"}]
+                },
+                {
+                    "role": "assistant",
+                    "reasoning": "thought via reasoning",
+                    "content": ""
+                },
+                {
+                    "role": "assistant",
+                    "reasoning_content": "primary wins",
+                    "thinking": "secondary",
+                    "content": "answer 3"
+                }
+            ]
+        });
+        let msgs = request_messages_with_layout(
+            &req,
+            "fallback",
+            None,
+            false,
+            MessagePartLayout::OfficialDsv41,
+        )
+        .expect("accepts reasoning aliases and input_text/output_text");
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0].content, "hello\n\nworld");
+        assert_eq!(msgs[0].reasoning, None);
+        assert_eq!(msgs[1].content, "answer 1");
+        assert_eq!(msgs[1].reasoning.as_deref(), Some("thought via thinking"));
+        assert_eq!(msgs[2].content, "");
+        assert_eq!(msgs[2].reasoning.as_deref(), Some("thought via reasoning"));
+        assert_eq!(msgs[3].reasoning.as_deref(), Some("primary wins"));
+
+        assert!(request_audio(&req, None)
+            .expect("input_text/output_text pass audio part validation")
+            .is_none());
+
+        let bad_thinking = serde_json::json!({
+            "messages": [{"role": "assistant", "thinking": 123, "content": "hi"}]
+        });
+        let err = request_messages_with_layout(
+            &bad_thinking,
+            "fallback",
+            None,
+            true,
+            MessagePartLayout::OfficialDsv41,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("thinking must be a string"),
+            "{err}"
+        );
+
+        let bad_reasoning = serde_json::json!({
+            "messages": [{"role": "assistant", "reasoning": ["x"], "content": "hi"}]
+        });
+        let err = request_messages_with_layout(
+            &bad_reasoning,
+            "fallback",
+            None,
+            true,
+            MessagePartLayout::OfficialDsv41,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("reasoning must be a string"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn in_place_png_rgb_and_rgba_decode_matches_reference_pixels() {
         let (w, h) = (7u32, 5u32);
         let mut expected_rgb = Vec::with_capacity((w * h * 3) as usize);
@@ -1538,5 +2226,123 @@ mod request_opt_parity_tests {
                 "expected index-1 error, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn cache_salt_validation_header_combine_and_protocol_carry() {
+        use crate::prefix_cache::CacheSalt;
+        use crate::serve::completion::completion_plan;
+        use crate::serve::responses::{messages_plan_stamped, responses_parse_and_build_chat};
+        use crate::serve::tests::replay_tokenizer;
+
+        // 1. type_errors + parse_cache_salt_json validation.
+        assert!(type_errors(&serde_json::json!({"cache_salt": "tenant-1"})).is_empty());
+        assert!(type_errors(&serde_json::json!({"cache_salt": ""})).is_empty());
+        assert!(type_errors(&serde_json::json!({"cache_salt": null})).is_empty());
+        for bad in [
+            serde_json::json!({"cache_salt": 123}),
+            serde_json::json!({"cache_salt": true}),
+            serde_json::json!({"cache_salt": ["a"]}),
+            serde_json::json!({"cache_salt": {"k": "v"}}),
+        ] {
+            let errs = type_errors(&bad);
+            assert!(
+                errs.iter().any(|e| e == "cache_salt must be a string"),
+                "expected cache_salt type error, got {errs:?}"
+            );
+            assert!(parse_cache_salt_json(&bad).is_err());
+        }
+        assert_eq!(parse_cache_salt_json(&serde_json::json!({})).unwrap(), None);
+        assert_eq!(
+            parse_cache_salt_json(&serde_json::json!({"cache_salt": null})).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_cache_salt_json(&serde_json::json!({"cache_salt": ""})).unwrap(),
+            None
+        );
+        let salt_a = CacheSalt::from_raw("tenant-a").unwrap();
+        assert_eq!(
+            parse_cache_salt_json(&serde_json::json!({"cache_salt": "tenant-a"})).unwrap(),
+            Some(salt_a)
+        );
+
+        // 2. Header parsing and apply_header_cache_salt combination.
+        assert_eq!(
+            parse_cache_salt_header(
+                "POST /v1/chat/completions HTTP/1.1\r\nX-Ember-Cache-Salt: tenant-a\r\n"
+            ),
+            Some(salt_a)
+        );
+        assert_eq!(
+            parse_cache_salt_header(
+                "POST /v1/chat/completions HTTP/1.1\r\nX-Ember-Cache-Salt:   \r\n"
+            ),
+            None
+        );
+        let mut carried = serde_json::json!({"messages": []});
+        carry_cache_salt(&serde_json::json!({"cache_salt": "tenant-a"}), &mut carried);
+        assert_eq!(carried["cache_salt"], "tenant-a");
+
+        // 3. Protocol plan routes (/v1/completions, /v1/messages, /v1/responses) carry valid
+        //    cache_salt and reject non-string cache_salt with 400.
+        let (tok, _) = replay_tokenizer();
+        let stamp = crate::serve::RequestStamp::now();
+
+        let comp_ok = completion_plan(
+            &tok,
+            &serde_json::json!({"prompt": "hi", "max_tokens": 4, "cache_salt": "tenant-a"}),
+        )
+        .expect("valid completion cache_salt");
+        assert_eq!(comp_ok.body["cache_salt"], "tenant-a");
+        assert!(completion_plan(
+            &tok,
+            &serde_json::json!({"prompt": "hi", "max_tokens": 4, "cache_salt": 42}),
+        )
+        .is_err());
+
+        let (msg_body, _) = messages_plan_stamped(
+            &serde_json::json!({
+                "model": "test",
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": "hi"}],
+                "cache_salt": "tenant-a"
+            }),
+            &stamp,
+            false,
+        )
+        .expect("valid messages cache_salt");
+        assert_eq!(msg_body["cache_salt"], "tenant-a");
+        assert!(messages_plan_stamped(
+            &serde_json::json!({
+                "model": "test",
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": "hi"}],
+                "cache_salt": 42
+            }),
+            &stamp,
+            false,
+        )
+        .is_err());
+
+        let (resp_body, _) = responses_parse_and_build_chat(
+            &serde_json::json!({
+                "model": "test",
+                "input": "hi",
+                "cache_salt": "tenant-a"
+            }),
+            &stamp,
+        )
+        .expect("valid responses cache_salt");
+        assert_eq!(resp_body["cache_salt"], "tenant-a");
+        assert!(responses_parse_and_build_chat(
+            &serde_json::json!({
+                "model": "test",
+                "input": "hi",
+                "cache_salt": 42
+            }),
+            &stamp,
+        )
+        .is_err());
     }
 }

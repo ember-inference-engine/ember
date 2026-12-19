@@ -1,3 +1,4 @@
+//! The linear image-position tests, moved out of `stage.rs` unchanged.
     use super::*;
     use crate::vision::{ImagePositions, VisionInputs};
 

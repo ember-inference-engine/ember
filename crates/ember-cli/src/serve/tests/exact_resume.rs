@@ -1,3 +1,6 @@
+//! `--exact-resume` (docs/998): an identical page-aligned prompt is stored at
+//! its exact end and then restored whole, so the repeat runs `restore` +
+//! `resume` and prefills nothing. Off, every seam keeps its old answer.
 use super::*;
 
 const PAGE: usize = 16;
@@ -241,6 +244,7 @@ fn an_identical_prompt_resumes_whole_on_the_third_turn() {
             synthetic_span(ids.len(), PAGE),
             false,
             false,
+            false,
             true,
         )
         .expect("the full hit ladders");
@@ -341,6 +345,7 @@ fn a_dense_hit_checkpoints_the_prompt_end() {
                 false,
                 true,
                 session_boundary,
+                false,
                 false,
                 false,
                 true,
@@ -620,4 +625,92 @@ fn a_capacity_insert_never_evicts_a_chain_parent() {
         pool.verify_all(&returned).is_empty(),
         "the evicted leaf's tail page returns to the pool"
     );
+}
+
+#[test]
+fn prefix_admit_hit_marks_resident_entry_reused_end_to_end() {
+    let mut serving = exact_resume_serving(true);
+    serving.cache_now_override = Some(10_000);
+    let ids: Vec<u32> = (0..PROMPT as u32).collect();
+
+    // Fresh store via production `prefix_store` starts probationary (`reused = false`).
+    let _lease = first_turn(&mut serving, &ids);
+    assert_eq!(serving.cached.len(), 1);
+    assert!(
+        !serving.cached[0].is_reused(),
+        "initial session store must start unreused"
+    );
+    assert_eq!(cache_entry_protection_tier(&serving.cached[0], 10_000), 0);
+
+    // Returning turn hits via production `prefix_admit` (`cache_admit.rs`) and
+    // marks the resident entry reused without any manual `mark_reused()` stamp.
+    serving.cache_now_override = Some(15_000);
+    let admission = admit(&mut serving, &ids);
+    assert_eq!(admission.resume.prefix_len, 48);
+    let hit_entry = serving
+        .cached
+        .iter()
+        .find(|e| e.slot == admission.resume.prefix_slot)
+        .expect("admitted prefix entry");
+    assert!(
+        hit_entry.is_reused(),
+        "production prefix_admit hit must mark the resident checkpoint reused"
+    );
+    assert_eq!(cache_entry_protection_tier(hit_entry, 15_000), 2);
+}
+
+#[test]
+fn redundant_equal_span_store_marks_resident_entry_reused_end_to_end() {
+    let mut serving = exact_resume_serving(false);
+    serving.cache_now_override = Some(10_000);
+    let ids: Vec<u32> = (0..PROMPT as u32).collect();
+
+    // Initial store via production `prefix_store` starts unreused.
+    let _lease1 = first_turn(&mut serving, &ids);
+    assert_eq!(serving.cached.len(), 1);
+    let head_slot = serving.cached[0].slot;
+    assert!(!serving.cached[0].is_reused());
+
+    // A second equal-span store hits `cache_glue.rs`'s redundant-store path,
+    // suppresses the duplicate store, and marks the resident checkpoint reused.
+    serving.cache_now_override = Some(20_000);
+    let session_boundary = synthetic_span(ids.len(), PAGE);
+    let store =
+        serving.mtp_store_boundary(ids.len(), session_boundary, 0, serving.prefix_exact(false));
+    let mut lease2 = serving
+        .kv_pool
+        .as_ref()
+        .expect("pool")
+        .lease(5)
+        .expect("second request window");
+    let page_ids: Vec<i32> = lease2.pages().iter().map(|id| *id as i32).collect();
+    let stored = serving.prefix_store(
+        &ids,
+        store,
+        session_boundary,
+        false,
+        2,
+        0,
+        &page_ids,
+        Some(&mut lease2),
+        5,
+        StateArm::Speculative,
+        &[],
+        false,
+    );
+    assert!(
+        !stored,
+        "redundant equal-span store must be suppressed by cache_glue"
+    );
+    let resident = serving
+        .cached
+        .iter()
+        .find(|e| e.slot == head_slot)
+        .expect("resident head");
+    assert!(
+        resident.is_reused(),
+        "redundant equal-span store must mark the resident checkpoint reused"
+    );
+    assert_eq!(resident.last_active_ms, 20_000);
+    assert_eq!(cache_entry_protection_tier(resident, 20_000), 2);
 }

@@ -90,6 +90,83 @@ impl StageWork {
     }
 }
 
+const STAGE_ROWS_INLINE: usize = 8;
+
+/// Inline stack storage for up to 8 `(slot, generation)` decode-stage rows
+/// (covering C=1..C=8 without a separate heap allocation while keeping
+/// `StageIntent` compact for C=1), spilling to a `Vec` for wider waves.
+#[derive(Clone, Debug, Eq)]
+pub(crate) enum StageRows {
+    Inline {
+        len: u8,
+        buf: [(i64, i64); STAGE_ROWS_INLINE],
+    },
+    Spill(Vec<(i64, i64)>),
+}
+
+impl StageRows {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[(i64, i64)] {
+        match self {
+            Self::Inline { len, buf } => &buf[..usize::from(*len)],
+            Self::Spill(vec) => vec.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Spill(vec) => vec.len(),
+        }
+    }
+}
+
+impl PartialEq for StageRows {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a StageRows {
+    type Item = &'a (i64, i64);
+    type IntoIter = std::slice::Iter<'a, (i64, i64)>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl FromIterator<(i64, i64)> for StageRows {
+    fn from_iter<T: IntoIterator<Item = (i64, i64)>>(iter: T) -> Self {
+        let mut iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        if lower > STAGE_ROWS_INLINE {
+            return Self::Spill(iter.collect());
+        }
+        let mut buf = [(0i64, 0i64); STAGE_ROWS_INLINE];
+        let mut len = 0usize;
+        while let Some(item) = iter.next() {
+            if len < STAGE_ROWS_INLINE {
+                buf[len] = item;
+                len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(STAGE_ROWS_INLINE + 1 + iter.size_hint().0);
+                vec.extend_from_slice(&buf);
+                vec.push(item);
+                vec.extend(iter);
+                return Self::Spill(vec);
+            }
+        }
+        Self::Inline {
+            len: len as u8,
+            buf,
+        }
+    }
+}
+
 /// One rank's pre-staging intent for one decode step.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StageIntent {
@@ -99,7 +176,7 @@ pub(crate) struct StageIntent {
     /// The raw launch-gate entry the step's first launch will take.
     pub ordinal: u64,
     /// Ordered `(physical request slot, request generation)` rows.
-    pub rows: Vec<(i64, i64)>,
+    pub rows: StageRows,
     pub dense_fingerprint: BatchFingerprint,
     pub work: StageWork,
     /// Why this rank did not ask to pipeline its lone speculative round, if it
@@ -108,6 +185,10 @@ pub(crate) struct StageIntent {
     pub pipeline_refusal: Option<crate::serve::QueueRefusal>,
 }
 
+/// Why the decode-stage vote degraded a step: how the first rank whose work
+/// differed from rank 0's differed. The vote is an assertion; every input it
+/// compares is meant to be world-agreed, so each reason names a class of
+/// rank-local decision that leaked into it (`docs/rank-local-decisions-998.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum DegradeReason {
     /// The same lone-lane round, pipelined on one rank and serial on another.
@@ -167,7 +248,9 @@ pub(crate) struct DenseInputs {
     pub lanes: Vec<crate::contract_stage::BatchLane>,
     pub submission: i64,
     pub mode: crate::serve::DecodeWave,
-    pub dense_cover: Vec<CoverGroup>,
+    pub dense_cover: crate::launch_plan::SharedSlice<CoverGroup>,
+    /// The package has no dense decode graph: the degraded step runs the
+    /// width-one cover and keeps the sidecars (`docs/design/mtp-only-packages.md`).
     pub width_one: bool,
 }
 
@@ -272,10 +355,14 @@ fn decide_fast(reports: &[StageReport]) -> StageVerdict {
             ));
         }
     }
+    if matches!(reference.work, StageWork::Unavailable) {
+        return StageVerdict::NeedDense;
+    }
     let all_same = reports
         .iter()
+        .skip(1)
         .all(|report| report.intent().work.same(&reference.work));
-    if all_same && !matches!(reference.work, StageWork::Unavailable) {
+    if all_same {
         StageVerdict::Launch
     } else {
         StageVerdict::NeedDense
@@ -591,10 +678,10 @@ mod tests {
             submission: 1,
             mode: crate::serve::DecodeWave::Cover,
             width_one: false,
-            dense_cover: vec![CoverGroup {
+            dense_cover: crate::launch_plan::SharedSlice::from([CoverGroup {
                 slots: (0..rows as i64).collect(),
                 width: rows,
-            }],
+            }]),
         }
     }
 
@@ -769,7 +856,7 @@ mod tests {
     #[test]
     fn a_stage_timeout_fails_one_wave_and_the_next_round_stages() {
         let world = RankWorld::new(vec![0, 1, 2, 3]).expect("a four-rank test world");
-        world.stage_agreement.expire_progress_deadline_at(1);
+        world.stage_agreement.expire_progress_deadline_at(1, None);
         let timed_out = world
             .agree_decode_step(0, intent(9, 1, 30, 2, StageWork::Dense), || {
                 panic!("a timed-out fast round must not build dense inputs")
@@ -841,7 +928,7 @@ mod tests {
         let world = RankWorld::new(vec![0, 1, 2, 3]).expect("a four-rank test world");
         // Rank 0 checks this deadline only after submitting its key-1 report.
         // The recovery vote uses the same board with the normal serving deadline.
-        world.stage_agreement.expire_progress_deadline_at(1);
+        world.stage_agreement.expire_progress_deadline_at(1, None);
         let timed_out = world
             .agree_queued_launch(0, intent(9, 1, 30, 1, StageWork::Dense))
             .expect_err("ranks 1-3 never reach queued round 1");
@@ -892,5 +979,39 @@ mod tests {
             "every rank queues key 2: {results:?}"
         );
         assert!(world.abort_reason().is_none());
+    }
+
+    #[test]
+    fn stage_rows_inline_and_spill_equality_and_iteration() {
+        let empty: StageRows = std::iter::empty().collect();
+        assert!(matches!(empty, StageRows::Inline { len: 0, .. }));
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.as_slice(), &[]);
+
+        let inline8: StageRows = (0..8i64).map(|s| (s, s + 10)).collect();
+        assert!(matches!(inline8, StageRows::Inline { len: 8, .. }));
+        assert_eq!(inline8.len(), 8);
+
+        // Exact-size iterator above 8 goes directly to Spill.
+        let spill9: StageRows = (0..9i64).map(|s| (s, s + 10)).collect();
+        assert!(matches!(spill9, StageRows::Spill(_)));
+        assert_eq!(spill9.len(), 9);
+        assert_eq!(spill9.as_slice()[8], (8, 18));
+
+        // Unknown-size iterator (size_hint().0 == 0) promotes cleanly on the 9th item.
+        let promoted: StageRows = (0..40i64).filter(|_| true).map(|s| (s, s * 2)).collect();
+        assert!(matches!(promoted, StageRows::Spill(_)));
+        assert_eq!(promoted.len(), 40);
+        let expected: Vec<(i64, i64)> = (0..40i64).map(|s| (s, s * 2)).collect();
+        assert_eq!(promoted.as_slice(), expected.as_slice());
+
+        // Cross-representation equality compares active slices only.
+        let spill_small = StageRows::Spill(vec![(0, 10), (1, 11)]);
+        let inline_small: StageRows = [(0, 10), (1, 11)].into_iter().collect();
+        assert_eq!(spill_small, inline_small);
+        assert_eq!(
+            (&inline_small).into_iter().copied().collect::<Vec<_>>(),
+            vec![(0, 10), (1, 11)]
+        );
     }
 }

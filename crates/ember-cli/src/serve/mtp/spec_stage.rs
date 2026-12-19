@@ -1,6 +1,65 @@
 //! Grouped speculative staging/launch: moved from `serve/mtp.rs` so the
 //! executor-only ledger capture does not push that file past its size guard.
+use super::split_stage::{
+    drain_or_leak_staged_wave_upload, settle_staged_wave_upload, StagedWaveUpload,
+};
 use super::*;
+
+/// Driver seam for [`run_fused_spec_wave`], implemented by production
+/// [`Serving::stage_spec_wave`] and by deterministic CPU `#563` fault-injection
+/// tests verifying that both direct `Frame` payloads and zero/packed buffers
+/// stay alive across every error exit until `self.stream` drains.
+trait FusedSpecWaveOps {
+    type StagedUpload;
+    type EngramTicket;
+    type LaunchEvents;
+
+    fn enqueue_wave_frame(&mut self) -> Result<Self::StagedUpload>;
+    fn ensure_built(&mut self) -> Result<u64>;
+    fn invalidate_resident(&mut self);
+    fn drain_or_leak_staged_upload(&mut self, upload: Self::StagedUpload);
+    fn arm_and_launch(
+        &mut self,
+        exec: u64,
+    ) -> (Option<Self::LaunchEvents>, Result<Self::EngramTicket>);
+    fn post_launch_overlap_and_reads(&mut self) -> (Result<()>, Result<()>, Result<()>, bool);
+    fn sync_and_settle(
+        &mut self,
+        upload: Self::StagedUpload,
+        ahead_ok: bool,
+        host_return_shadow: bool,
+    ) -> Result<()>;
+}
+
+/// Execute one fused speculative wave's H2D staging, graph build, launch,
+/// readback enqueue, and stream settle while retaining every async H2D source
+/// until a proven stream sync (`#563`).
+fn run_fused_spec_wave<O: FusedSpecWaveOps>(ops: &mut O) -> Result<Option<O::LaunchEvents>> {
+    let upload = ops.enqueue_wave_frame()?;
+    let exec = match ops.ensure_built() {
+        Ok(exec) => exec,
+        Err(err) => {
+            ops.invalidate_resident();
+            ops.drain_or_leak_staged_upload(upload);
+            return Err(err);
+        }
+    };
+    let (launch_events, launched) = ops.arm_and_launch(exec);
+    let _ticket = match launched {
+        Ok(ticket) => ticket,
+        Err(err) => {
+            ops.invalidate_resident();
+            ops.drain_or_leak_staged_upload(upload);
+            return Err(err);
+        }
+    };
+    let (handoff, successor, ahead, host_return_shadow) = ops.post_launch_overlap_and_reads();
+    ops.sync_and_settle(upload, ahead.is_ok(), host_return_shadow)?;
+    ahead?;
+    handoff?;
+    successor?;
+    Ok(launch_events)
+}
 
 impl Serving {
     /// Stage and launch one speculative wave, then read its completion table
@@ -16,6 +75,7 @@ impl Serving {
         &mut self,
         plan: &crate::mtp_serve::RoundPlan,
         lanes: &[crate::mtp_serve::ServingLane],
+        slots: &[usize],
         group: &mut [Live],
         trace_step: i64,
         execution_rows: u64,
@@ -54,222 +114,399 @@ impl Serving {
         // joined later can have a lower admission sequence than an older
         // lane's last round; one shared sequence must exceed both.
         let seq = self.wave_sequence(lanes);
-        let (staged, report, packed, packed_epoch) =
-            self.wave_frame(plan, lanes, group, execution_rows, seq)?;
-        self.acct(RoundSpan::H2d);
-        // A token-mapped Engram consumer reads the rows its captured program
-        // hashes, compactly in packed-token order. The host can place a pending
-        // row exactly only when that order is one position per lane (a
-        // width-one continuation) or there is one lane (packed position 0);
-        // the draft positions of a wide round are device-owned, and the
-        // reference fills them from its mailbox. Stage
-        // the pending rows before the launch, like the single-round path; the
-        // old request-window read-ahead wrote prompt rows into these positions
-        // and rebuilt an O(context) staging on every round.
-        // Stage the frame with asynchronous copies on the serving stream. A
-        // synchronous `copy_htod` per write is one host round trip per buffer;
-        // the launch is enqueued on the same stream behind these copies, so a
-        // single sync after the launch is enough. The source bytes stay alive
-        // (frame data and the zero fallbacks) until that sync.
-        // `enqueue_wave_frame` returns the zero-fallback buffers its async
-        // copies read; keep them (with the frame) bound until after the
-        // `stream_sync` below — `cuMemcpyHtoDAsync` may read a source until
-        // the stream is synchronised. The pinned arena path returns no zeros:
-        // its zero bytes stay in the arena until the next round begins.
-        let staged_zeros = self.enqueue_wave_frame(&staged, packed, packed_epoch)?;
-        self.acct(RoundSpan::Build);
-        let builds_before = self.graph_builds;
-        let t_build = timed.then(std::time::Instant::now);
-        let exec = match self.ensure_built(&plan.named.name, false, None, None) {
-            Ok(exec) => exec,
-            Err(err) => {
-                self.wave_resident.invalidate();
-                return Err(err);
-            }
-        };
-        let build_us = t_build.map_or(0u64, |t| t.elapsed().as_micros() as u64);
-        self.submission = seq;
-        if self.trace_batch {
-            serve_out!(
-                "[ batch ] spec step {trace_step} graph {} lanes {} submitted {:?} lengths {:?} slots {:?}",
-                plan.named.name,
-                plan.submitted.len(),
-                plan.submitted
-                    .iter()
-                    .map(|&index| group[index].slot)
-                    .collect::<Vec<_>>(),
-                plan.lengths,
-                group.iter().map(|lane| lane.slot).collect::<Vec<_>>()
+        let has_masked = plan
+            .submitted
+            .iter()
+            .any(|&idx| group.get(idx).is_some_and(Live::needs_packed_mask));
+        let (staged, report, packed, packed_epoch) = if has_masked {
+            anyhow::ensure!(
+                plan.named.graph.width == 1,
+                "fused speculative graph {} cannot cover DSML-masked lanes",
+                plan.named.name
             );
-        }
-        let stage_us = t_round.map_or(0u64, |t| {
-            u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
-        });
-        let t_launch = observe_timing.then(std::time::Instant::now);
-        self.acct(RoundSpan::EngramArm);
+            let width_one_scratch = {
+                let packed_masks = self
+                    .packed_masks
+                    .as_mut()
+                    .context("DSML-masked width-1 wave requires attested packed masks")?;
+                let mut scratch = packed_masks.take_width_one_scratch();
+                if let Err(err) =
+                    packed_masks.fill_width_one_masks(&plan.submitted, lanes, group, &mut scratch)
+                {
+                    packed_masks.put_width_one_scratch(scratch);
+                    return Err(err);
+                }
+                scratch
+            };
+            let staged_res = if width_one_scratch.is_empty() {
+                self.wave_frame(plan, lanes, group, execution_rows, seq)
+            } else {
+                width_one_scratch.with_slot_mask_slices(|words, slot_masks| {
+                    self.wave_frame_with_slot_mask_rows(
+                        plan,
+                        lanes,
+                        group,
+                        execution_rows,
+                        seq,
+                        words,
+                        slot_masks,
+                    )
+                })
+            };
+            if let Some(packed_masks) = self.packed_masks.as_mut() {
+                packed_masks.put_width_one_scratch(width_one_scratch);
+            }
+            staged_res?
+        } else {
+            self.wave_frame(plan, lanes, group, execution_rows, seq)?
+        };
+        let completion_rows = crate::session::CompletionRows::submitted(&plan.submitted, slots);
+        let builds_before = self.graph_builds;
         let engram_tokens = if self.engram_full() && self.engram_consumes(&plan.named.name) {
             plan.named.graph.packed
         } else {
             0
         };
-        // The profile arms a pair around this launch only when a timeline or
-        // the step log asked for one; the default boot passes `None` and
-        // `Serving::launch` takes the plain driver call.
-        let launch_events = self.arm_spec_launch_events();
-        let t_submit = timed.then(std::time::Instant::now);
-        let launched =
-            self.launch_with_engram(exec, &plan.named.name, seq, engram_tokens, engram_tokens);
-        self.timeline_launch.set(None);
-        let launch_us = t_submit.map_or(0u64, |t| t.elapsed().as_micros() as u64);
-        let gate_ns = self.timeline_gate_ns.get();
-        let events_ok = self.timeline_events_ok.get();
-        let _ticket = match launched {
-            Ok(ticket) => ticket,
-            Err(err) => {
-                self.wave_resident.invalidate();
-                return Err(err);
-            }
-        };
-        if crate::planner_ledger::enabled() {
-            let group_refs: Vec<&Live> = group.iter().collect();
-            let ledger_decision = executor_ledger::decision_for(Some(plan));
-            let _ = executor_ledger::launch(
-                "spec",
-                plan,
-                &plan.named.name,
-                seq,
-                None,
-                ledger_decision,
-                ledger_decision.map(|_| "primary"),
-                executor_ledger::group(),
-                u64::try_from(trace_step).ok(),
-                executor_ledger::next_round(),
-                &group_refs,
-                self.graph_builds > builds_before,
-                build_us,
-                stage_us,
-                false,
-            );
+
+        struct LiveFusedSpecWaveOps<'a> {
+            serving: &'a mut Serving,
+            plan: &'a crate::mtp_serve::RoundPlan,
+            lanes: &'a [crate::mtp_serve::ServingLane],
+            group: &'a mut [Live],
+            staged: Option<ember_core::Frame>,
+            packed: super::wave_upload::PackedSlot,
+            packed_epoch: u64,
+            report_frame: usize,
+            completion_rows: crate::session::CompletionRows,
+            seq: i64,
+            trace_step: i64,
+            prepare_next: bool,
+            want_feedback: bool,
+            engram_tokens: usize,
+            builds_before: u64,
+            timed: bool,
+            observe_timing: bool,
+            t_round: Option<std::time::Instant>,
+            t_launch: Option<std::time::Instant>,
+            build_us: u64,
+            stage_us: u64,
+            launch_us: u64,
+            gate_ns: u64,
+            events_ok: bool,
         }
-        // The idle window this round inherited: from the previous round's
-        // observed end to this launch. It is read before the sync below moves
-        // `spec_ready_at` to this round's own end.
-        if let Some(t_round) = t_round {
-            let launched_at = std::time::Instant::now();
-            self.spec_idle = idle_window(self.spec_ready_at, t_round, launched_at);
-        } else {
-            self.spec_idle = IdleWindow::default();
-        }
-        // The previous round's stream writes are rendered here, under the
-        // device's compute, and handed to the publication thread in one send.
-        // An error is held until the sync below, so no failure path returns a
-        // page this launch can still write.
-        let handoff = self.hand_off_publications(group);
-        self.acct(RoundSpan::Successor);
-        let successor = if prepare_next {
-            self.prepare_wide_window(group, lanes)
-        } else {
-            Ok(())
-        };
-        // The first D2H submission on the serving stream waited for the
-        // graph in the driver. Run the CPU window first, then queue the copies
-        // on the readback stream behind an event recorded after the launch, so
-        // their submission does not queue behind the graph; drain both streams
-        // before propagating *any* post-launch error. A feedback frame in
-        // mapped host memory (`proposal_confidence`) is not queued: a D2H copy
-        // from registered host memory runs on this thread once the stream
-        // drains, which held rank 0's enqueue until the graph ended. Its
-        // reader reads the host VA after the waits below.
-        self.acct(RoundSpan::ReadEnqueue);
-        if events_ok && read_enqueue_spin() {
-            if let Some((_, end)) = &launch_events {
-                spin_until_retired(end);
+
+        impl FusedSpecWaveOps for LiveFusedSpecWaveOps<'_> {
+            type StagedUpload = StagedWaveUpload<ember_core::Frame>;
+            type EngramTicket = Option<crate::engram_delivery::EngramTicketGuard>;
+            type LaunchEvents = (DenseEvent, DenseEvent);
+
+            fn enqueue_wave_frame(&mut self) -> Result<Self::StagedUpload> {
+                self.serving.acct(RoundSpan::H2d);
+                // Stage the frame with asynchronous copies on the serving stream.
+                // Both `Frame` (whose isolated `Some(data)` writes may be read
+                // directly on the pageable fallback path) and any returned zero
+                // buffers move into `StagedWaveUpload` so every error exit drains
+                // `self.stream` or retains them under `#563`.
+                let frame = self.staged.take().expect("fused wave frame consumed once");
+                match self
+                    .serving
+                    .enqueue_wave_frame(&frame, self.packed, self.packed_epoch)
+                {
+                    Ok(zeros) => Ok(StagedWaveUpload::armed(frame, zeros)),
+                    Err(err) => {
+                        self.serving.wave_resident.invalidate();
+                        let stream = self.serving.stream;
+                        if drain_or_leak_staged_wave_upload(
+                            StagedWaveUpload::armed(frame, Vec::new()),
+                            shutdown::requested(),
+                            || self.serving.s.cuda.stream_sync(stream).is_ok(),
+                        ) {
+                            self.serving.wave_upload.synced();
+                        }
+                        Err(err)
+                    }
+                }
             }
-        }
-        let ahead = self.enqueue_wave_reads_behind(plan, report.frame, want_feedback);
-        self.acct(RoundSpan::Sync);
-        // The shape names the round the stall dump reports: the tokens each
-        // staged (submitted) lane advances, and the frame this launch writes
-        // with its first staged row.
-        const INLINE_LANES: usize = 32;
-        let mut widths_stack = [0i64; INLINE_LANES];
-        let widths_heap: Vec<i64>;
-        let wave_widths: &[i64] = if plan.submitted.len() <= INLINE_LANES {
-            for (dst, &index) in widths_stack.iter_mut().zip(&plan.submitted) {
-                *dst = i64::try_from(plan.lengths.get(index).copied().flatten().unwrap_or(1))
-                    .unwrap_or(i64::MAX);
+
+            fn ensure_built(&mut self) -> Result<u64> {
+                self.serving.acct(RoundSpan::Build);
+                let t_build = self.timed.then(std::time::Instant::now);
+                let exec = self
+                    .serving
+                    .ensure_built(&self.plan.named.name, false, None, None)?;
+                self.build_us = t_build.map_or(0u64, |t| t.elapsed().as_micros() as u64);
+                self.serving.submission = self.seq;
+                if self.serving.trace_batch {
+                    serve_out!(
+                        "[ batch ] spec step {} graph {} lanes {} submitted {:?} lengths {:?} slots {:?}",
+                        self.trace_step,
+                        self.plan.named.name,
+                        self.plan.submitted.len(),
+                        self.plan
+                            .submitted
+                            .iter()
+                            .map(|&index| self.group[index].slot)
+                            .collect::<Vec<_>>(),
+                        self.plan.lengths,
+                        self.group.iter().map(|lane| lane.slot).collect::<Vec<_>>()
+                    );
+                }
+                self.stage_us = self.t_round.map_or(0u64, |t| {
+                    u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
+                });
+                Ok(exec)
             }
-            &widths_stack[..plan.submitted.len()]
-        } else {
-            widths_heap = plan
-                .submitted
-                .iter()
-                .map(|&index| {
-                    i64::try_from(plan.lengths.get(index).copied().flatten().unwrap_or(1))
-                        .unwrap_or(i64::MAX)
-                })
-                .collect();
-            &widths_heap
-        };
-        let wave_record = plan
-            .submitted
-            .first()
-            .and_then(|&index| group.get(index))
-            .map(|lane| (report.frame, lane.slot));
-        // When `enqueue_wave_reads_behind` succeeded on a distinct readback
-        // stream with copies in flight (and `EMBER_CAPTURE` is not armed, since
-        // `CaptureSink::after_sync` requires the serving stream), waiting on
-        // `readback_stream` alone proves both the serving-stream launch (via
-        // `cuStreamWaitEvent(readback, launched)`) and all D2H readbacks in one
-        // `cuStreamSynchronize` + one watchdog arm/disarm instead of two.
-        let single_stream =
-            ahead.is_ok() && self.readback_stream != self.stream && self.s.capture.is_none();
-        let waited = self.wave_ahead.wait_behind(
-            single_stream,
-            || {
-                self.sync_stream_watched(
-                    "mtp spec wave",
-                    super::stall::RoundShape::spec(wave_widths, wave_record),
-                )
-            },
-            || {
-                self.sync_stream_watched_on(
-                    if single_stream {
-                        "mtp spec wave"
-                    } else {
-                        "mtp spec wave readback"
+
+            fn invalidate_resident(&mut self) {
+                self.serving.wave_resident.invalidate();
+            }
+
+            fn drain_or_leak_staged_upload(&mut self, upload: Self::StagedUpload) {
+                let stream = self.serving.stream;
+                if drain_or_leak_staged_wave_upload(upload, shutdown::requested(), || {
+                    self.serving.s.cuda.stream_sync(stream).is_ok()
+                }) {
+                    self.serving.wave_upload.synced();
+                }
+            }
+
+            fn arm_and_launch(
+                &mut self,
+                exec: u64,
+            ) -> (Option<Self::LaunchEvents>, Result<Self::EngramTicket>) {
+                self.t_launch = self.observe_timing.then(std::time::Instant::now);
+                self.serving.acct(RoundSpan::EngramArm);
+                // The profile arms a pair around this launch only when a timeline or
+                // the step log asked for one; the default boot passes `None` and
+                // `Serving::launch` takes the plain driver call.
+                let launch_events = self.serving.arm_spec_launch_events();
+                let t_submit = self.timed.then(std::time::Instant::now);
+                let launched = self.serving.launch_with_engram(
+                    exec,
+                    &self.plan.named.name,
+                    self.seq,
+                    self.engram_tokens,
+                    self.engram_tokens,
+                );
+                self.serving.timeline_launch.set(None);
+                self.launch_us = t_submit.map_or(0u64, |t| t.elapsed().as_micros() as u64);
+                self.gate_ns = self.serving.timeline_gate_ns.get();
+                self.events_ok = self.serving.timeline_events_ok.get();
+                (launch_events, launched)
+            }
+
+            fn post_launch_overlap_and_reads(
+                &mut self,
+            ) -> (Result<()>, Result<()>, Result<()>, bool) {
+                if crate::planner_ledger::enabled() {
+                    let group_refs: Vec<&Live> = self.group.iter().collect();
+                    let ledger_decision = executor_ledger::decision_for(Some(self.plan));
+                    let _ = executor_ledger::launch(
+                        "spec",
+                        self.plan,
+                        &self.plan.named.name,
+                        self.seq,
+                        None,
+                        ledger_decision,
+                        ledger_decision.map(|_| "primary"),
+                        executor_ledger::group(),
+                        u64::try_from(self.trace_step).ok(),
+                        executor_ledger::next_round(),
+                        &group_refs,
+                        self.serving.graph_builds > self.builds_before,
+                        self.build_us,
+                        self.stage_us,
+                        false,
+                    );
+                }
+                // The idle window this round inherited: from the previous round's
+                // observed end to this launch. It is read before the sync below moves
+                // `spec_ready_at` to this round's own end.
+                if let Some(t_round) = self.t_round {
+                    let launched_at = std::time::Instant::now();
+                    self.serving.spec_idle =
+                        idle_window(self.serving.spec_ready_at, t_round, launched_at);
+                } else {
+                    self.serving.spec_idle = IdleWindow::default();
+                }
+                // The previous round's stream writes are rendered here, under the
+                // device's compute, and handed to the publication thread in one send.
+                // An error is held until the sync below, so no failure path returns a
+                // page this launch can still write.
+                let handoff = self.serving.hand_off_publications(self.group);
+                self.serving.acct(RoundSpan::Successor);
+                let successor = if self.prepare_next {
+                    self.serving.prepare_wide_window(self.group, self.lanes)
+                } else {
+                    Ok(())
+                };
+                // #1080's first D2H submission on the serving stream waited for the
+                // graph in the driver. Run the CPU window first, then queue the copies
+                // on the readback stream behind an event recorded after the launch, so
+                // their submission does not queue behind the graph; drain both streams
+                // before propagating *any* post-launch error. A feedback frame in
+                // mapped host memory (`proposal_confidence`) is not queued: a D2H copy
+                // from registered host memory runs on this thread once the stream
+                // drains, which held rank 0's enqueue until the graph ended. Its
+                // reader reads the host VA after the waits below.
+                self.serving.acct(RoundSpan::ReadEnqueue);
+                let ahead = self.serving.enqueue_wave_reads_behind(
+                    self.plan,
+                    self.report_frame,
+                    self.completion_rows,
+                    self.want_feedback,
+                );
+                // Overlap one bounded host-tier KV restore slice (CPU copy_and_hash +
+                // async PCIe H2D DMA on `HostTransfer::write_stream`) behind the
+                // running decode graph. Fenced unconditionally right after the sync
+                // below so staging is always idle before returning.
+                let host_return_shadow = self.serving.enqueue_host_return_shadow(
+                    u64::try_from(self.trace_step.saturating_add(1)).unwrap_or(0),
+                );
+                (handoff, successor, ahead, host_return_shadow)
+            }
+
+            fn sync_and_settle(
+                &mut self,
+                upload: Self::StagedUpload,
+                ahead_ok: bool,
+                host_return_shadow: bool,
+            ) -> Result<()> {
+                self.serving.acct(RoundSpan::Sync);
+                // The shape names the round the stall dump reports: the tokens each
+                // staged (submitted) lane advances, and the frame this launch writes
+                // with its first staged row.
+                const INLINE_LANES: usize = 512;
+                let mut widths_stack = [0i64; INLINE_LANES];
+                let widths_heap: Vec<i64>;
+                let wave_widths: &[i64] = if self.plan.submitted.len() <= INLINE_LANES {
+                    for (dst, &index) in widths_stack.iter_mut().zip(&self.plan.submitted) {
+                        *dst = i64::try_from(
+                            self.plan.lengths.get(index).copied().flatten().unwrap_or(1),
+                        )
+                        .unwrap_or(i64::MAX);
+                    }
+                    &widths_stack[..self.plan.submitted.len()]
+                } else {
+                    widths_heap = self
+                        .plan
+                        .submitted
+                        .iter()
+                        .map(|&index| {
+                            i64::try_from(
+                                self.plan.lengths.get(index).copied().flatten().unwrap_or(1),
+                            )
+                            .unwrap_or(i64::MAX)
+                        })
+                        .collect();
+                    &widths_heap
+                };
+                let wave_record = self
+                    .plan
+                    .submitted
+                    .first()
+                    .and_then(|&index| self.group.get(index))
+                    .map(|lane| (self.report_frame, lane.slot));
+                // When `enqueue_wave_reads_behind` succeeded on a distinct readback
+                // stream with copies in flight (and `EMBER_CAPTURE` is not armed, since
+                // `CaptureSink::after_sync` requires the serving stream), waiting on
+                // `readback_stream` alone proves both the serving-stream launch (via
+                // `cuStreamWaitEvent(readback, launched)`) and all D2H readbacks in one
+                // `cuStreamSynchronize` + one watchdog arm/disarm instead of two.
+                let single_stream = ahead_ok
+                    && self.serving.readback_stream != self.serving.stream
+                    && self.serving.s.capture.is_none();
+                let t_sync = crate::serve::host_trace::armed().then(std::time::Instant::now);
+                let waited = self.serving.wave_ahead.wait_behind(
+                    single_stream,
+                    || {
+                        self.serving.sync_stream_watched(
+                            "mtp spec wave",
+                            super::stall::RoundShape::spec(wave_widths, wave_record),
+                        )
                     },
-                    self.readback_stream,
-                    super::stall::RoundShape::spec(wave_widths, wave_record),
-                )
-            },
-        );
-        self.acct_cut(RoundSpan::EngramFinish);
-        self.wave_ahead.passed(waited.is_ok());
-        self.spec_boundary_waits.serving_syncs =
-            self.spec_boundary_waits.serving_syncs.saturating_add(1);
-        // The graph's last write retires at the sync's return: the readbacks,
-        // the commit and every later boundary cost sit inside the next
-        // round's `idle_us` (and C=1 queued transitions read `spec_ready_at`).
-        self.spec_ready_at = if observe_timing || lanes.len() == 1 {
-            Some(std::time::Instant::now())
-        } else {
-            None
-        };
-        if waited.is_err() {
-            self.wave_resident.invalidate();
+                    || {
+                        self.serving.sync_stream_watched_on(
+                            if single_stream {
+                                "mtp spec wave"
+                            } else {
+                                "mtp spec wave readback"
+                            },
+                            self.serving.readback_stream,
+                            super::stall::RoundShape::spec(wave_widths, wave_record),
+                        )
+                    },
+                );
+                if let Some(t) = t_sync {
+                    crate::serve::host_trace::note_sync(
+                        u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX),
+                    );
+                }
+                self.serving.acct_cut(RoundSpan::EngramFinish);
+                self.serving.wave_ahead.passed(waited.is_ok());
+                self.serving.spec_boundary_waits.serving_syncs = self
+                    .serving
+                    .spec_boundary_waits
+                    .serving_syncs
+                    .saturating_add(1);
+                // The graph's last write retires at the sync's return: the readbacks,
+                // the commit and every later boundary cost sit inside the next
+                // round's `idle_us` (and C=1 queued transitions read `spec_ready_at`).
+                self.serving.spec_ready_at = if self.observe_timing || self.lanes.len() == 1 {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
+                if waited.is_err() {
+                    self.serving.wave_resident.invalidate();
+                    self.serving.wave_ahead.leak_if_inflight();
+                    settle_staged_wave_upload(upload, false);
+                } else {
+                    settle_staged_wave_upload(upload, true);
+                    self.serving.wave_upload.synced();
+                    self.serving.wave_resident.commit_synced();
+                }
+                if host_return_shadow {
+                    self.serving.finish_host_return_shadow();
+                }
+                self.serving.finish_engram_after(waited)?;
+                Ok(())
+            }
         }
-        self.finish_engram_after(waited)?;
-        // The sync proved the staging copies consumed; the zero fallbacks
-        // (and the frame) may retire now, and the pinned arena may be reset
-        // by the next round.
-        drop(staged_zeros);
-        self.wave_upload.synced();
-        self.wave_resident.commit_synced();
-        ahead?;
-        handoff?;
-        successor?;
-        let sync_us = t_launch.map_or(0u64, |t| {
+
+        let mut ops = LiveFusedSpecWaveOps {
+            serving: self,
+            plan,
+            lanes,
+            group,
+            staged: Some(staged),
+            packed,
+            packed_epoch,
+            report_frame: report.frame,
+            completion_rows,
+            seq,
+            trace_step,
+            prepare_next,
+            want_feedback,
+            engram_tokens,
+            builds_before,
+            timed,
+            observe_timing,
+            t_round,
+            t_launch: None,
+            build_us: 0,
+            stage_us: 0,
+            launch_us: 0,
+            gate_ns: 0,
+            events_ok: false,
+        };
+        let launch_events = run_fused_spec_wave(&mut ops)?;
+        let build_us = ops.build_us;
+        let stage_us = ops.stage_us;
+        let launch_us = ops.launch_us;
+        let gate_ns = ops.gate_ns;
+        let events_ok = ops.events_ok;
+        let sync_us = ops.t_launch.map_or(0u64, |t| {
             u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
         });
         self.acct(RoundSpan::WakeProbe);
@@ -286,6 +523,8 @@ impl Serving {
                 gate_ns,
                 events_ok,
                 self.round_lanes.max(1),
+                // This stage runs the fused wave only; a split round closes
+                // its own timeline in `split_stage`.
                 Shape::spec(graph.batch, graph.width, graph.packed),
             );
         }
@@ -308,43 +547,8 @@ impl Serving {
         let t_read = observe_timing.then(std::time::Instant::now);
         self.spec_boundary_waits.readbacks = self.spec_boundary_waits.readbacks.saturating_add(1);
         let frame = report.frame;
-        let mut slots_stack = [0i64; INLINE_LANES];
-        let slots_heap: Vec<i64>;
-        let slots: &[i64] = if group.len() <= INLINE_LANES {
-            for (dst, lane) in slots_stack.iter_mut().zip(group.iter()) {
-                *dst = lane.slot;
-            }
-            &slots_stack[..group.len()]
-        } else {
-            slots_heap = group.iter().map(|lane| lane.slot).collect();
-            &slots_heap
-        };
-        let copy = |table_buf: &mut Vec<u8>, pending_buf: &mut Vec<i64>| -> Result<_> {
-            let ahead = self.wave_ahead.table();
-            let (layout, _live) =
-                crate::session::read_completion_frame_into(&self.s, frame, ahead, table_buf)?;
-            let (page, ahead) = (&mut self.pending_page, self.wave_ahead.pending());
-            crate::session::read_pending_words_into(&self.s, page, slots, ahead, pending_buf)?;
-            Ok((layout, frame))
-        };
-        let mut rows_stack = [0usize; INLINE_LANES];
-        let rows_heap: Vec<usize>;
-        let rows: &[usize] = if group.len() <= INLINE_LANES {
-            for (dst, lane) in rows_stack.iter_mut().zip(group.iter()) {
-                *dst = usize::try_from(lane.slot).unwrap_or(usize::MAX);
-            }
-            &rows_stack[..group.len()]
-        } else {
-            rows_heap = group
-                .iter()
-                .map(|lane| usize::try_from(lane.slot).unwrap_or(usize::MAX))
-                .collect();
-            &rows_heap
-        };
-        let (layout, frame) = read_spec_wave_into(frame, plan, lanes, rows, table, pending, copy)?;
-        for word in pending.iter_mut() {
-            *word = crate::session::landed_or_unsampled(*word);
-        }
+        let (layout, frame) =
+            self.read_staged_spec_wave(frame, completion_rows, plan, lanes, slots, table, pending)?;
         self.spec_boundary_waits.readbacks = self.spec_boundary_waits.readbacks.saturating_add(1);
         self.spec_stage_us = stage_us;
         self.spec_sync_us = sync_us;
@@ -362,7 +566,7 @@ impl Serving {
     /// `[ batch ] spec round ... plan_us ... apply_us` site). It used to price
     /// the round table without feeding acceptance, which left the width
     /// controller in `CostCalibration` on exactly the cell the controller was
-    /// written for. The shared commit helper
+    /// written for (#675 GPU, ember#603 c31281). The shared commit helper
     /// ([`crate::mtp_serve::RoundCosts::observe_committed`]) owns the one-lane
     /// steady gate, so this path cannot drift from the per-request loop.
     ///
@@ -370,7 +574,7 @@ impl Serving {
     /// ([`Serving::measured_round_costs`]), never in the installed world table:
     /// the next step report carries it and the plan installs it on every rank.
     /// A launch decision that read this table directly would be rank-local
-    /// (only rank 0 observes at all), which is the identity mismatch.
+    /// (only rank 0 observes at all), which is the #739 identity mismatch.
     pub(crate) fn record_serial_spec_round(
         &mut self,
         graph: &str,
@@ -556,53 +760,208 @@ impl Serving {
     }
 }
 
-/// `EMBER_READ_ENQUEUE_SPIN` (`1`/`on`/`true`, off by default): before the
-/// first read-ahead D2H, poll the round's end event on this thread instead of
-/// letting the driver block the submission behind the graph (a small
-/// PCIe op after a host sleep pays the wake). Read once per process.
-fn read_enqueue_spin() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        switch_on(std::env::var("EMBER_READ_ENQUEUE_SPIN").ok().as_deref())
-    });
-    *ON
-}
-
-/// `1`, `on` or `true` (any case, trimmed) turns a switch on; anything else,
-/// or no value, leaves it off.
-fn switch_on(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true"
-        )
-    })
-}
-
-/// Spin until `end` retires, a shutdown is requested, a query fails, or the
-/// serving stream bound passes. Every outcome falls through to the ordinary
-/// enqueue and its watched sync, which own the error and stall reporting.
-fn spin_until_retired(end: &DenseEvent) {
-    let deadline = std::time::Instant::now() + super::stall::SERVING_STREAM_BOUND;
-    while matches!(end.query(), Ok(false))
-        && !crate::serve::shutdown::requested()
-        && std::time::Instant::now() < deadline
-    {
-        std::hint::spin_loop();
-    }
-}
-
 #[cfg(test)]
-mod read_enqueue_spin_tests {
-    use super::switch_on;
+mod spec_stage_tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
 
     #[test]
-    fn the_read_enqueue_spin_is_on_only_when_asked() {
-        for on in ["1", "on", "true", " TRUE ", "On"] {
-            assert!(switch_on(Some(on)), "{on:?}");
+    fn fused_spec_wave_error_exits_drain_or_retain_direct_frame_sources_without_zeros() {
+        struct DropTrackedFrame {
+            drops: Arc<AtomicUsize>,
+            events: Arc<Mutex<Vec<String>>>,
         }
-        for off in ["", "0", "off", "false", "yes", "2"] {
-            assert!(!switch_on(Some(off)), "{off:?}");
+
+        impl Drop for DropTrackedFrame {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+                self.events.lock().unwrap().push("frame_drop".into());
+            }
         }
-        assert!(!switch_on(None));
+
+        struct FrameOwnershipFusedOps {
+            frame: Option<DropTrackedFrame>,
+            events: Arc<Mutex<Vec<String>>>,
+            fail_enqueue: bool,
+            fail_build: bool,
+            fail_launch: bool,
+            fail_sync: bool,
+            drain_ok: bool,
+            shutdown: bool,
+        }
+
+        impl FusedSpecWaveOps for FrameOwnershipFusedOps {
+            type StagedUpload = StagedWaveUpload<DropTrackedFrame>;
+            type EngramTicket = ();
+            type LaunchEvents = ();
+
+            fn enqueue_wave_frame(&mut self) -> Result<Self::StagedUpload> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push("enqueue_direct_frame".into());
+                let frame = self.frame.take().expect("frame present");
+                if self.fail_enqueue {
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push("invalidate_resident".into());
+                    let events = Arc::clone(&self.events);
+                    let drain_ok = self.drain_ok;
+                    let _ = drain_or_leak_staged_wave_upload(
+                        StagedWaveUpload::armed(frame, Vec::new()),
+                        self.shutdown,
+                        || {
+                            events.lock().unwrap().push("enqueue_drain_sync".into());
+                            drain_ok
+                        },
+                    );
+                    anyhow::bail!("injected mid-enqueue direct copy failure");
+                }
+                // Empty `zeros`: models pageable direct-copy `Some(data)` writes
+                // reading from `Frame` storage with no zero/coalesced buffers.
+                Ok(StagedWaveUpload::armed(frame, Vec::new()))
+            }
+
+            fn ensure_built(&mut self) -> Result<u64> {
+                self.events.lock().unwrap().push("ensure_built".into());
+                if self.fail_build {
+                    anyhow::bail!("injected fused build failure");
+                }
+                Ok(1)
+            }
+
+            fn invalidate_resident(&mut self) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push("invalidate_resident".into());
+            }
+
+            fn drain_or_leak_staged_upload(&mut self, upload: Self::StagedUpload) {
+                let events = Arc::clone(&self.events);
+                let drain_ok = self.drain_ok;
+                let _ = drain_or_leak_staged_wave_upload(upload, self.shutdown, || {
+                    events.lock().unwrap().push("drain_sync".into());
+                    drain_ok
+                });
+            }
+
+            fn arm_and_launch(
+                &mut self,
+                _exec: u64,
+            ) -> (Option<Self::LaunchEvents>, Result<Self::EngramTicket>) {
+                self.events.lock().unwrap().push("launch".into());
+                if self.fail_launch {
+                    return (None, Err(anyhow::anyhow!("injected fused launch failure")));
+                }
+                (Some(()), Ok(()))
+            }
+
+            fn post_launch_overlap_and_reads(
+                &mut self,
+            ) -> (Result<()>, Result<()>, Result<()>, bool) {
+                (Ok(()), Ok(()), Ok(()), false)
+            }
+
+            fn sync_and_settle(
+                &mut self,
+                upload: Self::StagedUpload,
+                _ahead_ok: bool,
+                _host_return_shadow: bool,
+            ) -> Result<()> {
+                self.events.lock().unwrap().push("wave_sync".into());
+                let ok = !self.fail_sync;
+                settle_staged_wave_upload(upload, ok);
+                if !ok {
+                    self.events.lock().unwrap().push("leak_wave_ahead".into());
+                    anyhow::bail!("injected fused sync failure");
+                }
+                Ok(())
+            }
+        }
+
+        let run = |fail_enqueue, fail_build, fail_launch, fail_sync, drain_ok, shutdown| {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let mut ops = FrameOwnershipFusedOps {
+                frame: Some(DropTrackedFrame {
+                    drops: Arc::clone(&drops),
+                    events: Arc::clone(&events),
+                }),
+                events: Arc::clone(&events),
+                fail_enqueue,
+                fail_build,
+                fail_launch,
+                fail_sync,
+                drain_ok,
+                shutdown,
+            };
+            let res = run_fused_spec_wave(&mut ops);
+            let log = events.lock().unwrap().clone();
+            (res.is_ok(), drops.load(Ordering::SeqCst), log)
+        };
+
+        // 1. Mid-enqueue error with empty `zeros`: stream sync MUST precede drop
+        //    when drain succeeds, and Frame MUST remain retained on failed/skipped drain.
+        let (ok, drops, log) = run(true, false, false, false, true, false);
+        assert!(!ok);
+        assert_eq!(drops, 1);
+        assert!(
+            log.iter().position(|e| e == "enqueue_drain_sync").unwrap()
+                < log.iter().position(|e| e == "frame_drop").unwrap(),
+            "frame dropped before mid-enqueue drain: {log:?}"
+        );
+        for (drain_ok, shutdown) in [(false, false), (true, true)] {
+            let (ok, drops, log) = run(true, false, false, false, drain_ok, shutdown);
+            assert!(!ok);
+            assert_eq!(
+                drops, 0,
+                "frame must stay retained on unproven mid-enqueue drain: {log:?}"
+            );
+        }
+
+        // 2. Build and launch failures (e.g. DP-EP LaunchGate abort): stream sync
+        //    MUST precede drop on healthy drain; unproven drain or shutdown retains Frame.
+        for (fb, fl) in [(true, false), (false, true)] {
+            let (ok, drops, log) = run(false, fb, fl, false, true, false);
+            assert!(!ok);
+            assert_eq!(drops, 1);
+            assert!(
+                log.iter().position(|e| e == "drain_sync").unwrap()
+                    < log.iter().position(|e| e == "frame_drop").unwrap(),
+                "frame dropped before error drain: {log:?}"
+            );
+            for (drain_ok, shutdown) in [(false, false), (true, true)] {
+                let (ok, drops, log) = run(false, fb, fl, false, drain_ok, shutdown);
+                assert!(!ok);
+                assert_eq!(
+                    drops, 0,
+                    "frame must stay retained on unproven build/launch drain: {log:?}"
+                );
+            }
+        }
+
+        // 3. Failed final sync retains direct `Frame` payload (and leaks read-ahead).
+        let (ok, drops, log) = run(false, false, false, true, true, false);
+        assert!(!ok);
+        assert_eq!(
+            drops, 0,
+            "frame must stay retained on failed wave sync: {log:?}"
+        );
+        assert!(log.iter().any(|e| e == "leak_wave_ahead"));
+
+        // 4. Normal success drops `Frame` strictly after `wave_sync`.
+        let (ok, drops, log) = run(false, false, false, false, true, false);
+        assert!(ok);
+        assert_eq!(drops, 1);
+        assert!(
+            log.iter().position(|e| e == "wave_sync").unwrap()
+                < log.iter().position(|e| e == "frame_drop").unwrap(),
+            "frame dropped before wave sync: {log:?}"
+        );
     }
 }

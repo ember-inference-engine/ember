@@ -1,3 +1,4 @@
+//! The `session_cache` serve tests; moved out of `serve.rs` unchanged (wave 3).
 use super::*;
 #[rustfmt::skip]
 mod cut_prefill;
@@ -71,7 +72,7 @@ pub(crate) fn refused_snapshot_world(session_cache: bool) {
                 let mut lane = test_live(conn);
                 lane.slot = LANE;
                 lane.state_slot = 1;
-                lane.ids = ids.clone();
+                lane.ids = ids.clone().into();
                 // A hit that reused its own row: the refused split snapshot
                 // moved the only checkpoint it could advertise. The entry
                 // must stay pinned while the lane decodes and be dropped
@@ -86,6 +87,7 @@ pub(crate) fn refused_snapshot_world(session_cache: bool) {
                 });
                 let mut state = PrefillState {
                     frame: ember_core::Frame::default(),
+                    local_launches: Default::default(),
                     reports: vec![
                         transfer_report("init1", SEQUENCE, None),
                         transfer_report("snapshot1", SEQUENCE, Some(BOUNDARY)),
@@ -97,6 +99,8 @@ pub(crate) fn refused_snapshot_world(session_cache: bool) {
                     prearmed: None,
                     whole_ladder: true,
                     staging: Default::default(),
+                    page_table_window_len: 0,
+                    virtual_transfers: Default::default(),
                 };
                 // Only rank 2 reads a row that does not hold the staged
                 // endpoint; every peer's row is this request's.
@@ -410,7 +414,7 @@ pub(crate) fn pooled_hit_serving(page: usize, rows: i64) -> Serving {
 
 /// A pooled hit fixture on a continuation-mode boot: entries keyed under
 /// `#continuation` and restores that demand a row the speculative arm
-/// staged.
+/// staged (`PrefixBoot::mode`, `prefix_eligible`, docs/442 §4.3).
 pub(crate) fn continuation_hit_serving(page: usize, rows: i64) -> Serving {
     let mut serving = pooled_hit_serving(page, rows);
     serving.mtp = true;

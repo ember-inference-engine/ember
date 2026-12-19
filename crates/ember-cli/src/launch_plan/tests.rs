@@ -98,7 +98,7 @@ fn soak_terminal(plan: &StepPlan) -> Vec<(i64, &'static str)> {
             lane.prefetch = rank != 3;
             let mut report = report(9, &[(0, lane)]);
             report.prefetch_allowed = rank != 3;
-            report.prefetch_graph = Some("decode1".to_string());
+            report.prefetch_graph = Some(Arc::from("decode1"));
             reports.push(report);
         }
         let plan = plan_step(&reports);
@@ -108,7 +108,7 @@ fn soak_terminal(plan: &StepPlan) -> Vec<(i64, &'static str)> {
         reports[3].prefetch_allowed = true;
         let plan = plan_step(&reports);
         let prefetch = plan.prefetch.as_ref().expect("a planned successor");
-        assert_eq!(prefetch.graph, "decode1");
+        assert_eq!(&*prefetch.graph, "decode1");
         assert_eq!(prefetch.slots, vec![0]);
     }
 
@@ -203,9 +203,10 @@ fn soak_terminal(plan: &StepPlan) -> Vec<(i64, &'static str)> {
             let mut report = report(3, &[lane(0, 0), lane(1, 0)]);
             report.backing_pages = Some(if rank == 1 { 94_045 } else { 94_063 });
             report.cover = vec![CoverGroup {
-                slots: vec![0, 1],
+                slots: vec![0, 1].into(),
                 width: 2,
-            }];
+            }]
+            .into();
             reports.push(report);
         }
         let plan = plan_step(&reports);
@@ -263,6 +264,11 @@ fn soak_terminal(plan: &StepPlan) -> Vec<(i64, &'static str)> {
         assert_eq!(admission.restore(only), Some(Some(163_968)));
     }
 
+    /// The rebase question (#391): the cover's choice of launch shape — one
+    /// padded width or an exact decomposition — is a launch decision, so the
+    /// leader's list travels in the plan and every rank stages *those* rows and
+    /// widths. A padded group keeps `width > rows`, which `groups()` cannot
+    /// express; `cover_launches` is the accessor the decode path reads.
     #[test]
     fn the_plan_carries_the_leaders_padded_cover_and_every_rank_stages_it() {
         let slots: Vec<i64> = (0..5).collect();
@@ -274,20 +280,22 @@ fn soak_terminal(plan: &StepPlan) -> Vec<(i64, &'static str)> {
             // followers' tables would have preferred the exact decomposition.
             report.cover = if rank == 0 {
                 vec![CoverGroup {
-                    slots: slots.clone(),
+                    slots: slots.clone().into(),
                     width: 16,
                 }]
+                .into()
             } else {
                 vec![
                     CoverGroup {
-                        slots: vec![0, 1, 2, 3],
+                        slots: vec![0, 1, 2, 3].into(),
                         width: 4,
                     },
                     CoverGroup {
-                        slots: vec![4],
+                        slots: vec![4].into(),
                         width: 1,
                     },
                 ]
+                .into()
             };
             reports.push(report);
         }
@@ -295,7 +303,7 @@ fn soak_terminal(plan: &StepPlan) -> Vec<(i64, &'static str)> {
         assert_eq!(
             plan.cover,
             vec![CoverGroup {
-                slots: slots.clone(),
+                slots: slots.clone().into(),
                 width: 16,
             }],
             "the leader's cover is the plan's"
@@ -328,14 +336,15 @@ fn soak_terminal(plan: &StepPlan) -> Vec<(i64, &'static str)> {
         let mut report = report(6, &[lane(0, 0), lane(1, 0), lane(2, 0)]);
         report.cover = vec![
             CoverGroup {
-                slots: vec![0, 1],
+                slots: vec![0, 1].into(),
                 width: 2,
             },
             CoverGroup {
-                slots: vec![2],
+                slots: vec![2].into(),
                 width: 1,
             },
-        ];
+        ]
+        .into();
         let plan = plan_step(&[report.clone(), report.clone(), report.clone(), report]);
         assert_eq!(
             plan.cover_launches(&[0, 1, 2]),
@@ -371,12 +380,12 @@ fn soak_terminal(plan: &StepPlan) -> Vec<(i64, &'static str)> {
     fn an_inconsistent_leader_cover_is_a_typed_plan_failure() {
         let build = |cover: Vec<CoverGroup>, lanes: &[(i64, LaneReport)]| {
             let mut report = report(9, lanes);
-            report.cover = cover;
+            report.cover = cover.into();
             plan_step(&[report.clone(), report.clone(), report.clone(), report])
         };
         let plan = build(
             vec![CoverGroup {
-                slots: vec![0, 9],
+                slots: vec![0, 9].into(),
                 width: 16,
             }],
             &[lane(0, 0), lane(1, 0)],
@@ -390,7 +399,7 @@ fn soak_terminal(plan: &StepPlan) -> Vec<(i64, &'static str)> {
 
         let plan = build(
             vec![CoverGroup {
-                slots: vec![0, 0],
+                slots: vec![0, 0].into(),
                 width: 2,
             }],
             &[lane(0, 0), lane(1, 0)],
@@ -402,7 +411,7 @@ fn soak_terminal(plan: &StepPlan) -> Vec<(i64, &'static str)> {
 
         let plan = build(
             vec![CoverGroup {
-                slots: vec![0, 1],
+                slots: vec![0, 1].into(),
                 width: 1,
             }],
             &[lane(0, 0), lane(1, 0)],
@@ -431,9 +440,10 @@ fn soak_terminal(plan: &StepPlan) -> Vec<(i64, &'static str)> {
             }
             let mut report = report(5, &lanes);
             report.cover = vec![CoverGroup {
-                slots: vec![0, 1, 2],
+                slots: vec![0, 1, 2].into(),
                 width: 4,
-            }];
+            }]
+            .into();
             reports.push(report);
         }
         let plan = plan_step(&reports);
@@ -441,7 +451,7 @@ fn soak_terminal(plan: &StepPlan) -> Vec<(i64, &'static str)> {
         assert_eq!(
             plan.cover,
             vec![CoverGroup {
-                slots: vec![0, 1],
+                slots: vec![0, 1].into(),
                 width: 4,
             }],
             "the retired row leaves the group; the group keeps the lead's width"
@@ -494,11 +504,11 @@ fn soak_terminal(plan: &StepPlan) -> Vec<(i64, &'static str)> {
         for rank in 0..DEGREE {
             let mut report = report(2, &[lane(0, 0)]);
             report.acceptance = Some(AcceptanceEstimate::observed(4, 3));
-            report.costs = Some(if rank == 2 {
+            report.costs = Some(Arc::new(if rank == 2 {
                 DenseFallbackPolicy::seeded(1, 9_000, 2, 5_000)
             } else {
                 seeded.clone()
-            });
+            }));
             reports.push(report);
         }
         let mut leader_rounds = crate::mtp_serve::RoundCosts::new();
@@ -515,11 +525,11 @@ fn soak_terminal(plan: &StepPlan) -> Vec<(i64, &'static str)> {
             3,
             crate::mtp_serve::RoundKind::Steady,
         );
-        reports[0].round_costs = Some(leader_rounds.clone());
-        reports[1].round_costs = Some(follower_rounds);
+        reports[0].round_costs = Some(Arc::new(leader_rounds.clone()));
+        reports[1].round_costs = Some(Arc::new(follower_rounds));
         let plan = plan_step(&reports);
-        assert_eq!(plan.costs, Some(seeded));
-        assert_eq!(plan.round_costs.as_ref(), Some(&leader_rounds));
+        assert_eq!(plan.costs.as_deref(), Some(&seeded));
+        assert_eq!(plan.round_costs.as_deref(), Some(&leader_rounds));
         let arm = plan.costs.unwrap().arm(1, Some(1.0)).0;
         assert_eq!(arm, SpecArm::Speculative);
     }
@@ -599,9 +609,10 @@ fn a_client_cut_publishes_only_the_endpoint_every_rank_reports() {
             let mut report = report(3, &[(0, LaneReport::live(0, 0)), (1, short)]);
             if rank == 0 {
                 report.cover = vec![CoverGroup {
-                    slots: vec![0, 1],
+                    slots: vec![0, 1].into(),
                     width: 2,
-                }];
+                }]
+                .into();
             }
             reports.push(report);
         }
@@ -693,9 +704,10 @@ fn a_client_cut_publishes_only_the_endpoint_every_rank_reports() {
                         lane.prefetch = false;
                     }
                     report.cover = vec![CoverGroup {
-                        slots: vec![0, 1],
+                        slots: vec![0, 1].into(),
                         width: 2,
-                    }];
+                    }]
+                    .into();
                     divergence(rank, step, &mut report);
                     let plan = board.report(rank, step, report).expect("a plan");
                     for launch in plan.launches(decode1) {
@@ -727,6 +739,10 @@ fn a_client_cut_publishes_only_the_endpoint_every_rank_reports() {
         (sequences, gate)
     }
 
+    /// Requirement 2 for the maintenance bullet: a rank given a divergent
+    /// local snapshot state still executes exactly the same launches as its
+    /// peers, the request's other lanes finish, and #395's identity check never
+    /// fires.
     #[test]
     fn divergent_local_states_execute_one_planned_wave_and_finish() {
         let (sequences, gate) = run_wave(
@@ -767,10 +783,10 @@ fn a_client_cut_publishes_only_the_endpoint_every_rank_reports() {
             |rank, _step, report| {
                 if rank == 0 {
                     report.backing_pages = Some(94_045);
-                    report.costs = Some(DenseFallbackPolicy::seeded(1, 9_000, 2, 5_000));
+                    report.costs = Some(Arc::new(DenseFallbackPolicy::seeded(1, 9_000, 2, 5_000)));
                 } else {
                     report.backing_pages = Some(94_063);
-                    report.costs = Some(DenseFallbackPolicy::seeded(1, 6_000, 2, 7_000));
+                    report.costs = Some(Arc::new(DenseFallbackPolicy::seeded(1, 6_000, 2, 7_000)));
                 }
             },
             4,
@@ -1078,7 +1094,8 @@ fn a_client_cut_publishes_only_the_endpoint_every_rank_reports() {
                             step_report.cover = vec![CoverGroup {
                                 slots: (0..lane_count).collect(),
                                 width: lanes,
-                            }];
+                            }]
+                            .into();
                         }
                         // Short work and rank skew determine arrival order;
                         // the long prefill, when present, always arrives last.
@@ -1168,7 +1185,7 @@ fn a_client_cut_publishes_only_the_endpoint_every_rank_reports() {
                         );
                         seen.push((
                             round,
-                            plan.lanes.clone(),
+                            plan.lanes.to_vec(),
                             plan.prefixes.clone(),
                             terminal,
                             launches,
@@ -1328,14 +1345,14 @@ fn a_client_cut_publishes_only_the_endpoint_every_rank_reports() {
             let mut lane = LaneReport::live(0, 0);
             lane.prefetch = rank % 2 == 0;
             let mut report = report(11, &[(0, lane)]);
-            report.prefetch_graph = Some("decode1".to_string());
+            report.prefetch_graph = Some(Arc::from("decode1"));
             report.backing_pages = Some(1000 + rank as u64);
-            report.costs = Some(DenseFallbackPolicy::seeded(
+            report.costs = Some(Arc::new(DenseFallbackPolicy::seeded(
                 1,
                 6_000 + rank as u64,
                 2,
                 7_000,
-            ));
+            )));
             reports.push(report);
         }
         let forward = plan_step(&reports);
@@ -1364,9 +1381,10 @@ fn a_client_cut_publishes_only_the_endpoint_every_rank_reports() {
             joining.prefetch = false;
             let mut report = report(2, &[(0, decode), (2, joining)]);
             report.cover = vec![CoverGroup {
-                slots: vec![0],
+                slots: vec![0].into(),
                 width: 1,
-            }];
+            }]
+            .into();
             reports.push(report);
         }
         let plan = plan_step(&reports);
@@ -1410,11 +1428,12 @@ fn a_client_cut_publishes_only_the_endpoint_every_rank_reports() {
         let plan = StepPlan {
             generation: 1,
             step: 2,
-            lanes: vec![0, 3],
+            lanes: vec![0, 3].into(),
             cover: vec![CoverGroup {
-                slots: vec![0, 3],
+                slots: vec![0, 3].into(),
                 width: 4,
-            }],
+            }]
+            .into(),
             ..StepPlan::default()
         };
         assert!(plan.launches_lane(0));
@@ -1473,9 +1492,10 @@ fn prefilling(
             .map(|_| {
                 let mut report = report(step, &[lane(0, 0)]);
                 report.cover = vec![CoverGroup {
-                    slots: vec![0],
+                    slots: vec![0].into(),
                     width: 1,
-                }];
+                }]
+                .into();
                 prefilling(report, entries)
             })
             .collect()
@@ -1500,7 +1520,8 @@ fn prefilling(
                 report.cover = vec![CoverGroup {
                     slots: (0..join).collect(),
                     width: rows,
-                }];
+                }]
+                .into();
                 prefilling(report, &[(join, window.1, 0, 9_000, Some(window))])
             })
             .collect()
@@ -1512,7 +1533,7 @@ mod prefill_work;
 #[test]
 fn slot_set_and_slots_set_eq_sorted_handle_unsorted_duplicates_and_overflow() {
     let mut set = SlotSet::default();
-    for slot in [-5i64, 0, 1, 63, 127, 128, 512] {
+    for slot in [-5i64, 0, 1, 63, 127, 128, 255, 256, 511, 512] {
         assert!(set.insert(slot), "first insert of {slot}");
         assert!(!set.insert(slot), "duplicate insert of {slot}");
         assert!(set.contains(slot), "contains {slot}");
@@ -1520,30 +1541,34 @@ fn slot_set_and_slots_set_eq_sorted_handle_unsorted_duplicates_and_overflow() {
     assert!(!set.contains(-1));
     assert!(!set.contains(64));
     assert!(!set.contains(129));
+    assert!(!set.contains(510));
+    assert!(!set.contains(513));
 
-    // Ascending, reversed, duplicate, missing, extra, and > 128 lanes.
-    let expected: Vec<i64> = vec![0, 2, 5, 130];
-    assert!(slots_set_eq_sorted([0, 2, 5, 130].into_iter(), &expected));
-    assert!(slots_set_eq_sorted([130, 5, 0, 2].into_iter(), &expected));
+    // Ascending, reversed, duplicate, missing, extra, and 128..520 lanes.
+    let expected: Vec<i64> = vec![0, 2, 5, 130, 511];
+    assert!(slots_set_eq_sorted([0, 2, 5, 130, 511].into_iter(), &expected));
+    assert!(slots_set_eq_sorted([511, 130, 5, 0, 2].into_iter(), &expected));
     assert!(slots_set_eq_sorted(
-        [0, 2, 2, 5, 130].into_iter(),
+        [0, 2, 2, 5, 130, 511].into_iter(),
         &expected
     ));
-    assert!(!slots_set_eq_sorted([0, 2, 5].into_iter(), &expected));
+    assert!(!slots_set_eq_sorted([0, 2, 5, 130].into_iter(), &expected));
     assert!(!slots_set_eq_sorted(
-        [0, 2, 5, 130, 131].into_iter(),
+        [0, 2, 5, 130, 131, 511].into_iter(),
         &expected
     ));
     assert!(slots_set_eq_sorted(std::iter::empty(), &[]));
     assert!(!slots_set_eq_sorted([0].into_iter(), &[]));
 
-    let large: Vec<i64> = (0..140).collect();
-    let mut large_rev = large.clone();
-    large_rev.reverse();
-    assert!(slots_set_eq_sorted(large.iter().copied(), &large));
-    assert!(slots_set_eq_sorted(large_rev.iter().copied(), &large));
-    large_rev.pop();
-    assert!(!slots_set_eq_sorted(large_rev.iter().copied(), &large));
+    for width in [140i64, 512, 520] {
+        let large: Vec<i64> = (0..width).collect();
+        let mut large_rev = large.clone();
+        large_rev.reverse();
+        assert!(slots_set_eq_sorted(large.iter().copied(), &large));
+        assert!(slots_set_eq_sorted(large_rev.iter().copied(), &large));
+        large_rev.pop();
+        assert!(!slots_set_eq_sorted(large_rev.iter().copied(), &large));
+    }
 }
 
 #[test]
@@ -1551,14 +1576,15 @@ fn cover_launches_handles_strict_unsorted_out_of_order_and_overflow_slots() {
     let mut plan = StepPlan {
         cover: vec![
             CoverGroup {
-                slots: vec![0, 128],
+                slots: vec![0, 128].into(),
                 width: 4,
             },
             CoverGroup {
-                slots: vec![129],
+                slots: vec![129].into(),
                 width: 1,
             },
-        ],
+        ]
+        .into(),
         ..StepPlan::default()
     };
     assert_eq!(
@@ -1591,9 +1617,10 @@ fn cover_launches_handles_strict_unsorted_out_of_order_and_overflow_slots() {
     );
     // Out-of-order cover with strictly sorted slots.
     plan.cover = vec![CoverGroup {
-        slots: vec![129, 0],
+        slots: vec![129, 0].into(),
         width: 2,
-    }];
+    }]
+    .into();
     assert_eq!(
         plan.cover_launches(&[0, 129]),
         Err(CoverFailure::OutOfOrder)
@@ -1615,7 +1642,7 @@ fn plan_step_lockstep_and_fallback_paths_agree_with_reference_rules() {
         ],
     );
     r0.prefetch_allowed = true;
-    r0.prefetch_graph = Some("decode8".to_string());
+    r0.prefetch_graph = Some(Arc::from("decode8"));
     for l in r0.lanes.values_mut() {
         l.prefetch = true;
         l.arm = Some(SpecArm::Dense);
@@ -1627,9 +1654,10 @@ fn plan_step_lockstep_and_fallback_paths_agree_with_reference_rules() {
     r0.lanes.get_mut(&3).unwrap().pool_exhausted = true;
     r0.lanes.get_mut(&4).unwrap().finished = true;
     r0.cover = vec![CoverGroup {
-        slots: vec![0, 1, 2, 3, 4],
+        slots: vec![0, 1, 2, 3, 4].into(),
         width: 8,
-    }];
+    }]
+    .into();
     r0.admission.hits.insert(LaneKey::new(7, 0), Some(128));
     r0.admission.hits.insert(LaneKey::new(7, 1), Some(64));
 
@@ -1655,14 +1683,14 @@ fn plan_step_lockstep_and_fallback_paths_agree_with_reference_rules() {
     assert_eq!(
         plan.prefetch,
         Some(PrefetchPlan {
-            graph: "decode8".to_string(),
-            slots: vec![0],
+            graph: Arc::from("decode8"),
+            slots: vec![0].into(),
         })
     );
     assert_eq!(
         plan.cover,
         vec![CoverGroup {
-            slots: vec![0, 1],
+            slots: vec![0, 1].into(),
             width: 8,
         }]
     );
@@ -1709,14 +1737,15 @@ fn slot_map_and_visit_cover_launches_match_btreemap_and_cover_launches() {
     let plan = StepPlan {
         cover: vec![
             CoverGroup {
-                slots: vec![0, 1, 2],
+                slots: vec![0, 1, 2].into(),
                 width: 4,
             },
             CoverGroup {
-                slots: vec![3, 4],
+                slots: vec![3, 4].into(),
                 width: 2,
             },
-        ],
+        ]
+        .into(),
         ..StepPlan::default()
     };
     for slots in [&[0i64, 2, 3, 4][..], &[0, 1, 2, 3, 4], &[4, 0]] {
@@ -1724,5 +1753,432 @@ fn slot_map_and_visit_cover_launches_match_btreemap_and_cover_launches() {
         let vis_res = plan.visit_cover_launches(slots, |launch| visited.push(launch));
         let vec_res = plan.cover_launches(slots);
         assert_eq!(vis_res.map(|()| visited), vec_res, "slots={slots:?}");
+    }
+}
+
+#[test]
+fn prefill_stall_budget_preserves_narrow_fleets_and_scales_above_sixty_four() {
+    // At decoding_rows + runnable_joiners <= 64, prefill_stall_us_for_fleet is
+    // identical to prefill_stall_us(decode_us).
+    for (decode_us, decoding_rows, joiners) in [
+        (17_650, 16, 4),
+        (24_100, 32, 32),
+        (48_200, 60, 4),
+        (120_000, 64, 0),
+    ] {
+        assert_eq!(
+            prefill_stall_us_for_fleet(decode_us, decoding_rows, joiners),
+            prefill_stall_us(decode_us),
+            "narrow fleet ({decoding_rows} + {joiners} <= 64) must remain unchanged"
+        );
+    }
+
+    // Above 64 active lanes, the stall budget scales with runnable joiners
+    // (128 ms/joiner) up to the 2,000 ms wide-fleet ceiling instead of clamping
+    // at the 64 ms floor.
+    assert_eq!(prefill_stall_us_for_fleet(120_000, 64, 1), 128_000);
+    assert_eq!(prefill_stall_us_for_fleet(192_800, 128, 4), 512_000);
+    assert_eq!(prefill_stall_us_for_fleet(385_600, 256, 8), 1_024_000);
+    assert_eq!(
+        prefill_stall_us_for_fleet(385_600, 500, 32),
+        PREFILL_WIDE_MAX_STALL_US
+    );
+    // Zero runnable joiners still falls back to the base budget.
+    assert_eq!(
+        prefill_stall_us_for_fleet(385_600, 256, 0),
+        prefill_stall_us(385_600)
+    );
+}
+
+#[test]
+fn plan_work_scales_wide_fleet_above_sixty_four_and_excludes_giants() {
+    let make_reports = |joiners: Vec<(i64, usize, usize, u64, Option<(usize, usize)>)>| {
+        (0..DEGREE)
+            .map(|_| {
+                let decode_lanes: Vec<(i64, LaneReport)> =
+                    (0..48i64).map(|slot| (slot, LaneReport::live(slot, 0))).collect();
+                let mut rep = report(1, &decode_lanes);
+                rep.cover = vec![
+                    CoverGroup {
+                        slots: (0..32).collect(),
+                        width: 32,
+                    },
+                    CoverGroup {
+                        slots: (32..48).collect(),
+                        width: 16,
+                    },
+                ]
+                .into();
+                prefilling(rep, &joiners)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // 48 decoding + 24 interactive cache-hit joiners = 72 > 64 lanes:
+    // the wide-fleet stall budget scales above the 64 ms base floor and
+    // admits multiple joiners into one boundary's work plan.
+    let interactive: Vec<_> = (48..72i64)
+        .map(|slot| (slot, 40_000, 39_000, 10_000, Some((39_000, 40_000))))
+        .collect();
+    let plan = plan_step(&make_reports(interactive));
+    let work = plan.work.expect("step work planned");
+    assert_eq!(work.budget.decode_rows, 48);
+    assert_eq!(work.budget.runnable_joiners, 24);
+    assert_eq!(
+        work.budget.stall_us, PREFILL_WIDE_MAX_STALL_US,
+        "24 interactive joiners on a 72-lane fleet hit the 2,000 ms wide ceiling"
+    );
+    assert!(
+        work.prefill.len() >= 16,
+        "wide stall budget must schedule many joiners in one boundary, got {}",
+        work.prefill.len()
+    );
+
+    // 48 decoding + 24 Giant cold joiners (`>= 256k` prompt, 0 prefix):
+    // giants are background work and must NOT trigger the wide-fleet stall
+    // budget, keeping stall_us at the base 150 ms - decode_us clamp.
+    let giants: Vec<_> = (48..72i64)
+        .map(|slot| (slot, GIANT_PROMPT_TOKENS, 0, 10_000, Some((0, 1024))))
+        .collect();
+    let giant_plan = plan_step(&make_reports(giants));
+    let giant_work = giant_plan.work.expect("giant step work planned");
+    let expected_base = prefill_stall_us(
+        crate::decode_cover::seed_step_us(32) + crate::decode_cover::seed_step_us(16),
+    );
+    assert_eq!(
+        giant_work.budget.stall_us, expected_base,
+        "Giant joiners must not inflate the wide-fleet stall budget"
+    );
+    assert_eq!(
+        giant_work.prefill.len(),
+        1,
+        "base stall floor admits at most one 1024-token giant rung"
+    );
+}
+
+#[test]
+fn shared_slice_reuses_steady_plan_arcs_and_detaches_on_change() {
+    let empty: SharedSlice<i64> = SharedSlice::empty();
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+    assert_eq!(empty.clone().as_slice(), &[] as &[i64]);
+
+    // Steady 32-lane single-group wave across 4 ranks: plan_step must reuse
+    // the leader's cover Arc, cover[0].slots Arc, prefetch.slots Arc, and
+    // prefetch.graph Arc with zero fresh slice allocations.
+    let slots: SharedSlice<i64> = (0..32i64).collect();
+    let cover: SharedSlice<CoverGroup> = vec![CoverGroup {
+        slots: slots.clone(),
+        width: 32,
+    }]
+    .into();
+    let graph: std::sync::Arc<str> = std::sync::Arc::from("decode32");
+    let make_steady_reports = |step: u64, partial_prefetch_on_rank3: bool| -> Vec<StepReport> {
+        (0..DEGREE)
+            .map(|rank| {
+                let lanes: Vec<(i64, LaneReport)> = (0..32i64)
+                    .map(|slot| {
+                        let mut lr = LaneReport::live(slot, 0);
+                        lr.prefetch = !(partial_prefetch_on_rank3 && rank == 3 && slot == 31);
+                        (slot, lr)
+                    })
+                    .collect();
+                let mut rep = report(step, &lanes);
+                rep.cover = cover.clone();
+                rep.prefetch_allowed = true;
+                rep.prefetch_graph = Some(std::sync::Arc::clone(&graph));
+                rep
+            })
+            .collect()
+    };
+
+    let reports = make_steady_reports(10, false);
+    let plan = plan_step(&reports);
+    assert!(
+        plan.cover.ptr_eq(&reports[0].cover),
+        "steady single-group cover must reuse leader Arc"
+    );
+    assert!(
+        plan.cover[0].slots.ptr_eq(&slots),
+        "steady cover[0].slots must reuse leader Arc"
+    );
+    let prefetch = plan.prefetch.as_ref().expect("steady prefetch planned");
+    assert!(
+        prefetch.slots.ptr_eq(&slots),
+        "steady all-lanes prefetch must reuse cover[0].slots Arc"
+    );
+    assert!(
+        std::sync::Arc::ptr_eq(&prefetch.graph, &graph),
+        "steady prefetch graph must reuse leader Arc<str>"
+    );
+
+    // When rank 3 declines prefetch on slot 31, prefetch must detach to 31
+    // slots while cover remains unchanged at all 32 slots.
+    let partial = plan_step(&make_steady_reports(11, true));
+    let partial_pf = partial.prefetch.as_ref().expect("partial prefetch planned");
+    assert_eq!(partial_pf.slots.len(), 31);
+    assert!(!partial_pf.slots.contains(&31));
+    assert!(!partial_pf.slots.ptr_eq(&slots));
+    assert_eq!(partial.cover.len(), 1);
+    assert_eq!(partial.cover[0].slots.len(), 32);
+
+    // Multi-group steady cover (32 + 16 = 48 lanes) must also share the
+    // leader's cover Arc cleanly, and detach cleanly when one lane retires.
+    let multi_cover: SharedSlice<CoverGroup> = vec![
+        CoverGroup {
+            slots: (0..32i64).collect(),
+            width: 32,
+        },
+        CoverGroup {
+            slots: (32..48i64).collect(),
+            width: 16,
+        },
+    ]
+    .into();
+    let multi_reports: Vec<StepReport> = (0..DEGREE)
+        .map(|_| {
+            let lanes: Vec<(i64, LaneReport)> = (0..48i64)
+                .map(|slot| (slot, LaneReport::live(slot, 0)))
+                .collect();
+            let mut rep = report(12, &lanes);
+            rep.cover = multi_cover.clone();
+            rep
+        })
+        .collect();
+    let multi_plan = plan_step(&multi_reports);
+    assert!(
+        multi_plan.cover.ptr_eq(&multi_cover),
+        "steady multi-group cover must reuse leader Arc"
+    );
+    let mut retiring = multi_reports;
+    retiring[2].lanes.get_mut(&47).unwrap().retire = true;
+    let shrunk = plan_step(&retiring);
+    assert!(!shrunk.cover.ptr_eq(&multi_cover));
+    assert_eq!(shrunk.cover.len(), 2);
+    assert_eq!(shrunk.cover[0].slots.len(), 32);
+    assert_eq!(shrunk.cover[1].slots.len(), 15);
+    assert!(!shrunk.cover[1].slots.contains(&47));
+}
+
+#[test]
+fn slot_map_inline_boundary_spill_and_equality_match_btreemap_oracle() {
+    // 1. Exact inline boundary (0..=INLINE_SLOT_MAP_CAP) stays inline and matches
+    //    BTreeMap across ascending, descending, interleaved, overwrite, entry,
+    //    remove, and clear operations.
+    let mut map = SlotMap::with_capacity(INLINE_SLOT_MAP_CAP);
+    let mut btree = BTreeMap::new();
+    assert!(map.is_inline());
+    assert!(map.is_empty());
+
+    // Insert 32 keys out-of-order so `copy_within` and binary search are both hit.
+    for i in (0..INLINE_SLOT_MAP_CAP as i64).rev() {
+        let key = i * 3 - 5;
+        let val = (i as usize) * 17 + 1;
+        assert_eq!(map.insert(key, val), btree.insert(key, val));
+        assert!(map.is_inline(), "len {} must stay inline", map.len());
+    }
+    assert_eq!(map.len(), INLINE_SLOT_MAP_CAP);
+    assert_eq!(format!("{map:?}"), format!("{btree:?}"));
+    for (k, v) in &btree {
+        assert_eq!(map.get(k), Some(v));
+        assert_eq!(map[k], *v);
+    }
+
+    // Overwriting an existing key at full inline capacity must NOT spill.
+    let existing_key = 3 * 3 - 5;
+    assert_eq!(map.insert(existing_key, 999), btree.insert(existing_key, 999));
+    assert!(map.is_inline(), "overwrite at cap must stay inline");
+
+    // `remove` + `clear` leave stale tail bytes in the inline array; PartialEq
+    // and equality with a fresh map must compare only the active prefix.
+    let removed_key = 10 * 3 - 5;
+    assert_eq!(map.remove(&removed_key), btree.remove(&removed_key));
+    assert!(map.is_inline());
+    let fresh_same: SlotMap<usize> = btree.iter().map(|(&k, &v)| (k, v)).collect();
+    assert!(fresh_same.is_inline());
+    assert_eq!(map, fresh_same);
+
+    let mut cleared = map.clone();
+    cleared.clear();
+    assert!(cleared.is_inline());
+    assert!(cleared.is_empty());
+    assert_eq!(cleared, SlotMap::<usize>::new());
+    cleared.insert(42, 7);
+    assert_eq!(cleared, SlotMap::from([(42, 7usize)]));
+
+    // 2. Spill from inline -> heap on three distinct triggers:
+    //    (a) ascending push past cap, (b) mid-slice insert at index 0, (c) vacant entry.
+    let mut asc = SlotMap::new();
+    let mut asc_ref = BTreeMap::new();
+    for k in 0..=(INLINE_SLOT_MAP_CAP as i64) {
+        assert_eq!(asc.insert(k, k as usize), asc_ref.insert(k, k as usize));
+    }
+    assert!(!asc.is_inline());
+    assert_eq!(asc.len(), INLINE_SLOT_MAP_CAP + 1);
+    assert_eq!(format!("{asc:?}"), format!("{asc_ref:?}"));
+
+    let mut mid = SlotMap::new();
+    let mut mid_ref = BTreeMap::new();
+    for k in 1..=(INLINE_SLOT_MAP_CAP as i64) {
+        mid.insert(k * 2, (k * 2) as usize);
+        mid_ref.insert(k * 2, (k * 2) as usize);
+    }
+    assert!(mid.is_inline());
+    assert_eq!(mid.insert(0, 777), mid_ref.insert(0, 777));
+    assert!(!mid.is_inline());
+    assert_eq!(format!("{mid:?}"), format!("{mid_ref:?}"));
+
+    let mut ent = SlotMap::new();
+    for k in 0..(INLINE_SLOT_MAP_CAP as i64) {
+        ent.insert(k * 2, k as usize);
+    }
+    assert!(ent.is_inline());
+    *ent.entry(3).or_insert_with(|| 555) += 1;
+    assert!(!ent.is_inline());
+    assert_eq!(ent.get(&3), Some(&556));
+    assert_eq!(ent.len(), INLINE_SLOT_MAP_CAP + 1);
+
+    // 3. Cross-variant equality: `Heap` (from `with_capacity(64)` or spilled-then-removed)
+    //    equals `Inline` with identical entries.
+    let mut heap_map = SlotMap::with_capacity(INLINE_SLOT_MAP_CAP + 16);
+    assert!(!heap_map.is_inline());
+    let mut inline_map = SlotMap::new();
+    for k in [0i64, 5, 11, 19] {
+        heap_map.insert(k, k as usize * 3);
+        inline_map.insert(k, k as usize * 3);
+    }
+    assert_eq!(heap_map, inline_map);
+    assert_eq!(inline_map, heap_map);
+
+    // 4. Verify `LaneReport` and `SpecArm` `SlotMapValue` impls across boundary.
+    let mut lane_map = SlotMap::with_capacity(INLINE_SLOT_MAP_CAP);
+    let mut arm_map = SlotMap::with_capacity(INLINE_SLOT_MAP_CAP);
+    for slot in 0..=(INLINE_SLOT_MAP_CAP as i64) {
+        lane_map.insert(slot, LaneReport::live(slot, slot as usize * 64));
+        arm_map.insert(
+            slot,
+            if slot % 2 == 0 {
+                SpecArm::Speculative
+            } else {
+                SpecArm::Dense
+            },
+        );
+    }
+    assert!(!lane_map.is_inline());
+    assert!(!arm_map.is_inline());
+    assert_eq!(lane_map.len(), INLINE_SLOT_MAP_CAP + 1);
+    assert_eq!(arm_map.len(), INLINE_SLOT_MAP_CAP + 1);
+    assert_eq!(lane_map[&32].prefix_len, 32 * 64);
+    assert_eq!(arm_map[&32], SpecArm::Speculative);
+}
+
+#[test]
+#[ignore = "timed release microbenchmark: run with --release --ignored --nocapture"]
+fn bench_plan_board_and_slot_map_ab() {
+    use std::hint::black_box;
+    use std::sync::Barrier;
+
+    // Apples-to-apples release A/B on the exact same 4-rank `PlanBoard` and
+    // `plan_step`: compares forced-heap `SlotMap` + unrecycled `Arc<StepPlan>`
+    // (holding prior 2 rounds so `Arc::get_mut` allocates fresh each step) vs
+    // inline `SlotMap` + double-buffered `Arc<StepPlan>` recycling.
+    const WARMUP: u64 = 500;
+    const ITERS: u64 = 10_000;
+    for width in [1usize, 8, 32] {
+        let slots: SharedSlice<i64> = (0..width as i64).collect();
+        let cover: SharedSlice<CoverGroup> = vec![CoverGroup {
+            slots: slots.clone(),
+            width,
+        }]
+        .into();
+        let graph: Arc<str> = Arc::from(format!("decode{width}"));
+
+        let run_mode = |force_heap_and_fresh_arc: bool| -> f64 {
+            let board = PlanBoard::with_spin(
+                4,
+                Duration::from_secs(10),
+                plan_step,
+                None,
+                ember_cuda::SpinBudget::from_us(200, 1_000),
+            );
+            let bar = Arc::new(Barrier::new(4));
+            let mut max_ns = 0u64;
+            std::thread::scope(|s| {
+                let hs: Vec<_> = (0..4usize)
+                    .map(|rank| {
+                        let b = Arc::clone(&board);
+                        let bar = Arc::clone(&bar);
+                        let cover = cover.clone();
+                        let graph = Arc::clone(&graph);
+                        s.spawn(move || {
+                            let cap = if force_heap_and_fresh_arc {
+                                INLINE_SLOT_MAP_CAP + 1
+                            } else {
+                                width
+                            };
+                            let make_rep = |step: u64| {
+                                let mut lanes = SlotMap::with_capacity(cap);
+                                for slot in 0..width as i64 {
+                                    let mut lr = LaneReport::live(slot, 4096);
+                                    lr.prefetch = true;
+                                    lanes.insert(slot, lr);
+                                }
+                                StepReport {
+                                    generation: 1,
+                                    step,
+                                    lanes,
+                                    prefetch_allowed: true,
+                                    prefetch_graph: Some(Arc::clone(&graph)),
+                                    cover: if rank == 0 {
+                                        cover.clone()
+                                    } else {
+                                        SharedSlice::empty()
+                                    },
+                                    backing_pages: Some(1024),
+                                    free_pages: Some(512),
+                                    ..StepReport::default()
+                                }
+                            };
+                            let mut current: Option<Arc<StepPlan>> = None;
+                            let mut hold: std::collections::VecDeque<Arc<StepPlan>> =
+                                std::collections::VecDeque::with_capacity(4);
+                            for key in 1..=WARMUP {
+                                let plan = b.report(rank, key, make_rep(key)).unwrap();
+                                current = Some(plan);
+                            }
+                            bar.wait();
+                            let t0 = Instant::now();
+                            for i in 0..ITERS {
+                                let key = WARMUP + 1 + i;
+                                let plan = b.report(rank, key, make_rep(key)).unwrap();
+                                black_box(plan.lanes.len());
+                                if force_heap_and_fresh_arc {
+                                    hold.push_back(plan);
+                                    if hold.len() > 2 {
+                                        hold.pop_front();
+                                    }
+                                } else {
+                                    current = Some(plan);
+                                }
+                            }
+                            let elapsed = t0.elapsed().as_nanos() as u64;
+                            black_box((current, hold));
+                            elapsed
+                        })
+                    })
+                    .collect();
+                for h in hs {
+                    max_ns = max_ns.max(h.join().unwrap());
+                }
+            });
+            max_ns as f64 / ITERS as f64
+        };
+
+        let heap_ns = run_mode(true);
+        let opt_ns = run_mode(false);
+        println!(
+            "BENCH_PLAN_BOARD width={width}: heap_fresh_arc={heap_ns:.1}ns inline_recycled={opt_ns:.1}ns speedup={:.2}x",
+            heap_ns / opt_ns.max(1e-6)
+        );
     }
 }

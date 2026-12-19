@@ -136,8 +136,16 @@ impl Schema {
 pub(crate) fn push_packed_varints(field: RawField<'_>, out: &mut Vec<u64>) -> Result<()> {
     match field.value {
         Val::Bytes(bytes) => {
-            if bytes.len() >= 16 {
-                out.reserve(bytes.len() / 3);
+            if !bytes.is_empty() {
+                // Short packed lists (function parameter sizes, tensor shapes,
+                // strides) are mostly 1-byte varints, so reserving `bytes.len()`
+                // below 16 B eliminates repeated 0->4->8->16 heap reallocations.
+                let hint = if bytes.len() < 16 {
+                    bytes.len()
+                } else {
+                    bytes.len() / 3
+                };
+                out.reserve(hint);
             }
             let mut pos = 0usize;
             while pos < bytes.len() {

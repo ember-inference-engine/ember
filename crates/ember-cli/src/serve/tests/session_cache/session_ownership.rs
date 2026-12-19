@@ -173,6 +173,11 @@ fn a_refused_extension_on_a_reused_row_invalidates_the_entry() {
     assert_eq!(serving.prefix_hook.metrics().invalidations, 1);
 }
 
+/// B1: the first hit's split snapshot rewrites its entry's own row. A
+/// second same-lineage request in the same wave must not attach as a shared
+/// reader and restore the old span from that row while it is being moved;
+/// it is admitted as a miss instead. On `e8f76a6d` the second admission is
+/// a shared hit whose `prefix_slot` is the first hit's destination.
 #[test]
 fn a_second_same_lineage_hit_is_a_miss_while_the_first_reuses_the_row() {
     let page = 16usize;
@@ -380,7 +385,7 @@ fn a_refused_snapshot_on_a_reused_row_invalidates_the_entry() {
     let mut lane = test_live(conn);
     lane.resume = admission.resume;
     lane.prefix_ticket = admission.ticket;
-    lane.ids = continuation;
+    lane.ids = continuation.into();
     lane.cache_boundary = 80;
     let refusal = StateTransferRefusal::Mismatch(StateTransferFault::Consumed {
         recorded: 64,
@@ -555,7 +560,7 @@ fn a_cross_rank_refused_reuse_snapshot_holds_the_pages_until_the_lane_retires() 
     let (conn, client) = pair();
     let mut lane = test_live(conn);
     lane.slot = 0;
-    lane.ids = continuation;
+    lane.ids = continuation.into();
     lane.resume = transfer_resume(PROMPT, GENERATION);
     lane.resume.prefix_slot = 1;
     lane.resume.snapshot_slot = 1;
@@ -609,6 +614,7 @@ fn a_cross_rank_refused_reuse_snapshot_holds_the_pages_until_the_lane_retires() 
         ));
     let mut state = PrefillState {
         frame: ember_core::Frame::default(),
+        local_launches: Default::default(),
         reports: vec![
             transfer_report("init1", SEQUENCE, None),
             transfer_report("snapshot1", SEQUENCE, Some(BOUNDARY)),
@@ -620,6 +626,8 @@ fn a_cross_rank_refused_reuse_snapshot_holds_the_pages_until_the_lane_retires() 
         prearmed: None,
         whole_ladder: true,
         staging: Default::default(),
+        page_table_window_len: 0,
+        virtual_transfers: Default::default(),
     };
     let mut launched = false;
     let stop = serving
@@ -835,6 +843,10 @@ fn an_unprovable_identity_cannot_produce_a_store_key() {
     assert!(store_key(&boot, &ids, false, &boot_render(), 48).is_some());
 }
 
+/// PX7 failure 1. A stored entry owns the whole pages of its advertised
+/// span, not the whole window of the request that stored it. A growing
+/// conversation needs more pages than that window, but its first `span`
+/// tokens are still the bytes the entry holds, so it must remain a hit.
 #[test]
 fn growing_prompt_hits_the_cached_prefix_it_still_contains() {
     let boot = test_boot(0x11, 16);
@@ -886,6 +898,9 @@ fn growing_prompt_hits_the_cached_prefix_it_still_contains() {
     assert_eq!(missed.reason, "prefix");
 }
 
+/// PX7 failure 2a. An entry owns only the whole pages its advertised span
+/// covers. A fresh request writing the request-window tail the entry never
+/// advertised must not invalidate it.
 #[test]
 fn a_fresh_write_over_the_answer_tail_keeps_the_stored_prefix() {
     // 48 stored tokens are 3 pages; the storing request's window was 5.
@@ -905,6 +920,9 @@ fn a_fresh_write_over_the_answer_tail_keeps_the_stored_prefix() {
     assert!(entries.is_empty(), "stored prefix page 0 was overwritten");
 }
 
+/// PX7 failure 2b. A snapshot row's KV alias is the entry's state. A fresh
+/// write placed over that alias would corrupt the state, so page placement
+/// must step over a live entry's alias instead of destroying the entry.
 #[test]
 fn a_fresh_placement_skips_a_live_entries_snapshot_alias() {
     let mut entry = cached(&[1; 48], 9, 0, 5);
@@ -922,6 +940,10 @@ fn a_fresh_placement_skips_a_live_entries_snapshot_alias() {
     );
 }
 
+/// PX7 failure 2c, the mechanism as the soak saw it: a mixed wave's fresh
+/// lane is placed through `free_page_base`, and its write must not evict a
+/// live entry whose stored prefix is disjoint. Only the entry's state alias
+/// was in the way, and placement is what must move.
 #[test]
 fn an_unrelated_fresh_lane_cannot_invalidate_through_a_snapshot_alias() {
     let mut entry = cached(&[1; 48], 9, 0, 5);
@@ -941,6 +963,9 @@ fn an_unrelated_fresh_lane_cannot_invalidate_through_a_snapshot_alias() {
     );
 }
 
+/// PX7 growth arithmetic: the hit reuses exactly the stored whole pages and
+/// the suffix is a separate, contiguous extension owned by the new request.
+/// Crossing several page boundaries does not change the reused span.
 #[test]
 fn a_growing_hit_reuses_only_the_stored_pages_across_page_boundaries() {
     let ids: Vec<u32> = (0..64).collect();

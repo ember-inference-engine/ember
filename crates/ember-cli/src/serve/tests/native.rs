@@ -1,18 +1,21 @@
+//! The `native` serve tests; moved out of `serve.rs` unchanged (wave 3).
 use super::protocol::status_line;
 use super::*;
 mod accounting;
 mod eos;
+mod lane_parity;
 mod media;
 mod metrics;
 mod prefill;
+mod real_reply_cost;
 mod stream;
 mod vision;
 /// The recorded reference stream for a thinking turn that calls a tool:
-/// `fixtures/deepseek/recipe/streams.json`'s `reasoning_then_tool_call`,
+/// `fixtures/deepseek-recipe/streams.json`'s `reasoning_then_tool_call`,
 /// the pinned external encoder's own segment list (plain/added provenance).
 pub(crate) fn recorded_native_turn() -> serde_json::Value {
     let streams: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../fixtures/deepseek/recipe/streams.json"
+        "../../../../../fixtures/deepseek-recipe/streams.json"
     ))
     .expect("recipe stream fixtures");
     streams
@@ -87,7 +90,7 @@ fn publish_qwen_native_stream(fixture: &str, reasoning_expected: bool) -> String
     let ids: Vec<u32> = fixture.chars().map(|ch| char_ids[&ch]).collect();
     let (conn, client) = pair();
     let mut live = test_live(conn);
-    live.req = native_tool_request(true, "auto");
+    live.req = native_tool_request(true, "auto").into();
     live.reasoning_expected = reasoning_expected;
     live.out = ids;
     live.native = Some(NativeStream::new(
@@ -132,7 +135,7 @@ pub(crate) fn publish_native_batch(
 ) -> (String, Vec<String>, String) {
     let (conn, client) = pair();
     let mut live = test_live(conn);
-    live.req = request.clone();
+    live.req = request.clone().into();
     live.reasoning_expected = true;
     live.native = Some(recorded_native_stream(request));
     let mut at = 0usize;

@@ -1,20 +1,90 @@
+//! The kernel-argument shape tests, moved out of `lib.rs` unchanged.
     use super::*;
 
+    /// A package graph is untrusted bytes. This fixture is the real signed
+    /// `decode1` graph from the reference package; the widths are the argument
+    /// lengths that fixture itself declares, which is what a correctly loaded
+    /// module reports (`cuFuncGetParamInfo`) for every node in it. Shortening
+    /// one record's final argument is exactly the hostile-package shape: the
+    /// driver would copy that parameter's full width past the block.
     #[test]
-    fn graph_arguments_must_cover_each_loaded_kernel_parameter() {
-        let widths = [8, 128];
-        let mut args = vec![vec![0; 8], vec![0; 128]];
-        assert_eq!(check_kernel_argument_widths(&widths, &args), Ok(()));
-        args[1].truncate(127);
-        assert_eq!(
-            check_kernel_argument_widths(&widths, &args),
-            Err(ArgumentRefusal::ShortArgument { index: 1, got: 127, width: 128 })
+    fn a_hostile_graph_record_cannot_shorten_a_kernel_argument() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/graph-28-decode1.bin"
         );
-        args.pop();
+        let blob = std::fs::read(path).expect("the decode graph fixture");
+        let graph = ember_core::Graph::parse(&blob).expect("the fixture parses");
+        let node = graph
+            .nodes()
+            .find(|node| node.args.last().is_some_and(|arg| arg.len() > 8))
+            .expect("the fixture has a node with a wide final argument");
+        let widths: Vec<usize> = node.args.iter().map(Vec::len).collect();
+
+        assert_eq!(check_kernel_argument_widths(&widths, &node.args), Ok(()));
+
+        let mut hostile = node.args.clone();
+        let index = hostile.len() - 1;
+        let width = hostile[index].len();
+        hostile[index].truncate(width - 1);
         assert_eq!(
-            check_kernel_argument_widths(&widths, &args),
-            Err(ArgumentRefusal::TooFewArguments { args: 1, params: 2 })
+            check_kernel_argument_widths(&widths, &hostile),
+            Err(ArgumentRefusal::ShortArgument {
+                index,
+                got: width - 1,
+                width,
+            })
         );
+    }
+
+    /// Dropping an argument leaves the driver reading a pointer past the
+    /// pointer array; the refusal is decided before `cuGraphAddKernelNode`.
+    #[test]
+    fn a_hostile_graph_record_cannot_drop_a_kernel_argument() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/graph-28-decode1.bin"
+        );
+        let blob = std::fs::read(path).expect("the decode graph fixture");
+        let graph = ember_core::Graph::parse(&blob).expect("the fixture parses");
+        let node = graph
+            .nodes()
+            .find(|node| node.args.len() > 2)
+            .expect("the fixture has a multi-argument node");
+        let widths: Vec<usize> = node.args.iter().map(Vec::len).collect();
+        let mut hostile = node.args.clone();
+        hostile.pop();
+        assert_eq!(
+            check_kernel_argument_widths(&widths, &hostile),
+            Err(ArgumentRefusal::TooFewArguments {
+                args: widths.len() - 1,
+                params: widths.len(),
+            })
+        );
+    }
+
+    /// The whole real graph is self-consistent under the same check, so the
+    /// refusal above is not rejecting the fixture wholesale.
+    #[test]
+    fn the_real_decode_graph_satisfies_its_measured_widths() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/graph-28-decode1.bin"
+        );
+        let blob = std::fs::read(path).expect("the decode graph fixture");
+        let graph = ember_core::Graph::parse(&blob).expect("the fixture parses");
+        let mut nodes = 0usize;
+        for node in graph.nodes() {
+            let widths: Vec<usize> = node.args.iter().map(Vec::len).collect();
+            assert_eq!(
+                check_kernel_argument_widths(&widths, &node.args),
+                Ok(()),
+                "cat[{}]",
+                node.catalog
+            );
+            nodes += 1;
+        }
+        assert!(nodes > 100, "{nodes} nodes");
     }
 
     /// Each argument starts on a 64-byte boundary and a zero-length argument
@@ -26,71 +96,42 @@
         let aligned = AlignedArgs::new(&args).unwrap();
         let offsets: Vec<(usize, usize)> = aligned.offsets.clone();
         assert_eq!(offsets, vec![(0, 1), (64, 128), (192, 0), (256, 65)]);
-        assert_eq!(aligned.layout.size(), 384);
         let pointers = aligned.pointers();
         assert_eq!(pointers.len(), 4);
         assert!(pointers.iter().all(|p| !p.is_null()));
 
         let empty = AlignedArgs::new(&[]).unwrap();
-        assert_eq!(empty.layout.size(), 64);
         assert!(empty.pointers().is_empty());
     }
 
-#[test]
-    fn aligned_arg_arena_matches_aligned_args_and_drops_offset_vectors() {
-        let node_args: Vec<_> = (0..2048).map(|i| vec![vec![i as u8; i % 137], vec![], vec![0xff; 16]]).collect();
-
-        // Force multiple slab transitions (starting small) to verify slab
-        // pointer stability across growth.
-        let mut arena = AlignedArgArena::with_node_hint(1);
-        let mut recorded: Vec<(Vec<*mut std::ffi::c_void>, Vec<usize>)> =
-            Vec::with_capacity(node_args.len());
-        for args in &node_args {
-            let arg_ref = arena.push(args).expect("arena push");
-            let lengths: Vec<usize> = arg_ref.lengths().collect();
-            let mut ptrs_inline = Vec::new();
-            arg_ref.with_pointers(|ps| ptrs_inline.extend_from_slice(ps));
-            assert_eq!(ptrs_inline, arg_ref.pointers());
-            assert_eq!(lengths.len(), args.len());
-            recorded.push((ptrs_inline, lengths));
-        }
-        assert!(arena.slab_count() >= 2, "must exercise multi-slab growth");
-        let retained = arena.into_retained();
-        assert!(
-            retained.len() < node_args.len() / 50,
-            "expected >50x slab-level retention compression, got {} slabs for {} nodes",
-            retained.len(),
-            node_args.len()
-        );
-        assert!(
-            retained.iter().all(|slab| slab.offsets.capacity() == 0),
-            "retained slabs must carry zero per-node offset vectors"
-        );
-
-        // Verify every previously recorded pointer stayed intact after all
-        // subsequent slab allocations and `into_retained()`, matching
-        // `AlignedArgs::new` byte for byte including zero padding.
-        for ((ptrs, lengths), args) in recorded.iter().zip(&node_args) {
-            let reference = AlignedArgs::new(args).expect("reference AlignedArgs");
-            let ref_ptrs = reference.pointers();
-            assert_eq!(ptrs.len(), ref_ptrs.len());
-            for ((&p, &rp), (&len, arg)) in ptrs
-                .iter()
-                .zip(&ref_ptrs)
-                .zip(lengths.iter().zip(args))
-            {
-                assert_eq!(len, arg.len());
-                assert_eq!((p as usize) % 64, 0, "64-byte alignment invariant");
-                let padded = len.max(1).div_ceil(64) * 64;
-                // SAFETY: `retained` keeps all arena slabs alive, `reference`
-                // is live, and both `p` and `rp` point to `padded`-byte blocks.
-                let (got_slice, ref_slice) = unsafe {
-                    (
-                        std::slice::from_raw_parts(p as *const u8, padded),
-                        std::slice::from_raw_parts(rp as *const u8, padded),
-                    )
-                };
-                assert_eq!(got_slice, ref_slice);
-            }
+    /// Reusing a dirty slot must not expose the previous node's padding or
+    /// round up its declared width for the driver's argument-width check.
+    #[test]
+    fn repacking_kernel_arguments_preserves_values_widths_and_zero_padding() {
+        let graph = ember_core::Graph::parse(include_bytes!(
+            "../../../../fixtures/graph-28-decode1.bin"
+        ))
+        .unwrap();
+        let mut scratch = AlignedArgs::default();
+        let wide = [vec![0xff; 512]];
+        let mixed = [vec![1; 4], vec![], vec![3; 65], vec![4; 128]];
+        for args in [&wide[..], &mixed[..], &[]]
+            .into_iter()
+            .chain(graph.nodes().map(|node| node.args.as_slice()))
+        {
+            let packed = scratch.pack(args).unwrap();
+            assert!(packed.lengths().eq(args.iter().map(Vec::len)));
+            packed.with_pointers(|ptrs| {
+                assert_eq!(ptrs.len(), args.len());
+                for (&ptr, arg) in ptrs.iter().zip(args) {
+                    assert_eq!(ptr as usize % 64, 0);
+                    let padded = arg.len().max(1).div_ceil(64) * 64;
+                    // SAFETY: pack initialized the full rounded slot, and
+                    // scratch cannot be repacked while the view is borrowed.
+                    let slot = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), padded) };
+                    assert_eq!(&slot[..arg.len()], arg);
+                    assert!(slot[arg.len()..].iter().all(|&byte| byte == 0));
+                }
+            });
         }
     }

@@ -90,6 +90,12 @@ pub fn default_ladder_split(
                 windows.push(None);
             }
         }
+        // A cache-able split request must leave the split checkpoint in its one
+        // snapshot row. The trailing close is for the dense (split == 0) shape
+        // only: on a split ladder it would write the same row at the prompt's
+        // end, so `remember_prefix` would advertise a span the row no longer
+        // holds (docs/54 D2(b), docs/68 H5). Keep the planned shape and the
+        // executed shape the same here.
         if split == 0 {
             if let Some(name) = snapshot {
                 names.push(name);
@@ -138,6 +144,18 @@ pub fn default_ladder_resume(
 /// offset). The request's one snapshot row captures the state there and the
 /// finalizer stores exactly that span.
 ///
+/// The generated answer is not checkpointed. A checkpoint row is an exact
+/// endpoint — its partial tail page, recurrent state and consumed count are
+/// copied at the snapshot — so a row captured after `S` tokens cannot restore
+/// a shorter prefix. Keeping the row at the prompt split is what makes the
+/// entry usable by a client that re-renders the assistant turn without the
+/// reasoning it sampled: the prompt up to and including the header is a prefix
+/// (the header is reproduced), but the marker after it is chosen by the next
+/// render and a forced tool choice appends its call-block prefix after that
+/// (`serve::session_prompt_span`).
+/// `docs/406` states the trade: the generated tail is dropped, not branched,
+/// because a branch would need its own state row *and* a duplicate page lease
+/// for the same prefix pages.
 ///
 /// `exact_end` (`Serving::prefix_exact`) changes one case under
 /// `--exact-resume`: a page-aligned prompt whose turn leaves no new session
@@ -169,8 +187,10 @@ pub fn default_ladder_session(
     // The caller derives this from the request's rendered structure; round it
     // again here so a mis-sized argument can only shorten the span, never move
     // the split past the reproduced prefix or off a page edge.
-    let split = if exact_end.unaligned() {
+    let split = if exact_end.replaces_whole_page_split() {
         0
+    } else if exact_end.unaligned() && session_boundary < prompt_len {
+        session_boundary
     } else {
         session_boundary.min(prompt_len.saturating_sub(1)) / page * page
     };
@@ -229,3 +249,145 @@ pub fn default_ladder_session(
     }
     Ok((ladder, out_windows))
 }
+
+/// [`CompiledContractCache`]-backed counterpart of [`default_ladder_split`].
+pub(crate) fn default_ladder_split_cached(
+    cache: &CompiledContractCache,
+    prompt_len: usize,
+    budget: u32,
+    split: usize,
+) -> Result<(Vec<String>, Vec<Option<(usize, usize)>>)> {
+    let buckets = cache.named_prefill_buckets();
+    if buckets.is_empty() {
+        anyhow::bail!("the package declares no prefill graph");
+    }
+    let chunk_cap = prefill_chunk();
+    let est_chunks = if chunk_cap > 0 {
+        prompt_len.div_ceil(chunk_cap)
+    } else {
+        1
+    };
+    let cap_hint = est_chunks
+        .saturating_add(4)
+        .saturating_add(budget.max(1) as usize);
+    let mut names: Vec<String> = Vec::with_capacity(cap_hint);
+    let mut windows: Vec<Option<(usize, usize)>> = Vec::with_capacity(cap_hint);
+    if let Some(name) = cache.init_graph() {
+        names.push(name.to_owned());
+        windows.push(None);
+    }
+    let push_chunks = |names: &mut Vec<String>,
+                       windows: &mut Vec<Option<(usize, usize)>>,
+                       from: usize,
+                       to: usize| {
+        for chunk in crate::prefill_policy::chunk_ladder(to - from, chunk_cap, buckets) {
+            names.push(chunk.name);
+            windows.push(Some((from + chunk.start, from + chunk.end)));
+        }
+    };
+    let split = split.min(prompt_len);
+    let snapshot = cache.snapshot_graph();
+    if split > 0 {
+        push_chunks(&mut names, &mut windows, 0, split);
+        if let Some(name) = snapshot {
+            names.push(name.to_owned());
+            windows.push(None);
+        }
+        push_chunks(&mut names, &mut windows, split, prompt_len);
+    } else {
+        push_chunks(&mut names, &mut windows, 0, prompt_len);
+        if let Some(name) = snapshot {
+            names.push(name.to_owned());
+            windows.push(None);
+        }
+    }
+    if let Some(name) = cache.decode_graph() {
+        for _ in 1..budget.max(1) {
+            names.push(name.to_owned());
+            windows.push(None);
+        }
+    }
+    if split == 0 {
+        if let Some(name) = snapshot {
+            names.push(name.to_owned());
+            windows.push(None);
+        }
+    }
+    Ok((names, windows))
+}
+
+/// [`CompiledContractCache`]-backed counterpart of [`default_ladder_session`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn default_ladder_session_cached(
+    cache: &CompiledContractCache,
+    pkg: &PackageContracts,
+    prompt_len: usize,
+    budget: u32,
+    prefix_len: usize,
+    page_tokens: usize,
+    session_boundary: usize,
+    exact_end: crate::serve::PrefixExact,
+) -> Result<(Vec<String>, Vec<Option<(usize, usize)>>)> {
+    if prompt_len <= prefix_len {
+        anyhow::bail!(
+            "a session ladder needs a prompt longer than its cached prefix \
+             ({prompt_len} <= {prefix_len})"
+        );
+    }
+    let page = page_tokens.max(1);
+    let local_len = prompt_len - prefix_len;
+    let split = if exact_end.replaces_whole_page_split() {
+        0
+    } else if exact_end.unaligned() && session_boundary < prompt_len {
+        session_boundary
+    } else {
+        session_boundary.min(prompt_len.saturating_sub(1)) / page * page
+    };
+    let local_split = split.saturating_sub(prefix_len).min(local_len);
+    let (mut ladder, mut out_windows) =
+        default_ladder_split_cached(cache, local_len, budget, local_split)?;
+    if local_split == 0 {
+        let keep_prompt_end =
+            exact_end.full_hit() && (exact_end.unaligned() || prompt_len.is_multiple_of(page));
+        let mut kept_snapshot = false;
+        let mut write = 0usize;
+        for read in 0..ladder.len() {
+            let is_snapshot = cache.is_graph_kind(pkg, &ladder[read], kind::SNAPSHOT);
+            if is_snapshot {
+                if !keep_prompt_end || kept_snapshot {
+                    continue;
+                }
+                kept_snapshot = true;
+            }
+            if write != read {
+                ladder.swap(write, read);
+                out_windows.swap(write, read);
+            }
+            write += 1;
+        }
+        ladder.truncate(write);
+        out_windows.truncate(write);
+    }
+    if prefix_len > 0 {
+        for window in out_windows.iter_mut().flatten() {
+            window.0 += prefix_len;
+            window.1 += prefix_len;
+        }
+        let restore = cache
+            .restore_graph()
+            .ok_or_else(|| anyhow::anyhow!("the package declares no restore graph"))?
+            .to_owned();
+        let init = ladder
+            .iter()
+            .position(|name| cache.is_graph_kind(pkg, name, kind::INIT));
+        match init {
+            Some(at) => ladder[at] = restore,
+            None => {
+                ladder.insert(0, restore);
+                out_windows.insert(0, None);
+            }
+        }
+    }
+    Ok((ladder, out_windows))
+}
+

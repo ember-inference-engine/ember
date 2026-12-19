@@ -11,7 +11,7 @@
 //! so a deployment either opted in or never sees the namespace; `null` is an
 //! absent control, as on every other nullable control. On an opted-in boot an
 //! unknown field, a non-boolean value, or a non-object body is a typed 400
-//! rather than a silently dropped control.
+//! rather than a silently dropped control (docs/49).
 //!
 //! Neutral values keep the boot's behaviour: `session_cache: true` and
 //! `mtp: true` ask for what the boot already does, and `greedy: false` leaves

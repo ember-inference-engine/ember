@@ -1,3 +1,4 @@
+//! The `rank` module tests, moved out of `rank/mod.rs` unchanged.
     use super::*;
     use crate::manifest::{
         Backing, Footer, GraphRow, Reservation, SchedulerBuffer, SchedulerLayout,
@@ -663,6 +664,8 @@
         assert!(error.contains("2 host(s) but 1 device"), "{error}");
     }
 
+    // ------------------------------------------------- verify_rank (B0.2)
+
     /// A signed single-rank manifest whose section bodies are distinctive, so
     /// a tamper test can flip a byte that is provably inside a signed body.
     /// The signatures are computed over the real
@@ -763,6 +766,34 @@
 
     fn parse_v4(raw: &[u8]) -> Metadata<'_> {
         Metadata::parse(raw, u64::MAX).unwrap()
+    }
+
+    #[test]
+    fn verify_rank_accepts_a_signed_single_rank_package() {
+        let raw = signed_manifest(&[None], false);
+        let meta = parse_v4(&raw);
+        verify_rank(&meta, &signed_key(), 0).unwrap();
+        // The reference fixture: a real signed format-4 manifest verified
+        // against the real publisher profile (same pair as crypto's
+        // all_four_groups_verify, plus the rank-0 coverage rule).
+        let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+        let raw = std::fs::read(format!("{base}/gb202-manifest.bin")).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(format!("{base}/publisher.json")).unwrap())
+                .unwrap();
+        let entry = v.as_array().map(|a| a[0].clone()).unwrap_or(v);
+        let mut pk = [0u8; 32];
+        for (i, x) in entry["public_key"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .take(32)
+        {
+            pk[i] = x.as_u64().unwrap() as u8;
+        }
+        let meta = parse_v4(&raw);
+        verify_rank(&meta, &pk, 0).unwrap();
     }
 
     #[test]

@@ -357,7 +357,7 @@ pub enum RankExecutionError {
     #[error(
         "rank {rank} of {degree} was selected and verified ({weights} signed weight bytes), \
          but this build cannot execute a tensor-parallel rank: per-rank graphs keep \
-         single-rank launch arithmetic (packager TP-4 boundary; TP-5 rank-aware lowering \
+         single-rank launch arithmetic (flarepack TP-4 boundary; TP-5 rank-aware lowering \
          is absent) and ember's executor moves CPU tensors only — it does not launch \
          graphs. Refusing rather than serving a partial model"
     )]

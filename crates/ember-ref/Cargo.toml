@@ -7,6 +7,8 @@ description = "CPU reference implementations of the operations Flare's graphs ex
 
 [dependencies]
 ember-core = { path = "../ember-core" }
+anyhow.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

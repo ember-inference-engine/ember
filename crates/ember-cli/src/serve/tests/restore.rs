@@ -1,3 +1,4 @@
+//! The `restore` serve tests; moved out of `serve.rs` unchanged (wave 3).
 use super::*;
 mod mtp_admission;
 #[rustfmt::skip]
@@ -75,6 +76,7 @@ pub(crate) fn transfer_report(
 ) -> crate::contract_stage::Report {
     crate::contract_stage::Report {
         graph: graph.to_string(),
+        bytes: 0,
         skipped: Vec::new(),
         sample: false,
         pending_input: false,

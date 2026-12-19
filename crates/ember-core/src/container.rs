@@ -3,10 +3,10 @@
 //! A Flare package *is* a safetensors file as far as the Hub is concerned:
 //!
 //! ```text
-//! 0 8 u64 LE header length (4088 in gb202)
-//! 8 hdrlen JSON header
-//! 8+hdrlen payload flare.payload (U8)
-//! ... metadata flare.metadata (U8, protobuf Manifest)
+//! 0            8            u64 LE header length (4088 in gb202)
+//! 8            hdrlen       JSON header
+//! 8+hdrlen     payload      flare.payload   (U8)
+//! ...          metadata     flare.metadata  (U8, protobuf Manifest)
 //! ```
 //!
 //! The one bug everyone writes first: `data_offsets` are relative to the end of

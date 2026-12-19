@@ -1,4 +1,4 @@
-//! Repeated iterables/strings, materialising filters and
+//! Review 2040 B9: repeated iterables/strings, materialising filters and
 //! `tojson` must refuse template-controlled allocations before they reach the
 //! allocator. This test measures the process allocator through a per-thread
 //! accounting wrapper; a typed error alone would not prove that the 24 TB /
@@ -125,7 +125,7 @@ fn render(template: &str) -> Result<String, String> {
 
 fn refusal_cases() -> Vec<(&'static str, &'static str)> {
     vec![
-        // Literal B9 template, and the same shape with a
+        // Review 2040's literal B9 template, and the same shape with a
         // computed multiplier so the refusal cannot depend on literal folding.
         (
             "{{ ([1] * 1000000000000) | list | length }}",
@@ -426,7 +426,7 @@ fn ordinary_compound_stringifiers_are_byte_identical() {
     }
 }
 
-/// The class: argument conversion for the registered filters,
+/// The review-2052 class: argument conversion for the registered filters,
 /// tests and functions can stringify a compound before the function body runs.
 /// `select`/`reject` test names, `selectattr`/`rejectattr` attribute and test
 /// names, `raise_exception`'s message and both `startingwith`/`endingwith`
@@ -631,7 +631,7 @@ fn ordinary_argument_conversions_are_byte_identical() {
     assert!(error.contains("boom"), "{error}");
 }
 
-/// Printable nested Bytes are charged their actual
+/// Review 2068: printable nested Bytes are charged their actual
 /// `escape_ascii` spelling. A 2 MiB printable map key renders to 2,097,160
 /// Display bytes (well under the 8 MiB bound), so both the central argument
 /// walker and the installed `string` filter must keep it byte-identical.
@@ -691,7 +691,7 @@ fn printable_bytes_map_keys_and_escaped_bytes_are_byte_identical() {
     assert_eq!(format!("{nested:?}").len(), expected_len + 2);
 }
 
-/// Sequential captures each start with a clean per-capture
+/// Review 2068: sequential captures each start with a clean per-capture
 /// budget, while a nested capture is charged to its own buffer and again to
 /// the outer buffer only when its value is written there. Every string here is
 /// valid and under 8 MiB, so the pre-hardening engine returned these exact
@@ -755,7 +755,7 @@ fn nested_capture_that_pushes_the_outer_over_is_refused() {
     );
 }
 
-/// A map key can itself be a compound. Jinja accepts
+/// Review 2058: a map key can itself be a compound. Jinja accepts
 /// `{[1]: 2}`, so a key holding N copies of an 8 MiB string used to pass both
 /// recursive walkers as a flat 32-byte charge and bypass every filter,
 /// argument and operator budget. Apply the same key expression to the seven
@@ -878,7 +878,7 @@ fn compound_map_keys_are_budgeted_before_stringification() {
     }
 }
 
-/// `{% set x %}` block captures, `{% filter %}` captures and macro
+/// Review 2058: `{% set x %}` block captures, `{% filter %}` captures and macro
 /// result buffers used a plain `String` outside the render sink. A loop of 8 MiB writes therefore
 /// grew without bound or aborted. Every capture now writes through a buffer
 /// that refuses the first byte over the same 8 MiB render bound.

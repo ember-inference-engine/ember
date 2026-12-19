@@ -1,4 +1,5 @@
 //! Row-source backing: the weight-plane mapping, hugetlb plane and
+//! residency primitives, moved out of `source.rs` unchanged.
 use super::*;
 /// A read-only memory mapping of one plane.
 ///
@@ -30,6 +31,34 @@ pub(super) struct MappedPlane {
     /// The owner sets it only after locking 100% of every plane and clears it in
     /// `LockHold::drop` before its owner mappings unmap.
     shared_locked: std::sync::OnceLock<std::sync::Arc<AtomicBool>>,
+    /// Active foreground request gathers reading this mapping before the boot
+    /// warm finishes (`!populated`). While nonzero, `EngramResidentWarm` yields
+    /// between 4 MiB chunks so background sequential reads never starve live
+    /// random faults behind a saturated NVMe queue.
+    foreground_readers: AtomicUsize,
+    foreground_mu: Mutex<()>,
+    foreground_cv: Condvar,
+}
+
+/// RAII token marking an active foreground gather against an unpopulated
+/// [`MappedPlane`]. Dropping the last active guard immediately wakes any
+/// yielded `EngramResidentWarm` workers.
+#[derive(Debug)]
+pub struct ForegroundGatherGuard {
+    map: std::sync::Arc<MappedPlane>,
+}
+
+impl Drop for ForegroundGatherGuard {
+    fn drop(&mut self) {
+        if self.map.foreground_readers.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let _guard = self
+                .map
+                .foreground_mu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.map.foreground_cv.notify_all();
+        }
+    }
 }
 
 // SAFETY: `MappedPlane` owns a read-only `MAP_PRIVATE` mapping. Moving it to
@@ -85,6 +114,50 @@ impl MappedPlane {
     /// mapping covering the same file extent.
     fn attach_shared_lock(&self, flag: std::sync::Arc<AtomicBool>) {
         let _ = self.shared_locked.set(flag);
+    }
+
+    /// Mark a foreground gather active while this mapping is still unpopulated.
+    /// Once the boot warm finishes (`is_populated() == true`), returns `None`
+    /// with a single `Acquire` load and zero atomic RMWs or locks.
+    pub(super) fn enter_foreground(map: &std::sync::Arc<Self>) -> Option<ForegroundGatherGuard> {
+        if map.is_populated() {
+            return None;
+        }
+        map.foreground_readers.fetch_add(1, Ordering::SeqCst);
+        Some(ForegroundGatherGuard {
+            map: std::sync::Arc::clone(map),
+        })
+    }
+
+    #[inline]
+    pub(super) fn has_foreground(&self) -> bool {
+        self.foreground_readers.load(Ordering::Acquire) > 0
+    }
+
+    pub(super) fn wait_while_foreground(&self, cancel: &AtomicBool) {
+        if self.foreground_readers.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut guard = self
+            .foreground_mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while self.foreground_readers.load(Ordering::SeqCst) > 0 && !cancel.load(Ordering::Acquire)
+        {
+            let (next, _) = self
+                .foreground_cv
+                .wait_timeout(guard, std::time::Duration::from_millis(10))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next;
+        }
+    }
+
+    pub(super) fn notify_foreground_waiters(&self) {
+        let _guard = self
+            .foreground_mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.foreground_cv.notify_all();
     }
 
     /// Copy plane bytes `offset..offset+len` (plane-relative, where the plane
@@ -166,9 +239,33 @@ const HUGE_PAGE_BYTES: usize = 2 << 20;
 /// the libc crate naming it.
 const MAP_HUGE_2MB: libc::c_int = 21 << 26;
 
-/// A whole plane in 2 MiB hugetlb pages.
+/// `MADV_COLLAPSE` (Linux 6.1+): synchronously collapse populated anonymous
+/// 4 KiB pages inside a 2 MiB-aligned VMA into 2 MiB transparent huge pages.
+#[cfg(target_os = "linux")]
+const MADV_COLLAPSE: libc::c_int = 25;
+
+/// Minimum resident scale plane size to fan out across parallel `O_DIRECT` /
+/// `pread` workers during boot.
+const PARALLEL_FILL_MIN_BYTES: usize = 16 << 20;
+
+/// Maximum concurrent reader threads per table for resident scale loading
+/// (two DSV4.1 tables already load in parallel -> up to 8 concurrent streams).
+const PARALLEL_FILL_MAX_WORKERS: usize = 4;
+
+/// How a [`HugePlane`] obtained its 2 MiB page backing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HugeBackingKind {
+    /// Explicit `MAP_HUGETLB | MAP_HUGE_2MB` from the static hugepage pool.
+    Hugetlb,
+    /// Strictly 2 MiB-aligned anonymous mapping hinted with `MADV_HUGEPAGE`
+    /// and optionally synchronously collapsed via `MADV_COLLAPSE`.
+    Thp,
+}
+
+/// A whole plane in 2 MiB huge pages (static `MAP_HUGETLB` or strictly
+/// 2 MiB-aligned anonymous THP).
 ///
-/// The scales plane is anonymous RAM, so `MAP_HUGETLB` can back its copy; the
+/// The scales plane is anonymous RAM, so 2 MiB pages can back its copy; the
 /// weight plane is a file mapping and cannot. `len` is the plane length and
 /// `map_len` its length rounded up to whole huge pages: the tail of the last
 /// page is outside the plane and no reader addresses it.
@@ -176,6 +273,8 @@ pub(super) struct HugePlane {
     ptr: *mut libc::c_void,
     len: usize,
     map_len: usize,
+    backing_kind: HugeBackingKind,
+    confirmed_huge: bool,
 }
 
 // SAFETY: `HugePlane` owns one anonymous mapping. Moving it to another thread
@@ -193,14 +292,17 @@ impl std::fmt::Debug for HugePlane {
         f.debug_struct("HugePlane")
             .field("len", &self.len)
             .field("map_len", &self.map_len)
+            .field("backing_kind", &self.backing_kind)
+            .field("confirmed_huge", &self.confirmed_huge)
             .finish()
     }
 }
 
 impl Drop for HugePlane {
     fn drop(&mut self) {
-        // SAFETY: `ptr` and `map_len` are exactly the values `mmap` returned
-        // in `with_flags`, which checked `ptr != MAP_FAILED`.
+        // SAFETY: `ptr` and `map_len` are exactly the live mapping owned by
+        // `self` (either returned directly by `mmap` in `with_flags` or trimmed
+        // to exact 2 MiB boundaries in `new_aligned_thp`).
         unsafe {
             libc::munmap(self.ptr, self.map_len);
         }
@@ -208,11 +310,8 @@ impl Drop for HugePlane {
 }
 
 impl HugePlane {
-    /// Reserve `len` bytes in 2 MiB pages, or `None` when the pool cannot
-    /// serve it. `None` covers every refusal — no free pages, a kernel or
-    /// seccomp policy without `MAP_HUGETLB`, or a length that cannot be
-    /// rounded up without overflowing — because the caller has the heap copy
-    /// to fall back on and a short pool must not fail a boot.
+    /// Reserve `len` bytes in explicit 2 MiB `MAP_HUGETLB` pages, or `None`
+    /// when the static pool cannot serve it.
     pub(super) fn new(len: usize) -> Option<Self> {
         #[cfg(target_os = "linux")]
         {
@@ -228,10 +327,129 @@ impl HugePlane {
         }
     }
 
+    /// Reserve `len` bytes in explicit 2 MiB `MAP_HUGETLB` pages when the
+    /// static pool has capacity, falling back automatically to a strictly
+    /// 2 MiB-aligned anonymous THP mapping (`MADV_HUGEPAGE`) so hosts without
+    /// pre-reserved `nr_hugepages` still get 2 MiB PMD alignment and
+    /// zero-bounce block-aligned `O_DIRECT` reads.
+    pub(super) fn new_preferred(len: usize) -> Option<Self> {
+        if let Some(plane) = Self::new(len) {
+            return Some(plane);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Self::new_aligned_thp(len)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    /// Reserve `len` bytes in a strictly 2 MiB-aligned anonymous mapping hinted
+    /// with `MADV_HUGEPAGE`, trimming leading/trailing unaligned virtual pages
+    /// so the mapping base and length are exact multiples of 2 MiB.
+    #[cfg(target_os = "linux")]
+    pub(super) fn new_aligned_thp(len: usize) -> Option<Self> {
+        if len == 0 {
+            return None;
+        }
+        let map_len = len.checked_add(HUGE_PAGE_BYTES - 1)? / HUGE_PAGE_BYTES * HUGE_PAGE_BYTES;
+        let alloc_len = map_len.checked_add(HUGE_PAGE_BYTES)?;
+        // SAFETY: `alloc_len` is a non-zero multiple of `HUGE_PAGE_BYTES`
+        // (hence page-aligned); `MAP_PRIVATE | MAP_ANONYMOUS` takes no fd and
+        // `MAP_FAILED` is checked immediately below.
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                alloc_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return None;
+        }
+        let raw_addr = raw as usize;
+        let Some(aligned_addr) = raw_addr
+            .checked_add(HUGE_PAGE_BYTES - 1)
+            .map(|addr| addr & !(HUGE_PAGE_BYTES - 1))
+        else {
+            // SAFETY: `raw` and `alloc_len` are the exact mapping returned above.
+            unsafe {
+                libc::munmap(raw, alloc_len);
+            }
+            return None;
+        };
+        let lead = aligned_addr - raw_addr;
+        let tail = alloc_len - lead - map_len;
+        if lead > 0 {
+            // SAFETY: `raw_addr` and `aligned_addr` are both OS page-aligned
+            // and `lead < HUGE_PAGE_BYTES <= alloc_len`, so `[raw, raw + lead)`
+            // is a valid prefix of the mapping just created.
+            unsafe {
+                libc::munmap(raw, lead);
+            }
+        }
+        if tail > 0 {
+            // SAFETY: `aligned_addr + map_len` is 2 MiB-aligned and
+            // `lead + map_len + tail == alloc_len`, so `[aligned + map_len,
+            // raw + alloc_len)` is the exact trailing suffix of the mapping.
+            unsafe {
+                libc::munmap((aligned_addr + map_len) as *mut libc::c_void, tail);
+            }
+        }
+        let ptr = aligned_addr as *mut libc::c_void;
+        // SAFETY: `[ptr, ptr + map_len)` is a live 2 MiB-aligned anonymous
+        // mapping owned by this value; `MADV_HUGEPAGE` is advisory.
+        unsafe {
+            let _ = libc::madvise(ptr, map_len, libc::MADV_HUGEPAGE);
+        }
+        Some(Self {
+            ptr,
+            len,
+            map_len,
+            backing_kind: HugeBackingKind::Thp,
+            confirmed_huge: false,
+        })
+    }
+
+    /// Best-effort synchronous THP collapse (`MADV_COLLAPSE`, Linux 6.1+)
+    /// after populating a 2 MiB-aligned anonymous mapping.
+    ///
+    /// Returns `true` when 2 MiB backing is confirmed by the kernel (always
+    /// `true` for `MAP_HUGETLB`, or when `MADV_COLLAPSE` succeeds on a plane of
+    /// at least one 2 MiB page). Older kernels or `THP=never` hosts ignore the
+    /// hint cleanly without failing boot.
+    pub(super) fn try_collapse(&mut self) -> bool {
+        if self.backing_kind == HugeBackingKind::Hugetlb {
+            self.confirmed_huge = true;
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if self.len >= HUGE_PAGE_BYTES {
+            // SAFETY: `[self.ptr, self.ptr + self.map_len)` is a live,
+            // exclusively owned (`&mut self`), 2 MiB-aligned anonymous mapping.
+            let rc = unsafe { libc::madvise(self.ptr, self.map_len, MADV_COLLAPSE) };
+            if rc == 0 {
+                self.confirmed_huge = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether this plane is backed by kernel-confirmed 2 MiB huge pages
+    /// (`MAP_HUGETLB` or successful synchronous `MADV_COLLAPSE`).
+    pub(super) fn is_confirmed_huge(&self) -> bool {
+        self.confirmed_huge
+    }
+
     /// The mapping constructor with the mapping flags supplied. Production
-    /// always asks for 2 MiB pages ([`Self::new`]); the test on a host with
-    /// no hugepage pool passes plain anonymous flags to exercise the
-    /// page-rounding, fill and read-back path itself.
+    /// asks for 2 MiB pages ([`Self::new`] / [`Self::new_preferred`]); tests
+    /// pass plain anonymous flags to exercise page-rounding and read-back.
     pub(super) fn with_flags(len: usize, flags: libc::c_int) -> Option<Self> {
         if len == 0 {
             return None;
@@ -253,7 +471,21 @@ impl HugePlane {
         if ptr == libc::MAP_FAILED {
             return None;
         }
-        Some(Self { ptr, len, map_len })
+        #[cfg(target_os = "linux")]
+        let is_hugetlb = (flags & libc::MAP_HUGETLB) != 0;
+        #[cfg(not(target_os = "linux"))]
+        let is_hugetlb = false;
+        Some(Self {
+            ptr,
+            len,
+            map_len,
+            backing_kind: if is_hugetlb {
+                HugeBackingKind::Hugetlb
+            } else {
+                HugeBackingKind::Thp
+            },
+            confirmed_huge: is_hugetlb,
+        })
     }
 
     /// The plane's bytes, for the one copy that fills it.
@@ -280,14 +512,79 @@ impl std::ops::Deref for HugePlane {
     }
 }
 
+fn parallel_fill_workers(len: usize) -> usize {
+    if len < PARALLEL_FILL_MIN_BYTES {
+        return 1;
+    }
+    let by_size = (len / (8 << 20)).max(1);
+    let by_cpu = std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).max(1))
+        .unwrap_or(2);
+    by_size.min(by_cpu).clamp(1, PARALLEL_FILL_MAX_WORKERS)
+}
+
+/// Read `out` from `reader` at `file_off`, splitting any non-block-multiple
+/// tail so the entire aligned prefix takes `DirectReader`'s zero-bounce
+/// `O_DIRECT` path instead of bouncing the whole multi-gigabyte plane through
+/// scratch RAM.
+fn read_aligned_direct_into(
+    reader: &mut crate::direct_io::DirectReader,
+    file_off: u64,
+    out: &mut [u8],
+) -> Result<()> {
+    let block = reader.block().max(1);
+    let aligned_len = out.len() & !(block - 1);
+    let (head, tail) = out.split_at_mut(aligned_len);
+    if !head.is_empty() {
+        reader
+            .read_exact_at(file_off, head)
+            .map_err(|e| Error::Container(format!("engram plane pread: {e}")))?;
+    }
+    if !tail.is_empty() {
+        reader
+            .read_exact_at(file_off + aligned_len as u64, tail)
+            .map_err(|e| Error::Container(format!("engram plane pread: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Positional exact read looping over partial POSIX `pread` returns (including
+/// Linux's 2 GiB - 4 KiB single-syscall ceiling).
+fn read_exact_file_at(
+    file: &File,
+    mut file_off: u64,
+    plane_off: u64,
+    mut dst: &mut [u8],
+    plane: &str,
+    layer: u32,
+) -> Result<()> {
+    let total = dst.len();
+    let mut done = 0usize;
+    while !dst.is_empty() {
+        let got = file
+            .read_at(dst, file_off)
+            .map_err(|e| Error::Container(format!("engram plane pread: {e}")))?;
+        if got == 0 {
+            return Err(Error::Container(format!(
+                "engram table {layer} {plane} short read at plane offset {plane_off}: \
+                 {done} of {total} B"
+            )));
+        }
+        done += got;
+        file_off += got as u64;
+        dst = &mut dst[got..];
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub(super) enum Backing {
     /// The whole plane in memory. Shared so a read-ahead fork does not copy
     /// the resident scales plane (2.9 GiB per table on the DSV41 package).
     Ram(std::sync::Arc<Vec<u8>>),
-    /// The whole plane in 2 MiB hugetlb pages. Only the scales plane takes
-    /// this arm (`EMBER_ENGRAM_SCALES_HUGETLB`): the weight plane is a file
-    /// mapping, which `MAP_HUGETLB` cannot back. Shared across forks.
+    /// The whole plane in 2 MiB hugetlb/THP pages. Only the scales plane takes
+    /// this arm: the weight plane is a file mapping, which `MAP_HUGETLB` cannot
+    /// back. Shared across forks.
     Huge(std::sync::Arc<HugePlane>),
     /// The plane is `base..base+len` inside one open file, read positionally.
     Disk { file: File, base: u64, len: u64 },
@@ -353,6 +650,20 @@ impl Backing {
                 std::io::Error::last_os_error()
             )));
         }
+        #[cfg(target_os = "linux")]
+        {
+            // Default to `MADV_RANDOM` so scattered 256-byte row gathers never
+            // trigger speculative sequential readahead when the boot warm is
+            // off, skipped, or still in flight. `EngramResidentWarm::walk`
+            // keeps `MADV_RANDOM` active and issues per-chunk `MADV_WILLNEED`
+            // readahead before `MADV_POPULATE_READ` so concurrent foreground
+            // faults never suffer `VM_SEQ_READ` read amplification.
+            // SAFETY: `ptr..ptr+map_len` is the live page-aligned mapping just
+            // returned by `mmap`; `MADV_RANDOM` only updates VMA readahead advice.
+            unsafe {
+                libc::madvise(ptr, map_len, libc::MADV_RANDOM);
+            }
+        }
         Ok(Backing::Mapped {
             map: std::sync::Arc::new(MappedPlane {
                 ptr,
@@ -365,6 +676,9 @@ impl Backing {
                 populated: AtomicBool::new(false),
                 locked: AtomicBool::new(false),
                 shared_locked: std::sync::OnceLock::new(),
+                foreground_readers: AtomicUsize::new(0),
+                foreground_mu: Mutex::new(()),
+                foreground_cv: Condvar::new(),
             }),
             base,
             len,
@@ -453,12 +767,158 @@ impl Backing {
                 }
             }
             Backing::Direct { reader, base, .. } => {
-                reader
-                    .read_exact_at(*base + offset, dst)
-                    .map_err(|e| Error::Container(format!("engram plane pread: {e}")))?;
+                read_aligned_direct_into(reader, *base + offset, dst)?;
             }
         }
         Ok(())
+    }
+
+    /// Fill `dst` from `[offset, offset + dst.len())`, striping large `Direct`
+    /// and `Disk` reads across parallel 2 MiB-aligned workers so resident
+    /// scale-plane loading saturates NVMe queue depth and avoids `O_DIRECT`
+    /// bounce copies on non-block-multiple trailing lengths.
+    pub(super) fn copy_into_parallel(
+        &mut self,
+        offset: u64,
+        dst: &mut [u8],
+        plane: &str,
+        layer: u32,
+    ) -> Result<()> {
+        let len = dst.len() as u64;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| Error::Container("engram plane read overflows u64".to_string()))?;
+        if end > self.len() {
+            return Err(Error::Container(format!(
+                "engram table {layer} {plane} read [{offset}, {end}) exceeds its {} B",
+                self.len()
+            )));
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let workers = parallel_fill_workers(dst.len());
+        match self {
+            Backing::Direct { reader, base, .. } => {
+                let file_base = *base + offset;
+                if workers <= 1 {
+                    return read_aligned_direct_into(reader, file_base, dst);
+                }
+                let mut extra_readers = Vec::with_capacity(workers - 1);
+                for _ in 1..workers {
+                    match reader.reopen() {
+                        Ok(r) => extra_readers.push(r),
+                        Err(_) => break,
+                    }
+                }
+                let active_workers = 1 + extra_readers.len();
+                if active_workers <= 1 {
+                    return read_aligned_direct_into(reader, file_base, dst);
+                }
+                let stripe = dst
+                    .len()
+                    .div_ceil(active_workers)
+                    .next_multiple_of(HUGE_PAGE_BYTES)
+                    .max(HUGE_PAGE_BYTES);
+                let mut chunks: Vec<(u64, &mut [u8])> = Vec::with_capacity(active_workers);
+                let mut rel = 0u64;
+                for chunk in dst.chunks_mut(stripe) {
+                    let clen = chunk.len() as u64;
+                    chunks.push((file_base + rel, chunk));
+                    rel += clen;
+                }
+                if chunks.len() <= 1 {
+                    let (off, buf) = chunks.remove(0);
+                    return read_aligned_direct_into(reader, off, buf);
+                }
+                let (first_off, first_buf) = chunks.remove(0);
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(chunks.len());
+                    for ((chunk_off, chunk_buf), mut w_reader) in
+                        chunks.into_iter().zip(extra_readers.into_iter())
+                    {
+                        handles.push(scope.spawn(move || {
+                            read_aligned_direct_into(&mut w_reader, chunk_off, chunk_buf)
+                        }));
+                    }
+                    let first_res = read_aligned_direct_into(reader, first_off, first_buf);
+                    let mut first_err = first_res.err();
+                    for handle in handles {
+                        let res = handle
+                            .join()
+                            .map_err(|_| Error::Container("engram direct fill worker panicked".into()))
+                            .and_then(|r| r);
+                        if first_err.is_none() {
+                            first_err = res.err();
+                        }
+                    }
+                    match first_err {
+                        Some(e) => Err(e),
+                        None => Ok(()),
+                    }
+                })
+            }
+            Backing::Disk { file, base, .. } => {
+                let file_base = *base + offset;
+                if workers <= 1 {
+                    return read_exact_file_at(file, file_base, offset, dst, plane, layer);
+                }
+                let stripe = dst
+                    .len()
+                    .div_ceil(workers)
+                    .next_multiple_of(HUGE_PAGE_BYTES)
+                    .max(HUGE_PAGE_BYTES);
+                let mut chunks: Vec<(u64, u64, &mut [u8])> = Vec::with_capacity(workers);
+                let mut rel = 0u64;
+                for chunk in dst.chunks_mut(stripe) {
+                    let clen = chunk.len() as u64;
+                    chunks.push((file_base + rel, offset + rel, chunk));
+                    rel += clen;
+                }
+                let (first_file_off, first_plane_off, first_buf) = chunks.remove(0);
+                let file_ref: &File = file;
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(chunks.len());
+                    for (chunk_file_off, chunk_plane_off, chunk_buf) in chunks {
+                        handles.push(scope.spawn(move || {
+                            read_exact_file_at(
+                                file_ref,
+                                chunk_file_off,
+                                chunk_plane_off,
+                                chunk_buf,
+                                plane,
+                                layer,
+                            )
+                        }));
+                    }
+                    let first_res = read_exact_file_at(
+                        file_ref,
+                        first_file_off,
+                        first_plane_off,
+                        first_buf,
+                        plane,
+                        layer,
+                    );
+                    let mut first_err = first_res.err();
+                    for handle in handles {
+                        let res = handle
+                            .join()
+                            .map_err(|_| Error::Container("engram disk fill worker panicked".into()))
+                            .and_then(|r| r);
+                        if first_err.is_none() {
+                            first_err = res.err();
+                        }
+                    }
+                    match first_err {
+                        Some(e) => Err(e),
+                        None => Ok(()),
+                    }
+                })
+            }
+            Backing::Ram(_) | Backing::Huge(_) | Backing::Mapped { .. } => {
+                self.copy_into(offset, dst, plane, layer)
+            }
+        }
     }
 
     /// Borrow the full in-memory/mapped plane as a contiguous slice when this
@@ -477,6 +937,20 @@ impl Backing {
     /// file, and `SourceStats::reads` counts only file reads).
     pub(super) fn is_disk(&self) -> bool {
         matches!(self, Backing::Disk { .. } | Backing::Direct { .. })
+    }
+
+    /// Whether this plane is backed by a read-only file mapping (`mmap`).
+    pub(super) fn is_mapped(&self) -> bool {
+        matches!(self, Backing::Mapped { .. })
+    }
+
+    /// Enter a foreground gather guard when this plane is an unpopulated
+    /// `mmap`, pausing concurrent `EngramResidentWarm` chunks until dropped.
+    pub(super) fn enter_foreground(&self) -> Option<ForegroundGatherGuard> {
+        match self {
+            Backing::Mapped { map, .. } => MappedPlane::enter_foreground(map),
+            _ => None,
+        }
     }
 
     /// Whether this plane is a mapping whose page tables the boot's resident
@@ -867,20 +1341,93 @@ impl MappedWeights {
     pub fn advise_hugepage(&self) {
         #[cfg(target_os = "linux")]
         {
-            let (first, last) = self.page_span(0, self.len);
-            if first >= last {
-                return;
-            }
-            let bytes = (last - first) as usize;
-            // SAFETY: `first..last` is inside the mapping and page aligned;
-            // `madvise` only changes the range's page-size advice.
-            unsafe {
-                libc::madvise(
-                    self.at_mapping(first) as *mut libc::c_void,
-                    bytes,
-                    libc::MADV_HUGEPAGE,
-                );
-            }
+            self.advise_whole_plane(libc::MADV_HUGEPAGE);
+        }
+    }
+
+    /// Best-effort `MADV_SEQUENTIAL` over the plane's pages so a sequential
+    /// boot-time residency walk doubles kernel readahead and streams large
+    /// folios instead of stalling on default 128 KiB readahead windows.
+    pub fn advise_sequential(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.advise_whole_plane(libc::MADV_SEQUENTIAL);
+        }
+    }
+
+    /// Whether any foreground request gather is currently reading this mapping
+    /// before the boot warm finishes.
+    #[inline]
+    pub(crate) fn has_foreground(&self) -> bool {
+        self.map.has_foreground()
+    }
+
+    /// Park the calling background warm worker while any foreground request
+    /// gather is reading this mapping, or until `cancel` is asserted.
+    pub(crate) fn wait_while_foreground(&self, cancel: &AtomicBool) {
+        self.map.wait_while_foreground(cancel);
+    }
+
+    /// Wake any background warm worker parked in [`Self::wait_while_foreground`].
+    pub(crate) fn notify_foreground_waiters(&self) {
+        self.map.notify_foreground_waiters();
+    }
+
+    /// Best-effort `MADV_WILLNEED` readahead for `[offset, offset + len)`.
+    ///
+    /// Initiates sequential large-folio kernel readahead for this warm chunk
+    /// even while the VMA keeps `MADV_RANDOM` (`VM_RAND_READ`), so concurrent
+    /// live random row gathers suffer zero sequential read amplification.
+    pub fn willneed(&self, offset: u64, len: u64) {
+        #[cfg(target_os = "linux")]
+        {
+            self.advise_range(offset, len, libc::MADV_WILLNEED);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (offset, len);
+        }
+    }
+
+    /// Best-effort `MADV_RANDOM` over the plane's pages so live serving row
+    /// gathers (256 B hashed lookups across the plane) disable speculative
+    /// sequential readahead and avoid read amplification on any cold page.
+    pub fn advise_random(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.advise_whole_plane(libc::MADV_RANDOM);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn advise_whole_plane(&self, advice: libc::c_int) {
+        self.advise_range(0, self.len, advice);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn advise_range(&self, offset: u64, len: u64, advice: libc::c_int) {
+        if len == 0 {
+            return;
+        }
+        let Some(end) = offset.checked_add(len) else {
+            return;
+        };
+        if end > self.len {
+            return;
+        }
+        let (first, last) = self.page_span(offset, len);
+        if first >= last {
+            return;
+        }
+        let Ok(bytes) = usize::try_from(last - first) else {
+            return;
+        };
+        // SAFETY: `first..last` is inside the live mapping and page aligned
+        // (`page_span`); `madvise` with VMA hint or readahead flags
+        // (`MADV_HUGEPAGE`, `MADV_SEQUENTIAL`, `MADV_RANDOM`, `MADV_WILLNEED`)
+        // only updates advisory VMA or page-cache state.
+        unsafe {
+            libc::madvise(self.at_mapping(first) as *mut libc::c_void, bytes, advice);
         }
     }
 
@@ -921,6 +1468,103 @@ impl MappedWeights {
         if status != 0 {
             return Err(Error::Container(format!(
                 "Engram resident: mlock of {count} B at mapping offset {first} \
+                 (plane [{offset}, {end})): {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Arm `offset..offset+len` of the plane with `mlock2(MLOCK_ONFAULT)` so
+    /// subsequent parallel `MADV_POPULATE_READ` faults pin each page into the
+    /// unevictable LRU in one pass without `mmap_write_lock` stalls or a
+    /// second PTE walk.
+    ///
+    /// Fails on kernels or seccomp policies without `mlock2` (`ENOSYS`/`EINVAL`)
+    /// or when `RLIMIT_MEMLOCK` cannot cover the range (`ENOMEM`/`EPERM`); the
+    /// caller then falls back to frontier-batched `mlock(2)`.
+    pub fn lock_onfault(&self, offset: u64, len: u64) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = offset.checked_add(len).ok_or_else(|| {
+            Error::Container("Engram resident: lock_onfault range overflows u64".to_string())
+        })?;
+        if end > self.len {
+            return Err(Error::Container(format!(
+                "Engram resident: lock_onfault [{offset}, {end}) exceeds the {} B plane",
+                self.len
+            )));
+        }
+        let (first, last) = self.page_span(offset, end - offset);
+        if first >= last {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            const MLOCK_ONFAULT: libc::c_uint = 0x01;
+            let count = usize::try_from(last - first).map_err(|_| {
+                Error::Container("Engram resident: lock_onfault range does not fit usize".into())
+            })?;
+            // SAFETY: `first..last` is page aligned and inside the live
+            // mapping (`page_span`); `SYS_mlock2` only updates VMA lock flags
+            // for that range and retains no pointers.
+            let status = unsafe {
+                libc::syscall(
+                    libc::SYS_mlock2,
+                    self.at_mapping(first) as *const libc::c_void,
+                    count,
+                    MLOCK_ONFAULT,
+                )
+            };
+            if status != 0 {
+                return Err(Error::Container(format!(
+                    "Engram resident: mlock2(MLOCK_ONFAULT) of {count} B at mapping offset \
+                     {first} (plane [{offset}, {end})): {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (first, last);
+            Err(Error::Container(
+                "Engram resident: mlock2(MLOCK_ONFAULT) is unsupported on this platform"
+                    .to_string(),
+            ))
+        }
+    }
+
+    /// Unlock `offset..offset+len` of the plane via `munlock(2)`, releasing
+    /// `VM_LOCKED` / `VM_LOCKONFAULT` on cancel or fallback so `VmLck` never
+    /// stays charged for unpopulated pages.
+    pub fn unlock(&self, offset: u64, len: u64) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = offset.checked_add(len).ok_or_else(|| {
+            Error::Container("Engram resident: unlock range overflows u64".to_string())
+        })?;
+        if end > self.len {
+            return Err(Error::Container(format!(
+                "Engram resident: unlock [{offset}, {end}) exceeds the {} B plane",
+                self.len
+            )));
+        }
+        let (first, last) = self.page_span(offset, end - offset);
+        if first >= last {
+            return Ok(());
+        }
+        let count = usize::try_from(last - first).map_err(|_| {
+            Error::Container("Engram resident: unlock range does not fit usize".to_string())
+        })?;
+        // SAFETY: `first..last` is page aligned and inside the live mapping
+        // (`page_span`); `munlock` only clears lock flags on that VMA range.
+        let status = unsafe { libc::munlock(self.at_mapping(first) as *const libc::c_void, count) };
+        if status != 0 {
+            return Err(Error::Container(format!(
+                "Engram resident: munlock of {count} B at mapping offset {first} \
                  (plane [{offset}, {end})): {}",
                 std::io::Error::last_os_error()
             )));

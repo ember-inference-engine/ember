@@ -3,7 +3,7 @@ use super::*;
 
 /// The serial/prefill seam: an EOS ends the answer by default, is counted
 /// and skipped under `ignore_eos`, and cannot end it until `min_tokens`
-/// non-terminal tokens have been generated.
+/// non-terminal tokens have been generated (`docs/186`).
 #[test]
 fn token_holdback_matches_the_official_longest_sequence_and_releases_a_near_match() {
     // A fully matched sequence takes the longest match and drops every
@@ -37,7 +37,7 @@ fn token_holdback_matches_the_official_longest_sequence_and_releases_a_near_matc
     );
 }
 
-/// A client token stop and generation logprobs run
+/// Review 3056 notes: a client token stop and generation logprobs run
 /// through the same hold-back. The held ids and their logprob rows release
 /// together, so `out.len() == entries.len()` at every publication and at
 /// finalization.
@@ -191,7 +191,7 @@ fn the_template_replay_seam_applies_the_eos_policy() {
     ));
 }
 
-/// Template replay used to de-duplicate a pending
+/// Review 3056 blocker 3: template replay used to de-duplicate a pending
 /// token by value, so a model that sampled `A, A` never pushed the second
 /// A into the stop hold-back. A launch-kind check distinguishes a
 /// snapshot's republished token from a real second sample.
@@ -407,7 +407,7 @@ fn the_dense_commit_applies_the_eos_policy() {
 
 /// A status-2 completion row at the request's spent budget is the device's
 /// `max_new_tokens` finish, not a model stop: the row's last id is content
-/// and the lane ends at `length`. The speculative lane already
+/// and the lane ends at `length` (docs/25). The speculative lane already
 /// reads that ending as `End::Length`; reading it as a stop here makes a
 /// capped native tool call reach the finalizer as a stop inside an emitted
 /// frame; a stopped frame is content now, so this pins the device ending.
@@ -605,6 +605,7 @@ fn an_intermediate_prefill_does_not_sample_a_pending_stop() {
     let reports = [
         crate::contract_stage::Report {
             graph: "init1".into(),
+            bytes: 0,
             skipped: Vec::new(),
             sample: false,
             pending_input: false,
@@ -616,6 +617,7 @@ fn an_intermediate_prefill_does_not_sample_a_pending_stop() {
         },
         crate::contract_stage::Report {
             graph: "prefill64".into(),
+            bytes: 0,
             skipped: Vec::new(),
             sample: false,
             pending_input: false,
@@ -627,6 +629,7 @@ fn an_intermediate_prefill_does_not_sample_a_pending_stop() {
         },
         crate::contract_stage::Report {
             graph: "prefill64".into(),
+            bytes: 0,
             skipped: Vec::new(),
             sample: true,
             pending_input: false,

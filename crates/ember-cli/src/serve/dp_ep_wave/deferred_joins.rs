@@ -1,0 +1,2640 @@
+//! Deferred continuous DP-EP join queue and cold shared-head pioneer gating.
+//!
+//! Extracted from `serve/dp_ep_wave.rs` to keep the wave loop module under the
+//! repository file-size guard.
+
+use std::collections::hash_map::RandomState;
+use std::collections::VecDeque;
+use std::hash::BuildHasher;
+use std::sync::mpsc::Receiver;
+use std::sync::OnceLock;
+
+use super::super::admit::{PreparedBatchAdmission, PreparedBatchJoin, PreparedJoinOutcome};
+use super::super::*;
+use super::{dp_ep_join_epoch, DP_EP_BARRIER_PATH};
+use crate::rank_group::RankWorld;
+
+const INLINE_SLOT_WORDS: usize = 8; // Covers up to 512 physical lanes/rank on the stack.
+const INLINE_PIONEER_CAP: usize = 8;
+
+/// Maximum time a continuous DP-EP join stays deferred waiting on an
+/// `Entry::InFlight` background `dp-ep-prep` worker before falling back to a
+/// blocking consume so a stalled worker can never starve a request.
+const DP_EP_PRE_PREP_DEFER_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Process-local randomized salt for open-addressed `SharedHeadKey` hashing so
+/// adversarial prompt/preamble digests cannot induce predictable probe chains.
+fn pioneer_hash_salt() -> u64 {
+    static SALT: OnceLock<u64> = OnceLock::new();
+    *SALT.get_or_init(|| {
+        let state = RandomState::new();
+        let h = state.hash_one(0x9e37_79b9_7f4a_7c15u64);
+        h | 1
+    })
+}
+
+#[inline]
+fn hash_shared_head_key(key: SharedHeadKey, salt: u64) -> u64 {
+    let tag =
+        ((u64::from(key.arm == StateArm::Speculative)) << 1) | u64::from(key.reasoning_expected);
+    let mut x = key.digest ^ (key.boundary as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ salt;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= tag.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn lane_is_decode_ready(lane: &Live) -> bool {
+    !lane.done && lane.prefill.is_none() && lane.mtp_prefill.is_none()
+}
+
+/// Bitset of occupied physical lane slots in `0..max_batch` with a monotonic
+/// lowest-free-word cursor.
+///
+/// Mirrors `free_slot_for_lanes(lives, max_batch)` (`lowest s in 0..max_batch`
+/// absent from `lives`) in `O(lives.len() + max_batch / 64)` setup and `O(1)`
+/// amortized lookup/mark across a batch of sequential admissions that only
+/// push new lanes onto `lives`.
+struct OccupiedSlotSet {
+    max_batch: usize,
+    words_len: usize,
+    next_word: usize,
+    inline: [u64; INLINE_SLOT_WORDS],
+    heap: Vec<u64>,
+}
+
+impl OccupiedSlotSet {
+    fn from_lanes(lives: &[Live], max_batch: usize) -> Self {
+        let words_len = max_batch.div_ceil(64);
+        let mut inline = [0u64; INLINE_SLOT_WORDS];
+        let mut heap = if words_len > INLINE_SLOT_WORDS {
+            vec![0u64; words_len]
+        } else {
+            Vec::new()
+        };
+        let words: &mut [u64] = if words_len > INLINE_SLOT_WORDS {
+            &mut heap
+        } else {
+            &mut inline[..words_len]
+        };
+        // Mark trailing out-of-range bits in the final word as occupied so
+        // `word != u64::MAX` is an exact test for a free slot in `0..max_batch`.
+        let rem = max_batch & 63;
+        if rem != 0 && words_len > 0 {
+            words[words_len - 1] = !((1u64 << rem) - 1);
+        }
+        for lane in lives {
+            if let Ok(slot) = usize::try_from(lane.slot) {
+                if slot < max_batch {
+                    words[slot >> 6] |= 1u64 << (slot & 63);
+                }
+            }
+        }
+        let mut set = Self {
+            max_batch,
+            words_len,
+            next_word: 0,
+            inline,
+            heap,
+        };
+        set.advance_cursor();
+        set
+    }
+
+    #[inline]
+    fn words(&self) -> &[u64] {
+        if self.words_len > INLINE_SLOT_WORDS {
+            &self.heap
+        } else {
+            &self.inline[..self.words_len]
+        }
+    }
+
+    #[inline]
+    fn words_mut(&mut self) -> &mut [u64] {
+        if self.words_len > INLINE_SLOT_WORDS {
+            &mut self.heap
+        } else {
+            &mut self.inline[..self.words_len]
+        }
+    }
+
+    #[inline]
+    fn advance_cursor(&mut self) {
+        let words = self.words();
+        let mut idx = self.next_word;
+        while idx < self.words_len && words[idx] == u64::MAX {
+            idx += 1;
+        }
+        self.next_word = idx;
+    }
+
+    #[inline]
+    fn peek_free(&self) -> Option<usize> {
+        if self.next_word >= self.words_len {
+            return None;
+        }
+        let word = self.words()[self.next_word];
+        debug_assert_ne!(word, u64::MAX);
+        let slot = (self.next_word << 6) + (!word).trailing_zeros() as usize;
+        (slot < self.max_batch).then_some(slot)
+    }
+
+    #[inline]
+    fn mark_slot(&mut self, slot: i64) {
+        let Ok(slot) = usize::try_from(slot) else {
+            return;
+        };
+        if slot >= self.max_batch {
+            return;
+        }
+        let word_idx = slot >> 6;
+        let became_full = {
+            let words = self.words_mut();
+            words[word_idx] |= 1u64 << (slot & 63);
+            words[word_idx] == u64::MAX
+        };
+        if word_idx == self.next_word && became_full {
+            self.advance_cursor();
+        }
+    }
+}
+
+/// Compact deduplicated set of active rank-local [`SharedHeadKey`] pioneers.
+///
+/// Uses an inline 8-slot stack array with zero heap allocation for the common
+/// single/small-preamble case and spills to a seeded open-addressed table once
+/// distinct pioneers exceed `INLINE_PIONEER_CAP`, keeping membership and
+/// insertion `O(1)` at C256–C512 per rank.
+struct ActivePioneerSet {
+    inline: [Option<SharedHeadKey>; INLINE_PIONEER_CAP],
+    inline_len: usize,
+    table: Vec<Option<SharedHeadKey>>,
+    table_len: usize,
+    salt: u64,
+}
+
+impl ActivePioneerSet {
+    fn from_lanes(lives: &[Live]) -> Self {
+        let mut set = Self {
+            inline: [None; INLINE_PIONEER_CAP],
+            inline_len: 0,
+            table: Vec::new(),
+            table_len: 0,
+            salt: 0,
+        };
+        for lane in lives {
+            if let Some(key) = lane.active_shared_head_pioneer() {
+                set.insert(key);
+            }
+        }
+        set
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.inline_len == 0 && self.table_len == 0
+    }
+
+    #[inline]
+    fn contains(&self, key: &SharedHeadKey) -> bool {
+        if self.table.is_empty() {
+            return self.inline[..self.inline_len]
+                .iter()
+                .any(|slot| slot.as_ref() == Some(key));
+        }
+        let mask = self.table.len() - 1;
+        let mut idx = (hash_shared_head_key(*key, self.salt) as usize) & mask;
+        loop {
+            match self.table[idx] {
+                Some(existing) if existing == *key => return true,
+                Some(_) => idx = (idx + 1) & mask,
+                None => return false,
+            }
+        }
+    }
+
+    fn insert(&mut self, key: SharedHeadKey) -> bool {
+        if self.table.is_empty() {
+            for existing in &self.inline[..self.inline_len] {
+                if *existing == Some(key) {
+                    return false;
+                }
+            }
+            if self.inline_len < INLINE_PIONEER_CAP {
+                self.inline[self.inline_len] = Some(key);
+                self.inline_len += 1;
+                return true;
+            }
+            self.promote_to_table();
+        }
+        if (self.table_len + 1) * 2 > self.table.len() {
+            self.grow_table(self.table.len() * 2);
+        }
+        Self::insert_into_table(&mut self.table, self.salt, &mut self.table_len, key)
+    }
+
+    fn promote_to_table(&mut self) {
+        self.salt = pioneer_hash_salt();
+        self.table = vec![None; INLINE_PIONEER_CAP * 4];
+        self.table_len = 0;
+        for slot in &mut self.inline[..self.inline_len] {
+            if let Some(k) = slot.take() {
+                Self::insert_into_table(&mut self.table, self.salt, &mut self.table_len, k);
+            }
+        }
+        self.inline_len = 0;
+    }
+
+    fn grow_table(&mut self, new_cap: usize) {
+        let mut next = vec![None; new_cap.max(32)];
+        let mut next_len = 0usize;
+        for k in self.table.drain(..).flatten() {
+            Self::insert_into_table(&mut next, self.salt, &mut next_len, k);
+        }
+        self.table = next;
+        self.table_len = next_len;
+    }
+
+    #[inline]
+    fn insert_into_table(
+        table: &mut [Option<SharedHeadKey>],
+        salt: u64,
+        len: &mut usize,
+        key: SharedHeadKey,
+    ) -> bool {
+        let mask = table.len() - 1;
+        let mut idx = (hash_shared_head_key(key, salt) as usize) & mask;
+        loop {
+            match table[idx] {
+                Some(existing) if existing == key => return false,
+                Some(_) => idx = (idx + 1) & mask,
+                None => {
+                    table[idx] = Some(key);
+                    *len += 1;
+                    return true;
+                }
+            }
+        }
+    }
+
+    fn iter_narrow_keys(
+        &self,
+    ) -> impl Iterator<Item = crate::dual_mode::runtime::NarrowHeadKey> + '_ {
+        let slice: &[Option<SharedHeadKey>] = if self.table.is_empty() {
+            &self.inline[..self.inline_len]
+        } else {
+            &self.table
+        };
+        slice
+            .iter()
+            .filter_map(|slot| slot.map(SharedHeadKey::as_narrow_key))
+    }
+}
+
+pub(super) enum DeferredDpEpPayload {
+    Raw(BatchRow),
+    /// A raw DP-EP join whose background `dp-ep-prep` worker is still
+    /// tokenizing (`Entry::InFlight`), parked here until `Entry::Ready` or
+    /// `DP_EP_PRE_PREP_DEFER_BUDGET` elapses so active GPU waves never stall.
+    PrepInFlight {
+        row: BatchRow,
+        since: std::time::Instant,
+    },
+    Prepared {
+        join: Box<PreparedBatchJoin>,
+        head_key: Option<SharedHeadKey>,
+    },
+}
+
+pub(super) struct DeferredDpEpJoin {
+    pub(super) payload: DeferredDpEpPayload,
+    pub(super) _permit: Option<PendingPermit>,
+}
+
+pub(super) fn fail_deferred_joins(
+    deferred: &mut VecDeque<DeferredDpEpJoin>,
+    metrics: &mut Metrics,
+    error: &anyhow::Error,
+    context_dead: bool,
+) {
+    while let Some(item) = deferred.pop_front() {
+        let mut conn = match item.payload {
+            DeferredDpEpPayload::Raw(row) | DeferredDpEpPayload::PrepInFlight { row, .. } => {
+                NetConn::new(row.stream)
+            }
+            DeferredDpEpPayload::Prepared { join, .. } => join.conn,
+        };
+        note_failure(&mut conn, metrics, error, context_dead);
+    }
+}
+
+pub(super) fn discard_dp_ep_batch_prep(world: &RankWorld, path: &str, headers: &str) {
+    if let Some(stamp_key) = RequestStamp::from_headers(headers).witness_key() {
+        world.batch_prep().discard(&(stamp_key, path.to_owned()));
+    }
+}
+
+impl Serving {
+    /// Drop any deferred DP-EP join whose client (or proxy relay) has already
+    /// hung up before the join ever claims a physical GPU slot, releasing its
+    /// `PendingPermit` and closing its rank socket immediately.
+    pub(super) fn prune_disconnected_dp_ep_joins(
+        &mut self,
+        world: &RankWorld,
+        deferred_joins: &mut VecDeque<DeferredDpEpJoin>,
+    ) {
+        if deferred_joins.is_empty() {
+            return;
+        }
+        deferred_joins.retain(|item| {
+            let disconnected = match &item.payload {
+                DeferredDpEpPayload::Raw(row) | DeferredDpEpPayload::PrepInFlight { row, .. } => {
+                    if peer_closed(&row.stream) {
+                        discard_dp_ep_batch_prep(world, &row.path, &row.headers);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                DeferredDpEpPayload::Prepared { join, .. } => peer_closed(&join.conn.stream),
+            };
+            if disconnected {
+                self.metrics.offline_completions += 1;
+                serve_err!(
+                    "[  info  ] stream. client disconnected while queued for DP-EP admission; \
+                     request dropped"
+                );
+            }
+            !disconnected
+        });
+    }
+
+    /// Cancel and retire any live DP-EP lane whose client socket has
+    /// disconnected (`StreamMux` `POLLRDHUP`/write failure, or `peer_closed`
+    /// for non-streaming / fallback lanes) before the next prefill, host
+    /// restore, narrow, or wide decode step runs.
+    pub(super) fn retire_disconnected_dp_ep_lanes(
+        &mut self,
+        lives: &mut Vec<Live>,
+        first_error: &mut Option<anyhow::Error>,
+    ) {
+        let mut any_cancelled = false;
+        for lane in lives.iter_mut() {
+            if lane.done || lane.gone {
+                continue;
+            }
+            if lane.sink.client_disconnected() {
+                lane.gone = true;
+                lane.stopped = true;
+                lane.done = true;
+                note_offline_completion(&mut self.metrics, lane.public_id(), lane.out.len());
+                any_cancelled = true;
+            }
+        }
+        if any_cancelled {
+            self.sweep_done_lanes(lives, first_error);
+        }
+    }
+
+    /// Pull any mid-wave continuous DP-EP join requests targeting the current
+    /// epoch (`self.generation`) from `work`/`queue`, purge stale joins from
+    /// older epochs, forget synthetic wave ids in `WaveDelivery`, and admit
+    /// deferred joins into any free physical slots on this rank.
+    #[cfg(test)]
+    pub(super) fn ingest_dp_ep_joins(
+        &mut self,
+        world: &RankWorld,
+        work: &Receiver<Job>,
+        queue: &mut crate::admission::Queue<Job>,
+        deferred_joins: &mut VecDeque<DeferredDpEpJoin>,
+        lives: &mut Vec<Live>,
+        barrier_conns: &mut Vec<NetConn>,
+    ) {
+        self.ingest_dp_ep_joins_with_fleet(
+            world,
+            work,
+            queue,
+            deferred_joins,
+            lives,
+            barrier_conns,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ingest_dp_ep_joins_with_fleet(
+        &mut self,
+        world: &RankWorld,
+        work: &Receiver<Job>,
+        queue: &mut crate::admission::Queue<Job>,
+        deferred_joins: &mut VecDeque<DeferredDpEpJoin>,
+        lives: &mut Vec<Live>,
+        barrier_conns: &mut Vec<NetConn>,
+        peer_ranks_active: bool,
+    ) {
+        while let Ok(job) = work.try_recv() {
+            ingest_job(queue, &mut self.metrics, job);
+        }
+        let target_epoch = self.generation;
+        // `Queue::is_empty` is `#[cfg(test)]`-only; skip the scan when empty without
+        // triggering `clippy::len_zero` under `--tests`.
+        let queued = queue.len();
+        if queued != 0 {
+            // Extract stale (`< target_epoch`) and current (`== target_epoch`) joins in
+            // one queue pass instead of two separate `take_matching` traversals.
+            let taken = queue.take_matching(|job| {
+                job.request
+                    .as_ref()
+                    .and_then(|(_, _, _, headers)| dp_ep_join_epoch(headers))
+                    .is_some_and(|epoch| epoch <= target_epoch)
+            });
+            if !taken.is_empty() {
+                let first_stale = taken.iter().position(|(_, job)| {
+                    job.request
+                        .as_ref()
+                        .and_then(|(_, _, _, headers)| dp_ep_join_epoch(headers))
+                        .is_some_and(|epoch| epoch < target_epoch)
+                });
+                let matched_iter = if let Some(first_stale_idx) = first_stale {
+                    let mut stale = Vec::new();
+                    let mut matched = Vec::with_capacity(taken.len().saturating_sub(1));
+                    for (idx, item) in taken.into_iter().enumerate() {
+                        let is_stale = idx == first_stale_idx
+                            || (idx > first_stale_idx
+                                && item
+                                    .1
+                                    .request
+                                    .as_ref()
+                                    .and_then(|(_, _, _, headers)| dp_ep_join_epoch(headers))
+                                    .is_some_and(|epoch| epoch < target_epoch));
+                        if is_stale {
+                            stale.push(item);
+                        } else {
+                            matched.push(item);
+                        }
+                    }
+                    // Purge any stale joins targeting an earlier (already retired) epoch so
+                    // they never linger in `queue` or leak `WaveDelivery` entries.
+                    for (_, job) in stale {
+                        if let Some((_, path, _, headers)) = job.request.as_ref() {
+                            discard_dp_ep_batch_prep(world, path, headers);
+                        }
+                        if let Some(tag) = job.wave {
+                            if let Some(delivery) = self.wave_delivery.as_deref() {
+                                delivery.forget(tag.id);
+                            }
+                            world.dp_ep_join_consumed(self.rank, tag.id);
+                        }
+                        let mut conn = NetConn::new(job.stream);
+                        reply_error(
+                            &mut conn,
+                            &mut self.metrics,
+                            "503 Service Unavailable",
+                            "DP-EP epoch ended before mid-wave join could be admitted; retry shortly",
+                            "server_error",
+                            "dp_ep_stale_join",
+                        );
+                    }
+                    matched
+                } else {
+                    taken
+                };
+                for (_, job) in matched_iter {
+                    if let Some(tag) = job.wave {
+                        if let Some(delivery) = self.wave_delivery.as_deref() {
+                            delivery.forget(tag.id);
+                        }
+                        world.dp_ep_join_consumed(self.rank, tag.id);
+                    }
+                    let Some((method, path, body, headers)) = job.request else {
+                        continue;
+                    };
+                    if peer_closed(&job.stream) {
+                        discard_dp_ep_batch_prep(world, &path, &headers);
+                        self.metrics.offline_completions += 1;
+                        serve_err!(
+                            "[  info  ] stream. client disconnected before DP-EP join admission; \
+                             request skipped"
+                        );
+                        continue;
+                    }
+                    world.note_dp_ep_mid_wave_join();
+                    deferred_joins.push_back(DeferredDpEpJoin {
+                        payload: DeferredDpEpPayload::Raw(BatchRow {
+                            stream: job.stream,
+                            method,
+                            path,
+                            body,
+                            headers,
+                            enqueued_at: job.enqueued_at,
+                        }),
+                        _permit: job.permit,
+                    });
+                }
+            }
+        }
+
+        self.prune_disconnected_dp_ep_joins(world, deferred_joins);
+        let _ = self.admit_deferred_dp_ep_joins_with_fleet(
+            deferred_joins,
+            lives,
+            barrier_conns,
+            peer_ranks_active,
+        );
+    }
+
+    /// Admit as many queued [`DeferredDpEpJoin`]s as free physical slots on
+    /// this rank allow, gating cold shared-head siblings behind one active
+    /// rank-local pioneer per [`SharedHeadKey`]. Returns the number of lanes
+    /// added to `lives`.
+    #[cfg(test)]
+    pub(super) fn admit_deferred_dp_ep_joins(
+        &mut self,
+        deferred_joins: &mut VecDeque<DeferredDpEpJoin>,
+        lives: &mut Vec<Live>,
+        barrier_conns: &mut Vec<NetConn>,
+    ) -> usize {
+        self.admit_deferred_dp_ep_joins_with_fleet(deferred_joins, lives, barrier_conns, false)
+    }
+
+    /// Admit deferred DP-EP joins, using `peer_ranks_active` so a rank with
+    /// zero local lanes still avoids blocking the 4-GPU barrier on an
+    /// `Entry::InFlight` background `dp-ep-prep` task while peer ranks are
+    /// actively decoding.
+    pub(super) fn admit_deferred_dp_ep_joins_with_fleet(
+        &mut self,
+        deferred_joins: &mut VecDeque<DeferredDpEpJoin>,
+        lives: &mut Vec<Live>,
+        barrier_conns: &mut Vec<NetConn>,
+        peer_ranks_active: bool,
+    ) -> usize {
+        let mut admitted = 0usize;
+        self.sync_wide_parked_checkpoints_if_dirty();
+        let mut remaining = deferred_joins.len();
+        let mut active_pioneers = ActivePioneerSet::from_lanes(lives);
+        let local_total = lives.len().saturating_add(deferred_joins.len());
+        let narrow_dm = self.narrow_fleet_within_cap(local_total);
+        // Reconcile this rank's narrow pioneer claims once up front against `lives`,
+        // then re-sync only when a narrow pioneer claim actually mutates during the
+        // admission loop instead of re-locking on every blocked cold sibling.
+        if let Some(dm) = narrow_dm.as_ref() {
+            dm.sync_rank_narrow_pioneers(self.rank, active_pioneers.iter_narrow_keys());
+        }
+        if remaining == 0 {
+            return 0;
+        }
+        let mut slots = OccupiedSlotSet::from_lanes(lives, self.max_batch);
+        if slots.peek_free().is_none() {
+            return 0;
+        }
+        let mut any_decode_ready = lives.iter().any(lane_is_decode_ready);
+        let mut narrow_claim_dirty = false;
+        let mut snapshot_capacity_full = false;
+        while remaining > 0 {
+            if narrow_claim_dirty {
+                if let Some(dm) = narrow_dm.as_ref() {
+                    dm.sync_rank_narrow_pioneers(self.rank, active_pioneers.iter_narrow_keys());
+                }
+                narrow_claim_dirty = false;
+            }
+            remaining -= 1;
+            let Some(slot) = slots.peek_free() else {
+                break;
+            };
+            let Some(item) = deferred_joins.pop_front() else {
+                break;
+            };
+            let DeferredDpEpJoin { payload, _permit } = item;
+            let (prepared, cached_head_key) = match payload {
+                DeferredDpEpPayload::Prepared { join, head_key } => {
+                    if snapshot_capacity_full && !lives.is_empty() {
+                        deferred_joins.push_back(DeferredDpEpJoin {
+                            payload: DeferredDpEpPayload::Prepared { join, head_key },
+                            _permit,
+                        });
+                        continue;
+                    }
+                    let blocked = head_key.is_some_and(|key| {
+                        (!active_pioneers.is_empty() && active_pioneers.contains(&key))
+                            || narrow_dm.as_ref().is_some_and(|dm| {
+                                dm.has_other_narrow_pioneer(self.rank, key.as_narrow_key())
+                            })
+                    });
+                    if blocked {
+                        deferred_joins.push_back(DeferredDpEpJoin {
+                            payload: DeferredDpEpPayload::Prepared { join, head_key },
+                            _permit,
+                        });
+                        continue;
+                    }
+                    (join, head_key)
+                }
+                DeferredDpEpPayload::Raw(row) => {
+                    if row.method == "POST" && row.path == DP_EP_BARRIER_PATH {
+                        barrier_conns.push(NetConn::new(row.stream));
+                        continue;
+                    }
+                    if snapshot_capacity_full && !lives.is_empty() {
+                        deferred_joins.push_back(DeferredDpEpJoin {
+                            payload: DeferredDpEpPayload::Raw(row),
+                            _permit,
+                        });
+                        continue;
+                    }
+                    self.note_plan_progress();
+                    let defer_inflight_prep =
+                        self.dp_ep_pre_prep_active && (!lives.is_empty() || peer_ranks_active);
+                    match self.prepare_dp_ep_join_with_defer(row, true, defer_inflight_prep) {
+                        PreparedJoinOutcome::Prepared(join) => (join, None),
+                        PreparedJoinOutcome::PrepInFlight(row) => {
+                            deferred_joins.push_back(DeferredDpEpJoin {
+                                payload: DeferredDpEpPayload::PrepInFlight {
+                                    row,
+                                    since: std::time::Instant::now(),
+                                },
+                                _permit,
+                            });
+                            continue;
+                        }
+                        PreparedJoinOutcome::Deferred(row) => {
+                            let mut conn = NetConn::new(row.stream);
+                            grant_origin(&mut conn, &self.cors_origins, &row.headers);
+                            let shape = BatchShape::from_path(&row.path);
+                            let batchable =
+                                batchable_chat_request(self.contract, &row.method, &row.path)
+                                    && shape.is_some_and(|shape| {
+                                        !batch_lane_refusal(shape, &row.path, &row.headers)
+                                    });
+                            let (msg, code) = if !batchable {
+                                (
+                                    "route is not supported in a DP-EP generation wave",
+                                    "dp_ep_unsupported_route",
+                                )
+                            } else {
+                                (
+                                    "audio and single-path test controls are not \
+                                     supported in a continuous DP-EP join",
+                                    "dp_ep_unsupported_tower",
+                                )
+                            };
+                            reply_error(
+                                &mut conn,
+                                &mut self.metrics,
+                                "400 Bad Request",
+                                msg,
+                                "invalid_request_error",
+                                code,
+                            );
+                            continue;
+                        }
+                        PreparedJoinOutcome::Refused => continue,
+                    }
+                }
+                DeferredDpEpPayload::PrepInFlight { row, since } => {
+                    if snapshot_capacity_full && !lives.is_empty() {
+                        deferred_joins.push_back(DeferredDpEpJoin {
+                            payload: DeferredDpEpPayload::PrepInFlight { row, since },
+                            _permit,
+                        });
+                        continue;
+                    }
+                    self.note_plan_progress();
+                    let defer_inflight_prep = self.dp_ep_pre_prep_active
+                        && (!lives.is_empty() || peer_ranks_active)
+                        && since.elapsed() < DP_EP_PRE_PREP_DEFER_BUDGET;
+                    match self.prepare_dp_ep_join_with_defer(row, true, defer_inflight_prep) {
+                        PreparedJoinOutcome::Prepared(join) => (join, None),
+                        PreparedJoinOutcome::PrepInFlight(row) => {
+                            deferred_joins.push_back(DeferredDpEpJoin {
+                                payload: DeferredDpEpPayload::PrepInFlight { row, since },
+                                _permit,
+                            });
+                            continue;
+                        }
+                        PreparedJoinOutcome::Deferred(row) => {
+                            let mut conn = NetConn::new(row.stream);
+                            grant_origin(&mut conn, &self.cors_origins, &row.headers);
+                            let shape = BatchShape::from_path(&row.path);
+                            let batchable =
+                                batchable_chat_request(self.contract, &row.method, &row.path)
+                                    && shape.is_some_and(|shape| {
+                                        !batch_lane_refusal(shape, &row.path, &row.headers)
+                                    });
+                            let (msg, code) = if !batchable {
+                                (
+                                    "route is not supported in a DP-EP generation wave",
+                                    "dp_ep_unsupported_route",
+                                )
+                            } else {
+                                (
+                                    "audio and single-path test controls are not \
+                                     supported in a continuous DP-EP join",
+                                    "dp_ep_unsupported_tower",
+                                )
+                            };
+                            reply_error(
+                                &mut conn,
+                                &mut self.metrics,
+                                "400 Bad Request",
+                                msg,
+                                "invalid_request_error",
+                                code,
+                            );
+                            continue;
+                        }
+                        PreparedJoinOutcome::Refused => continue,
+                    }
+                }
+            };
+
+            let cohort = lives.len().saturating_add(1);
+            let head_key = self.cold_shared_head_key_with_chain(
+                &prepared.lane.input,
+                cohort,
+                prepared.lane.precomputed_local_chain.as_ref(),
+            );
+            let mut claimed_narrow = false;
+            let blocked = head_key.is_some_and(|key| {
+                if !active_pioneers.is_empty() && active_pioneers.contains(&key) {
+                    true
+                } else if let Some(dm) = narrow_dm.as_ref() {
+                    if dm.try_claim_narrow_pioneer(self.rank, key.as_narrow_key()) {
+                        claimed_narrow = true;
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+            });
+            if blocked {
+                deferred_joins.push_back(DeferredDpEpJoin {
+                    payload: DeferredDpEpPayload::Prepared {
+                        join: prepared,
+                        head_key,
+                    },
+                    _permit,
+                });
+                continue;
+            }
+            if claimed_narrow {
+                narrow_claim_dirty = true;
+            }
+            let _ = cached_head_key;
+            self.note_plan_progress();
+            self.sync_shared_host_tier();
+            let (wide_peer_hydrated, cached_lookup) =
+                self.try_hydrate_wide_peer_prefix_for_lane(&prepared.lane, lives);
+            let defer_host_restore = self.dp_ep_defers_host_restore();
+            match self.admit_prepared_dp_ep_join_with_lookup(
+                prepared,
+                slot,
+                lives,
+                true,
+                defer_host_restore,
+                cached_lookup,
+            ) {
+                Ok(PreparedBatchAdmission::Lane(mut lane)) => {
+                    if wide_peer_hydrated {
+                        lane.per_request.peer_hydrated = true;
+                    }
+                    if lane.host_return_pending() {
+                        start_batch_streams(std::slice::from_mut(&mut lane), self.sse_keepalive);
+                        slots.mark_slot(lane.slot);
+                        any_decode_ready |= lane_is_decode_ready(&lane);
+                        lives.push(lane);
+                        continue;
+                    }
+                    let stage_res = self.stage_batch(std::slice::from_mut(&mut lane));
+                    if let Err(err) = stage_res {
+                        let dead = self.context_dead;
+                        self.abandon_wave_and_clear(
+                            std::slice::from_mut(&mut lane),
+                            std::iter::empty(),
+                            Vec::new(),
+                            &err,
+                            dead,
+                            true,
+                        );
+                        continue;
+                    }
+                    start_batch_streams(std::slice::from_mut(&mut lane), self.sse_keepalive);
+                    let pioneer_full_chunk = !any_decode_ready
+                        && head_key.is_some_and(|k| lane.resume.prefix_len < k.boundary);
+                    let chunk_cap = (!pioneer_full_chunk).then_some(self.admission_prefill_chunk);
+                    let stage_engram_res = if narrow_dm.is_some() && !lane.had_images {
+                        crate::contract_stage::with_prefill_chunk_cap(chunk_cap, || {
+                            self.prefill_stage_ladder(&mut lane, cohort)
+                        })
+                    } else {
+                        self.prefill_begin_with_cap(&mut lane, chunk_cap, cohort)
+                    };
+                    if let Err(err) = stage_engram_res {
+                        let dead = self.context_dead;
+                        self.abandon_wave_and_clear(
+                            std::slice::from_mut(&mut lane),
+                            std::iter::empty(),
+                            Vec::new(),
+                            &err,
+                            dead,
+                            true,
+                        );
+                        continue;
+                    }
+                    if let Some(key) = head_key {
+                        if lane.resume.prefix_len < key.boundary
+                            && (lane.prefill.is_some() || lane.mtp_prefill.is_some())
+                        {
+                            lane.shared_head_pioneer = Some(key);
+                            active_pioneers.insert(key);
+                        }
+                    }
+                    slots.mark_slot(lane.slot);
+                    any_decode_ready |= lane_is_decode_ready(&lane);
+                    lives.push(lane);
+                    admitted += 1;
+                }
+                Ok(PreparedBatchAdmission::Wait {
+                    prepared: mut join,
+                    reason,
+                }) => {
+                    if lives.is_empty() {
+                        let protocol = join.lane.reply.protocol();
+                        let (msg, code) = match reason {
+                            crate::serve::admit::AdmitWaitReason::FeatureSlotCapacity => (
+                                "no vision feature slot is available; retry after active image requests finish",
+                                "feature_slot_capacity",
+                            ),
+                            crate::serve::admit::AdmitWaitReason::PageLeaseBusy => (
+                                "the requested KV pages are still in use; retry shortly",
+                                "page_lease_busy",
+                            ),
+                            crate::serve::admit::AdmitWaitReason::SnapshotCapacity => (
+                                "no snapshot row is currently available; retry after active requests finish",
+                                "snapshot_capacity",
+                            ),
+                        };
+                        reply_capacity_error(
+                            &mut join.conn,
+                            &mut self.metrics,
+                            protocol,
+                            msg,
+                            code,
+                        );
+                    } else {
+                        if reason == crate::serve::admit::AdmitWaitReason::SnapshotCapacity {
+                            snapshot_capacity_full = true;
+                        }
+                        deferred_joins.push_back(DeferredDpEpJoin {
+                            payload: DeferredDpEpPayload::Prepared { join, head_key },
+                            _permit,
+                        });
+                    }
+                }
+                Ok(PreparedBatchAdmission::Refused) => {}
+                Err(err) => {
+                    serve_err!("[  warn  ] DP-EP mid-wave join admission failed: {err:#}");
+                }
+            }
+        }
+        if narrow_claim_dirty {
+            if let Some(dm) = narrow_dm.as_ref() {
+                dm.sync_rank_narrow_pioneers(self.rank, active_pioneers.iter_narrow_keys());
+            }
+        }
+        admitted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dp_ep_cold_shared_head_pioneer_gates_siblings_and_recovers_on_pioneer_failure() {
+        let world = super::super::dp_ep_audit_tests::dp4_world();
+        let cfg = crate::serve::sim4::sim::SimConfig {
+            max_batch: 8,
+            mtp: true,
+            ..Default::default()
+        };
+        let mut serving = crate::serve::sim4::sim::sim_serving(&cfg, 0, &world);
+        crate::serve::agent_conformance::install_recipe_frontend(&mut serving);
+        assert!(serving.dp_ep_cold_pioneer_enabled());
+
+        let sys_a1 = "Shared harness preamble alpha for DP-EP pioneer gating. ".repeat(18);
+        let sys_a2 = "Tool declarations and workspace rules for alpha. ".repeat(14);
+        let sys_b1 = "Distinct harness preamble beta for parallel pioneer test. ".repeat(18);
+        let sys_b2 = "Tool declarations and workspace rules for beta. ".repeat(14);
+        let make_row = |body: serde_json::Value| {
+            let (conn, _client) = crate::serve::tests::pair();
+            DeferredDpEpJoin {
+                payload: DeferredDpEpPayload::Raw(BatchRow {
+                    stream: conn.stream,
+                    method: "POST".into(),
+                    path: "/v1/chat/completions".into(),
+                    body: serde_json::to_vec(&body).unwrap(),
+                    headers: String::new(),
+                    enqueued_at: std::time::Instant::now(),
+                }),
+                _permit: None,
+            }
+        };
+        let shared_body = |s1: &str, s2: &str, task: &str| {
+            serde_json::json!({
+                "messages": [
+                    {"role": "system", "content": s1},
+                    {"role": "system", "content": s2},
+                    {"role": "user", "content": task}
+                ],
+                "max_tokens": 8,
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "top_k": 0,
+                "min_p": 0.0,
+            })
+        };
+        let plain_body = serde_json::json!({
+            "messages": [{"role": "user", "content": "Unrelated non-shared request."}],
+            "max_tokens": 8,
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "min_p": 0.0,
+        });
+
+        let mut joins = VecDeque::from([
+            make_row(shared_body(&sys_a1, &sys_a2, "Alpha task one")),
+            make_row(shared_body(&sys_a1, &sys_a2, "Alpha task two")),
+            make_row(shared_body(&sys_a1, &sys_a2, "Alpha task three")),
+            make_row(shared_body(&sys_b1, &sys_b2, "Beta task one")),
+            make_row(plain_body),
+        ]);
+        let mut lives = Vec::new();
+        // First admission: Alpha task one (pioneer A), Beta task one (pioneer B),
+        // and the unrelated request all admit immediately; Alpha tasks two & three
+        // stay deferred as Prepared without head-of-line blocking Beta or plain.
+        let admitted = serving.admit_deferred_dp_ep_joins(&mut joins, &mut lives, &mut Vec::new());
+        assert_eq!(
+            admitted, 3,
+            "expected pioneer A + pioneer B + plain request"
+        );
+        assert_eq!(lives.len(), 3);
+        assert_eq!(joins.len(), 2, "expected 2 Alpha siblings deferred");
+        assert!(lives[0].shared_head_pioneer.is_some());
+        assert!(lives[1].shared_head_pioneer.is_some());
+        assert_ne!(lives[0].shared_head_pioneer, lives[1].shared_head_pioneer);
+        assert!(lives[2].shared_head_pioneer.is_none());
+        assert!(joins
+            .iter()
+            .all(|j| matches!(j.payload, DeferredDpEpPayload::Prepared { .. })));
+
+        // While pioneer A is still active, re-running admission admits 0 siblings.
+        assert_eq!(
+            serving.admit_deferred_dp_ep_joins(&mut joins, &mut lives, &mut Vec::new()),
+            0
+        );
+        assert_eq!(joins.len(), 2);
+
+        // If pioneer A fails before publishing, sibling two immediately becomes
+        // the new pioneer while sibling three stays gated behind sibling two.
+        lives[0].failure = Some(anyhow::anyhow!("simulated pioneer abort"));
+        assert_eq!(
+            serving.admit_deferred_dp_ep_joins(&mut joins, &mut lives, &mut Vec::new()),
+            1,
+            "failed pioneer must promote exactly one replacement sibling"
+        );
+        assert_eq!(joins.len(), 1);
+        assert_eq!(
+            lives.last().unwrap().shared_head_pioneer,
+            lives[0].shared_head_pioneer
+        );
+    }
+
+    #[test]
+    fn prune_disconnected_dp_ep_joins_drops_closed_raw_and_prepared_and_discards_batch_prep() {
+        let world = super::super::dp_ep_audit_tests::dp4_world();
+        let cfg = crate::serve::sim4::sim::SimConfig {
+            max_batch: 8,
+            mtp: true,
+            ..Default::default()
+        };
+        let mut serving = crate::serve::sim4::sim::sim_serving(&cfg, 0, &world);
+        let body = serde_json::json!({
+            "messages": [{"role": "user", "content": "Hello queued join."}],
+            "max_tokens": 8,
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "min_p": 0.0,
+        });
+        let raw_body = serde_json::to_vec(&body).unwrap();
+
+        // 1. Closed Raw join with a synthetic batch_prep entry that must be discarded.
+        let (dead_raw_conn, dead_raw_client) = crate::serve::tests::pair();
+        drop(dead_raw_client);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !peer_closed(&dead_raw_conn.stream) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(peer_closed(&dead_raw_conn.stream));
+        let dead_headers = "X-Ember-Request-Stamp: 1.deadbeef\r\n".to_string();
+        let dead_key = ("1.deadbeef".to_string(), "/v1/chat/completions".to_string());
+        let env = serving.batch_prep_env(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            false,
+        )));
+        crate::serve::dp_ep_prep::pre_prepare_dp_ep_batch_lane(
+            &env,
+            &world,
+            "POST",
+            "/v1/chat/completions",
+            &raw_body,
+            &dead_headers,
+        );
+
+        // 2. Closed Prepared join.
+        let (dead_prep_conn, dead_prep_client) = crate::serve::tests::pair();
+        let dead_prep_row = BatchRow {
+            stream: dead_prep_conn.stream,
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            body: raw_body.clone(),
+            headers: String::new(),
+            enqueued_at: std::time::Instant::now(),
+        };
+        let PreparedJoinOutcome::Prepared(dead_prepared) =
+            serving.prepare_dp_ep_join(dead_prep_row, true)
+        else {
+            panic!("expected prepared join");
+        };
+        drop(dead_prep_client);
+        while !peer_closed(&dead_prepared.conn.stream) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        // 3. Healthy live Raw join that must survive pruning and admit cleanly.
+        let (live_conn, _live_client) = crate::serve::tests::pair();
+
+        let mut joins = VecDeque::from([
+            DeferredDpEpJoin {
+                payload: DeferredDpEpPayload::Raw(BatchRow {
+                    stream: dead_raw_conn.stream,
+                    method: "POST".into(),
+                    path: "/v1/chat/completions".into(),
+                    body: raw_body.clone(),
+                    headers: dead_headers,
+                    enqueued_at: std::time::Instant::now(),
+                }),
+                _permit: None,
+            },
+            DeferredDpEpJoin {
+                payload: DeferredDpEpPayload::Prepared {
+                    join: dead_prepared,
+                    head_key: None,
+                },
+                _permit: None,
+            },
+            DeferredDpEpJoin {
+                payload: DeferredDpEpPayload::Raw(BatchRow {
+                    stream: live_conn.stream,
+                    method: "POST".into(),
+                    path: "/v1/chat/completions".into(),
+                    body: raw_body,
+                    headers: String::new(),
+                    enqueued_at: std::time::Instant::now(),
+                }),
+                _permit: None,
+            },
+        ]);
+
+        assert!(
+            world
+                .batch_prep()
+                .try_claim_dp_ep_shard(dead_key.clone())
+                .is_none(),
+            "pre-prepared raw join should occupy batch_prep before prune"
+        );
+        serving.prune_disconnected_dp_ep_joins(&world, &mut joins);
+        assert_eq!(joins.len(), 1, "only the live join should remain");
+        assert_eq!(serving.metrics.offline_completions, 2);
+        assert!(
+            world
+                .batch_prep()
+                .consume_prepared(dead_key, false)
+                .is_none(),
+            "disconnected raw join's batch_prep entry must be discarded"
+        );
+
+        let mut lives = Vec::new();
+        let admitted = serving.admit_deferred_dp_ep_joins(&mut joins, &mut lives, &mut Vec::new());
+        assert_eq!(admitted, 1);
+        assert_eq!(lives.len(), 1);
+    }
+
+    #[test]
+    fn dp_ep_exact_continue_cold_identical_burst_gates_behind_one_pioneer_without_blocking_distinct_prompts(
+    ) {
+        let world = super::super::dp_ep_audit_tests::dp4_world();
+        let cfg = crate::serve::sim4::sim::SimConfig {
+            max_batch: 8,
+            page_tokens: 64,
+            mtp: true,
+            ..Default::default()
+        };
+        let mut serving = crate::serve::sim4::sim::sim_serving(&cfg, 0, &world);
+        serving.exact_resume = true;
+        serving.exact_continue = true;
+        serving
+            .contracts
+            .model
+            .graphs
+            .push(ember_core::GraphContract {
+                pending_token: Some("request_pending_token".to_string()),
+                name: "resume1".to_string(),
+                kind: crate::contract_stage::kind::RESUME,
+                state_rows_per_request: 1,
+                draft_cursor_lag: None,
+                inputs: Vec::new(),
+            });
+        assert!(serving.continue_allowed());
+        assert!(serving.dp_ep_cold_pioneer_enabled());
+
+        let make_row = |content: &str| {
+            let body = serde_json::json!({
+                "messages": [{"role": "user", "content": content}],
+                "max_tokens": 8,
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "top_k": 0,
+                "min_p": 0.0,
+            });
+            let (conn, _client) = crate::serve::tests::pair();
+            DeferredDpEpJoin {
+                payload: DeferredDpEpPayload::Raw(BatchRow {
+                    stream: conn.stream,
+                    method: "POST".into(),
+                    path: "/v1/chat/completions".into(),
+                    body: serde_json::to_vec(&body).unwrap(),
+                    headers: String::new(),
+                    enqueued_at: std::time::Instant::now(),
+                }),
+                _permit: None,
+            }
+        };
+
+        // 4 identical cold sub-page prompts (`< page_tokens`) + 2 distinct cold prompts.
+        let mut joins = VecDeque::from([
+            make_row("Hi there."),
+            make_row("Hi there."),
+            make_row("Hi there."),
+            make_row("Hi there."),
+            make_row("Alpha."),
+            make_row("Beta."),
+        ]);
+        let mut lives = Vec::new();
+        let admitted = serving.admit_deferred_dp_ep_joins(&mut joins, &mut lives, &mut Vec::new());
+        assert_eq!(
+            admitted, 3,
+            "1 pioneer for the identical burst + both distinct prompts must admit immediately"
+        );
+        assert_eq!(
+            joins.len(),
+            3,
+            "3 identical siblings stay gated behind pioneer"
+        );
+        let pioneer_len = lives[0].ids.len();
+        assert!(
+            pioneer_len > 0 && pioneer_len < serving.page_tokens,
+            "expected sub-page prompt ({pioneer_len} < {})",
+            serving.page_tokens
+        );
+        assert_eq!(
+            lives[0].shared_head_pioneer.map(|k| k.boundary),
+            Some(pioneer_len)
+        );
+        assert_ne!(lives[0].shared_head_pioneer, lives[1].shared_head_pioneer);
+        assert_ne!(lives[0].shared_head_pioneer, lives[2].shared_head_pioneer);
+
+        // Simulate pioneer completing prefill + snapshot and publishing early.
+        lives[0].mtp_prefill = None;
+        lives[0].prefill = None;
+        lives[0].cache_boundary = pioneer_len;
+        lives[0].state_arm = StateArm::Speculative;
+        assert!(
+            serving.publish_early_prefill_prefix(&mut lives[0]),
+            "sub-page pioneer must publish early"
+        );
+        lives[0].shared_head_pioneer = None;
+
+        // All 3 deferred siblings now admit together and hit exact-resume!
+        let unblocked = serving.admit_deferred_dp_ep_joins(&mut joins, &mut lives, &mut Vec::new());
+        assert_eq!(unblocked, 3);
+        assert!(joins.is_empty());
+        for sibling in &lives[3..6] {
+            assert_eq!(
+                sibling.resume.prefix_len, pioneer_len,
+                "unblocked identical sibling must exact-resume from published pioneer"
+            );
+            assert!(sibling.shared_head_pioneer.is_none());
+        }
+        // Release completed sub-page lanes to make room for a multi-page burst.
+        for lane in &mut lives {
+            serving.publish_lane_prefix(lane);
+        }
+        lives.clear();
+
+        // Now test a multi-page identical burst (`prompt_len > page_tokens`):
+        // Pioneer 0 checkpoints the whole-page floor, Pioneer 1 captures the
+        // unaligned exact prompt end as a zero-new-page chain child, and all
+        // remaining siblings exact-resume the full prompt.
+        let long_text = "Write a concise explanation of speculative decoding in DP-EP serving \
+                         with exact-resume checkpoints across multiple pages and concurrent \
+                         burst arrivals.";
+        let mut long_joins = VecDeque::from([
+            make_row(long_text),
+            make_row(long_text),
+            make_row(long_text),
+            make_row(long_text),
+        ]);
+        let admitted_floor =
+            serving.admit_deferred_dp_ep_joins(&mut long_joins, &mut lives, &mut Vec::new());
+        assert_eq!(admitted_floor, 1);
+        assert_eq!(long_joins.len(), 3);
+        let long_len = lives[0].ids.len();
+        let floor = lives[0].session_boundary / serving.page_tokens * serving.page_tokens;
+        assert!(floor >= serving.page_tokens && floor < long_len);
+        assert_eq!(
+            lives[0].shared_head_pioneer.map(|k| k.boundary),
+            Some(floor)
+        );
+        lives[0].mtp_prefill = None;
+        lives[0].prefill = None;
+        lives[0].cache_boundary = floor;
+        lives[0].state_arm = StateArm::Speculative;
+        assert!(serving.publish_early_prefill_prefix(&mut lives[0]));
+        lives[0].shared_head_pioneer = None;
+
+        // Floor is now resident: exactly one sibling promotes to pioneer the
+        // unaligned exact prompt end (`long_len`), keeping the other two gated.
+        let admitted_exact =
+            serving.admit_deferred_dp_ep_joins(&mut long_joins, &mut lives, &mut Vec::new());
+        assert_eq!(admitted_exact, 1);
+        assert_eq!(long_joins.len(), 2);
+        assert_eq!(lives[1].resume.prefix_len, floor);
+        assert_eq!(
+            lives[1].shared_head_pioneer.map(|k| k.boundary),
+            Some(long_len)
+        );
+        lives[1].mtp_prefill = None;
+        lives[1].prefill = None;
+        lives[1].cache_boundary = long_len;
+        lives[1].state_arm = StateArm::Speculative;
+        assert!(
+            serving.publish_early_prefill_prefix(&mut lives[1]),
+            "zero-new-page exact prompt-end child must publish early"
+        );
+        lives[1].shared_head_pioneer = None;
+
+        let unblocked_long =
+            serving.admit_deferred_dp_ep_joins(&mut long_joins, &mut lives, &mut Vec::new());
+        assert_eq!(unblocked_long, 2);
+        assert!(long_joins.is_empty());
+        for sibling in &lives[2..4] {
+            assert_eq!(
+                sibling.resume.prefix_len, long_len,
+                "remaining multi-page siblings must exact-resume full prompt"
+            );
+        }
+    }
+
+    #[test]
+    fn dp_ep_exact_resume_multi_page_cold_burst_coalesces_behind_one_pioneer() {
+        let world = super::super::dp_ep_audit_tests::dp4_world();
+        let cfg = crate::serve::sim4::sim::SimConfig {
+            max_batch: 8,
+            page_tokens: 64,
+            mtp: true,
+            ..Default::default()
+        };
+        let mut serving = crate::serve::sim4::sim::sim_serving(&cfg, 0, &world);
+        serving.exact_resume = true;
+        serving.exact_continue = false;
+        serving
+            .contracts
+            .model
+            .graphs
+            .push(ember_core::GraphContract {
+                pending_token: Some("request_pending_token".to_string()),
+                name: "resume1".to_string(),
+                kind: crate::contract_stage::kind::RESUME,
+                state_rows_per_request: 1,
+                draft_cursor_lag: None,
+                inputs: Vec::new(),
+            });
+        assert!(serving.full_hit_allowed());
+        assert!(!serving.continue_allowed());
+        assert!(serving.dp_ep_cold_pioneer_enabled());
+
+        let make_row = |content: &str| {
+            let body = serde_json::json!({
+                "messages": [{"role": "user", "content": content}],
+                "max_tokens": 8,
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "top_k": 0,
+                "min_p": 0.0,
+            });
+            let (conn, _client) = crate::serve::tests::pair();
+            DeferredDpEpJoin {
+                payload: DeferredDpEpPayload::Raw(BatchRow {
+                    stream: conn.stream,
+                    method: "POST".into(),
+                    path: "/v1/chat/completions".into(),
+                    body: serde_json::to_vec(&body).unwrap(),
+                    headers: String::new(),
+                    enqueued_at: std::time::Instant::now(),
+                }),
+                _permit: None,
+            }
+        };
+
+        let burst_prompt = "Explain paged KV prefix caching across multiple pages under \
+                            continuous cold-arrival churn for high-concurrency serving. "
+            .repeat(24);
+        let distinct_prompt = "Summarize lockstep narrow-to-wide transition semantics across \
+                               four tensor-parallel ranks with independent workloads. "
+            .repeat(24);
+        let short_prompt = "Short sub-page prompt.";
+
+        let mut joins = VecDeque::from([
+            make_row(&burst_prompt),
+            make_row(&burst_prompt),
+            make_row(&burst_prompt),
+            make_row(&burst_prompt),
+            make_row(&distinct_prompt),
+            make_row(short_prompt),
+        ]);
+        let mut lives = Vec::new();
+        let admitted = serving.admit_deferred_dp_ep_joins(&mut joins, &mut lives, &mut Vec::new());
+        assert_eq!(
+            admitted, 3,
+            "1 pioneer for identical multi-page burst + distinct multi-page + short sub-page admit immediately"
+        );
+        assert_eq!(
+            joins.len(),
+            3,
+            "3 identical siblings stay gated behind pioneer"
+        );
+        let floor = lives[0].session_boundary / serving.page_tokens * serving.page_tokens;
+        assert!(floor >= serving.page_tokens);
+        assert_eq!(
+            lives[0].shared_head_pioneer.map(|k| k.boundary),
+            Some(floor)
+        );
+        assert_ne!(lives[0].shared_head_pioneer, lives[1].shared_head_pioneer);
+        assert!(
+            lives[2].shared_head_pioneer.is_none(),
+            "sub-page prompt on non-exact-continue boot must not claim a pioneer slot"
+        );
+
+        // Pioneer finishes prefill and publishes the whole-page boundary early.
+        lives[0].mtp_prefill = None;
+        lives[0].prefill = None;
+        lives[0].cache_boundary = floor;
+        lives[0].state_arm = StateArm::Speculative;
+        assert!(serving.publish_early_prefill_prefix(&mut lives[0]));
+        lives[0].shared_head_pioneer = None;
+
+        // All 3 deferred siblings wake together and restore the published whole-page prefix.
+        let unblocked = serving.admit_deferred_dp_ep_joins(&mut joins, &mut lives, &mut Vec::new());
+        assert_eq!(unblocked, 3);
+        assert!(joins.is_empty());
+        for sibling in &lives[3..6] {
+            assert_eq!(
+                sibling.resume.prefix_len, floor,
+                "coalesced sibling on non-exact-continue boot must restore published whole-page prefix"
+            );
+            assert!(sibling.shared_head_pioneer.is_none());
+        }
+    }
+
+    fn make_prepared_join(
+        serving: &mut Serving,
+        body: &serde_json::Value,
+        head_key: Option<SharedHeadKey>,
+    ) -> DeferredDpEpJoin {
+        let (conn, _client) = crate::serve::tests::pair();
+        let row = BatchRow {
+            stream: conn.stream,
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            body: serde_json::to_vec(body).unwrap(),
+            headers: String::new(),
+            enqueued_at: std::time::Instant::now(),
+        };
+        let PreparedJoinOutcome::Prepared(join) = serving.prepare_dp_ep_join(row, true) else {
+            panic!("expected prepared join");
+        };
+        DeferredDpEpJoin {
+            payload: DeferredDpEpPayload::Prepared { join, head_key },
+            _permit: None,
+        }
+    }
+
+    fn make_live_stub(serving: &mut Serving, slot: i64, pioneer: Option<SharedHeadKey>) -> Live {
+        let body = serde_json::json!({
+            "messages": [{"role": "user", "content": "stub"}],
+            "max_tokens": 4,
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "min_p": 0.0,
+        });
+        let (conn, _client) = crate::serve::tests::pair();
+        let row = BatchRow {
+            stream: conn.stream,
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            body: serde_json::to_vec(&body).unwrap(),
+            headers: String::new(),
+            enqueued_at: std::time::Instant::now(),
+        };
+        let PreparedJoinOutcome::Prepared(prepared) = serving.prepare_dp_ep_join(row, true) else {
+            panic!("expected prepared stub");
+        };
+        let Ok(PreparedBatchAdmission::Lane(mut lane)) =
+            serving.admit_prepared_dp_ep_join(prepared, slot.max(0) as usize, &mut [], true, false)
+        else {
+            panic!("expected live stub lane");
+        };
+        lane.slot = slot;
+        lane.shared_head_pioneer = pioneer;
+        lane
+    }
+
+    #[test]
+    fn occupied_slot_set_and_active_pioneer_set_match_legacy_oracles_across_seeds() {
+        use super::super::free_slot_for_lanes;
+        use std::collections::BTreeSet;
+
+        let world = super::super::dp_ep_audit_tests::dp4_world();
+        let cfg = crate::serve::sim4::sim::SimConfig {
+            max_batch: 64,
+            mtp: true,
+            ..Default::default()
+        };
+        let mut serving = crate::serve::sim4::sim::sim_serving(&cfg, 0, &world);
+
+        // 1. Differential parity for `OccupiedSlotSet` vs `free_slot_for_lanes`
+        // across inline (`<= 512`) and heap (`> 512`) word counts, partial tail
+        // words, negative/out-of-range slots, holes, and sequential mark_slot().
+        let mut rng = 0x51a7_cafe_1234_9876u64;
+        let next_u64 = |state: &mut u64| -> u64 {
+            *state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *state
+        };
+        // Reuse a small pool of real `Live` structs whose `.slot` we rewrite so
+        // we stay well below `ulimit -n` even at `max_batch = 640`.
+        let mut lives: Vec<Live> = (0..48)
+            .map(|i| make_live_stub(&mut serving, i, None))
+            .collect();
+        for &max_batch in &[0usize, 1, 7, 63, 64, 65, 128, 256, 512, 513, 640] {
+            for seed_iter in 0..8usize {
+                let active_count = if max_batch == 0 {
+                    0
+                } else {
+                    ((next_u64(&mut rng) as usize) % lives.len().min(max_batch + 4))
+                        .min(lives.len())
+                };
+                for (idx, lane) in lives[..active_count].iter_mut().enumerate() {
+                    let r = next_u64(&mut rng);
+                    lane.slot = if seed_iter == 0 && idx < max_batch {
+                        idx as i64
+                    } else if r % 19 == 0 {
+                        -1 // out-of-range negative slot
+                    } else if r % 23 == 0 {
+                        (max_batch + 7) as i64 // out-of-range high slot
+                    } else {
+                        (r as usize % max_batch.max(1)) as i64
+                    };
+                }
+                let slice = &mut lives[..active_count];
+                let mut fast = OccupiedSlotSet::from_lanes(slice, max_batch);
+                assert_eq!(
+                    fast.peek_free(),
+                    free_slot_for_lanes(slice, max_batch),
+                    "initial free slot mismatch at max_batch={max_batch} iter={seed_iter}"
+                );
+                // Simulate filling free slots sequentially and verify bit-exact match.
+                let mut shadow_slots: Vec<i64> = slice.iter().map(|l| l.slot).collect();
+                for _ in 0..80 {
+                    let expected = (0..max_batch).find(|&s| !shadow_slots.contains(&(s as i64)));
+                    assert_eq!(
+                        fast.peek_free(),
+                        expected,
+                        "step free slot mismatch at max_batch={max_batch}"
+                    );
+                    let Some(s) = expected else {
+                        break;
+                    };
+                    fast.mark_slot(s as i64);
+                    shadow_slots.push(s as i64);
+                }
+            }
+        }
+        // Full-rank edge case where every slot `0..max_batch` is occupied.
+        for &max_batch in &[1usize, 16, 48] {
+            for (i, lane) in lives[..max_batch].iter_mut().enumerate() {
+                lane.slot = i as i64;
+            }
+            let fast = OccupiedSlotSet::from_lanes(&lives[..max_batch], max_batch);
+            assert_eq!(fast.peek_free(), None);
+            assert_eq!(free_slot_for_lanes(&lives[..max_batch], max_batch), None);
+        }
+
+        // 2. Differential parity for `ActivePioneerSet` across inline (`<= 8`) and
+        // spilled open-addressed table (`> 8` up to `512` unique keys).
+        let mut fast_set = ActivePioneerSet::from_lanes(&[]);
+        let mut oracle_vec: Vec<SharedHeadKey> = Vec::new();
+        assert!(fast_set.is_empty());
+        for i in 0..600usize {
+            // Mix fresh keys, duplicates, and distinct flags on identical digest.
+            let id = if i % 5 == 0 && i > 0 { i / 3 } else { i };
+            let key = SharedHeadKey {
+                boundary: 64 * ((id % 16) + 1),
+                digest: (id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xdead_beef,
+                arm: if (id & 1) == 0 {
+                    StateArm::Speculative
+                } else {
+                    StateArm::Dense
+                },
+                reasoning_expected: (id & 2) != 0,
+            };
+            let oracle_had = oracle_vec.contains(&key);
+            assert_eq!(
+                fast_set.contains(&key),
+                oracle_had,
+                "contains mismatch at i={i}"
+            );
+            let inserted = fast_set.insert(key);
+            assert_eq!(inserted, !oracle_had, "insert return mismatch at i={i}");
+            if !oracle_had {
+                oracle_vec.push(key);
+            }
+            assert!(fast_set.contains(&key));
+            // Probe an absent twin with flipped reasoning flag on every 17th step.
+            if i % 17 == 0 {
+                let probe = SharedHeadKey {
+                    digest: key.digest ^ 0x1000_0000_0000_0000,
+                    ..key
+                };
+                assert_eq!(fast_set.contains(&probe), oracle_vec.contains(&probe));
+            }
+        }
+        let fast_narrow: BTreeSet<_> = fast_set.iter_narrow_keys().collect();
+        let oracle_narrow: BTreeSet<_> = oracle_vec.iter().map(|k| k.as_narrow_key()).collect();
+        assert_eq!(fast_narrow, oracle_narrow);
+    }
+
+    #[test]
+    fn ingest_dp_ep_joins_single_pass_matches_two_pass_stale_current_and_future_ordering() {
+        use std::io::Read;
+
+        let world = super::super::dp_ep_audit_tests::dp4_world();
+        let cfg = crate::serve::sim4::sim::SimConfig {
+            max_batch: 8,
+            mtp: true,
+            ..Default::default()
+        };
+        let mut serving = crate::serve::sim4::sim::sim_serving(&cfg, 0, &world);
+        serving.generation = 5;
+
+        let make_job = |epoch: Option<u64>, tag_id: u64, prompt: &str| {
+            let body = serde_json::json!({
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 4,
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "top_k": 0,
+                "min_p": 0.0,
+            });
+            let (conn, client) = crate::serve::tests::pair();
+            let headers = match epoch {
+                Some(ep) => format!("{}: {ep}\r\n", super::super::DP_EP_JOIN_HEADER),
+                None => String::new(),
+            };
+            let job = Job {
+                stream: conn.stream,
+                request: Some((
+                    "POST".into(),
+                    "/v1/chat/completions".into(),
+                    serde_json::to_vec(&body).unwrap(),
+                    headers,
+                )),
+                wave: Some(WaveTag {
+                    id: tag_id,
+                    lane: 0,
+                    lanes: 1,
+                }),
+                wave_checked: false,
+                permit: None,
+                enqueued_at: std::time::Instant::now(),
+            };
+            (job, client)
+        };
+
+        let mut queue: crate::admission::Queue<Job> = crate::admission::Queue::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Interleave current (epoch 5), stale (epoch 3 & 4), future (epoch 6), and non-join.
+        let (j_cur1, _c_cur1) = make_job(Some(5), 101, "current-one");
+        let (j_stale1, mut c_stale1) = make_job(Some(3), 102, "stale-one");
+        let (j_future, _c_future) = make_job(Some(6), 103, "future-one");
+        let (j_cur2, _c_cur2) = make_job(Some(5), 104, "current-two");
+        let (j_stale2, mut c_stale2) = make_job(Some(4), 105, "stale-two");
+        let (j_plain, _c_plain) = make_job(None, 106, "non-join");
+        for job in [j_cur1, j_stale1, j_future, j_cur2, j_stale2, j_plain] {
+            tx.send(job).unwrap();
+        }
+        drop(tx);
+
+        let mut deferred = VecDeque::new();
+        let mut lives = Vec::new();
+        let mut barriers = Vec::new();
+        serving.ingest_dp_ep_joins(
+            &world,
+            &rx,
+            &mut queue,
+            &mut deferred,
+            &mut lives,
+            &mut barriers,
+        );
+
+        // Both current-epoch jobs admitted in FIFO order; future and non-join remain queued.
+        assert_eq!(lives.len(), 2, "both epoch-5 joins should admit");
+        assert!(deferred.is_empty());
+        assert_eq!(queue.len(), 2, "future + non-join jobs must stay in queue");
+        // Both stale joins received 503 dp_ep_stale_join responses.
+        for (label, client) in [("stale1", &mut c_stale1), ("stale2", &mut c_stale2)] {
+            client
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut reply = String::new();
+            let _ = client.read_to_string(&mut reply);
+            assert!(
+                reply.contains("503 Service Unavailable") && reply.contains("dp_ep_stale_join"),
+                "{label} expected 503 dp_ep_stale_join, got: {reply}"
+            );
+        }
+        // Remaining queue items preserve exact FIFO order (`future-one` then `non-join`).
+        let remaining = queue.take_matching(|_| true);
+        let rem_bodies: Vec<String> = remaining
+            .iter()
+            .map(|(_, j)| String::from_utf8_lossy(&j.request.as_ref().unwrap().2).into_owned())
+            .collect();
+        assert_eq!(rem_bodies.len(), 2);
+        assert!(
+            rem_bodies[0].contains("future-one") && rem_bodies[1].contains("non-join"),
+            "unexpected remaining FIFO order: {rem_bodies:?}"
+        );
+
+        // Also test the zero-stale fast path on a fresh batch of epoch-5 joins.
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let (j_cur3, _c_cur3) = make_job(Some(5), 201, "current-three");
+        let (j_cur4, _c_cur4) = make_job(Some(5), 202, "current-four");
+        tx2.send(j_cur3).unwrap();
+        tx2.send(j_cur4).unwrap();
+        drop(tx2);
+        serving.ingest_dp_ep_joins(
+            &world,
+            &rx2,
+            &mut queue,
+            &mut deferred,
+            &mut lives,
+            &mut barriers,
+        );
+        assert_eq!(lives.len(), 4);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn admit_deferred_dp_ep_joins_reconciles_narrow_pioneers_on_full_rank_and_blocked_siblings() {
+        let world = crate::rank_group::RankWorld::with_gate_timeout(
+            vec![0, 1, 2, 3],
+            std::time::Duration::from_secs(15),
+        )
+        .expect("four-rank dual-mode world");
+        let contract = ember_core::ParallelismContract::dp_ep(
+            4,
+            ember_core::EpCodec::Mxfp8,
+            ember_core::EpCodec::Mxfp8,
+            ember_core::EpExpertLayout::Interleaved,
+            false,
+        )
+        .expect("valid DP4-EP4 contract")
+        .with_dp_ep_narrow_lanes(64)
+        .expect("valid narrow cap");
+        world
+            .install_parallelism(contract)
+            .expect("install parallelism");
+        let dm = world.dual_mode_arc().expect("dual-mode installed");
+
+        let cfg = crate::serve::sim4::sim::SimConfig {
+            max_batch: 4,
+            mtp: true,
+            ..Default::default()
+        };
+        let mut serving = crate::serve::sim4::sim::sim_serving(&cfg, 0, &world);
+        crate::serve::agent_conformance::install_recipe_frontend(&mut serving);
+
+        let sys1 = "Narrow fleet shared preamble for cross-rank pioneer test. ".repeat(18);
+        let sys2 = "Narrow fleet tool schema and workspace policy rules. ".repeat(14);
+        let body_for = |task: &str| {
+            serde_json::json!({
+                "messages": [
+                    {"role": "system", "content": sys1},
+                    {"role": "system", "content": sys2},
+                    {"role": "user", "content": task}
+                ],
+                "max_tokens": 8,
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "top_k": 0,
+                "min_p": 0.0,
+            })
+        };
+
+        // 1. Seed a stale narrow claim owned by rank 0 and run with empty deferred_joins:
+        // entry reconciliation must still clear the stale claim.
+        let stale_key = SharedHeadKey {
+            boundary: 128,
+            digest: 0xfeed_face_0001,
+            arm: StateArm::Speculative,
+            reasoning_expected: false,
+        };
+        assert!(dm.try_claim_narrow_pioneer(0, stale_key.as_narrow_key()));
+        assert!(dm.has_other_narrow_pioneer(1, stale_key.as_narrow_key()));
+        let mut empty_joins = VecDeque::new();
+        let mut lives = Vec::new();
+        assert_eq!(
+            serving.admit_deferred_dp_ep_joins(&mut empty_joins, &mut lives, &mut Vec::new()),
+            0
+        );
+        assert!(
+            !dm.has_other_narrow_pioneer(1, stale_key.as_narrow_key()),
+            "stale rank-0 claim must be cleared even when deferred_joins is empty"
+        );
+
+        // 2. Admit 1 pioneer + 6 blocked siblings under Narrow mode.
+        let mut joins = VecDeque::new();
+        for i in 0..7 {
+            joins.push_back(make_prepared_join(
+                &mut serving,
+                &body_for(&format!("task-{i}")),
+                None,
+            ));
+        }
+        let admitted = serving.admit_deferred_dp_ep_joins(&mut joins, &mut lives, &mut Vec::new());
+        assert_eq!(admitted, 1, "only one pioneer should admit");
+        assert_eq!(joins.len(), 6, "6 siblings must remain deferred");
+        let pioneer_key = lives[0]
+            .shared_head_pioneer
+            .expect("admitted lane must be active pioneer");
+        assert!(
+            dm.has_other_narrow_pioneer(1, pioneer_key.as_narrow_key()),
+            "rank 0 must hold the narrow pioneer claim visible to rank 1"
+        );
+
+        // Re-running with all 6 siblings blocked must admit 0 and preserve rank 0's claim.
+        assert_eq!(
+            serving.admit_deferred_dp_ep_joins(&mut joins, &mut lives, &mut Vec::new()),
+            0
+        );
+        assert_eq!(joins.len(), 6);
+        assert!(dm.has_other_narrow_pioneer(1, pioneer_key.as_narrow_key()));
+
+        // 3. Fill all remaining physical slots (`max_batch = 4`), clear pioneer on lane 0,
+        // and confirm full-rank early return still reconciles and releases rank 0's claim.
+        lives[0].shared_head_pioneer = None;
+        for slot in 1..4i64 {
+            lives.push(make_live_stub(&mut serving, slot, None));
+        }
+        assert_eq!(
+            serving.admit_deferred_dp_ep_joins(&mut joins, &mut lives, &mut Vec::new()),
+            0
+        );
+        assert!(
+            !dm.has_other_narrow_pioneer(1, pioneer_key.as_narrow_key()),
+            "full-rank early return must still reconcile narrow pioneer claims"
+        );
+    }
+
+    #[test]
+    #[ignore = "manual high-concurrency CPU A/B benchmark for deferred_joins"]
+    fn bench_deferred_joins_high_concurrency_ab() {
+        use super::super::free_slot_for_lanes;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let world = super::super::dp_ep_audit_tests::dp4_world();
+        let make_plain_body = |i: usize| {
+            serde_json::json!({
+                "messages": [{"role": "user", "content": format!("bench prompt {i}")}],
+                "max_tokens": 8,
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "top_k": 0,
+                "min_p": 0.0,
+            })
+        };
+
+        // --- Workload 1 & 2: Blocked cold-burst `admit_deferred_dp_ep_joins` at C256 and C512 ---
+        for &(label, max_batch, live_count, blocked_count, num_pioneers, iters) in &[
+            (
+                "admit_blocked_cold_burst_c256",
+                256usize,
+                200usize,
+                256usize,
+                16usize,
+                200usize,
+            ),
+            (
+                "admit_blocked_cold_burst_c512",
+                512usize,
+                300usize,
+                300usize,
+                32usize,
+                80usize,
+            ),
+        ] {
+            let cfg = crate::serve::sim4::sim::SimConfig {
+                max_batch,
+                mtp: true,
+                ..Default::default()
+            };
+            let mut serving = crate::serve::sim4::sim::sim_serving(&cfg, 0, &world);
+            let pioneer_keys: Vec<SharedHeadKey> = (0..num_pioneers)
+                .map(|p| SharedHeadKey {
+                    boundary: 256,
+                    digest: 0xa5a5_0000_0000_0001u64.wrapping_add(p as u64 * 0x9e37_79b9),
+                    arm: StateArm::Speculative,
+                    reasoning_expected: (p & 1) != 0,
+                })
+                .collect();
+            let mut lives: Vec<Live> = (0..live_count)
+                .map(|i| {
+                    let key = (i < num_pioneers).then(|| pioneer_keys[i]);
+                    make_live_stub(&mut serving, i as i64, key)
+                })
+                .collect();
+            let body = make_plain_body(0);
+            let mut joins: VecDeque<DeferredDpEpJoin> = (0..blocked_count)
+                .map(|i| {
+                    make_prepared_join(&mut serving, &body, Some(pioneer_keys[i % num_pioneers]))
+                })
+                .collect();
+            let mut barriers = Vec::new();
+
+            // Warmup + parity check against legacy reference loop on same workload.
+            let mut legacy_chk = 0u64;
+            {
+                let mut ref_joins = VecDeque::with_capacity(joins.len());
+                for j in &joins {
+                    let DeferredDpEpPayload::Prepared { head_key, .. } = &j.payload else {
+                        unreachable!()
+                    };
+                    ref_joins.push_back(*head_key);
+                }
+                let ref_pioneers: Vec<SharedHeadKey> = lives
+                    .iter()
+                    .filter_map(Live::active_shared_head_pioneer)
+                    .collect();
+                let mut rem = ref_joins.len();
+                while rem > 0 {
+                    rem -= 1;
+                    let Some(slot) = free_slot_for_lanes(&lives, max_batch) else {
+                        break;
+                    };
+                    let hk = ref_joins.pop_front().unwrap();
+                    if hk.is_some_and(|k| ref_pioneers.contains(&k)) {
+                        ref_joins.push_back(hk);
+                        legacy_chk = legacy_chk.wrapping_add(slot as u64 + 1);
+                    }
+                }
+            }
+
+            let mut opt_chk = 0u64;
+            let _ = serving.admit_deferred_dp_ep_joins(&mut joins, &mut lives, &mut barriers);
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let admitted =
+                    serving.admit_deferred_dp_ep_joins(&mut joins, &mut lives, &mut barriers);
+                opt_chk = opt_chk
+                    .wrapping_add(admitted as u64)
+                    .wrapping_add(joins.len() as u64);
+            }
+            let opt_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            black_box((opt_chk, legacy_chk));
+            println!("BENCH {label}: opt_us={opt_us:.3} chk={opt_chk} ref_slot_chk={legacy_chk}");
+        }
+
+        // --- Workload 3: Narrow-mode blocked cold burst (shared mutex pressure) ---
+        {
+            let narrow_world = crate::rank_group::RankWorld::with_gate_timeout(
+                vec![0, 1, 2, 3],
+                std::time::Duration::from_secs(15),
+            )
+            .expect("four-rank dual-mode world");
+            let contract = ember_core::ParallelismContract::dp_ep(
+                4,
+                ember_core::EpCodec::Mxfp8,
+                ember_core::EpCodec::Mxfp8,
+                ember_core::EpExpertLayout::Interleaved,
+                false,
+            )
+            .expect("valid DP4-EP4 contract")
+            .with_dp_ep_narrow_lanes(64)
+            .expect("valid narrow cap");
+            narrow_world
+                .install_parallelism(contract)
+                .expect("install parallelism");
+            let cfg = crate::serve::sim4::sim::SimConfig {
+                max_batch: 64,
+                mtp: true,
+                ..Default::default()
+            };
+            let mut serving = crate::serve::sim4::sim::sim_serving(&cfg, 0, &narrow_world);
+            assert!(
+                serving.narrow_fleet_within_cap(16).is_some(),
+                "benchmark workload 3 must exercise active Narrow pioneer coordination"
+            );
+            let pioneer_keys: Vec<SharedHeadKey> = (0..8)
+                .map(|p| SharedHeadKey {
+                    boundary: 256,
+                    digest: 0xbeef_0000_0000_0001u64.wrapping_add(p as u64 * 0x517c_c1b7),
+                    arm: StateArm::Speculative,
+                    reasoning_expected: false,
+                })
+                .collect();
+            let mut lives: Vec<Live> = (0..16)
+                .map(|i| make_live_stub(&mut serving, i as i64, (i < 8).then(|| pioneer_keys[i])))
+                .collect();
+            let body = make_plain_body(1);
+            let mut joins: VecDeque<DeferredDpEpJoin> = (0..64)
+                .map(|i| make_prepared_join(&mut serving, &body, Some(pioneer_keys[i % 8])))
+                .collect();
+            let mut barriers = Vec::new();
+            let iters = 1_000usize;
+            let mut chk = 0u64;
+            let _ = serving.admit_deferred_dp_ep_joins(&mut joins, &mut lives, &mut barriers);
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let admitted =
+                    serving.admit_deferred_dp_ep_joins(&mut joins, &mut lives, &mut barriers);
+                chk = chk
+                    .wrapping_add(admitted as u64)
+                    .wrapping_add(joins.len() as u64);
+            }
+            let opt_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            black_box(chk);
+            println!("BENCH admit_narrow_blocked_burst_c64: opt_us={opt_us:.3} chk={chk}");
+        }
+
+        // --- Workload 4: Single-pass `ingest_dp_ep_joins` queue drain (256 future + non-join items) ---
+        {
+            let cfg = crate::serve::sim4::sim::SimConfig {
+                max_batch: 64,
+                mtp: true,
+                ..Default::default()
+            };
+            let mut serving = crate::serve::sim4::sim::sim_serving(&cfg, 0, &world);
+            serving.generation = 10;
+            let mut queue: crate::admission::Queue<Job> = crate::admission::Queue::new();
+            let body_bytes = serde_json::to_vec(&make_plain_body(2)).unwrap();
+            let now = Instant::now();
+            for i in 0..256usize {
+                let (conn, _client) = crate::serve::tests::pair();
+                let headers = format!(
+                    "Host: 127.0.0.1:8080\r\nContent-Type: application/json\r\n{}: {}\r\n",
+                    super::super::DP_EP_JOIN_HEADER,
+                    11 + (i % 3)
+                );
+                let job = Job {
+                    stream: conn.stream,
+                    request: Some((
+                        "POST".into(),
+                        "/v1/chat/completions".into(),
+                        body_bytes.clone(),
+                        headers,
+                    )),
+                    wave: None,
+                    wave_checked: false,
+                    permit: None,
+                    enqueued_at: now,
+                };
+                queue.push(now, job);
+            }
+            let (_tx, rx) = std::sync::mpsc::channel();
+            let mut deferred = VecDeque::new();
+            let mut lives = Vec::new();
+            let mut barriers = Vec::new();
+            let iters = 2_000usize;
+            let mut chk = 0u64;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                serving.ingest_dp_ep_joins(
+                    &world,
+                    &rx,
+                    &mut queue,
+                    &mut deferred,
+                    &mut lives,
+                    &mut barriers,
+                );
+                chk = chk.wrapping_add(queue.len() as u64);
+            }
+            let opt_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            black_box(chk);
+            println!("BENCH ingest_queue_scan_256_unmatched: opt_us={opt_us:.3} chk={chk}");
+        }
+    }
+
+    fn make_wave_candidate(
+        serving: &mut Serving,
+        content: &str,
+        lane_idx: usize,
+    ) -> (WaveCandidate, std::net::TcpStream) {
+        let body = serde_json::json!({
+            "messages": [{"role": "user", "content": content}],
+            "max_tokens": 4,
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "min_p": 0.0,
+        });
+        let (conn, client) = crate::serve::tests::pair();
+        let row = BatchRow {
+            stream: conn.stream,
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            body: serde_json::to_vec(&body).unwrap(),
+            headers: String::new(),
+            enqueued_at: std::time::Instant::now(),
+        };
+        let PreparedJoinOutcome::Prepared(prepared) = serving.prepare_dp_ep_join(row, true) else {
+            panic!("expected prepared wave candidate");
+        };
+        let PreparedBatchJoin {
+            conn,
+            lane:
+                BatchLane {
+                    input,
+                    session,
+                    req,
+                    reply,
+                    stamp,
+                    ..
+                },
+            enqueued_at,
+            ..
+        } = *prepared;
+        let candidate = WaveCandidate {
+            stamp,
+            session,
+            conn,
+            req,
+            input,
+            reply,
+            ownership: PrefixOwnership::Batch {
+                lane: lane_idx,
+                max_batch: serving.max_batch,
+                page_rebinding_measured: true,
+            },
+            page_base: lane_idx as i64 * serving.pages_per_request(),
+            enqueued_at: enqueued_at.unwrap_or_else(std::time::Instant::now),
+        };
+        (candidate, client)
+    }
+
+    fn read_response_nonblocking(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_millis(50)))
+            .unwrap();
+        let mut buf = Vec::new();
+        let _ = stream.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[test]
+    fn snapshot_capacity_mid_wave_join_waits_with_live_lanes_and_fails_closed_when_empty() {
+        let world = super::super::dp_ep_audit_tests::dp4_world();
+        let cfg = crate::serve::sim4::sim::SimConfig {
+            max_batch: 8,
+            mtp: true,
+            ..Default::default()
+        };
+        let mut serving = crate::serve::sim4::sim::sim_serving(&cfg, 0, &world);
+        serving.prefix_cache = true;
+        serving.session_cache = true;
+        serving.slot_lo = 10;
+        serving.slot_hi = 11;
+        serving.snapshot_row_lo = 10;
+        serving.next_slot = 10;
+        serving.overflow = None;
+
+        // Admit two live lanes, exhausting the 2-row snapshot ring (rows 10..=11).
+        let mut lives = Vec::new();
+        for slot in 0..2usize {
+            let body = serde_json::json!({
+                "messages": [{"role": "user", "content": format!("live request {slot}")}],
+                "max_tokens": 4,
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "top_k": 0,
+                "min_p": 0.0,
+            });
+            let (conn, _client) = crate::serve::tests::pair();
+            let row = BatchRow {
+                stream: conn.stream,
+                method: "POST".into(),
+                path: "/v1/chat/completions".into(),
+                body: serde_json::to_vec(&body).unwrap(),
+                headers: String::new(),
+                enqueued_at: std::time::Instant::now(),
+            };
+            let PreparedJoinOutcome::Prepared(prepared) = serving.prepare_dp_ep_join(row, true)
+            else {
+                panic!("expected prepared live lane {slot}");
+            };
+            let Ok(PreparedBatchAdmission::Lane(mut lane)) =
+                serving.admit_prepared_dp_ep_join(prepared, slot, &mut lives, true, false)
+            else {
+                panic!("expected live lane {slot} to admit");
+            };
+            lane.slot = slot as i64;
+            lives.push(lane);
+        }
+        assert_eq!(serving.reserved_snapshots.len(), 2);
+
+        // Prepare two waiting joins (J0, J1) plus a trailing DP-EP barrier.
+        let mk_join = |serving: &mut Serving, text: &str| {
+            let body = serde_json::json!({
+                "messages": [{"role": "user", "content": text}],
+                "max_tokens": 4,
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "top_k": 0,
+                "min_p": 0.0,
+            });
+            let (conn, client) = crate::serve::tests::pair();
+            let row = BatchRow {
+                stream: conn.stream,
+                method: "POST".into(),
+                path: "/v1/chat/completions".into(),
+                body: serde_json::to_vec(&body).unwrap(),
+                headers: String::new(),
+                enqueued_at: std::time::Instant::now(),
+            };
+            let PreparedJoinOutcome::Prepared(join) = serving.prepare_dp_ep_join(row, true) else {
+                panic!("expected prepared join");
+            };
+            let ids = join.lane.input.ids.clone();
+            (
+                DeferredDpEpJoin {
+                    payload: DeferredDpEpPayload::Prepared {
+                        join,
+                        head_key: None,
+                    },
+                    _permit: None,
+                },
+                ids,
+                client,
+            )
+        };
+
+        let (j0, j0_ids, mut j0_client) = mk_join(&mut serving, "first waiting alpha request");
+        let (j1, j1_ids, mut j1_client) =
+            mk_join(&mut serving, "second waiting beta request longer");
+
+        // Direct `admit_prepared_dp_ep_join` with live lanes returns `Wait(SnapshotCapacity)`.
+        let DeferredDpEpPayload::Prepared { join: j0_prep, .. } = j0.payload else {
+            unreachable!();
+        };
+        let wait = serving
+            .admit_prepared_dp_ep_join(j0_prep, 2, &mut lives, true, false)
+            .expect("snapshot capacity wait must not error");
+        let j0_back = match wait {
+            PreparedBatchAdmission::Wait { prepared, reason } => {
+                assert_eq!(
+                    reason,
+                    crate::serve::admit::AdmitWaitReason::SnapshotCapacity
+                );
+                DeferredDpEpJoin {
+                    payload: DeferredDpEpPayload::Prepared {
+                        join: prepared,
+                        head_key: None,
+                    },
+                    _permit: None,
+                }
+            }
+            _ => panic!("expected Wait(SnapshotCapacity) while live lanes hold all snapshot rows"),
+        };
+
+        let (barrier_conn, _barrier_client) = crate::serve::tests::pair();
+        let barrier_item = DeferredDpEpJoin {
+            payload: DeferredDpEpPayload::Raw(BatchRow {
+                stream: barrier_conn.stream,
+                method: "POST".into(),
+                path: super::super::DP_EP_BARRIER_PATH.into(),
+                body: Vec::new(),
+                headers: String::new(),
+                enqueued_at: std::time::Instant::now(),
+            }),
+            _permit: None,
+        };
+        let mut deferred = VecDeque::from([j0_back, j1, barrier_item]);
+        let mut barriers = Vec::new();
+
+        // Full ring with live lanes: admits 0, collects trailing barrier, preserves exact FIFO [J0, J1].
+        let admitted_full =
+            serving.admit_deferred_dp_ep_joins(&mut deferred, &mut lives, &mut barriers);
+        assert_eq!(admitted_full, 0);
+        assert_eq!(
+            barriers.len(),
+            1,
+            "trailing DP-EP barrier must not be blocked behind snapshot_capacity waits"
+        );
+        assert_eq!(deferred.len(), 2);
+        let queued_ids: Vec<Arc<Vec<u32>>> = deferred
+            .iter()
+            .map(|item| match &item.payload {
+                DeferredDpEpPayload::Prepared { join, .. } => join.lane.input.ids.clone(),
+                DeferredDpEpPayload::Raw(_) | DeferredDpEpPayload::PrepInFlight { .. } => {
+                    panic!("expected prepared joins in FIFO order")
+                }
+            })
+            .collect();
+        assert_eq!(queued_ids, vec![j0_ids.clone(), j1_ids.clone()]);
+
+        // Release one active lane's snapshot row -> J0 admits cleanly; J1 stays queued with 0 503s.
+        let finished = lives.remove(0);
+        serving
+            .reserved_snapshots
+            .remove(&finished.resume.snapshot_slot);
+        let admitted_after_free =
+            serving.admit_deferred_dp_ep_joins(&mut deferred, &mut lives, &mut barriers);
+        assert_eq!(admitted_after_free, 1);
+        assert_eq!(lives.len(), 2);
+        assert_eq!(lives[1].ids, j0_ids);
+        assert_eq!(deferred.len(), 1);
+
+        // Neither J0 nor J1 received a 503 while live lanes were active.
+        j0_client.set_nonblocking(true).unwrap();
+        let mut probe = [0u8; 64];
+        assert!(
+            matches!(
+                std::io::Read::read(&mut j0_client, &mut probe),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+            ),
+            "admitted waiting join J0 must not receive a 503 response"
+        );
+        j1_client.set_nonblocking(true).unwrap();
+        assert!(
+            matches!(
+                std::io::Read::read(&mut j1_client, &mut probe),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+            ),
+            "still-queued join J1 must not receive a 503 response while live lanes exist"
+        );
+        j1_client.set_nonblocking(false).unwrap();
+
+        // Fail-closed check: if `lives` is empty and no snapshot row can be allocated
+        // (rows 10..=11 permanently pinned), J1 must receive 503 snapshot_capacity (no deadlock).
+        lives.clear();
+        serving.reserved_snapshots.insert(10);
+        serving.reserved_snapshots.insert(11);
+        let admitted_empty =
+            serving.admit_deferred_dp_ep_joins(&mut deferred, &mut lives, &mut barriers);
+        assert_eq!(admitted_empty, 0);
+        assert!(deferred.is_empty());
+        let resp = read_response_nonblocking(&mut j1_client);
+        assert!(
+            resp.contains("503") && resp.contains("snapshot_capacity"),
+            "empty-lives saturation must fail closed with 503 snapshot_capacity, got: {resp}"
+        );
+    }
+
+    #[test]
+    fn dp_ep_initial_wave_backpressures_snapshot_capacity_overflow_in_continuous_mode() {
+        let world = super::super::dp_ep_audit_tests::dp4_world();
+        let cfg = crate::serve::sim4::sim::SimConfig {
+            max_batch: 8,
+            mtp: true,
+            ..Default::default()
+        };
+        let mut serving = crate::serve::sim4::sim::sim_serving(&cfg, 0, &world);
+        serving.prefix_cache = true;
+        serving.session_cache = true;
+        serving.slot_lo = 10;
+        serving.slot_hi = 11;
+        serving.snapshot_row_lo = 10;
+        serving.next_slot = 10;
+        serving.overflow = None;
+
+        let keys: Vec<Option<SharedHeadKey>> = (0..4)
+            .map(|i| {
+                Some(SharedHeadKey {
+                    boundary: 64,
+                    digest: 0x1000 + i as u64,
+                    arm: StateArm::Speculative,
+                    reasoning_expected: false,
+                })
+            })
+            .collect();
+        let mut candidates = Vec::new();
+        let mut clients = Vec::new();
+        let mut candidate_ids = Vec::new();
+        for i in 0..4usize {
+            let (cand, client) =
+                make_wave_candidate(&mut serving, &format!("cold burst item {i}"), i);
+            candidate_ids.push(cand.input.ids.clone());
+            candidates.push(cand);
+            clients.push(client);
+        }
+        // Pre-populate deferred_joins with one later-arriving sibling so we prove
+        // initial-wave overflow preserves arrival order ahead of it.
+        let sibling_body = serde_json::json!({
+            "messages": [{"role": "user", "content": "later deferred sibling"}],
+            "max_tokens": 4,
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "min_p": 0.0,
+        });
+        let sibling = make_prepared_join(&mut serving, &sibling_body, None);
+        let mut deferred_joins = VecDeque::from([sibling]);
+
+        let lives = serving.admit_dp_ep_initial_wave_with_backpressure(
+            candidates,
+            &keys,
+            true,
+            &mut deferred_joins,
+        );
+        assert_eq!(
+            lives.len(),
+            2,
+            "first two candidates must stay admitted instead of aborting the whole wave"
+        );
+        assert_eq!(lives[0].ids, candidate_ids[0]);
+        assert_eq!(lives[1].ids, candidate_ids[1]);
+        assert_eq!(
+            deferred_joins.len(),
+            3,
+            "unadmitted tail [2, 3] must be queued ahead of the pre-existing sibling"
+        );
+        for (idx, expected_orig) in [2usize, 3usize].into_iter().enumerate() {
+            match &deferred_joins[idx].payload {
+                DeferredDpEpPayload::Prepared { join, head_key } => {
+                    assert_eq!(join.lane.input.ids, candidate_ids[expected_orig]);
+                    assert_eq!(*head_key, keys[expected_orig]);
+                }
+                DeferredDpEpPayload::Raw(_) | DeferredDpEpPayload::PrepInFlight { .. } => {
+                    panic!("expected prepared overflow join")
+                }
+            }
+        }
+        for (i, client) in clients.iter_mut().enumerate() {
+            client.set_nonblocking(true).unwrap();
+            let mut probe = [0u8; 64];
+            let got = std::io::Read::read(client, &mut probe);
+            assert!(
+                matches!(got, Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                "continuous initial wave must not send 503 to candidate {i}, got {got:?}"
+            );
+        }
+
+        // Release ring rows and verify closed-wave (`continuous = false`) still fails
+        // closed with 503 snapshot_capacity for the whole wave.
+        for lane in lives {
+            serving
+                .reserved_snapshots
+                .remove(&lane.resume.snapshot_slot);
+        }
+        let mut closed_cands = Vec::new();
+        let mut closed_clients = Vec::new();
+        for i in 0..4usize {
+            let (cand, client) =
+                make_wave_candidate(&mut serving, &format!("closed burst item {i}"), i);
+            closed_cands.push(cand);
+            closed_clients.push(client);
+        }
+        let mut closed_deferred = VecDeque::new();
+        let closed_lives = serving.admit_dp_ep_initial_wave_with_backpressure(
+            closed_cands,
+            &keys,
+            false,
+            &mut closed_deferred,
+        );
+        assert!(closed_lives.is_empty());
+        assert!(closed_deferred.is_empty());
+        for (i, client) in closed_clients.iter_mut().enumerate() {
+            let resp = read_response_nonblocking(client);
+            assert!(
+                resp.contains("503") && resp.contains("snapshot_capacity"),
+                "closed wave candidate {i} must still receive 503 snapshot_capacity, got: {resp}"
+            );
+        }
+    }
+
+    #[test]
+    fn admit_deferred_dp_ep_joins_defers_inflight_pre_prep_without_stalling_and_admits_when_ready()
+    {
+        let world = super::super::dp_ep_audit_tests::dp4_world();
+        let cfg = crate::serve::sim4::sim::SimConfig {
+            max_batch: 8,
+            mtp: true,
+            ..Default::default()
+        };
+        let mut serving = crate::serve::sim4::sim::sim_serving(&cfg, 0, &world);
+        crate::serve::agent_conformance::install_recipe_frontend(&mut serving);
+        serving.dp_ep_pre_prep_active = true;
+
+        let body_a = serde_json::json!({
+            "messages": [{"role": "user", "content": "in-flight large request alpha"}],
+            "max_tokens": 4,
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "min_p": 0.0,
+        });
+        let body_b = serde_json::json!({
+            "messages": [{"role": "user", "content": "ready sibling request beta"}],
+            "max_tokens": 4,
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "min_p": 0.0,
+        });
+        let hdr_a = "X-Ember-Request-Stamp: 9.a001\r\n";
+        let hdr_b = "X-Ember-Request-Stamp: 9.b002\r\n";
+        let path = "/v1/chat/completions";
+        let key_a = (
+            RequestStamp::from_headers(hdr_a).witness_key().unwrap(),
+            path.to_string(),
+        );
+
+        // Hold `Entry::InFlight` for request A as if a background worker is mid-BPE.
+        let guard_a =
+            crate::rank_group::BatchPrepCache::try_claim_dp_ep_shard_owned(&world, key_a.clone())
+                .expect("claim A in-flight");
+
+        // Pre-prepare B synchronously into `world.batch_prep()` so B is `Ready`.
+        let env = serving.batch_prep_env(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            false,
+        )));
+        let body_a_bytes = serde_json::to_vec(&body_a).unwrap();
+        let body_b_bytes = serde_json::to_vec(&body_b).unwrap();
+        crate::serve::dp_ep_prep::pre_prepare_dp_ep_batch_lane(
+            &env,
+            &world,
+            "POST",
+            path,
+            &body_b_bytes,
+            hdr_b,
+        );
+
+        let (conn_a, _client_a) = crate::serve::tests::pair();
+        let (conn_b, _client_b) = crate::serve::tests::pair();
+        let mut deferred = VecDeque::from([
+            DeferredDpEpJoin {
+                payload: DeferredDpEpPayload::Raw(BatchRow {
+                    stream: conn_a.stream,
+                    method: "POST".into(),
+                    path: path.into(),
+                    body: body_a_bytes.clone(),
+                    headers: hdr_a.into(),
+                    enqueued_at: std::time::Instant::now(),
+                }),
+                _permit: None,
+            },
+            DeferredDpEpJoin {
+                payload: DeferredDpEpPayload::Raw(BatchRow {
+                    stream: conn_b.stream,
+                    method: "POST".into(),
+                    path: path.into(),
+                    body: body_b_bytes,
+                    headers: hdr_b.into(),
+                    enqueued_at: std::time::Instant::now(),
+                }),
+                _permit: None,
+            },
+        ]);
+        let mut lives = Vec::new();
+        let mut barriers = Vec::new();
+
+        // With `peer_ranks_active = true`, A must defer non-blockingly as
+        // `PrepInFlight` while ready sibling B admits immediately (zero HOL stall).
+        let admitted_1 = serving.admit_deferred_dp_ep_joins_with_fleet(
+            &mut deferred,
+            &mut lives,
+            &mut barriers,
+            true,
+        );
+        assert_eq!(admitted_1, 1, "ready join B must admit while A is InFlight");
+        assert_eq!(lives.len(), 1);
+        assert_eq!(deferred.len(), 1);
+        assert!(matches!(
+            deferred[0].payload,
+            DeferredDpEpPayload::PrepInFlight { .. }
+        ));
+
+        // Second boundary while A is still InFlight: still defers immediately.
+        let admitted_2 = serving.admit_deferred_dp_ep_joins_with_fleet(
+            &mut deferred,
+            &mut lives,
+            &mut barriers,
+            true,
+        );
+        assert_eq!(admitted_2, 0);
+        assert!(matches!(
+            deferred[0].payload,
+            DeferredDpEpPayload::PrepInFlight { .. }
+        ));
+
+        // Background worker finishes and publishes A: next boundary admits A in O(1).
+        let (mut tmp_conn, _tmp_client) = crate::serve::tests::pair();
+        let local_lane = crate::serve::batch::prepare_batch_lane(
+            &mut serving,
+            &mut tmp_conn,
+            "",
+            &body_a_bytes,
+            path,
+        )
+        .expect("build sample lane A");
+        guard_a.publish(
+            std::sync::Arc::new(crate::rank_group::SharedBatchPrep {
+                req: local_lane.req,
+                input: local_lane.input,
+                reply: crate::rank_group::SharedLaneReply::Chat,
+                local_chain: None,
+                dm_chain: None,
+            }),
+            1,
+        );
+        let hits_before = world.batch_prep().dp_ep_hits();
+        let admitted_3 = serving.admit_deferred_dp_ep_joins_with_fleet(
+            &mut deferred,
+            &mut lives,
+            &mut barriers,
+            true,
+        );
+        assert_eq!(
+            admitted_3, 1,
+            "A must admit as soon as background prep is Ready"
+        );
+        assert!(deferred.is_empty());
+        assert_eq!(lives.len(), 2);
+        assert_eq!(world.batch_prep().dp_ep_hits(), hits_before + 1);
+
+        // Bounded safety deadline: once `since` exceeds `DP_EP_PRE_PREP_DEFER_BUDGET`,
+        // admission must stop deferring and unblock via blocking consume -> inline fallback.
+        let hdr_c = "X-Ember-Request-Stamp: 9.c003\r\n";
+        let key_c = (
+            RequestStamp::from_headers(hdr_c).witness_key().unwrap(),
+            path.to_string(),
+        );
+        let guard_c = crate::rank_group::BatchPrepCache::try_claim_dp_ep_shard_owned(&world, key_c)
+            .expect("claim C");
+        drop(guard_c); // Drops to Uncached so blocking consume falls back inline immediately.
+        let (conn_c, _client_c) = crate::serve::tests::pair();
+        deferred.push_back(DeferredDpEpJoin {
+            payload: DeferredDpEpPayload::PrepInFlight {
+                row: BatchRow {
+                    stream: conn_c.stream,
+                    method: "POST".into(),
+                    path: path.into(),
+                    body: body_a_bytes,
+                    headers: hdr_c.into(),
+                    enqueued_at: std::time::Instant::now(),
+                },
+                since: std::time::Instant::now() - std::time::Duration::from_secs(2),
+            },
+            _permit: None,
+        });
+        let admitted_4 = serving.admit_deferred_dp_ep_joins_with_fleet(
+            &mut deferred,
+            &mut lives,
+            &mut barriers,
+            true,
+        );
+        assert_eq!(
+            admitted_4, 1,
+            "expired PrepInFlight must fall back and admit"
+        );
+        assert!(deferred.is_empty());
+    }
+}

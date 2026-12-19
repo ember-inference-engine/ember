@@ -1,4 +1,9 @@
 //! CPU tests for the unmeasured-rung seed prices and the bounded probe share.
+//!
+//! These are synthetic catalogues: the #542 shape list, today's official
+//! `1a828e72` rung names as the measured set, and plausible walls. They are
+//! unit tests of [`super::wave_shapes`] and [`super::seed_unmeasured`] driving
+//! the real planners; no test claims a device receipt.
 
 use std::time::{Duration, Instant};
 
@@ -9,12 +14,13 @@ use crate::mtp_cohort::round::{
     plan_c4_round, plan_round, plan_wide_round, GroupKind, WaveInput, WaveLane, WavePlan,
     MAX_DEPTHS,
 };
-use crate::mtp_cohort::MAX_COHORT_SKIP_ROUNDS;
+use crate::mtp_cohort::{LaneMask, MAX_COHORT_SKIP_ROUNDS};
 use crate::mtp_serve::{
     RoundCosts, RoundKind, VerificationPolicy, DECODE_AGE_PRICE, OUTPUT_TOKEN_VALUE,
     ROUND_COST_MIN_SAMPLES, ROUND_COST_PROBE_PERIOD,
 };
 
+/// #542's packed catalogue: `(batch, tokens{P})`.
 const PACKED_542: &[(usize, &[usize])] = &[
     (1, &[2, 3, 4, 6, 8]),
     (2, &[3, 4, 5, 7, 11, 16]),
@@ -27,6 +33,7 @@ const PACKED_542: &[(usize, &[usize])] = &[
     (32, &[33, 46, 65, 91, 128]),
 ];
 
+/// Today's official `1a828e72` packed rungs, the measured set in the tests.
 const PACKED_TODAY: &[(usize, &[usize])] = &[
     (1, &[2, 3, 4, 5, 6, 7, 8]),
     (2, &[3, 4, 5, 6, 7, 8, 9, 11, 13, 16]),
@@ -39,6 +46,7 @@ const PACKED_TODAY: &[(usize, &[usize])] = &[
     (32, &[33, 39, 46, 55, 65, 77, 91, 108, 128]),
 ];
 
+/// #542 declares a width-one continuation for every capacity.
 const WIDTH_ONE_542: &[usize] = &[1, 2, 4, 6, 8, 12, 16, 24, 32];
 /// Today's continuation ladder is the power-of-two capacities.
 const WIDTH_ONE_TODAY: &[usize] = &[1, 2, 4, 8, 16, 32];
@@ -62,7 +70,7 @@ fn catalogue(packed: &[(usize, &[usize])], width_one: &[usize]) -> Vec<String> {
     names
 }
 
-fn catalogue_names() -> Vec<String> {
+fn names_542() -> Vec<String> {
     catalogue(PACKED_542, WIDTH_ONE_542)
 }
 
@@ -198,7 +206,7 @@ struct RoundRecord {
 /// `wave_shapes`. Each committed packed round is recorded at its wall, exactly
 /// as `Serving::record_serial_spec_round` records a group.
 fn wide_rounds(live: usize, rounds: usize) -> (Vec<String>, Vec<RoundRecord>) {
-    let names = catalogue_names();
+    let names = names_542();
     let graphs: Vec<SpecGraph> = names.iter().map(|name| graph(name)).collect();
     let today = names_today();
     let (mut costs, now) = warm(&today);
@@ -252,7 +260,7 @@ fn wide_rounds(live: usize, rounds: usize) -> (Vec<String>, Vec<RoundRecord>) {
 /// One C4 complete-partition boundary per round; a packed round records its
 /// graph and its wall.
 fn cohort_rounds(live: usize, rounds: usize) -> Vec<RoundRecord> {
-    let names = catalogue_names();
+    let names = names_542();
     let graphs: Vec<SpecGraph> = names.iter().map(|name| graph(name)).collect();
     let today = names_today();
     let (mut costs, now) = warm(&today);
@@ -307,7 +315,7 @@ fn cohort_rounds(live: usize, rounds: usize) -> Vec<RoundRecord> {
 /// batch's nearest extent, else the nearest measured batch on either side.
 #[test]
 fn a_cold_batch_seeds_from_the_documented_neighbour() {
-    let names = catalogue_names();
+    let names = names_542();
     let today = names_today();
     let (costs, now) = warm(&today);
     let shapes = build_shapes(&names, &costs, now, false);
@@ -420,7 +428,7 @@ fn a_cold_batch_seeds_from_the_documented_neighbour() {
 /// cold rungs exactly as it did before the seed prices existed.
 #[test]
 fn a_probe_round_leaves_every_cold_rung_unmeasured() {
-    let names = catalogue_names();
+    let names = names_542();
     let today = names_today();
     let (costs, now) = warm(&today);
     let shapes = build_shapes(&names, &costs, now, true);
@@ -470,6 +478,10 @@ fn same_batch_extent_ties_take_the_larger_extent() {
     assert_eq!(shapes[3].measured_us, Some(1_000));
 }
 
+/// At C6 and C12 the covering batch is entirely new on a #542 package. Over
+/// 160 consecutive boundaries, exploration of a cold rung happens only on the
+/// one-in-sixteen probe rounds — at most ten of them — and a seeded price still
+/// wins the remaining rounds.
 #[test]
 fn seeded_prices_bound_exploration_to_probe_rounds() {
     for live in [6usize, 12] {
@@ -536,7 +548,7 @@ fn the_complete_partition_bounds_exploration_at_c4() {
 /// prices never change the rung it selects.
 #[test]
 fn the_c4_policy_ignores_seeded_prices() {
-    let names = catalogue_names();
+    let names = names_542();
     let today = names_today();
     let (costs, now) = warm(&today);
     let seeded = build_shapes(&names, &costs, now, false);
@@ -560,7 +572,7 @@ fn the_c4_policy_ignores_seeded_prices() {
 /// every round is still an exploration candidate.
 #[test]
 fn a_cold_boot_is_unchanged() {
-    let names = catalogue_names();
+    let names = names_542();
     let graphs: Vec<SpecGraph> = names.iter().map(|name| graph(name)).collect();
     let costs = RoundCosts::new();
     let now = Instant::now();
@@ -591,7 +603,7 @@ fn a_cold_boot_is_unchanged() {
             seeded_from: None,
         })
         .collect();
-    let signature = |plan: &WavePlan| -> Vec<(GroupKind, Option<usize>, u64, Vec<usize>)> {
+    let signature = |plan: &WavePlan| -> Vec<(GroupKind, Option<usize>, LaneMask, Vec<usize>)> {
         plan.groups
             .iter()
             .map(|group| (group.kind, group.shape, group.mask, group.lengths.clone()))
@@ -684,7 +696,7 @@ fn a_seeded_wall_never_demotes_a_sidecar() {
 
 #[test]
 fn wave_shapes_slice_and_large_catalogue_match_wave_shapes() {
-    let names = catalogue_names();
+    let names = names_542();
     let graphs: Vec<SpecGraph> = names.iter().map(|name| graph(name)).collect();
     let (costs, now) = warm(&names_today());
     let via_vec = build_shapes(&names, &costs, now, false);

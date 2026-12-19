@@ -43,7 +43,7 @@ fn deterministic_order_is_a_function_of_the_request_set() {
     assert_eq!(duplicates.len(), 2);
 }
 
-/// Deterministic mode skips the mid-wave admission loop, so
+/// Review 358 B1: deterministic mode skips the mid-wave admission loop, so
 /// a job pulled into `held` when the last lane drains must be requeued and
 /// the loop must break. Before the fix the empty-lives branch continued
 /// with `held` non-empty and spun forever without doing device work.
@@ -219,7 +219,7 @@ fn decode_exclusion_precedence_and_boot_lines() {
     let cover = decode_exclusion_boot(&eight, &ladder, DecodeWave::Cover).expect("applies");
     let text = match cover.as_slice() {
         [DecodeExclusionBoot::Applied(text)] => text,
-        other => panic!("expected one cover sample, got {other:?}"),
+        other => panic!("expected one cover receipt, got {other:?}"),
     };
     assert!(text.contains("padded or decomposed"));
 }
@@ -387,6 +387,8 @@ fn cover_groups_pick_the_cheapest_launch_per_cohort() {
             .collect(),
     };
     let costs = crate::decode_cover::CoverCosts::new();
+    // The ticket's expected map (width 8 available): 3 -> 4, 5-7 -> 8,
+    // 9-15 -> 16, 17-31 -> 32, each one launch.
     for (lanes, width) in [
         (1, 1),
         (2, 2),

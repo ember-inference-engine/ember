@@ -154,7 +154,7 @@ fn every_lane_reply_route_waits_for_the_plan() {
     }
 }
 
-/// Mid-wave seam: a lane admitted mid-wave runs its whole
+/// Review 3181's mid-wave seam: a lane admitted mid-wave runs its whole
 /// prefill ladder before the boundary plan. A refused init row read there
 /// must hold the finished lane for that plan; answering it at admission
 /// gave this rank a local `sampling_no_publication` while its peer was
@@ -223,6 +223,7 @@ fn a_mid_wave_refusal_waits_for_the_boundary_plan() {
                 lane.stamp = stamp;
                 let state = PrefillState {
                     frame: ember_core::Frame::default(),
+                    local_launches: Default::default(),
                     reports: vec![
                         transfer_report("init1", 7, None),
                         sampling_report("prefill64", 7),
@@ -235,6 +236,8 @@ fn a_mid_wave_refusal_waits_for_the_boundary_plan() {
                     prearmed: None,
                     whole_ladder: true,
                     staging: Default::default(),
+                    page_table_window_len: 0,
+                    virtual_transfers: Default::default(),
                 };
                 start_batch_streams(std::slice::from_mut(&mut lane), Duration::ZERO);
                 let script = serving.scripted.as_mut().expect("a replay serving");
@@ -390,12 +393,12 @@ fn a_mid_wave_refusal_waits_for_the_boundary_plan() {
     );
 }
 
-/// Seam, round 4: a mid-wave lane that read a refused state
+/// Review 3192's seam, round 4: a mid-wave lane that read a refused state
 /// and then failed a later rung must keep its fact.
 ///
 /// Rank 1 reads a stale `init1` row, so the lane holds
 /// [`LaneFact::RestoreRefused`]; the next rung's device-side build fails
-/// (injected, the earlier checker's "a later rung returns an error" case). The
+/// (injected, the reviewer's "a later rung returns an error" case). The
 /// production mid-wave branch adopts the lane instead of closing its
 /// socket. The boundary plan retires the slot as `RestoreRefused` on both
 /// ranks and both write the same terminal frame: no silent close and no
@@ -458,6 +461,7 @@ fn a_mid_wave_rung_error_after_a_refusal_is_held_for_the_boundary_plan() {
                 lane.stamp = stamp;
                 let state = PrefillState {
                     frame: ember_core::Frame::default(),
+                    local_launches: Default::default(),
                     reports: vec![
                         transfer_report("init1", 7, None),
                         sampling_report("prefill64", 7),
@@ -470,6 +474,8 @@ fn a_mid_wave_rung_error_after_a_refusal_is_held_for_the_boundary_plan() {
                     prearmed: None,
                     whole_ladder: true,
                     staging: Default::default(),
+                    page_table_window_len: 0,
+                    virtual_transfers: Default::default(),
                 };
                 start_batch_streams(std::slice::from_mut(&mut lane), Duration::ZERO);
                 let script = serving.scripted.as_mut().expect("a replay serving");
@@ -605,7 +611,7 @@ fn a_mid_wave_rung_error_after_a_refusal_is_held_for_the_boundary_plan() {
     );
 }
 
-/// The earlier check's concrete grammar path: the refused state publishes a
+/// The reviewer's concrete grammar path: the refused state publishes a
 /// token the request's grammar rejects. That is an error in the rung's
 /// publication tail, not a `lane.failure` settlement. The refusing rank
 /// must record it and keep running every rung its peer runs (the launch
@@ -673,6 +679,7 @@ fn a_refused_mid_wave_grammar_error_keeps_the_ladder_lockstep() {
                 lane.stamp = stamp;
                 let state = PrefillState {
                     frame: ember_core::Frame::default(),
+                    local_launches: Default::default(),
                     reports: vec![
                         transfer_report("init1", 7, None),
                         sampling_report("prefill64", 7),
@@ -685,6 +692,8 @@ fn a_refused_mid_wave_grammar_error_keeps_the_ladder_lockstep() {
                     prearmed: None,
                     whole_ladder: true,
                     staging: Default::default(),
+                    page_table_window_len: 0,
+                    virtual_transfers: Default::default(),
                 };
                 start_batch_streams(std::slice::from_mut(&mut lane), Duration::ZERO);
                 let script = serving.scripted.as_mut().expect("a replay serving");
@@ -718,7 +727,7 @@ fn a_refused_mid_wave_grammar_error_keeps_the_ladder_lockstep() {
                     ));
                     // The refused state's suffix publishes `}` first; the
                     // object grammar rejects it. This is the exact error
-                    //  injected.
+                    // review 3192 injected.
                     script.prefill_publications.push((1, LANE, vec![1], 1));
                 } else {
                     script.prefill_publications.push((
@@ -816,7 +825,7 @@ fn a_refused_mid_wave_grammar_error_keeps_the_ladder_lockstep() {
     );
 }
 
-/// Route: a buffered multi-choice completion group has no
+/// Review 3180's route: a buffered multi-choice completion group has no
 /// step plan, so it must not run in a cross-rank world. Both ranks refuse
 /// before the header with the same typed body: no choice bytes and no
 /// usage can carry a state a peer would retire.
@@ -835,7 +844,7 @@ fn a_multi_choice_group_refuses_in_a_multi_rank_world() {
         let plan = completion_plan(&tokenizer, &body).expect("a valid group");
         let (mut conn, client) = pair();
         serving
-            .run_completion_group(&mut conn, plan)
+            .run_completion_group(&mut conn, plan, "")
             .expect("the refusal is answered");
         drop(conn);
         replies.push(read_reply(client));
@@ -861,6 +870,11 @@ fn a_multi_choice_group_refuses_in_a_multi_rank_world() {
     );
 }
 
+/// A pending refusal belongs to the lane that read it. If that lane leaves
+/// before the plan and its physical slot is reused, the new request must
+/// not be retired by the old refusal. At `0f57fbf5` the pending set held a
+/// bare slot, so the new lane was answered `WorldRestoreRefused`; the fact
+/// is now a field of the lane, so it cannot outlive it.
 #[test]
 fn a_reused_slot_does_not_inherit_a_refused_lanes_retirement() {
     use crate::contract_stage::kind;
@@ -937,6 +951,12 @@ fn a_reused_slot_does_not_inherit_a_refused_lanes_retirement() {
     );
 }
 
+/// #464, failing before the fix: a wave that ends while its last plan named
+/// a successor launch returned from `handle_batch` with the record still
+/// `Some`. The graph stayed on the serving stream, its event, Engram ticket
+/// and host staging frame crossed into the next wave, and the next wave's
+/// first boundary paid a wasted drain — no readback, no commit, no prefetch.
+/// The launch must be consumed by the wave that issued it.
 #[test]
 fn a_wave_that_ends_does_not_leave_its_successor_in_flight() {
     use std::sync::atomic::Ordering;
@@ -974,7 +994,7 @@ fn a_wave_that_ends_does_not_leave_its_successor_in_flight() {
     );
 }
 
-/// failing before the fix: a cohort no front tagged entered the world
+/// #464, failing before the fix: a cohort no front tagged entered the world
 /// launch gate (`vote`, generation `u64::MAX`, ordinal n+1) while the peers
 /// were still in the tagged wave at entry n. The gate cannot pair the two,
 /// so the entry parks until the deadline and poisons the gate. The world
@@ -1023,6 +1043,12 @@ fn an_untagged_cohort_is_refused_before_any_world_rendezvous() {
     assert!(!world.gate().is_aborted(), "the world is untouched");
 }
 
+/// #464, the split itself, as a witness: the log's two states cannot share
+/// a barrier. Ranks 0 and 2 left wave 30 and waited at the untagged vote
+/// (`wave u64::MAX entry 5203 'vote'`); ranks 1 and 3 were still in the
+/// wave, whose last entry was its `decode1` (`wave 30 entry 5202`). The gate
+/// names exactly that table and poisons itself. `untagged_cohort_in_world`
+/// is the refusal that keeps the product from ever producing the entry.
 #[test]
 fn an_untagged_gate_entry_cannot_pair_with_a_tagged_wave() {
     use crate::launch_plan::UNTAGGED_GENERATION;
@@ -1104,7 +1130,7 @@ fn an_untagged_gate_entry_cannot_pair_with_a_tagged_wave() {
     );
 }
 
-///  blocker 1: the dispatch seam refuses the untagged rows
+/// #464 review 3262, blocker 1: the dispatch seam refuses the untagged rows
 /// that would `begin_wave(UNTAGGED_WAVE)` — the generation routes, POST only —
 /// and serves every other route on the rank. The world front writes its
 /// `/internal/record` witness, `/v1/models`, `/`, `/metrics` and `/health`
@@ -1468,6 +1494,12 @@ fn the_step_zero_report_carries_the_wave_restore_reservations() {
     );
 }
 
+/// The step-0 plan is submitted **after** the streams start: a client that
+/// already hung up is known before the report, so the plan retires the lane
+/// on every rank before any rank stages its prefill. At `0f57fbf5` the
+/// report was built first (the lane was still live) and only
+/// `start_batch_streams` later marked it gone, which left the gone rank
+/// skipping a ladder its peers ran.
 #[test]
 fn the_step_zero_plan_is_submitted_after_the_client_state_is_known() {
     use crate::launch_plan::RetireReason;
@@ -1490,6 +1522,17 @@ fn the_step_zero_plan_is_submitted_after_the_client_state_is_known() {
     assert!(!plan.launches_lane(0));
 }
 
+/// The acceptance replay's shape at the serving plan seam: four ranks hold
+/// a decoding cohort, a join arrives at a boundary, and one rank is late
+/// while its peers already reached the next step round. There is one plan
+/// stream, so the peers wait for that rank's own progress and the
+/// late rank finds the same step key — no admission board and no
+/// `PlanTimeout`.
+///
+/// The pre-fix sequence is the one reproduced at baseline `78bdd546`: the
+/// late rank skipped the joiner's admission round (a `gone` lane or the
+/// drained fast path) and entered the step round while its peers waited on
+/// the admission board. Both sides answered `PlanTimeout` after the bound.
 #[test]
 fn a_staggered_join_with_a_late_rank_plans_without_a_timeout() {
     const RANKS: usize = 4;

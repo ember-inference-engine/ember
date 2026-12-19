@@ -467,7 +467,7 @@ impl super::Serving {
         let admission = self.cache_admission_event(lane);
         let session = lane.session.take();
         self.record_cache_event(
-            lane.chunk.id.as_str(),
+            lane.public_id(),
             session,
             admission,
             lane.per_request.cache_owner,

@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::serve::Serving;
 
@@ -52,8 +52,9 @@ impl RankLocalInput {
     }
 }
 
-/// One fuzzer injection: a named rank-local input, the rank that reads it,
-/// and the 1-based ordinal of the seam's invocation on that rank.
+/// One fuzzer injection: a named rank-local input, its rank and 1-based
+/// ordinal. For the clock, `at` is the step-board round whose progress
+/// deadline the rank observes, independent of the number of condvar wakes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Perturbation {
     pub input: RankLocalInput,
@@ -233,7 +234,8 @@ pub(crate) fn arm_decode_divergence() {
 
 /// Arm this rank's next lone-lane pipelining intent. The CPU replay always
 /// refuses the one-lane pipeline (`QueueRefusal::CpuReplay`); production
-/// decides it from rank-local facts, so a world can split on it.
+/// decides it from rank-local facts, so a world can split on it (#998
+/// c53032: rank 0 pipelined, rank 2 serial).
 pub(crate) fn arm_pipeline_intent(pipeline: bool) {
     PIPELINE_ONCE.with(|once| once.set(Some(pipeline)));
 }
@@ -245,7 +247,7 @@ pub(crate) fn pipeline_intent(local: bool) -> bool {
 
 /// Let this thread's CPU replay reach the pipeline refusal's later checks
 /// instead of stopping at `QueueRefusal::CpuReplay`, so a test can read
-/// the refusal production would vote. Never staged: the replay
+/// the refusal production would vote (#998). Never staged: the replay
 /// still has no device to queue on.
 pub(crate) fn set_replay_votes_pipeline(on: bool) {
     REPLAY_VOTES_PIPELINE.with(|cell| cell.set(on));
@@ -492,23 +494,6 @@ pub(crate) fn cache_lookup_allows_hit(allow_hit: bool) -> bool {
             return allow_hit;
         };
         !injection_fires(hooks, RankLocalInput::CacheLookup)
-    })
-}
-
-/// `clock-deadline`: make this rank read its progress deadline as passed at
-/// the configured check. The stored deadlines stay on the real clock; only
-/// this rank's comparison jumps.
-pub(crate) fn clock_deadline_passed(now: Instant, deadline: Instant) -> bool {
-    HOOKS.with(|slot| {
-        let borrowed = slot.borrow();
-        let Some(hooks) = borrowed.as_ref() else {
-            return now >= deadline;
-        };
-        if injection_fires(hooks, RankLocalInput::ClockDeadline) {
-            true
-        } else {
-            now >= deadline
-        }
     })
 }
 

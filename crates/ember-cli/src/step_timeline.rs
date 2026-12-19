@@ -5,6 +5,16 @@
 //! two CUDA-event pairs the launch path recorded and turns them into the three
 //! numbers a scrape could not see before:
 //!
+//! * `device_ns` — the graph's own execution time, read from a begin event
+//!   recorded after the world launch gate releases.
+//! * `idle_ns` — the device stream's idle gap between the previous step's
+//!   completion and this step's begin event. The launch-gate wait is part of it
+//!   only where the previous step's device work did not overlap it. With the
+//!   lookahead prefetch on, this is the only part of the step where the device
+//!   is not executing a graph; see `docs/572-step-timeline.md`.
+//! * `gate_ns` — the host time this step's launch waited at the world launch
+//!   gate for its peers. That gate is the per-step rank collective; a
+//!   single-rank boot never installs one and reports zero.
 //!
 //! The in-graph collectives (the logits all-gather series, the prefill b12x
 //! comm kernels) are *not* separable from a whole-graph event pair: the
@@ -12,6 +22,12 @@
 //! graph-internal event would be overwritten before it could be read. The
 //! CUPTI activity design that reads them is in the same document and is the
 //! next slice; this module deliberately measures only what survives overlap.
+//!
+//! Off by default and inert when off: `Serving` holds an `Option`, the launch
+//! path takes one branch, and no clock, event or allocation is created. On, the
+//! cost is two event creates/destroys and two event records per dense step,
+//! plus the sampled reads below; `README` in the entry states the measured CPU
+//! part and the GPU ticket that prices the driver part.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -234,6 +250,10 @@ mod tests {
         );
     }
 
+    /// Host-side bookkeeping only: no driver call is made. Run with
+    /// `cargo test --release -p ember-cli step_timeline_bookkeeping -- --ignored --nocapture`.
+    /// The driver half of the on-cost (event create/record/elapsed) is priced by
+    /// the <=15 min GPU ticket in `docs/572-step-timeline.md`.
     #[test]
     #[ignore = "bench: measures the sampler's host bookkeeping"]
     fn step_timeline_bookkeeping_cost() {

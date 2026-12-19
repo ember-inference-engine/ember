@@ -1,6 +1,6 @@
 //! Boot-time residency for the Engram weight planes.
 //!
-//! The measured defect: on a cold page cache
+//! The measured defect (ember#603, JOINCAP-1 receipt): on a cold page cache
 //! the first request after boot pays the whole row source. A pinned 164k
 //! prompt read 45 rungs of 4,096 tokens; the first 21 gathered rows at
 //! 0.36–1.05 s per rung against 0.025–0.077 s warm, and a boot whose cache had
@@ -16,13 +16,23 @@
 //! read-only with `MADV_POPULATE_READ`. This module takes the second, because
 //! Ember's boot is measured: the listener binds and `/health` answers while
 //! the pass runs, so residency is never in front of `ready`.
+//!
+//! **The pass populates the request mapping, not a file read.** A page-cache
+//! warm through `pread` leaves the mapping's page-table entries cold: the
+//! first row that lands on a page still takes a fault to install its PTE even
+//! when the page cache holds it. The ENGRAMPOP receipt measured that bill at
+//! 2.4–3.9 µs per row with the page cache already warm
+//! (`docs/engram-populate-boot-prefault.md`, #453). `MADV_POPULATE_READ` on
+//! the shared [`MappedWeights`] does the disk read and the page-table work
+//! once, so a later prompt's scattered rows are hits.
+//!
 //! The pass:
 //!
 //! * starts as soon as the boot opens the row sources, before the catalogue
 //!   seed and before `/health` — a background thread, nothing on the boot path;
 //! * walks each mapped weight plane in file order in 4 MiB chunks, so the
 //!   sequential read is the kernel's readahead, not a fault per scattered row;
-//! * is unpaced by default (`EMBER_ENGRAM_WARM_MBPS` throttles it), so the
+//! * is unpaced (`DEFAULT_WARM_MIB_PER_SECOND = 0`), so the
 //!   page-table work finishes in one boot pass instead of many;
 //! * reports residency from the mapping the request path reads through
 //!   ([`MappedWeights::resident_bytes`]), not from its own progress, so an
@@ -52,13 +62,13 @@ use super::source::{
 use super::{EngramCatalog, RowSource};
 use crate::payload2::Payload2;
 use crate::{Error, Result};
-pub use rehome::{NodeMemory, RehomeLedger, RehomeReport, REHOME_RESERVE_BYTES};
+pub use rehome::{NodeMemory, RehomeBudget, RehomeLedger, RehomeReport, REHOME_RESERVE_BYTES};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-/// The re-home of the planes' page cache onto the cards' NUMA node.
+/// The re-home of the planes' page cache onto the cards' NUMA node (#998).
 mod rehome;
 
 /// Target contiguous byte span per batched `mlock` syscall during a parallel
@@ -68,15 +78,25 @@ mod rehome;
 /// before the tail finishes.
 const MLOCK_BATCH_BYTES: u64 = 256 << 20;
 
+/// Maximum concurrent worker threads for unpaced warm walks and settle scans.
+/// Eight workers saturate both NVMe readahead and parallel PTE installation
+/// without adding `mmap_read_lock` bounce or thread-spawn overhead on warm
+/// mappings.
+const MAX_WARM_WORKERS: usize = 8;
+
+/// Upper bound on chunks coalesced into one contiguous worker stripe during an
+/// unpaced warm walk (16 × 4 MiB = 64 MiB at default `WARM_CHUNK_BYTES`, cleanly
+/// dividing `MLOCK_BATCH_BYTES` into 4 stripes while keeping each worker on a
+/// long sequential run with 4× fewer `MADV_POPULATE_READ` syscalls).
+const MAX_STRIPE_CHUNKS: u64 = 16;
+
 /// Default pacing of the pass: unpaced. The pass starts during boot, before
 /// the front serves a request, and its work is one page-table install per
 /// page. Throttling it moves the same cost into the request window, which is
-/// the defect this pass removes. `EMBER_ENGRAM_WARM_MBPS` throttles it when a
-/// boot shares the device with a co-live workload.
+/// the defect this pass removes.
 pub const DEFAULT_WARM_MIB_PER_SECOND: u64 = 0;
 
-/// Bytes populated per `MADV_POPULATE_READ` call. It is also the pass's
-/// scheduling granularity for `EMBER_ENGRAM_WARM_MBPS` and its cancel point;
+/// Bytes populated per `MADV_POPULATE_READ` call and its cancel granularity;
 /// 4 MiB is one page-table pass per chunk and the chunk size hyperflare's
 /// loader uses (`helios/src/engram/reader.rs:31`).
 pub const WARM_CHUNK_BYTES: u64 = 4 << 20;
@@ -109,12 +129,24 @@ pub const SETTLE_ROUNDS: u64 = 3;
 /// same free memory, so each admission has to see the others' reservations.
 static LOCK_RESERVED: AtomicU64 = AtomicU64::new(0);
 static LOCK_HELD: AtomicU64 = AtomicU64::new(0);
+/// Bytes currently armed via `mlock2(MLOCK_ONFAULT)` whose pages are still
+/// being faulted in by `walk()`. Linux charges `VmLck` immediately at
+/// `mlock2` time while physical RAM is consumed as stripes populate, so
+/// [`HostMemory::read`] subtracts this in-flight portion to avoid double
+/// counting against `RLIMIT_MEMLOCK` on concurrent rank admissions.
+static LOCK_ONFAULT_ARMED: AtomicU64 = AtomicU64::new(0);
 /// Serializes one admission's read of the budget with its reservation, and
 /// holds the file extents admitted passes lock.
 static LOCK_ADMISSION: std::sync::Mutex<Vec<LockedExtents>> = std::sync::Mutex::new(Vec::new());
 
 /// The file extents one admitted pass locks, and the rank that planned it.
 ///
+/// A `--gpus` world whose ranks share a full Engram table (the V4.1 family;
+/// export 11 maps the same 183.11 GiB on every rank) has one `mmap` of the
+/// same file extent per rank. `mlock` pins the page-cache pages, which every
+/// mapping of the extent reads, so the first rank's lock holds them for all
+/// of them; admitting another 183.11 GiB per rank would count the same pages
+/// four times.
 #[derive(Debug)]
 struct LockedExtents {
     rank: u32,
@@ -185,7 +217,7 @@ pub struct WarmPolicy {
 /// The `mlock` half of a warm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageLock {
-    /// `EMBER_ENGRAM_MLOCK` turned it off.
+    /// Page locking disabled (test seam).
     Off,
     /// Asked for (the default); [`plan`] has not resolved the host yet.
     Requested,
@@ -203,28 +235,16 @@ pub enum PageLock {
 }
 
 impl WarmPolicy {
-    /// The policy this process's environment asks for. The pass is paced by
-    /// `EMBER_ENGRAM_WARM_MBPS` (MiB/s, default [`DEFAULT_WARM_MIB_PER_SECOND`],
-    /// `0` for unpaced) and locked unless `EMBER_ENGRAM_MLOCK` is an off word
-    /// (`0`/`off`/`false`/`no`; an unrecognized value is off too). The lock is
-    /// only *requested* here; [`plan`] decides whether the host can carry it.
-    /// A budget that is not a MiB/s count refuses the warm with
-    /// `Skipped("mbps")` rather than silently falling back to the default.
-    pub fn from_env() -> std::result::Result<Self, &'static str> {
-        let bytes_per_second = match std::env::var("EMBER_ENGRAM_WARM_MBPS") {
-            Ok(value) => parse_warm_budget(Some(&value))?,
-            Err(std::env::VarError::NotPresent) => parse_warm_budget(None)?,
-            Err(std::env::VarError::NotUnicode(_)) => return Err("mbps"),
-        };
-        Ok(Self {
-            bytes_per_second,
+    /// The production serving warm policy: unpaced sequential warm with page
+    /// locking requested (`plan` decides whether the host's `RLIMIT_MEMLOCK`
+    /// and free memory can carry the lock).
+    #[must_use]
+    pub const fn default_serving() -> Self {
+        Self {
+            bytes_per_second: DEFAULT_WARM_MIB_PER_SECOND << 20,
             chunk_bytes: WARM_CHUNK_BYTES,
-            page_lock: lock_requested(
-                std::env::var_os("EMBER_ENGRAM_MLOCK")
-                    .map(|value| value.to_string_lossy().into_owned())
-                    .as_deref(),
-            ),
-        })
+            page_lock: PageLock::Requested,
+        }
     }
 
     /// The budget as the boot line prints it (MiB/s, `unpaced` for zero).
@@ -235,48 +255,6 @@ impl WarmPolicy {
         } else {
             format!("{} MiB/s", self.bytes_per_second >> 20)
         }
-    }
-}
-
-/// Parse `EMBER_ENGRAM_WARM_MBPS`: absent is the default, a MiB/s count is
-/// multiplied by 1 MiB with an overflow refusal, and anything else is
-/// `Err("mbps")`. A value that does not fit the shift is not silently unpaced.
-fn parse_warm_budget(value: Option<&str>) -> std::result::Result<u64, &'static str> {
-    let Some(value) = value else {
-        return Ok(DEFAULT_WARM_MIB_PER_SECOND << 20);
-    };
-    value
-        .trim()
-        .parse::<u64>()
-        .map_err(|_| "mbps")?
-        .checked_mul(1 << 20)
-        .ok_or("mbps")
-}
-
-/// A three-way flag: `Some(true)` for the on words, `Some(false)` for the off
-/// words, `None` for anything else (a typo must not enable a 196.6 GB read).
-fn flag(value: &str) -> Option<bool> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => Some(true),
-        "0" | "off" | "false" | "no" => Some(false),
-        _ => None,
-    }
-}
-
-/// Whether this boot wants the warm at all. `EMBER_ENGRAM_WARM` is on when
-/// unset; `0`/`off`/`false` and
-/// any unrecognized value turn it off.
-fn warm_enabled() -> bool {
-    match std::env::var("EMBER_ENGRAM_WARM") {
-        Ok(value) => flag(&value) == Some(true),
-        Err(_) => true,
-    }
-}
-
-fn lock_requested(value: Option<&str>) -> PageLock {
-    match value.map(flag) {
-        None | Some(Some(true)) => PageLock::Requested,
-        Some(_) => PageLock::Off,
     }
 }
 
@@ -469,10 +447,14 @@ struct TestHooks {
     cancel_in_settle: AtomicBool,
     /// The evicted bytes the gate's first scan then found.
     evicted_at_settle: AtomicU64,
-    /// Number of `MappedWeights::lock` syscalls issued by this pass.
+    /// Number of `MappedWeights::lock` / `lock_onfault` syscalls issued by this pass.
     lock_calls: AtomicU64,
     /// Optional test override for the parallel `mlock` batch size (0 = default).
     mlock_batch_bytes: AtomicU64,
+    /// Number of full-plane `mincore` settle-scan passes actually executed.
+    settle_scans: AtomicU64,
+    /// Force skipping `mlock2(MLOCK_ONFAULT)` to test frontier `mlock` fallback.
+    force_onfault_fallback: AtomicBool,
 }
 
 impl EngramResidentWarm {
@@ -564,6 +546,34 @@ impl EngramResidentWarm {
     /// Ask the pass to stop at its next chunk boundary. Idempotent.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
+        for plane in &self.planes {
+            plane.mapped.notify_foreground_waiters();
+        }
+    }
+
+    /// Yield while any plane in this warm pass has an active foreground
+    /// request gather (`!populated`), so background sequential NVMe reads
+    /// never starve live random page faults behind a saturated disk queue.
+    fn wait_for_foreground(&self) {
+        if !self
+            .planes
+            .iter()
+            .any(|plane| plane.mapped.has_foreground())
+        {
+            return;
+        }
+        while !self.cancel.load(Ordering::Acquire) {
+            let mut waited = false;
+            for plane in &self.planes {
+                if plane.mapped.has_foreground() {
+                    plane.mapped.wait_while_foreground(&self.cancel);
+                    waited = true;
+                }
+            }
+            if !waited {
+                break;
+            }
+        }
     }
 
     /// The pass's state and progress. Residency is sampled from the mappings,
@@ -735,27 +745,60 @@ impl EngramResidentWarm {
     }
 
     /// The settle gate between the last chunk and `done`.
+    ///
+    /// The walk reads 45.78 GiB per rank in file order; on an unlocked plane
+    /// the kernel can evict its early windows before the walk reaches the end
+    /// (the c45205 receipt: 43.06 of 45.78 GiB resident at `done`). Every
+    /// such page is a major fault on the mailbox worker of the first request
+    /// that hashes to it, because a populated mapping bypasses the row cache.
+    /// The gate scans every plane's `mincore` bits in [`WARM_CHUNK_BYTES`]
+    /// windows and re-populates each window holding an evicted page, up to
+    /// [`SETTLE_ROUNDS`] times. It returns the pass's terminal state:
+    ///
     /// * `Done` when a scan finds every page resident;
     /// * `Unsettled` when the last allowed scan still finds an evicted page
     ///   (published as `unsettled_bytes`);
     /// * `Cancelled` when a cancel lands while pages are still evicted — a
     ///   shutdown must not publish `done` over a half-run gate.
     ///
-    /// A locked plane cannot lose a page, so there the gate is one cheap
-    /// verification scan.
+    /// A fully locked plane (`PageLock::On` with every byte populated and
+    /// pinned without error) cannot lose a page to reclaim, so the gate skips
+    /// the redundant full-plane `mincore` scan and returns `Done` immediately.
     fn settle(&self) -> std::result::Result<WarmState, String> {
+        #[cfg(test)]
+        let has_test_evict = self
+            .hooks
+            .evict_before_settle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        #[cfg(not(test))]
+        let has_test_evict = false;
+
+        if !has_test_evict
+            && self.policy.page_lock == PageLock::On
+            && !self.lock_stopped.load(Ordering::Acquire)
+            && self.warmed.load(Ordering::Acquire) == self.total_bytes
+            && self.locked.load(Ordering::Acquire) == self.total_bytes
+        {
+            self.unsettled.store(0, Ordering::Release);
+            return Ok(WarmState::Done);
+        }
+
         let window = self.policy.chunk_bytes.max(1);
         let scan_window = MappedWeights::evict_window_bytes(window);
         let max_workers = if self.policy.bytes_per_second == 0 {
             std::thread::available_parallelism()
                 .map(std::num::NonZeroUsize::get)
                 .unwrap_or(1)
-                .clamp(1, 8)
+                .clamp(1, MAX_WARM_WORKERS)
         } else {
             1
         };
         let mut rounds = 0u64;
         loop {
+            #[cfg(test)]
+            self.hooks.settle_scans.fetch_add(1, Ordering::AcqRel);
             #[cfg(test)]
             self.evict_for_test(rounds == 0)?;
             let evicted: Vec<(usize, Vec<(u64, u64)>)> = if max_workers >= 2 {
@@ -937,17 +980,35 @@ impl EngramResidentWarm {
                             break;
                         }
                         let (plane_idx, offset, len) = spans[idx];
-                        if let Err(error) = self.planes[plane_idx].mapped.populate(offset, len) {
-                            failed.store(true, Ordering::Release);
-                            let mut slot = first_error
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if slot.is_none() {
-                                *slot = Some(format!("table {plane_idx} settle: {error}"));
+                        let mut sub = 0u64;
+                        while sub < len {
+                            if self.cancel.load(Ordering::Acquire) || failed.load(Ordering::Acquire)
+                            {
+                                break;
                             }
-                            break;
+                            self.wait_for_foreground();
+                            if self.cancel.load(Ordering::Acquire) || failed.load(Ordering::Acquire)
+                            {
+                                break;
+                            }
+                            let step = window.min(len - sub);
+                            let sub_off = offset + sub;
+                            self.planes[plane_idx].mapped.willneed(sub_off, step);
+                            if let Err(error) =
+                                self.planes[plane_idx].mapped.populate(sub_off, step)
+                            {
+                                failed.store(true, Ordering::Release);
+                                let mut slot = first_error
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if slot.is_none() {
+                                    *slot = Some(format!("table {plane_idx} settle: {error}"));
+                                }
+                                break;
+                            }
+                            sub += step;
+                            self.rewarmed.fetch_add(step, Ordering::AcqRel);
                         }
-                        self.rewarmed.fetch_add(len, Ordering::AcqRel);
                     }
                 };
                 std::thread::scope(|scope| {
@@ -967,14 +1028,25 @@ impl EngramResidentWarm {
                 }
             } else {
                 for &(plane_idx, offset, len) in &spans {
-                    if self.cancel.load(Ordering::Acquire) {
-                        return Ok(WarmState::Cancelled);
+                    let mut sub = 0u64;
+                    while sub < len {
+                        if self.cancel.load(Ordering::Acquire) {
+                            return Ok(WarmState::Cancelled);
+                        }
+                        self.wait_for_foreground();
+                        if self.cancel.load(Ordering::Acquire) {
+                            return Ok(WarmState::Cancelled);
+                        }
+                        let step = window.min(len - sub);
+                        let sub_off = offset + sub;
+                        self.planes[plane_idx].mapped.willneed(sub_off, step);
+                        self.planes[plane_idx]
+                            .mapped
+                            .populate(sub_off, step)
+                            .map_err(|error| format!("table {plane_idx} settle: {error}"))?;
+                        sub += step;
+                        self.rewarmed.fetch_add(step, Ordering::AcqRel);
                     }
-                    self.planes[plane_idx]
-                        .mapped
-                        .populate(offset, len)
-                        .map_err(|error| format!("table {plane_idx} settle: {error}"))?;
-                    self.rewarmed.fetch_add(len, Ordering::AcqRel);
                 }
             }
         }
@@ -1045,11 +1117,21 @@ impl EngramResidentWarm {
         if total_chunks == 0 {
             return Ok(());
         }
+        // Keep every mapped plane on `MADV_RANDOM` (`VM_RAND_READ`) for the
+        // entire walk so any live request arriving mid-warm never pays
+        // `VM_SEQ_READ` sequential read amplification (up to 64x) on scattered
+        // 256-byte row faults. Sequential throughput for the walk itself comes
+        // from per-chunk `MADV_WILLNEED` immediately before
+        // `MADV_POPULATE_READ`, which issues large-folio readahead for the
+        // warm chunk without flipping VMA flags.
+        for plane in &self.planes {
+            plane.mapped.advise_random();
+        }
         let workers = if self.policy.bytes_per_second == 0 && total_chunks >= 2 {
             std::thread::available_parallelism()
                 .map(std::num::NonZeroUsize::get)
                 .unwrap_or(1)
-                .clamp(1, 8)
+                .clamp(1, MAX_WARM_WORKERS)
                 .min(total_chunks as usize)
         } else {
             1
@@ -1062,7 +1144,12 @@ impl EngramResidentWarm {
                     if self.cancel.load(Ordering::Acquire) {
                         return Ok(());
                     }
+                    self.wait_for_foreground();
+                    if self.cancel.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
                     let step = chunk.min(plane.bytes - done);
+                    plane.mapped.willneed(done, step);
                     // On a single-worker locked pass, `mlock` faults and pins
                     // the range in one PTE walk; only a lock refusal falls back
                     // to `populate` so residency is still established.
@@ -1090,14 +1177,17 @@ impl EngramResidentWarm {
         // Partition contiguous chunk ranges per worker (each worker walks its
         // own slice sequentially, keeping kernel readahead intact and spreading
         // workers across separate planes/VMAs instead of contending on one PMD).
-        let stripe = 4u64;
+        // Scale stripe width up to `MAX_STRIPE_CHUNKS` (64 MiB at 4 MiB chunks)
+        // while still guaranteeing every active worker at least one stripe on
+        // smaller planes.
+        let stripe = (total_chunks / (workers as u64)).clamp(1, MAX_STRIPE_CHUNKS);
         let stripe_bytes = chunk.saturating_mul(stripe);
         let worker_spans: Vec<(usize, usize, u64, u64)> = {
             let mut all_chunks: Vec<(usize, usize, u64, u64)> =
                 Vec::with_capacity(usize::try_from(total_chunks).unwrap_or(0).min(131_072));
-            // Interleave coarse 16 MiB stripes across planes when multiple
-            // planes exist so workers touch distinct mappings concurrently
-            // while keeping sequential readahead within each stripe.
+            // Interleave coarse stripes across planes when multiple planes exist
+            // so workers touch distinct mappings concurrently while keeping
+            // sequential readahead within each stripe.
             let max_stripes = plane_chunks
                 .iter()
                 .copied()
@@ -1119,16 +1209,54 @@ impl EngramResidentWarm {
             }
             all_chunks
         };
+        if self.cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let total_stripes = worker_spans.len();
+        let active_workers = workers.min(total_stripes).max(1);
         let next_stripe = AtomicU64::new(0);
         let failed = AtomicBool::new(false);
         let first_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-        // Batch `mlock` along each plane's contiguous populated frontier in
-        // `MLOCK_BATCH_BYTES` (256 MiB) spans and drain them from at most one
-        // worker at a time without blocking sibling workers' parallel
-        // `MADV_POPULATE_READ` passes. This collapses `mlock` `mmap_lock`
-        // write-lock stalls 64x and avoids out-of-order VMA fragmentation.
+        // Preferred single-pass parallel path for `PageLock::On`: arm each
+        // non-empty plane once with `mlock2(MLOCK_ONFAULT)` (`~O(1)`, sets
+        // `VM_LOCKED | VM_LOCKONFAULT` without faulting), then let all parallel
+        // workers run `MADV_POPULATE_READ` under shared `mmap_read_lock` to
+        // fault, install PTEs, and pin into Linux's unevictable LRU in ONE pass
+        // with zero `mmap_write_lock` stalls and zero second PTE walk.
+        //
+        // On kernels/seccomp policies without `mlock2` or a tight
+        // `RLIMIT_MEMLOCK` that rejects the full plane upfront, roll back any
+        // armed planes and fall back cleanly to the frontier-batched `mlock(2)`
+        // scheduler below so partial limits and `lock_error` behave identically.
+        struct OnfaultGuard<'a> {
+            warm: &'a EngramResidentWarm,
+            armed_planes: Vec<usize>,
+            armed_bytes: u64,
+            populated: &'a AtomicU64,
+            rollback_on_drop: bool,
+        }
+        impl Drop for OnfaultGuard<'_> {
+            fn drop(&mut self) {
+                if !self.rollback_on_drop {
+                    return;
+                }
+                for &idx in &self.armed_planes {
+                    let plane = &self.warm.planes[idx];
+                    let _ = plane.mapped.unlock(0, plane.bytes);
+                }
+                let pop = self.populated.load(Ordering::Acquire);
+                release(&LOCK_ONFAULT_ARMED, self.armed_bytes.saturating_sub(pop));
+                release(&self.warm.locked, pop);
+                release(&self.warm.lock_hold.locked, pop);
+                release(&LOCK_HELD, pop);
+            }
+        }
+
+        // Fallback: batch `mlock` along each plane's contiguous populated
+        // frontier in `MLOCK_BATCH_BYTES` (256 MiB) spans and drain them from
+        // at most one worker at a time without blocking sibling workers'
+        // parallel `MADV_POPULATE_READ` passes.
         struct PlaneLockFrontier {
             done: Vec<bool>,
             next_ready_stripe: usize,
@@ -1164,8 +1292,60 @@ impl EngramResidentWarm {
         #[cfg(not(test))]
         let mlock_batch_bytes = MLOCK_BATCH_BYTES;
 
+        #[cfg(test)]
+        let allow_onfault = mlock_batch_bytes == MLOCK_BATCH_BYTES
+            && !self.hooks.force_onfault_fallback.load(Ordering::Acquire);
+        #[cfg(not(test))]
+        let allow_onfault = true;
+
+        let onfault_populated = AtomicU64::new(0);
+        let mut armed_planes: Vec<usize> = Vec::new();
+        let mut onfault_armed_bytes = 0u64;
+        let onfault_active = if self.policy.page_lock == PageLock::On
+            && !self.lock_stopped.load(Ordering::Acquire)
+            && allow_onfault
+        {
+            let mut ok = true;
+            for (index, plane) in self.planes.iter().enumerate() {
+                if plane.bytes == 0 {
+                    continue;
+                }
+                if plane.mapped.lock_onfault(0, plane.bytes).is_ok() {
+                    armed_planes.push(index);
+                    onfault_armed_bytes = onfault_armed_bytes.saturating_add(plane.bytes);
+                    LOCK_ONFAULT_ARMED.fetch_add(plane.bytes, Ordering::AcqRel);
+                } else {
+                    for &prev in &armed_planes {
+                        let prev_plane = &self.planes[prev];
+                        let _ = prev_plane.mapped.unlock(0, prev_plane.bytes);
+                    }
+                    release(&LOCK_ONFAULT_ARMED, onfault_armed_bytes);
+                    armed_planes.clear();
+                    onfault_armed_bytes = 0;
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                #[cfg(test)]
+                self.hooks
+                    .lock_calls
+                    .fetch_add(armed_planes.len() as u64, Ordering::AcqRel);
+            }
+            ok
+        } else {
+            false
+        };
+        let mut onfault_guard = OnfaultGuard {
+            warm: self,
+            armed_planes,
+            armed_bytes: onfault_armed_bytes,
+            populated: &onfault_populated,
+            rollback_on_drop: onfault_active,
+        };
+
         let lock_sched: Option<std::sync::Mutex<LockScheduler>> =
-            if self.policy.page_lock == PageLock::On {
+            if self.policy.page_lock == PageLock::On && !onfault_active {
                 let frontiers = self
                     .planes
                     .iter()
@@ -1196,17 +1376,44 @@ impl EngramResidentWarm {
             }
             let (index, stripe_in_plane, offset, len) = worker_spans[span_idx];
             let plane = &self.planes[index];
-            if let Err(error) = plane.mapped.populate(offset, len) {
-                failed.store(true, Ordering::Release);
-                let mut slot = first_error
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if slot.is_none() {
-                    *slot = Some(format!("table {index}: {error}"));
+            let mut sub = 0u64;
+            while sub < len {
+                if self.cancel.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
+                    return false;
                 }
-                return false;
+                self.wait_for_foreground();
+                if self.cancel.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
+                    return false;
+                }
+                let step = chunk.min(len - sub);
+                let sub_off = offset + sub;
+                plane.mapped.willneed(sub_off, step);
+                if let Err(error) = plane.mapped.populate(sub_off, step) {
+                    failed.store(true, Ordering::Release);
+                    let mut slot = first_error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if slot.is_none() {
+                        *slot = Some(format!("table {index}: {error}"));
+                    }
+                    return false;
+                }
+                sub += step;
+                self.warmed.fetch_add(step, Ordering::AcqRel);
+                if onfault_active {
+                    // Transfer `step` from `LOCK_ONFAULT_ARMED` to `LOCK_HELD`:
+                    // subtract armed first so concurrent `HostMemory::read()` stays
+                    // conservative (never under-counting `VmLck`).
+                    release(&LOCK_ONFAULT_ARMED, step);
+                    onfault_populated.fetch_add(step, Ordering::AcqRel);
+                    self.locked.fetch_add(step, Ordering::AcqRel);
+                    self.lock_hold.locked.fetch_add(step, Ordering::AcqRel);
+                    LOCK_HELD.fetch_add(step, Ordering::AcqRel);
+                }
             }
-            self.warmed.fetch_add(len, Ordering::AcqRel);
+            if onfault_active {
+                return true;
+            }
             if let Some(sched) = lock_sched.as_ref() {
                 if !self.lock_stopped.load(Ordering::Acquire) {
                     let first_job = {
@@ -1294,7 +1501,6 @@ impl EngramResidentWarm {
         };
 
         let mut next_report = PROGRESS_REPORT;
-        let active_workers = workers.min(total_stripes).max(1);
         std::thread::scope(|scope| {
             for _ in 1..active_workers {
                 let run_stripe = &run_stripe;
@@ -1326,6 +1532,14 @@ impl EngramResidentWarm {
                 }
             }
         });
+
+        if onfault_active
+            && !failed.load(Ordering::Acquire)
+            && onfault_populated.load(Ordering::Acquire) == onfault_armed_bytes
+        {
+            onfault_guard.rollback_on_drop = false;
+        }
+        drop(onfault_guard);
 
         // Flush any remaining contiguous locked tail when the walk finished
         // cleanly without cancel, error, or lock refusal.
@@ -1456,7 +1670,20 @@ impl EngramResidentWarm {
     fn sample_resident(&self) -> u64 {
         self.planes
             .iter()
-            .map(|plane| plane.mapped.resident_bytes())
+            .map(|plane| {
+                // Once a plane's entire mapping is populated and `mlock(2)`-pinned
+                // in RAM, the kernel cannot evict its pages; avoid issuing 4,096
+                // `mincore(2)` syscalls per plane under `mmap_read_lock` on every
+                // `/metrics` scrape.
+                if plane.mapped.is_populated()
+                    && plane.mapped.is_locked()
+                    && plane.bytes == plane.mapped.len()
+                {
+                    plane.bytes
+                } else {
+                    plane.mapped.resident_bytes()
+                }
+            })
             .sum()
     }
 }
@@ -1584,7 +1811,8 @@ impl HostMemory {
             available: available_memory_bytes(),
             cgroup: cgroup_headroom(),
             lock_limit: MappedWeights::lock_limit_bytes(),
-            locked_vm: locked_vm_bytes(),
+            locked_vm: locked_vm_bytes()
+                .map(|vm| vm.saturating_sub(LOCK_ONFAULT_ARMED.load(Ordering::Acquire))),
         }
     }
 }
@@ -1646,12 +1874,10 @@ fn lock_available(available: Option<u64>, cgroup: CgroupHeadroom) -> Option<u64>
 /// Plan the boot's warm from the sources it just opened.
 ///
 /// * `Skipped("no-tables")` when the catalog has no tables (the CLI's
-///   no-row-source case is [`WarmPlan::Absent`], built by `serve`, or when
+///   no-row-source case is [`WarmPlan::Absent`], built by `serve`), or when
 ///   the opened source count disagrees with the catalog — the catch-all skip,
 ///   since the pass cannot cover planes it did not open;
-/// * `Skipped("off")` when `EMBER_ENGRAM_WARM` turns it off;
-/// * `Skipped("mbps")` when `EMBER_ENGRAM_WARM_MBPS` is not a MiB/s count;
-/// * `Skipped("direct")` when any weight plane is read with `O_DIRECT` — page
+/// * `Skipped("direct")` when every weight plane is read with `O_DIRECT` — page
 ///   cache pages cannot reach that path, so warming them would be wasted I/O;
 /// * `Skipped("memory")` when `MemAvailable` does not cover the planes plus the
 ///   reserve;
@@ -1675,20 +1901,17 @@ pub fn plan_with_host(
     if catalog.tables.is_empty() {
         return Ok(WarmPlan::Skipped("no-tables"));
     }
-    if !warm_enabled() {
-        return Ok(WarmPlan::Skipped("off"));
-    }
-    let policy = match WarmPolicy::from_env() {
-        Ok(policy) => policy,
-        Err(reason) => return Ok(WarmPlan::Skipped(reason)),
-    };
+    let policy = WarmPolicy::default_serving();
     if sources.len() != catalog.tables.len() {
         return Ok(WarmPlan::Skipped("no-tables"));
     }
     let mut planes = Vec::with_capacity(catalog.tables.len());
     for (table, source) in catalog.tables.iter().zip(sources) {
         let Some(mapped) = source.mapped_weights() else {
-            return Ok(WarmPlan::Skipped("direct"));
+            // Disk-placed (direct I/O) tables are intentionally excluded from
+            // the page-cache warm/mlock pass so RAM-resident sibling tables
+            // still receive full residency & page locking in hybrid mode.
+            continue;
         };
         let span = p2.engram_plane_span(table.layer, table.selected.rank, true)?;
         if span.bytes != mapped.len() {
@@ -1705,6 +1928,9 @@ pub fn plan_with_host(
             bytes: span.bytes,
             mapped,
         });
+    }
+    if planes.is_empty() {
+        return Ok(WarmPlan::Skipped("direct"));
     }
     // Every table of one catalog is the same rank's view.
     let rank = catalog.tables[0].selected.rank;

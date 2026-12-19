@@ -1,8 +1,204 @@
+//! The `chat_jinja` tests, moved out of `chat_jinja.rs` unchanged.
     use super::*;
+    use crate::chat::ToolCallMessage;
     use serde_json::json;
+
+    const QWEN: &str = include_str!("../../tests/chat_templates/qwen38.jinja");
+    const GLM: &str = include_str!("../../tests/chat_templates/glm53.jinja");
+
+    fn weather_tools() -> Vec<Json> {
+        vec![json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get the weather for a city — 天気. <b> & 'x'",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "location": {"type": "string", "description": "City name, e.g. Zürich 😀"},
+                        "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}
+                    },
+                    "required": ["location"]
+                }
+            }
+        })]
+    }
 
     fn plain() -> Vec<Message> {
         vec![Message::user("Hello there!")]
+    }
+    fn weather_question() -> Vec<Message> {
+        vec![Message::user("What's the weather?")]
+    }
+    fn system_user() -> Vec<Message> {
+        vec![
+            Message::system("You are a helpful assistant."),
+            Message::user("What is 2+2?"),
+        ]
+    }
+    fn assistant_reasoning() -> Vec<Message> {
+        let mut reply = Message::assistant("The Moon pulls the oceans.");
+        reply.reasoning = Some("Tides come from gravity.".into());
+        vec![
+            Message::user("Explain tides."),
+            reply,
+            Message::user("And the Sun?"),
+        ]
+    }
+    fn tool_history() -> Vec<Message> {
+        let mut call = Message::assistant("");
+        call.tool_calls = vec![ToolCallMessage {
+            id: Some("call_1".into()),
+            name: "get_weather".into(),
+            arguments: json!({
+                "location": "Zürich",
+                "unit": "celsius",
+                "note": "emoji 😀 <tag> & 'quote'"
+            }),
+        }];
+        let mut result = Message::user("{\"temp\": 21, \"sky\": \"晴れ\"}");
+        result.role = "tool".into();
+        result.tool_call_id = Some("call_1".into());
+        vec![Message::user("What's the weather in Zürich?"), call, result]
+    }
+
+    struct Case {
+        name: &'static str,
+        messages: Vec<Message>,
+        tools: Option<Vec<Json>>,
+        opts: RenderOptions,
+    }
+
+    fn cases() -> Vec<Case> {
+        let no_think = RenderOptions {
+            enable_thinking: Some(false),
+            ..RenderOptions::default()
+        };
+        vec![
+            Case {
+                name: "plain",
+                messages: plain(),
+                tools: None,
+                opts: RenderOptions::default(),
+            },
+            Case {
+                name: "system",
+                messages: system_user(),
+                tools: None,
+                opts: RenderOptions::default(),
+            },
+            Case {
+                name: "assistant_reasoning",
+                messages: assistant_reasoning(),
+                tools: None,
+                opts: RenderOptions::default(),
+            },
+            Case {
+                name: "tool_history",
+                messages: tool_history(),
+                tools: None,
+                opts: RenderOptions::default(),
+            },
+            Case {
+                name: "tools_prompt",
+                messages: weather_question(),
+                tools: Some(weather_tools()),
+                opts: RenderOptions::default(),
+            },
+            Case {
+                name: "empty_tools",
+                messages: weather_question(),
+                tools: Some(Vec::new()),
+                opts: RenderOptions::default(),
+            },
+            Case {
+                name: "plain_nothink",
+                messages: plain(),
+                tools: None,
+                opts: no_think,
+            },
+        ]
+    }
+
+    // Oracle: `tools/chat-goldens/generate.py`, which installs the HF/Helios
+    // loader's JSON policy (ensure_ascii=false, sort_keys=false, no HTML
+    // escaping) under Hugging Face's trim_blocks/lstrip_blocks loader flags.
+    // It is deliberately not stock Jinja2 `tojson`: that filter sorts keys and
+    // rejects the GLM template's `ensure_ascii=False` keyword.
+    fn golden(family: &str, case: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/chat_goldens")
+            .join(family)
+            .join(format!("{case}.txt"));
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+    }
+
+    fn render(
+        source: &str,
+        messages: &[Message],
+        tools: Option<&[Json]>,
+        opts: &RenderOptions,
+    ) -> String {
+        JinjaChatTemplate::compile(source)
+            .unwrap()
+            .render(messages, tools, opts)
+            .unwrap()
+    }
+
+    #[test]
+    fn both_shipped_templates_compile() {
+        for (name, source) in [("qwen38", QWEN), ("glm53", GLM)] {
+            let compiled = JinjaChatTemplate::compile(source)
+                .unwrap_or_else(|e| panic!("{name} failed to compile: {e}"));
+            let direct = compiled
+                .render(&plain(), None, &RenderOptions::default())
+                .unwrap();
+            let free =
+                render_chat_template(source, &plain(), None, &RenderOptions::default()).unwrap();
+            assert_eq!(direct, free, "{name}");
+        }
+    }
+
+    #[test]
+    fn renders_exactly_like_the_official_loader() {
+        for (family, source) in [("qwen38", QWEN), ("glm53", GLM)] {
+            for case in cases() {
+                let want = golden(family, case.name);
+                let got = render(source, &case.messages, case.tools.as_deref(), &case.opts);
+                assert_eq!(got, want, "{family}/{}", case.name);
+            }
+        }
+    }
+
+    #[test]
+    fn weather_declaration_matches_the_official_loader_byte_for_byte() {
+        // The review fixture: em dash, Japanese, Zürich 😀 and `<b> & 'x'`.
+        // The oracle is the checked-in `tools_prompt` golden, generated by
+        // tools/chat-goldens/generate.py from the HF/Helios JSON policy.
+        let tools = weather_tools();
+        for (family, source, expected_len) in
+            [("qwen38", QWEN, 1546usize), ("glm53", GLM, 848usize)]
+        {
+            let got = render_chat_template(
+                source,
+                &weather_question(),
+                Some(&tools),
+                &RenderOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(got.len(), expected_len, "{family} bytes");
+            assert_eq!(got, golden(family, "tools_prompt"), "{family}");
+            assert!(got.contains("Get the weather for a city — 天気. <b> & 'x'"));
+            assert!(got.contains("City name, e.g. Zürich 😀"));
+            // Neither the ASCII-only form nor an HTML-safe form may appear.
+            for escaped in [
+                "\\u003c", "\\u003e", "\\u0026", "\\u0027", "\\u2014", "\\u5929", "\\u00fc",
+                "\\ud83d",
+            ] {
+                assert!(!got.contains(escaped), "{family} rewrote {escaped}: {got}");
+            }
+        }
     }
 
     #[test]
@@ -71,7 +267,7 @@
 
     #[test]
     fn tojson_refuses_oversized_integer_indent_before_allocation() {
-        // Both of these used to ask `" ".repeat(width)` for a
+        // Review 2038 B8: both of these used to ask `" ".repeat(width)` for a
         // gigabyte or more. The declared width bound is checked first.
         for width in [i64::MAX, 1_000_000_000_i64] {
             let template = format!("{{{{ tools[0] | tojson(indent={width}) }}}}");
@@ -264,11 +460,77 @@
     }
 
     #[test]
+    fn glm_uses_glm_markers() {
+        let plain = render(GLM, &plain(), None, &RenderOptions::default());
+        assert!(plain.starts_with("[gMASK]<sop><|system|>Reasoning Effort: Max"));
+        assert!(!plain.contains("<|im_start|>"));
+
+        let tools = weather_tools();
+        let with_tools = render(
+            GLM,
+            &weather_question(),
+            Some(&tools),
+            &RenderOptions::default(),
+        );
+        assert!(with_tools.contains("<arg_key>"));
+        assert!(with_tools.contains("<arg_value>"));
+        assert!(!with_tools.contains("<|im_start|>"));
+
+        let history = render(GLM, &tool_history(), None, &RenderOptions::default());
+        assert!(history.contains("<|observation|>"));
+        assert!(history.contains("<tool_call>get_weather<arg_key>"));
+        assert!(!history.contains("<|im_start|>"));
+    }
+
+    #[test]
+    fn qwen_uses_native_tool_block() {
+        let tools = weather_tools();
+        let with_tools = render(
+            QWEN,
+            &weather_question(),
+            Some(&tools),
+            &RenderOptions::default(),
+        );
+        assert!(with_tools.contains("<tools>"));
+        assert!(with_tools.contains("<function=example_function_name>"));
+        assert!(with_tools.contains("<tools>\n{\"type\": \"function\""));
+
+        let empty = render(
+            QWEN,
+            &weather_question(),
+            Some(&[]),
+            &RenderOptions::default(),
+        );
+        assert!(!empty.contains("<tools>"));
+        assert!(!empty.contains("You have access to the following functions"));
+
+        let no_think = RenderOptions {
+            enable_thinking: Some(false),
+            ..RenderOptions::default()
+        };
+        let bare = render(QWEN, &plain(), None, &no_think);
+        assert_eq!(
+            bare,
+            "<|im_start|>user\nHello there!<|im_end|>\n\
+             <|im_start|>assistant\n<think>\n\n</think>\n\n"
+        );
+        assert!(!bare.contains("Reasoning effort"));
+    }
+
+    #[test]
+    fn qwen_tool_history_uses_native_markers() {
+        let history = render(QWEN, &tool_history(), None, &RenderOptions::default());
+        assert!(history.contains("<tool_call>"));
+        assert!(history.contains("<function=get_weather>"));
+        assert!(history.contains("<parameter=location>"));
+        assert!(history.contains("<tool_response>"));
+        assert!(history.contains("</tool_response>"));
+    }
+
+    #[test]
     fn family_detection_is_exact() {
-        let qwen = "<|im_start|>assistant\n<function=example_function_name>";
-        let glm = "[gMASK]<sop><|assistant|><arg_key>";
-        assert_eq!(ChatFamily::detect(qwen), Some(ChatFamily::Qwen38));
-        assert_eq!(ChatFamily::detect(glm), Some(ChatFamily::Glm53));
+        assert_eq!(ChatFamily::detect(QWEN), Some(ChatFamily::Qwen38));
+        assert_eq!(ChatFamily::detect(GLM), Some(ChatFamily::Glm53));
         assert_eq!(
             ChatFamily::detect("<function=example_function_name>"),
             Some(ChatFamily::Qwen38)
@@ -292,8 +554,81 @@
         assert_eq!(ChatFamily::detect("{{ messages }}"), None);
         assert_eq!(ChatFamily::detect(""), None);
         // Qwen and GLM never classify as each other.
-        assert_ne!(ChatFamily::detect(qwen), Some(ChatFamily::Glm53));
-        assert_ne!(ChatFamily::detect(glm), Some(ChatFamily::Qwen38));
+        assert_ne!(ChatFamily::detect(QWEN), Some(ChatFamily::Glm53));
+        assert_ne!(ChatFamily::detect(GLM), Some(ChatFamily::Qwen38));
+    }
+
+    #[test]
+    fn tool_choice_is_not_a_template_variable() {
+        // The Python oracle for `tools_prompt` carried `tool_choice: "auto"`
+        // in its context; both templates ignored it. Matching that oracle while
+        // the Rust context has no `tool_choice` proves the choice never reaches
+        // the prompt.
+        for family in ["qwen38", "glm53"] {
+            let want = golden(family, "tools_prompt");
+            assert!(!want.contains("tool_choice"));
+        }
+        let tools = weather_tools();
+        assert_eq!(
+            render(
+                QWEN,
+                &weather_question(),
+                Some(&tools),
+                &RenderOptions::default()
+            ),
+            golden("qwen38", "tools_prompt")
+        );
+        assert_eq!(
+            render(
+                GLM,
+                &weather_question(),
+                Some(&tools),
+                &RenderOptions::default()
+            ),
+            golden("glm53", "tools_prompt")
+        );
+    }
+
+    #[test]
+    fn malformed_history_arguments_are_refused() {
+        let call = |arguments: Json| {
+            let mut message = Message::assistant("");
+            message.tool_calls = vec![ToolCallMessage {
+                id: Some("call_1".into()),
+                name: "get_weather".into(),
+                arguments,
+            }];
+            vec![Message::user("weather?"), message]
+        };
+        let template = JinjaChatTemplate::compile(QWEN).unwrap();
+        for arguments in [json!("not json"), json!("[1, 2]"), json!(42), json!(null)] {
+            match template.render(&call(arguments), None, &RenderOptions::default()) {
+                Err(Error::Container(message)) => {
+                    assert!(message.contains("get_weather"), "{message}");
+                    assert!(message.contains("not a JSON object"), "{message}");
+                }
+                other => panic!("expected a typed error, got {other:?}"),
+            }
+        }
+
+        // A client that sent arguments as a JSON string gets the same prompt as
+        // one that sent the object.
+        let as_text = call(json!(
+            r#"{"location":"Zürich","unit":"celsius","note":"emoji 😀 <tag> & 'quote'"}"#
+        ));
+        let as_object = call(json!({
+            "location": "Zürich",
+            "unit": "celsius",
+            "note": "emoji 😀 <tag> & 'quote'"
+        }));
+        assert_eq!(
+            template
+                .render(&as_text, None, &RenderOptions::default())
+                .unwrap(),
+            template
+                .render(&as_object, None, &RenderOptions::default())
+                .unwrap()
+        );
     }
 
     #[test]
@@ -322,7 +657,7 @@
             (5e-324, "5e-324"),
             (1.7976931348623157e308, "1.7976931348623157e+308"),
             (2.2250738585072014e-308, "2.2250738585072014e-308"),
-            // The exact binary value is...39.25. CPython's
+            // Review 2029: the exact binary value is ...39.25. CPython's
             // shortest tie break chooses the even final digit, not Rust
             // Debug's upward `.3`.
             (f64::from_bits(0x43119a71d3277dad), "1238722067160939.2"),
@@ -349,10 +684,10 @@
     fn python_float_broad_and_targeted_goldens_have_zero_mismatches() {
         use std::io::Read;
 
-        // Generated once by CPython (see fixtures/template/generate.py). The
+        // Generated once by CPython (see tools/float-goldens/generate.py). The
         // renderer reads the checked-in goldens; it never invokes Python.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/template/python-float-goldens.tsv.gz");
+            .join("../../tools/float-goldens/python-float-goldens.tsv.gz");
         let mut text = String::new();
         flate2::read::GzDecoder::new(
             std::fs::File::open(&path)
@@ -390,8 +725,8 @@
             }
         }
 
-        assert_eq!(broad, 15_028, "broad suite");
-        assert_eq!(targeted, 105_530, "targeted .25/.75/.5 suite");
+        assert_eq!(broad, 15_028, "broad review suite");
+        assert_eq!(targeted, 105_530, "targeted .25/.75/.5 review suite");
         assert!(extra >= 22, "notation and exact-bit controls: {extra}");
         assert!(
             mismatches.is_empty(),
@@ -404,6 +739,36 @@
         assert_eq!(exact.to_bits(), 0x43119a71d3277dad);
         assert_eq!(exact.fract(), 0.25);
         assert_eq!(python_float_repr(exact), "1238722067160939.2");
+    }
+
+    #[test]
+    fn tojson_floats_reach_the_prompt_as_python_spells_them() {
+        let mut call = Message::assistant("");
+        call.tool_calls = vec![ToolCallMessage {
+            id: Some("call_1".into()),
+            name: "get_weather".into(),
+            arguments: json!({
+                "a": 1e300,
+                "b": 1e-7,
+                "c": 1e20,
+                "d": 1.0,
+                "e": f64::from_bits(0x43119a71d3277dad),
+            }),
+        }];
+        let messages = vec![Message::user("weather?"), call];
+        for source in [QWEN, GLM] {
+            let rendered = render(source, &messages, None, &RenderOptions::default());
+            for golden in ["1e+300", "1e-07", "1e+20", "1.0", "1238722067160939.2"] {
+                assert!(
+                    rendered.contains(golden),
+                    "Python float {golden} missing from {rendered}"
+                );
+            }
+            // Rust's Display would have expanded these into hundreds of digits
+            // or a leading-zero decimal; neither may appear as an argument.
+            assert!(!rendered.contains("0000000000000000000000000000000000000000000"));
+            assert!(!rendered.contains("0.0000001"));
+        }
     }
 
     #[derive(Debug)]
@@ -479,7 +844,7 @@
             "Bytes map key: {error}"
         );
 
-        // Printable bytes render one byte per input byte. A 2 MiB
+        // Review 2068: printable bytes render one byte per input byte. A 2 MiB
         // printable key is a valid one-entry map (2,097,160 Display bytes),
         // not an 8 MiB Debug worst case.
         let printable_key = Value::from_bytes(vec![b'x'; 2 * 1024 * 1024]);
@@ -551,3 +916,24 @@
         assert!(writer.exceeded);
     }
 
+    #[test]
+    fn template_raise_exception_is_a_typed_error() {
+        let template = JinjaChatTemplate::compile(QWEN).unwrap();
+        match template.render(&[], None, &RenderOptions::default()) {
+            Err(Error::Container(message)) => assert_eq!(message, "No messages provided."),
+            other => panic!("expected a typed error, got {other:?}"),
+        }
+        let opts = RenderOptions {
+            reasoning_effort: Some("turbo".into()),
+            ..RenderOptions::default()
+        };
+        match template.render(&plain(), None, &opts) {
+            Err(Error::Container(message)) => {
+                assert!(
+                    message.contains("Unexpected reasoning effort turbo"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected a typed error, got {other:?}"),
+        }
+    }

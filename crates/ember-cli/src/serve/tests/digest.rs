@@ -1,3 +1,7 @@
+//! CPU tests for the request histograms and `GET /v1/ember/digest`: one
+//! scripted set of requests covering a success, an error, a cut stream and a
+//! degraded gate, read through the production route and bearer gate.
+
 use super::*;
 
 fn record<'a>(
@@ -47,7 +51,7 @@ fn record<'a>(
                 max_tokens: Some(12),
                 ..crate::serve_log::RequestShape::default()
             },
-            reply_continue_hit: false,
+            ..crate::serve_log::RequestExtras::answered("replay-model")
         },
         internal: false,
     }
@@ -58,7 +62,7 @@ fn record<'a>(
 /// name.
 #[test]
 fn the_five_request_series_take_their_values_from_the_record() {
-    let record = record(Some("session-1"), 1_000, 800, 51, 150_000, 500_000);
+    let record = record(Some("cell-1"), 1_000, 800, 51, 150_000, 500_000);
     let mut metrics = Metrics::default();
     record_request(&mut metrics, &record);
     let body = metrics_body(&metrics);
@@ -114,14 +118,14 @@ fn the_digest_route_requires_a_bearer_and_counts_the_scripted_set() {
         "the digest must require a bearer: {denied}"
     );
 
-    let mut first = record(Some("session-1"), 1_000, 800, 51, 150_000, 500_000);
+    let mut first = record(Some("cell-1"), 1_000, 800, 51, 150_000, 500_000);
     first.extras.reply_continue_hit = true;
     finish_request(&mut serving.metrics, &first);
     finish_request(
         &mut serving.metrics,
-        &record(Some("session-1"), 500, 0, 10, 50_000, 100_000),
+        &record(Some("cell-1"), 500, 0, 10, 50_000, 100_000),
     );
-    let mut error = record(Some("session-2"), 400, 0, 1, 0, 0);
+    let mut error = record(Some("cell-2"), 400, 0, 1, 0, 0);
     error.extras.status = 500;
     error.extras.error_class = Some("native_tool_parse");
     error.extras.shape.tools_declared = 1;
@@ -129,21 +133,21 @@ fn the_digest_route_requires_a_bearer_and_counts_the_scripted_set() {
     finish_request(&mut serving.metrics, &error);
     // A malformed frame that answered 200 with the frame text: the digest
     // counts the failed tool turn and the session whose last turn it was.
-    let mut frame = record(Some("session-4"), 700, 0, 3, 0, 0);
+    let mut frame = record(Some("cell-4"), 700, 0, 3, 0, 0);
     frame.extras.error_class = Some("native_tool_frame_malformed");
     frame.extras.shape.tools_declared = 2;
     frame.extras.failure_bundle = Some("failure-000007.json.gz");
     frame.extras.frame_outcome = Some("text_with_frames");
     frame.extras.frame_markers = 2;
     finish_request(&mut serving.metrics, &frame);
-    let mut degraded = record(Some("session-3"), 200, 0, 20, 20_000, 200_000);
+    let mut degraded = record(Some("cell-3"), 200, 0, 20, 20_000, 200_000);
     degraded.gate_degrades = 1;
     degraded.gate_degrade_reason = Some(crate::rank_group::DegradeReason::RoundSplit);
     finish_request(&mut serving.metrics, &degraded);
 
     // A cut lane has no `[ request ]` line or HTTP histogram, but the digest
     // still counts it.
-    let mut cut = record(Some("session-2"), 300, 200, 2, 100_000, 100_000);
+    let mut cut = record(Some("cell-2"), 300, 200, 2, 100_000, 100_000);
     cut.extras.stream_cut = true;
     cut.extras.error_class = Some("client_gone");
     serving
@@ -195,12 +199,12 @@ fn the_digest_route_requires_a_bearer_and_counts_the_scripted_set() {
     let sessions = body["since_boot"]["sessions"]
         .as_array()
         .expect("the ten-session array");
-    assert_eq!(sessions[0]["name"], "session-1");
+    assert_eq!(sessions[0]["name"], "cell-1");
     assert_eq!(sessions[0]["requests"], 2);
     assert_eq!(sessions[0]["tokens"], 1_561);
     let frame_session = sessions
         .iter()
-        .find(|session| session["name"] == "session-4")
+        .find(|session| session["name"] == "cell-4")
         .expect("the failed-frame session is listed");
     assert_eq!(frame_session["last_tool_failure"], true);
 }

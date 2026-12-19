@@ -1,3 +1,5 @@
+//! The `payload` tests, moved out of `payload.rs` unchanged.
+
 #[test]
 fn archive_lru_companion_cache_and_binary_search_handle_eviction_straddling_and_zeros() {
     let dir = TempDir::new();

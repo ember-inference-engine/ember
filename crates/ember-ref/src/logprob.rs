@@ -5,6 +5,9 @@
 //! reference those values must match: `FP32(logit) - logsumexp(FP32(logits))`,
 //! with ties broken by increasing id. It is deliberately scalar and slow.
 //!
+//! No package currently fills the table (flarepack PR #49 emits the binding
+//! without the reduction); these functions define the numeric contract the
+//! producer must satisfy. See `docs/87-logprobs-runtime-blocked.md`.
 
 /// Protocol maximum alternatives per position.
 pub const MAX_TOP: usize = 20;
@@ -140,6 +143,8 @@ mod tests {
         assert!(top_k(&[0.0, f32::NAN], 1).is_none());
     }
 
+    /// The ticket's tolerance: every returned top-20 value is within 1e-3 of
+    /// the f64 reference computed from the same logits.
     #[test]
     fn top_twenty_values_are_within_one_milli_of_the_reference() {
         let logits: Vec<f32> = (0..128)

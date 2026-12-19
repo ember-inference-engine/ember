@@ -68,11 +68,13 @@ fn planes() -> [KvPlane; 2] {
             va: PLANE_LO,
             page_bytes: 0x100,
             pages: 4,
+            ..Default::default()
         },
         KvPlane {
             va: PLANE_HI,
             page_bytes: 0x200,
             pages: 4,
+            ..Default::default()
         },
     ]
 }
@@ -176,18 +178,16 @@ fn arena(name: &str, memory: ember_core::Memory) -> Allocation {
 }
 
 #[test]
-fn off_keeps_the_base_clear_gates_and_boot_forces_them_on() {
-    // `off` must not silently become a no-clear mode: the base loader
-    // cleared unless the opt-out was set. boot/strict ignore the opt-out.
-    assert!(zero_declared_planes_for(KvHygiene::Off, false));
-    assert!(!zero_declared_planes_for(KvHygiene::Off, true));
-    assert!(zero_declared_planes_for(KvHygiene::Boot, true));
-    assert!(zero_declared_planes_for(KvHygiene::Strict, true));
-
-    assert!(zero_arenas_for(KvHygiene::Off, false));
-    assert!(!zero_arenas_for(KvHygiene::Off, true));
-    assert!(zero_arenas_for(KvHygiene::Boot, true));
-
+fn declared_planes_and_arenas_always_zero_at_boot() {
+    for hygiene in [
+        KvHygiene::Off,
+        KvHygiene::Boot,
+        KvHygiene::ReuseAsync,
+        KvHygiene::Strict,
+    ] {
+        assert!(zero_declared_planes(hygiene));
+        assert!(zero_arenas(hygiene));
+    }
 }
 
 #[test]
@@ -363,11 +363,13 @@ fn clear_kv_page_ids_coalesces_contiguous_runs_and_preserves_exact_bytes() {
             va: 0x10_0000,
             page_bytes: 0x100,
             pages: 32,
+            ..Default::default()
         },
         KvPlane {
             va: 0x20_0000,
             page_bytes: 0x200,
             pages: 32,
+            ..Default::default()
         },
     ];
     let rec = SpanRecorder {
@@ -413,11 +415,13 @@ fn clear_kv_page_ids_validates_all_planes_before_writing_any_byte() {
             va: PLANE_LO,
             page_bytes: 0x100,
             pages: 8,
+            ..Default::default()
         },
         KvPlane {
             va: PLANE_HI,
             page_bytes: 0x200,
             pages: 4,
+            ..Default::default()
         },
     ];
     // Pages 0 and 1 fit both planes, page 4 fits plane 0 but fails plane 1:
@@ -480,11 +484,13 @@ fn clear_kv_page_ids_on_with_routes_to_stream_and_validates_all_planes() {
             va: PLANE_LO,
             page_bytes: 0x100,
             pages: 8,
+            ..Default::default()
         },
         KvPlane {
             va: PLANE_HI,
             page_bytes: 0x200,
             pages: 4,
+            ..Default::default()
         },
     ];
     let rec = AsyncSpanRecorder {
@@ -520,4 +526,64 @@ fn clear_kv_page_ids_on_with_routes_to_stream_and_validates_all_planes() {
     assert!(rec.inner.zeroed(PLANE_HI + 0x200..PLANE_HI + 0x600));
     assert!(rec.inner.untouched(PLANE_LO..PLANE_LO + 0x100));
     assert!(rec.inner.untouched(PLANE_HI..PLANE_HI + 0x200));
+}
+
+#[test]
+fn clear_kv_page_ids_and_span_split_two_tier_vmm_segment_boundaries() {
+    struct SplitRecorder {
+        calls: std::cell::RefCell<Vec<(Option<u64>, u64, usize)>>,
+    }
+    impl KvClearDevice for SplitRecorder {
+        fn clear_bytes(&self, va: u64, len: usize) -> Result<()> {
+            self.calls.borrow_mut().push((None, va, len));
+            Ok(())
+        }
+        fn fence_stream(&self, _stream: u64) -> Result<()> {
+            Ok(())
+        }
+        fn supports_async_clear(&self) -> bool {
+            true
+        }
+        fn clear_bytes_on(&self, stream: u64, va: u64, len: usize) -> Result<()> {
+            self.calls.borrow_mut().push((Some(stream), va, len));
+            Ok(())
+        }
+    }
+
+    // Synthetic two-tier VMM plane where page_bytes = 300 does NOT divide
+    // vmm_vram_bytes = 1_000 (page 3 straddles 900..1_000 | 1_000..1_200) or
+    // vmm_host_chunk_bytes = 1_000 (page 6 straddles 1_800..2_000 | 2_000..2_100).
+    let base = 0x4000_0000u64;
+    let plane = KvPlane {
+        va: base,
+        page_bytes: 300,
+        pages: 10,
+        vmm_vram_bytes: 1_000,
+        vmm_host_chunk_bytes: 1_000,
+    };
+    let rec = SplitRecorder {
+        calls: std::cell::RefCell::new(Vec::new()),
+    };
+
+    // 1. Single straddling page 3 (`900..1_200`) splits into `900..1_000` (100 B) + `1_000..1_200` (200 B).
+    let cleared = clear_kv_page_ids_on_with(&rec, 7, &[plane], &[3]).unwrap();
+    assert_eq!(cleared, 1);
+    assert_eq!(
+        *rec.calls.borrow(),
+        vec![(Some(7), base + 900, 100), (Some(7), base + 1_000, 200)]
+    );
+
+    // 2. Contiguous span covering pages 2..8 (`600..2_400`) crosses BOTH `1_000` and `2_000`
+    //    and must split into 3 exact segment-contained async clears: [600,1000), [1000,2000), [2000,2400).
+    rec.calls.borrow_mut().clear();
+    let cleared_span = clear_kv_page_span_on_with(&rec, 9, &[plane], 2, 6).unwrap();
+    assert_eq!(cleared_span, 6);
+    assert_eq!(
+        *rec.calls.borrow(),
+        vec![
+            (Some(9), base + 600, 400),
+            (Some(9), base + 1_000, 1_000),
+            (Some(9), base + 2_000, 400),
+        ]
+    );
 }

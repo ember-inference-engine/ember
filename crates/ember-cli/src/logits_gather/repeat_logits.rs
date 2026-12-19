@@ -1,3 +1,8 @@
+//! PP22 rank-0 target rows. A covering bind or sampler can overwrite the fast
+//! gather during the same launch, so copy at its rendezvous, not at host sync.
+//! On a single submitted lane, verification row `j` conditions on the pending
+//! token and the first `j` proposals. The ABI emits accepted proposals followed
+//! by the target correction/bonus, not the input pending token (`mtp::round`).
 
 use super::{Buffers, Plan, Site, WORLD_ROW_BYTES};
 use ember_core::mtp::{is_speculative_name, SpecGraph};

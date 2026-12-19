@@ -1,3 +1,4 @@
+//! The upload-pipeline and staging-buffer tests, moved out of `lib.rs` unchanged.
     use super::*;
 
     #[test]
@@ -83,7 +84,7 @@
         fn upload_stored_plan_reads_the_coalesced_runs_once() {
             let path = concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../fixtures/packages/abi5-payload2-control.safetensors"
+                "/../../fixtures/abi5-payload2-control.safetensors"
             );
             let pkg = ember_core::Package::open(path).unwrap();
             // The fixture publisher profile's ed25519 public key.
@@ -107,5 +108,63 @@
             let uploaded = crate::upload_stored_plan(&cuda, &plan, &mut reader, &mut up).unwrap();
             assert_eq!(uploaded, plan.stored_bytes);
             assert_eq!(reader.io_stats().requested_bytes, plan.stored_bytes);
+        }
+
+        #[test]
+        fn large_pinned_new_uses_2mib_aligned_thp_slab_on_linux() {
+            let len = LARGE_MAPPED_PIN_THRESHOLD;
+            let mut pinned = Pinned::new(len).expect("64 MiB pinned slot");
+            assert_eq!(pinned.len(), len);
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                pinned.as_ptr() as usize % (2 << 20),
+                0,
+                "64 MiB Pinned::new upload slot must be 2 MiB aligned"
+            );
+            pinned.as_mut_slice()[0] = 0x5a;
+            pinned.as_mut_slice()[len - 1] = 0xa5;
+            assert_eq!(pinned.as_slice()[0], 0x5a);
+            assert_eq!(pinned.as_slice()[len - 1], 0xa5);
+        }
+
+        #[test]
+        fn copy_staged_batch_validates_bounds_and_coalesces_disjoint_destinations() {
+            let cuda = imp::stub_cuda();
+            let mut up = UploadPipeline::new(&cuda, 64).unwrap();
+            let slot = up.stage(&cuda, 64, |buf| {
+                buf.fill(0x3c);
+                Ok(())
+            })
+            .unwrap();
+            assert!(up
+                .copy_staged_batch(&cuda, slot, &[(0x4000, 0, 16), (0x1000, 16, 16)])
+                .is_ok());
+            assert!(up.copy_staged_batch(&cuda, slot, &[]).is_ok());
+            assert!(up
+                .copy_staged_batch(&cuda, slot, &[(0x1000, 48, 32)])
+                .is_err());
+            assert!(up
+                .copy_staged_batch(&cuda, 99, &[(0x1000, 0, 8)])
+                .is_err());
+            up.commit_staged(&cuda, slot).unwrap();
+            up.finish(&cuda).unwrap();
+
+            // Disjoint out-of-order destinations sort into one ascending batch run.
+            let mut scratch = Vec::new();
+            let disjoint = [(0x5000, 0, 8), (0x1000, 8, 8), (0x3000, 16, 8)];
+            let ordered = crate::order_staged_copies_for_batch(&disjoint, &mut scratch);
+            assert_eq!(ordered, &[(0x1000, 8, 8), (0x3000, 16, 8), (0x5000, 0, 8)]);
+            let mut runs = Vec::new();
+            crate::htod_batch::submit_runs(64, ordered, true, |run| {
+                runs.push(run.len());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(runs, [3]);
+
+            // Overlapping destinations keep strict input order so last-writer wins.
+            let overlapping = [(0x2000, 0, 16), (0x2008, 16, 16), (0x1000, 32, 8)];
+            let kept = crate::order_staged_copies_for_batch(&overlapping, &mut scratch);
+            assert_eq!(kept, &overlapping);
         }
     }

@@ -37,6 +37,7 @@ fn candidate_meta(boot: &PrefixBoot, tokens: Vec<u32>) -> CachedPrefix {
             stored_turns: 0,
             had_child: false,
             shared_or_forked: false,
+            reused: false,
         }),
         writer: Some((1, 1)),
     }
@@ -82,6 +83,8 @@ fn a_host_candidate_is_a_prefix_candidate_and_a_failed_promotion_keeps_it() {
     let before: Vec<u64> = serving.host_candidates().map(|(id, _)| id).collect();
     assert_eq!(before, vec![id]);
     assert_eq!(serving.host_restore_quantum(), 0);
+    // A CPU replay has no device session: promotion must fail closed and
+    // leave the candidate exactly where it was, with no pending ticket.
     assert!(!serving.host_restore_begin(id, 0, &[]));
     assert!(serving.host_restore_pending_for(0).is_none());
     assert!(!serving.host_restore_has_pending());
@@ -96,6 +99,12 @@ fn a_host_candidate_is_a_prefix_candidate_and_a_failed_promotion_keeps_it() {
     assert_eq!(after, before, "a failed prepare retains the host image");
 }
 
+/// A small image's synchronous restore owns its ticket locally, so it may run
+/// while this rank's paced tickets are pending. Exercises BOTH the early
+/// `host_tier_ready()` refusal AND the actual synchronous upload-failure
+/// rollback path (`test_drive_sync_restore_ticket`, PR #1363 review notes 1–2):
+/// the local ticket's row, lease and candidate roll back cleanly while the
+/// paced ticket, its row, its lease and `failed_lanes` stay untouched.
 #[test]
 fn a_synchronous_restore_beside_a_pending_ticket_rolls_back_and_leaves_it() {
     const PACED_LANE: i64 = 0;
@@ -139,9 +148,12 @@ fn a_synchronous_restore_beside_a_pending_ticket_rolls_back_and_leaves_it() {
         .as_ref()
         .map(ember_core::PagePool::free_pages);
 
+    // Same lane slot cannot register a second paced ticket while one is pending.
     assert!(!serving.host_restore_begin(small, PACED_LANE, &[]));
     // Without a device session, `host_restore` refuses at the readiness gate.
     assert!(!serving.host_restore(small, &[]));
+    // Exercise the actual synchronous upload-failure rollback path on a
+    // disjoint tentative row while the paced ticket is pending (notes 1–2).
     assert!(!serving.test_drive_sync_restore_ticket(small, SYNC_ROW, false));
 
     assert_eq!(
@@ -170,6 +182,7 @@ fn a_synchronous_restore_beside_a_pending_ticket_rolls_back_and_leaves_it() {
     assert_eq!(candidates, vec![small], "the small image stays a candidate");
     assert_eq!(serving.host_candidate_bytes(small), Some(2));
 
+    // The paced ticket still rolls back to its candidate at its own age.
     serving.host_restore_abort_for(PACED_LANE);
     assert!(serving.host_restore_pending_for(PACED_LANE).is_none());
     assert!(!serving.host_restore_has_pending());
@@ -181,7 +194,7 @@ fn a_synchronous_restore_beside_a_pending_ticket_rolls_back_and_leaves_it() {
 fn pending_host_return_lane(slot: i64, ids: Vec<u32>, span: usize, origin: [u8; 32]) -> Live {
     let mut lane = test_live(pair().0);
     lane.slot = slot;
-    lane.ids = ids;
+    lane.ids = ids.into();
     lane.budget = 8;
     lane.resume.prefix_len = span;
     lane.resume.prefix_slot = HOST_RETURN_PENDING_SLOT;
@@ -250,6 +263,7 @@ fn a_failed_deferred_host_return_restages_to_the_miss_across_ranks() {
                     assert_ne!(id, 0);
                     serving.host_tier = tier;
 
+                    // Every rank begins with an exclusive pending ticket for the join.
                     serving.test_seed_pending_host_restore(
                         id,
                         JOIN_SLOT,

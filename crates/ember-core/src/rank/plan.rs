@@ -11,14 +11,121 @@
 //! rank, and overlapping VA ranges. Metadata only: no device, mapping or payload.
 
 use crate::payload::Package;
-use crate::pb::Msg;
+use crate::pb::{Field, Msg};
 use crate::{Error, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+/// Per-table randomly seeded non-cryptographic SplitMix64/Fx-style hasher for
+/// internal rank/plan/load validation maps (0 `unsafe`, no fixed-seed HashDoS).
+#[derive(Clone, Copy)]
+pub(crate) struct FastBuildHasher {
+    seed: u64,
+}
+
+impl FastBuildHasher {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        static BASE_SEED: OnceLock<u64> = OnceLock::new();
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let base = *BASE_SEED.get_or_init(|| {
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(0x9e37_79b9_7f4a_7c15);
+            h.finish()
+        });
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut z = base.wrapping_add(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        Self {
+            seed: z ^ (z >> 31),
+        }
+    }
+}
+
+pub(crate) struct FastHasher(u64);
+
+impl FastHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.mix(u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            self.mix(tail);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut z = self.0;
+        z ^= z >> 33;
+        z = z.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        z ^= z >> 33;
+        z
+    }
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(self.seed)
+    }
+}
+
+pub(crate) type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+pub(crate) type FastSet<K> = HashSet<K, FastBuildHasher>;
+
+#[inline]
+pub(crate) fn fast_map_with_capacity<K, V>(cap: usize) -> FastMap<K, V> {
+    HashMap::with_capacity_and_hasher(cap, FastBuildHasher::new())
+}
+
+#[inline]
+pub(crate) fn fast_set_with_capacity<K>(cap: usize) -> FastSet<K> {
+    HashSet::with_capacity_and_hasher(cap, FastBuildHasher::new())
+}
 
 /// A zero-based rank index inside one package.
 pub type RankId = usize;
 
-/// One half-open virtual-address range: `base.. base + bytes`.
+/// One half-open virtual-address range: `base .. base + bytes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VaRange {
     pub base: u64,
@@ -82,7 +189,7 @@ pub enum TensorStorage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RankTensorView {
     pub name: String,
-    /// Recipe/prepared group (`engram.layer-1`, `model.layers.0`,...).
+    /// Recipe/prepared group (`engram.layer-1`, `model.layers.0`, ...).
     pub group: String,
     pub dtype: String,
     pub bytes: u64,
@@ -181,7 +288,7 @@ impl RankTable {
             }
         }
         let total_tensors: usize = self.sections.iter().map(|s| s.tensors.len()).sum();
-        let mut owners: HashMap<&str, RankId> = HashMap::with_capacity(total_tensors);
+        let mut owners: FastMap<&str, RankId> = fast_map_with_capacity(total_tensors);
         for section in &self.sections {
             for tensor in &section.tensors {
                 if let Some(first) = owners.insert(tensor.name.as_str(), section.rank) {
@@ -228,11 +335,16 @@ impl RankTable {
 pub(super) fn find_cross_rank_overlap<T: Copy>(
     items: impl IntoIterator<Item = (u64, u64, RankId, T)>,
 ) -> Option<((RankId, T), (RankId, T))> {
-    let mut intervals: Vec<(u64, u64, RankId, T)> = items
-        .into_iter()
-        .filter(|&(start, end, _, _)| start < end)
-        .collect();
-    intervals.sort_unstable_by_key(|&(start, _, rank, _)| (start, rank));
+    let iter = items.into_iter();
+    let mut intervals: Vec<(u64, u64, RankId, T)> = Vec::with_capacity(iter.size_hint().0);
+    for item in iter {
+        if item.0 < item.1 {
+            intervals.push(item);
+        }
+    }
+    if !intervals.is_sorted_by_key(|&(start, _, rank, _)| (start, rank)) {
+        intervals.sort_unstable_by_key(|&(start, _, rank, _)| (start, rank));
+    }
     let mut best1: Option<(u64, RankId, T)> = None;
     let mut best2: Option<(u64, RankId, T)> = None;
     for (start, end, rank, item) in intervals {
@@ -530,52 +642,132 @@ fn parse_bundle(
                 "rank {rank} rebuild_weights version {version} is unsupported (expected 1)"
             )));
         }
-        let mut device_map: HashMap<&str, &DeviceRange> = HashMap::with_capacity(devices.len());
+        let mut device_map: FastMap<&str, &DeviceRange> = fast_map_with_capacity(devices.len());
         for device in &devices {
             // Preserve first-match parity with `devices.iter().find(...)`.
             device_map.entry(device.name.as_str()).or_insert(device);
         }
         let views = catalog.msgs(2).map_rank(rank)?;
         tensors.reserve(views.len());
+        let mut last_device: Option<(&str, &DeviceRange)> = None;
         for (index, view) in views.iter().enumerate() {
-            tensors.push(parse_rebuild_tensor(*view, rank, index, &device_map)?);
+            tensors.push(parse_rebuild_tensor(
+                *view,
+                rank,
+                index,
+                &device_map,
+                &mut last_device,
+            )?);
         }
     }
 
     Ok((tensors, devices, va_ranges))
 }
 
-fn parse_rebuild_tensor(
+fn parse_rebuild_tensor<'a>(
     view: Msg<'_>,
     rank: RankId,
     index: usize,
-    device_map: &HashMap<&str, &DeviceRange>,
+    device_map: &FastMap<&'a str, &'a DeviceRange>,
+    last_device: &mut Option<(&'a str, &'a DeviceRange)>,
 ) -> Result<Tensor> {
-    let name = view.str_or(1, "").map_rank(rank)?;
+    let mut f_name: Option<Field<'_>> = None;
+    let mut f_dtype: Option<Field<'_>> = None;
+    let mut f_elem_bytes: Option<Field<'_>> = None;
+    let mut shape: Vec<u64> = Vec::new();
+    let mut stride: Vec<u64> = Vec::new();
+    let mut f_storage: Option<Field<'_>> = None;
+    for field in crate::pb::iter_fields(view.0) {
+        let field = field.map_rank(rank)?;
+        match field.num {
+            1 if f_name.is_none() => f_name = Some(field),
+            2 if f_dtype.is_none() => f_dtype = Some(field),
+            3 if f_elem_bytes.is_none() => f_elem_bytes = Some(field),
+            4 => match field.value {
+                crate::pb::Val::Bytes(b) => {
+                    let mut pos = 0;
+                    while pos < b.len() {
+                        shape.push(crate::pb::read_varint(b, &mut pos).map_rank(rank)?);
+                    }
+                }
+                crate::pb::Val::Varint(v) => shape.push(v),
+                _ => {}
+            },
+            5 => match field.value {
+                crate::pb::Val::Bytes(b) => {
+                    let mut pos = 0;
+                    while pos < b.len() {
+                        stride.push(crate::pb::read_varint(b, &mut pos).map_rank(rank)?);
+                    }
+                }
+                crate::pb::Val::Varint(v) => stride.push(v),
+                _ => {}
+            },
+            7 if f_storage.is_none() => f_storage = Some(field),
+            _ => {}
+        }
+    }
+    let name = f_name
+        .and_then(|f| f.as_bytes())
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default();
     if name.is_empty() {
         return Err(refuse(format!(
             "rank {rank} tensor {index} has no name; ownership is unprovable"
         )));
     }
-    let dtype = view.str_or(2, "").map_rank(rank)?;
-    let element_bytes = view.u64_or(3, 0).map_rank(rank)?;
-    let shape = view.packed_varints(4).map_rank(rank)?;
-    let stride = view.packed_varints(5).map_rank(rank)?;
-    let storage = view.msg(7).map_rank(rank)?.ok_or_else(|| {
+    let dtype = f_dtype
+        .and_then(|f| f.as_bytes())
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default();
+    let element_bytes = f_elem_bytes.and_then(|f| f.as_u64()).unwrap_or(0);
+    let storage_raw = f_storage.and_then(|f| f.as_bytes()).ok_or_else(|| {
         refuse(format!(
             "rank {rank} tensor {name} has no storage reference; its VA range is unknown"
         ))
     })?;
-    let allocation = storage.str_or(1, "").map_rank(rank)?;
-    let offset = storage.u64_or(2, 0).map_rank(rank)?;
-    let device = device_map
-        .get(allocation.as_str())
-        .copied()
-        .ok_or_else(|| {
-            refuse(format!(
-                "rank {rank} tensor {name} names allocation {allocation}, which the bundle does not declare"
-            ))
-        })?;
+    let mut s_alloc: Option<Field<'_>> = None;
+    let mut s_offset: Option<Field<'_>> = None;
+    for field in crate::pb::iter_fields(storage_raw) {
+        let field = field.map_rank(rank)?;
+        match field.num {
+            1 if s_alloc.is_none() => s_alloc = Some(field),
+            2 if s_offset.is_none() => s_offset = Some(field),
+            _ => {}
+        }
+    }
+    let allocation = s_alloc
+        .and_then(|f| f.as_bytes())
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default();
+    let offset = s_offset.and_then(|f| f.as_u64()).unwrap_or(0);
+    let device = if let Some((last_name, last_dev)) = *last_device {
+        if last_name == allocation.as_str() {
+            last_dev
+        } else {
+            let found = device_map
+                .get(allocation.as_str())
+                .copied()
+                .ok_or_else(|| {
+                    refuse(format!(
+                        "rank {rank} tensor {name} names allocation {allocation}, which the bundle does not declare"
+                    ))
+                })?;
+            *last_device = Some((found.name.as_str(), found));
+            found
+        }
+    } else {
+        let found = device_map
+            .get(allocation.as_str())
+            .copied()
+            .ok_or_else(|| {
+                refuse(format!(
+                    "rank {rank} tensor {name} names allocation {allocation}, which the bundle does not declare"
+                ))
+            })?;
+        *last_device = Some((found.name.as_str(), found));
+        found
+    };
     let bytes = tensor_bytes(rank, &name, &shape, &stride, element_bytes)?;
     check_view(rank, &name, device, offset, bytes)?;
     let va = view_va(rank, &name, device, offset, bytes)?;
@@ -1266,5 +1458,57 @@ mod tests {
             (u64::MAX, u64::MAX, 2, "r2-max"),
         ]);
         assert_eq!(clean, None);
+    }
+
+    #[test]
+    fn parse_rebuild_tensor_malformed_duplicate_field_preserves_first_wins_parity() {
+        // Encode a tensor entry where field 3 (element_bytes) appears TWICE:
+        // first with a malformed Length-delimited wire type (tag (3<<3)|2 = 0x1a),
+        // then with a valid Varint = 2 (tag (3<<3)|0 = 0x18).
+        // `Msg::u64_or(3, 0)` returns the FIRST field (wire mismatch -> None -> default 0),
+        // NOT the later valid varint. Single-pass `Option<Field<'_>>` must match identically.
+        let mut storage = Vec::new();
+        // storage.1 = "dev0"
+        storage.extend_from_slice(&[0x0a, 0x04, b'd', b'e', b'v', b'0']);
+        // storage.2 (1st occurrence): malformed len-delimited bytes (tag (2<<3)|2 = 0x12)
+        storage.extend_from_slice(&[0x12, 0x01, 0x08]);
+        // storage.2 (2nd occurrence): valid varint = 64 (tag (2<<3)|0 = 0x10)
+        storage.extend_from_slice(&[0x10, 64]);
+
+        let mut raw = Vec::new();
+        // field 1: name = "t0"
+        raw.extend_from_slice(&[0x0a, 0x02, b't', b'0']);
+        // field 2: dtype = "BF16"
+        raw.extend_from_slice(&[0x12, 0x04, b'B', b'F', b'1', b'6']);
+        // field 3 (1st occurrence): malformed len-delimited bytes
+        raw.extend_from_slice(&[0x1a, 0x01, 0x02]);
+        // field 3 (2nd occurrence): valid varint = 2
+        raw.extend_from_slice(&[0x18, 0x02]);
+        // field 4: shape = [4] (varint)
+        raw.extend_from_slice(&[0x20, 0x04]);
+        // field 7: storage submessage (tag (7<<3)|2 = 0x3a)
+        raw.push(0x3a);
+        raw.push(storage.len() as u8);
+        raw.extend_from_slice(&storage);
+
+        let dev = DeviceRange {
+            name: "dev0".into(),
+            va: 0x1000,
+            bytes: 4096,
+            memory: 0,
+        };
+        let mut device_map = fast_map_with_capacity(1);
+        device_map.insert(dev.name.as_str(), &dev);
+        let mut last_device = None;
+        let tensor =
+            parse_rebuild_tensor(Msg::new(&raw), 0, 0, &device_map, &mut last_device).unwrap();
+        assert_eq!(
+            tensor.bytes, 0,
+            "first malformed wire-type occurrence of element_bytes must win and default to 0"
+        );
+        assert_eq!(
+            tensor.offset, 0,
+            "first malformed wire-type occurrence of storage.offset must win and default to 0"
+        );
     }
 }

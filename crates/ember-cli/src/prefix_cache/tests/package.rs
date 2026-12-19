@@ -1,4 +1,6 @@
+//! The PX1 package/namespace identity tests over `PrefixIdentity`.
 use super::*;
+// ---- PX1: package/namespace identity over PrefixIdentity ---------------
 
 /// A fully-known package key whose only variable part is the prompt. Every
 /// collision test below clones one of these and changes exactly one field,
@@ -13,7 +15,7 @@ fn package_key(prompt: &Prompt) -> PackageIdentity {
     .with_content_id(ContentDigest::new([0x11; 32]))
     .with_weights(ContentDigest::new([0x22; 32]))
     .with_tokenizer(ContentDigest::new([0x33; 32]))
-    .with_namespace("test-cache")
+    .with_namespace("agent-ember-cache")
     .with_context(ContextGeometry {
         context_tokens: 4096,
         page_tokens: PAGE,
@@ -530,6 +532,11 @@ fn a_refused_request_still_invalidates_the_pages_it_rewrites() {
     }
 }
 
+/// The row audit is load-bearing: an entry can still be listed while its
+/// row holds another span, because `serve` keeps no row ledger — a batch
+/// lane's snapshot, or any write into the row the entry names, is
+/// invisible to the table. The audit is what turns that into a refusal
+/// instead of a restore of somebody else's state (docs/29 §9, slot 5).
 #[test]
 fn an_aliased_row_is_refused_even_when_the_entry_is_still_listed() {
     let mut table = SoundTable::new(RING.0, 8, RowAliasing::PerSlot);
@@ -552,6 +559,15 @@ fn an_aliased_row_is_refused_even_when_the_entry_is_still_listed() {
 /// A request that fails still touched the pool, and today the cache does
 /// not notice either way.
 ///
+/// (a) `run_contract` returns `Ok` after its status-3 retries are spent
+///     (the status-3 retry, 948), so `remember_prefix` runs (3427) and stores
+///     a page-rounded entry off a row no snapshot verified — D2(c) with a
+///     store attached.
+/// (b) When it returns `Err`, the `?` at 3425 skips `remember_prefix`, so
+///     the cache is neither cleared nor invalidated although the request
+///     already prefilled its whole window from page 0 (708-715). A
+///     surviving entry is then hit, and its restore reads KV the failed
+///     request overwrote.
 #[test]
 fn legacy_keeps_the_cache_across_a_failed_request() {
     let p = text(300, 55);
@@ -593,6 +609,12 @@ fn legacy_keeps_the_cache_across_a_failed_request() {
     );
 }
 
+/// I2 as a rule of its own: the store page-rounds, so today every entry is
+/// whole by construction and `hit_is_whole` cannot fire. A package that
+/// carries a partial tail page (`Capabilities::partial_pages`, the b12x
+/// `partial_prefix_state` candidate) can end a checkpoint inside a page,
+/// and then the predicate is the only thing standing between the
+/// admission and a restore whose chain does not cover its span.
 #[test]
 fn a_partial_tail_page_is_admitted_only_with_the_capability() {
     let mut table = SoundTable::new(RING.0, RING.1, RowAliasing::PerSlot);

@@ -1,7 +1,7 @@
 //! Drain: stop taking new requests, let the running ones finish, then stop.
 //!
 //! A drain is how an operator takes the cards back without cutting a client
-//! mid-answer. It starts on the first SIGTERM, when
+//! mid-answer (david/ember#998). It starts on the first SIGTERM, when
 //! `--drain-timeout` is not 0, or on an authenticated `POST /admin/drain`. From
 //! then on:
 //!
@@ -22,7 +22,7 @@
 //! [`shutdown::BOUND`]: 130 s with the defaults, inside a 150 s container stop
 //! grace. That bound is armed when the drain starts and enforced by the stop
 //! deadline thread, which only sleeps and exits, so a full stderr or a stuck
-//! rank cannot hold the process past it. A
+//! rank cannot hold the process past it (`docs/1045-stop-deadline.md`). A
 //! second SIGTERM (or SIGINT) skips the drain and exits at once (`_exit(143)`,
 //! or 130).
 //!
@@ -83,6 +83,11 @@ pub(crate) struct Drain {
     pending: &'static AtomicUsize,
     /// Generation lanes the world front holds, from admission to answer.
     front_lanes: AtomicUsize,
+    /// Every in-flight request's start instant, keyed by a monotonic id. The
+    /// world front's lanes and each rank's request guard both register here,
+    /// so `/health` can name the oldest request's age even when the rank's
+    /// `ember_active_requests` snapshot is one wave stale (#998, block 14:
+    /// `/health` said 1 while `/metrics` said 0).
     in_flight: Mutex<std::collections::BTreeMap<u64, Instant>>,
     /// The next [`Self::request`] id.
     next_request: AtomicU64,
@@ -406,7 +411,7 @@ pub(crate) fn exempt(path: &str) -> bool {
 /// `oldest_request_age_ms` is the live age of the oldest in-flight request
 /// (0 when idle), not a published snapshot: a probe must be able to alarm on
 /// a request that has been stuck for minutes while `/metrics` still renders
-/// its last wave's gauge.
+/// its last wave's gauge (#998).
 pub(crate) fn with_state(
     body: &str,
     state: State,
@@ -723,8 +728,9 @@ mod tests {
         assert_eq!(body["active_requests"], 1);
     }
 
-    /// A rank waiting inside a wave may serve stale metrics. Health must
-    /// still report the live request and its age.
+    /// The ticket's block-14 observation: a rank parked inside a wave serves a
+    /// stale `ember_active_requests 0` from `/metrics` while `/health` must
+    /// still say one request is live and name its age.
     #[test]
     fn health_names_the_oldest_in_flight_request_behind_a_stale_gauge() {
         let clock = shutdown::test_clock::FrozenThread::new();

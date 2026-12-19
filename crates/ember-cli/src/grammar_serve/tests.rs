@@ -82,6 +82,33 @@
     }
 
     #[test]
+    fn dual_mode_narrow_ladder_prefills_count_as_sampling_graphs() {
+        let graph = |name: &str, kind| ember_core::GraphContract {
+            name: name.into(),
+            kind,
+            state_rows_per_request: 0,
+            draft_cursor_lag: None,
+            pending_token: None,
+            inputs: Vec::new(),
+        };
+        let graphs = vec![
+            graph("narrow-prefill128", 4),
+            graph("narrow-prefill256", 4),
+            graph("narrow-terminal_prefill128", 14),
+        ];
+
+        let sampled: Vec<&str> = graphs
+            .iter()
+            .filter(|graph| is_sampling_graph(&graphs, graph, true))
+            .map(|graph| graph.name.as_str())
+            .collect();
+        assert_eq!(
+            sampled,
+            ["narrow-prefill256", "narrow-terminal_prefill128"]
+        );
+    }
+
+    #[test]
     fn mask_rows_are_lsb_first_and_bounded_by_words() {
         let row = vec![0x0000_0020, 1, 0x8000_0000u32];
         let write = mask_write(3, 2, 3, &row);
@@ -189,7 +216,81 @@ fn disabled_mask_write_and_indexed_detect_match_reference() {
     }
 
     #[test]
+    fn native_schema_hit_reuses_only_verified_parameters() {
+        let cache = NativeSchemaCache::default();
+        let req = json!({"tools": [weather("a"), function_tool("b", json!({}))]});
+        cache.plan(&req).unwrap();
+        let mut cold = cache.plan(&req).unwrap().unwrap();
+        let schemas = cold.take_parser_schemas();
+
+        let mut updated = req.clone();
+        updated["tools"][0]["function"]["strict"] = json!(false);
+        updated["tools"][0]["function"]["description"] = json!("new description");
+        updated["tools"][1]["function"].as_object_mut().unwrap().shift_remove("parameters");
+        updated["tool_choice"] = json!({"type":"function", "function":{"name":"b"}});
+        updated["parallel_tool_calls"] = json!(false);
+        let fresh = tool_plan(&updated).unwrap().unwrap();
+        let mut hit = cache.plan(&updated).unwrap().unwrap();
+        assert_eq!(hit.choice, fresh.choice);
+        assert_eq!(hit.parallel, fresh.parallel);
+        for dsml in [false, true] {
+            assert_eq!(hit.declarations_json(dsml), fresh.declarations_json(dsml));
+        }
+        assert!(Arc::ptr_eq(&schemas, &hit.take_parser_schemas()));
+
+        let mut renamed = req.clone();
+        renamed["tools"][1]["function"]["name"] = json!("other");
+        let mut reordered = req.clone();
+        reordered["tools"].as_array_mut().unwrap().reverse();
+        let mut nested = req.clone();
+        nested["tools"][0]["function"]["parameters"] = json!({
+            "properties": {"city": {"type": "string"}}, "type": "object", "required": ["city"]
+        });
+        for changed in [renamed, reordered, nested] {
+            let original = cache.plan(&req).unwrap().unwrap().take_parser_schemas();
+            let changed = cache.plan(&changed).unwrap().unwrap().take_parser_schemas();
+            assert!(!Arc::ptr_eq(&original, &changed));
+        }
+        let original = cache.plan(&req).unwrap().unwrap().take_parser_schemas();
+        for (pointer, invalid) in [
+            ("/tools/1/function/name", json!("a")),
+            ("/tools/0/function/parameters", json!({"type":"object", "unknown":true})),
+            ("/tools/0/function/description", json!(false)),
+            ("/tools/0/type", json!("not-function")),
+        ] {
+            let mut bad = req.clone();
+            *bad.pointer_mut(pointer).unwrap() = invalid;
+            assert_eq!(cache.plan(&bad).unwrap_err(), tool_plan(&bad).unwrap_err());
+        }
+        let again = cache.plan(&req).unwrap().unwrap().take_parser_schemas();
+        assert!(Arc::ptr_eq(&original, &again));
+    }
+
+    #[test]
+    fn native_schema_cache_bounds_retention_and_distinguishes_float_zero() {
+        let cache = NativeSchemaCache::default();
+        let menu = |value| json!({"tools":[function_tool("a", json!({
+            "type":"object", "default":value
+        }))]});
+        let negative = menu(json!(-0.0));
+        cache.plan(&negative).unwrap();
+        let same = cache.plan(&negative).unwrap().unwrap().take_parser_schemas();
+        let positive = cache.plan(&menu(json!(0.0))).unwrap().unwrap().take_parser_schemas();
+        assert!(!Arc::ptr_eq(&same, &positive));
+        let positive = cache.plan(&menu(json!(0.0))).unwrap().unwrap().take_parser_schemas();
+        let large = menu(json!(vec![Value::Null; 20_000]));
+        let big = cache.plan(&large).unwrap().unwrap().take_parser_schemas();
+        let again = cache.plan(&large).unwrap().unwrap().take_parser_schemas();
+        assert!(!Arc::ptr_eq(&big, &again));
+        let retained = cache.plan(&menu(json!(0.0))).unwrap().unwrap().take_parser_schemas();
+        assert!(Arc::ptr_eq(&positive, &retained));
+    }
+
+    #[test]
     fn tool_plan_ignores_thinking_on_a_tool_turn() {
+        // The pre-registered MT1 body carries `thinking: true` and a tool
+        // declaration. A tool-call turn is served without reasoning; it is not
+        // a request error.
         let plan = tool_plan(&json!({"tools": [weather("a")], "thinking": true}))
             .expect("thinking + tools is accepted");
         assert!(plan.unwrap().constraining());
@@ -433,6 +534,45 @@ fn disabled_mask_write_and_indexed_detect_match_reference() {
             json!({"type": "object"}),
             "an explicitly declared empty schema is still a member"
         );
+    }
+
+    #[test]
+    fn borrowed_declarations_preserve_the_ordered_normalization() {
+        let canonical = json!({"type":"function","function":{
+            "name":"f","description":"description","parameters":{
+                "type":"object","properties":{"z":{"type":"number"},"a":{"type":"string"}}
+            },"strict":false
+        }});
+        let reordered = json!({"function":{
+            "parameters":{"type":"object"},"name":"g"
+        },"type":"function"});
+        let missing = json!({"type":"function","function":{"name":"f"}});
+        let empty = json!({"type":"function","function":{"name":"f","parameters":{}}});
+        let named = json!({"type":"function","function":{"name":"f"}});
+        for (req, dsml, borrowed) in [
+            (json!({"tools":[canonical]}), true, true),
+            (json!({"tools":[canonical]}), false, true),
+            (json!({"tools":[reordered]}), true, false),
+            (json!({"tools":[missing]}), true, true),
+            (json!({"tools":[missing]}), false, false),
+            (json!({"tools":[empty]}), true, false),
+            (json!({"tools":[reordered,canonical],"tool_choice":named}), true, true),
+            (json!({"tools":[reordered,canonical],"tool_choice":named}), false, false),
+        ] {
+            let plan = tool_plan(&req).unwrap().unwrap();
+            let actual = plan.render_declarations(&req, dsml);
+            assert_eq!(matches!(actual, std::borrow::Cow::Borrowed(_)), borrowed);
+            // Value equality would ignore object member order.
+            assert_eq!(
+                serde_json::to_vec(actual.as_ref()).unwrap(),
+                serde_json::to_vec(&plan.declarations_json(dsml)).unwrap()
+            );
+        }
+        let extra = json!({"tools":[{"type":"function","function":{"name":"f","bogus":true}}]});
+        assert!(tool_plan(&extra)
+            .unwrap_err()
+            .message()
+            .contains("unknown key"));
     }
 
     #[test]
@@ -1120,6 +1260,31 @@ fn disabled_mask_write_and_indexed_detect_match_reference() {
             );
         }
 
+        // 6. Real decode1 graph fixture parity (both matching last node and non-matching VA).
+        let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+        let decode1 = std::fs::read(format!("{base}/graph-28-decode1.bin")).unwrap();
+        let parsed_decode1 = Graph::parse(&decode1).unwrap();
+        let last = parsed_decode1.nodes().last().unwrap();
+        let mut d1_flags = vec![false; (last.catalog as usize) + 1];
+        d1_flags[last.catalog as usize] = true;
+        let last_arg: [u8; 8] = last
+            .args
+            .iter()
+            .find(|a| a.len() == 8)
+            .unwrap()
+            .as_slice()
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            blob_consumes_mask_indexed(&decode1, &d1_flags, &last_arg).unwrap(),
+            graph_consumes_mask_indexed(&parsed_decode1, &d1_flags, &last_arg)
+        );
+        let miss_arg = [0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe];
+        assert_eq!(
+            blob_consumes_mask_indexed(&decode1, &d1_flags, &miss_arg).unwrap(),
+            graph_consumes_mask_indexed(&parsed_decode1, &d1_flags, &miss_arg)
+        );
+
         // 7. Parallel batch scan preserves exact index order across mixed Ok/Err slots.
         let batch: Vec<ember_core::Result<Vec<u8>>> = vec![
             Ok(mixed_bound.clone()),
@@ -1135,4 +1300,702 @@ fn disabled_mask_write_and_indexed_detect_match_reference() {
         assert_eq!(results[2].as_ref().unwrap(), &false); // fetch error reported before scan
         assert!(results[3].is_err());
         assert_eq!(results[4].as_ref().unwrap(), &true);
+    }
+
+    #[test]
+    fn native_schema_cache_retains_multiple_rotating_menus_and_guards_eviction() {
+        let cache = NativeSchemaCache::default();
+        let make_menu = |tag: usize, extra_prop: &str| {
+            json!({
+                "tools": [
+                    function_tool(
+                        &format!("tool_{tag}_a"),
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                extra_prop: {"type": "integer"}
+                            },
+                            "required": ["path"]
+                        }),
+                    ),
+                    function_tool(
+                        &format!("tool_{tag}_b"),
+                        json!({
+                            "type": "object",
+                            "properties": {"query": {"type": "string"}},
+                            "required": ["query"]
+                        }),
+                    ),
+                ]
+            })
+        };
+
+        // 1. Populate 16 distinct fleet menus (full LRU capacity) and verify
+        //    every rotating menu hits without thrashing.
+        let menus: Vec<Value> = (0..16).map(|i| make_menu(i, "line")).collect();
+        let first_arcs: Vec<_> = menus
+            .iter()
+            .map(|req| cache.plan(req).unwrap().unwrap().take_parser_schemas())
+            .collect();
+        for (req, expected_arc) in menus.iter().zip(&first_arcs) {
+            let fresh = tool_plan(req).unwrap().unwrap();
+            let mut hit = cache.plan(req).unwrap().unwrap();
+            assert_eq!(hit.choice, fresh.choice);
+            assert_eq!(hit.parallel, fresh.parallel);
+            assert_eq!(hit.required, fresh.required);
+            assert_eq!(hit.declarations_json(false), fresh.declarations_json(false));
+            assert_eq!(hit.declarations_json(true), fresh.declarations_json(true));
+            assert!(
+                Arc::ptr_eq(expected_arc, &hit.take_parser_schemas()),
+                "all 16 fleet menus must stay resident across rotations"
+            );
+        }
+
+        // 2. A burst of one-off menus must not evict any of the 16 hot menus
+        //    (ghost-ring eviction guard).
+        for one_off in 100..120 {
+            let req = make_menu(one_off, "once");
+            let mut plan = cache.plan(&req).unwrap().unwrap();
+            let fresh = tool_plan(&req).unwrap().unwrap();
+            assert_eq!(plan.declarations_json(true), fresh.declarations_json(true));
+            let _ = plan.take_parser_schemas();
+        }
+        for (req, expected_arc) in menus.iter().zip(&first_arcs) {
+            let hit = cache.plan(req).unwrap().unwrap().take_parser_schemas();
+            assert!(
+                Arc::ptr_eq(expected_arc, &hit),
+                "one-off menus must not evict resident fleet menus"
+            );
+        }
+
+        // 3. A persistent 17th menu seen twice is admitted on the second miss
+        //    and hits on the third request.
+        let persistent = make_menu(999, "persistent");
+        let _ = cache.plan(&persistent).unwrap().unwrap();
+        let admitted = cache
+            .plan(&persistent)
+            .unwrap()
+            .unwrap()
+            .take_parser_schemas();
+        let hit = cache
+            .plan(&persistent)
+            .unwrap()
+            .unwrap()
+            .take_parser_schemas();
+        assert!(Arc::ptr_eq(&admitted, &hit));
+
+        // 4. Two menus with identical tool names (identical names_hash) but
+        //    different parameter schemas never alias each other.
+        let same_names_cache = NativeSchemaCache::default();
+        let v1 = make_menu(0, "col_a");
+        let v2 = make_menu(0, "col_b");
+        let arc1 = same_names_cache
+            .plan(&v1)
+            .unwrap()
+            .unwrap()
+            .take_parser_schemas();
+        let arc2 = same_names_cache
+            .plan(&v2)
+            .unwrap()
+            .unwrap()
+            .take_parser_schemas();
+        assert!(!Arc::ptr_eq(&arc1, &arc2));
+        assert!(Arc::ptr_eq(
+            &arc1,
+            &same_names_cache
+                .plan(&v1)
+                .unwrap()
+                .unwrap()
+                .take_parser_schemas()
+        ));
+        assert!(Arc::ptr_eq(
+            &arc2,
+            &same_names_cache
+                .plan(&v2)
+                .unwrap()
+                .unwrap()
+                .take_parser_schemas()
+        ));
+
+        // 5. Exact error-precedence parity between cache.plan and tool_plan
+        //    even when schemas match a cached entry.
+        let mut bad_cases: Vec<Value> = Vec::new();
+        let mut bad_parallel = v1.clone();
+        bad_parallel["parallel_tool_calls"] = json!("yes");
+        bad_parallel["tools"][0]["extra"] = json!(1);
+        bad_cases.push(bad_parallel);
+
+        let mut bad_env_key = v1.clone();
+        bad_env_key["tools"][0]["type"] = json!("bad");
+        bad_env_key["tools"][0]["extra"] = json!(true);
+        bad_cases.push(bad_env_key);
+
+        let mut bad_fn_key = v1.clone();
+        bad_fn_key["tools"][0]["function"]["description"] = json!(123);
+        bad_fn_key["tools"][0]["function"]["bogus"] = json!(true);
+        bad_cases.push(bad_fn_key);
+
+        let mut bad_desc = v1.clone();
+        bad_desc["tools"][0]["function"]["description"] = json!(42);
+        bad_cases.push(bad_desc);
+
+        let mut bad_strict = v1.clone();
+        bad_strict["tools"][0]["function"]["strict"] = json!("true");
+        bad_cases.push(bad_strict);
+
+        let mut bad_choice = v1.clone();
+        bad_choice["tool_choice"] = json!({"type": "function", "function": {"name": "missing"}});
+        bad_cases.push(bad_choice);
+
+        let mut bad_rf = v1.clone();
+        bad_rf["response_format"] = json!({"type": "json_object"});
+        bad_cases.push(bad_rf);
+
+        let mut bad_lp = v1.clone();
+        bad_lp["top_logprobs"] = json!(5);
+        bad_cases.push(bad_lp);
+
+        for bad in &bad_cases {
+            assert_eq!(
+                same_names_cache.plan(bad).unwrap_err(),
+                tool_plan(bad).unwrap_err()
+            );
+        }
+    }
+
+    #[test]
+    fn validate_tool_history_handles_parallel_out_of_order_and_earlier_turn_ids() {
+        let valid = json!({"messages": [
+            {"content": "start", "role": "user"},
+            {
+                "tool_calls": [
+                    {"function": {"name": "f", "arguments": "{}"}, "type": "function", "id": "c1"},
+                    {"id": "c2", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                    {"id": "c3", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                    {"id": "c4", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                    {"id": "c5", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                    {"id": "c6", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                ],
+                "content": null,
+                "role": "assistant"
+            },
+            {"content": "r6", "tool_call_id": "c6", "role": "tool"},
+            {"content": "r1", "tool_call_id": "c1", "role": "tool"},
+            {"content": "r5", "tool_call_id": "c5", "role": "tool"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c7", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c7", "content": "r7"},
+            {"role": "tool", "tool_call_id": "c2", "content": "late match from earlier turn"}
+        ]});
+        assert!(validate_tool_history(&valid).is_ok());
+
+        let dup_across_turns = json!({"messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ]}
+        ]});
+        let err = validate_tool_history(&dup_across_turns).unwrap_err();
+        assert!(err.message().contains("duplicates"));
+
+        let empty_id = json!({"messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ]}
+        ]});
+        let err = validate_tool_history(&empty_id).unwrap_err();
+        assert!(err.message().contains("must be nonempty"));
+
+        let non_object_call = json!({"messages": [
+            {"role": "assistant", "content": null, "tool_calls": [42]}
+        ]});
+        let err = validate_tool_history(&non_object_call).unwrap_err();
+        assert!(err.message().contains("must be a string"));
+    }
+
+    /// Verbatim pre-optimization `Vec` + linear-ghost-ring LRU for differential
+    /// parity verification against the `O(1)` slot-arena `NativeSchemaLru`.
+    struct LegacyNativeSchemaLru {
+        entries: Vec<Arc<CachedNativeMenu>>,
+        total_bytes: usize,
+        cap: usize,
+        max_total_bytes: usize,
+        ghosts: Vec<u64>,
+        ghost_cap: usize,
+        ghost_cursor: usize,
+        ghost_len: usize,
+    }
+
+    impl LegacyNativeSchemaLru {
+        fn with_limits(cap: usize, max_total_bytes: usize, ghost_cap: usize) -> Self {
+            Self {
+                entries: Vec::new(),
+                total_bytes: 0,
+                cap,
+                max_total_bytes,
+                ghosts: vec![0; ghost_cap],
+                ghost_cap,
+                ghost_cursor: 0,
+                ghost_len: 0,
+            }
+        }
+
+        fn saw_ghost(&self, tag: u64) -> bool {
+            self.ghosts[..self.ghost_len].contains(&tag)
+        }
+
+        fn record_ghost(&mut self, tag: u64) {
+            self.ghosts[self.ghost_cursor] = tag;
+            self.ghost_cursor = (self.ghost_cursor + 1) % self.ghost_cap;
+            if self.ghost_len < self.ghost_cap {
+                self.ghost_len += 1;
+            }
+        }
+
+        fn lookup_and_promote(
+            &mut self,
+            names_hash: u64,
+            schemas: &serde_json::Map<String, Value>,
+        ) -> Option<Arc<CachedNativeMenu>> {
+            let pos = self.entries.iter().position(|e| {
+                e.names_hash == names_hash && same_schema_map(&e.schemas, schemas)
+            })?;
+            let item = Arc::clone(&self.entries[pos]);
+            if pos > 0 {
+                let moved = self.entries.remove(pos);
+                self.entries.insert(0, moved);
+            }
+            Some(item)
+        }
+
+        fn remember(
+            &mut self,
+            names_hash: u64,
+            schemas: &Arc<serde_json::Map<String, Value>>,
+            descriptions: Box<[Option<Arc<str>>]>,
+            charge: usize,
+        ) {
+            if let Some(pos) = self.entries.iter().position(|existing| {
+                existing.names_hash == names_hash && same_schema_map(&existing.schemas, schemas)
+            }) {
+                if pos > 0 {
+                    let item = self.entries.remove(pos);
+                    self.entries.insert(0, item);
+                }
+                return;
+            }
+            let needs_eviction = self.entries.len() >= self.cap
+                || self.total_bytes.saturating_add(charge) > self.max_total_bytes;
+            if needs_eviction {
+                let ghost_tag = names_hash ^ (charge as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                if !self.saw_ghost(ghost_tag) {
+                    self.record_ghost(ghost_tag);
+                    return;
+                }
+                while !self.entries.is_empty()
+                    && (self.entries.len() >= self.cap
+                        || self.total_bytes.saturating_add(charge) > self.max_total_bytes)
+                {
+                    if let Some(evicted) = self.entries.pop() {
+                        self.total_bytes = self.total_bytes.saturating_sub(evicted.charge);
+                    }
+                }
+            }
+            if self.entries.len() < self.cap
+                && self.total_bytes.saturating_add(charge) <= self.max_total_bytes
+            {
+                self.total_bytes += charge;
+                self.entries.insert(
+                    0,
+                    Arc::new(CachedNativeMenu {
+                        names_hash,
+                        schemas: Arc::clone(schemas),
+                        descriptions,
+                        charge,
+                    }),
+                );
+            }
+        }
+    }
+
+    fn collect_lru_forward(lru: &NativeSchemaLru) -> Vec<Arc<CachedNativeMenu>> {
+        let mut out = Vec::with_capacity(lru.len);
+        let mut cur = lru.head;
+        let mut prev = LRU_NONE;
+        while cur != LRU_NONE {
+            let slot = &lru.slots[cur as usize];
+            assert_eq!(slot.lru_prev, prev, "broken lru_prev pointer");
+            out.push(Arc::clone(
+                slot.menu.as_ref().expect("live LRU node must hold menu"),
+            ));
+            prev = cur;
+            cur = slot.lru_next;
+        }
+        assert_eq!(prev, lru.tail, "tail mismatch");
+        assert_eq!(out.len(), lru.len, "len mismatch");
+        out
+    }
+
+    #[test]
+    fn native_schema_lru_matches_verbatim_legacy_oracle_across_2000_ops() {
+        // Explicit GhostRing edge cases including tag=0, tag=u64::MAX, and heavy wraparound.
+        let mut ghost = GhostRing::with_cap(8, 0xdead_beef_cafe_babe);
+        let mut legacy_ring = [0u64; 8];
+        let mut legacy_cur = 0usize;
+        let mut legacy_len = 0usize;
+        let special_tags = [
+            0u64,
+            1,
+            u64::MAX,
+            u64::MAX - 1,
+            0x8000_0000_0000_0000,
+            42,
+            99,
+            100,
+            101,
+            0,
+            u64::MAX,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            0,
+            1,
+        ];
+        for &tag in &special_tags {
+            let l_saw = legacy_ring[..legacy_len].contains(&tag);
+            assert_eq!(ghost.saw(tag), l_saw, "ghost saw mismatch for tag={tag}");
+            if !l_saw {
+                legacy_ring[legacy_cur] = tag;
+                legacy_cur = (legacy_cur + 1) % 8;
+                if legacy_len < 8 {
+                    legacy_len += 1;
+                }
+                ghost.record(tag);
+            }
+            for &probe in &special_tags {
+                assert_eq!(
+                    ghost.saw(probe),
+                    legacy_ring[..legacy_len].contains(&probe),
+                    "post-record ghost saw mismatch probe={probe}"
+                );
+            }
+        }
+
+        // Pre-build 40 distinct menus with controlled charges and intentional hash collisions
+        // (pairs sharing `names_hash` with different parameter schemas).
+        let mut universe: Vec<(u64, Arc<serde_json::Map<String, Value>>, Box<[Option<Arc<str>>]>, usize)> =
+            Vec::new();
+        for i in 0..40usize {
+            let mut map = serde_json::Map::new();
+            map.insert(
+                format!("fn_{}", i / 2),
+                json!({"type": "object", "properties": { format!("p_{i}"): {"type": "integer"} }}),
+            );
+            // Pair adjacent indices on the same `names_hash` to stress bucket chaining.
+            let names_hash = if i < 2 {
+                0u64
+            } else if i < 4 {
+                u64::MAX
+            } else {
+                ((i / 2) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            };
+            let charge = 512 + (i % 7) * 768;
+            let descs: Box<[Option<Arc<str>>]> = vec![Some(Arc::from(format!("desc_{i}")))].into();
+            universe.push((names_hash, Arc::new(map), descs, charge));
+        }
+
+        for &(cap, max_bytes, ghost_cap) in &[
+            (4usize, 6_000usize, 8usize),
+            (16, 1024 * 1024, 64),
+            (12, 10_000, 16),
+        ] {
+            let mut fast = NativeSchemaLru::with_limits(cap, max_bytes, ghost_cap);
+            let mut legacy = LegacyNativeSchemaLru::with_limits(cap, max_bytes, ghost_cap);
+            let mut rng = 0x1234_5678_9abc_def0u64 ^ (cap as u64);
+            let mut next_u64 = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+
+            for step in 0..700usize {
+                let r = next_u64();
+                // Skewed hot/cold mix so hits, ghost misses, evictions, and collisions all fire.
+                let idx = if r % 10 < 6 {
+                    (r as usize) % (cap + 2).min(universe.len())
+                } else {
+                    (r as usize) % universe.len()
+                };
+                let (h, ref schemas, ref descs, charge) = universe[idx];
+                if r % 3 == 0 {
+                    let f_hit = fast.find_slot_matching(h, schemas).map(|slot_idx| {
+                        let slot_gen = fast.slots[slot_idx as usize].generation;
+                        let menu = Arc::clone(fast.slots[slot_idx as usize].menu.as_ref().unwrap());
+                        fast.promote_if_live(slot_idx, slot_gen);
+                        menu
+                    });
+                    let l_hit = legacy.lookup_and_promote(h, schemas);
+                    assert_eq!(f_hit.is_some(), l_hit.is_some(), "step={step} cap={cap}");
+                    if let (Some(fm), Some(lm)) = (f_hit, l_hit) {
+                        assert!(same_schema_map(&fm.schemas, &lm.schemas));
+                    }
+                    // Stale generation promote must be a no-op.
+                    fast.promote_if_live(0, u64::MAX);
+                } else {
+                    fast.remember_locked(h, schemas, descs.clone(), charge);
+                    legacy.remember(h, schemas, descs.clone(), charge);
+                }
+
+                assert_eq!(fast.len, legacy.entries.len(), "len step={step}");
+                assert_eq!(fast.total_bytes, legacy.total_bytes, "bytes step={step}");
+                let f_order = collect_lru_forward(&fast);
+                for (pos, (fm, lm)) in f_order.iter().zip(&legacy.entries).enumerate() {
+                    assert_eq!(fm.names_hash, lm.names_hash, "hash step={step} pos={pos}");
+                    assert_eq!(fm.charge, lm.charge, "charge step={step} pos={pos}");
+                    assert!(
+                        same_schema_map(&fm.schemas, &lm.schemas),
+                        "schema order mismatch step={step} pos={pos}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_schema_cache_c256_scaling_collisions_and_suffix_inline_overflow() {
+        let make_menu = |tag: usize, extra_prop: &str| {
+            json!({
+                "tools": [
+                    function_tool(
+                        &format!("tool_{tag}_a"),
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                extra_prop: {"type": "integer"}
+                            },
+                            "required": ["path"]
+                        }),
+                    ),
+                    function_tool(
+                        &format!("tool_{tag}_b"),
+                        json!({
+                            "type": "object",
+                            "properties": {"query": {"type": "string"}},
+                            "required": ["query"]
+                        }),
+                    ),
+                ]
+            })
+        };
+
+        // 1. All 256 distinct fleet menus remain resident without thrashing.
+        let cache = NativeSchemaCache::default();
+        let menus: Vec<Value> = (0..NATIVE_SCHEMA_CACHE_CAP)
+            .map(|i| make_menu(i, "line"))
+            .collect();
+        let first_arcs: Vec<_> = menus
+            .iter()
+            .map(|req| cache.plan(req).unwrap().unwrap().take_parser_schemas())
+            .collect();
+        for (i, (req, expected_arc)) in menus.iter().zip(&first_arcs).enumerate() {
+            let hit = cache.plan(req).unwrap().unwrap().take_parser_schemas();
+            assert!(
+                Arc::ptr_eq(expected_arc, &hit),
+                "menu {i} must stay resident in C256 NativeSchemaCache"
+            );
+        }
+
+        // 2. One-off burst does not evict any of the 256 resident menus.
+        for one_off in 1_000..1_300 {
+            let req = make_menu(one_off, "once");
+            let _ = cache.plan(&req).unwrap().unwrap();
+        }
+        for (i, (req, expected_arc)) in menus.iter().zip(&first_arcs).enumerate() {
+            let hit = cache.plan(req).unwrap().unwrap().take_parser_schemas();
+            assert!(
+                Arc::ptr_eq(expected_arc, &hit),
+                "one-off burst must not evict resident menu {i}"
+            );
+        }
+
+        // 3. A 257th persistent menu is admitted on its 2nd miss and hits on its 3rd call.
+        let persistent = make_menu(9_999, "persistent");
+        let miss1 = cache
+            .plan(&persistent)
+            .unwrap()
+            .unwrap()
+            .take_parser_schemas();
+        let admitted = cache
+            .plan(&persistent)
+            .unwrap()
+            .unwrap()
+            .take_parser_schemas();
+        let hit = cache
+            .plan(&persistent)
+            .unwrap()
+            .unwrap()
+            .take_parser_schemas();
+        assert!(!Arc::ptr_eq(&miss1, &admitted));
+        assert!(Arc::ptr_eq(&admitted, &hit));
+
+        // 4. 12 menus sharing identical tool names (> INLINE_CANDIDATE_CAP=8) exercise the
+        //    overflow candidate path without aliasing.
+        let collision_cache = NativeSchemaCache::default();
+        let colliding: Vec<Value> = (0..12)
+            .map(|v| make_menu(0, &format!("variant_{v}")))
+            .collect();
+        let coll_arcs: Vec<_> = colliding
+            .iter()
+            .map(|req| {
+                collision_cache
+                    .plan(req)
+                    .unwrap()
+                    .unwrap()
+                    .take_parser_schemas()
+            })
+            .collect();
+        for i in 0..coll_arcs.len() {
+            for j in (i + 1)..coll_arcs.len() {
+                assert!(!Arc::ptr_eq(&coll_arcs[i], &coll_arcs[j]));
+            }
+            let hit = collision_cache
+                .plan(&colliding[i])
+                .unwrap()
+                .unwrap()
+                .take_parser_schemas();
+            assert!(Arc::ptr_eq(&coll_arcs[i], &hit));
+        }
+
+        // 5. Duplicate tool name rejection across inline (<=16) and overflow (>16) tool counts.
+        let mut wide_tools: Vec<Value> = (0..20)
+            .map(|i| function_tool(&format!("fn_{i}"), json!({"type": "object"})))
+            .collect();
+        assert!(tool_plan(&json!({"tools": wide_tools})).unwrap().is_some());
+        wide_tools.push(function_tool("fn_3", json!({"type": "object"})));
+        assert!(
+            tool_plan(&json!({"tools": wide_tools}))
+                .unwrap_err()
+                .message()
+                .contains("duplicates")
+        );
+
+        // 6. validate_tool_history_suffix inline (<=8) and overflow (>8) parity.
+        let prefix_seen: HashSet<Box<str>> = ["p0".into(), "p1".into()].into_iter().collect();
+        for n_calls in [0usize, 1, 8, 9, 14] {
+            let calls: Vec<Value> = (0..n_calls)
+                .map(|i| json!({"id": format!("s{i}"), "type": "function", "function": {"name": "f", "arguments": "{}"}}))
+                .collect();
+            let mut suffix = vec![json!({"role": "assistant", "content": null, "tool_calls": calls})];
+            for i in 0..n_calls {
+                suffix.push(json!({"role": "tool", "tool_call_id": format!("s{i}"), "content": "ok"}));
+            }
+            suffix.push(json!({"role": "tool", "tool_call_id": "p1", "content": "ok"}));
+            let new_ids = validate_tool_history_suffix(&prefix_seen, 4, &suffix).unwrap();
+            assert_eq!(new_ids.len(), n_calls);
+        }
+        // Duplicate in overflow suffix (>8 calls) is rejected.
+        let mut dup_calls: Vec<Value> = (0..10)
+            .map(|i| json!({"id": format!("s{i}"), "type": "function", "function": {"name": "f", "arguments": "{}"}}))
+            .collect();
+        dup_calls.push(json!({"id": "s2", "type": "function", "function": {"name": "f", "arguments": "{}"}}));
+        let dup_suffix = vec![json!({"role": "assistant", "content": null, "tool_calls": dup_calls})];
+        assert!(
+            validate_tool_history_suffix(&prefix_seen, 4, &dup_suffix)
+                .unwrap_err()
+                .message()
+                .contains("duplicates")
+        );
+        // Unmatched tool response in inline suffix is rejected.
+        let bad_tool_suffix = vec![json!({"role": "tool", "tool_call_id": "missing", "content": "x"})];
+        assert!(
+            validate_tool_history_suffix(&prefix_seen, 4, &bad_tool_suffix)
+                .unwrap_err()
+                .message()
+                .contains("does not match")
+        );
+    }
+
+    #[test]
+    #[ignore = "A/B microbenchmark: run with --release -- --ignored --nocapture --test-threads=1"]
+    fn bench_native_schema_cache_hot_paths() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let make_8tool_menu = |tenant: usize| {
+            let tools: Vec<Value> = (0..8)
+                .map(|t| {
+                    function_tool(
+                        &format!("tenant_{tenant}_tool_{t}"),
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                "offset": {"type": "integer"},
+                                "limit": {"type": "integer"},
+                                "recursive": {"type": "boolean"}
+                            },
+                            "required": ["path"]
+                        }),
+                    )
+                })
+                .collect();
+            json!({"tools": tools})
+        };
+
+        let mut checksum = 0usize;
+        for &(label, n_menus, rounds) in &[
+            ("menu16", 16usize, 800usize),
+            ("menu64", 64usize, 200usize),
+            ("menu256", 256usize, 50usize),
+        ] {
+            let cache = NativeSchemaCache::default();
+            let menus: Vec<Value> = (0..n_menus).map(make_8tool_menu).collect();
+            // Warm pass.
+            for m in &menus {
+                let p = cache.plan(m).unwrap().unwrap();
+                checksum = checksum.wrapping_add(p.tools.len());
+            }
+            let total_reqs = n_menus * rounds;
+            let t0 = Instant::now();
+            for _ in 0..rounds {
+                for m in &menus {
+                    let p = cache.plan(black_box(m)).unwrap().unwrap();
+                    checksum = checksum.wrapping_add(p.tools.len());
+                }
+            }
+            let us_per_req = t0.elapsed().as_secs_f64() * 1e6 / total_reqs as f64;
+            print!("{label}={us_per_req:.3}us ");
+        }
+
+        // Single-turn continuation suffix validation (2 tool calls).
+        let prefix_seen: HashSet<Box<str>> = (0..32).map(|i| format!("call_{i}").into()).collect();
+        let suffix = vec![
+            json!({"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_new_0", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                {"id": "call_new_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ]}),
+            json!({"role": "tool", "tool_call_id": "call_new_0", "content": "ok"}),
+            json!({"role": "tool", "tool_call_id": "call_new_1", "content": "ok"}),
+        ];
+        let t1 = Instant::now();
+        for _ in 0..50_000 {
+            let ids = validate_tool_history_suffix(black_box(&prefix_seen), 64, black_box(&suffix))
+                .unwrap();
+            checksum = checksum.wrapping_add(ids.len());
+        }
+        let suffix_us = t1.elapsed().as_secs_f64() * 1e6 / 50_000.0;
+        println!("suffix2={suffix_us:.3}us chk={checksum}");
     }

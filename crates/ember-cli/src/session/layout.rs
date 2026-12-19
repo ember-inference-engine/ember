@@ -1,6 +1,11 @@
 //! KV plane, state-pool and cache layout arithmetic.
 use super::*;
-/// Apply every signed `Function.attributes` pair through `apply`.
+/// CUDA driver attribute id for `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`.
+pub(crate) const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: u32 = 8;
+
+/// Apply every signed `Function.attributes` pair through `apply_row`, also
+/// passing each catalog row's index so callers can seed [`KernelMetaCache`]
+/// directly during the boot attribute walk.
 ///
 /// The official loader walks each function's pairs once, after the cubin load
 /// and before any graph (`helios/src/runtime_package/mod.rs:744-749`). Keeping
@@ -10,6 +15,29 @@ use super::*;
 /// The callback receives a whole row so the caller can resolve its function
 /// once and apply every pair to that handle: the previous per-pair callback
 /// re-resolved the function for each attribute.
+pub(crate) fn apply_catalog_attributes_indexed<'a, F>(
+    catalog: &'a [ember_core::CatalogRow],
+    mut apply_row: F,
+) -> Result<usize>
+where
+    F: FnMut(
+        usize,
+        &'a ember_core::CatalogRow,
+        &'a [ember_core::manifest::Attribute],
+    ) -> Result<usize>,
+{
+    let mut applied = 0usize;
+    for (cat_idx, row) in catalog.iter().enumerate() {
+        if row.attrs.is_empty() {
+            continue;
+        }
+        applied += apply_row(cat_idx, row, &row.attrs)?;
+    }
+    Ok(applied)
+}
+
+/// Apply every signed `Function.attributes` pair through `apply_row`.
+#[cfg(test)]
 pub(crate) fn apply_catalog_attributes<F>(
     catalog: &[ember_core::CatalogRow],
     mut apply_row: F,
@@ -17,14 +45,7 @@ pub(crate) fn apply_catalog_attributes<F>(
 where
     F: FnMut(&ember_core::CatalogRow, &[ember_core::manifest::Attribute]) -> Result<usize>,
 {
-    let mut applied = 0usize;
-    for row in catalog {
-        if row.attrs.is_empty() {
-            continue;
-        }
-        applied += apply_row(row, &row.attrs)?;
-    }
-    Ok(applied)
+    apply_catalog_attributes_indexed(catalog, |_cat_idx, row, attrs| apply_row(row, attrs))
 }
 
 /// Compare a signed catalog row's parameter widths with the loaded cubin.
@@ -34,17 +55,15 @@ where
 /// probe at index `len` to prove the cubin declares no more
 /// (`helios/src/runtime_package/mod.rs:717-741`). A mismatch becomes a typed
 /// refusal here instead of an illegal access on the first launch.
-pub(crate) fn check_kernel_abi<F>(
+pub(crate) fn check_kernel_abi(
     signed: &[u32],
+    widths: &[usize],
     module: &str,
     function: &str,
-    mut param_info: F,
-) -> Result<()>
-where
-    F: FnMut(usize) -> Result<Option<(usize, usize)>>,
-{
+    has_extra: impl FnOnce(usize) -> Result<bool>,
+) -> Result<()> {
     for (index, expected) in signed.iter().enumerate() {
-        let Some((_, size)) = param_info(index)? else {
+        let Some(&size) = widths.get(index) else {
             return Err(ember_core::Error::Unsupported {
                 feature: "kernel-abi",
                 detail: format!(
@@ -67,7 +86,7 @@ where
             .into());
         }
     }
-    if param_info(signed.len())?.is_some() {
+    if widths.len() > signed.len() || has_extra(signed.len())? {
         return Err(ember_core::Error::Unsupported {
             feature: "kernel-abi",
             detail: format!(
@@ -91,7 +110,7 @@ where
 ///
 /// The cache is not in the package: the runtime maps the planes the publisher
 /// maps and then writes the patch records it left behind, so the kernels find
-/// their cache.
+/// their cache. Shared by `infer` and `serve`.
 /// Whether a package's cache planes sit on the publisher's gb202 layout.
 ///
 /// The reference package names its planes starting at `cache::FIRST_BLOCK` with
@@ -108,6 +127,40 @@ pub(crate) fn plan_is_reference_layout(plan: &ember_core::LoadPlan) -> bool {
         .is_some_and(|first| first == ember_core::cache::FIRST_BLOCK)
 }
 
+/// Return the number of contiguous bytes from `va` to the end of the current
+/// `cuMemMap` backing segment on a KV plane mapped at `plane_va`.
+///
+/// A single-segment pure-VRAM or pinned-index plane carries
+/// `vmm_vram_bytes == 0 && vmm_host_chunk_bytes == 0` and returns `u64::MAX`
+/// (zero splitting). A two-tier VMM plane carries its exact `BackingTier::Vram`
+/// segment length (`vmm_vram_bytes`) followed by `vmm_host_chunk_bytes`-sized
+/// `BackingTier::HostNuma` segments (`MAX_HOST_NUMA_SEGMENT_BYTES` aligned down
+/// to VMM granularity). Splitting CUDA DMA (`cuMemcpyDtoDAsync`,
+/// `cuMemsetD8Async`, `cuMemcpyDtoHAsync`, `cuMemcpyHtoDAsync`) at this return
+/// value guarantees no single transfer ever straddles two distinct `cuMemMap`
+/// allocation handles (`CUDA_ERROR_INVALID_VALUE`).
+#[inline]
+#[must_use]
+pub(crate) const fn vmm_segment_remaining_bytes(
+    plane_va: u64,
+    vmm_vram_bytes: u64,
+    vmm_host_chunk_bytes: u64,
+    va: u64,
+) -> u64 {
+    if vmm_vram_bytes == 0 && vmm_host_chunk_bytes == 0 {
+        return u64::MAX;
+    }
+    let off = va.saturating_sub(plane_va);
+    if off < vmm_vram_bytes {
+        vmm_vram_bytes - off
+    } else if vmm_host_chunk_bytes > 0 {
+        let host_off = off - vmm_vram_bytes;
+        vmm_host_chunk_bytes - (host_off % vmm_host_chunk_bytes)
+    } else {
+        u64::MAX
+    }
+}
+
 /// One mapped KV plane: where page 0 begins, one page's bytes, and how many
 /// page ids it backs.
 ///
@@ -115,11 +168,42 @@ pub(crate) fn plan_is_reference_layout(plan: &ember_core::LoadPlan) -> bool {
 /// narrowest plane's page count and the last plane's width, which is enough to
 /// bound a request but not enough to clear a page id: the planes do not have to
 /// share a page width, and each plane maps at its own VA.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct KvPlane {
     pub va: u64,
     pub page_bytes: u64,
     pub pages: u64,
+    /// Leading `BackingTier::Vram` `cuMemMap` segment size in bytes (`0` on
+    /// single-segment pure-VRAM or pinned-index planes).
+    pub vmm_vram_bytes: u64,
+    /// Per-segment `BackingTier::HostNuma` `cuMemMap` chunk size in bytes (`0`
+    /// when the plane has no Host-NUMA spillover segments).
+    pub vmm_host_chunk_bytes: u64,
+}
+
+impl KvPlane {
+    /// Construct a single-segment pure-VRAM KV plane (`vmm_vram_bytes = 0`,
+    /// `vmm_host_chunk_bytes = 0`).
+    #[inline]
+    #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const fn single_segment(va: u64, page_bytes: u64, pages: u64) -> Self {
+        Self {
+            va,
+            page_bytes,
+            pages,
+            vmm_vram_bytes: 0,
+            vmm_host_chunk_bytes: 0,
+        }
+    }
+
+    /// Bytes remaining from `va` until the next `cuMemMap` segment boundary on
+    /// this plane (`u64::MAX` for single-segment planes).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn segment_remaining_bytes(&self, va: u64) -> u64 {
+        vmm_segment_remaining_bytes(self.va, self.vmm_vram_bytes, self.vmm_host_chunk_bytes, va)
+    }
 }
 
 /// What `map_declared_planes` did.
@@ -131,6 +215,12 @@ pub(crate) struct Declared {
     pub covered: usize,
     /// The fewest KV pages any mapped plane can address.
     pub pages: u64,
+    /// Leading KV pages (`0..vram_pages`) backed 100% by device VRAM across
+    /// every mapped plane. Equals `pages` on single-tier pure-VRAM boots.
+    pub vram_pages: u64,
+    /// Trailing spillover KV pages (`vram_pages..pages`) backed by Host-NUMA
+    /// CUDA VMM (`0` on single-tier pure-VRAM boots).
+    pub host_vmm_pages: u64,
     /// The scheduler page width of the *last* mapped KV plane. Informational:
     /// `pages` is the narrowest plane's count, so the two need not come from the
     /// same plane.
@@ -148,6 +238,10 @@ pub(crate) struct Declared {
     /// Every mapped KV plane, in the order the layout visited them. The state
     /// pool (`continuations`) is not a page plane and is absent.
     pub kv_planes: Vec<KvPlane>,
+    /// Per-plane two-tier VMM metadata (`va`, `page_bytes`, `total_pages`,
+    /// `pinned_in_vram`) populated when `host_vmm_pages > 0`; empty on
+    /// single-tier pure-VRAM boots.
+    pub vmm_planes: Vec<super::vmm_tier::VmmPlaneDescriptor>,
 }
 
 /// The pages one request may name on this boot: what every mapped KV plane backs.
@@ -174,6 +268,24 @@ impl Declared {
         })
     }
 
+    /// Total bytes one logical KV page occupies across every mapped plane.
+    ///
+    /// Mixed-width layouts (such as DeepSeek-V4.1-Flash's 8 NVFP4/MXFP4 planes
+    /// summing to 113,920 B or 4-tensor `nvfp4_4o6k` data + scale planes) do
+    /// not share a single plane stride; summing `kv_planes` avoids reporting
+    /// only the last narrow scale/index plane's width.
+    pub(crate) fn total_page_bytes(&self) -> u64 {
+        let sum = self
+            .kv_planes
+            .iter()
+            .fold(0u64, |acc, plane| acc.saturating_add(plane.page_bytes));
+        if sum > 0 {
+            sum
+        } else {
+            self.page_bytes
+        }
+    }
+
     /// Clamp every plane's page count to the request-visible bound.
     ///
     /// The shared layout maps fewer pages than a plane's declared size (it lends
@@ -188,6 +300,14 @@ impl Declared {
 
 /// Whether the explicit-budget region mapper still has work to do this boot.
 ///
+/// `map_declared_planes` is the one mapper for a package that names its cache
+/// planes: it splits the budget across them, maps each plane once and writes
+/// `memory_capacity` for the pages it mapped. A region mapper afterwards maps the
+/// same VAs a second time, which `cuMemMap` refuses with `CUDA_ERROR_INVALID_VALUE`
+/// (docs/36) - and its page arithmetic is different, so even a successful map would
+/// advertise a page count the mapping does not have. So the region mapper runs only
+/// on a boot where the declared-plane mapper did not: a VMM trace, or the reference
+/// (gb202) layout.
 pub(crate) fn explicit_region_mapper_runs(declared: Option<&Declared>) -> bool {
     declared.is_none()
 }
@@ -195,10 +315,137 @@ pub(crate) fn explicit_region_mapper_runs(declared: Option<&Declared>) -> bool {
 /// The smallest per-plane unit: the fallback page width and the floor a budget
 /// split can produce.
 pub(crate) const MIN_PLANE_BYTES: u64 = 65_536;
-/// Free memory kept for the allocator when no cache budget was given. The boot
-/// decode ladder holds the same margin before it instantiates anything, because
-/// a CUDA graph executable is device-resident too (`decode_ladder`).
+/// Legacy per-plane fallback ceiling used only when neither an explicit
+/// `--cache-gib` budget nor a live `cuMemGetInfo()` free-VRAM reading is
+/// available to bound runtime-sized KV planes.
+pub(crate) const FALLBACK_PLANE_CAP: u64 = 2 << 30;
+/// Free memory kept for the allocator when no cache budget was given and boot
+/// graphs have not yet been instantiated. The boot decode ladder holds the same
+/// margin before it instantiates anything, because a CUDA graph executable is
+/// device-resident too (`decode_ladder`).
 pub(crate) const PLANE_FREE_MARGIN: u64 = 2 << 30;
+
+/// Per-plane ceiling passed into [`capped_plane_bytes_with_state_and_margin`].
+///
+/// Multi-plane packages (e.g. 8-plane DSV41 or 32-plane Qwen-27B) reached
+/// `N * 2 GiB > free`, so the free-memory clamp filled available VRAM even with
+/// a `2 GiB` per-plane cap. Single-plane coalesced MLA exports (such as the
+/// 1214 DP4-EP4 package with one `113,920 B/page` plane) only reached
+/// `1 * 2 GiB = 2.00 GiB` (`18,850` pages), stranding ~9 GiB/GPU of free VRAM
+/// and clamping explicit `--cache-gib > 2` back down to `2 GiB`.
+///
+/// Whenever either an explicit `budget > 0` or a live `free` VRAM reading is
+/// present, return `u64::MAX` so KV planes are bounded by the package's
+/// scheduler capacity / `page_tables` reach and by `budget` or
+/// `free - free_margin`. Keep [`FALLBACK_PLANE_CAP`] (`2 GiB`) only when both
+/// `budget == 0` and `free.is_none()`.
+#[inline]
+pub(crate) fn default_plane_cap_bytes(budget: u64, free: Option<u64>) -> u64 {
+    if budget > 0 || free.is_some() {
+        u64::MAX
+    } else {
+        FALLBACK_PLANE_CAP
+    }
+}
+/// Free memory kept for runtime driver bookkeeping, `SnapshotOverflow`, staging
+/// arenas, streams, events, and profiling once every reachable boot graph has
+/// already been instantiated and uploaded before cache mapping.
+///
+/// Matches upstream `helios` (`helios/src/runtime_core/memory.rs`,
+/// `HEADROOM_BYTES = 64 MiB`) after uploading all graphs, plus one VMM mapping
+/// granule per mapped plane in [`cache_free_margin_for_boot`] (`+4 MiB` on
+/// coalesced 1-plane DSV41). Reclaims 32 MiB/GPU (~295 KV pages/GPU) beyond the
+/// earlier 96 MiB hold while keeping post-graph runtime headroom intact.
+pub(crate) const POST_GRAPH_FREE_MARGIN: u64 = 64 << 20;
+
+/// Free-memory headroom the plane mapper holds back from `cuMemGetInfo()`.
+///
+/// When every reachable boot graph is already resident on the device
+/// (`all_boot_graphs_seeded == true`), `cuMemGetInfo()` already reflects the
+/// exact driver cost of every graph executable. Keeping
+/// [`POST_GRAPH_FREE_MARGIN`] plus one VMM mapping granule per KV plane (and
+/// one for `continuations` when a state pool is present, absorbing
+/// `cuMemCreate` upward granularity rounding across all mapped planes)
+/// guarantees at least [`POST_GRAPH_FREE_MARGIN`] remains free after mapping.
+///
+/// Fail-closed: whenever any boot graph remained lazy (or graph seeding runs
+/// after cache mapping on a legacy/reference/VMM boot), retain the full
+/// [`PLANE_FREE_MARGIN`].
+pub(crate) fn cache_free_margin_for_boot(
+    plan: &ember_core::LoadPlan,
+    all_boot_graphs_seeded: bool,
+    alignment: u64,
+) -> u64 {
+    if !all_boot_graphs_seeded {
+        return PLANE_FREE_MARGIN;
+    }
+    let mapped_planes = kv_plane_count(plan).saturating_add(u64::from(state_pool_bytes(plan) > 0));
+    let plane_rounding = mapped_planes.saturating_mul(alignment.max(1));
+    POST_GRAPH_FREE_MARGIN
+        .saturating_add(plane_rounding)
+        .min(PLANE_FREE_MARGIN)
+}
+
+/// Minimum free VRAM pre-cache graph instantiation must leave behind so the
+/// subsequent `map_declared_planes` pass still has room for post-graph
+/// headroom, the state/snapshot pools, and at least the minimum KV cache
+/// (`budget` when `--cache-gib` is set, or [`MIN_PLANE_BYTES`] per plane when
+/// auto-clamping).
+pub(crate) fn pre_cache_seed_margin(
+    plan: &ember_core::LoadPlan,
+    budget: u64,
+    state_rows: Option<StateRows>,
+    alignment: u64,
+) -> Result<u64> {
+    let alignment = alignment.max(1);
+    let geometry = state_rows
+        .map(|rows| state_pool_geometry(plan, rows.execution))
+        .transpose()?;
+    let dedicated = super::dedicated_continuation_sizing(plan, state_rows, geometry, alignment)?;
+    let fixed_state_bytes = if let Some((_, bytes)) = dedicated {
+        bytes
+    } else {
+        state_rows
+            .zip(geometry)
+            .filter(|(rows, _)| rows.aliased)
+            .map(|(rows, (_, stride))| {
+                rows.execution
+                    .saturating_mul(stride)
+                    .div_ceil(alignment)
+                    .saturating_mul(alignment)
+            })
+            .unwrap_or_else(|| state_pool_bytes(plan))
+    };
+    let reserve = reserved_pool_bytes_with_state(plan, fixed_state_bytes);
+    let min_kv = if budget > 0 {
+        budget
+    } else {
+        kv_plane_count(plan).saturating_mul(MIN_PLANE_BYTES)
+    };
+    let headroom = cache_free_margin_for_boot(plan, true, alignment);
+    Ok(headroom.saturating_add(reserve).saturating_add(min_kv))
+}
+
+/// Optional multi-rank prefix (`"rank R/D: "`) for `Cache.` boot lines so
+/// concurrent rank boot threads cannot scramble rank attribution in shared
+/// logs while single-rank output stays unchanged.
+pub(crate) fn format_rank_prefix(rank_tag: Option<(usize, usize)>) -> String {
+    match rank_tag {
+        Some((rank_one_based, degree)) => format!("rank {rank_one_based}/{degree}: "),
+        None => String::new(),
+    }
+}
+
+/// Optional multi-rank trailing suffix (`" (rank R/D)"`) for boot lines whose
+/// leading tokens are parsed by external tooling (`KV pool. <N> pages ...`,
+/// `Cache.  page_tokens <N>`), preserving existing regexes while still
+/// attributing every line on multi-rank boots.
+pub(crate) fn format_rank_suffix(rank_tag: Option<(usize, usize)>) -> String {
+    match rank_tag {
+        Some((rank_one_based, degree)) => format!(" (rank {rank_one_based}/{degree})"),
+        None => String::new(),
+    }
+}
 
 pub(crate) fn buffer_capacity(plan: &ember_core::LoadPlan, name: &str) -> u64 {
     plan.buffers
@@ -216,6 +463,27 @@ pub(crate) fn state_pool_bytes(plan: &ember_core::LoadPlan) -> u64 {
     buffer_capacity(plan, "state_pool").max(plan.state_pool_bytes)
 }
 
+/// Whole addressable rows and byte stride for a contract state pool. A flat
+/// byte buffer has no row axis; its length is not a count of state rows.
+pub(super) fn state_pool_geometry(
+    plan: &ember_core::LoadPlan,
+    required: u64,
+) -> Result<(u64, u64)> {
+    let pool = plan
+        .buffers
+        .iter()
+        .find(|b| b.name == "state_pool")
+        .filter(|b| b.shape.len() == 2 && b.shape[1] > 0)
+        .ok_or_else(|| anyhow::anyhow!("snapshot rows need a two-dimensional state_pool"))?;
+    let stride = pool.shape[1];
+    let rows = pool.shape[0].min(pool.capacity / stride);
+    anyhow::ensure!(
+        rows >= required,
+        "the state pool has {rows} row(s) but the execution block needs {required}"
+    );
+    Ok((rows, stride))
+}
+
 /// Virtual state range that must be backed for null, live, and per-lane scratch
 /// rows on a non-shared contract boot. Declared shape alone is not sufficient;
 /// the caller also checks the actual mapped range and effective memory capacity.
@@ -224,24 +492,10 @@ pub(crate) fn scratch_state_requirement(
     batch_cap: usize,
     execution_block: Option<u64>,
 ) -> Result<(u64, u64, u64)> {
-    let pool = plan
-        .buffers
-        .iter()
-        .find(|b| b.name == "state_pool")
-        .filter(|b| b.shape.len() == 2 && b.shape[1] > 0)
-        .ok_or_else(|| anyhow::anyhow!("scratch snapshots need a two-dimensional state_pool"))?;
     let per_request = execution_block.unwrap_or(2);
     let rows = 1u64.saturating_add(per_request.saturating_mul(batch_cap.max(1) as u64));
-    if pool.shape[0] < rows {
-        anyhow::bail!(
-            "scratch snapshots need state rows through {}, but state_pool has {} rows",
-            rows - 1,
-            pool.shape[0]
-        );
-    }
-    let bytes = rows
-        .checked_mul(pool.shape[1])
-        .ok_or_else(|| anyhow::anyhow!("scratch state range overflows"))?;
+    let (_, stride) = state_pool_geometry(plan, rows)?;
+    let bytes = rows * stride; // Bounded by the checked pool capacity.
     let va = plan
         .allocations
         .iter()
@@ -254,10 +508,10 @@ pub(crate) fn scratch_state_requirement(
 /// The scheduler buffer a KV plane is linked to.
 ///
 /// A package links a plane to its scheduler entry two ways: the buffer's
-/// `arena_selector` (the packaged shape: `kv-3-key` -> `cache.3.main_k_cache`,
+/// `arena_selector` (the flarepack shape: `kv-3-key` -> `cache.3.main_k_cache`,
 /// 69 MB each) or the buffer name `cache.<alloc>` (the ignition shape:
 /// `layer3.key` -> `cache.layer3.key`). The selector is the authoritative one;
-/// guessing `cache.<alloc>` alone silently sized every packaged plane at the
+/// guessing `cache.<alloc>` alone silently sized every flarepack plane at the
 /// allocation's `declared` 2 MiB - 32 pages instead of 1,056 - so the cache
 /// looked fine and every long prompt would have run out of pages.
 #[derive(Default, Clone, Copy)]
@@ -392,6 +646,51 @@ impl<'a> PlaneLookup<'a> {
         plane_page_width(self.plane(alloc_name))
     }
 
+    /// The bytes a runtime-sized allocation can ever map: its declared second
+    /// length word or the linked scheduler capacity, whichever is larger.
+    fn plane_extent(&self, a: &ember_core::plan::Allocation) -> u64 {
+        let capacity = if a.name == "continuations" {
+            self.state_pool_bytes
+        } else {
+            self.plane(&a.name).map_or(0, |p| p.capacity)
+        };
+        a.declared.max(capacity)
+    }
+
+    /// Whether a runtime-sized allocation is shadowed by a preloaded one.
+    ///
+    /// `declared_plane_layout` cannot map a plane whose range intersects an
+    /// allocation that already occupies those bytes. The budget split and the
+    /// logical page cap must use the same answer, at the allocation's **whole
+    /// declared/capacity extent**: a plane that maps no bytes must not take a
+    /// share of the KV budget, and a plane whose mapped extent grows with the
+    /// cap must not become mappable in the cap arithmetic while the layout
+    /// still refuses it. Using the full extent is the conservative direction:
+    /// it can only leave a plane unmapped, never map bytes the package did not
+    /// declare.
+    fn shadowed(&self, plan: &ember_core::LoadPlan, a: &ember_core::plan::Allocation) -> bool {
+        if a.size != 0 || a.va == 0 {
+            return false;
+        }
+        let end = a.va.saturating_add(self.plane_extent(a));
+        plan.allocations
+            .iter()
+            .any(|o| o.size > 0 && a.va < o.va.saturating_add(o.size) && o.va < end)
+    }
+
+    /// Whether an allocation is a KV plane the layout can actually map.
+    fn mappable_plane(
+        &self,
+        plan: &ember_core::LoadPlan,
+        a: &ember_core::plan::Allocation,
+    ) -> bool {
+        a.size == 0
+            && a.va != 0
+            && a.name != "continuations"
+            && self.plane_extent(a) > 0
+            && !self.shadowed(plan, a)
+    }
+
     #[inline]
     fn kv_plane_bytes(&self, a: &ember_core::plan::Allocation, reach: u64, cap: u64) -> u64 {
         let Some(plane) = self.plane(&a.name) else {
@@ -413,7 +712,7 @@ impl<'a> PlaneLookup<'a> {
         let mut planes = 0u64;
         let mut min_declared = u64::MAX;
         for a in &plan.allocations {
-            if a.size != 0 || a.va == 0 || a.name == "continuations" {
+            if !self.mappable_plane(plan, a) {
                 continue;
             }
             let plane = self.plane(&a.name);
@@ -494,7 +793,7 @@ pub(crate) fn scheduler_plane_bytes(
 /// page count, while `capacity` is bytes. Therefore `capacity / shape[0]` is
 /// the page width, and it is the wire contract for both real shapes:
 ///
-/// - packaged BF16 `[8208, 128, 2, 256]`, capacity 1,075,838,976 ->
+/// - flarepack BF16 `[8208, 128, 2, 256]`, capacity 1,075,838,976 ->
 ///   `1,075,838,976 / 8,208 = 131,072` (the last axis, 256, is a head_dim);
 /// - flattened ignition `[24335, 131072]`, capacity `24335 * 131072` ->
 ///   131,072.
@@ -530,7 +829,7 @@ pub(crate) fn scheduler_page_width(
 /// `BufferBinding::capacity` is bytes, never a page count: `plan.rs` says so and
 /// `write_page_table` stages `capacity / 4` int32 entries. The scheduler shape is
 /// `[rows, entries-per-row]`, so its last axis is the request reach. The reference
-/// and packaged tables are int32 `[16, 4096]` (262,144 B), and the dense ignition
+/// and flarepack tables are int32 `[16, 4096]` (262,144 B), and the dense ignition
 /// table is 2,048 entries; treating the byte capacity as a count overstated the
 /// reach 4x (262,144 instead of 65,536 int32 entries).
 ///
@@ -565,7 +864,6 @@ pub(crate) fn page_table_reach(plan: &ember_core::LoadPlan) -> u64 {
 /// on a boot's mapped pages, because a page id past it could not be staged into
 /// any row. `write_page_table_row` derives the row count from the same
 /// `capacity / (R * 4)` arithmetic, so a mapped page is always addressable.
-#[cfg(test)]
 pub(crate) fn page_table_total_entries(plan: &ember_core::LoadPlan) -> u64 {
     let Some(table) = plan.buffers.iter().find(|b| b.name == "page_tables") else {
         return 1;
@@ -575,6 +873,27 @@ pub(crate) fn page_table_total_entries(plan: &ember_core::LoadPlan) -> u64 {
         (table.capacity / width).max(1)
     } else {
         page_table_reach(plan)
+    }
+}
+
+/// Physical page-id reach addressable by `page_tables` for Two-Tier Host-NUMA
+/// VMM KV planes.
+///
+/// For `int32` page tables (`width == 4`), any physical page ID in `0..=i32::MAX`
+/// is representable in a table slot; `plan_two_tier_vmm_extension` still clips
+/// strictly to each KV plane's reserved `declared` VA extent. Unlike pure-VRAM
+/// mapping (where `C * R` active entries is already larger than GPU VRAM), a
+/// two-tier Host-NUMA KV cache holds idle cached prefix pages beyond the
+/// simultaneously active `C * R` entries. Non-`int32` tables fail closed to
+/// [`page_table_total_entries`].
+pub(crate) fn vmm_physical_page_reach(plan: &ember_core::LoadPlan) -> u64 {
+    let Some(table) = plan.buffers.iter().find(|b| b.name == "page_tables") else {
+        return 1;
+    };
+    if ember_core::plan::dtype_width(&table.dtype) == 4 {
+        i32::MAX as u64 + 1
+    } else {
+        page_table_total_entries(plan)
     }
 }
 
@@ -592,7 +911,7 @@ pub(crate) fn kv_plane_bytes(
         a.declared.min(cap)
     } else {
         // The reach bound and the advertised page count must use the scheduler
-        // page width, not `a.declared`: a selector-linked packaged plane declares
+        // page width, not `a.declared`: a selector-linked flarepack plane declares
         // 2 MiB while its page is 65,536 B. `reach` and `page_bytes` are both
         // package-controlled words, so their product saturates: a malformed shape with
         // a huge last axis would otherwise wrap in a release build and map *less* than
@@ -604,11 +923,73 @@ pub(crate) fn kv_plane_bytes(
 
 /// How many KV planes the package declares. The state pool is not one.
 pub(crate) fn kv_plane_count(plan: &ember_core::LoadPlan) -> u64 {
+    let lookup = PlaneLookup::new(plan);
     plan.allocations
         .iter()
-        .filter(|a| a.size == 0 && a.va != 0 && a.name != "continuations")
+        .filter(|a| lookup.mappable_plane(plan, a))
         .count()
         .max(1) as u64
+}
+
+/// The declared KV-plane geometry a package signs, before the free-memory
+/// clamp. This is what a builder's pack gate compares: the count, the per-page
+/// byte cost (sum of the plane widths), the largest page count every mapped
+/// plane can address, and the continuation row geometry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KvPlaneLedger {
+    pub count: usize,
+    pub page_bytes: u64,
+    pub declared_pages: u64,
+    pub state_rows: u64,
+    pub state_row_bytes: u64,
+    /// Declared plane names whose whole extent is covered by a preloaded
+    /// allocation. They map no bytes and are not part of `count`.
+    pub shadowed: Vec<String>,
+}
+
+pub(crate) fn kv_plane_ledger(plan: &ember_core::LoadPlan) -> KvPlaneLedger {
+    let lookup = PlaneLookup::new(plan);
+    let mut count = 0usize;
+    let mut page_bytes = 0u64;
+    let mut declared_pages = u64::MAX;
+    let mut shadowed = Vec::new();
+    for a in &plan.allocations {
+        if a.size != 0 || a.va == 0 || a.name == "continuations" {
+            continue;
+        }
+        if lookup.shadowed(plan, a) {
+            shadowed.push(a.name.clone());
+            continue;
+        }
+        if lookup.plane_extent(a) == 0 {
+            continue;
+        }
+        let width = lookup.page_width(&a.name).max(1);
+        count += 1;
+        page_bytes = page_bytes.saturating_add(width);
+        let pages = match lookup.plane(&a.name) {
+            Some(plane) if plane.capacity > 0 => plane.capacity / width,
+            _ => a.declared / width,
+        };
+        declared_pages = declared_pages.min(pages);
+    }
+    if count == 0 {
+        declared_pages = 0;
+    }
+    let (state_rows, state_row_bytes) = plan
+        .buffers
+        .iter()
+        .find(|b| b.name == "state_pool")
+        .and_then(|b| b.shape.first().copied().zip(b.shape.get(1).copied()))
+        .unwrap_or((0, 0));
+    KvPlaneLedger {
+        count,
+        page_bytes,
+        declared_pages,
+        state_rows,
+        state_row_bytes,
+        shadowed,
+    }
 }
 
 /// Page widths of the KV planes, in plan order.
@@ -671,6 +1052,8 @@ pub(crate) fn natural_plane_bytes_with_state(
         .map(|a| {
             if a.name == "continuations" {
                 state_bytes
+            } else if lookup.shadowed(plan, a) {
+                0
             } else {
                 let width = lookup.page_width(&a.name);
                 lookup.allocation_bytes_with_page_cap(a, entries, page_cap, width)
@@ -681,9 +1064,46 @@ pub(crate) fn natural_plane_bytes_with_state(
 
 /// Bytes the state and snapshot pools reserve out of a *free-memory* clamp before
 /// the KV planes split the rest. They are not charged to an explicit budget.
+///
+/// `map_cache_and_patch` only maps a separate snapshot pool when
+/// `snapshot_pool_decision` returns `SnapshotPool::Map`. When `plan.allocations`
+/// already covers the snapshot base (via a preloaded allocation,
+/// `plan.state_pool_bytes > 0` on `continuations`, or a runtime-mapped
+/// `continuations` allocation backed by `state_bytes > 0`), no second snapshot
+/// pool is mapped and charging one would subtract the state pool twice against
+/// the KV planes.
 pub(crate) fn reserved_pool_bytes_with_state(plan: &ember_core::LoadPlan, state_bytes: u64) -> u64 {
-    let snapshot = ember_core::cache::SNAPSHOT_BYTES.max(plan.state_pool_bytes);
-    state_bytes.saturating_add(snapshot)
+    let base = plan
+        .allocations
+        .iter()
+        .find(|a| a.name == "continuations")
+        .map(|a| a.va)
+        .filter(|va| *va != 0)
+        .unwrap_or(ember_core::cache::SNAPSHOT_BASE);
+    let snapshot_covered = plan.allocations.iter().any(|a| {
+        if a.name == "continuations" && a.size == 0 && a.va != 0 && state_bytes > 0 {
+            let end = a.va.saturating_add(state_bytes);
+            let overlapped = plan
+                .allocations
+                .iter()
+                .any(|o| o.size > 0 && a.va < o.va.saturating_add(o.size) && o.va < end);
+            if !overlapped && (a.va..end).contains(&base) {
+                return true;
+            }
+        }
+        let size = if a.name == "continuations" {
+            plan.state_pool_bytes
+        } else {
+            a.size
+        };
+        size > 0 && (a.va..a.va.saturating_add(size)).contains(&base)
+    });
+    if snapshot_covered {
+        state_bytes
+    } else {
+        let snapshot = ember_core::cache::SNAPSHOT_BYTES.max(plan.state_pool_bytes);
+        state_bytes.saturating_add(snapshot)
+    }
 }
 
 /// The per-plane ceiling a budget produces.
@@ -706,6 +1126,7 @@ pub(crate) fn reserved_pool_bytes_with_state(plan: &ember_core::LoadPlan, state_
 /// from free VRAM, which the pools already occupy, so the pools come out of it; an
 /// explicit `--cache-gib` is the caller's KV budget, and the pools are mapped whole on
 /// top of it.
+#[cfg(test)]
 pub(crate) fn capped_plane_bytes_with_state(
     plan: &ember_core::LoadPlan,
     cap_default: u64,
@@ -713,14 +1134,36 @@ pub(crate) fn capped_plane_bytes_with_state(
     free: Option<u64>,
     state_bytes: u64,
 ) -> Result<(u64, Option<(u64, u64)>)> {
+    capped_plane_bytes_with_state_and_margin(
+        plan,
+        cap_default,
+        budget,
+        free,
+        state_bytes,
+        PLANE_FREE_MARGIN,
+    )
+}
+
+/// [`capped_plane_bytes_with_state`] with an explicit free-memory headroom
+/// (`free_margin`). Callers that map caches before graph instantiation pass
+/// [`PLANE_FREE_MARGIN`]; callers that instantiate and upload every boot graph
+/// first pass [`cache_free_margin_for_boot`].
+pub(crate) fn capped_plane_bytes_with_state_and_margin(
+    plan: &ember_core::LoadPlan,
+    cap_default: u64,
+    budget: u64,
+    free: Option<u64>,
+    state_bytes: u64,
+    free_margin: u64,
+) -> Result<(u64, Option<(u64, u64)>)> {
     let mut chosen = budget;
     let mut natural = 0;
     let mut clamped = false;
     if chosen == 0 {
         natural = natural_plane_bytes_with_state(plan, cap_default, state_bytes);
         if let Some(free) = free {
-            if natural.saturating_add(PLANE_FREE_MARGIN) > free {
-                chosen = free.saturating_sub(PLANE_FREE_MARGIN);
+            if natural.saturating_add(free_margin) > free {
+                chosen = free.saturating_sub(free_margin);
                 clamped = true;
             }
         }
@@ -740,7 +1183,7 @@ pub(crate) fn capped_plane_bytes_with_state(
     // An explicit `--cache-gib` is a KV-cache budget instead: it states how much KV
     // the caller wants, and the pools are mapped whole whatever it says - they cannot
     // be made smaller, so charging them to it only refuses a boot the card can serve.
-    // Measured: the packaged Qwen3.5-0.8B declares a 15.34 GiB state pool, so
+    // Measured: the flarepack Qwen3.5-0.8B declares a 15.34 GiB state pool, so
     // `--cache-gib 8` was refused outright even though 8 GiB of KV fits beside it.
     let kv_budget = if clamped {
         let reserve = reserved_pool_bytes_with_state(plan, state_bytes);
@@ -760,6 +1203,7 @@ pub(crate) fn capped_plane_bytes_with_state(
     Ok((cap, clamp))
 }
 
+#[cfg(test)]
 pub(crate) fn capped_plane_bytes(
     plan: &ember_core::LoadPlan,
     cap_default: u64,
@@ -785,6 +1229,38 @@ pub(crate) struct PlaneEntry {
 pub(crate) struct PlaneLayout {
     pub(crate) entries: Vec<PlaneEntry>,
     pub(crate) declared: Declared,
+}
+
+/// Bytes the dedicated mapper can actually use at the state pool's offset.
+/// A runtime-sized continuation is backed only when this layout maps it.
+/// A preloaded allocation owns `size` bytes, not its advertised `declared`
+/// extent. Neither an overlapping range nor a reservation is backing.
+pub(super) fn dedicated_state_bytes(plan: &ember_core::LoadPlan, layout: &PlaneLayout) -> u64 {
+    let Some(pool) = plan.buffers.iter().find(|b| b.name == "state_pool") else {
+        return 0;
+    };
+    let name = pool
+        .device
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("continuations");
+    let Some(allocation) = plan
+        .allocations
+        .iter()
+        .find(|a| a.name == name && a.va != 0 && a.memory != ember_core::Memory::Peer)
+    else {
+        return 0;
+    };
+    let bytes = if allocation.size == 0 && name == "continuations" {
+        layout
+            .entries
+            .iter()
+            .find(|e| e.name == name && e.maps)
+            .map_or(0, |e| e.size)
+    } else {
+        allocation.size
+    };
+    bytes.saturating_sub(pool.offset.unwrap_or(0))
 }
 
 /// One physical KV allocation and the continuation range that borrows it.
@@ -1060,6 +1536,45 @@ pub(crate) fn shared_cache_layout(
     })
 }
 
+/// Safe reserved VA byte extent for runtime-sized allocation `a`.
+///
+/// Payload-2 runtime-sized KV allocations keep `Allocation::size == 0` and
+/// `Allocation::declared == 0` (`Device::size2 == 0`), while flarepack
+/// selector-linked allocations often carry a small placeholder `declared`
+/// (e.g. `2 MiB`) and record the real reserved geometry in the linked
+/// scheduler buffer's `capacity` ([`PlaneLookup::plane_extent`]).
+///
+/// Bounding `plane_extent` by the enclosing `plan.reservations` range (when
+/// reservations are declared) and by the start of the nearest higher
+/// non-peer allocation guarantees Host-NUMA VMM spillover mappings can
+/// never cross a `cuMemAddressReserve` boundary or collide with another
+/// allocation.
+fn reserved_plane_extent(
+    plan: &ember_core::LoadPlan,
+    lookup: &PlaneLookup<'_>,
+    a: &ember_core::plan::Allocation,
+    occupied_starts: &[u64],
+) -> u64 {
+    let mut extent = lookup.plane_extent(a);
+    if extent == 0 || a.va == 0 {
+        return 0;
+    }
+    if !plan.reservations.is_empty() {
+        let Some(res_limit) = plan.reservations.iter().find_map(|r| {
+            let end = r.base.checked_add(r.size)?;
+            (r.base <= a.va && a.va < end).then(|| end - a.va)
+        }) else {
+            return 0;
+        };
+        extent = extent.min(res_limit);
+    }
+    let next_idx = occupied_starts.partition_point(|&start| start <= a.va);
+    if let Some(&next_va) = occupied_starts.get(next_idx) {
+        extent = extent.min(next_va - a.va);
+    }
+    extent
+}
+
 /// Decide the planes a package declares only by address.
 ///
 /// `cap` is the equal per-plane byte ceiling from `capped_plane_bytes...`. The
@@ -1072,6 +1587,18 @@ pub(crate) fn declared_plane_layout(plan: &ember_core::LoadPlan, cap: u64) -> Pl
     let lookup = PlaneLookup::new(plan);
     let entries = lookup.page_table_total;
     let page_cap = lookup.logical_page_cap(plan, cap);
+    let mut occupied_starts: Vec<u64> = plan
+        .allocations
+        .iter()
+        .filter(|o| {
+            o.va != 0
+                && o.memory != ember_core::Memory::Peer
+                && (o.size > 0 || lookup.plane_extent(o) > 0)
+        })
+        .map(|o| o.va)
+        .collect();
+    occupied_starts.sort_unstable();
+    occupied_starts.dedup();
     let mut mapped_allocs: Vec<(u64, u64)> = plan
         .allocations
         .iter()
@@ -1103,7 +1630,7 @@ pub(crate) fn declared_plane_layout(plan: &ember_core::LoadPlan, cap: u64) -> Pl
         let overlaps = if size > 0 && !mapped_allocs.is_empty() {
             let end = a.va + size;
             let pos = mapped_allocs.partition_point(|&(start, _)| start < end);
-            pos > 0 && mapped_allocs[pos - 1].1 > a.va
+            (pos > 0 && mapped_allocs[pos - 1].1 > a.va) || lookup.shadowed(plan, a)
         } else {
             false
         };
@@ -1111,10 +1638,11 @@ pub(crate) fn declared_plane_layout(plan: &ember_core::LoadPlan, cap: u64) -> Pl
         if overlaps {
             out.declared.covered += 1;
         }
+        let declared = reserved_plane_extent(plan, &lookup, a, &occupied_starts);
         out.entries.push(PlaneEntry {
             name: a.name.clone(),
             va: a.va,
-            declared: a.declared,
+            declared,
             size,
             unit_bytes: page_width,
             maps,
@@ -1136,6 +1664,7 @@ pub(crate) fn declared_plane_layout(plan: &ember_core::LoadPlan, cap: u64) -> Pl
                 va: a.va,
                 page_bytes: page_width,
                 pages,
+                ..Default::default()
             });
             declared_pages = declared_pages.min(pages);
         }
@@ -1144,6 +1673,7 @@ pub(crate) fn declared_plane_layout(plan: &ember_core::LoadPlan, cap: u64) -> Pl
     }
     if declared_pages != u64::MAX {
         out.declared.pages = declared_pages;
+        out.declared.vram_pages = declared_pages;
     }
     out
 }

@@ -11,7 +11,7 @@
 //! # The rule
 //!
 //! Two candidates **tie** when their scores are equal after signed zero is
-//! normalised.
+//! normalised (`-0.0` and `+0.0` are the same logprob, `docs/41` and `docs/56`).
 //! A tie is resolved by the **lower token id**, and by nothing else:
 //!
 //! * **Selection** (greedy argmax, top-k truncation, top-p truncation): highest
@@ -35,7 +35,7 @@
 //! # Scope
 //!
 //! The package's own sampling graph publishes the greedy token on this package
-//! family; records that boundary. This
+//! family; `docs/130-deterministic-tie-break.md` records that boundary. This
 //! module is the rule every host-side selector and every wire ordering uses,
 //! and the CPU reference sampler's oracle for the device contract. It changes
 //! no score, only which of two equal scores wins.

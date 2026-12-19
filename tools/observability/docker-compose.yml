@@ -1,0 +1,62 @@
+# Prometheus + Grafana live observability stack for Ember.
+#
+# Quick start:
+#   EMBER_TARGET=<ember-host>:<port> docker compose -f tools/observability/docker-compose.yml up -d
+#   Open http://localhost:3000 (anonymous admin enabled; lands directly on Ember Swarm Command Center).
+#
+# Optional GPU hardware exporter (e.g. nvidia_gpu_exporter on :9835 or dcgm-exporter on :9400):
+#   EMBER_TARGET=<host>:8080 GPU_EXPORTER_TARGET=<host>:9835 docker compose up -d
+
+services:
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: ember-prometheus
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${PROMETHEUS_BIND:-127.0.0.1}:${PROMETHEUS_PORT:-9090}:9090"
+    environment:
+      - EMBER_TARGET=${EMBER_TARGET:-host.docker.internal:8080}
+      - GPU_EXPORTER_TARGET=${GPU_EXPORTER_TARGET:-}
+    volumes:
+      - ./prometheus/prometheus.yml.tmpl:/etc/prometheus/prometheus.yml.tmpl:ro
+      - prometheus_data:/prometheus
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        sed "s|__EMBER_TARGET__|$${EMBER_TARGET}|g" /etc/prometheus/prometheus.yml.tmpl > /tmp/prometheus.yml
+        if [ -n "$${GPU_EXPORTER_TARGET}" ]; then
+          printf '\n  - job_name: gpu\n    scrape_interval: 2s\n    static_configs:\n      - targets: ["%s"]\n' "$${GPU_EXPORTER_TARGET}" >> /tmp/prometheus.yml
+        fi
+        exec /bin/prometheus \
+          --config.file=/tmp/prometheus.yml \
+          --storage.tsdb.path=/prometheus \
+          --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-14d} \
+          --web.enable-lifecycle
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: ember-grafana
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+    ports:
+      - "${GRAFANA_BIND:-127.0.0.1}:${GRAFANA_PORT:-3000}:3000"
+    environment:
+      - GF_USERS_DEFAULT_THEME=dark
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
+      - GF_AUTH_DISABLE_LOGIN_FORM=true
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/var/lib/grafana/dashboards/ember-swarm.json
+      - GF_SECURITY_ALLOW_EMBEDDING=true
+    volumes:
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+
+volumes:
+  prometheus_data:
+  grafana_data:

@@ -1,3 +1,4 @@
+//! The `dsml` tests, moved out of `dsml.rs` unchanged.
     use super::*;
 
     fn vendor(name: &str) -> String {
@@ -27,6 +28,14 @@
         }
     }
 
+    fn golden(case: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/chat_goldens/dsv41")
+            .join(format!("{case}.txt"));
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+    }
+
     fn weather_tool() -> Json {
         serde_json::json!({
             "type": "function",
@@ -45,8 +54,54 @@
         })
     }
 
+    #[test]
+    fn successive_tool_menus_preserve_schema_order_and_control_offsets() {
+        let encoder = DsmlEncoder::default();
+        let opts = RenderOptions::default();
+        for schema in [r#"{"a":0.0,"b":1}"#, r#"{"b":1,"a":0.0}"#, r#"{"b":1,"a":-0.0}"#] {
+            let mut tool = weather_tool();
+            tool["function"]["parameters"] = serde_json::from_str(schema).unwrap();
+            let menu = [tool];
+            for system in ["short", "longer system message", "offset on cache hit"] {
+                let messages = [Message::system(system), Message::user("weather?")];
+                let fresh = DsmlEncoder::default().render_prompt(&messages, Some(&menu), &opts).unwrap();
+                let reused = encoder.render_prompt(&messages, Some(&menu), &opts).unwrap();
+                assert_eq!(reused, fresh);
+            }
+        }
+        assert!(encoder.render_prompt(&[Message::user("x")], Some(&[Json::Null]), &opts).is_err());
+    }
+
+    #[test]
+    fn prepared_tool_menu_survives_concurrent_replacement() {
+        let encoder = DsmlEncoder::default();
+        let menu = [weather_tool()];
+        let mut other = menu.clone();
+        other[0]["function"]["name"] = Json::from("another_function");
+        let render = |tools: &[Json]| {
+            let mut block = Out::default();
+            encoder.append_serving_tools(&mut block, encoder.prepare_serving_tools(tools)).unwrap();
+            block
+        };
+        let expected = render(&menu);
+        render(&menu);
+
+        // Interleave another render after the hit sized its destination but
+        // before it copied the block. Neither the mutex nor the slot is pinned.
+        let prepared = encoder.prepare_serving_tools(&menu);
+        assert!(matches!(&prepared, ServingMenu::Cached(_)));
+        render(&other);
+        render(&other);
+        assert!(matches!(encoder.prepare_serving_tools(&other), ServingMenu::Cached(_)));
+
+        let mut actual = Out::default();
+        encoder.append_serving_tools(&mut actual, prepared).unwrap();
+        assert_eq!(actual.text, expected.text);
+        assert_eq!(actual.special_ranges, expected.special_ranges);
+    }
+
     /// One golden case in ember's serving shape, mirroring the oracle's case
-    /// definitions in Ember's golden generator one for one.
+    /// definitions in `tools/chat-goldens/generate.py` one for one.
     struct Serving {
         messages: Vec<Message>,
         tools: Option<Vec<Json>>,
@@ -306,9 +361,23 @@
     }
 
     #[test]
+    fn official_vector_goldens_match_the_corpus() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/chat_goldens/dsv41");
+        for index in 1..=5 {
+            let input =
+                std::fs::read_to_string(dir.join(format!("official_{index}.json"))).unwrap();
+            let doc: Json = serde_json::from_str(&input).unwrap();
+            let case = Case::from_vector(&doc, " ").unwrap();
+            let got = DsmlEncoder::default().render_case(&case).unwrap();
+            let want = std::fs::read_to_string(dir.join(format!("official_{index}.txt"))).unwrap();
+            assert_eq!(got, want, "official vector {index} differs from the corpus");
+        }
+    }
+
+    #[test]
     fn the_asset_document_is_schema_valid() {
         let doc: Json = serde_json::from_str(include_str!(
-            "../../../../fixtures/deepseek/encoder/deepseek_encoder.json"
+            "../../../../fixtures/deepseek-encoder/deepseek_encoder.json"
         ))
         .unwrap();
         let encoder = DsmlEncoder::from_asset_doc(&doc).unwrap();
@@ -319,7 +388,7 @@
         );
     }
 
-    /// The raw-export fallback must be the exact document `packager
+    /// The raw-export fallback must be the exact document `flarepack
     /// dsv41-encoder` writes: 303 bytes, sha256 `c992bb5f…`. The fixture is
     /// the packager's canonical output, so a change to either the constant or
     /// the fixture fails here instead of silently changing the prompt format.
@@ -332,7 +401,7 @@
         );
         assert_eq!(
             BUILTIN_ENCODER_ASSET,
-            include_bytes!("../../../../fixtures/deepseek/encoder/deepseek_encoder.official.json")
+            include_bytes!("../../../../fixtures/deepseek-encoder/deepseek_encoder.official.json")
         );
         let encoder = DsmlEncoder::from_builtin_asset();
         assert_eq!(encoder.tag_separator(), " ");
@@ -749,6 +818,16 @@
                 .is_err(),
             "a tool result cannot follow a continuation without preprocessing"
         );
+        let mut later_call = Message::user("");
+        later_call.role = "assistant".into();
+        later_call.tool_calls.push(crate::chat::ToolCallMessage {
+            id: Some("later".into()),
+            name: "lookup".into(),
+            arguments: serde_json::json!({}),
+        });
+        assert!(encoder.render_prompt_continuing(
+            &[Message::user("again"), later_call], 1, &opts, &prefix, Some("user"), false,
+        ).is_err());
         assert!(
             encoder
                 .render_prompt_continuing(
@@ -874,6 +953,23 @@ fn direct_serving_render_is_byte_identical_to_transformed_reference() {
                             opts.response_format = with_schema.then(|| schema.clone());
 
                             let direct = enc.render_prompt(msgs, tools, &opts).unwrap();
+                            let split = msgs.iter().position(|m| !m.tool_calls.is_empty()).unwrap();
+                            let before = enc.render_prompt(&msgs[..split], tools, &opts).unwrap();
+                            let cut = before.replay_end.unwrap() - BUILTIN_ASSISTANT_MARKER.len();
+                            let prefix = RenderedPrefix {
+                                start: split,
+                                text: before.text[..cut].to_owned(),
+                                special_ranges: before.special_ranges.into_iter()
+                                    .take_while(|range| range.end <= cut).collect(),
+                                leading_system_end: before.leading_system_end,
+                            };
+                            assert_eq!(
+                                enc.render_prompt_continuing(
+                                    &msgs[split..], split, &opts, &prefix,
+                                    Some(&msgs[split - 1].role), tools.is_some(),
+                                ).unwrap(),
+                                direct,
+                            );
                             let case =
                                 Case::from_serving(msgs, tools, &opts, &enc.tag_separator).unwrap();
                             let reference = enc.run_transformed(&case).unwrap();
@@ -893,24 +989,660 @@ fn direct_serving_render_is_byte_identical_to_transformed_reference() {
     }
 }
 
-    fn golden(case: &str) -> String {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/chat_goldens/dsv41")
-            .join(format!("{case}.txt"));
-        std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+#[test]
+fn serving_declarations_project_borrowed_fields_as_plain_python_json() {
+    let tools = [
+        serde_json::json!({"function": {
+            "parameters": {"z": [1e-5, false], "a": null},
+            "strict": true,
+            "description": "😀\\\n<think>{dsml}",
+            "name": "say\"hi"
+        }}),
+        serde_json::json!({"function": {"name": "empty", "description": false}}),
+        serde_json::json!({"function": {"name": "null", "parameters": null}}),
+    ];
+    let rendered = DsmlEncoder::default()
+        .render_prompt(&[Message::user("hi")], Some(&tools), &RenderOptions::default())
+        .unwrap();
+    let documents = concat!(
+        r#"{"name": "say\"hi", "description": "😀\\\n<think>{dsml}", "parameters": {"z": [1e-05, false], "a": null}}"#,
+        "\n",
+        r#"{"name": "empty", "description": "", "parameters": {}}"#,
+        "\n",
+        r#"{"name": "null", "description": "", "parameters": null}"#,
+    );
+    let start = rendered.text.find(documents).expect("exact Python documents");
+    assert!(rendered.special_ranges.iter().all(|range|
+        range.end <= start || range.start >= start + documents.len()));
+}
+
+#[test]
+fn serving_declaration_limits_include_the_root_object_not_the_prompt_prefix() {
+    use crate::chat_jinja::{MAX_RENDER_OUTPUT_BYTES, MAX_TOJSON_NESTING};
+    let mut tool = serde_json::json!({"function": {"name": "x", "parameters": null}});
+    let mut value = Json::Null;
+    for _ in 1..MAX_TOJSON_NESTING {
+        value = Json::Array(vec![value]);
+    }
+    tool["function"]["parameters"] = value;
+    let mut text = String::new();
+    append_serving_tool(&mut text, &tool).unwrap();
+    let deeper = tool["function"]["parameters"].take();
+    tool["function"]["parameters"] = Json::Array(vec![deeper]);
+    let err = append_serving_tool(&mut text, &tool).unwrap_err();
+    assert!(err.to_string().contains("value nesting is deeper"), "{err}");
+
+    let mut tool = serde_json::json!({"function": {"name": "x", "description": ""}});
+    text.clear();
+    append_serving_tool(&mut text, &tool).unwrap();
+    let padding = MAX_RENDER_OUTPUT_BYTES - text.len();
+    tool["function"]["description"] = Json::String("d".repeat(padding));
+    let messages = [Message::user("hi")];
+    let render = |tool: &Json| DsmlEncoder::default().render(
+        &messages, Some(std::slice::from_ref(tool)), &RenderOptions::default(),
+    );
+    // At the document limit the surrounding prompt is what overflows.
+    let err = render(&tool).unwrap_err();
+    assert!(err.to_string().contains("dsml prompt is "), "{err}");
+    tool["function"]["description"] = Json::String("d".repeat(padding + 1));
+    let err = render(&tool).unwrap_err();
+    assert!(err.to_string().contains("tojson: serialized value exceeds"), "{err}");
+}
+
+#[test]
+fn render_prompt_continuing_suffix_matches_full_and_parts_across_shapes() {
+    use crate::chat_jinja::MAX_RENDER_OUTPUT_BYTES;
+
+    let enc = DsmlEncoder::from_builtin_asset();
+    let tools = vec![serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a workspace file",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+        }
+    })];
+    let opts = RenderOptions {
+        add_generation_prompt: true,
+        enable_thinking: Some(true),
+        preserve_thinking: Some(true),
+        ..RenderOptions::default()
+    };
+
+    // Exercise: (a) prose turn, (b) tool call + tool result, (c) merged
+    // consecutive user turn (no assistant reply), (d) multi-system prefix.
+    let cases: Vec<(Vec<Message>, Vec<Message>, bool)> = vec![
+        (
+            vec![Message::system("Sys."), Message::user("First question.")],
+            vec![
+                Message {
+                    role: "assistant".into(),
+                    content: "Answer one.".into(),
+                    reasoning: Some("Think one.".into()),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+                Message::user("Follow-up question."),
+            ],
+            true,
+        ),
+        (
+            vec![Message::system("Sys."), Message::user("Inspect a.rs.")],
+            vec![
+                Message {
+                    role: "assistant".into(),
+                    content: "Reading a.rs.".into(),
+                    reasoning: Some("Need file.".into()),
+                    tool_calls: vec![crate::chat::ToolCallMessage {
+                        id: Some("c1".into()),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": "a.rs"}),
+                    }],
+                    tool_call_id: None,
+                },
+                Message {
+                    role: "tool".into(),
+                    content: "fn a() {}".into(),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some("c1".into()),
+                },
+            ],
+            true,
+        ),
+        (
+            vec![
+                Message::system("Sys A."),
+                Message::system("Sys B."),
+                Message::user("First user line.\n"),
+            ],
+            vec![Message::user("Merged second user message.")],
+            false,
+        ),
+    ];
+
+    for (prefix_msgs, suffix_msgs, with_tools) in cases {
+        let tool_slice = with_tools.then_some(tools.as_slice());
+        let prior = enc.render_prompt(&prefix_msgs, tool_slice, &opts).unwrap();
+        let cut = prior.replay_end.unwrap() - BUILTIN_ASSISTANT_MARKER.len();
+        let pfx_text = &prior.text[..cut];
+        let pfx_ranges: Vec<_> = prior
+            .special_ranges
+            .iter()
+            .take_while(|r| r.end <= cut)
+            .cloned()
+            .collect();
+        let mut full_msgs = prefix_msgs.clone();
+        full_msgs.extend(suffix_msgs.clone());
+        let expected = enc.render_prompt(&full_msgs, tool_slice, &opts).unwrap();
+        let parts = enc
+            .render_prompt_continuing_parts(
+                &suffix_msgs,
+                prefix_msgs.len(),
+                &opts,
+                pfx_text,
+                &pfx_ranges,
+                prior.leading_system_end,
+                prefix_msgs.last().map(|m| m.role.as_str()),
+                with_tools,
+            )
+            .unwrap();
+        let suffix = enc
+            .render_prompt_continuing_suffix(
+                &suffix_msgs,
+                prefix_msgs.len(),
+                &opts,
+                pfx_text.len(),
+                prior.leading_system_end,
+                prefix_msgs.last().map(|m| m.role.as_str()),
+                with_tools,
+            )
+            .unwrap();
+        assert_eq!(parts, expected);
+        assert_eq!(format!("{pfx_text}{}", suffix.text), expected.text);
+        let mut combined_ranges = pfx_ranges.clone();
+        combined_ranges.extend(suffix.special_ranges);
+        assert_eq!(combined_ranges, expected.special_ranges);
+        assert_eq!(suffix.replay_end, expected.replay_end);
+        assert_eq!(suffix.leading_system_end, expected.leading_system_end);
+        assert_eq!(suffix.shared_context_end, expected.shared_context_end);
+        assert_eq!(suffix.continues_marker, expected.continues_marker);
     }
 
-    #[test]
-    fn official_vector_goldens_match_the_corpus() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/chat_goldens/dsv41");
-        for index in 1..=5 {
-            let input =
-                std::fs::read_to_string(dir.join(format!("official_{index}.json"))).unwrap();
-            let doc: Json = serde_json::from_str(&input).unwrap();
-            let case = Case::from_vector(&doc, " ").unwrap();
-            let got = DsmlEncoder::default().render_case(&case).unwrap();
-            let want = std::fs::read_to_string(dir.join(format!("official_{index}.txt"))).unwrap();
-            assert_eq!(got, want, "official vector {index} differs from the corpus");
-        }
+    // Overflow guard must count `prefix_len` toward `MAX_RENDER_OUTPUT_BYTES`.
+    let err = enc
+        .render_prompt_continuing_suffix(
+            &[Message::user("overflow")],
+            1,
+            &opts,
+            MAX_RENDER_OUTPUT_BYTES,
+            None,
+            Some("user"),
+            false,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("dsml prompt is "), "{err}");
+}
+
+#[test]
+fn grounding_tokens_are_special_in_assistant_reasoning_content_and_tool_args_only() {
+    let enc = DsmlEncoder::default();
+    let mut opts = crate::chat::RenderOptions::default();
+    opts.style.format = crate::chat::ChatFormat::DeepSeek;
+    opts.enable_thinking = Some(true);
+    opts.preserve_thinking = Some(true);
+
+    let all_eight = GROUNDING_TOKENS.join(" ");
+    let messages = vec![
+        Message::system("sys literal <｜box｜> and <｜ref｜>"),
+        Message::user(format!("user literal {all_eight}")),
+        Message {
+            role: "assistant".into(),
+            content: format!("answer {all_eight} and literal <｜User｜> <｜end▁of▁sentence｜>"),
+            reasoning: Some(
+                "think <｜ref｜>cat<｜/ref｜><｜box｜>[[1,2,3,4]]<｜/box｜> literal <｜Assistant｜>"
+                    .to_string(),
+            ),
+            tool_calls: vec![crate::chat::ToolCallMessage {
+                id: Some("call_1".into()),
+                name: "click".into(),
+                arguments: serde_json::json!({
+                    "<｜point｜>coord<｜/point｜>": "<｜polygon｜>[[0,0],[1,1]]<｜/polygon｜> literal <｜User｜>",
+                    "regions": ["<｜box｜>[[10,20,30,40]]<｜/box｜>", "<｜ref｜>btn<｜/ref｜>"]
+                }),
+            }],
+            tool_call_id: None,
+        },
+        Message {
+            role: "tool".into(),
+            content: format!("tool result literal {all_eight}"),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call_1".into()),
+        },
+    ];
+
+    let rendered = enc.render_prompt(&messages, None, &opts).unwrap();
+    let specials: Vec<&str> = rendered
+        .special_ranges
+        .iter()
+        .map(|r| &rendered.text[r.clone()])
+        .collect();
+
+    // Expected grounding occurrences ONLY from assistant reasoning (4), assistant
+    // content (8), and assistant tool-call key/string-val/json-val (2 + 2 + 4 = 8)
+    // = 20 total. None from system, user, or tool messages, and no promoted
+    // `<｜User｜>` / `<｜Assistant｜>` / `<｜end▁of▁sentence｜>` inside assistant text.
+    let grounding_hits: Vec<&str> = specials
+        .iter()
+        .copied()
+        .filter(|tok| GROUNDING_TOKENS.contains(tok))
+        .collect();
+    assert_eq!(grounding_hits.len(), 20, "grounding_hits={grounding_hits:?}");
+
+    // Ensure `<｜User｜>` appears as a special token strictly twice (user turn +
+    // merged tool-result turn, never from the literal spelling in assistant text).
+    assert_eq!(specials.iter().filter(|&&t| t == USER_SP).count(), 2);
+    // Ensure `<｜Assistant｜>` appears as a special token strictly twice (turn + gen tail).
+    assert_eq!(specials.iter().filter(|&&t| t == ASSISTANT_SP).count(), 2);
+    // Ensure `<｜end▁of▁sentence｜>` appears as a special token strictly once (end of assistant turn).
+    assert_eq!(specials.iter().filter(|&&t| t == EOS).count(), 1);
+
+    // Parity between direct fast serving render and Case serving render.
+    let case = Case::from_serving(&messages, None, &opts, enc.tag_separator()).unwrap();
+    let via_case = enc.render_case_prompt(&case).unwrap();
+    assert_eq!(rendered, via_case);
+
+    // Parity on continuation suffix (absolute byte offsets of grounding tokens).
+    let prior = enc.render_prompt(&messages[..2], None, &opts).unwrap();
+    let cut = prior.replay_end.unwrap() - BUILTIN_ASSISTANT_MARKER.len();
+    let pfx_ranges: Vec<_> = prior
+        .special_ranges
+        .iter()
+        .take_while(|r| r.end <= cut)
+        .cloned()
+        .collect();
+    let suffix = enc
+        .render_prompt_continuing_suffix(
+            &messages[2..],
+            2,
+            &opts,
+            cut,
+            prior.leading_system_end,
+            Some("user"),
+            false,
+        )
+        .unwrap();
+    let mut combined = pfx_ranges;
+    combined.extend(suffix.special_ranges);
+    assert_eq!(combined, rendered.special_ranges);
+
+    // End-to-end tokenization using the real V4.1 BPE tokenizer fixture extended
+    // with the eight 1214 grounding token IDs (`129271..=129278`).
+    let tok_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/deepseek-recipe/tokenizer.json.zst");
+    let tok_bytes =
+        zstd::stream::decode_all(std::fs::File::open(&tok_path).expect("dsv41 fixture"))
+            .expect("zstd decode");
+    let mut tok_json: Json = serde_json::from_slice(&tok_bytes).unwrap();
+    let added = tok_json
+        .get_mut("added_tokens")
+        .and_then(Json::as_array_mut)
+        .expect("added_tokens array");
+    for (idx, tok) in GROUNDING_TOKENS.iter().enumerate() {
+        added.push(serde_json::json!({
+            "id": 129271u32 + idx as u32,
+            "content": tok,
+            "single_word": false,
+            "lstrip": false,
+            "rstrip": false,
+            "normalized": false,
+            "special": true,
+        }));
     }
+    let tok = crate::Tokenizer::from_json(&serde_json::to_vec(&tok_json).unwrap()).unwrap();
+    let ids = tok
+        .encode_prompt(&rendered.text, &rendered.special_ranges)
+        .unwrap();
+    let grounding_id_count = ids
+        .iter()
+        .filter(|&&id| (129271..=129278).contains(&id))
+        .count();
+    assert_eq!(
+        grounding_id_count, 20,
+        "only assistant/reasoning/tool-arg grounding tokens should emit 129271..=129278"
+    );
+}
+
+#[test]
+fn case_user_and_tool_result_images_emit_special_placeholder_ranges() {
+    let enc = DsmlEncoder::default();
+    let doc = serde_json::json!({
+        "thinking_mode": "chat",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "inspect"},
+                    {"type": "image_url", "image_url": {"url": "a.png"}},
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call_1",
+                        "content": [
+                            {"type": "text", "text": "screenshot"},
+                            {"type": "image_url", "image_url": {"url": "b.png"}}
+                        ]
+                    }
+                ]
+            }
+        ]
+    });
+    let case = Case::from_vector(&doc, " ").unwrap();
+    let rendered = enc.render_case_prompt(&case).unwrap();
+    assert!(
+        !rendered.text.contains("[Unsupported image]"),
+        "tool_result image block must render placeholder, got: {}",
+        rendered.text
+    );
+    let img_ranges: Vec<&str> = rendered
+        .special_ranges
+        .iter()
+        .map(|r| &rendered.text[r.clone()])
+        .filter(|&tok| tok == LEGACY_IMAGE_PLACEHOLDER)
+        .collect();
+    assert_eq!(img_ranges.len(), 2, "both user and tool_result images must be special_ranges");
+}
+
+#[test]
+fn deferred_tools_are_omitted_from_serving_prompt_and_do_not_alias_tool_cache() {
+    let enc = DsmlEncoder::default();
+    let mut opts = crate::chat::RenderOptions::default();
+    opts.style.format = crate::chat::ChatFormat::DeepSeek;
+    opts.enable_thinking = Some(false);
+
+    let full_tools = vec![
+        serde_json::json!({
+            "type": "function",
+            "function": {"name": "search", "description": "Search web", "parameters": {"type": "object"}}
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {"name": "rare_tool", "description": "Rare", "parameters": {"type": "object"}}
+        }),
+    ];
+    let deferred_tools = vec![
+        full_tools[0].clone(),
+        serde_json::json!({
+            "type": "function",
+            "defer_loading": true,
+            "function": {"name": "rare_tool", "description": "Rare", "parameters": {"type": "object"}}
+        }),
+    ];
+
+    let msgs = [Message::user("hi")];
+    let with_all = enc.render(&msgs, Some(&full_tools), &opts).unwrap();
+    assert!(with_all.contains("rare_tool"));
+
+    let with_deferred = enc.render(&msgs, Some(&deferred_tools), &opts).unwrap();
+    assert!(with_deferred.contains("search"));
+    assert!(
+        !with_deferred.contains("rare_tool"),
+        "defer_loading: true tool must be omitted from initial tool schemas: {with_deferred}"
+    );
+    // Re-rendering full_tools must still hit its un-deferred entry (no cache aliasing).
+    let with_all_again = enc.render(&msgs, Some(&full_tools), &opts).unwrap();
+    assert_eq!(with_all_again, with_all);
+}
+
+#[test]
+fn shared_context_end_tracks_trailing_user_pair_with_full_continuation_parity() {
+    let enc = DsmlEncoder::from_builtin_asset();
+    let opts = RenderOptions::default();
+
+    let repo_map = "Repository context:\n".repeat(32);
+    let task = "Fix the prefix boundary in serve/chat.rs.";
+
+    // 1) [system, user(repo), user(task)] -> points right before `\n\n` separating user(repo) and user(task).
+    let two_user_msgs = vec![
+        Message::system("You are a coding agent."),
+        Message::user(repo_map.clone()),
+        Message::user(task),
+    ];
+    let full = enc.render_prompt(&two_user_msgs, None, &opts).unwrap();
+    let ctx_end = full
+        .shared_context_end
+        .expect("consecutive trailing user messages publish shared_context_end");
+    assert_eq!(&full.text[ctx_end..ctx_end + 2], "\n\n");
+    assert!(full.text[..ctx_end].ends_with(&repo_map));
+    assert!(full.text[ctx_end + 2..].starts_with(task));
+    assert!(ctx_end > full.leading_system_end.unwrap());
+    assert!(ctx_end < full.replay_end.unwrap());
+
+    // Reference `run_transformed` (`encode_text`) agrees bit-for-bit on `shared_context_end`.
+    let case = Case::from_serving(&two_user_msgs, None, &opts, &enc.tag_separator).unwrap();
+    let reference = enc.run_transformed(&case).unwrap();
+    assert_eq!(full, reference);
+
+    // Continuation from both `[system]` and `[system, user(repo)]` reproduces exact `shared_context_end`.
+    for split in [1usize, 2usize] {
+        let prior = enc
+            .render_prompt(&two_user_msgs[..split], None, &opts)
+            .unwrap();
+        let cut = prior.replay_end.unwrap() - BUILTIN_ASSISTANT_MARKER.len();
+        let pfx_text = &prior.text[..cut];
+        let pfx_ranges: Vec<_> = prior
+            .special_ranges
+            .iter()
+            .take_while(|r| r.end <= cut)
+            .cloned()
+            .collect();
+        let parts = enc
+            .render_prompt_continuing_parts(
+                &two_user_msgs[split..],
+                split,
+                &opts,
+                pfx_text,
+                &pfx_ranges,
+                prior.leading_system_end,
+                Some(two_user_msgs[split - 1].role.as_str()),
+                false,
+            )
+            .unwrap();
+        let suffix = enc
+            .render_prompt_continuing_suffix(
+                &two_user_msgs[split..],
+                split,
+                &opts,
+                pfx_text.len(),
+                prior.leading_system_end,
+                Some(two_user_msgs[split - 1].role.as_str()),
+                false,
+            )
+            .unwrap();
+        assert_eq!(parts, full, "continuing_parts split={split}");
+        assert_eq!(
+            suffix.shared_context_end, full.shared_context_end,
+            "continuing_suffix split={split}"
+        );
+    }
+
+    // 2) [user(u1), user(u2), user(u3)] -> points right before the final user message u3.
+    let three_users = vec![
+        Message::user("Shared workspace header"),
+        Message::user("Shared file contents"),
+        Message::user("Task C"),
+    ];
+    let full3 = enc.render_prompt(&three_users, None, &opts).unwrap();
+    let ctx3 = full3
+        .shared_context_end
+        .expect("three consecutive users publish boundary before final user");
+    assert_eq!(&full3.text[ctx3..ctx3 + 2], "\n\n");
+    assert!(full3.text[..ctx3].ends_with("Shared file contents"));
+    assert!(full3.text[ctx3 + 2..].starts_with("Task C"));
+    let case3 = Case::from_serving(&three_users, None, &opts, &enc.tag_separator).unwrap();
+    assert_eq!(full3, enc.run_transformed(&case3).unwrap());
+
+    // 3) Single user, assistant-terminated, or tool-terminated prompts yield `None`.
+    let single = enc
+        .render_prompt(&[Message::system("Sys"), Message::user("Only")], None, &opts)
+        .unwrap();
+    assert_eq!(single.shared_context_end, None);
+
+    let after_assistant = enc
+        .render_prompt(
+            &[
+                Message::user("u1"),
+                Message::user("u2"),
+                Message::assistant("reply"),
+            ],
+            None,
+            &opts,
+        )
+        .unwrap();
+    assert_eq!(after_assistant.shared_context_end, None);
+
+    let tool_end = enc
+        .render_prompt(
+            &[
+                Message::user("u1"),
+                Message::user("u2"),
+                Message {
+                    role: "tool".into(),
+                    content: "ok".into(),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some("call_1".into()),
+                },
+            ],
+            None,
+            &opts,
+        )
+        .unwrap();
+    assert_eq!(tool_end.shared_context_end, None);
+
+    // 4) Aider-style `[system, user(READ ONLY), assistant(ack), user(editable)]`
+    // publishes `shared_context_end` right after the assistant EOS and before `<｜User｜>`,
+    // matching `run_transformed` and continuation from `[system, user(READ ONLY), assistant(ack)]`.
+    let aider_msgs = vec![
+        Message::system("You are Aider."),
+        Message::user("READ ONLY reference files:\nfn helper() -> usize { 42 }"),
+        Message::assistant("Ok, I will use these files as references."),
+        Message::user("Editable file v1: fix bug in main.rs."),
+    ];
+    let aider_full = enc.render_prompt(&aider_msgs, None, &opts).unwrap();
+    let aider_ctx = aider_full
+        .shared_context_end
+        .expect("assistant->user transition publishes shared_context_end");
+    assert!(aider_full.text[..aider_ctx].ends_with(EOS));
+    assert!(aider_full.text[aider_ctx..].starts_with(USER_SP));
+    let aider_case = Case::from_serving(&aider_msgs, None, &opts, &enc.tag_separator).unwrap();
+    assert_eq!(aider_full, enc.run_transformed(&aider_case).unwrap());
+
+    let aider_prior = enc.render_prompt(&aider_msgs[..3], None, &opts).unwrap();
+    let aider_cut = aider_prior.replay_end.unwrap() - BUILTIN_ASSISTANT_MARKER.len();
+    let aider_pfx_ranges: Vec<_> = aider_prior
+        .special_ranges
+        .iter()
+        .take_while(|r| r.end <= aider_cut)
+        .cloned()
+        .collect();
+    let aider_parts = enc
+        .render_prompt_continuing_parts(
+            &aider_msgs[3..],
+            3,
+            &opts,
+            &aider_prior.text[..aider_cut],
+            &aider_pfx_ranges,
+            aider_prior.leading_system_end,
+            Some("assistant"),
+            false,
+        )
+        .unwrap();
+    let aider_suffix = enc
+        .render_prompt_continuing_suffix(
+            &aider_msgs[3..],
+            3,
+            &opts,
+            aider_cut,
+            aider_prior.leading_system_end,
+            Some("assistant"),
+            false,
+        )
+        .unwrap();
+    assert_eq!(aider_parts, aider_full);
+    assert_eq!(aider_suffix.shared_context_end, aider_full.shared_context_end);
+
+    // Reference `encode_text` with non-empty `case.context` (`dropped_context_len > 0`)
+    // agrees with `render_prompt_continuing_suffix` at both `assistant -> user` and
+    // `user -> user` context boundaries.
+    let mut aider_ctx_case = Case::from_serving(&aider_msgs[3..], None, &opts, &enc.tag_separator)
+        .unwrap();
+    aider_ctx_case.context =
+        Case::from_serving(&aider_msgs[..3], None, &opts, &enc.tag_separator)
+            .unwrap()
+            .messages;
+    let aider_ctx_ref = enc.run_transformed(&aider_ctx_case).unwrap();
+    assert_eq!(
+        aider_ctx_ref.shared_context_end,
+        Some(0),
+        "encode_text continuation across assistant->user context boundary anchors at suffix byte 0"
+    );
+    assert_eq!(
+        aider_suffix.shared_context_end,
+        Some(aider_cut),
+        "continuing_suffix anchors at exact base_offset for assistant->user context boundary"
+    );
+
+    let mut user_ctx_case =
+        Case::from_serving(&two_user_msgs[2..], None, &opts, &enc.tag_separator).unwrap();
+    user_ctx_case.context =
+        Case::from_serving(&two_user_msgs[..2], None, &opts, &enc.tag_separator)
+            .unwrap()
+            .messages;
+    let user_ctx_ref = enc.run_transformed(&user_ctx_case).unwrap();
+    assert_eq!(
+        user_ctx_ref.shared_context_end,
+        Some(0),
+        "encode_text continuation across user->user context boundary anchors at suffix byte 0"
+    );
+
+    // 5) Tool-result preceded user (`[assistant, tool, user]`) yields `None`.
+    let tool_then_user = enc
+        .render_prompt(
+            &[
+                Message::user("run check"),
+                Message::assistant("running"),
+                Message {
+                    role: "tool".into(),
+                    content: "passed".into(),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some("call_2".into()),
+                },
+                Message::user("next step"),
+            ],
+            None,
+            &opts,
+        )
+        .unwrap();
+    assert_eq!(tool_then_user.shared_context_end, None);
+    let ttu_case = Case::from_serving(
+        &[
+            Message::user("run check"),
+            Message::assistant("running"),
+            Message {
+                role: "tool".into(),
+                content: "passed".into(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call_2".into()),
+            },
+            Message::user("next step"),
+        ],
+        None,
+        &opts,
+        &enc.tag_separator,
+    )
+    .unwrap();
+    assert_eq!(tool_then_user, enc.run_transformed(&ttu_case).unwrap());
+}

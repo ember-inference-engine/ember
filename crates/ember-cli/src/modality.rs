@@ -125,19 +125,26 @@ impl MediaSpans {
     }
 }
 
+#[inline]
+fn map_field<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    value
+        .as_object()?
+        .iter()
+        .find(|(k, _)| k.as_str() == key)
+        .map(|(_, v)| v)
+}
+
 /// Read the request's content parts, in message then part order.
 pub(crate) fn content_parts(req: &serde_json::Value) -> Vec<(usize, usize, &serde_json::Value)> {
     let mut out = Vec::new();
-    for (message_index, message) in req
-        .get("messages")
-        .and_then(|v| v.as_array())
+    for (message_index, message) in map_field(req, "messages")
+        .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
         .enumerate()
     {
-        for (part_index, part) in message
-            .get("content")
-            .and_then(|v| v.as_array())
+        for (part_index, part) in map_field(message, "content")
+            .and_then(serde_json::Value::as_array)
             .into_iter()
             .flatten()
             .enumerate()
@@ -152,21 +159,39 @@ pub(crate) fn content_parts(req: &serde_json::Value) -> Vec<(usize, usize, &serd
 /// images. Used by the image bound, so a body cannot hide entries in parts.
 #[must_use]
 pub fn request_image_count(req: &serde_json::Value) -> usize {
-    usize::from(req.get("image").and_then(|v| v.as_str()).is_some())
-        + usize::from(req.get("image_path").and_then(|v| v.as_str()).is_some())
-        + req
-            .get("images")
-            .and_then(|v| v.as_array())
-            .map_or(0, Vec::len)
-        + content_parts(req)
-            .into_iter()
-            .filter(|(_, _, part)| {
-                matches!(
-                    part.get("type").and_then(|v| v.as_str()),
-                    Some("image_url" | "image")
-                )
-            })
-            .count()
+    let Some(obj) = req.as_object() else {
+        return 0;
+    };
+    let mut images = 0usize;
+    let mut messages: Option<&[serde_json::Value]> = None;
+    for (k, v) in obj {
+        match k.as_str() {
+            "image" | "image_path" if v.is_string() => images += 1,
+            "images" => {
+                if let Some(arr) = v.as_array() {
+                    images += arr.len();
+                }
+            }
+            "messages" => messages = v.as_array().map(Vec::as_slice),
+            _ => {}
+        }
+    }
+    if let Some(messages) = messages {
+        for message in messages {
+            if let Some(parts) = map_field(message, "content").and_then(serde_json::Value::as_array)
+            {
+                for part in parts {
+                    if matches!(
+                        map_field(part, "type").and_then(serde_json::Value::as_str),
+                        Some("image_url" | "image")
+                    ) {
+                        images += 1;
+                    }
+                }
+            }
+        }
+    }
+    images
 }
 
 /// Scan the raw request and refuse unsupported combinations before any decode.
@@ -181,8 +206,51 @@ pub fn admit_request(
     contract_serving: bool,
     audio_surface: bool,
 ) -> Result<ModalityCounts, ModalityRefusal> {
-    for name in ["audio", "audios", "input_audio"] {
-        if req.get(name).is_some_and(|v| !v.is_null()) {
+    admit_request_with_messages_offset(req, None, 0, contract_serving, audio_surface)
+}
+
+/// Variant of [`admit_request`] that inspects only an uncached `messages`
+/// suffix starting at `msg_offset` (preserving exact 0-based message indices
+/// in refusal messages) when raw-byte prefix caching has already proven the
+/// leading `msg_offset` messages carry zero images, zero audio, and no
+/// content-part errors.
+pub(crate) fn admit_request_with_messages_offset(
+    req: &serde_json::Value,
+    messages_override: Option<&[serde_json::Value]>,
+    msg_offset: usize,
+    contract_serving: bool,
+    audio_surface: bool,
+) -> Result<ModalityCounts, ModalityRefusal> {
+    let Some(req_obj) = req.as_object() else {
+        return Ok(ModalityCounts::default());
+    };
+    let mut audio: Option<&serde_json::Value> = None;
+    let mut audios: Option<&serde_json::Value> = None;
+    let mut input_audio: Option<&serde_json::Value> = None;
+    let mut image: Option<&serde_json::Value> = None;
+    let mut image_path: Option<&serde_json::Value> = None;
+    let mut images: Option<&serde_json::Value> = None;
+    let mut messages: Option<&[serde_json::Value]> = messages_override;
+    for (k, v) in req_obj {
+        match k.as_str() {
+            "audio" => audio = Some(v),
+            "audios" => audios = Some(v),
+            "input_audio" => input_audio = Some(v),
+            "image" => image = Some(v),
+            "image_path" => image_path = Some(v),
+            "images" => images = Some(v),
+            "messages" if messages_override.is_none() => {
+                messages = v.as_array().map(Vec::as_slice);
+            }
+            _ => {}
+        }
+    }
+    for (name, value) in [
+        ("audio", audio),
+        ("audios", audios),
+        ("input_audio", input_audio),
+    ] {
+        if value.is_some_and(|v| !v.is_null()) {
             return Err(ModalityRefusal::bad(
                 "unsupported_modality",
                 format!("audio must be an input_audio content part, not a top-level {name} field"),
@@ -191,92 +259,97 @@ pub fn admit_request(
     }
     // The request-level image carriers are a string and an array. A wrong shape
     // would otherwise be counted as zero and silently ignored by the renderer.
-    for name in ["image", "image_path"] {
-        if req
-            .get(name)
-            .is_some_and(|v| !v.is_null() && v.as_str().is_none())
-        {
+    for (name, value) in [("image", image), ("image_path", image_path)] {
+        if value.is_some_and(|v| !v.is_null() && v.as_str().is_none()) {
             return Err(ModalityRefusal::bad(
                 "unsupported_content_part",
                 format!("{name} must be a string"),
             ));
         }
     }
-    if req
-        .get("images")
-        .is_some_and(|v| !v.is_null() && v.as_array().is_none())
-    {
+    if images.is_some_and(|v| !v.is_null() && v.as_array().is_none()) {
         return Err(ModalityRefusal::bad(
             "unsupported_content_part",
             "images must be an array",
         ));
     }
-    // A message's `content` is a string or an array of parts. Any other shape
-    // would be dropped by the renderer, so it is refused here rather than
-    // answering about text the model never saw.
-    for (message_index, message) in req
-        .get("messages")
-        .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
-        .enumerate()
-    {
-        match message.get("content") {
-            None | Some(serde_json::Value::Null) | Some(serde_json::Value::String(_)) => {}
-            Some(serde_json::Value::Array(_)) => {}
-            Some(_) => {
-                return Err(ModalityRefusal::bad(
-                    "unsupported_content_part",
-                    format!(
-                        "message {message_index} has a non-string, non-array content; use text \
-                         or a parts array"
-                    ),
-                ));
-            }
-        }
-    }
     let mut counts = ModalityCounts {
-        images: usize::from(req.get("image").and_then(|v| v.as_str()).is_some())
-            + usize::from(req.get("image_path").and_then(|v| v.as_str()).is_some())
-            + req
-                .get("images")
-                .and_then(|v| v.as_array())
+        images: usize::from(image.and_then(serde_json::Value::as_str).is_some())
+            + usize::from(image_path.and_then(serde_json::Value::as_str).is_some())
+            + images
+                .and_then(serde_json::Value::as_array)
                 .map_or(0, Vec::len),
         audio: 0,
     };
-    for (message_index, part_index, part) in content_parts(req) {
-        let Some(kind) = part.get("type").and_then(|v| v.as_str()) else {
-            return Err(ModalityRefusal::bad(
-                "unsupported_content_part",
-                format!(
-                    "content part {message_index}:{part_index} has no type; every part must \
-                     declare text, image_url, image or input_audio"
-                ),
-            ));
-        };
-        match kind {
-            "text" => {}
-            "image_url" | "image" => counts.images += 1,
-            "input_audio" => counts.audio += 1,
-            "audio" => {
-                return Err(ModalityRefusal::bad(
-                    "unsupported_content_part",
-                    format!(
-                        "content part {message_index}:{part_index} names unsupported modality \
-                         \"audio\"; use input_audio"
-                    ),
-                ));
-            }
-            other => {
-                return Err(ModalityRefusal::bad(
-                    "unsupported_content_part",
-                    format!(
-                        "content part {message_index}:{part_index} names unsupported modality \
-                         {other:?}; this surface admits text, image_url, image and input_audio"
-                    ),
-                ));
+    // Single-pass scan over `messages`: check every message's `content` shape
+    // and inspect content-part arrays inline without allocating a `Vec`. Any
+    // content-part refusal is held until the loop finishes so a later
+    // non-string, non-array `content` keeps its original precedence.
+    let mut first_part_err: Option<ModalityRefusal> = None;
+    if let Some(messages) = messages {
+        for (offset, message) in messages.iter().enumerate() {
+            let message_index = msg_offset + offset;
+            match map_field(message, "content") {
+                None | Some(serde_json::Value::Null) | Some(serde_json::Value::String(_)) => {}
+                Some(serde_json::Value::Array(parts)) => {
+                    if first_part_err.is_none() {
+                        for (part_index, part) in parts.iter().enumerate() {
+                            let Some(kind) =
+                                map_field(part, "type").and_then(serde_json::Value::as_str)
+                            else {
+                                first_part_err = Some(ModalityRefusal::bad(
+                                    "unsupported_content_part",
+                                    format!(
+                                        "content part {message_index}:{part_index} has no type; \
+                                         every part must declare text, image_url, image or \
+                                         input_audio"
+                                    ),
+                                ));
+                                break;
+                            };
+                            match kind {
+                                "text" => {}
+                                "image_url" | "image" => counts.images += 1,
+                                "input_audio" => counts.audio += 1,
+                                "audio" => {
+                                    first_part_err = Some(ModalityRefusal::bad(
+                                        "unsupported_content_part",
+                                        format!(
+                                            "content part {message_index}:{part_index} names \
+                                             unsupported modality \"audio\"; use input_audio"
+                                        ),
+                                    ));
+                                    break;
+                                }
+                                other => {
+                                    first_part_err = Some(ModalityRefusal::bad(
+                                        "unsupported_content_part",
+                                        format!(
+                                            "content part {message_index}:{part_index} names \
+                                             unsupported modality {other:?}; this surface admits \
+                                             text, image_url, image and input_audio"
+                                        ),
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(_) => {
+                    return Err(ModalityRefusal::bad(
+                        "unsupported_content_part",
+                        format!(
+                            "message {message_index} has a non-string, non-array content; use \
+                             text or a parts array"
+                        ),
+                    ));
+                }
             }
         }
+    }
+    if let Some(err) = first_part_err {
+        return Err(err);
     }
     if counts.audio > 1 {
         return Err(ModalityRefusal::bad(
@@ -288,6 +361,14 @@ pub fn admit_request(
             ),
         ));
     }
+    // One image and one audio segment are admitted: each owns one span and one
+    // per-modality feature arena. More than one image with an audio span is
+    // refused rather than guessed at: the cold multi-image defect recorded in
+    // docs/82 and docs/vision-trigger-fa17c65 shows that per-image ownership
+    // can fail after a 512-px first image, and an audio scatter beside several
+    // image runs has no measured ownership receipt. Refusing by name is the
+    // contract; silently using whichever image's features the scatter finds is
+    // not.
     if counts.images > 1 && counts.audio == 1 {
         return Err(ModalityRefusal::bad(
             "unsupported_modality_combination",
@@ -742,5 +823,78 @@ mod tests {
         assert_eq!(media.spans[0].feature_offset, 0);
         assert_eq!(media.spans[1].feature_offset, 2);
         assert_eq!(media.text_tokens, 3);
+    }
+
+    #[test]
+    fn admit_request_preserves_content_shape_and_top_level_error_precedence() {
+        // Dual-malformed: message 0 has an unknown content part, message 1 has
+        // non-string, non-array content. Content-shape refusal retains priority
+        // over part inspection (matching the original two-pass contract).
+        let dual_unknown = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": [{"type": "video", "url": "x"}]},
+                {"role": "user", "content": 42}
+            ]
+        });
+        let refusal = admit_request(&dual_unknown, true, true).unwrap_err();
+        assert_eq!(refusal.code, "unsupported_content_part");
+        assert!(
+            refusal
+                .message
+                .contains("message 1 has a non-string, non-array content"),
+            "unexpected refusal: {refusal}"
+        );
+
+        let dual_missing_type = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": [{"text": "missing type"}]},
+                {"role": "assistant", "content": {"nested": true}}
+            ]
+        });
+        let refusal = admit_request(&dual_missing_type, true, true).unwrap_err();
+        assert!(
+            refusal
+                .message
+                .contains("message 1 has a non-string, non-array content"),
+            "unexpected refusal: {refusal}"
+        );
+
+        // Reverse key order on top-level audio carriers keeps `audio` > `audios` > `input_audio`.
+        let rev_audio = serde_json::json!({
+            "input_audio": "c",
+            "audios": ["b"],
+            "audio": "a"
+        });
+        let refusal = admit_request(&rev_audio, true, true).unwrap_err();
+        assert_eq!(refusal.code, "unsupported_modality");
+        assert!(
+            refusal.message.contains("top-level audio field"),
+            "unexpected refusal: {refusal}"
+        );
+
+        // Reverse key order on top-level image carriers keeps `image` > `image_path` > `images`.
+        let rev_image = serde_json::json!({
+            "images": "bad",
+            "image_path": 2,
+            "image": 1
+        });
+        let refusal = admit_request(&rev_image, true, true).unwrap_err();
+        assert_eq!(refusal.message, "image must be a string");
+
+        // Multi-turn image count with reordered keys matches `content_parts`.
+        let req = serde_json::json!({
+            "messages": [
+                {"content": "plain", "role": "user"},
+                {"content": [{"text": "hi", "type": "text"}, {"image_url": "a", "type": "image_url"}], "role": "user"},
+                {"content": [{"image": "b", "type": "image"}], "role": "user"}
+            ],
+            "images": ["c", "d"],
+            "image_path": "e",
+            "image": "f"
+        });
+        assert_eq!(request_image_count(&req), 6);
+        let counts = admit_request(&req, true, false).unwrap();
+        assert_eq!(counts.images, 6);
+        assert_eq!(counts.audio, 0);
     }
 }

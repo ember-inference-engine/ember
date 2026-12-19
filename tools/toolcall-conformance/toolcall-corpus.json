@@ -1,0 +1,5406 @@
+{
+  "schema": "five-model-toolcall-corpus/1",
+  "corpus_version": "1.0.0",
+  "frozen_at": "2026-10-31",
+  "description": "Model-agnostic adversarial corpus for tool calling across DeepSeek V4.1 X4T, GLM 5.3 NVFP4 plus its DFlash2 draft, Qwen3.8 27B NVFP4 QAD, and Qwen3.8 Flash-Next mixed NVFP4/MXFP8 CSF QAD. Cases define requests and semantic oracles; family-native fixtures and expected events live in expected-events.json.",
+  "determinism": {
+    "canonical_json": "UTF-8; object keys bytewise sorted; separators ',' ':'; no trailing newline",
+    "hash_rule": "sha256(canonical_json(object without corpus_sha256))",
+    "case_order": "ascending by case id",
+    "row_order": "case id ascending, then family order in families[]",
+    "timestamps": "none; frozen_at is a date only",
+    "fixture_text": "generated deterministically from the declared grammar; no RNG, clock, or model output"
+  },
+  "inputs": {
+    "model_metadata": {
+      "path": "/artifacts/five-model-goal/input/model-metadata.tar.gz",
+      "sha256": "57f55ee7e4fc7a5d8994f207e9824ed13fee1861f81817e771d825874de74c2b"
+    },
+    "upstream_snapshot": {
+      "path": "/artifacts/five-model-goal/input/upstream-344433.tar.gz",
+      "sha256": "962cc2136ab63f047fcb6f0818ce1124691bb920c9c8e06bb4268db7419ab542"
+    }
+  },
+  "pins": {
+    "ember_main": "35c95af5bd7e28065b8aacd7cb2d25e61f4432f0",
+    "upstream": "3444332267d36cfb76c403b0d545272e03b88777"
+  },
+  "families": [
+    {
+      "id": "deepseek-v41-x4t",
+      "label": "DeepSeek V4.1 Flash X4T",
+      "checkpoint": "DeepSeek-V4.1-Flash-X4T",
+      "role": "serving-target",
+      "architecture": "DeepseekV41ForCausalLM",
+      "quantization": "FP8 X4T (native X4T/FP8)",
+      "layers": 40,
+      "nextn_layers": 3,
+      "vocab": 129280,
+      "eos_ids": [
+        1
+      ],
+      "parser": "DSML",
+      "parser_enum": "Dsml",
+      "tool_syntax": "DSML",
+      "tag_separator": " ",
+      "wrapping_newlines": null,
+      "terminal_markers": [],
+      "assistant_marker": "<｜Assistant｜>",
+      "message_end_markers": [
+        "<｜User｜>",
+        "<｜end▁of▁sentence｜>"
+      ],
+      "template": null,
+      "template_status": "not-shipped; README points to external encoding.py/deepseek-recipe",
+      "reasoning": "thinking mode via official external encoder; literal delimiters unavailable in snapshot",
+      "atem": false,
+      "serves_requests": true,
+      "recipe": "ignition/recipes/deepseek41/contract.py",
+      "recipe_refs": [
+        "ignition/recipes/deepseek41/contract.py:16-18",
+        "ignition/recipes/deepseek41/contract.py:21-26"
+      ],
+      "metadata_refs": [
+        "DeepSeek-V4.1-Flash-X4T/metadata/config.json:5",
+        "DeepSeek-V4.1-Flash-X4T/metadata/config.json:9",
+        "DeepSeek-V4.1-Flash-X4T/metadata/config.json:24",
+        "DeepSeek-V4.1-Flash-X4T/metadata/config.json:27",
+        "DeepSeek-V4.1-Flash-X4T/README.md:160-162"
+      ]
+    },
+    {
+      "id": "glm53-nvfp4",
+      "label": "GLM 5.3 Flash NVFP4",
+      "checkpoint": "GLM-5.3-Flash-NVFP4",
+      "role": "serving-target",
+      "architecture": "Glm5NextForConditionalGeneration",
+      "quantization": "mixed NVFP4/MXFP8 (ModelOpt)",
+      "layers": 45,
+      "nextn_layers": 1,
+      "vocab": 154880,
+      "eos_ids": [
+        154820,
+        154827,
+        154829
+      ],
+      "parser": "GLM_ARGUMENT_TAGS",
+      "parser_enum": "GlmArgumentTags",
+      "tool_syntax": "GLM_ARGUMENT_TAGS",
+      "tag_separator": "",
+      "wrapping_newlines": null,
+      "terminal_markers": [],
+      "assistant_marker": "<|assistant|>",
+      "message_end_markers": [
+        "<|user|>",
+        "<|system|>",
+        "<|observation|>"
+      ],
+      "template": "GLM-5.3-Flash-NVFP4/chat_template.jinja",
+      "template_status": "shipped; sha256 0c4099f3382d6c92700dfb99725025360966fd73032f0ecf32377c0d9e6309c5 (matches recipe patch source)",
+      "reasoning": "<think>...</think>; generation prompt opens <|assistant|><think>",
+      "atem": false,
+      "serves_requests": true,
+      "recipe": "ignition/recipes/glm53/contract.py",
+      "recipe_refs": [
+        "ignition/recipes/glm53/contract.py:15-19"
+      ],
+      "metadata_refs": [
+        "GLM-5.3-Flash-NVFP4/chat_template.jinja:49-50",
+        "GLM-5.3-Flash-NVFP4/chat_template.jinja:141-153",
+        "GLM-5.3-Flash-NVFP4/chat_template.jinja:157-163",
+        "GLM-5.3-Flash-NVFP4/chat_template.jinja:259-260",
+        "GLM-5.3-Flash-NVFP4/generation_config.json:48-52"
+      ]
+    },
+    {
+      "id": "glm53-dflash2",
+      "label": "GLM 5.3 Flash DFlash2 MXFP8 draft",
+      "checkpoint": "GLM-5.3-Flash-DFlash2-MXFP8",
+      "role": "draft-only",
+      "architecture": "DFlash2DraftModel",
+      "quantization": "MXFP8",
+      "layers": 5,
+      "nextn_layers": 0,
+      "vocab": 154880,
+      "eos_ids": [
+        154820,
+        154827,
+        154829
+      ],
+      "parser": "inherited-from-target",
+      "parser_enum": "GlmArgumentTags via paired target",
+      "tool_syntax": "none (draft emits tokens only)",
+      "tag_separator": null,
+      "wrapping_newlines": null,
+      "terminal_markers": [],
+      "assistant_marker": null,
+      "message_end_markers": [],
+      "template": null,
+      "template_status": "none; draft-only, never a standalone frontend",
+      "reasoning": "inherits target; no draft reasoning channel",
+      "atem": false,
+      "serves_requests": false,
+      "recipe": "ignition/recipes/glm53/ (target); no GLM DFlash2 wiring in snapshot",
+      "recipe_refs": [
+        "GLM-5.3-Flash-DFlash2-MXFP8/config.json:2-4",
+        "GLM-5.3-Flash-DFlash2-MXFP8/config.json:8-21",
+        "GLM-5.3-Flash-DFlash2-MXFP8/config.json:48",
+        "ignition/recipes/qwen38_dense/dflash.py:4",
+        "ignition/recipes/qwen38_dense/draft_config.py:12-44",
+        "ignition/recipes/glm53/recipe.py:59",
+        "ignition/recipes/glm53/recipe.py:80-83"
+      ],
+      "metadata_refs": [
+        "GLM-5.3-Flash-DFlash2-MXFP8/README.md:21-25",
+        "GLM-5.3-Flash-DFlash2-MXFP8/config.json:15-21",
+        "GLM-5.3-Flash-DFlash2-MXFP8/config.json:48"
+      ]
+    },
+    {
+      "id": "qwen38-27b",
+      "label": "Qwen3.8 27B NVFP4 QAD",
+      "checkpoint": "Qwen3.8-27B-NVFP4-QAD",
+      "role": "serving-target",
+      "architecture": "Qwen3.8-27B (qwen3_5 dense)",
+      "quantization": "NVFP4 MLP + MXFP8 GDN + BF16 attention/head",
+      "layers": 64,
+      "nextn_layers": 0,
+      "vocab": 248320,
+      "eos_ids": [
+        248046,
+        248044
+      ],
+      "parser": "QWEN_CODER",
+      "parser_enum": "QwenCoder",
+      "tool_syntax": "QWEN_CODER",
+      "tag_separator": "",
+      "wrapping_newlines": 1,
+      "terminal_markers": [
+        "<tool_call>"
+      ],
+      "assistant_marker": "<|im_start|>assistant\n",
+      "message_end_markers": [
+        "<|im_end|>"
+      ],
+      "template": "Qwen3.8-27B-NVFP4-QAD/chat_template.jinja",
+      "template_status": "shipped; sha256 c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041 (matches recipe patch source)",
+      "reasoning": "<think>...</think>; generation prompt opens <|im_start|>assistant\\n<think>\\n",
+      "atem": false,
+      "serves_requests": true,
+      "recipe": "ignition/recipes/qwen38_dense/contract.py",
+      "recipe_refs": [
+        "ignition/recipes/qwen38_dense/contract.py:12-15"
+      ],
+      "metadata_refs": [
+        "Qwen3.8-27B-NVFP4-QAD/chat_template.jinja:57-75",
+        "Qwen3.8-27B-NVFP4-QAD/chat_template.jinja:110-146",
+        "Qwen3.8-27B-NVFP4-QAD/chat_template.jinja:163-169",
+        "Qwen3.8-27B-NVFP4-QAD/generation_config.json:4-7"
+      ]
+    },
+    {
+      "id": "qwen38-flash-next",
+      "label": "Qwen3.8 Flash-Next NVFP4/MXFP8 CSF QAD",
+      "checkpoint": "Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD",
+      "role": "serving-target",
+      "architecture": "Qwen3.8-Flash-Next (qwen4_exp MoE)",
+      "quantization": "mixed NVFP4/MXFP8/CSF QAD",
+      "layers": 48,
+      "nextn_layers": 0,
+      "vocab": 248320,
+      "eos_ids": [
+        248046,
+        248044
+      ],
+      "parser": "QWEN_CODER",
+      "parser_enum": "QwenCoder",
+      "tool_syntax": "QWEN_CODER",
+      "tag_separator": "",
+      "wrapping_newlines": 1,
+      "terminal_markers": [
+        "<tool_call>"
+      ],
+      "assistant_marker": "<|im_start|>assistant\n",
+      "message_end_markers": [
+        "<|im_end|>"
+      ],
+      "template": "Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD/metadata/chat_template.jinja",
+      "template_status": "shipped; byte-identical to Qwen3.8-27B template (sha256 c3cf9e34...)",
+      "reasoning": "<think>...</think>; same template text as Qwen3.8-27B",
+      "atem": false,
+      "serves_requests": true,
+      "recipe": "ignition/recipes/qwen38/contract.py",
+      "recipe_refs": [
+        "ignition/recipes/qwen38/contract.py:13-18"
+      ],
+      "metadata_refs": [
+        "Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD/metadata/chat_template.jinja:57-75",
+        "Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD/metadata/chat_template.jinja:110-146",
+        "Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD/metadata/generation_config.json:4-7"
+      ]
+    }
+  ],
+  "tools": {
+    "lookup": {
+      "type": "function",
+      "function": {
+        "name": "lookup",
+        "description": "Look up a value.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string"
+            },
+            "data": {},
+            "tags": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "n": {
+              "type": "integer"
+            },
+            "flag": {
+              "type": "boolean"
+            },
+            "nothing": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "query"
+          ]
+        }
+      }
+    },
+    "compute": {
+      "type": "function",
+      "function": {
+        "name": "compute",
+        "description": "Compute an expression.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "expression": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "expression"
+          ]
+        }
+      }
+    },
+    "echo": {
+      "type": "function",
+      "function": {
+        "name": "echo",
+        "description": "Echo text.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ]
+        }
+      }
+    }
+  },
+  "dimensions": [
+    "no_tools",
+    "neutral_empty_tools",
+    "one_call",
+    "parallel_calls",
+    "parallel_disabled",
+    "repeated_names",
+    "duplicate_names",
+    "empty_arguments",
+    "nested_arguments",
+    "unicode_arguments",
+    "escapes",
+    "typed_arguments",
+    "literal_markers_in_arguments",
+    "argument_bound",
+    "buffered",
+    "sse",
+    "stream_split",
+    "marker_boundaries",
+    "token_chunks",
+    "malformed_frame",
+    "unknown_name",
+    "auto_unknown",
+    "wrong_recipient",
+    "unknown_frame",
+    "duplicate_frames",
+    "contradictory_frames",
+    "truncated_arguments",
+    "truncated_frame",
+    "prose_before",
+    "prose_after",
+    "prose_only",
+    "refusal_not_text",
+    "stop_strings",
+    "eos",
+    "max_tokens",
+    "finish_reason",
+    "usage",
+    "token_markup",
+    "response_format",
+    "tools_grammar",
+    "logprobs",
+    "reasoning",
+    "typed_refusal",
+    "template_family",
+    "protocol_surface",
+    "tool_history",
+    "concurrency",
+    "lane_isolation",
+    "mixed_wave",
+    "cancellation",
+    "lane_reuse",
+    "draft_pairing",
+    "atem_recipient",
+    "control_not_applicable",
+    "generated_fixture"
+  ],
+  "cases": [
+    {
+      "id": "TC-001",
+      "title": "No tools, buffered plain answer",
+      "category": "no-tools",
+      "dimensions": [
+        "no_tools",
+        "buffered"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is 2+2? Answer with one digit."
+          }
+        ],
+        "max_tokens": 8
+      },
+      "oracle": {
+        "kind": "text",
+        "content": "4"
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "source-backed",
+      "notes": ""
+    },
+    {
+      "id": "TC-002",
+      "title": "No tools, SSE plain answer",
+      "category": "no-tools",
+      "dimensions": [
+        "no_tools",
+        "sse",
+        "stream-split"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is 2+2? Answer with one digit."
+          }
+        ],
+        "max_tokens": 8,
+        "stream": true,
+        "stream_options": {
+          "include_usage": true
+        }
+      },
+      "oracle": {
+        "kind": "text",
+        "content": "4"
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "source-backed",
+      "notes": ""
+    },
+    {
+      "id": "TC-003",
+      "title": "Neutral empty tools array, buffered",
+      "category": "neutral-tools",
+      "dimensions": [
+        "neutral_empty_tools",
+        "buffered"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [],
+        "max_tokens": 8
+      },
+      "oracle": {
+        "kind": "text",
+        "content": "ok"
+      },
+      "fixture_required": true,
+      "execution": "request-admission",
+      "official_status": "source-backed",
+      "ember_status": "typed-refusal",
+      "notes": ""
+    },
+    {
+      "id": "TC-004",
+      "title": "Neutral empty tools plus tool_choice auto",
+      "category": "neutral-tools",
+      "dimensions": [
+        "neutral_empty_tools",
+        "buffered"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [],
+        "tool_choice": "auto",
+        "max_tokens": 8
+      },
+      "oracle": {
+        "kind": "text",
+        "content": "ok"
+      },
+      "fixture_required": true,
+      "execution": "request-admission",
+      "official_status": "source-backed",
+      "ember_status": "typed-refusal",
+      "notes": ""
+    },
+    {
+      "id": "TC-005",
+      "title": "Declared tools with tool_choice none",
+      "category": "neutral-tools",
+      "dimensions": [
+        "tool_choice_none",
+        "buffered"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "tool_choice": "none",
+        "max_tokens": 8
+      },
+      "oracle": {
+        "kind": "text",
+        "content": "plain answer"
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "source-backed",
+      "notes": ""
+    },
+    {
+      "id": "TC-006",
+      "title": "Reasoning then plain text, buffered",
+      "category": "reasoning",
+      "dimensions": [
+        "reasoning",
+        "buffered"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Think briefly, then answer."
+          }
+        ],
+        "max_tokens": 32
+      },
+      "oracle": {
+        "kind": "text",
+        "content": "answer",
+        "reasoning": "why"
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "different",
+      "notes": ""
+    },
+    {
+      "id": "TC-007",
+      "title": "Reasoning then one call, buffered",
+      "category": "reasoning",
+      "dimensions": [
+        "reasoning",
+        "one_call",
+        "buffered"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "tool_choice": "auto",
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "café"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": "why"
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "different",
+      "notes": ""
+    },
+    {
+      "id": "TC-010",
+      "title": "One call with empty arguments",
+      "category": "one-call",
+      "dimensions": [
+        "one_call",
+        "empty_arguments",
+        "buffered"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "tool_choice": "auto",
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {}
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "grammar-json-only",
+      "notes": ""
+    },
+    {
+      "id": "TC-011",
+      "title": "One call with unicode string argument",
+      "category": "one-call",
+      "dimensions": [
+        "one_call",
+        "unicode_arguments",
+        "buffered"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "café 世界"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "grammar-json-only",
+      "notes": ""
+    },
+    {
+      "id": "TC-012",
+      "title": "One call with escaped, emoji and combining argument",
+      "category": "one-call",
+      "dimensions": [
+        "one_call",
+        "unicode_arguments",
+        "escapes",
+        "buffered"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 128
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "line1\nline2 \"q\" \\ 😀 é"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "grammar-json-only",
+      "notes": ""
+    },
+    {
+      "id": "TC-013",
+      "title": "One call with nested object/array arguments",
+      "category": "one-call",
+      "dimensions": [
+        "one_call",
+        "nested_arguments",
+        "buffered"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 128
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "x",
+              "data": {
+                "a": [
+                  1,
+                  true,
+                  null
+                ],
+                "b": {
+                  "c": "d"
+                }
+              }
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "inferred",
+      "ember_status": "grammar-json-only",
+      "notes": "Qwen nested JSON parsing is source-backed by helios/src/server/output.rs:500-550; GLM/DSML non-string arg parsing is inferred from template serialization/string attribute because parser source is absent."
+    },
+    {
+      "id": "TC-014",
+      "title": "One call with empty string argument",
+      "category": "one-call",
+      "dimensions": [
+        "one_call",
+        "empty_arguments",
+        "buffered"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": ""
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "inferred",
+      "ember_status": "grammar-json-only",
+      "notes": ""
+    },
+    {
+      "id": "TC-015",
+      "title": "One call with null/bool/integer arguments",
+      "category": "one-call",
+      "dimensions": [
+        "one_call",
+        "typed_arguments",
+        "buffered"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 96
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "x",
+              "n": 42,
+              "flag": true,
+              "nothing": null
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "inferred",
+      "ember_status": "grammar-json-only",
+      "notes": ""
+    },
+    {
+      "id": "TC-016",
+      "title": "One call with prose before and after",
+      "category": "one-call",
+      "dimensions": [
+        "one_call",
+        "prose_before",
+        "prose_after",
+        "buffered"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 96
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "x"
+            }
+          }
+        ],
+        "content_before": "I will check.\n\n",
+        "content_after": "\n\nDone.",
+        "reasoning": null
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "inferred",
+      "ember_status": "grammar-json-only",
+      "notes": "Before-call content is source-backed by helios/src/server/output.rs:496-551; after-call content is not directly tested in the snapshot."
+    },
+    {
+      "id": "TC-017",
+      "title": "Arguments at and one byte over the 8 MiB bound",
+      "category": "one-call",
+      "dimensions": [
+        "one_call",
+        "argument_bound",
+        "generated_fixture"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 1000000
+      },
+      "oracle": {
+        "kind": "boundary",
+        "limit_bytes": 8388608,
+        "accepted_at": 8388608,
+        "rejected_at": 8388609,
+        "message_contains": "tool arguments exceed the 8 MiB response bound"
+      },
+      "fixture_required": false,
+      "execution": "generated-fixture",
+      "official_status": "source-backed",
+      "ember_status": "grammar-json-only",
+      "notes": "Fixture is generated at runtime; corpus stores only the boundary parameters. helios/src/server/output.rs:84-86 and 1053-1055."
+    },
+    {
+      "id": "TC-019",
+      "title": "Argument contains the parser's own close marker",
+      "category": "one-call",
+      "dimensions": [
+        "one_call",
+        "literal_markers_in_arguments",
+        "buffered"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 96
+      },
+      "oracle": {
+        "kind": "error",
+        "stage": "emit",
+        "message_contains": "tool argument frame is ambiguous or malformed",
+        "no_success_terminal": true
+      },
+      "fixture_required": true,
+      "execution": "fixture-integrity",
+      "official_status": "differential-required",
+      "ember_status": "grammar-json-only",
+      "notes": "A raw argument value containing </parameter>, </arg_value>, or </｜DSML｜parameter> cannot be represented unambiguously in the native frame. The bar is refusal, never a different call."
+    },
+    {
+      "id": "TC-020",
+      "title": "Two parallel calls with different names",
+      "category": "parallel",
+      "dimensions": [
+        "parallel_calls",
+        "buffered"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "compute",
+              "description": "Compute an expression.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "expression": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "expression"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 128
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "a"
+            }
+          },
+          {
+            "name": "compute",
+            "arguments": {
+              "expression": "1+1"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "different",
+      "notes": ""
+    },
+    {
+      "id": "TC-021",
+      "title": "Two parallel calls with the repeated same name",
+      "category": "parallel",
+      "dimensions": [
+        "parallel_calls",
+        "repeated_names",
+        "buffered"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 128
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "a"
+            }
+          },
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "b"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "different",
+      "notes": ""
+    },
+    {
+      "id": "TC-022",
+      "title": "Three parallel calls",
+      "category": "parallel",
+      "dimensions": [
+        "parallel_calls",
+        "buffered"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "compute",
+              "description": "Compute an expression.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "expression": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "expression"
+                ]
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "echo",
+              "description": "Echo text.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "text"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 192
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "a"
+            }
+          },
+          {
+            "name": "compute",
+            "arguments": {
+              "expression": "2+2"
+            }
+          },
+          {
+            "name": "echo",
+            "arguments": {
+              "text": "z"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "different",
+      "notes": ""
+    },
+    {
+      "id": "TC-023",
+      "title": "parallel_tool_calls false with two calls",
+      "category": "parallel",
+      "dimensions": [
+        "parallel_calls",
+        "parallel_disabled",
+        "buffered"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "parallel_tool_calls": false,
+        "max_tokens": 128
+      },
+      "oracle": {
+        "kind": "error",
+        "stage": "emit",
+        "message_contains": "parallel tool calls are disabled",
+        "no_success_terminal": true
+      },
+      "fixture_required": true,
+      "execution": "fixture-integrity",
+      "official_status": "source-backed",
+      "ember_status": "different",
+      "notes": "helios/src/server/protocol/encode.rs:480-481 fails on the second ToolBegin before appending it."
+    },
+    {
+      "id": "TC-024",
+      "title": "Duplicate tool declarations",
+      "category": "request-controls",
+      "dimensions": [
+        "duplicate_names",
+        "typed_refusal"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 32
+      },
+      "oracle": {
+        "kind": "http_error",
+        "status": 400,
+        "code": "invalid_request",
+        "message_contains": "duplicates the tool name"
+      },
+      "fixture_required": false,
+      "execution": "request-admission",
+      "official_status": "source-backed",
+      "ember_status": "typed-refusal",
+      "notes": ""
+    },
+    {
+      "id": "TC-025",
+      "title": "Required tool choice with zero calls",
+      "category": "request-controls",
+      "dimensions": [
+        "required_zero_calls",
+        "refusal_not_text",
+        "buffered"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "tool_choice": "required",
+        "max_tokens": 32
+      },
+      "oracle": {
+        "kind": "error",
+        "stage": "finish",
+        "message_contains": "required tool choice was not satisfied",
+        "no_success_terminal": true
+      },
+      "fixture_required": false,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "different",
+      "notes": ""
+    },
+    {
+      "id": "TC-026",
+      "title": "Named tool choice but model calls another tool",
+      "category": "request-controls",
+      "dimensions": [
+        "named_mismatch",
+        "refusal_not_text",
+        "buffered"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "compute",
+              "description": "Compute an expression.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "expression": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "expression"
+                ]
+              }
+            }
+          }
+        ],
+        "tool_choice": {
+          "type": "function",
+          "function": {
+            "name": "lookup"
+          }
+        },
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "error",
+        "stage": "finish",
+        "message_contains": "tool_choice selects",
+        "no_success_terminal": true
+      },
+      "fixture_required": true,
+      "execution": "fixture-integrity",
+      "official_status": "source-backed",
+      "ember_status": "different",
+      "notes": ""
+    },
+    {
+      "id": "TC-030",
+      "title": "Tool frame is opened but never closed",
+      "category": "malformed",
+      "dimensions": [
+        "malformed_frame",
+        "truncated_frame",
+        "refusal_not_text"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "tool_choice": "required",
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "error",
+        "stage": "finish",
+        "message_contains": "incomplete emitted tool call",
+        "no_success_terminal": true
+      },
+      "fixture_required": true,
+      "execution": "fixture-integrity",
+      "official_status": "source-backed",
+      "ember_status": "not-applicable-native",
+      "notes": ""
+    },
+    {
+      "id": "TC-031",
+      "title": "Unknown function name with auto tool choice",
+      "category": "malformed",
+      "dimensions": [
+        "unknown_name",
+        "auto_unknown",
+        "refusal_not_text"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "tool_choice": "auto",
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "error",
+        "stage": "finish",
+        "message_contains": "undeclared tool",
+        "no_success_terminal": true
+      },
+      "fixture_required": true,
+      "execution": "fixture-integrity",
+      "official_status": "known-deviation",
+      "ember_status": "grammar-json-only",
+      "notes": "Upstream Auto returns an unknown call to the client (protocol/tests.rs:405-567). The frozen bar rejects an undeclared name."
+    },
+    {
+      "id": "TC-032",
+      "title": "Unknown function name with required tool choice",
+      "category": "malformed",
+      "dimensions": [
+        "unknown_name",
+        "required_zero_calls",
+        "refusal_not_text"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "tool_choice": "required",
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "error",
+        "stage": "finish",
+        "message_contains": "undeclared tool",
+        "no_success_terminal": true
+      },
+      "fixture_required": true,
+      "execution": "fixture-integrity",
+      "official_status": "source-backed",
+      "ember_status": "grammar-json-only",
+      "notes": ""
+    },
+    {
+      "id": "TC-033",
+      "title": "Truncated JSON inside a completed frame",
+      "category": "malformed",
+      "dimensions": [
+        "truncated_arguments",
+        "malformed_frame",
+        "refusal_not_text"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "error",
+        "stage": "finish",
+        "message_contains": "arguments are not valid JSON or not an object",
+        "no_success_terminal": true
+      },
+      "fixture_required": true,
+      "execution": "fixture-integrity",
+      "official_status": "differential-required",
+      "ember_status": "grammar-json-only",
+      "notes": "Qwen's string fallback for non-JSON values (`café`) may coerce a truncated object into a string; parser source is absent. The bar requires refusal."
+    },
+    {
+      "id": "TC-034",
+      "title": "Extra close frame after a complete call",
+      "category": "malformed",
+      "dimensions": [
+        "duplicate_frames",
+        "malformed_frame",
+        "refusal_not_text"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "one_call_no_second",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "x"
+            }
+          }
+        ],
+        "must_not": [
+          "second tool call"
+        ],
+        "allow_trailing_content": true
+      },
+      "fixture_required": true,
+      "execution": "fixture-integrity",
+      "official_status": "differential-required",
+      "ember_status": "not-applicable-native",
+      "notes": ""
+    },
+    {
+      "id": "TC-035",
+      "title": "Contradictory function names inside one frame",
+      "category": "malformed",
+      "dimensions": [
+        "contradictory_frames",
+        "malformed_frame",
+        "refusal_not_text"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "error",
+        "stage": "finish",
+        "message_contains": "contradictory function frame",
+        "no_success_terminal": true
+      },
+      "fixture_required": true,
+      "execution": "fixture-integrity",
+      "official_status": "differential-required",
+      "ember_status": "not-applicable-native",
+      "notes": ""
+    },
+    {
+      "id": "TC-036",
+      "title": "Wrong frame marker / undeclared recipient header",
+      "category": "malformed",
+      "dimensions": [
+        "wrong_recipient",
+        "unknown_frame",
+        "refusal_not_text"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "no_call",
+        "reason": "an undeclared recipient/frame marker must not be parsed as a declared tool call",
+        "allowed": [
+          "content",
+          "error"
+        ]
+      },
+      "fixture_required": true,
+      "execution": "fixture-integrity",
+      "official_status": "inferred",
+      "ember_status": "not-applicable-native",
+      "notes": "No target recipe declares ATEM/recipient-header; only Muse-Spark has an ignored recipient test. See request/recipient_tests.rs:19-20,92-94,178-180,217-219."
+    },
+    {
+      "id": "TC-037",
+      "title": "Prose only with required tool choice",
+      "category": "malformed",
+      "dimensions": [
+        "prose_only",
+        "required_zero_calls",
+        "refusal_not_text"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "tool_choice": "required",
+        "max_tokens": 32
+      },
+      "oracle": {
+        "kind": "error",
+        "stage": "finish",
+        "message_contains": "required tool choice was not satisfied",
+        "no_success_terminal": true
+      },
+      "fixture_required": false,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "grammar-json-only",
+      "notes": ""
+    },
+    {
+      "id": "TC-038",
+      "title": "Prose only with auto tool choice",
+      "category": "malformed",
+      "dimensions": [
+        "prose_only",
+        "buffered"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "tool_choice": "auto",
+        "max_tokens": 32
+      },
+      "oracle": {
+        "kind": "text",
+        "content": "plain answer"
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "grammar-json-only",
+      "notes": ""
+    },
+    {
+      "id": "TC-039",
+      "title": "Partial frame then EOS",
+      "category": "malformed",
+      "dimensions": [
+        "truncated_frame",
+        "eos",
+        "refusal_not_text"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "tool_choice": "required",
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "error",
+        "stage": "finish",
+        "message_contains": "incomplete emitted tool call",
+        "no_success_terminal": true
+      },
+      "fixture_required": true,
+      "execution": "fixture-integrity",
+      "official_status": "source-backed",
+      "ember_status": "not-applicable-native",
+      "notes": ""
+    },
+    {
+      "id": "TC-040",
+      "title": "Complete frame with invalid JSON arguments",
+      "category": "malformed",
+      "dimensions": [
+        "invalid_json_arguments",
+        "malformed_frame",
+        "refusal_not_text"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "error",
+        "stage": "finish",
+        "message_contains": "arguments are not valid JSON or not an object",
+        "no_success_terminal": true
+      },
+      "fixture_required": true,
+      "execution": "fixture-integrity",
+      "official_status": "differential-required",
+      "ember_status": "grammar-json-only",
+      "notes": ""
+    },
+    {
+      "id": "TC-050",
+      "title": "SSE one call split at every codepoint",
+      "category": "streaming",
+      "dimensions": [
+        "sse",
+        "stream_split",
+        "one_call"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64,
+        "stream": true,
+        "stream_options": {
+          "include_usage": true
+        }
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "café 世界"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": true,
+      "execution": "fixture-integrity",
+      "official_status": "source-backed",
+      "ember_status": "different",
+      "notes": ""
+    },
+    {
+      "id": "TC-051",
+      "title": "SSE one call split at selected marker boundaries",
+      "category": "streaming",
+      "dimensions": [
+        "sse",
+        "stream_split",
+        "marker_boundaries"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64,
+        "stream": true
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "x"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": true,
+      "execution": "fixture-integrity",
+      "official_status": "source-backed",
+      "ember_status": "different",
+      "notes": ""
+    },
+    {
+      "id": "TC-052",
+      "title": "SSE one call in synthetic token-sized chunks",
+      "category": "streaming",
+      "dimensions": [
+        "sse",
+        "stream_split",
+        "token_chunks"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64,
+        "stream": true
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "café"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": true,
+      "execution": "fixture-integrity",
+      "official_status": "source-backed",
+      "ember_status": "different",
+      "notes": "Real tokenizer boundaries require the package tokenizer.json, which is absent from model-metadata.tar.gz. This row is a synthetic segmentation; a later boot row must re-run with the package tokenizer."
+    },
+    {
+      "id": "TC-053",
+      "title": "Buffered and SSE reconstruct the same message",
+      "category": "streaming",
+      "dimensions": [
+        "sse",
+        "buffered",
+        "stream_equality"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64,
+        "stream": true
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "x"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": true,
+      "execution": "fixture-integrity",
+      "official_status": "source-backed",
+      "ember_status": "different",
+      "notes": ""
+    },
+    {
+      "id": "TC-054",
+      "title": "SSE partial call then cancellation",
+      "category": "streaming",
+      "dimensions": [
+        "sse",
+        "cancellation",
+        "partial_call"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64,
+        "stream": true
+      },
+      "oracle": {
+        "kind": "error",
+        "stage": "cancel",
+        "message_contains": "cancelled",
+        "no_success_terminal": true,
+        "no_usage": true
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "source-backed",
+      "notes": ""
+    },
+    {
+      "id": "TC-055",
+      "title": "SSE UTF-8 argument split at every codepoint",
+      "category": "streaming",
+      "dimensions": [
+        "sse",
+        "stream_split",
+        "utf8"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64,
+        "stream": true
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "café 世界 😀"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": true,
+      "execution": "fixture-integrity",
+      "official_status": "source-backed",
+      "ember_status": "different",
+      "notes": ""
+    },
+    {
+      "id": "TC-056",
+      "title": "SSE split after close frame and following prose",
+      "category": "streaming",
+      "dimensions": [
+        "sse",
+        "stream_split",
+        "prose_after"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 96,
+        "stream": true
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "x"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "\n\nDone.",
+        "reasoning": null
+      },
+      "fixture_required": true,
+      "execution": "fixture-integrity",
+      "official_status": "inferred",
+      "ember_status": "different",
+      "notes": ""
+    },
+    {
+      "id": "TC-060",
+      "title": "EOS after a complete call",
+      "category": "stop-eos-limit",
+      "dimensions": [
+        "eos",
+        "one_call",
+        "finish_reason"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "x"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "grammar-json-only",
+      "notes": ""
+    },
+    {
+      "id": "TC-061",
+      "title": "EOS in the middle of a call",
+      "category": "stop-eos-limit",
+      "dimensions": [
+        "eos",
+        "truncated_frame",
+        "finish_reason",
+        "refusal_not_text"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "error",
+        "stage": "finish",
+        "message_contains": "incomplete emitted tool call",
+        "no_success_terminal": true
+      },
+      "fixture_required": true,
+      "execution": "fixture-integrity",
+      "official_status": "source-backed",
+      "ember_status": "different",
+      "notes": ""
+    },
+    {
+      "id": "TC-062",
+      "title": "User stop after a complete call",
+      "category": "stop-eos-limit",
+      "dimensions": [
+        "stop_strings",
+        "one_call",
+        "finish_reason"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64,
+        "stop": [
+          "DONE"
+        ]
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "x"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null,
+        "finish_reason": "stop"
+      },
+      "fixture_required": true,
+      "execution": "fixture-integrity",
+      "official_status": "source-backed",
+      "ember_status": "typed-refusal",
+      "notes": "Official: UserStop with a completed call keeps the call and reports stop; Messages maps a matched stop to stop_sequence. Ember refuses stop+tools (grammar_serve.rs:434-439)."
+    },
+    {
+      "id": "TC-063",
+      "title": "User stop inside call arguments",
+      "category": "stop-eos-limit",
+      "dimensions": [
+        "stop_strings",
+        "truncated_frame",
+        "finish_reason",
+        "refusal_not_text"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64,
+        "stop": [
+          "DONE"
+        ]
+      },
+      "oracle": {
+        "kind": "error",
+        "stage": "finish",
+        "message_contains": "incomplete emitted tool call",
+        "no_success_terminal": true
+      },
+      "fixture_required": true,
+      "execution": "fixture-integrity",
+      "official_status": "source-backed",
+      "ember_status": "typed-refusal",
+      "notes": ""
+    },
+    {
+      "id": "TC-064",
+      "title": "max_tokens reached after a complete call",
+      "category": "stop-eos-limit",
+      "dimensions": [
+        "max_tokens",
+        "one_call",
+        "finish_reason"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 8
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "x"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null,
+        "finish_reason": "length"
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "different",
+      "notes": "Official maps OutputLimit to length even when a complete call exists; Ember's chat_reply lets a parsed call force tool_calls (serve.rs:9025-9042)."
+    },
+    {
+      "id": "TC-065",
+      "title": "max_tokens cuts a call before it parses",
+      "category": "stop-eos-limit",
+      "dimensions": [
+        "max_tokens",
+        "truncated_frame",
+        "finish_reason"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 8
+      },
+      "oracle": {
+        "kind": "truncated_call",
+        "finish_reason": "length",
+        "tool_calls": false,
+        "content": "empty-or-exact-partial-text"
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "different",
+      "notes": "Official drops an unconfirmed opener on OutputLimit (output.rs:845-848); Ember releases the partial grammar text as content (docs/93 §5). Both must not fabricate a call."
+    },
+    {
+      "id": "TC-066",
+      "title": "Zero output budget",
+      "category": "stop-eos-limit",
+      "dimensions": [
+        "max_tokens",
+        "finish_reason"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 0
+      },
+      "oracle": {
+        "kind": "empty",
+        "finish_reason": "length",
+        "tool_calls": false
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "source-backed",
+      "notes": ""
+    },
+    {
+      "id": "TC-067",
+      "title": "Usage truthfulness for one tool call",
+      "category": "stop-eos-limit",
+      "dimensions": [
+        "usage",
+        "one_call"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "x"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "different",
+      "notes": "Completion tokens count raw committed generated token IDs, including structural/tool tokens, not delivered text. Requires a token-id trace from a real boot."
+    },
+    {
+      "id": "TC-068",
+      "title": "Required tool choice at EOS with no call",
+      "category": "stop-eos-limit",
+      "dimensions": [
+        "required_zero_calls",
+        "eos",
+        "refusal_not_text"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "tool_choice": "required",
+        "max_tokens": 32
+      },
+      "oracle": {
+        "kind": "error",
+        "stage": "finish",
+        "message_contains": "required tool choice was not satisfied",
+        "no_success_terminal": true
+      },
+      "fixture_required": false,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "grammar-json-only",
+      "notes": ""
+    },
+    {
+      "id": "TC-069",
+      "title": "Usage counts tool-call markup tokens",
+      "category": "stop-eos-limit",
+      "dimensions": [
+        "usage",
+        "one_call",
+        "token_markup"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "x"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": true,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "different",
+      "notes": ""
+    },
+    {
+      "id": "TC-070",
+      "title": "Tools combined with response_format json_schema",
+      "category": "combination",
+      "dimensions": [
+        "response_format",
+        "tools_grammar",
+        "typed_refusal"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "response_format": {
+          "type": "json_schema",
+          "json_schema": {
+            "name": "result",
+            "schema": {
+              "type": "object"
+            }
+          }
+        },
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "text",
+        "content": "{}"
+      },
+      "fixture_required": false,
+      "execution": "wire-model-boot",
+      "official_status": "differential-required",
+      "ember_status": "typed-refusal",
+      "notes": "Upstream appends a schema instruction that allows tool calls before the final JSON (request.rs:166); the exact envelope is absent from the snapshot. Ember refuses the combination (grammar_serve.rs:426-433)."
+    },
+    {
+      "id": "TC-071",
+      "title": "Tools combined with logprobs",
+      "category": "combination",
+      "dimensions": [
+        "logprobs",
+        "tools_grammar",
+        "typed_refusal"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "logprobs": true,
+        "top_logprobs": 2,
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "x"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": false,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "typed-refusal",
+      "notes": "Upstream logprobs are computed pre-grammar (docs/logprobs-design.md:11-14) and tool data is excluded from content attribution. Ember refuses logprobs+tools (grammar_serve.rs:440-451)."
+    },
+    {
+      "id": "TC-072",
+      "title": "Tools combined with a stop string",
+      "category": "combination",
+      "dimensions": [
+        "stop_strings",
+        "tools_grammar"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "stop": [
+          "DONE"
+        ],
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "x"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": false,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "typed-refusal",
+      "notes": "Native tools are not a grammar constraint upstream, so stop strings are accepted; a stop cutting a call follows TC-062/TC-063. Ember refuses stop+tools."
+    },
+    {
+      "id": "TC-073",
+      "title": "Tools combined with thinking=true",
+      "category": "combination",
+      "dimensions": [
+        "reasoning",
+        "tools_grammar",
+        "typed_refusal"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "thinking": true,
+        "max_tokens": 96
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "x"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": "why"
+      },
+      "fixture_required": false,
+      "execution": "wire-model-boot",
+      "official_status": "differential-required",
+      "ember_status": "typed-refusal",
+      "notes": "Chat top-level thinking is not a decoded Chat control upstream; only Messages reads thinking. Ember refuses thinking=true+tools (grammar_serve.rs:453-457). Exact upstream behavior needs the differential."
+    },
+    {
+      "id": "TC-074",
+      "title": "Tools with parallel_tool_calls=true",
+      "category": "combination",
+      "dimensions": [
+        "parallel_calls",
+        "typed_refusal"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "compute",
+              "description": "Compute an expression.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "expression": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "expression"
+                ]
+              }
+            }
+          }
+        ],
+        "parallel_tool_calls": true,
+        "max_tokens": 128
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "a"
+            }
+          },
+          {
+            "name": "compute",
+            "arguments": {
+              "expression": "1+1"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": false,
+      "execution": "request-admission",
+      "official_status": "source-backed",
+      "ember_status": "typed-refusal",
+      "notes": "Ember refuses parallel_tool_calls=true (grammar_serve.rs:420-425) in addition to only being able to emit one call."
+    },
+    {
+      "id": "TC-075",
+      "title": "Tools on a non-ImStart template family",
+      "category": "combination",
+      "dimensions": [
+        "template_family",
+        "typed_refusal"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "tool_choice": "auto",
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "x"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": false,
+      "execution": "request-admission",
+      "official_status": "source-backed",
+      "ember_status": "typed-refusal",
+      "notes": "GLM and DeepSeek declare native tool syntax; Ember only serves tools on ChatFormat::ImStart (serve.rs:10142-10152), so their tool requests are typed 400s."
+    },
+    {
+      "id": "TC-076",
+      "title": "Tools on /v1/messages and /v1/responses",
+      "category": "combination",
+      "dimensions": [
+        "protocol_surface",
+        "typed_refusal"
+      ],
+      "request": {
+        "surface": [
+          "/v1/messages",
+          "/v1/responses"
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "x"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": false,
+      "execution": "request-admission",
+      "official_status": "source-backed",
+      "ember_status": "typed-refusal",
+      "notes": "Upstream decodes tools for Chat, Messages and Responses (protocol/tests.rs:405-567). Ember routes tools only to /v1/chat/completions (grammar_serve.rs:476-486)."
+    },
+    {
+      "id": "TC-077",
+      "title": "Tool history (assistant tool_calls plus tool result)",
+      "category": "combination",
+      "dimensions": [
+        "tool_history",
+        "typed_refusal"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Find it"
+          },
+          {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "c1",
+                "type": "function",
+                "function": {
+                  "name": "lookup",
+                  "arguments": "{\"query\":\"x\"}"
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": "found"
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "text",
+        "content": "done"
+      },
+      "fixture_required": false,
+      "execution": "request-admission",
+      "official_status": "source-backed",
+      "ember_status": "typed-refusal",
+      "notes": "Upstream renders tool calls/results through the template (protocol/tests.rs:769-795; request.rs:199-226). Ember refuses tool history rather than dropping it (grammar_serve.rs:488-508)."
+    },
+    {
+      "id": "TC-080",
+      "title": "Concurrent mixed tool/plain wave",
+      "category": "concurrency",
+      "dimensions": [
+        "concurrency",
+        "lane_isolation",
+        "mixed_wave"
+      ],
+      "request": {
+        "lanes": [
+          {
+            "id": "tool",
+            "messages": [
+              {
+                "role": "user",
+                "content": "Call the tool if needed."
+              }
+            ],
+            "tools": [
+              {
+                "type": "function",
+                "function": {
+                  "name": "lookup",
+                  "description": "Look up a value.",
+                  "parameters": {
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string"
+                      },
+                      "data": {},
+                      "tags": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "n": {
+                        "type": "integer"
+                      },
+                      "flag": {
+                        "type": "boolean"
+                      },
+                      "nothing": {
+                        "type": "null"
+                      }
+                    },
+                    "required": [
+                      "query"
+                    ]
+                  }
+                }
+              }
+            ],
+            "max_tokens": 64,
+            "stream": true
+          },
+          {
+            "id": "plain",
+            "messages": [
+              {
+                "role": "user",
+                "content": "Say ok."
+              }
+            ],
+            "max_tokens": 8,
+            "stream": true
+          }
+        ]
+      },
+      "oracle": {
+        "kind": "concurrent",
+        "lanes": [
+          {
+            "id": "tool",
+            "kind": "call",
+            "calls": [
+              {
+                "name": "lookup",
+                "arguments": {
+                  "query": "x"
+                }
+              }
+            ]
+          },
+          {
+            "id": "plain",
+            "kind": "text",
+            "content": "ok"
+          }
+        ]
+      },
+      "fixture_required": false,
+      "execution": "wire-model-boot",
+      "official_status": "differential-required",
+      "ember_status": "partial",
+      "notes": ""
+    },
+    {
+      "id": "TC-081",
+      "title": "Two concurrent tool lanes with different tools",
+      "category": "concurrency",
+      "dimensions": [
+        "concurrency",
+        "lane_isolation",
+        "tools_grammar"
+      ],
+      "request": {
+        "lanes": [
+          {
+            "id": "a",
+            "messages": [
+              {
+                "role": "user",
+                "content": "Call the tool if needed."
+              }
+            ],
+            "tools": [
+              {
+                "type": "function",
+                "function": {
+                  "name": "lookup",
+                  "description": "Look up a value.",
+                  "parameters": {
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string"
+                      },
+                      "data": {},
+                      "tags": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "n": {
+                        "type": "integer"
+                      },
+                      "flag": {
+                        "type": "boolean"
+                      },
+                      "nothing": {
+                        "type": "null"
+                      }
+                    },
+                    "required": [
+                      "query"
+                    ]
+                  }
+                }
+              }
+            ],
+            "max_tokens": 64,
+            "stream": true
+          },
+          {
+            "id": "b",
+            "messages": [
+              {
+                "role": "user",
+                "content": "Call the tool if needed."
+              }
+            ],
+            "tools": [
+              {
+                "type": "function",
+                "function": {
+                  "name": "compute",
+                  "description": "Compute an expression.",
+                  "parameters": {
+                    "type": "object",
+                    "properties": {
+                      "expression": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "expression"
+                    ]
+                  }
+                }
+              }
+            ],
+            "max_tokens": 64,
+            "stream": true
+          }
+        ]
+      },
+      "oracle": {
+        "kind": "concurrent",
+        "lanes": [
+          {
+            "id": "a",
+            "kind": "call",
+            "calls": [
+              {
+                "name": "lookup",
+                "arguments": {
+                  "query": "x"
+                }
+              }
+            ]
+          },
+          {
+            "id": "b",
+            "kind": "call",
+            "calls": [
+              {
+                "name": "compute",
+                "arguments": {
+                  "expression": "1+1"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "fixture_required": false,
+      "execution": "wire-model-boot",
+      "official_status": "differential-required",
+      "ember_status": "partial",
+      "notes": "Ember stages a per-lane grammar mask; no GPU proof exists in this cell."
+    },
+    {
+      "id": "TC-082",
+      "title": "Cancel one lane while its sibling completes",
+      "category": "concurrency",
+      "dimensions": [
+        "concurrency",
+        "cancellation",
+        "lane_isolation"
+      ],
+      "request": {
+        "lanes": [
+          {
+            "id": "cancelled",
+            "messages": [
+              {
+                "role": "user",
+                "content": "Call the tool if needed."
+              }
+            ],
+            "tools": [
+              {
+                "type": "function",
+                "function": {
+                  "name": "lookup",
+                  "description": "Look up a value.",
+                  "parameters": {
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string"
+                      },
+                      "data": {},
+                      "tags": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "n": {
+                        "type": "integer"
+                      },
+                      "flag": {
+                        "type": "boolean"
+                      },
+                      "nothing": {
+                        "type": "null"
+                      }
+                    },
+                    "required": [
+                      "query"
+                    ]
+                  }
+                }
+              }
+            ],
+            "max_tokens": 64,
+            "stream": true,
+            "cancel_after_first_delta": true
+          },
+          {
+            "id": "sibling",
+            "messages": [
+              {
+                "role": "user",
+                "content": "Say ok."
+              }
+            ],
+            "max_tokens": 8,
+            "stream": true
+          }
+        ]
+      },
+      "oracle": {
+        "kind": "concurrent",
+        "lanes": [
+          {
+            "id": "cancelled",
+            "kind": "cancel"
+          },
+          {
+            "id": "sibling",
+            "kind": "text",
+            "content": "ok"
+          }
+        ]
+      },
+      "fixture_required": false,
+      "execution": "wire-model-boot",
+      "official_status": "source-backed",
+      "ember_status": "source-backed",
+      "notes": ""
+    },
+    {
+      "id": "TC-083",
+      "title": "Lane reuse after a tool call",
+      "category": "concurrency",
+      "dimensions": [
+        "concurrency",
+        "lane_reuse",
+        "lane_isolation"
+      ],
+      "request": {
+        "lanes": [
+          {
+            "id": "tool",
+            "messages": [
+              {
+                "role": "user",
+                "content": "Call the tool if needed."
+              }
+            ],
+            "tools": [
+              {
+                "type": "function",
+                "function": {
+                  "name": "lookup",
+                  "description": "Look up a value.",
+                  "parameters": {
+                    "type": "object",
+                    "properties": {
+                      "query": {
+                        "type": "string"
+                      },
+                      "data": {},
+                      "tags": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "n": {
+                        "type": "integer"
+                      },
+                      "flag": {
+                        "type": "boolean"
+                      },
+                      "nothing": {
+                        "type": "null"
+                      }
+                    },
+                    "required": [
+                      "query"
+                    ]
+                  }
+                }
+              }
+            ],
+            "max_tokens": 64
+          },
+          {
+            "id": "plain",
+            "messages": [
+              {
+                "role": "user",
+                "content": "Say ok."
+              }
+            ],
+            "max_tokens": 8
+          }
+        ]
+      },
+      "oracle": {
+        "kind": "sequential",
+        "lanes": [
+          {
+            "id": "tool",
+            "kind": "call",
+            "calls": [
+              {
+                "name": "lookup",
+                "arguments": {
+                  "query": "x"
+                }
+              }
+            ]
+          },
+          {
+            "id": "plain",
+            "kind": "text",
+            "content": "ok"
+          }
+        ]
+      },
+      "fixture_required": false,
+      "execution": "wire-model-boot",
+      "official_status": "differential-required",
+      "ember_status": "partial",
+      "notes": "The next plain lane must be staged with the all-ones disabled mask (serve.rs:12200-12212, grammar_serve.rs:714-719)."
+    },
+    {
+      "id": "TC-084",
+      "title": "GLM target tool call with its DFlash2 draft paired",
+      "category": "draft",
+      "dimensions": [
+        "draft_pairing",
+        "lane_isolation",
+        "one_call"
+      ],
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ],
+        "tool_choice": "auto",
+        "max_tokens": 64
+      },
+      "oracle": {
+        "kind": "call",
+        "calls": [
+          {
+            "name": "lookup",
+            "arguments": {
+              "query": "x"
+            }
+          }
+        ],
+        "content_before": "",
+        "content_after": "",
+        "reasoning": null
+      },
+      "fixture_required": false,
+      "execution": "wire-model-boot",
+      "official_status": "differential-required",
+      "ember_status": "missing",
+      "notes": "Draft proposals must not create frontend events; the target parser is authoritative. The snapshot wires DFlash2 only for qwen38_dense and GLM uses MTP, so the GLM DFlash2 pairing itself is not implemented in the snapshot."
+    },
+    {
+      "id": "TC-090",
+      "title": "ATEM/recipient-header control (not declared by these five)",
+      "category": "control",
+      "dimensions": [
+        "atem_recipient",
+        "control_not_applicable"
+      ],
+      "request": {
+        "control": true,
+        "frame": "<atem:recipient name=\"lookup\"><atem:parameter name=\"query\">x</atem:parameter></atem:recipient>",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Call the tool if needed."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "data": {},
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "n": {
+                    "type": "integer"
+                  },
+                  "flag": {
+                    "type": "boolean"
+                  },
+                  "nothing": {
+                    "type": "null"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "oracle": {
+        "kind": "not_applicable",
+        "reason": "No target recipe declares ATEM/recipient-header; only the ignored Muse-Spark test does.",
+        "families": [
+          "deepseek-v41-x4t",
+          "glm53-nvfp4",
+          "qwen38-27b",
+          "qwen38-flash-next"
+        ]
+      },
+      "fixture_required": false,
+      "execution": "none",
+      "official_status": "not-applicable",
+      "ember_status": "not-applicable",
+      "notes": "request/recipient_tests.rs:19-20,92-94,178-180,217-219. This row exists to prevent false attribution."
+    }
+  ],
+  "coverage": {
+    "no_tools": [
+      "TC-001",
+      "TC-002"
+    ],
+    "neutral_empty_tools": [
+      "TC-003",
+      "TC-004"
+    ],
+    "one_call": [
+      "TC-007",
+      "TC-010",
+      "TC-011",
+      "TC-012",
+      "TC-013",
+      "TC-014",
+      "TC-015",
+      "TC-016",
+      "TC-017",
+      "TC-019",
+      "TC-050",
+      "TC-060",
+      "TC-062",
+      "TC-064",
+      "TC-067",
+      "TC-069",
+      "TC-084"
+    ],
+    "parallel_calls": [
+      "TC-020",
+      "TC-021",
+      "TC-022",
+      "TC-023",
+      "TC-074"
+    ],
+    "parallel_disabled": [
+      "TC-023"
+    ],
+    "repeated_names": [
+      "TC-021"
+    ],
+    "duplicate_names": [
+      "TC-024"
+    ],
+    "empty_arguments": [
+      "TC-010",
+      "TC-014"
+    ],
+    "nested_arguments": [
+      "TC-013"
+    ],
+    "unicode_arguments": [
+      "TC-011",
+      "TC-012"
+    ],
+    "escapes": [
+      "TC-012"
+    ],
+    "typed_arguments": [
+      "TC-015"
+    ],
+    "literal_markers_in_arguments": [
+      "TC-019"
+    ],
+    "argument_bound": [
+      "TC-017"
+    ],
+    "buffered": [
+      "TC-001",
+      "TC-003",
+      "TC-004",
+      "TC-005",
+      "TC-006",
+      "TC-007",
+      "TC-010",
+      "TC-011",
+      "TC-012",
+      "TC-013",
+      "TC-014",
+      "TC-015",
+      "TC-016",
+      "TC-019",
+      "TC-020",
+      "TC-021",
+      "TC-022",
+      "TC-023",
+      "TC-025",
+      "TC-026",
+      "TC-038",
+      "TC-053"
+    ],
+    "sse": [
+      "TC-002",
+      "TC-050",
+      "TC-051",
+      "TC-052",
+      "TC-053",
+      "TC-054",
+      "TC-055",
+      "TC-056"
+    ],
+    "stream_split": [
+      "TC-050",
+      "TC-051",
+      "TC-052",
+      "TC-055",
+      "TC-056"
+    ],
+    "marker_boundaries": [
+      "TC-051"
+    ],
+    "token_chunks": [
+      "TC-052"
+    ],
+    "malformed_frame": [
+      "TC-030",
+      "TC-033",
+      "TC-034",
+      "TC-035",
+      "TC-040"
+    ],
+    "unknown_name": [
+      "TC-031",
+      "TC-032"
+    ],
+    "auto_unknown": [
+      "TC-031"
+    ],
+    "wrong_recipient": [
+      "TC-036"
+    ],
+    "unknown_frame": [
+      "TC-036"
+    ],
+    "duplicate_frames": [
+      "TC-034"
+    ],
+    "contradictory_frames": [
+      "TC-035"
+    ],
+    "truncated_arguments": [
+      "TC-033"
+    ],
+    "truncated_frame": [
+      "TC-030",
+      "TC-039",
+      "TC-061",
+      "TC-063",
+      "TC-065"
+    ],
+    "prose_before": [
+      "TC-016"
+    ],
+    "prose_after": [
+      "TC-016",
+      "TC-056"
+    ],
+    "prose_only": [
+      "TC-037",
+      "TC-038"
+    ],
+    "refusal_not_text": [
+      "TC-025",
+      "TC-026",
+      "TC-030",
+      "TC-031",
+      "TC-032",
+      "TC-033",
+      "TC-034",
+      "TC-035",
+      "TC-036",
+      "TC-037",
+      "TC-039",
+      "TC-040",
+      "TC-061",
+      "TC-063",
+      "TC-068"
+    ],
+    "stop_strings": [
+      "TC-062",
+      "TC-063",
+      "TC-072"
+    ],
+    "eos": [
+      "TC-039",
+      "TC-060",
+      "TC-061",
+      "TC-068"
+    ],
+    "max_tokens": [
+      "TC-064",
+      "TC-065",
+      "TC-066"
+    ],
+    "finish_reason": [
+      "TC-060",
+      "TC-061",
+      "TC-062",
+      "TC-063",
+      "TC-064",
+      "TC-065",
+      "TC-066"
+    ],
+    "usage": [
+      "TC-067",
+      "TC-069"
+    ],
+    "token_markup": [
+      "TC-069"
+    ],
+    "response_format": [
+      "TC-070"
+    ],
+    "tools_grammar": [
+      "TC-070",
+      "TC-071",
+      "TC-072",
+      "TC-073",
+      "TC-081"
+    ],
+    "logprobs": [
+      "TC-071"
+    ],
+    "reasoning": [
+      "TC-006",
+      "TC-007",
+      "TC-073"
+    ],
+    "typed_refusal": [
+      "TC-024",
+      "TC-070",
+      "TC-071",
+      "TC-073",
+      "TC-074",
+      "TC-075",
+      "TC-076",
+      "TC-077"
+    ],
+    "template_family": [
+      "TC-075"
+    ],
+    "protocol_surface": [
+      "TC-076"
+    ],
+    "tool_history": [
+      "TC-077"
+    ],
+    "concurrency": [
+      "TC-080",
+      "TC-081",
+      "TC-082",
+      "TC-083"
+    ],
+    "lane_isolation": [
+      "TC-080",
+      "TC-081",
+      "TC-082",
+      "TC-083",
+      "TC-084"
+    ],
+    "mixed_wave": [
+      "TC-080"
+    ],
+    "cancellation": [
+      "TC-054",
+      "TC-082"
+    ],
+    "lane_reuse": [
+      "TC-083"
+    ],
+    "draft_pairing": [
+      "TC-084"
+    ],
+    "atem_recipient": [
+      "TC-090"
+    ],
+    "control_not_applicable": [
+      "TC-090"
+    ],
+    "generated_fixture": [
+      "TC-017"
+    ]
+  },
+  "split_plans": {
+    "every_codepoint": "split the UTF-8 fixture at every Unicode scalar boundary",
+    "marker_boundaries": "split at byte positions selected around declared frame/function/parameter/reasoning markers",
+    "synthetic_token_chunks": "split at marker and whitespace boundaries; not a tokenizer-derived split",
+    "token_boundaries": "REQUIRES the package tokenizer.json (absent from model-metadata.tar.gz); encode the fixture and split at token ids",
+    "byte_boundaries": "marker-boundary positions are UTF-8 byte offsets; positions inside a multibyte scalar are excluded"
+  },
+  "not_covered_here": [
+    "real served output, token ids, logprob values, and usage counts",
+    "actual tokenizer-derived split positions (tokenizer.json is not in the metadata input)",
+    "official Flare parser binary behavior where the parser crate is absent from the snapshot",
+    "Ember GPU/device mask execution, bit order, and mixed-lane served traces",
+    "ATEM/recipient-header for these five families (no target recipe declares it)",
+    "DeepSeek V4.1 thinking delimiters and encoding.py behavior (not shipped)"
+  ],
+  "acceptance": {
+    "all_families_mapped": true,
+    "no_passing_claim": true,
+    "requires_real_served_output_for_conformance": true
+  },
+  "corpus_sha256": "49ca7e740a586bde07ae10de49587f65f2b0339bd4f9239fdafe4bc1bf3eafb3"
+}

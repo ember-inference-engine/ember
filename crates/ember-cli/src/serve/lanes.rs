@@ -88,6 +88,10 @@ pub(crate) struct PrefillRung {
 /// ordering, same per-launch staging.
 pub(crate) struct PrefillState {
     pub(crate) frame: ember_core::Frame,
+    /// Zero-materialization `LocalStageWrite` entries for local-state ladder
+    /// rungs (`init*`, `restore*`, `snapshot*`, `resume*`) keyed by launch
+    /// index `k`.
+    pub(crate) local_launches: crate::contract_stage::DeferredLocalLaunches,
     pub(crate) reports: Vec<crate::contract_stage::Report>,
     pub(crate) next: usize,
     /// The first rung's frame block and H2D copies, issued while the previous
@@ -95,7 +99,12 @@ pub(crate) struct PrefillState {
     /// the same bytes on the boundary. `None` when the boot has no device, a
     /// CPU replay owns the ladder, or the prebuild failed.
     pub(crate) first_rung: Option<PrefillRung>,
-    ///
+    /// Whether this prefill stages no Engram rows (see `prepare_live`). The
+    /// per-lane wave always sets it; the batched family sets it under the
+    /// default `skip` and clears it only for the explicit
+    /// pre-#434 host-staging experiment. The serial wave
+    /// stages no rows either: it runs `run_contract`, not this ladder
+    /// (`docs/397-engram-prefill.md` §3).
     pub(crate) sentinel_staged: bool,
     /// The cohort size this lane's ladder was staged under. A refused restore
     /// hit re-stages the lane (`refuse_batch_state_transfer`) and must use the
@@ -104,7 +113,7 @@ pub(crate) struct PrefillState {
     /// choose a different arm for the same lane.
     pub(crate) cohort: usize,
     /// The next rung's Engram frame, hashed and queued on the host while the
-    /// current rung executes (the default arm). The guard owns
+    /// current rung executes (the default arm, `docs/564`). The guard owns
     /// the mailbox ticket until the next launch takes it; dropping the state
     /// without a launch aborts the ticket.
     pub(crate) prearmed: Option<PrearmedEngram>,
@@ -118,12 +127,53 @@ pub(crate) struct PrefillState {
     /// decode step between rungs, so it clears this to select the deferred
     /// arm (host gather, frame copy at the rung's own launch); the captured
     /// mailbox is now only the opt-out and the busy-slot fallback
-    ///
+    /// (`docs/492` §7).
     pub(crate) whole_ladder: bool,
     /// This ladder's locked arena for its rungs' H2D copies. It is allocated
     /// on the first rung and dropped with the ladder, so one request's bytes
     /// never outlive its prefill.
     pub(crate) staging: staging::PrefillStage,
+    /// Prefix of the caller's page lease to upload at the first rung when the
+    /// launch contract (`init*`/`restore*` on DSV4.1 / ABI-6) does not bind
+    /// `page_tables`. Growth only appends pages; rebinding the lease requires
+    /// restaging the ladder. Zero after enqueue (or when staging had no page
+    /// row).
+    pub(crate) page_table_window_len: usize,
+    /// Deferred launch-time `HtoD`/`DtoH` copies through the carved physical
+    /// transfer row when restore/snapshot slots live in virtual overflow rows.
+    pub(crate) virtual_transfers: crate::serve::snapshot_overflow::VirtualTransferPlan,
+}
+
+impl PrefillState {
+    pub(super) fn pending_page_table<'a>(
+        &self,
+        slot: i64,
+        pages: &'a [i32],
+    ) -> Result<Option<(usize, &'a [i32])>> {
+        if self.page_table_window_len == 0 {
+            return Ok(None);
+        }
+        let window = pages
+            .get(..self.page_table_window_len)
+            .context("dense prefill page lease shorter than its staged window")?;
+        Ok(Some((slot.max(0) as usize, window)))
+    }
+
+    pub(crate) fn bump_trailing_sequences(
+        &mut self,
+        from: usize,
+        next_seq: i64,
+        completion_frames: i64,
+    ) {
+        crate::serve::packed_prefill::bump_trailing_ladder_sequences_with_local(
+            &mut self.frame,
+            &mut self.local_launches,
+            &mut self.reports,
+            from,
+            next_seq,
+            completion_frames,
+        );
+    }
 }
 
 /// One next-rung Engram delivery armed by the prefill lookahead.
@@ -174,7 +224,7 @@ pub(crate) struct MtpPrefill {
     /// The resume the ladder actually ran under. A refused restore on a boot
     /// that owns its whole page window re-stages as a full prefill, so the
     /// caller must report `prefix_len = 0` and close the hit ticket as a
-    /// refusal.
+    /// refusal (`docs/405` §1.4).
     pub(crate) resume: crate::contract_stage::Resume,
     /// Whether the admitted hit's restore row was refused and the ladder
     /// re-ran as a full prefill.
@@ -189,8 +239,19 @@ pub(crate) struct MtpStateRefusal {
 }
 
 /// One MTP lane's publisher ladder, staged but not launched.
+///
+/// A continuous-admission join must report its restore state before any rung
+/// runs: the step plan is the world's only agreement point, and a rank whose
+/// cache missed has to be demoted before the first suffix prefill (the dense
+/// two-boundary handshake of `docs/458`). The frame and reports are the same
+/// ones `mtp_prefill_lane` launches; keeping them here lets the plan price the
+/// ladder and lets `demote_join_hit` drop it without a device launch.
 pub(crate) struct MtpPrefillState {
     pub(crate) frame: ember_core::Frame,
+    /// Zero-materialization `LocalStageWrite` entries for local-state ladder
+    /// rungs (`init*`, `restore*`, `snapshot*`, `resume*`) keyed by launch
+    /// index `k`.
+    pub(crate) local_launches: crate::contract_stage::DeferredLocalLaunches,
     pub(crate) reports: Vec<crate::contract_stage::Report>,
     pub(crate) next: usize,
     /// Index of the last suffix prefill; its record is the lane's admission.
@@ -212,7 +273,7 @@ pub(crate) struct MtpPrefillState {
     pub(crate) engram_rows: Vec<usize>,
     /// The next rung's Engram frame, hashed and queued on the host while the
     /// current rung executes — the same lookahead the dense ladder takes
-    ///. The guard owns the mailbox ticket until the next launch
+    /// (`docs/564`). The guard owns the mailbox ticket until the next launch
     /// takes it; dropping the state without a launch aborts the ticket.
     pub(crate) prearmed: Option<PrearmedEngram>,
     /// Whether this stored ladder runs to completion in one call.
@@ -225,7 +286,7 @@ pub(crate) struct MtpPrefillState {
     /// interleaves decode steps between rungs, so it clears this to select the
     /// deferred arm (host gather, frame copy at the rung's own launch); the
     /// captured mailbox is now only the opt-out and the busy-slot fallback
-    ///
+    /// (`docs/492` §7).
     pub(crate) whole_ladder: bool,
     /// The cohort the ladder was staged under, for the same refusal decisions
     /// the dense `PrefillState` makes.
@@ -243,7 +304,46 @@ pub(crate) struct MtpPrefillState {
     /// trailing `snapshot1` rung remained. Installed onto `Live` when the
     /// ladder finishes without double-publishing the first token.
     pub(crate) published: Option<MtpPrefill>,
+    /// Prefix of the caller's page lease to upload at the first rung. Growth
+    /// only appends pages; rebinding the lease requires restaging the ladder.
+    /// Zero after enqueue (or when staging had no page row).
+    pub(crate) page_table_window_len: usize,
+    /// Deferred launch-time `HtoD`/`DtoH` copies through the carved physical
+    /// transfer row when restore/snapshot slots live in virtual overflow rows.
+    pub(crate) virtual_transfers: crate::serve::snapshot_overflow::VirtualTransferPlan,
 }
+
+impl MtpPrefillState {
+    pub(super) fn pending_page_table<'a>(
+        &self,
+        pages: &'a [i32],
+    ) -> Result<Option<(usize, &'a [i32])>> {
+        if self.page_table_window_len == 0 {
+            return Ok(None);
+        }
+        let window = pages
+            .get(..self.page_table_window_len)
+            .context("MTP prefill page lease shorter than its staged window")?;
+        Ok(Some((self.slot.max(0) as usize, window)))
+    }
+
+    pub(crate) fn bump_trailing_sequences(
+        &mut self,
+        from: usize,
+        next_seq: i64,
+        completion_frames: i64,
+    ) {
+        crate::serve::packed_prefill::bump_trailing_ladder_sequences_with_local(
+            &mut self.frame,
+            &mut self.local_launches,
+            &mut self.reports,
+            from,
+            next_seq,
+            completion_frames,
+        );
+    }
+}
+
 /// The per-request numbers a lane accumulates for the `[ request ]` line and
 /// the per-request histograms.
 ///
@@ -273,7 +373,7 @@ pub(crate) struct RequestTiming {
     pub(crate) width_max: u16,
     /// Decode steps this lane ran degraded by the world's decode-stage vote,
     /// and the last such step's reason. A world verdict, so every rank's copy
-    /// of the lane carries the same pair.
+    /// of the lane carries the same pair (#998).
     pub(crate) gate_degrades: u32,
     pub(crate) gate_degrade_reason: Option<crate::rank_group::DegradeReason>,
     /// The residency-ledger owner this lane's admission and finalizer record
@@ -281,6 +381,27 @@ pub(crate) struct RequestTiming {
     /// than on `Live` so every fixture's `..RequestTiming::default()` stays
     /// complete.
     pub(crate) cache_owner: u64,
+    /// Prompt prefix tokens supplied via cross-rank Narrow checkpoint hydration
+    /// while `Live::resume.prefix_len` stays pinned to the owner rank's local
+    /// `SessionCache` hit length. Reported in usage, metrics, and request logs
+    /// without altering local prefix-slot parentage.
+    pub(crate) hydrated_cached_tokens: usize,
+    /// Ensures live `ember_prefill_cached_tokens_total` credits a settled
+    /// lane's reused KV prefix at most once across multi-rung / trailing
+    /// snapshot ladders.
+    pub(crate) live_cached_credited: bool,
+    /// Dual-mode execution mode observed at admission (`None` when dual-mode
+    /// is not installed on this boot).
+    pub(crate) admit_exec_mode: Option<crate::dual_mode::ExecutionMode>,
+    /// True when this request's cached prefix was supplied via cross-rank P2P
+    /// hydration (either Wide BAR1 P2P hydration or Narrow owner hydration).
+    pub(crate) peer_hydrated: bool,
+    /// Longest matching prefix checkpoint (in tokens) held on any sibling DP
+    /// rank at admission when `--request-log` is enabled and the turn had
+    /// uncached prompt tokens (`Some(0)` when checked and no sibling matched).
+    pub(crate) peer_best_tokens: Option<u64>,
+    /// Sibling DP rank holding `peer_best_tokens`, when `peer_best_tokens > 0`.
+    pub(crate) peer_best_rank: Option<usize>,
 }
 
 impl RequestTiming {
@@ -309,6 +430,10 @@ pub(crate) struct LaneFinished {
     /// The buffered reply body. A non-streaming lane writes it whole; a
     /// streaming lane's terminal frames are built from the same values.
     pub(crate) body: serde_json::Value,
+    /// Pre-serialized compact JSON body for buffered `/v1/responses` and
+    /// `/v1/messages` replies on production paths, avoiding `Value` DOM
+    /// construction and tool-schema cloning.
+    pub(crate) raw_body: Option<String>,
     /// The `[ request ]` line's finish label: the chat `finish_reason`, the
     /// Anthropic `stop_reason`, or the Responses status mapped by
     /// [`reply_finish`] (`completed` → `stop`, `incomplete` → `length`), the
@@ -321,12 +446,23 @@ pub(crate) struct LaneFinished {
     /// tail (`write_sse_tail`) and `[DONE]` sentinel are rendered at the
     /// publication seam.
     pub(crate) tail: Option<Vec<protocols::SseFrame>>,
+    /// Pre-serialized SSE tail bytes for streaming `/v1/responses` and
+    /// `/v1/messages` lanes on production paths.
+    pub(crate) tail_bytes: Option<Vec<u8>>,
     /// A native tool-call mistake the answer passed through. `None` for every
     /// other shape; the request log names it without changing the body.
     pub(crate) anomaly: Option<ember_core::tool_parser::NativeAnomaly>,
     /// True when `body` omitted `prompt_token_ids` so the buffered HTTP reply
-    /// streams `&lane.ids` directly via `serialize_chat_reply_body`.
+    /// streams `&lane.ids` directly via `serialize_chat_reply_body_with_logprobs`.
     pub(crate) deferred_prompt_token_ids: bool,
+    /// Pre-serialized compact JSON for `choices[0].logprobs`, spliced directly
+    /// onto the buffered HTTP wire without building a `serde_json::Value` DOM.
+    pub(crate) deferred_logprobs_json: Option<Vec<u8>>,
+    /// Direct metric overrides populated when `raw_body`/`tail_bytes` elides
+    /// the `serde_json::Value` response DOM.
+    pub(crate) tool_calls_override: Option<u32>,
+    pub(crate) frame_markers_override: Option<u32>,
+    pub(crate) reasoning_tokens_override: Option<u64>,
 }
 
 /// The wire shape one batch lane answers with.
@@ -352,6 +488,14 @@ pub(crate) enum LaneReply {
 }
 
 impl LaneReply {
+    pub(super) fn envelope_id<'a>(&'a self, chunk: &'a ChunkMeta) -> &'a str {
+        match self {
+            Self::Chat => &chunk.id,
+            Self::Messages { plan, .. } => &plan.id,
+            Self::Responses { plan, .. } => &plan.id,
+        }
+    }
+
     /// The error envelope and stream framing this lane's failures use.
     pub(crate) fn protocol(&self) -> WireProtocol {
         match self {
@@ -379,6 +523,67 @@ impl LaneReply {
 /// No package row index is ever this value.
 pub(crate) const HOST_RETURN_PENDING_SLOT: i64 = i64::MIN;
 
+/// Sentinel `resume.snapshot_slot` while a deferred DP-EP host-tier return has
+/// already fenced and published its restored prefix into `self.cached` and is
+/// waiting for a free destination snapshot row on a later step.
+/// `resume.prefix_slot` stays `HOST_RETURN_PENDING_SLOT` so every scheduling
+/// and abandonment check still treats the lane as a pending host return, while
+/// this strictly negative sentinel never collides with any snapshot ring row.
+pub(crate) const HOST_RETURN_PUBLISHED_SNAPSHOT_SLOT: i64 = i64::MIN + 1;
+
+/// Identifies an aligned shared system-preamble head for rank-local cold-start
+/// pioneer gating on continuous DP-EP waves.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct SharedHeadKey {
+    pub(crate) boundary: usize,
+    pub(crate) digest: u64,
+    pub(crate) arm: StateArm,
+    pub(crate) reasoning_expected: bool,
+}
+
+impl SharedHeadKey {
+    #[inline]
+    pub(crate) fn as_narrow_key(self) -> crate::dual_mode::runtime::NarrowHeadKey {
+        (
+            self.boundary,
+            self.digest,
+            self.arm == StateArm::Speculative,
+            self.reasoning_expected,
+        )
+    }
+}
+
+/// Deterministic 64-bit FNV-1a digest over a shared-head token prefix.
+pub(crate) fn digest_shared_head_tokens(tokens: &[u32]) -> u64 {
+    digest_shared_head_tokens_with_salt(tokens, None)
+}
+
+/// FNV-1a digest of a cold shared-head token span, mixed with an optional
+/// request [`crate::prefix_cache::CacheSalt`] so pioneers from different salt
+/// namespaces never coalesce onto each other. Unsalted (`None`) is
+/// bit-identical to [`digest_shared_head_tokens`].
+pub(crate) fn digest_shared_head_tokens_with_salt(
+    tokens: &[u32],
+    cache_salt: Option<crate::prefix_cache::CacheSalt>,
+) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    if let Some(salt) = cache_salt {
+        for &byte in b"ember-head-salt-v1" {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        for &byte in salt.as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    for &tok in tokens {
+        hash ^= u64::from(tok);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// One request living across the prefill and the decode batch: everything a decode
 /// step needs, plus the socket its answer goes to.
 pub(crate) struct Live {
@@ -386,14 +591,20 @@ pub(crate) struct Live {
     /// this sink's choke point; its internals are private to `lane_sink`, so no
     /// reply route in this module can reach the socket directly.
     pub(crate) sink: LaneSink,
+    /// Immutable process-unique monotonic lane identifier used by dual-mode
+    /// coordination (`dual_mode_lane_id(owner_rank, lane_uid)`). Unlike
+    /// `resume.generation` (which is per-physical-slot and advances on
+    /// `restore*`) or `slot` (which changes on `LocalSlotMove`/`NarrowJoin`),
+    /// `lane_uid` never collides across sibling slots or mutates mid-request.
+    pub(crate) lane_uid: u64,
     /// The request the lane's render and reply transforms read. For a chat lane
     /// it is the client's body; for `/v1/messages` and `/v1/responses` it is the
     /// canonical chat body the seam normalized the request into, so `stop`,
     /// sampling and tool replay have one spelling on the wave path.
-    pub(crate) req: serde_json::Value,
+    pub(crate) req: std::sync::Arc<serde_json::Value>,
     /// The wire shape this lane answers with.
     pub(crate) reply: LaneReply,
-    pub(crate) ids: Vec<u32>,
+    pub(crate) ids: Arc<Vec<u32>>,
     pub(crate) budget: u32,
     /// Whether a sampled terminal id ends this lane (`ignore_eos`/`min_tokens`).
     pub(crate) eos: EosPolicy,
@@ -422,6 +633,9 @@ pub(crate) struct Live {
     pub(crate) native: Option<NativeStream>,
     /// Whether reasoning is expected, and whether its close marker was seen.
     pub(crate) reasoning_expected: bool,
+    /// Optional request-level prefix-cache namespace salt (`"cache_salt"` and/or
+    /// `X-Ember-Cache-Salt`). `None` uses the boot's unsalted namespace.
+    pub(crate) cache_salt: Option<crate::prefix_cache::CacheSalt>,
     pub(crate) logprob_answer_started: bool,
     pub(crate) streaming: bool,
     pub(crate) sent: usize,
@@ -453,13 +667,42 @@ pub(crate) struct Live {
     /// a boundary past it; it is fixed by the prompt, so it never moves during
     /// the lane.
     pub(crate) session_boundary: usize,
-    /// Whether this request's render carries the marker evidence an exact
-    /// prompt-end checkpoint needs (`ChatInput::exact_end_ok`): the last
-    /// rendered assistant message opened with the marker the generation tail
-    /// ends with and no forced tool-call prefix follows it. Fixed by the
-    /// prompt, like `session_boundary`; it gates the `Continue` arm of
-    /// [`crate::serve::PrefixExact`].
+    /// Conversation's own whole-page pre-reasoning boundary (`ChatInput::own_session_boundary`)
+    /// retained so cross-rank Narrow hydration past a cold shared head can promote
+    /// `session_boundary` cleanly without re-tokenizing.
+    pub(crate) own_session_boundary: usize,
+    /// Exact pre-reasoning / pre-forced-prefix interior token count
+    /// (`ChatInput::replay_anchor`, `0` when absent).
+    pub(crate) replay_anchor: usize,
+    /// Whole-page structural anchor (`ChatInput::structural_shared_boundary`,
+    /// `0` when absent) eligible as a single-pass dual-checkpoint primary.
+    pub(crate) structural_shared_boundary: usize,
+    /// Active single-pass dual-checkpoint plan (`primary_slot` + opportunistically
+    /// reserved `secondary_slot`), cleared once published or released.
+    pub(crate) dual_checkpoint: Option<crate::contract_stage::dual_checkpoint::DualCheckpointSpec>,
+    /// When `Some(anchor)`, this lane is probing a sub-page trailing
+    /// open-reasoning interior anchor at `anchor` for `TrailingAnchorGate`.
+    pub(crate) probed_trailing_anchor: Option<usize>,
+    /// When `Some(anchor)`, this lane suppressed a sub-page trailing
+    /// open-reasoning interior anchor at `anchor` under `TrailingAnchorGate`
+    /// backoff and is checkpointing `ids.len()` directly.
+    pub(crate) suppressed_trailing_anchor: Option<usize>,
+    /// Whether prefill should checkpoint the prompt end. Requires render
+    /// evidence (`ChatInput::exact_end_ok`) and is false when this cold
+    /// admission should publish the shared system head instead.
     pub(crate) exact_end_ok: bool,
+    /// The render proved the prompt end, but this cold admission kept the
+    /// shared system head instead. A reply may extend that head, not an
+    /// arbitrary shorter checkpoint.
+    pub(crate) cold_reply_head: bool,
+    /// This admission carried `shared_head == true` with `resume.prefix_len <
+    /// session_boundary`, regardless of whether `exact_end_ok` was set. Keeps
+    /// `budget == 1` cold shared-head pioneers on `session_boundary` instead
+    /// of skipping straight to a private prompt-end checkpoint.
+    pub(crate) cold_shared_head: bool,
+    /// Set while this lane is the rank-local cold shared-head pioneer whose
+    /// prefill will publish `session_boundary` for deferred siblings.
+    pub(crate) shared_head_pioneer: Option<SharedHeadKey>,
     /// The PX2 ticket this lane's admission issued. It closes on the lane's
     /// confirmed completion or on its release; a failed wave releases it.
     pub(crate) prefix_ticket: Option<Ticket>,
@@ -483,6 +726,19 @@ pub(crate) struct Live {
     /// driver moves `cached` out for the duration of `decode_or_abandon`, so a
     /// launch-time lookup would see an empty ring and capture zero for a hit.
     pub(crate) prefix_tag: u64,
+    /// Whole prefix pages moved out of `pool_lease` into a pinned `CachedPrefix`
+    /// entry right after prefill (`publish_early_prefill_prefix`), while `lane`
+    /// continues decoding. Kept separate from `resume.prefix_len` so client
+    /// `cached_tokens` usage reporting stays unchanged.
+    pub(crate) published_prefix_pages: usize,
+    /// Early publication is a post-prefill opportunity, not a decode step.
+    /// A refusal leaves the ordinary finish-time store and its ownership intact.
+    pub(crate) early_prefix_attempted: bool,
+    /// Snapshot slot of the `CachedPrefix` entry pinned by early post-prefill
+    /// publication (`claim_reader()`). When `Some(slot)`, the lane's admission
+    /// `prefix_ticket` and `reserved_snapshots` entry have already been closed;
+    /// finalization/abort releases only this reader pin.
+    pub(crate) early_prefix_slot: Option<i64>,
     /// The request slot this lane owns: the runtime keys its per-slot state (pending
     /// token, completion record, page-table row) by it, and a batch row carries it as
     /// a value.
@@ -511,6 +767,8 @@ pub(crate) struct Live {
     pub(crate) sent_role: bool,
     /// Whether this lane's stream asked for a usage chunk before `[DONE]`.
     pub(crate) include_usage: bool,
+    /// Whether this lane opted into per-request server-side `timings`.
+    pub(crate) include_timings: bool,
     /// Whether this lane's stream reports cumulative usage advances
     /// (`stream_options.continuous_usage_stats`).
     pub(crate) continuous_usage_stats: bool,
@@ -526,15 +784,22 @@ pub(crate) struct Live {
     /// `PrefillReport.launched` carries it: an MTP join is *already launched*
     /// when its first boundary report is submitted, so a world prefix
     /// disagreement must fail the step typed rather than re-stage a ladder
-    /// whose suffix prefill has run.
+    /// whose suffix prefill has run (`docs/442`, `docs/456` §3.1).
     pub(crate) mtp_launches: usize,
     /// A per-lane failure discovered during a concurrent speculative wave.
     /// Unlike a wave-wide error it is answered for this lane only, so siblings
     /// keep decoding and keep their committed prefixes.
     pub(crate) failure: Option<anyhow::Error>,
+    /// Basename of a replayable `dogfood` failure bundle already written when
+    /// this lane faulted (e.g. `wide_round_fault` / `narrow_round_fault`),
+    /// preserved into `request-log.jsonl` by [`Serving::answer_failed_lane`].
+    pub(crate) failure_bundle: Option<String>,
     /// A `/v1/completions` choice lane: its shared request-level answer and
     /// the index/text this lane owns. `None` is the existing chat lane.
     pub(crate) completion: Option<CompletionLane>,
+    /// A `/v1/chat/completions` multi-choice (`n > 1`) fan-out lane. `None`
+    /// for all `n == 1` requests and non-chat routes.
+    pub(crate) chat_group: Option<ChatChoiceLane>,
     /// Tokens this lane sampled, including a terminal stop id the answer does
     /// not publish. A speculative lane's device counter also includes the tail
     /// it committed after an honored stop, so usage reads
@@ -580,11 +845,461 @@ pub(crate) struct Live {
     /// read before this lane's own `active` guard. The JSONL log's lane
     /// column; no request decision reads it.
     pub(crate) lanes_at_admission: u16,
-    /// The client's session header (`X-Session-Id`), only a grouping key for the digest.
+    /// The client's agent-session header (`X-Agent-Replay-Session` or
+    /// `X-Session-Id`), only a grouping key for the digest.
     pub(crate) session: Option<String>,
+    /// Preprocessed vision inputs staged by this lane's `vision*` and prefill
+    /// rungs on DP-EP. Empty for text lanes and cleared once prefill completes.
+    pub(crate) images: Vec<ember_core::VisionInputs>,
+    /// Per-modality token counts and span geometry for wire usage and `ember`
+    /// metadata (`usage.prompt_tokens_details.image_tokens`, `ember.spans`).
+    pub(crate) media: crate::modality::MediaSpans,
+    /// Whether this lane was admitted with one or more images. Survives
+    /// post-prefill pixel cleanup so `ember_image_requests_total`, prefix-store
+    /// suppression, and dual-mode Wide pinning stay accurate until retirement.
+    pub(crate) had_images: bool,
+    /// RAII vision feature slot leased while this lane's `vision*` + `prefill*`
+    /// rungs execute. Dropped immediately when prefill finishes (and on every
+    /// error/cancel/abort exit via `Drop`) so waiting image joins reuse the slot.
+    pub(crate) vision_feature_lease: Option<crate::feature_slots::FeatureSlotLease>,
+    /// True while this lane holds only `1 / W` page-striped KV pages under Row 8
+    /// CP sharded-KV decode (`owner(g) = g % W`, `Refs #2479`). Suppresses
+    /// full-page `grow_decode_pages`, incomplete single-rank `SessionCache`
+    /// publication, and Wide live migration until BAR1 P2P reassembly restores
+    /// canonical `[0..P)` pages.
+    pub(crate) sharded_kv_active: bool,
+}
+
+/// `Send`-verified transfer envelope carrying a live decoding [`Live`] lane
+/// (including its intact client `LaneSink` TCP stream, `NativeStream`,
+/// `GrammarLane`, `mtp` sidecar, and incremental publication cursors) across
+/// in-process DP-EP rank threads during sub-millisecond live Wide P2P lane
+/// migration (`david/ember#2334`).
+///
+/// Omits the rank-local / non-`Send` prefill & multi-choice completion fields
+/// (`prefill`, `mtp_prefill`, `completion`, `vision_feature_lease`,
+/// `pool_lease`, `prefix_ticket`), which [`Self::from_live`] requires to be
+/// `None` before transfer.
+pub(crate) struct MigratedLive {
+    sink: LaneSink,
+    lane_uid: u64,
+    req: std::sync::Arc<serde_json::Value>,
+    reply: LaneReply,
+    ids: Arc<Vec<u32>>,
+    budget: u32,
+    eos: EosPolicy,
+    token_stops: Vec<Vec<u32>>,
+    holdback: TokenHoldback,
+    sampling: ember_core::stage::Sampling,
+    out: Vec<u32>,
+    timing: LaneTiming,
+    logprobs: Option<ChatLogprobRequest>,
+    logprob_entries: Vec<TokenLogprob>,
+    stream_logprobs: StreamLogprobs,
+    grammar: Option<crate::grammar_serve::GrammarLane>,
+    tool: bool,
+    native: Option<NativeStream>,
+    reasoning_expected: bool,
+    cache_salt: Option<crate::prefix_cache::CacheSalt>,
+    logprob_answer_started: bool,
+    streaming: bool,
+    sent: usize,
+    publication: PublicationState,
+    reasoning_sent: usize,
+    stream_keepalive: std::time::Duration,
+    gone: bool,
+    resume: crate::contract_stage::Resume,
+    cache_boundary: usize,
+    session_boundary: usize,
+    own_session_boundary: usize,
+    replay_anchor: usize,
+    probed_trailing_anchor: Option<usize>,
+    suppressed_trailing_anchor: Option<usize>,
+    exact_end_ok: bool,
+    cold_reply_head: bool,
+    cold_shared_head: bool,
+    hit_refused: bool,
+    prefix_view: Option<PrefixDecisionView>,
+    early_prefix_attempted: bool,
+    slot: i64,
+    state_slot: i64,
+    pending: i64,
+    stopped: bool,
+    done: bool,
+    finish_detail: Option<&'static str>,
+    steps: u32,
+    started: std::time::Instant,
+    stamp: RequestStamp,
+    chunk: ChunkMeta,
+    sent_role: bool,
+    include_usage: bool,
+    include_timings: bool,
+    continuous_usage_stats: bool,
+    stream_usage_sent: u64,
+    mtp: Option<crate::mtp_serve::ServingLane>,
+    mtp_launches: usize,
+    failure: Option<anyhow::Error>,
+    failure_bundle: Option<String>,
+    generated: usize,
+    per_request: RequestTiming,
+    state_arm: StateArm,
+    checkpoint_arm: Option<StateArm>,
+    host_origin: Option<[u8; 32]>,
+    prefill_cohort: usize,
+    active: Option<ActiveRequests>,
+    lanes_at_admission: u16,
+    session: Option<String>,
+    media: crate::modality::MediaSpans,
+    had_images: bool,
+}
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<MigratedLive>();
+};
+
+impl MigratedLive {
+    /// Convert a detached decode-ready [`Live`] into a `Send` transfer
+    /// envelope, failing closed if any rank-local or non-`Send` field is still
+    /// populated.
+    pub(crate) fn from_live(live: Live) -> anyhow::Result<Self> {
+        let Live {
+            sink,
+            lane_uid,
+            req,
+            reply,
+            ids,
+            budget,
+            eos,
+            token_stops,
+            holdback,
+            sampling,
+            out,
+            timing,
+            logprobs,
+            logprob_entries,
+            stream_logprobs,
+            grammar,
+            tool,
+            native,
+            reasoning_expected,
+            cache_salt,
+            logprob_answer_started,
+            streaming,
+            sent,
+            publication,
+            reasoning_sent,
+            stream_keepalive,
+            gone,
+            resume,
+            cache_boundary,
+            session_boundary,
+            own_session_boundary,
+            replay_anchor,
+            structural_shared_boundary: _,
+            dual_checkpoint,
+            probed_trailing_anchor,
+            suppressed_trailing_anchor,
+            exact_end_ok,
+            cold_reply_head,
+            cold_shared_head,
+            shared_head_pioneer,
+            prefix_ticket,
+            hit_refused,
+            prefix_view,
+            pages: _,
+            pool_lease,
+            prefix_tag: _,
+            published_prefix_pages: _,
+            early_prefix_attempted,
+            early_prefix_slot,
+            slot,
+            state_slot,
+            pending,
+            stopped,
+            done,
+            finish_detail,
+            steps,
+            started,
+            stamp,
+            chunk,
+            sent_role,
+            include_usage,
+            include_timings,
+            continuous_usage_stats,
+            stream_usage_sent,
+            mtp,
+            mtp_launches,
+            failure,
+            failure_bundle,
+            completion,
+            chat_group,
+            generated,
+            prefill,
+            per_request,
+            mtp_prefill,
+            state_arm,
+            checkpoint_arm,
+            host_origin,
+            prefill_cohort,
+            active,
+            lanes_at_admission,
+            session,
+            images,
+            media,
+            had_images,
+            vision_feature_lease,
+            sharded_kv_active,
+        } = live;
+        anyhow::ensure!(
+            completion.is_none()
+                && chat_group.is_none()
+                && prefill.is_none()
+                && mtp_prefill.is_none()
+                && dual_checkpoint.is_none()
+                && shared_head_pioneer.is_none()
+                && prefix_ticket.is_none()
+                && early_prefix_slot.is_none()
+                && pool_lease.is_none()
+                && images.is_empty()
+                && vision_feature_lease.is_none()
+                && !sharded_kv_active,
+            "MigratedLive::from_live requires all rank-local prefill/completion/lease fields detached"
+        );
+        Ok(Self {
+            sink,
+            lane_uid,
+            req,
+            reply,
+            ids,
+            budget,
+            eos,
+            token_stops,
+            holdback,
+            sampling,
+            out,
+            timing,
+            logprobs,
+            logprob_entries,
+            stream_logprobs,
+            grammar,
+            tool,
+            native,
+            reasoning_expected,
+            cache_salt,
+            logprob_answer_started,
+            streaming,
+            sent,
+            publication,
+            reasoning_sent,
+            stream_keepalive,
+            gone,
+            resume,
+            cache_boundary,
+            session_boundary,
+            own_session_boundary,
+            replay_anchor,
+            probed_trailing_anchor,
+            suppressed_trailing_anchor,
+            exact_end_ok,
+            cold_reply_head,
+            cold_shared_head,
+            hit_refused,
+            prefix_view,
+            early_prefix_attempted,
+            slot,
+            state_slot,
+            pending,
+            stopped,
+            done,
+            finish_detail,
+            steps,
+            started,
+            stamp,
+            chunk,
+            sent_role,
+            include_usage,
+            include_timings,
+            continuous_usage_stats,
+            stream_usage_sent,
+            mtp,
+            mtp_launches,
+            failure,
+            failure_bundle,
+            generated,
+            per_request,
+            state_arm,
+            checkpoint_arm,
+            host_origin,
+            prefill_cohort,
+            active,
+            lanes_at_admission,
+            session,
+            media,
+            had_images,
+        })
+    }
+
+    /// Reconstruct [`Live`] on the destination rank before binding the
+    /// destination's fresh `slot`, `state_slot`, `pages`, and `pool_lease`.
+    pub(crate) fn into_live(self) -> Live {
+        Live {
+            sink: self.sink,
+            lane_uid: self.lane_uid,
+            req: self.req,
+            reply: self.reply,
+            ids: self.ids,
+            budget: self.budget,
+            eos: self.eos,
+            token_stops: self.token_stops,
+            holdback: self.holdback,
+            sampling: self.sampling,
+            out: self.out,
+            timing: self.timing,
+            logprobs: self.logprobs,
+            logprob_entries: self.logprob_entries,
+            stream_logprobs: self.stream_logprobs,
+            grammar: self.grammar,
+            tool: self.tool,
+            native: self.native,
+            reasoning_expected: self.reasoning_expected,
+            cache_salt: self.cache_salt,
+            logprob_answer_started: self.logprob_answer_started,
+            streaming: self.streaming,
+            sent: self.sent,
+            publication: self.publication,
+            reasoning_sent: self.reasoning_sent,
+            stream_keepalive: self.stream_keepalive,
+            gone: self.gone,
+            resume: self.resume,
+            cache_boundary: self.cache_boundary,
+            session_boundary: self.session_boundary,
+            own_session_boundary: self.own_session_boundary,
+            replay_anchor: self.replay_anchor,
+            structural_shared_boundary: 0,
+            dual_checkpoint: None,
+            probed_trailing_anchor: self.probed_trailing_anchor,
+            suppressed_trailing_anchor: self.suppressed_trailing_anchor,
+            exact_end_ok: self.exact_end_ok,
+            cold_reply_head: self.cold_reply_head,
+            cold_shared_head: self.cold_shared_head,
+            shared_head_pioneer: None,
+            prefix_ticket: None,
+            hit_refused: self.hit_refused,
+            prefix_view: self.prefix_view,
+            pages: Vec::new(),
+            pool_lease: None,
+            prefix_tag: 0,
+            published_prefix_pages: 0,
+            early_prefix_attempted: self.early_prefix_attempted,
+            early_prefix_slot: None,
+            slot: self.slot,
+            state_slot: self.state_slot,
+            pending: self.pending,
+            stopped: self.stopped,
+            done: self.done,
+            finish_detail: self.finish_detail,
+            steps: self.steps,
+            started: self.started,
+            stamp: self.stamp,
+            chunk: self.chunk,
+            sent_role: self.sent_role,
+            include_usage: self.include_usage,
+            include_timings: self.include_timings,
+            continuous_usage_stats: self.continuous_usage_stats,
+            stream_usage_sent: self.stream_usage_sent,
+            mtp: self.mtp,
+            mtp_launches: self.mtp_launches,
+            failure: self.failure,
+            failure_bundle: self.failure_bundle,
+            completion: None,
+            chat_group: None,
+            generated: self.generated,
+            prefill: None,
+            per_request: self.per_request,
+            mtp_prefill: None,
+            state_arm: self.state_arm,
+            checkpoint_arm: self.checkpoint_arm,
+            host_origin: self.host_origin,
+            prefill_cohort: self.prefill_cohort,
+            active: self.active,
+            lanes_at_admission: self.lanes_at_admission,
+            session: self.session,
+            images: Vec::new(),
+            media: self.media,
+            had_images: self.had_images,
+            vision_feature_lease: None,
+            sharded_kv_active: false,
+        }
+    }
 }
 
 impl Live {
+    /// Receipts use the outer envelope ID. The inner chat ID also seeds tool
+    /// call IDs, so changing that ID would change the wire response.
+    pub(super) fn public_id(&self) -> &str {
+        self.reply.envelope_id(&self.chunk)
+    }
+
+    /// Record token output timing and transition the lane's active-phase gauge
+    /// from prefill into active decode once its first token is generated.
+    pub(crate) fn note_token_output(&mut self, now: std::time::Instant) {
+        self.timing.note(self.out.len(), now);
+        if self.timing.first.is_some() || self.generated > 0 {
+            if let Some(active) = self.active.as_mut() {
+                active.enter_decode();
+            }
+        }
+    }
+
+    /// Number of leading pages in `self.pages` currently owned by a pinned
+    /// `CachedPrefix` entry (either restored at admission or published early
+    /// right after prefill), rather than by `self.pool_lease`.
+    pub(crate) fn prefix_page_count(&self, page_tokens: usize) -> usize {
+        self.published_prefix_pages
+            .max(self.resume.prefix_len / page_tokens.max(1))
+    }
+
+    /// Returns this lane's [`SharedHeadKey`] while it is still the active
+    /// rank-local pioneer for that uncached shared system preamble (until
+    /// post-prefill early publication has run or the lane ends/fails).
+    #[inline]
+    pub(crate) fn active_shared_head_pioneer(&self) -> Option<SharedHeadKey> {
+        let key = self.shared_head_pioneer?;
+        if !self.done && !self.gone && self.failure.is_none() {
+            Some(key)
+        } else {
+            None
+        }
+    }
+
+    /// Snapshot slot of the `CachedPrefix` entry whose pages this lane is
+    /// currently reading, if any.
+    pub(crate) fn active_prefix_slot(&self) -> Option<i64> {
+        self.early_prefix_slot
+            .or((self.resume.prefix_len > 0).then_some(self.resume.prefix_slot))
+    }
+
+    /// The leased zero-based vision feature slot for this lane's `vision*` and
+    /// `prefill*` rungs, or `-1` when this lane carries no active image lease.
+    #[inline]
+    pub(crate) fn vision_feature_slot(&self) -> i64 {
+        self.vision_feature_lease
+            .as_ref()
+            .map_or(-1, crate::feature_slots::FeatureSlotLease::slot)
+    }
+
+    /// Release this lane's vision feature slot and drop its preprocessed pixel
+    /// tensors once prefill has finished reading `VisionState.arena[slot]`.
+    /// Keeps `self.had_images` intact for completion metrics, prefix-store
+    /// suppression, and dual-mode Wide pinning.
+    #[inline]
+    pub(crate) fn release_vision_resources(&mut self) {
+        self.vision_feature_lease = None;
+        self.images.clear();
+        self.images.shrink_to_fit();
+    }
+
     /// Whether this lane owns the rank's one deferred host-tier return. Such a
     /// lane has a reserved image, page lease and snapshot row inside the host
     /// tier but no resident source entry and no PX2 ticket yet: promotion is
@@ -592,6 +1307,23 @@ impl Live {
     /// demotion abort the ticket through `prefix_abandon`'s sentinel arm.
     pub(crate) fn host_return_pending(&self) -> bool {
         self.resume.prefix_slot == HOST_RETURN_PENDING_SLOT
+    }
+
+    /// Whether this pending host-tier return already fenced and published its
+    /// restored prefix into `self.cached` and only needs a free destination
+    /// snapshot row to finish promotion.
+    pub(crate) fn host_return_published(&self) -> bool {
+        self.host_return_pending()
+            && self.resume.snapshot_slot == HOST_RETURN_PUBLISHED_SNAPSHOT_SLOT
+    }
+
+    /// Whether this batch lane carries the internal boot self-test's persistent
+    /// cache bypass. Prefix admission records it as `user_opt_out`; keeping the
+    /// decision on the lane makes narrow restaging and finalization cacheless
+    /// after the boot-wide self-test window has moved on.
+    pub(crate) fn cache_bypass(&self) -> bool {
+        self.prefix_view
+            .is_some_and(|view| view.decision == "bypass" && view.reason == "user_opt_out")
     }
 
     /// Whether a rank-local world fact is still waiting for its step plan. A
@@ -664,6 +1396,16 @@ impl Live {
         } as u64;
         (completion > self.stream_usage_sent)
             .then(|| super::wire::ChatUsage::new(self.ids.len() as u64, completion))
+    }
+
+    /// Prompt prefix tokens reused for this request, covering both rank-local
+    /// `SessionCache` hits and cross-rank Narrow checkpoint hydrations whose
+    /// `resume.prefix_len` remains pinned to the local cache match.
+    pub(crate) fn reported_cached_tokens(&self) -> usize {
+        self.resume
+            .prefix_len
+            .max(self.per_request.hydrated_cached_tokens)
+            .min(self.ids.len())
     }
 
     /// Record the cumulative count a published frame carried, so the next
@@ -749,7 +1491,7 @@ pub(crate) fn fence_totals() -> (u64, u64) {
 /// iteration, so a launch that completed before the stop was observed is still
 /// released. The deadline is checked on the same iterations: an event whose
 /// launch never retires is a typed [`ember_cuda::PollEnd::Expired`] instead of
-/// a wait with no outcome.
+/// a wait with no outcome (#998, the decode path).
 pub(crate) fn poll_until_stop(
     mut query: impl FnMut() -> Result<bool>,
     stop: impl Fn() -> bool,
@@ -1022,12 +1764,12 @@ impl DenseEvent {
     /// stuck launch backs off. A stop is checked on every iteration.
     /// [`ember_cuda::PollEnd::Stopped`] or `Expired` means *no proof of
     /// completion*: the caller must not free the launch's staging frames
-    /// or recycle its rows' pages.
+    /// or recycle its rows' pages (#563).
     ///
     /// `bound` is the wait's deadline ([`crate::serve::stall::DECODE_STREAM_BOUND`]).
     /// A fence's launch can never retire — the same device-side wait the
     /// restore hang sat behind — and an event query with no deadline is the
-    /// decode path's last unbounded wait.
+    /// decode path's last unbounded wait (#998).
     pub(crate) fn wait_until_stop(
         &self,
         bound: std::time::Duration,
@@ -1210,9 +1952,9 @@ pub(crate) struct PendingPageScratch {
 /// frame this launch was staged with, so the readback never depends on the
 /// device's current `frame_index` (the prefetched launch already advanced it).
 /// Host source storage kept alive until a dense launch's H2D staging copies
-/// are proven complete.
+/// are proven complete (#563).
 /// Ownership wrapper for a host source backing asynchronous CUDA H2D copies
-///. Dropping an armed guard without calling [`Self::disarm`] after a
+/// (#563). Dropping an armed guard without calling [`Self::disarm`] after a
 /// proven stream sync leaks the inner value via `std::mem::forget` rather than
 /// freeing host memory while DMA may still read it.
 pub(crate) struct UnprovenGuard<T>(Option<T>);
@@ -1244,7 +1986,7 @@ impl<T> Drop for UnprovenGuard<T> {
 /// Both variants hold their host source behind [`UnprovenGuard`] so any
 /// unproven drop (lookahead prefetch error before `Drain(0)`, shutdown-skipped
 /// cleanup, or failed stream sync) leaks the backing allocation rather than
-/// freeing memory while `copy_htod_async` may still read it. Call
+/// freeing memory while `copy_htod_async` may still read it (#563). Call
 /// [`Self::release_proven`] only after a stream sync proves the copies complete.
 pub(crate) enum DenseStaged<A = crate::session::RoundUploadArena, F = ember_core::Frame> {
     /// Pageable fallback frame whose slices were passed to `copy_htod_async`.
@@ -1366,7 +2108,13 @@ impl DenseInflight {
     /// Whether every lane in `lanes` has a row in this launch. A new admission
     /// or a reused slot fails this, and the drain must not prefetch another
     /// step across that boundary.
+    #[cfg(test)]
     pub(crate) fn covers(&self, lanes: &[&Live]) -> bool {
+        lanes.iter().all(|lane| self.row_for(lane).is_some())
+    }
+
+    /// Slice counterpart to [`Self::covers`] avoiding a temporary `Vec<&Live>`.
+    pub(crate) fn covers_slice(&self, lanes: &[Live]) -> bool {
         lanes.iter().all(|lane| self.row_for(lane).is_some())
     }
 
@@ -1801,7 +2549,12 @@ impl Serving {
             host_trace::begin_publication();
         }
         let prev_len = live.out.len();
+        let prev_gen = live.generated;
         commit_mtp_outcome(live, outcome, trace_step, graph, self.trace_tokens)?;
+        self.metrics
+            .phase
+            .live_tokens()
+            .record_decode(live.generated.saturating_sub(prev_gen) as u64);
         super::host_stop::apply_mtp_host_stop(
             live,
             &self.tokenizer,
@@ -1914,6 +2667,7 @@ pub(crate) fn apply_mtp_outcome(
     graph: &str,
 ) -> Result<()> {
     let prev_len = live.out.len();
+    let prev_gen = live.generated;
     commit_mtp_outcome(
         live,
         outcome,
@@ -1921,6 +2675,10 @@ pub(crate) fn apply_mtp_outcome(
         graph,
         crate::session::trace_tokens_enabled(),
     )?;
+    metrics
+        .phase
+        .live_tokens()
+        .record_decode(live.generated.saturating_sub(prev_gen) as u64);
     super::host_stop::apply_mtp_host_stop(live, tokenizer, prev_len, Some(&outcome.publish))?;
     publish_mtp_round(live, tokenizer, metrics)
 }
@@ -2020,7 +2778,16 @@ pub(crate) fn commit_mtp_outcome(
         live.out.extend_from_slice(&lane.lane.text);
     }
     live.pending = lane.lane.pending.map(i64::from).unwrap_or(-1);
-    live.generated = lane.lane.generated;
+    // Keep `live.generated` cumulative across dual-mode Phase-2c `restore*`
+    // rebases (which reset device `sidecar.lane.generated` to `0` while
+    // preserving cumulative `usage` and `consumed - prompt_tokens`), so page
+    // growth (`lane_committed` -> `grow_decode_pages`) and cumulative budget
+    // checks never collapse back to the post-restore counter.
+    live.generated = lane
+        .lane
+        .generated
+        .max(lane.lane.usage)
+        .max(lane.lane.consumed.saturating_sub(lane.lane.prompt_tokens));
     // A client that left stays stopped and done; only a pending window plan
     // holds it in the launch set (`Serving::hold_window_hangup`), and that
     // hold is re-applied at every commit it covers. Inline, a hang-up is seen
@@ -2070,8 +2837,29 @@ pub(crate) fn publish_mtp_round(
     // The speculative publication is this lane's first visible content, so the
     // clock starts here, not at `finish_lane`. `note` ignores a round that
     // republishes no new token.
-    live.timing.note(live.out.len(), std::time::Instant::now());
-    if let Err(e) = stream_mtp_delta(live, tokenizer) {
+    live.note_token_output(std::time::Instant::now());
+    // The narrow and speculative rounds that publish in their own tail account
+    // this span in their `[ host ] round` sample; a deferred handoff charges it
+    // to no round, which is why the sampler is read only by the round that
+    // opened the counters.
+    let t_publication = host_trace::armed().then(std::time::Instant::now);
+    // Deferred speculative publication (`hand_off_publications`) can run while
+    // `decode_spec_group` temporarily took ownership of `live.mtp` (`take_lanes`)
+    // for lanes whose stream delta does not consult `live.mtp` (no `chat_group`,
+    // no `/v1/completions` lane, and no non-default-EOS `continuous_usage_stats`).
+    // Assert that exact invariant in debug builds before delegating to `stream_delta`.
+    debug_assert!(
+        live.mtp.is_some()
+            || (live.chat_group.is_none()
+                && live.completion.is_none()
+                && !(live.continuous_usage_stats && live.eos != EosPolicy::default())),
+        "MTP streaming without a sidecar on a lane whose delta reads live.mtp"
+    );
+    let published = super::stream::stream_delta(live, tokenizer, live.done || live.stopped);
+    if let Some(t) = t_publication {
+        host_trace::note_publication(u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX));
+    }
+    if let Err(e) = published {
         if !cancel_gone_lane(live, &e, metrics) {
             return Err(e);
         }

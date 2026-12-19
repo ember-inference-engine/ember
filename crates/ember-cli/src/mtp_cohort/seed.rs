@@ -1,5 +1,12 @@
 //! Price an unmeasured rung from its nearest measured neighbour.
 //!
+//! A package that adds or renames graphs (#542's B6/B12/B24 rungs) leaves
+//! every new rung cold while the boot's cost table still holds the rungs it
+//! has served. [`super::round`]'s exploration rule sorts a cold rung above
+//! every measured plan (`utility.rs:94-121`), so a whole family of new rungs
+//! is explored back-to-back before any of them can be priced. The reference
+//! does not pay that: a captured shape is one point on a known wall curve, and
+//! the neighbouring rungs' walls bound it.
 //!
 //! [`seed_unmeasured`] copies a measured neighbour's fresh median onto the
 //! cold rung's [`WaveShape::measured_us`] and records the receipt in
@@ -40,7 +47,7 @@
 //! entry per captured graph in catalogue order, the policy's launchability
 //! filter, the fresh cost window, and then the seeds. It is a free function so
 //! the CPU tests drive the same code the boot does.
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Reverse;
 use std::time::Instant;
 
 use ember_core::mtp::SpecGraph;
@@ -66,6 +73,7 @@ pub(crate) const EMPTY_WAVE_SHAPE: WaveShape = WaveShape {
 };
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn build_wave_shape(
     name: &str,
     graph: &SpecGraph,
@@ -74,7 +82,8 @@ fn build_wave_shape(
     policy: &VerificationPolicy,
     max_width: usize,
     costs: &RoundCosts,
-    now: Instant,
+    clock: crate::mtp_serve::FreshClock,
+    cost_cursor: &mut usize,
 ) -> WaveShape {
     let launchable = ShapeEligibility::of(
         graph,
@@ -88,7 +97,7 @@ fn build_wave_shape(
         return EMPTY_WAVE_SHAPE;
     }
     let (samples, median) = costs
-        .fresh_window_and_median_at(now, name)
+        .fresh_window_and_median_cursor_clock(clock, name, cost_cursor)
         .unwrap_or((0, None));
     let measured_us = if samples >= ROUND_COST_MIN_SAMPLES {
         median
@@ -147,6 +156,8 @@ pub(crate) fn wave_shapes_into<'a>(
 ) {
     out.clear();
     let max_width = policy.draft_tokens.saturating_add(1);
+    let clock = costs.fresh_clock(now);
+    let mut cost_cursor = 0usize;
     for (name, graph, device_prefix) in graphs {
         out.push(build_wave_shape(
             name,
@@ -156,7 +167,8 @@ pub(crate) fn wave_shapes_into<'a>(
             policy,
             max_width,
             costs,
-            now,
+            clock,
+            &mut cost_cursor,
         ));
     }
     seed_unmeasured(out, probe);
@@ -179,6 +191,8 @@ pub(crate) fn wave_shapes_slice<'a>(
         return None;
     }
     let max_width = policy.draft_tokens.saturating_add(1);
+    let clock = costs.fresh_clock(now);
+    let mut cost_cursor = 0usize;
     for (dst, (name, graph, device_prefix)) in buf[..len].iter_mut().zip(graphs) {
         *dst = build_wave_shape(
             name,
@@ -188,7 +202,8 @@ pub(crate) fn wave_shapes_slice<'a>(
             policy,
             max_width,
             costs,
-            now,
+            clock,
+            &mut cost_cursor,
         );
     }
     seed_unmeasured(&mut buf[..len], probe);
@@ -203,10 +218,12 @@ pub(crate) fn wave_shapes_slice<'a>(
 /// form matters: a seed never feeds another seed, so an estimate cannot walk
 /// along the ladder.
 pub(crate) fn seed_unmeasured(shapes: &mut [WaveShape], probe: bool) {
+    let mut has_cold = false;
     for shape in shapes.iter_mut() {
         shape.seeded_from = None;
+        has_cold |= shape.batch != 0 && shape.measured_us.is_none();
     }
-    if probe {
+    if probe || !has_cold {
         return;
     }
     if shapes.len() <= INLINE_SHAPES {
@@ -225,7 +242,8 @@ pub(crate) fn seed_unmeasured(shapes: &mut [WaveShape], probe: bool) {
                 }
             }
         }
-        apply_seeds(shapes, &w1[..w1_len], &wide[..wide_len]);
+        seed_class(shapes, &mut w1[..w1_len], true);
+        seed_class(shapes, &mut wide[..wide_len], false);
     } else {
         let mut w1 = Vec::new();
         let mut wide = Vec::new();
@@ -238,135 +256,76 @@ pub(crate) fn seed_unmeasured(shapes: &mut [WaveShape], probe: bool) {
                 }
             }
         }
-        apply_seeds(shapes, &w1, &wide);
+        seed_class(shapes, &mut w1, true);
+        seed_class(shapes, &mut wide, false);
     }
 }
 
-/// Seed cold shapes strictly from the pre-collected `measured_w1` /
-/// `measured_wide` indices. Because every cold shape has `measured_us.is_none()`
-/// before this loop, its index is disjoint from both measured lists and a
-/// seeded shape can never feed another seed.
-fn apply_seeds(shapes: &mut [WaveShape], measured_w1: &[usize], measured_wide: &[usize]) {
-    if measured_w1.is_empty() && measured_wide.is_empty() {
+/// Index only original measurements: a seed never becomes another rung's donor.
+fn seed_class(shapes: &mut [WaveShape], measured: &mut [usize], width_one: bool) {
+    if measured.is_empty() {
         return;
     }
-    for index in 0..shapes.len() {
-        let shape = shapes[index];
-        if shape.batch == 0 || shape.measured_us.is_some() {
+    if let &[from] = &*measured {
+        let price = shapes[from].measured_us;
+        for shape in shapes {
+            if shape.batch != 0 && shape.measured_us.is_none() && (shape.width == 1) == width_one {
+                shape.measured_us = price;
+                shape.seeded_from = Some(from);
+            }
+        }
+        return;
+    }
+    // Serving catalogues are already in batch order.
+    if !measured.is_sorted_by_key(|&i| shapes[i].batch) {
+        measured.sort_unstable_by_key(|&i| shapes[i].batch);
+    }
+
+    let mut batch = 0;
+    let mut candidates: &[usize] = &[];
+    for i in 0..shapes.len() {
+        let shape = &shapes[i];
+        if shape.batch == 0 || shape.measured_us.is_some() || (shape.width == 1) != width_one {
             continue;
         }
-        let class = if shape.width == 1 {
-            measured_w1
-        } else {
-            measured_wide
-        };
-        if let Some(from) = neighbour_in_class(shapes, class, &shape) {
-            if let Some(micros) = shapes[from].measured_us {
-                shapes[index].measured_us = Some(micros);
-                shapes[index].seeded_from = Some(from);
-            }
+        if batch != shape.batch {
+            batch = shape.batch;
+            candidates = neighbouring_batches(shapes, measured, batch);
+        }
+        if let Some(&from) = candidates.iter().min_by_key(|&&j| {
+            let donor = &shapes[j];
+            (
+                donor.packed.abs_diff(shape.packed),
+                Reverse(donor.packed),
+                donor.batch.abs_diff(batch),
+                donor.batch,
+                j,
+            )
+        }) {
+            shapes[i].measured_us = shapes[from].measured_us;
+            shapes[i].seeded_from = Some(from);
         }
     }
 }
 
-/// The documented neighbour of one cold shape within its pre-filtered width
-/// class: same batch first, then the nearest measured batch on either side,
-/// computed in a single pass over `measured`.
-fn neighbour_in_class(
+/// The exact batch if present; otherwise the closest batch on each side.
+fn neighbouring_batches<'a>(
     shapes: &[WaveShape],
-    measured: &[usize],
-    shape: &WaveShape,
-) -> Option<usize> {
-    let mut same: Option<(usize, (usize, Reverse<usize>, usize))> = None;
-    let mut below_batch: Option<usize> = None;
-    let mut below_best: Option<(usize, (usize, Reverse<usize>, usize))> = None;
-    let mut above_batch: Option<usize> = None;
-    let mut above_best: Option<(usize, (usize, Reverse<usize>, usize))> = None;
-
-    for &index in measured {
-        let candidate = &shapes[index];
-        let key = (
-            candidate.packed.abs_diff(shape.packed),
-            Reverse(candidate.packed),
-            index,
-        );
-        match candidate.batch.cmp(&shape.batch) {
-            Ordering::Equal => {
-                if same.is_none_or(|(_, best)| key < best) {
-                    same = Some((index, key));
-                }
-            }
-            Ordering::Less => {
-                if same.is_some() {
-                    continue;
-                }
-                match below_batch {
-                    None => {
-                        below_batch = Some(candidate.batch);
-                        below_best = Some((index, key));
-                    }
-                    Some(b) if candidate.batch > b => {
-                        below_batch = Some(candidate.batch);
-                        below_best = Some((index, key));
-                    }
-                    Some(b) if candidate.batch == b => {
-                        if below_best.is_none_or(|(_, best)| key < best) {
-                            below_best = Some((index, key));
-                        }
-                    }
-                    Some(_) => {}
-                }
-            }
-            Ordering::Greater => {
-                if same.is_some() {
-                    continue;
-                }
-                match above_batch {
-                    None => {
-                        above_batch = Some(candidate.batch);
-                        above_best = Some((index, key));
-                    }
-                    Some(b) if candidate.batch < b => {
-                        above_batch = Some(candidate.batch);
-                        above_best = Some((index, key));
-                    }
-                    Some(b) if candidate.batch == b => {
-                        if above_best.is_none_or(|(_, best)| key < best) {
-                            above_best = Some((index, key));
-                        }
-                    }
-                    Some(_) => {}
-                }
-            }
-        }
+    measured: &'a [usize],
+    batch: usize,
+) -> &'a [usize] {
+    let split = measured.partition_point(|&i| shapes[i].batch < batch);
+    let (lower, upper) = measured.split_at(split);
+    let end = upper.first().map_or(0, |&first| {
+        upper.partition_point(|&i| shapes[i].batch == shapes[first].batch)
+    });
+    if upper.first().is_some_and(|&i| shapes[i].batch == batch) {
+        return &upper[..end];
     }
-
-    if let Some((index, _)) = same {
-        return Some(index);
-    }
-    match (below_best, above_best) {
-        (Some((below, _)), Some((above, _))) => {
-            if adjacent_key(&shapes[below], shape) <= adjacent_key(&shapes[above], shape) {
-                Some(below)
-            } else {
-                Some(above)
-            }
-        }
-        (Some((below, _)), None) => Some(below),
-        (None, Some((above, _))) => Some(above),
-        (None, None) => None,
-    }
-}
-
-/// Order two cross-batch candidates: nearest extent, then larger extent, then
-/// nearer batch, then lower batch.
-fn adjacent_key(candidate: &WaveShape, shape: &WaveShape) -> (usize, Reverse<usize>, usize, usize) {
-    (
-        candidate.packed.abs_diff(shape.packed),
-        Reverse(candidate.packed),
-        candidate.batch.abs_diff(shape.batch),
-        candidate.batch,
-    )
+    let start = lower.last().map_or(0, |&last| {
+        lower.partition_point(|&i| shapes[i].batch < shapes[last].batch)
+    });
+    &measured[start..split + end]
 }
 
 #[cfg(test)]

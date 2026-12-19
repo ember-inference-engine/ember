@@ -1,5 +1,11 @@
 //! One launch plan per step, decided once and executed by every rank.
 //!
+//! Ember's four ranks used to run the serving logic for themselves: each one
+//! chose whether to snapshot, prefetch, restore a prefix or take the
+//! speculative arm from its *own* cache/page/measurement state, so the ranks
+//! stayed in step only while those states happened to be identical. #395 gave
+//! every gated launch an identity and fails the world when they disagree; it
+//! detects a desync, it does not prevent one.
 //!
 //! This module is the decision point. At every step boundary each rank submits
 //! a [`StepReport`]: the lanes it holds, the prefix each lane could restore, the
@@ -98,9 +104,11 @@ use crate::mtp_serve::{AcceptanceEstimate, DenseFallbackPolicy, SpecArm};
 
 mod board;
 mod prefill;
+mod prefill_costs;
 
 pub(crate) use board::*;
 pub(crate) use prefill::plan_step;
+pub(crate) use prefill_costs::{PrefillCostTracker, PrefillRungCosts};
 /// The generation of a direct client that carries no wave tag. The same value
 /// [`crate::serve`] uses for an untagged dispatch.
 pub(crate) const UNTAGGED_GENERATION: u64 = u64::MAX;
@@ -143,6 +151,12 @@ pub(crate) struct AdmissionReport {
     /// Only host-derived hits carry a stamp. Equal lengths alone cannot
     /// distinguish two publications of the same-sized checkpoint.
     pub host_origins: BTreeMap<LaneKey, [u8; 32]>,
+    /// The speculative state a joining lane's staged ladder will restore.
+    /// Empty for a dense ladder and for a lane whose MTP ladder has already
+    /// completed. This is the draft-head state block, the Engram rows and the
+    /// absolute positions the restored prefix hands the round; every rank must
+    /// stage the same values or the world runs the miss, exactly as it does for
+    /// a differing prefix length (`docs/442` §4.2).
     pub mtp: BTreeMap<LaneKey, Option<MtpState>>,
 }
 
@@ -206,23 +220,27 @@ impl AdmissionPlan {
 /// `apply_wave_restore` before the cohort is staged) and a continuous join
 /// (decided by [`plan_work`], which demotes the join's already-staged ladder to
 /// zero and re-stages it at the next boundary).
-/// Inline bitset for physical request slots `0..128` with a lazy `BTreeSet`
+/// Inline bitset for physical request slots `0..512` with a lazy `BTreeSet`
 /// fallback for out-of-range slots. Avoids per-step heap allocations on the
 /// hot path while preserving exact `BTreeSet<i64>` semantics.
+const INLINE_SLOT_SET_CAP: usize = 512;
+const INLINE_SLOT_SET_WORDS: usize = INLINE_SLOT_SET_CAP / 64;
+
 #[derive(Default)]
 struct SlotSet {
-    mask: u128,
+    mask: [u64; INLINE_SLOT_SET_WORDS],
     overflow: Option<BTreeSet<i64>>,
 }
 
 impl SlotSet {
     #[inline]
     fn insert(&mut self, slot: i64) -> bool {
-        if let Ok(bit) = u32::try_from(slot) {
-            if bit < 128 {
-                let flag = 1u128 << bit;
-                let fresh = self.mask & flag == 0;
-                self.mask |= flag;
+        if let Ok(bit) = usize::try_from(slot) {
+            if bit < INLINE_SLOT_SET_CAP {
+                let word = bit >> 6;
+                let flag = 1u64 << (bit & 63);
+                let fresh = self.mask[word] & flag == 0;
+                self.mask[word] |= flag;
                 return fresh;
             }
         }
@@ -231,9 +249,9 @@ impl SlotSet {
 
     #[inline]
     fn contains(&self, slot: i64) -> bool {
-        if let Ok(bit) = u32::try_from(slot) {
-            if bit < 128 {
-                return self.mask & (1u128 << bit) != 0;
+        if let Ok(bit) = usize::try_from(slot) {
+            if bit < INLINE_SLOT_SET_CAP {
+                return self.mask[bit >> 6] & (1u64 << (bit & 63)) != 0;
             }
         }
         self.overflow
@@ -244,8 +262,8 @@ impl SlotSet {
 
 /// Whether the unique set of `slots` equals the strictly ascending slice
 /// `expected_sorted`. Fast-paths the common ascending order with zero
-/// allocations, and uses an inline `u128` bitmask for unsorted cohorts of up
-/// to 128 lanes.
+/// allocations, and uses an inline `[u64; 8]` bitmask for unsorted cohorts of
+/// up to 512 lanes.
 fn slots_set_eq_sorted<I>(slots: I, expected_sorted: &[i64]) -> bool
 where
     I: Iterator<Item = i64> + Clone,
@@ -253,20 +271,26 @@ where
     if slots.clone().eq(expected_sorted.iter().copied()) {
         return true;
     }
-    if expected_sorted.len() <= 128 {
-        let mut mask = 0u128;
+    let len = expected_sorted.len();
+    if len <= INLINE_SLOT_SET_CAP {
+        let mut mask = [0u64; INLINE_SLOT_SET_WORDS];
         for slot in slots {
             let Ok(idx) = expected_sorted.binary_search(&slot) else {
                 return false;
             };
-            mask |= 1u128 << idx;
+            mask[idx >> 6] |= 1u64 << (idx & 63);
         }
-        let target = if expected_sorted.len() == 128 {
-            u128::MAX
-        } else {
-            (1u128 << expected_sorted.len()) - 1
-        };
-        return mask == target;
+        let full = len >> 6;
+        let rem = len & 63;
+        for &word in &mask[..full] {
+            if word != u64::MAX {
+                return false;
+            }
+        }
+        if rem > 0 && mask[full] != (1u64 << rem) - 1 {
+            return false;
+        }
+        return true;
     }
     let set: BTreeSet<i64> = slots.collect();
     set.iter().copied().eq(expected_sorted.iter().copied())
@@ -371,7 +395,7 @@ pub(crate) fn plan_admission_by<T>(
 }
 
 /// One rank's view of one live lane at the next step boundary.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LaneReport {
     /// The lane takes part in this step on this rank.
     pub live: bool,
@@ -490,17 +514,173 @@ pub(crate) enum RetireReason {
     RestoreRefused,
 }
 
+/// Reference-counted immutable slice replacing per-step `Vec<T>` clones across
+/// [`StepReport`], [`StepPlan`], [`CoverGroup`], and [`PrefetchPlan`].
+///
+/// Empty slices stay `None` (zero heap allocations and zero atomic refcount
+/// operations); non-empty slices clone in O(1) with zero heap allocations.
+/// `Deref<Target = [T]>` and `PartialEq<Vec<T>>` keep indexing, iteration, and
+/// assertions transparent.
+#[derive(Clone)]
+pub(crate) struct SharedSlice<T>(Option<std::sync::Arc<[T]>>);
+
+impl<T> Default for SharedSlice<T> {
+    #[inline]
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T> SharedSlice<T> {
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self(None)
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[T] {
+        match &self.0 {
+            Some(arc) => arc,
+            None => &[],
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for SharedSlice<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+impl<T> std::ops::Deref for SharedSlice<T> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> AsRef<[T]> for SharedSlice<T> {
+    #[inline]
+    fn as_ref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: PartialEq> PartialEq for SharedSlice<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: Eq> Eq for SharedSlice<T> {}
+
+impl<T: PartialEq> PartialEq<Vec<T>> for SharedSlice<T> {
+    #[inline]
+    fn eq(&self, other: &Vec<T>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: PartialEq> PartialEq<SharedSlice<T>> for Vec<T> {
+    #[inline]
+    fn eq(&self, other: &SharedSlice<T>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: PartialEq, const N: usize> PartialEq<[T; N]> for SharedSlice<T> {
+    #[inline]
+    fn eq(&self, other: &[T; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: PartialEq> PartialEq<[T]> for SharedSlice<T> {
+    #[inline]
+    fn eq(&self, other: &[T]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl<T> From<Vec<T>> for SharedSlice<T> {
+    #[inline]
+    fn from(v: Vec<T>) -> Self {
+        if v.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(std::sync::Arc::from(v)))
+        }
+    }
+}
+
+impl<T: Clone> From<&[T]> for SharedSlice<T> {
+    #[inline]
+    fn from(s: &[T]) -> Self {
+        if s.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(std::sync::Arc::from(s)))
+        }
+    }
+}
+
+impl<T, const N: usize> From<[T; N]> for SharedSlice<T> {
+    #[inline]
+    fn from(arr: [T; N]) -> Self {
+        if N == 0 {
+            Self(None)
+        } else {
+            Self(Some(std::sync::Arc::from(arr)))
+        }
+    }
+}
+
+impl<T> FromIterator<T> for SharedSlice<T> {
+    #[inline]
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        Self::from(iter.into_iter().collect::<Vec<T>>())
+    }
+}
+
+impl<'a, T> IntoIterator for &'a SharedSlice<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
 /// One covered decode launch: the lane slots it stages and the captured width
 /// its graph bakes. A padded launch stages a dead tail, so `width` can exceed
 /// `slots.len()`; an exact-width group has `width == slots.len()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CoverGroup {
-    pub slots: Vec<i64>,
+    pub slots: SharedSlice<i64>,
     pub width: usize,
 }
 
 /// The policy class a joining lane's next prefill turn is priced under.
 ///
+/// The order is the launch order: a resident-prefix hit is served before a
+/// cold lane, and a cold lane before a giant that would otherwise hold the
+/// machine for tens of seconds. The thresholds are policy, not measurements;
+/// they are the ones in the track G design (`#456` comment 18379, §3.6):
+/// 32 k resident tokens makes a hit, an 8 k suffix makes it interactive,
+/// 256 k prompt (or 32 k uncached) makes a giant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum LaneClass {
     /// A resident prefix of at least 32 k with a suffix of at most 8 k.
@@ -526,7 +706,9 @@ pub(crate) const GIANT_UNCACHED_TOKENS: usize = 32 * 1024;
 pub(crate) const PREFILL_TBT_TARGET_US: u64 = 150_000;
 /// A prefill turn never buys a decode stall below this bound.
 pub(crate) const PREFILL_MIN_STALL_US: u64 = 64_000;
-/// A prefill turn never buys a decode stall above this bound.
+/// Base-path upper bound on a single boundary's prefill stall budget (at
+/// `decoding_rows + runnable_joiners <= PREFILL_WIDE_FLEET_LANES`). Wide fleets
+/// scale beyond this up to [`PREFILL_WIDE_MAX_STALL_US`].
 pub(crate) const PREFILL_MAX_STALL_US: u64 = 200_000;
 
 /// Shared stall allowance for a priced decode step, before charging any prefill.
@@ -536,15 +718,43 @@ pub(crate) fn prefill_stall_us(decode_us: u64) -> u64 {
         .clamp(PREFILL_MIN_STALL_US, PREFILL_MAX_STALL_US)
 }
 
+/// Wide-fleet threshold above which the prefill stall budget scales with queued
+/// non-giant joiners instead of clamping to the 64 ms decode-time floor. At
+/// `decoding_rows + runnable_joiners <= 64`, returns `prefill_stall_us(decode_us)`.
+pub(crate) const PREFILL_WIDE_FLEET_LANES: usize = 64;
+/// Per-joiner stall allowance for wide fleets (~one calibrated suffix turn).
+pub(crate) const PREFILL_WIDE_STALL_PER_JOINER_US: u64 = 128_000;
+/// Upper bound on a single wide-fleet boundary's prefill stall budget (~13.3x
+/// [`PREFILL_TBT_TARGET_US`], matching the calibrated wide-fleet ceiling).
+pub(crate) const PREFILL_WIDE_MAX_STALL_US: u64 = 2_000_000;
+
+/// Shared stall allowance for a priced decode step, scaling with queued joiners
+/// when the active fleet (`decoding_rows + runnable_joiners`) exceeds 64 lanes.
+pub(crate) fn prefill_stall_us_for_fleet(
+    decode_us: u64,
+    decoding_rows: usize,
+    runnable_joiners: usize,
+) -> u64 {
+    let base = prefill_stall_us(decode_us);
+    if decoding_rows.saturating_add(runnable_joiners) <= PREFILL_WIDE_FLEET_LANES
+        || runnable_joiners == 0
+    {
+        return base;
+    }
+    let queued_us = u64::try_from(runnable_joiners)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(PREFILL_WIDE_STALL_PER_JOINER_US);
+    base.max(queued_us.min(PREFILL_WIDE_MAX_STALL_US))
+}
+
 /// Every fourth boundary reserves one launch for a waiting giant.
 pub(crate) const GIANT_TURN_EVERY: u64 = 4;
 /// Rungs after the next one a report carries, so the plan can order a
-/// joiner's consecutive rungs in one boundary. The stall a boundary plans is
-/// at most `PREFILL_TBT_TARGET_US` (150 ms; the clamp's `PREFILL_MAX_STALL_US`
-/// is above it) and no launch is priced under 36 ms, so at most four launches
-/// fit: the next rung and three more. A longer lookahead could not be spent;
-/// under a cheaper price table this one would only shorten the slice.
-pub(crate) const PREFILL_AHEAD_RUNGS: usize = 3;
+/// joiner's consecutive rungs in one boundary. With online measured rung costs
+/// (`PrefillRungCosts`), state transfers (`init`/`restore`/`snapshot`) and
+/// short prefill chunks cost milliseconds rather than the legacy 36 ms floor,
+/// so a multi-chunk ladder up to 8 rungs can fit inside one stall budget.
+pub(crate) const PREFILL_AHEAD_RUNGS: usize = 7;
 
 /// One staged prefill launch, as a rank reports it: the prompt positions the
 /// rung stages and the modeled launch cost the budget charges.
@@ -569,6 +779,11 @@ impl PrefillWindow {
 
 /// The rank-local state of a deferred host-tier return for one joining lane.
 ///
+/// A `Ready` rank has uploaded and fenced every image byte but has published
+/// nothing: the all-rank plan vote is still the only authorisation to promote
+/// the image into a resident checkpoint. `Failed` is terminal for this ticket
+/// (its lease and row were rolled back); no `Ready` on any rank may be consumed
+/// while another reports `Failed`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum HostRestorePhase {
     /// This lane is not a deferred host return.
@@ -578,6 +793,8 @@ pub(crate) enum HostRestorePhase {
     Pending,
     /// Every byte is uploaded and fenced; promotion waits for the world vote.
     Ready,
+    /// The ticket failed and was rolled back; the lane must take the miss path
+    /// on every rank.
     Failed,
 }
 
@@ -662,6 +879,10 @@ pub(crate) struct WorkBudget {
 
 /// The prefill work one step owns.
 ///
+/// This is a field of [`StepPlan`], not a second decision: the leader chooses
+/// it once from the same reports, and every rank executes the same turns. A
+/// step with no joining lane carries `None`, so the no-joiner path is
+/// byte-identical to #449's.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StepWork {
     /// The turns every rank launches, in launch order. A joining lane may own
@@ -784,6 +1005,11 @@ pub(crate) enum PrefillFailure {
     /// the ladder's token start may be identical while its device shape is
     /// not; after a rung has launched there is no repair.
     Mtp { slot: i64 },
+    /// A deferred host return's ranks disagreed about its publication identity
+    /// (span or rank-neutral origin) or one ticket failed **after** a rung had
+    /// launched. The surviving ranks cannot silently drop bytes they already
+    /// prefilled from, so the step fails typed instead of consuming a
+    /// rank-local restore.
     HostRestore { slot: i64 },
 }
 
@@ -914,37 +1140,91 @@ impl std::error::Error for PlanTimeout {}
 /// The successor dense launch the plan orders after this step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PrefetchPlan {
-    pub graph: String,
-    pub slots: Vec<i64>,
+    pub graph: std::sync::Arc<str>,
+    pub slots: SharedSlice<i64>,
+}
+
+/// Inline capacity of [`SlotMap`]: covers every steady narrow TP4 cohort up to
+/// `C32` with zero heap allocations and zero cross-thread remote frees, while
+/// transparently spilling to a contiguous `Vec` for wider cohorts.
+pub(crate) const INLINE_SLOT_MAP_CAP: usize = 32;
+
+/// Copy value type with a zero-cost sentinel element for inline [`SlotMap`]
+/// storage (unused tail elements past `len` are never exposed).
+pub(crate) trait SlotMapValue: Copy {
+    const EMPTY: Self;
+}
+
+impl SlotMapValue for usize {
+    const EMPTY: Self = 0;
+}
+
+impl SlotMapValue for SpecArm {
+    const EMPTY: Self = SpecArm::Dense;
+}
+
+impl SlotMapValue for LaneReport {
+    const EMPTY: Self = Self {
+        live: false,
+        retire: false,
+        lost: false,
+        finished: false,
+        pool_exhausted: false,
+        prefix_len: 0,
+        prefetch: false,
+        arm: None,
+        cut_span: 0,
+    };
+}
+
+#[derive(Clone)]
+enum SlotMapStorage<V: SlotMapValue> {
+    Empty,
+    Inline {
+        len: usize,
+        entries: [(i64, V); INLINE_SLOT_MAP_CAP],
+    },
+    Heap(Vec<(i64, V)>),
 }
 
 /// Contiguous sorted slot-keyed map replacing scattered `BTreeMap<i64, V>`
 /// nodes on per-step world reports and plans.
 ///
-/// Steady decode waves carry 1..=64 slots in ascending order, so
-/// `with_capacity` and `insert` perform one allocation and O(1) pushes while
-/// preserving exact ascending iteration order and `BTreeMap`-compatible
-/// lookup/entry semantics.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct SlotMap<V> {
-    entries: Vec<(i64, V)>,
+/// Steady decode waves up to [`INLINE_SLOT_MAP_CAP`] (32) lanes stay completely
+/// inline with zero heap allocations, while wider cohorts spill seamlessly to a
+/// contiguous sorted `Vec` — preserving exact ascending iteration order and
+/// `BTreeMap`-compatible lookup/entry semantics.
+#[derive(Clone)]
+pub(crate) struct SlotMap<V: SlotMapValue> {
+    storage: SlotMapStorage<V>,
 }
 
-impl<V> Default for SlotMap<V> {
+impl<V: SlotMapValue> Default for SlotMap<V> {
+    #[inline]
     fn default() -> Self {
         Self {
-            entries: Vec::new(),
+            storage: SlotMapStorage::Empty,
         }
     }
 }
 
-impl<V: std::fmt::Debug> std::fmt::Debug for SlotMap<V> {
+impl<V: SlotMapValue + PartialEq> PartialEq for SlotMap<V> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<V: SlotMapValue + Eq> Eq for SlotMap<V> {}
+
+impl<V: SlotMapValue + std::fmt::Debug> std::fmt::Debug for SlotMap<V> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_map().entries(self.iter()).finish()
     }
 }
 
-pub(crate) enum SlotMapEntry<'a, V> {
+#[cfg(test)]
+pub(crate) enum SlotMapEntry<'a, V: SlotMapValue> {
     Occupied(&'a mut V),
     Vacant {
         map: &'a mut SlotMap<V>,
@@ -953,30 +1233,30 @@ pub(crate) enum SlotMapEntry<'a, V> {
     },
 }
 
-impl<'a, V> SlotMapEntry<'a, V> {
+#[cfg(test)]
+impl<'a, V: SlotMapValue> SlotMapEntry<'a, V> {
     pub(crate) fn or_insert(self, default: V) -> &'a mut V {
         match self {
             Self::Occupied(v) => v,
             Self::Vacant { map, index, key } => {
-                map.entries.insert(index, (key, default));
-                &mut map.entries[index].1
+                map.insert_at(index, (key, default));
+                &mut map.as_mut_slice()[index].1
             }
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn or_insert_with(self, f: impl FnOnce() -> V) -> &'a mut V {
         match self {
             Self::Occupied(v) => v,
             Self::Vacant { map, index, key } => {
-                map.entries.insert(index, (key, f()));
-                &mut map.entries[index].1
+                map.insert_at(index, (key, f()));
+                &mut map.as_mut_slice()[index].1
             }
         }
     }
 }
 
-impl<V> SlotMap<V> {
+impl<V: SlotMapValue> SlotMap<V> {
     #[cfg(test)]
     #[inline]
     pub(crate) fn new() -> Self {
@@ -985,58 +1265,365 @@ impl<V> SlotMap<V> {
 
     #[inline]
     pub(crate) fn with_capacity(capacity: usize) -> Self {
-        Self {
-            entries: Vec::with_capacity(capacity),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn as_slice(&self) -> &[(i64, V)] {
-        &self.entries
-    }
-
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    #[inline]
-    pub(crate) fn insert(&mut self, key: i64, value: V) -> Option<V> {
-        if self.entries.last().is_none_or(|(last, _)| key > *last) {
-            self.entries.push((key, value));
-            return None;
-        }
-        match self.entries.binary_search_by_key(&key, |(k, _)| *k) {
-            Ok(idx) => Some(std::mem::replace(&mut self.entries[idx].1, value)),
-            Err(idx) => {
-                self.entries.insert(idx, (key, value));
-                None
+        if capacity <= INLINE_SLOT_MAP_CAP {
+            Self::default()
+        } else {
+            Self {
+                storage: SlotMapStorage::Heap(Vec::with_capacity(capacity)),
             }
         }
     }
 
     #[inline]
+    fn sort_and_dedup_last_wins_slice(entries: &mut [(i64, V)]) -> usize {
+        if entries.len() <= 1 {
+            return entries.len();
+        }
+        // Fast path: check uniqueness for slots in `0..1024` using a 128-byte
+        // stack bitset. When all keys are distinct (the steady serving case),
+        // an in-place unstable sort produces the exact same sorted sequence
+        // with zero auxiliary heap allocation and no compaction pass.
+        const UNIQUE_BITS: usize = 1024;
+        let mut seen = [0u64; UNIQUE_BITS / 64];
+        let mut all_unique = true;
+        for &(k, _) in entries.iter() {
+            if let Ok(bit) = usize::try_from(k) {
+                if bit < UNIQUE_BITS {
+                    let word = bit >> 6;
+                    let mask = 1u64 << (bit & 63);
+                    if seen[word] & mask != 0 {
+                        all_unique = false;
+                        break;
+                    }
+                    seen[word] |= mask;
+                    continue;
+                }
+            }
+            all_unique = false;
+            break;
+        }
+        if all_unique {
+            entries.sort_unstable_by_key(|&(k, _)| k);
+            return entries.len();
+        }
+        // Fallback when duplicate keys or out-of-range keys are present:
+        // stable sort keeps equal keys in insertion order so the last inserted
+        // value sits last in its run.
+        entries.sort_by_key(|&(k, _)| k);
+        let mut write = 0usize;
+        for read in 1..entries.len() {
+            if entries[read].0 == entries[write].0 {
+                entries[write].1 = entries[read].1;
+            } else {
+                write += 1;
+                if write != read {
+                    entries[write] = entries[read];
+                }
+            }
+        }
+        write + 1
+    }
+
+    #[inline]
+    fn sort_and_dedup_first_wins_slice(entries: &mut [(i64, V)]) -> usize {
+        if entries.len() <= 1 {
+            return entries.len();
+        }
+        const UNIQUE_BITS: usize = 1024;
+        let mut seen = [0u64; UNIQUE_BITS / 64];
+        let mut all_unique = true;
+        for &(k, _) in entries.iter() {
+            if let Ok(bit) = usize::try_from(k) {
+                if bit < UNIQUE_BITS {
+                    let word = bit >> 6;
+                    let mask = 1u64 << (bit & 63);
+                    if seen[word] & mask != 0 {
+                        all_unique = false;
+                        break;
+                    }
+                    seen[word] |= mask;
+                    continue;
+                }
+            }
+            all_unique = false;
+            break;
+        }
+        if all_unique {
+            entries.sort_unstable_by_key(|&(k, _)| k);
+            return entries.len();
+        }
+        // Stable sort places existing entries before equal-key incoming entries
+        // and preserves the earliest incoming duplicate (`entry().or_insert()`).
+        entries.sort_by_key(|&(k, _)| k);
+        let mut write = 0usize;
+        for read in 1..entries.len() {
+            if entries[read].0 != entries[write].0 {
+                write += 1;
+                if write != read {
+                    entries[write] = entries[read];
+                }
+            }
+        }
+        write + 1
+    }
+
+    /// Construct a `SlotMap` directly from a `Vec<(i64, V)>` built in arbitrary
+    /// order, skipping sorting completely when `strictly_sorted` is true and
+    /// otherwise sorting in-place with last-wins deduplication.
+    #[inline]
+    pub(crate) fn from_vec_last_wins(mut entries: Vec<(i64, V)>, strictly_sorted: bool) -> Self {
+        if entries.is_empty() {
+            return Self::default();
+        }
+        if !strictly_sorted {
+            let new_len = Self::sort_and_dedup_last_wins_slice(&mut entries);
+            entries.truncate(new_len);
+        }
+        Self {
+            storage: SlotMapStorage::Heap(entries),
+        }
+    }
+
+    /// Build a `SlotMap` from an iterator of `(key, value)` pairs in arbitrary
+    /// order, reserving `capacity` upfront when spilling past
+    /// [`INLINE_SLOT_MAP_CAP`]. Preserves exact `insert` semantics (ascending
+    /// keys, last value wins on duplicate keys) in `O(L)` when already sorted
+    /// and `O(L log L)` in-place when unsorted with distinct keys.
+    #[inline]
+    pub(crate) fn from_unsorted_with_capacity<I>(capacity: usize, iter: I) -> Self
+    where
+        I: IntoIterator<Item = (i64, V)>,
+    {
+        let iter = iter.into_iter();
+        let cap = capacity.max(iter.size_hint().0);
+        if cap > INLINE_SLOT_MAP_CAP {
+            let mut entries = Vec::with_capacity(cap);
+            let mut prev = i64::MIN;
+            let mut strictly_sorted = true;
+            for (i, (k, v)) in iter.enumerate() {
+                if i > 0 && k <= prev {
+                    strictly_sorted = false;
+                }
+                prev = k;
+                entries.push((k, v));
+            }
+            return Self::from_vec_last_wins(entries, strictly_sorted);
+        }
+        let mut inline = [(0i64, V::EMPTY); INLINE_SLOT_MAP_CAP];
+        let mut len = 0usize;
+        let mut prev = i64::MIN;
+        let mut strictly_sorted = true;
+        let mut heap: Option<Vec<(i64, V)>> = None;
+        for (i, (k, v)) in iter.enumerate() {
+            if i > 0 && k <= prev {
+                strictly_sorted = false;
+            }
+            prev = k;
+            if let Some(vec) = heap.as_mut() {
+                vec.push((k, v));
+            } else if len < INLINE_SLOT_MAP_CAP {
+                inline[len] = (k, v);
+                len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(INLINE_SLOT_MAP_CAP * 2);
+                vec.extend_from_slice(&inline);
+                vec.push((k, v));
+                heap = Some(vec);
+            }
+        }
+        if let Some(vec) = heap {
+            return Self::from_vec_last_wins(vec, strictly_sorted);
+        }
+        if len == 0 {
+            return Self::default();
+        }
+        if !strictly_sorted {
+            len = Self::sort_and_dedup_last_wins_slice(&mut inline[..len]);
+        }
+        Self {
+            storage: SlotMapStorage::Inline {
+                len,
+                entries: inline,
+            },
+        }
+    }
+
+    /// Insert any `(key, value)` pairs whose keys are not already present,
+    /// preserving exact `entry(key).or_insert(value)` semantics (existing keys
+    /// win over incoming keys; earlier incoming keys win over later duplicates)
+    /// without `O(L^2)` `Vec::insert` shifts.
+    pub(crate) fn extend_vacant_unsorted<I>(&mut self, iter: I)
+    where
+        I: IntoIterator<Item = (i64, V)>,
+    {
+        let mut iter = iter.into_iter();
+        let Some(first) = iter.next() else {
+            return;
+        };
+        let extra_hint = 1usize.saturating_add(iter.size_hint().0);
+        let old_len = self.len();
+        let mut strictly_sorted = true;
+        let mut prev = self.as_slice().last().map(|&(k, _)| k);
+
+        // Promote to Heap up front if the hinted total exceeds inline capacity.
+        if old_len.saturating_add(extra_hint) > INLINE_SLOT_MAP_CAP {
+            match &mut self.storage {
+                SlotMapStorage::Empty => {
+                    self.storage = SlotMapStorage::Heap(Vec::with_capacity(extra_hint));
+                }
+                SlotMapStorage::Inline { len, entries } => {
+                    let mut vec = Vec::with_capacity(old_len.saturating_add(extra_hint));
+                    vec.extend_from_slice(&entries[..*len]);
+                    self.storage = SlotMapStorage::Heap(vec);
+                }
+                SlotMapStorage::Heap(vec) => {
+                    vec.reserve(extra_hint);
+                }
+            }
+        }
+
+        for (k, v) in std::iter::once(first).chain(iter) {
+            if let Some(p) = prev {
+                if k <= p {
+                    strictly_sorted = false;
+                }
+            }
+            prev = Some(k);
+            match &mut self.storage {
+                SlotMapStorage::Empty => {
+                    let mut entries = [(0i64, V::EMPTY); INLINE_SLOT_MAP_CAP];
+                    entries[0] = (k, v);
+                    self.storage = SlotMapStorage::Inline { len: 1, entries };
+                }
+                SlotMapStorage::Inline { len, entries } => {
+                    if *len < INLINE_SLOT_MAP_CAP {
+                        entries[*len] = (k, v);
+                        *len += 1;
+                    } else {
+                        let mut vec = Vec::with_capacity(INLINE_SLOT_MAP_CAP * 2);
+                        vec.extend_from_slice(entries);
+                        vec.push((k, v));
+                        self.storage = SlotMapStorage::Heap(vec);
+                    }
+                }
+                SlotMapStorage::Heap(vec) => {
+                    vec.push((k, v));
+                }
+            }
+        }
+
+        if !strictly_sorted {
+            match &mut self.storage {
+                SlotMapStorage::Empty => {}
+                SlotMapStorage::Inline { len, entries } => {
+                    *len = Self::sort_and_dedup_first_wins_slice(&mut entries[..*len]);
+                }
+                SlotMapStorage::Heap(vec) => {
+                    let new_len = Self::sort_and_dedup_first_wins_slice(vec);
+                    vec.truncate(new_len);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[(i64, V)] {
+        match &self.storage {
+            SlotMapStorage::Empty => &[],
+            SlotMapStorage::Inline { len, entries } => &entries[..*len],
+            SlotMapStorage::Heap(entries) => entries.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [(i64, V)] {
+        match &mut self.storage {
+            SlotMapStorage::Empty => &mut [],
+            SlotMapStorage::Inline { len, entries } => &mut entries[..*len],
+            SlotMapStorage::Heap(entries) => entries.as_mut_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        match &mut self.storage {
+            SlotMapStorage::Empty => {}
+            SlotMapStorage::Inline { len, .. } => *len = 0,
+            SlotMapStorage::Heap(entries) => entries.clear(),
+        }
+    }
+
+    #[inline]
+    fn insert_at(&mut self, index: usize, entry: (i64, V)) {
+        match &mut self.storage {
+            SlotMapStorage::Empty => {
+                debug_assert_eq!(index, 0);
+                let mut entries = [(0, V::EMPTY); INLINE_SLOT_MAP_CAP];
+                entries[0] = entry;
+                self.storage = SlotMapStorage::Inline { len: 1, entries };
+            }
+            SlotMapStorage::Inline { len, entries } => {
+                if *len < INLINE_SLOT_MAP_CAP {
+                    if index < *len {
+                        entries.copy_within(index..*len, index + 1);
+                    }
+                    entries[index] = entry;
+                    *len += 1;
+                } else {
+                    let mut heap = Vec::with_capacity(INLINE_SLOT_MAP_CAP * 2);
+                    heap.extend_from_slice(&entries[..index]);
+                    heap.push(entry);
+                    heap.extend_from_slice(&entries[index..*len]);
+                    self.storage = SlotMapStorage::Heap(heap);
+                }
+            }
+            SlotMapStorage::Heap(entries) => {
+                entries.insert(index, entry);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, key: i64, value: V) -> Option<V> {
+        let slice = self.as_slice();
+        if slice.last().is_none_or(|(last, _)| key > *last) {
+            let index = slice.len();
+            self.insert_at(index, (key, value));
+            return None;
+        }
+        match slice.binary_search_by_key(&key, |(k, _)| *k) {
+            Ok(idx) => Some(std::mem::replace(&mut self.as_mut_slice()[idx].1, value)),
+            Err(idx) => {
+                self.insert_at(idx, (key, value));
+                None
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
     pub(crate) fn entry(&mut self, key: i64) -> SlotMapEntry<'_, V> {
-        if self.entries.last().is_none_or(|(last, _)| key > *last) {
-            let index = self.entries.len();
+        let slice = self.as_slice();
+        if slice.last().is_none_or(|(last, _)| key > *last) {
+            let index = slice.len();
             return SlotMapEntry::Vacant {
                 map: self,
                 index,
                 key,
             };
         }
-        match self.entries.binary_search_by_key(&key, |(k, _)| *k) {
-            Ok(idx) => SlotMapEntry::Occupied(&mut self.entries[idx].1),
+        match slice.binary_search_by_key(&key, |(k, _)| *k) {
+            Ok(idx) => SlotMapEntry::Occupied(&mut self.as_mut_slice()[idx].1),
             Err(index) => SlotMapEntry::Vacant {
                 map: self,
                 index,
@@ -1047,48 +1634,61 @@ impl<V> SlotMap<V> {
 
     #[inline]
     pub(crate) fn get(&self, key: &i64) -> Option<&V> {
-        self.entries
+        self.as_slice()
             .binary_search_by_key(key, |(k, _)| *k)
             .ok()
-            .map(|idx| &self.entries[idx].1)
+            .map(|idx| &self.as_slice()[idx].1)
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn get_mut(&mut self, key: &i64) -> Option<&mut V> {
-        self.entries
+        let idx = self
+            .as_slice()
             .binary_search_by_key(key, |(k, _)| *k)
-            .ok()
-            .map(|idx| &mut self.entries[idx].1)
+            .ok()?;
+        Some(&mut self.as_mut_slice()[idx].1)
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn remove(&mut self, key: &i64) -> Option<V> {
-        self.entries
+        let idx = self
+            .as_slice()
             .binary_search_by_key(key, |(k, _)| *k)
-            .ok()
-            .map(|idx| self.entries.remove(idx).1)
+            .ok()?;
+        match &mut self.storage {
+            SlotMapStorage::Empty => None,
+            SlotMapStorage::Inline { len, entries } => {
+                let value = entries[idx].1;
+                entries.copy_within((idx + 1)..*len, idx);
+                *len -= 1;
+                Some(value)
+            }
+            SlotMapStorage::Heap(entries) => Some(entries.remove(idx).1),
+        }
     }
 
     #[inline]
     pub(crate) fn contains_key(&self, key: &i64) -> bool {
-        self.entries.binary_search_by_key(key, |(k, _)| *k).is_ok()
+        self.as_slice()
+            .binary_search_by_key(key, |(k, _)| *k)
+            .is_ok()
     }
 
     #[inline]
     pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = (&i64, &V)> + ExactSizeIterator {
-        self.entries.iter().map(|(k, v)| (k, v))
+        self.as_slice().iter().map(|(k, v)| (k, v))
     }
 
     #[inline]
     pub(crate) fn keys(&self) -> impl DoubleEndedIterator<Item = &i64> + ExactSizeIterator {
-        self.entries.iter().map(|(k, _)| k)
+        self.as_slice().iter().map(|(k, _)| k)
     }
 
     #[inline]
     pub(crate) fn values(&self) -> impl DoubleEndedIterator<Item = &V> + ExactSizeIterator {
-        self.entries.iter().map(|(_, v)| v)
+        self.as_slice().iter().map(|(_, v)| v)
     }
 
     #[cfg(test)]
@@ -1096,11 +1696,16 @@ impl<V> SlotMap<V> {
     pub(crate) fn values_mut(
         &mut self,
     ) -> impl DoubleEndedIterator<Item = &mut V> + ExactSizeIterator {
-        self.entries.iter_mut().map(|(_, v)| v)
+        self.as_mut_slice().iter_mut().map(|(_, v)| v)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_inline(&self) -> bool {
+        !matches!(self.storage, SlotMapStorage::Heap(_))
     }
 }
 
-impl<V> std::ops::Index<&i64> for SlotMap<V> {
+impl<V: SlotMapValue> std::ops::Index<&i64> for SlotMap<V> {
     type Output = V;
 
     #[inline]
@@ -1109,29 +1714,26 @@ impl<V> std::ops::Index<&i64> for SlotMap<V> {
     }
 }
 
-impl<V, const N: usize> From<[(i64, V); N]> for SlotMap<V> {
+impl<V: SlotMapValue, const N: usize> From<[(i64, V); N]> for SlotMap<V> {
     fn from(items: [(i64, V); N]) -> Self {
-        let mut map = Self::with_capacity(N);
-        for (k, v) in items {
-            map.insert(k, v);
-        }
-        map
+        Self::from_unsorted_with_capacity(N, items)
     }
 }
 
-impl<V> FromIterator<(i64, V)> for SlotMap<V> {
+impl<V: SlotMapValue> FromIterator<(i64, V)> for SlotMap<V> {
     fn from_iter<T: IntoIterator<Item = (i64, V)>>(iter: T) -> Self {
         let iter = iter.into_iter();
-        let mut map = Self::with_capacity(iter.size_hint().0);
-        for (k, v) in iter {
-            map.insert(k, v);
-        }
-        map
+        let hint = iter.size_hint().0;
+        Self::from_unsorted_with_capacity(hint, iter)
     }
 }
 
 /// One rank's step inputs. The timing fields are read from the leader only;
 /// they are present on every report so the type is the same on every rank.
+///
+/// 64-byte aligned so contiguous per-rank slots in `PlanBoard`'s fast banks
+/// never false-share cache lines during concurrent TP4 arrivals.
+#[repr(align(64))]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct StepReport {
     /// The wave (or direct-request generation) every following launch belongs
@@ -1145,9 +1747,9 @@ pub(crate) struct StepReport {
     /// This rank's package verdict on a successor launch for the planned set.
     pub prefetch_allowed: bool,
     /// The graph this rank would prefetch, when allowed.
-    pub prefetch_graph: Option<String>,
+    pub prefetch_graph: Option<std::sync::Arc<str>>,
     /// The leader's chosen cover for this step.
-    pub cover: Vec<CoverGroup>,
+    pub cover: SharedSlice<CoverGroup>,
     /// The arm a report that prices a prefill chooses for `arm_cohort`. A
     /// report that prices none is a decode step: this field is then the floor
     /// of the lanes' own arms — `Dense` when the cohort is wider than one or
@@ -1162,11 +1764,11 @@ pub(crate) struct StepReport {
     /// can change the width, so the arm is reused only at the same count.
     pub arm_cohort: Option<usize>,
     /// The measured dense/speculative table (leader only).
-    pub costs: Option<DenseFallbackPolicy>,
+    pub costs: Option<std::sync::Arc<DenseFallbackPolicy>>,
     /// The measured whole-round cost per speculative graph (leader only). The
     /// speculative wave's graph and length choice reads this table, so it is a
     /// planned input, not a rank-local measurement.
-    pub round_costs: Option<crate::mtp_serve::RoundCosts>,
+    pub round_costs: Option<std::sync::Arc<crate::mtp_serve::RoundCosts>>,
     /// The one speculative round the leader will stage at this step, if any
     /// (leader only). The graph, width and lengths are decided once from the
     /// leader's live table; every rank executes the carried decision instead
@@ -1232,6 +1834,9 @@ pub(crate) struct StepReport {
     /// decoding. The plan intersects the entries and turns them into the one
     /// turn list every rank launches.
     pub prefill: BTreeMap<i64, PrefillReport>,
+    /// Online measured prefill and state-transfer rung wall medians (leader
+    /// only; all zeros until the leader has observed real device launches).
+    pub prefill_costs: PrefillRungCosts,
 }
 
 /// The one plan every rank executes for a step.
@@ -1240,7 +1845,7 @@ pub(crate) struct StepPlan {
     pub generation: u64,
     pub step: u64,
     /// The world-agreed live slots, ascending.
-    pub lanes: Vec<i64>,
+    pub lanes: SharedSlice<i64>,
     /// Per-lane prefix start the ladder stages: the world minimum of the
     /// reserved spans for a lane the admission plan restores, or zero for a
     /// lane the world demoted to a full prefill.
@@ -1251,7 +1856,7 @@ pub(crate) struct StepPlan {
     /// The successor launch every rank runs, if any.
     pub prefetch: Option<PrefetchPlan>,
     /// The cover every rank stages, in launch order.
-    pub cover: Vec<CoverGroup>,
+    pub cover: SharedSlice<CoverGroup>,
     /// A typed refusal of this step's decision. Present on every rank's copy
     /// of the plan; the serving path fails the step with it before any launch.
     /// A plan with a failure carries no cover.
@@ -1272,10 +1877,10 @@ pub(crate) struct StepPlan {
     /// The cohort width `arm` was chosen for.
     pub arm_cohort: Option<usize>,
     /// The measured table every rank uses for the arm.
-    pub costs: Option<DenseFallbackPolicy>,
+    pub costs: Option<std::sync::Arc<DenseFallbackPolicy>>,
     /// The measured round table every rank uses for the speculative graph and
     /// length choice.
-    pub round_costs: Option<crate::mtp_serve::RoundCosts>,
+    pub round_costs: Option<std::sync::Arc<crate::mtp_serve::RoundCosts>>,
     /// The one speculative round every rank stages at this step, decided by the
     /// leader and carried verbatim. On a lone-lane masked step `plan_step`
     /// admits it only when every rank's ordered lane facts name the same slot
@@ -1309,6 +1914,11 @@ pub(crate) struct StepPlan {
     pub acceptance: Option<AcceptanceEstimate>,
     /// The world minimum backing.
     pub backing_pages: Option<u64>,
+    /// The world minimum of the reports' free pool pages after the boundary's
+    /// ordinary growth; `None` when any rank has no page pool. Every rank's
+    /// own count is at least this, so a lease of up to this many pages
+    /// succeeds on every rank: the lone-lane successor pre-fund reads it
+    /// instead of its own pool (#998).
     pub free_pages: Option<usize>,
     /// No rank in the world has a live lane at this boundary. A rank that has
     /// already drained keeps posting empty reports until this is true, so its
@@ -1327,6 +1937,9 @@ pub(crate) struct StepPlan {
     /// entry from the world's advertised set before a later restore can use
     /// it.
     pub checkpoints_refused: BTreeSet<i64>,
+    /// The prefill work every rank executes this step, decided once from the
+    /// reports. `None` when no rank is prefilling a joining lane; the no-join
+    /// path then carries no extra decision and is byte-identical to #449's.
     pub work: Option<StepWork>,
 }
 
@@ -1413,21 +2026,32 @@ impl StepPlan {
         }
         let strictly_sorted = slots.windows(2).all(|pair| pair[0] < pair[1]);
         if strictly_sorted {
-            // Fast path for steady single-group waves: `slots` is strictly
-            // ascending (so duplicate-free), so byte-equality with the sole
-            // cover group proves uniqueness, membership, and exact order in
-            // one slice compare without touching `SlotSet`.
-            if let [group] = self.cover.as_slice() {
-                if !group.slots.is_empty()
-                    && group.width >= group.slots.len()
-                    && group.slots.as_slice() == slots
+            // Fast path for steady single-group and multi-group waves: `slots`
+            // is strictly ascending (hence duplicate-free), so contiguous slice
+            // equality across `self.cover` proves non-empty groups, sufficient
+            // width, global uniqueness, full membership, and exact order in one
+            // pass without touching `SlotSet` or running a second scan.
+            let mut pos = 0usize;
+            let mut exact_cover = true;
+            for group in self.cover.as_slice() {
+                let g = group.slots.as_slice();
+                if g.is_empty()
+                    || group.width < g.len()
+                    || slots.get(pos..pos.saturating_add(g.len())) != Some(g)
                 {
+                    exact_cover = false;
+                    break;
+                }
+                pos += g.len();
+            }
+            if exact_cover && pos == slots.len() {
+                for group in self.cover.as_slice() {
                     visit(crate::decode_cover::CoverLaunch {
                         width: group.width,
-                        live: slots.len(),
+                        live: group.slots.len(),
                     });
-                    return Ok(());
                 }
+                return Ok(());
             }
             let mut planned = SlotSet::default();
             let mut match_pos = 0usize;
@@ -1518,6 +2142,13 @@ impl StepPlan {
     /// The ordered gated launches of this step: every decode group, the
     /// successor prefetch, then one maintenance snapshot per checkpointed lane.
     ///
+    /// The decode groups are the **dense projection** of the cover. A slot
+    /// whose [`Self::arms`] entry is `Speculative` was *prefilled* by the
+    /// publisher ladder; the step runs its own one-lane speculative group
+    /// outside this list only while it is the step's only lane
+    /// (`wave_runs_spec`, `docs/622` §3.2). In a mixed wave the whole cohort,
+    /// that slot included, launches these dense graphs — its state block is the
+    /// same `1 + slot · execution_rows` base either arm reads.
     ///
     /// `graph_for` resolves a captured width to the package's graph name; a
     /// width that resolves to `None` is omitted (the decode path refuses it by
@@ -1532,15 +2163,15 @@ impl StepPlan {
                 launches.push(PlannedLaunch {
                     kind: LaunchKind::Decode,
                     graph,
-                    slots: group.slots.clone(),
+                    slots: group.slots.to_vec(),
                 });
             }
         }
         if let Some(prefetch) = &self.prefetch {
             launches.push(PlannedLaunch {
                 kind: LaunchKind::Prefetch,
-                graph: prefetch.graph.clone(),
-                slots: prefetch.slots.clone(),
+                graph: prefetch.graph.to_string(),
+                slots: prefetch.slots.to_vec(),
             });
         }
         launches

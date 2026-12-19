@@ -8,7 +8,7 @@
 //! | `chat_template` | 8,952 B | the raw Jinja template |
 //! | `tokenizer` | 12,809,320 B | a complete HuggingFace `tokenizer.json` |
 //!
-//! The tokenizer blob is **valid JSON as stored** — `{"version": "1.0",...}`,
+//! The tokenizer blob is **valid JSON as stored** — `{"version": "1.0", ...}`,
 //! no chat-template key — and its `offset + size` lands exactly on the end of
 //! `flare.payload`, which is a useful check that the blob is not truncated.
 //! It carries 248,044 vocabulary entries, 247,587 merges and 33 added tokens.
@@ -17,6 +17,39 @@
 //! in the raw text), pre-tokenize the remainder with the file's own splits,
 //! byte-level encode each piece, then merge by rank.
 //!
+//! The pre-tokenizer is the file's `Sequence` of `Isolated` splits, applied in
+//! order: each split runs on every piece the previous one produced, so a later
+//! pattern never sees across an earlier piece's edge. The published word
+//! pattern ends `...|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+`. The `regex` crate has no
+//! lookahead, so `\\s+(?!\\S)` is compiled as `\\s+` and its backtrack is done
+//! by hand: a whitespace run followed by more text in its piece leaves its
+//! last character to the next piece (`"  log"` is `" "`, `" log"`).
+//! Dropping the lookahead instead tokenized every indented line differently
+//! from the publisher (#998 c47852: +33 prompt tokens on a first agent turn).
+
+mod decoded_table;
+mod direct_vocab;
+mod fast_json;
+mod fast_pretok;
+mod merge_rules;
+mod piece_cache;
+mod plain_edges;
+mod simd;
+mod worker_pool;
+use self::decoded_table::DecodedTable;
+use self::direct_vocab::{DirectVocab, VerifiedDirectPart};
+use self::fast_json::{build_arena_str_map_indexed, try_parse_fast_json, FAST_JSON_MIN_BYTES};
+use self::fast_pretok::{find_byte, find_byte2, FastPretok};
+#[cfg(test)]
+use self::fast_pretok::{
+    is_deepseek_safe_cut, is_deepseek_v41_splits, is_gpt4_safe_cut, is_safe_non_num_non_cjk,
+    upunct_len, visit_deepseek_ascii_pieces, visit_gpt4_ascii_pieces, DEEPSEEK_V41_SPLIT_0,
+    DEEPSEEK_V41_SPLIT_1, DEEPSEEK_V41_SPLIT_2_ESCAPED, DEEPSEEK_V41_SPLIT_2_LITERAL,
+};
+#[cfg(test)]
+use self::merge_rules::merge_by_rank_heap;
+use self::merge_rules::{build_merge_rules, merge_by_rank, BuiltMerges, MergeRules, ParsedMerges};
+use self::piece_cache::{next_tokenizer_uid, tl_get_or_encode, PieceCache, INLINE_PIECE_MAX_BYTES};
 
 use crate::{Error, Result};
 use regex::Regex;
@@ -30,483 +63,6 @@ const BYTE_LEVEL_PATTERN: &str = concat!(
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}",
     r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+"
 );
-
-/// Exact three-split pre-tokenizer sequence shipped by DeepSeek V4.1.
-const DEEPSEEK_V41_SPLIT_0: &str = r"\p{N}{1,3}";
-const DEEPSEEK_V41_SPLIT_1: &str = "[一-龥\u{3040}-ゟ゠-ヿ]+";
-const DEEPSEEK_V41_SPLIT_2_LITERAL: &str = "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+";
-const DEEPSEEK_V41_SPLIT_2_ESCAPED: &str = r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"##;
-
-fn is_deepseek_v41_splits(sources: &[&str]) -> bool {
-    sources.len() == 3
-        && sources[0] == DEEPSEEK_V41_SPLIT_0
-        && sources[1] == DEEPSEEK_V41_SPLIT_1
-        && (sources[2] == DEEPSEEK_V41_SPLIT_2_LITERAL
-            || sources[2] == DEEPSEEK_V41_SPLIT_2_ESCAPED)
-}
-
-#[inline(always)]
-fn is_ascii_punct_or_sym(b: u8) -> bool {
-    matches!(b, b'!'..=b'/' | b':'..=b'@' | b'['..=b'`' | b'{'..=b'~')
-}
-
-#[inline(always)]
-fn is_ascii_ws(b: u8) -> bool {
-    matches!(b, b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' ')
-}
-
-#[inline(always)]
-fn is_ascii_non_ws_alnum(b: u8) -> bool {
-    !is_ascii_ws(b) && !b.is_ascii_alphanumeric()
-}
-
-/// Recognized pre-tokenizer families that admit a single-pass ASCII state
-/// machine and provably exact local cut boundaries across arbitrary UTF-8.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FastPretok {
-    None,
-    DeepSeekV41,
-    /// Single-split GPT-4 / Qwen 2–3.8 / Llama 3 / `cl100k_base` regex family.
-    Gpt4 {
-        digit_max: u8,
-        space_lookahead: bool,
-    },
-}
-
-fn detect_gpt4_split(pat: &str) -> Option<FastPretok> {
-    let rest = pat
-        .strip_prefix("(?i:'s|'t|'re|'ve|'m|'ll|'d)|")
-        .or_else(|| pat.strip_prefix("'(?i:[sdmt]|ll|ve|re)|"))?;
-    let rest = rest
-        .strip_prefix(r"[^\r\n\p{L}\p{N}]?")
-        .or_else(|| rest.strip_prefix("[^\r\n\\p{L}\\p{N}]?"))?;
-    let rest = rest
-        .strip_prefix(r"[\p{L}\p{M}]+|")
-        .or_else(|| rest.strip_prefix(r"\p{L}+|"))?;
-    let (digit_max, rest) = if let Some(r) = rest.strip_prefix(r"\p{N}{1,3}|") {
-        (3u8, r)
-    } else if let Some(r) = rest.strip_prefix(r"\p{N}|") {
-        (1u8, r)
-    } else {
-        return None;
-    };
-    let rest = rest
-        .strip_prefix(r" ?[^\s\p{L}\p{M}\p{N}]+")
-        .or_else(|| rest.strip_prefix(r" ?[^\s\p{L}\p{N}]+"))?;
-    let rest = rest
-        .strip_prefix(r"[\r\n]*|\s*[\r\n]+")
-        .or_else(|| rest.strip_prefix("[\r\n]*|\\s*[\r\n]+"))?;
-    let space_lookahead = match rest {
-        r"|\s+(?!\S)|\s+" => true,
-        r"|\s+" => false,
-        _ => return None,
-    };
-    Some(FastPretok::Gpt4 {
-        digit_max,
-        space_lookahead,
-    })
-}
-
-impl FastPretok {
-    fn detect(sources: &[&str]) -> Self {
-        if is_deepseek_v41_splits(sources) {
-            return Self::DeepSeekV41;
-        }
-        if let [single] = sources {
-            if let Some(gpt4) = detect_gpt4_split(single) {
-                return gpt4;
-            }
-        }
-        Self::None
-    }
-
-    #[inline(always)]
-    fn is_enabled(self) -> bool {
-        !matches!(self, Self::None)
-    }
-
-    #[inline(always)]
-    fn is_safe_cut(self, bytes: &[u8], cut: usize) -> bool {
-        match self {
-            Self::None => false,
-            Self::DeepSeekV41 => is_deepseek_safe_cut(bytes, cut),
-            Self::Gpt4 { digit_max, .. } => is_gpt4_safe_cut(bytes, cut, digit_max),
-        }
-    }
-
-    fn visit_ascii<B>(
-        self,
-        text: &str,
-        base: usize,
-        f: &mut impl FnMut(Range<usize>) -> ControlFlow<B>,
-    ) -> ControlFlow<B> {
-        match self {
-            Self::DeepSeekV41 => visit_deepseek_ascii_pieces(text, base, f),
-            Self::Gpt4 {
-                digit_max,
-                space_lookahead,
-            } => visit_gpt4_ascii_pieces(text, base, digit_max, space_lookahead, f),
-            Self::None => unreachable!("visit_ascii called with FastPretok::None"),
-        }
-    }
-
-    /// Find up to `parts - 1` provably exact piece cut offsets inside `segment`.
-    fn safe_chunk_cuts(self, segment: &str, parts: usize) -> Vec<usize> {
-        let mut cuts = Vec::with_capacity(parts + 1);
-        cuts.push(0);
-        if parts > 1 && segment.len() >= 2 && self.is_enabled() {
-            let bytes = segment.as_bytes();
-            let step = segment.len().div_ceil(parts);
-            for k in 1..parts {
-                let mut cut = (k * step).clamp(1, bytes.len() - 1);
-                let limit = ((k + 1) * step).min(bytes.len());
-                while cut < limit {
-                    if self.is_safe_cut(bytes, cut) {
-                        if cut > *cuts.last().unwrap_or(&0) {
-                            cuts.push(cut);
-                        }
-                        break;
-                    }
-                    cut += 1;
-                }
-            }
-        }
-        if *cuts.last().unwrap_or(&0) < segment.len() {
-            cuts.push(segment.len());
-        }
-        cuts
-    }
-}
-
-/// Exact single-pass pre-tokenizer for pure-ASCII slices under the GPT-4 /
-/// Qwen 2–3.8 / Llama 3 (`cl100k_base`) single-split regex.
-/// Caller guarantees `text.is_ascii()`.
-fn visit_gpt4_ascii_pieces<B>(
-    text: &str,
-    base: usize,
-    digit_max: u8,
-    space_lookahead: bool,
-    f: &mut impl FnMut(Range<usize>) -> ControlFlow<B>,
-) -> ControlFlow<B> {
-    let bytes = text.as_bytes();
-    let n = bytes.len();
-    let max_digits = usize::from(digit_max);
-    let mut p = 0usize;
-    while p < n {
-        let b = bytes[p];
-        // Branch 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
-        if b == b'\'' && p + 1 < n {
-            let c1 = bytes[p + 1].to_ascii_lowercase();
-            if matches!(c1, b's' | b't' | b'm' | b'd') {
-                let st = p;
-                p += 2;
-                f(base + st..base + p)?;
-                continue;
-            }
-            if p + 2 < n {
-                let c2 = bytes[p + 2].to_ascii_lowercase();
-                if matches!((c1, c2), (b'r', b'e') | (b'v', b'e') | (b'l', b'l')) {
-                    let st = p;
-                    p += 3;
-                    f(base + st..base + p)?;
-                    continue;
-                }
-            }
-        }
-        // Branch 2a: [\p{L}\p{M}]+
-        if b.is_ascii_alphabetic() {
-            let st = p;
-            p += 1;
-            while p < n && bytes[p].is_ascii_alphabetic() {
-                p += 1;
-            }
-            f(base + st..base + p)?;
-            continue;
-        }
-        // Branch 2b: [^\r\n\p{L}\p{N}][\p{L}\p{M}]+
-        if b != b'\r'
-            && b != b'\n'
-            && !b.is_ascii_digit()
-            && p + 1 < n
-            && bytes[p + 1].is_ascii_alphabetic()
-        {
-            let st = p;
-            p += 2;
-            while p < n && bytes[p].is_ascii_alphabetic() {
-                p += 1;
-            }
-            f(base + st..base + p)?;
-            continue;
-        }
-        // Branch 3: \p{N} or \p{N}{1,3}
-        if b.is_ascii_digit() {
-            let st = p;
-            let limit = (p + max_digits).min(n);
-            p += 1;
-            while p < limit && bytes[p].is_ascii_digit() {
-                p += 1;
-            }
-            f(base + st..base + p)?;
-            continue;
-        }
-        // Branch 4a: [^\s\p{L}\p{M}\p{N}]+[\r\n]*
-        if is_ascii_non_ws_alnum(b) {
-            let st = p;
-            p += 1;
-            while p < n && is_ascii_non_ws_alnum(bytes[p]) {
-                p += 1;
-            }
-            while p < n && (bytes[p] == b'\r' || bytes[p] == b'\n') {
-                p += 1;
-            }
-            f(base + st..base + p)?;
-            continue;
-        }
-        // Branch 4b: ' '[^\s\p{L}\p{M}\p{N}]+[\r\n]*
-        if b == b' ' && p + 1 < n && is_ascii_non_ws_alnum(bytes[p + 1]) {
-            let st = p;
-            p += 2;
-            while p < n && is_ascii_non_ws_alnum(bytes[p]) {
-                p += 1;
-            }
-            while p < n && (bytes[p] == b'\r' || bytes[p] == b'\n') {
-                p += 1;
-            }
-            f(base + st..base + p)?;
-            continue;
-        }
-        // Branches 5, 6, 7: \s*[\r\n]+ | \s+(?!\S) | \s+
-        debug_assert!(is_ascii_ws(b));
-        let st = p;
-        let mut last_nl = None;
-        let mut q = p;
-        while q < n && is_ascii_ws(bytes[q]) {
-            if bytes[q] == b'\r' || bytes[q] == b'\n' {
-                last_nl = Some(q + 1);
-            }
-            q += 1;
-        }
-        if let Some(nl_end) = last_nl {
-            f(base + st..base + nl_end)?;
-            p = nl_end;
-        } else if space_lookahead && q < n && q - st >= 2 {
-            f(base + st..base + q - 1)?;
-            p = q - 1;
-        } else {
-            f(base + st..base + q)?;
-            p = q;
-        }
-    }
-    ControlFlow::Continue(())
-}
-
-/// Whether `cut` (`0 < cut < bytes.len()`) is a provably exact piece boundary
-/// under the single-split GPT-4 / Qwen / Llama 3 pattern across arbitrary UTF-8.
-///
-/// Four local byte transitions guarantee that no branch can bridge `(cut - 1, cut)`
-/// and no `\s+(?!\S)` lookahead crosses `cut`:
-/// 1. `[A-Za-z]` followed by an ASCII non-letter (`< 0x80`, not `[A-Za-z]`):
-///    contraction and word branches end and cannot continue onto a non-letter or `\p{M}`.
-/// 2. `[0-9]` followed by an ASCII byte when `digit_max == 1`, or an ASCII non-digit
-///    when `digit_max == 3`: the `\p{N}` branch must end at `cut`.
-/// 3. ASCII non-digit, non-whitespace followed by `[0-9]`: no branch bridges onto a
-///    digit, and `prev` is non-whitespace so `\s+(?!\S)` cannot reach `cut`.
-/// 4. `\n` followed by `[ \t]*` and an ASCII non-whitespace printable byte (`0x21..=0x7E`):
-///    every `\n`-consuming branch ends at `cut` and no subsequent `\r`/`\n` exists in
-///    the adjacent whitespace run.
-#[inline(always)]
-fn is_gpt4_safe_cut(bytes: &[u8], cut: usize, digit_max: u8) -> bool {
-    let prev = bytes[cut - 1];
-    let next = bytes[cut];
-    if prev.is_ascii_alphabetic() && next < 0x80 && !next.is_ascii_alphabetic() {
-        return true;
-    }
-    if prev.is_ascii_digit() && next < 0x80 && (digit_max == 1 || !next.is_ascii_digit()) {
-        return true;
-    }
-    if prev < 0x80 && !prev.is_ascii_digit() && !is_ascii_ws(prev) && next.is_ascii_digit() {
-        return true;
-    }
-    if prev == b'\n' {
-        let mut q = cut;
-        while q < bytes.len() && (bytes[q] == b' ' || bytes[q] == b'\t') {
-            q += 1;
-        }
-        if q < bytes.len() && (0x21..=0x7e).contains(&bytes[q]) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Exact single-pass pre-tokenizer for pure-ASCII slices under DeepSeek V4.1's
-/// three-split sequence (`\p{N}{1,3}`, CJK, then the word/punct/whitespace
-/// pattern with `\s+(?!\S)` lookahead). Caller guarantees `text.is_ascii()`.
-fn visit_deepseek_ascii_pieces<B>(
-    text: &str,
-    base: usize,
-    f: &mut impl FnMut(Range<usize>) -> ControlFlow<B>,
-) -> ControlFlow<B> {
-    let bytes = text.as_bytes();
-    let n = bytes.len();
-    let mut i = 0;
-    while i < n {
-        if bytes[i].is_ascii_digit() {
-            let start = i;
-            let limit = (i + 3).min(n);
-            i += 1;
-            while i < limit && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            f(base + start..base + i)?;
-            continue;
-        }
-        let span_start = i;
-        while i < n && !bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        let span_end = i;
-        let mut p = span_start;
-        while p < span_end {
-            let b = bytes[p];
-            if is_ascii_punct_or_sym(b) && p + 1 < span_end && bytes[p + 1].is_ascii_alphabetic() {
-                let st = p;
-                p += 2;
-                while p < span_end && bytes[p].is_ascii_alphabetic() {
-                    p += 1;
-                }
-                f(base + st..base + p)?;
-                continue;
-            }
-            if b.is_ascii_alphabetic() {
-                let st = p;
-                p += 1;
-                while p < span_end && bytes[p].is_ascii_alphabetic() {
-                    p += 1;
-                }
-                f(base + st..base + p)?;
-                continue;
-            }
-            if b != b'\r'
-                && b != b'\n'
-                && !is_ascii_punct_or_sym(b)
-                && p + 1 < span_end
-                && bytes[p + 1].is_ascii_alphabetic()
-            {
-                let st = p;
-                p += 2;
-                while p < span_end && bytes[p].is_ascii_alphabetic() {
-                    p += 1;
-                }
-                f(base + st..base + p)?;
-                continue;
-            }
-            if is_ascii_punct_or_sym(b) {
-                let st = p;
-                p += 1;
-                while p < span_end && is_ascii_punct_or_sym(bytes[p]) {
-                    p += 1;
-                }
-                while p < span_end && (bytes[p] == b'\r' || bytes[p] == b'\n') {
-                    p += 1;
-                }
-                f(base + st..base + p)?;
-                continue;
-            }
-            if b == b' ' && p + 1 < span_end && is_ascii_punct_or_sym(bytes[p + 1]) {
-                let st = p;
-                p += 2;
-                while p < span_end && is_ascii_punct_or_sym(bytes[p]) {
-                    p += 1;
-                }
-                while p < span_end && (bytes[p] == b'\r' || bytes[p] == b'\n') {
-                    p += 1;
-                }
-                f(base + st..base + p)?;
-                continue;
-            }
-            if is_ascii_ws(b) {
-                let st = p;
-                let mut last_nl = None;
-                let mut q = p;
-                while q < span_end && is_ascii_ws(bytes[q]) {
-                    if bytes[q] == b'\r' || bytes[q] == b'\n' {
-                        last_nl = Some(q + 1);
-                    }
-                    q += 1;
-                }
-                if let Some(nl_end) = last_nl {
-                    f(base + st..base + nl_end)?;
-                    p = nl_end;
-                } else if q < span_end && q - st >= 2 {
-                    f(base + st..base + q - 1)?;
-                    p = q - 1;
-                } else {
-                    f(base + st..base + q)?;
-                    p = q;
-                }
-                continue;
-            }
-            let st = p;
-            p += 1;
-            while p < span_end {
-                let nb = bytes[p];
-                if nb.is_ascii_alphabetic() || is_ascii_punct_or_sym(nb) || is_ascii_ws(nb) {
-                    break;
-                }
-                if nb != b'\r'
-                    && nb != b'\n'
-                    && p + 1 < span_end
-                    && bytes[p + 1].is_ascii_alphabetic()
-                {
-                    break;
-                }
-                p += 1;
-            }
-            f(base + st..base + p)?;
-        }
-    }
-    ControlFlow::Continue(())
-}
-
-/// Whether `cut` (`0 < cut < bytes.len()`) is a provably exact piece boundary
-/// under DeepSeek V4.1's three-split sequence across arbitrary UTF-8 input.
-///
-/// Four local byte transitions guarantee that no split in the sequence can
-/// bridge `(cut - 1, cut)` and no `\s+(?!\S)` lookahead crosses `cut`:
-/// 1. `[A-Za-z]` followed by an ASCII non-letter (`< 0x80`, not `[A-Za-z]`):
-///    Split 2 matches `[A-Za-z]` only inside a word branch and cannot continue
-///    onto an ASCII non-letter (no ASCII byte is `\p{L}` or `\p{M}`).
-/// 2. `[0-9]` followed by an ASCII non-digit: Split 0 (`\p{N}{1,3}`) must end.
-/// 3. ASCII non-digit followed by `[0-9]`: Split 0 (`\p{N}{1,3}`) must start.
-/// 4. `\n` followed by `[ \t]*` and an ASCII non-whitespace printable byte
-///    (`0x21..=0x7E`): Split 2's `\n`-consuming branches stop at `cut` because
-///    the following whitespace run reaches a non-whitespace char without
-///    another `\r` or `\n`.
-#[inline(always)]
-fn is_deepseek_safe_cut(bytes: &[u8], cut: usize) -> bool {
-    let prev = bytes[cut - 1];
-    let next = bytes[cut];
-    if prev.is_ascii_alphabetic() && next < 0x80 && !next.is_ascii_alphabetic() {
-        return true;
-    }
-    if prev.is_ascii_digit() && next < 0x80 && !next.is_ascii_digit() {
-        return true;
-    }
-    if prev < 0x80 && !prev.is_ascii_digit() && next.is_ascii_digit() {
-        return true;
-    }
-    if prev == b'\n' {
-        let mut q = cut;
-        while q < bytes.len() && (bytes[q] == b' ' || bytes[q] == b'\t') {
-            q += 1;
-        }
-        if q < bytes.len() && (0x21..=0x7e).contains(&bytes[q]) {
-            return true;
-        }
-    }
-    false
-}
 
 /// Find up to `parts - 1` provably exact piece cut offsets inside `segment`
 /// under DeepSeek V4.1's three-split regex.
@@ -607,6 +163,10 @@ struct Json {
     normalizer: Option<serde_json::Value>,
 }
 
+/// Length sentinel in [`ArenaStrMap::entries`] marking an earlier occurrence of
+/// a duplicate key that was overwritten by a later entry.
+const SUPERSEDED_LEN: u32 = u32::MAX;
+
 #[derive(Deserialize)]
 struct AddedJson {
     id: u32,
@@ -632,27 +192,19 @@ fn avalanche_hash(bytes: &[u8]) -> u64 {
 #[derive(Default)]
 struct ArenaStrMap {
     arena: String,
-    /// `(offset, len, value)` for each distinct key, in first-insertion order.
+    /// `(offset, len, value)` for each entry (`len == SUPERSEDED_LEN` if overwritten).
     entries: Vec<(u32, u32, u32)>,
+    /// Number of live (non-superseded) distinct keys.
+    distinct_len: usize,
     /// Packed `(tag32 << 32) | entry_slot_1based` (`0` = empty bucket).
     buckets: Vec<u64>,
     mask: usize,
 }
 
 impl ArenaStrMap {
-    fn with_capacity(entries_cap: usize, arena_bytes: usize) -> Self {
-        let cap = entries_cap.saturating_mul(2).next_power_of_two().max(64);
-        Self {
-            arena: String::with_capacity(arena_bytes),
-            entries: Vec::with_capacity(entries_cap),
-            buckets: vec![0u64; cap],
-            mask: cap - 1,
-        }
-    }
-
     #[inline]
     fn len(&self) -> usize {
-        self.entries.len()
+        self.distinct_len
     }
 
     #[inline]
@@ -666,6 +218,9 @@ impl ArenaStrMap {
         let mut new_buckets = vec![0u64; new_cap];
         let new_mask = new_cap - 1;
         for (i, &(off, len, _)) in self.entries.iter().enumerate() {
+            if len == SUPERSEDED_LEN {
+                continue;
+            }
             let key = self.key_at(off, len);
             let h = avalanche_hash(key.as_bytes());
             let tag = h & 0xffff_ffff_0000_0000;
@@ -688,7 +243,10 @@ impl ArenaStrMap {
         len: u32,
         value: u32,
     ) -> std::result::Result<(), &'static str> {
-        if (self.entries.len() + 1) * 2 >= self.buckets.len() {
+        if len == SUPERSEDED_LEN {
+            return Err("tokenizer symbol length exceeds u32");
+        }
+        if (self.distinct_len + 1) * 2 >= self.buckets.len() {
             self.grow();
         }
         let s = start as usize;
@@ -703,6 +261,7 @@ impl ArenaStrMap {
                 let entry_slot = u32::try_from(self.entries.len() + 1)
                     .map_err(|_| "tokenizer symbol map exceeds u32")?;
                 self.entries.push((start, len, value));
+                self.distinct_len += 1;
                 self.buckets[idx] = tag | u64::from(entry_slot);
                 return Ok(());
             }
@@ -731,11 +290,10 @@ impl ArenaStrMap {
     }
 
     #[inline]
-    fn get(&self, key: &str) -> Option<u32> {
+    fn get_slot_bytes(&self, key_bytes: &[u8]) -> Option<usize> {
         if self.buckets.is_empty() {
             return None;
         }
-        let key_bytes = key.as_bytes();
         let len = key_bytes.len();
         let h = avalanche_hash(key_bytes);
         let tag = h & 0xffff_ffff_0000_0000;
@@ -746,22 +304,33 @@ impl ArenaStrMap {
                 return None;
             }
             if (bucket & 0xffff_ffff_0000_0000) == tag {
-                let slot = (bucket & 0xffff_ffff) as usize;
-                let &(off, elen, val) = &self.entries[slot - 1];
+                let slot = ((bucket & 0xffff_ffff) as usize) - 1;
+                let &(off, elen, _) = &self.entries[slot];
                 if elen as usize == len {
                     let start = off as usize;
                     if &self.arena.as_bytes()[start..start + len] == key_bytes {
-                        return Some(val);
+                        return Some(slot);
                     }
                 }
             }
             idx = (idx + 1) & self.mask;
         }
     }
+
+    #[inline]
+    fn get_slot(&self, key: &str) -> Option<usize> {
+        self.get_slot_bytes(key.as_bytes())
+    }
+
+    #[inline]
+    fn get(&self, key: &str) -> Option<u32> {
+        self.get_slot(key).map(|slot| self.entries[slot].2)
+    }
 }
 
 /// Custom `serde::Deserialize` wrapper that streams JSON `model.vocab` maps
-/// directly into an [`ArenaStrMap`] without allocating a heap `String` per key.
+/// directly into an [`ArenaStrMap`] without allocating a heap `String` per key
+/// or rehashing during parse.
 struct VocabMap(ArenaStrMap);
 
 impl<'de> Deserialize<'de> for VocabMap {
@@ -789,6 +358,9 @@ impl<'de> Deserialize<'de> for VocabMap {
                             .map_err(|_| E::custom("tokenizer vocab arena exceeds u32"))?;
                         let len = u32::try_from(v.len())
                             .map_err(|_| E::custom("tokenizer token length exceeds u32"))?;
+                        if len == SUPERSEDED_LEN {
+                            return Err(E::custom("tokenizer token length exceeds u32"));
+                        }
                         self.0.push_str(v);
                         Ok((start, len))
                     }
@@ -814,12 +386,19 @@ impl<'de> Deserialize<'de> for VocabMap {
                 mut map: A,
             ) -> std::result::Result<Self::Value, A::Error> {
                 let cap = map.size_hint().unwrap_or(1024);
-                let mut out = ArenaStrMap::with_capacity(cap, cap.saturating_mul(8));
-                while let Some((start, len)) = map.next_key_seed(ArenaStrSeed(&mut out.arena))? {
+                let mut arena = String::with_capacity(cap.saturating_mul(8));
+                let mut entries = Vec::with_capacity(cap);
+                while let Some((start, len)) = map.next_key_seed(ArenaStrSeed(&mut arena))? {
                     let id: u32 = map.next_value()?;
-                    out.insert_tail(start, len, id)
-                        .map_err(serde::de::Error::custom)?;
+                    entries.push((start, len, id));
                 }
+                let out = build_arena_str_map_indexed(
+                    arena,
+                    entries,
+                    None,
+                    configured_tokenizer_threads(),
+                )
+                .map_err(serde::de::Error::custom)?;
                 Ok(VocabMap(out))
             }
         }
@@ -1114,14 +693,29 @@ thread_local! {
 }
 
 /// Host parallelism cached once so repeated prompt encodes avoid
-/// `sched_getaffinity` syscalls while still respecting runtime
-/// `EMBER_TOKENIZER_THREADS` overrides.
+/// `sched_getaffinity` syscalls while still respecting Linux cgroup v2 CPU
+/// quotas and runtime `EMBER_TOKENIZER_THREADS` overrides.
 fn host_parallelism() -> usize {
     static PARALLELISM: OnceLock<usize> = OnceLock::new();
     *PARALLELISM.get_or_init(|| {
-        std::thread::available_parallelism()
+        let avail = std::thread::available_parallelism()
             .map(|threads| threads.get())
-            .unwrap_or(1)
+            .unwrap_or(1);
+        #[cfg(target_os = "linux")]
+        if let Ok(raw) = std::fs::read_to_string("/sys/fs/cgroup/cpu.max") {
+            let mut parts = raw.split_whitespace();
+            if let (Some(quota_str), Some(period_str)) = (parts.next(), parts.next()) {
+                if let (Ok(quota), Ok(period)) =
+                    (quota_str.parse::<u64>(), period_str.parse::<u64>())
+                {
+                    if quota > 0 && period > 0 {
+                        let cgroup_cpus = (quota / period).max(1) as usize;
+                        return avail.min(cgroup_cpus);
+                    }
+                }
+            }
+        }
+        avail
     })
 }
 
@@ -1184,9 +778,7 @@ const NO_DIRECT: u32 = u32::MAX;
 /// integer merge loop skip it without dropping back to string allocation.
 const RAW_CHAR_BIT: u32 = 1 << 31;
 
-/// Per-call cap on the pre-tokenizer piece memo table. Keeps transient memory
-/// bounded even on pathological high-entropy prompts while covering virtually
-/// every repeated piece in code and natural-language conversations.
+/// Per encoder (or parallel worker), at most 1 MiB of memo slots on x86-64.
 const MAX_PIECE_CACHE_ENTRIES: usize = 32_768;
 
 /// Fast non-cryptographic hasher for the immutable `(left_sym, right_sym)` BPE
@@ -1220,124 +812,16 @@ impl Hasher for PairHasher {
 
     #[inline]
     fn write_u64(&mut self, value: u64) {
-        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+        // Both operands must reach the low bucket bits. Multiplying the
+        // packed pair alone sends every rule with the same right operand
+        // to the same initial bucket for tables smaller than 2^32.
+        let folded = self.0.rotate_left(5) ^ value ^ (value >> 32);
+        let mixed = folded.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = mixed ^ (mixed >> 32);
     }
 }
 
 type PairHashMap<K, V> = HashMap<K, V, BuildHasherDefault<PairHasher>>;
-
-/// Apply the lowest-ranked adjacent merge, leftmost on ties, until none remains.
-/// Direct-vocab admission must use the same rule as encoding a cache miss.
-///
-/// Short pieces (`<= 32` symbols, the common case for natural-language words)
-/// stay on the zero-allocation linear scan. Longer un-split pieces (long code
-/// identifiers, hashes, base64, hex blobs) switch to an O(L log L) doubly-linked
-/// list + min-heap over `(rank, left_idx)` so they never go quadratic.
-#[inline]
-fn merge_by_rank(syms: &mut Vec<u32>, pair_merges: &PairHashMap<u64, (u32, u32)>) {
-    const HEAP_CUTOFF: usize = 32;
-    if syms.len() <= HEAP_CUTOFF || syms.len() >= (u32::MAX - 1) as usize {
-        while syms.len() > 1 {
-            let mut best_idx = usize::MAX;
-            let mut best_rank = u32::MAX;
-            let mut best_merged = 0u32;
-            for i in 0..syms.len() - 1 {
-                let key = (u64::from(syms[i]) << 32) | u64::from(syms[i + 1]);
-                if let Some(&(rank, merged)) = pair_merges.get(&key) {
-                    if rank < best_rank {
-                        best_rank = rank;
-                        best_idx = i;
-                        best_merged = merged;
-                    }
-                }
-            }
-            if best_idx == usize::MAX {
-                break;
-            }
-            syms[best_idx] = best_merged;
-            syms.remove(best_idx + 1);
-        }
-        return;
-    }
-    merge_by_rank_heap(syms, pair_merges);
-}
-
-fn merge_by_rank_heap(syms: &mut Vec<u32>, pair_merges: &PairHashMap<u64, (u32, u32)>) {
-    use std::cmp::Reverse;
-    use std::collections::BinaryHeap;
-
-    const NONE: u32 = u32::MAX;
-    const DEAD: u32 = u32::MAX - 1;
-
-    let n = syms.len();
-    let mut prev: Vec<u32> = Vec::with_capacity(n);
-    let mut next: Vec<u32> = Vec::with_capacity(n);
-    for i in 0..n as u32 {
-        prev.push(if i == 0 { NONE } else { i - 1 });
-        next.push(if i + 1 == n as u32 { NONE } else { i + 1 });
-    }
-
-    let mut heap: BinaryHeap<Reverse<(u32, u32)>> = BinaryHeap::with_capacity(n);
-    for i in 0..n - 1 {
-        let key = (u64::from(syms[i]) << 32) | u64::from(syms[i + 1]);
-        if let Some(&(rank, _)) = pair_merges.get(&key) {
-            if rank < u32::MAX {
-                heap.push(Reverse((rank, i as u32)));
-            }
-        }
-    }
-
-    while let Some(Reverse((rank, left_u32))) = heap.pop() {
-        let left = left_u32 as usize;
-        let right_u32 = next[left];
-        if right_u32 >= DEAD {
-            continue;
-        }
-        let right = right_u32 as usize;
-        let key = (u64::from(syms[left]) << 32) | u64::from(syms[right]);
-        let Some(&(cur_rank, merged)) = pair_merges.get(&key) else {
-            continue;
-        };
-        if cur_rank != rank {
-            continue;
-        }
-
-        // Commit the merge into `left` and unlink `right`.
-        syms[left] = merged;
-        let after_u32 = next[right];
-        next[right] = DEAD;
-        next[left] = after_u32;
-        if after_u32 != NONE {
-            prev[after_u32 as usize] = left_u32;
-            let key = (u64::from(merged) << 32) | u64::from(syms[after_u32 as usize]);
-            if let Some(&(r, _)) = pair_merges.get(&key) {
-                if r < u32::MAX {
-                    heap.push(Reverse((r, left_u32)));
-                }
-            }
-        }
-        let before_u32 = prev[left];
-        if before_u32 != NONE {
-            let key = (u64::from(syms[before_u32 as usize]) << 32) | u64::from(merged);
-            if let Some(&(r, _)) = pair_merges.get(&key) {
-                if r < u32::MAX {
-                    heap.push(Reverse((r, before_u32)));
-                }
-            }
-        }
-    }
-
-    // Index 0 has no left neighbour so it is always the live head, and every
-    // live index `cur` satisfies `cur >= out`, so in-place compaction is safe.
-    let mut cur = 0u32;
-    let mut out = 0usize;
-    while cur != NONE {
-        syms[out] = syms[cur as usize];
-        out += 1;
-        cur = next[cur as usize];
-    }
-    syms.truncate(out);
-}
 
 /// Fast 64-bit FxHash over an arbitrary byte slice.
 #[inline(always)]
@@ -1358,124 +842,6 @@ fn fx_hash_bytes(mut bytes: &[u8]) -> u64 {
         h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
     }
     h
-}
-
-/// Flat open-addressed table of verified multi-byte single-token vocab entries
-/// backed by one contiguous byte arena (zero per-entry heap allocations).
-///
-/// Each 8-byte slot packs `(hash_tag:13 | len:7 | offset:24 | id:20)` with
-/// `0` meaning empty, keeping the table at ~2 MiB for 129k vocabularies.
-#[derive(Default)]
-struct DirectVocab {
-    arena: Vec<u8>,
-    slots: Vec<u64>,
-    mask: usize,
-}
-
-impl DirectVocab {
-    const ID_MASK: u64 = (1 << 20) - 1;
-    const OFF_SHIFT: u32 = 20;
-    const OFF_MASK: u64 = (1 << 24) - 1;
-    const LEN_SHIFT: u32 = 44;
-    const MAX_LEN: usize = (1 << 7) - 1;
-
-    fn with_capacity(entries: usize) -> Self {
-        let cap = entries.saturating_mul(2).max(16).next_power_of_two();
-        Self {
-            arena: Vec::with_capacity(entries.saturating_mul(7)),
-            slots: vec![0u64; cap],
-            mask: cap - 1,
-        }
-    }
-
-    fn insert(&mut self, bytes: &[u8], id: u32) {
-        let len = bytes.len();
-        if len == 0
-            || len > Self::MAX_LEN
-            || self.slots.is_empty()
-            || u64::from(id) > Self::ID_MASK
-            || self.arena.len() as u64 > Self::OFF_MASK
-        {
-            return;
-        }
-        let h = fx_hash_bytes(bytes);
-        let want_hi = ((h >> 51) << 7) | (len as u64);
-        let mut idx = (h as usize) & self.mask;
-        loop {
-            let slot = self.slots[idx];
-            if slot == 0 {
-                let offset = self.arena.len() as u64;
-                self.arena.extend_from_slice(bytes);
-                self.slots[idx] =
-                    (want_hi << Self::LEN_SHIFT) | (offset << Self::OFF_SHIFT) | u64::from(id);
-                return;
-            }
-            if (slot >> Self::LEN_SHIFT) == want_hi {
-                let offset = ((slot >> Self::OFF_SHIFT) & Self::OFF_MASK) as usize;
-                if &self.arena[offset..offset + len] == bytes {
-                    self.slots[idx] = (slot & !Self::ID_MASK) | u64::from(id);
-                    return;
-                }
-            }
-            idx = (idx + 1) & self.mask;
-        }
-    }
-
-    #[inline(always)]
-    fn get(&self, bytes: &[u8]) -> Option<u32> {
-        let len = bytes.len();
-        if self.slots.is_empty() || len > Self::MAX_LEN {
-            return None;
-        }
-        let h = fx_hash_bytes(bytes);
-        let want_hi = ((h >> 51) << 7) | (len as u64);
-        let mut idx = (h as usize) & self.mask;
-        loop {
-            let slot = self.slots[idx];
-            if slot == 0 {
-                return None;
-            }
-            if (slot >> Self::LEN_SHIFT) == want_hi {
-                let offset = ((slot >> Self::OFF_SHIFT) & Self::OFF_MASK) as usize;
-                if &self.arena[offset..offset + len] == bytes {
-                    return Some((slot & Self::ID_MASK) as u32);
-                }
-            }
-            idx = (idx + 1) & self.mask;
-        }
-    }
-
-    #[cfg(test)]
-    fn clear(&mut self) {
-        self.arena.clear();
-        self.slots.clear();
-        self.mask = 0;
-    }
-}
-
-/// Per-call BPE scratch buffer and memo table from raw pre-tokenizer piece
-/// slice to its emitted ids. Lazily allocated because `direct_vocab` handles
-/// ~87% of pieces without touching this table. Uses `std`'s randomized hasher
-/// because keys come from untrusted prompt bytes rather than the signed vocab.
-struct PieceCache<'a> {
-    syms: Vec<u32>,
-    pool: Vec<u32>,
-    map: HashMap<&'a str, (usize, usize)>,
-}
-
-impl<'a> PieceCache<'a> {
-    fn with_capacity(pieces_hint: usize) -> Self {
-        let cap = (pieces_hint / 16).min(MAX_PIECE_CACHE_ENTRIES);
-        Self {
-            syms: Vec::with_capacity(64),
-            pool: Vec::with_capacity(cap.saturating_mul(2)),
-            map: if cap >= 32 {
-                HashMap::with_capacity(cap)
-            } else {
-                HashMap::new()
-            },
-        }
-    }
 }
 
 /// Accumulated ids and cut edges for a prompt encode pass.
@@ -1501,40 +867,182 @@ enum PromptItem<'a> {
     },
 }
 
+/// One element of raw `Tokenizer::encode` input after added tokens are matched.
+#[derive(Clone, Copy)]
+enum EncodeItem<'a> {
+    Plain(&'a str),
+    Added(u32),
+}
+
+/// Equal byte budget for the next worker group out of `rem_groups` remaining
+/// groups covering `rem_bytes` plain bytes.
+#[inline]
+fn next_group_budget(rem_bytes: usize, rem_groups: usize) -> usize {
+    if rem_groups <= 1 {
+        return usize::MAX;
+    }
+    (rem_bytes / rem_groups).max(1)
+}
+
+/// Partition `EncodeItem`s into up to `threads` byte-balanced groups, splitting
+/// plain segments at exact `fast_pretok` safe cuts whenever an item would cross
+/// the current group's byte budget. Returns `(flat_items, group_ranges, max_group_bytes)`.
+fn partition_encode_items_balanced<'a>(
+    items: Vec<EncodeItem<'a>>,
+    plain_bytes: usize,
+    threads: usize,
+    fast_pretok: FastPretok,
+) -> (Vec<EncodeItem<'a>>, Vec<Range<usize>>, usize) {
+    let mut flat = Vec::with_capacity(items.len() + threads);
+    let mut groups = Vec::with_capacity(threads);
+    let mut rem_bytes = plain_bytes;
+    let mut rem_groups = threads;
+    let mut group_start = 0usize;
+    let mut acc = 0usize;
+    let mut max_group = 0usize;
+    let mut budget = next_group_budget(rem_bytes, rem_groups);
+
+    let close_group = |flat_len: usize,
+                       group_start: &mut usize,
+                       acc: &mut usize,
+                       rem_bytes: &mut usize,
+                       rem_groups: &mut usize,
+                       max_group: &mut usize,
+                       budget: &mut usize,
+                       groups: &mut Vec<Range<usize>>| {
+        groups.push(*group_start..flat_len);
+        *max_group = (*max_group).max(*acc);
+        *rem_bytes = rem_bytes.saturating_sub(*acc);
+        *rem_groups -= 1;
+        *group_start = flat_len;
+        *acc = 0;
+        *budget = next_group_budget(*rem_bytes, *rem_groups);
+    };
+
+    for item in items {
+        if rem_groups <= 1 {
+            if let EncodeItem::Plain(seg) = item {
+                acc += seg.len();
+            }
+            flat.push(item);
+            continue;
+        }
+        match item {
+            EncodeItem::Added(id) => flat.push(EncodeItem::Added(id)),
+            EncodeItem::Plain(mut seg) => {
+                while rem_groups > 1 && acc + seg.len() > budget {
+                    let need = budget.saturating_sub(acc);
+                    if need == 0 {
+                        if flat.len() > group_start {
+                            close_group(
+                                flat.len(),
+                                &mut group_start,
+                                &mut acc,
+                                &mut rem_bytes,
+                                &mut rem_groups,
+                                &mut max_group,
+                                &mut budget,
+                                &mut groups,
+                            );
+                            continue;
+                        }
+                        break;
+                    }
+                    if let Some(cut) = fast_pretok.safe_cut_near(seg, need) {
+                        flat.push(EncodeItem::Plain(&seg[..cut]));
+                        acc += cut;
+                        seg = &seg[cut..];
+                        close_group(
+                            flat.len(),
+                            &mut group_start,
+                            &mut acc,
+                            &mut rem_bytes,
+                            &mut rem_groups,
+                            &mut max_group,
+                            &mut budget,
+                            &mut groups,
+                        );
+                    } else if acc > 0 && flat.len() > group_start {
+                        close_group(
+                            flat.len(),
+                            &mut group_start,
+                            &mut acc,
+                            &mut rem_bytes,
+                            &mut rem_groups,
+                            &mut max_group,
+                            &mut budget,
+                            &mut groups,
+                        );
+                    } else {
+                        break;
+                    }
+                }
+                if !seg.is_empty() {
+                    flat.push(EncodeItem::Plain(seg));
+                    acc += seg.len();
+                    if rem_groups > 1 && acc >= budget {
+                        close_group(
+                            flat.len(),
+                            &mut group_start,
+                            &mut acc,
+                            &mut rem_bytes,
+                            &mut rem_groups,
+                            &mut max_group,
+                            &mut budget,
+                            &mut groups,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if group_start < flat.len() {
+        groups.push(group_start..flat.len());
+        max_group = max_group.max(acc);
+    }
+    (flat, groups, max_group)
+}
+
 /// Sentinel for `byte_dec_fast` entries that do not belong to the GPT-2 byte
 /// alphabet.
 const NO_BYTE_DEC: u16 = u16::MAX;
 
-const TOKEN_FLAG_SPECIAL: u8 = 1;
-const TOKEN_FLAG_ADDED: u8 = 2;
-const TOKEN_FLAG_CLOSE_MARKER: u8 = 4;
-const TOKEN_FLAG_PLAIN_UTF8: u8 = 8;
 const NO_DECODED_SPAN: u32 = u32::MAX;
 
+/// Sentinel in `Tokenizer::ascii_pair` marking a verified non-merging 2-byte
+/// ASCII pair whose output is `[byte_direct[a], byte_direct[b]]`.
+const ASCII_PAIR_SPLIT: u32 = NO_DIRECT - 1;
+
 pub struct Tokenizer {
+    /// Process-unique monotonic identifier isolating thread-local piece-cache entries.
+    uid: u64,
     /// Number of entries in the base `model.vocab` table.
     vocab_len: usize,
     /// Flat UTF-8 arena and per-id `(offset, len)` spans for [`Self::token`]
     /// (`NO_DECODED_SPAN` marks absent ids; covers added tokens too).
     token_arena: String,
     token_spans: Vec<(u32, u32)>,
-    /// Per-id precomputed byte arena and `(offset, len)` spans for O(1) zero-alloc decode.
-    decoded_arena: Vec<u8>,
-    decoded_spans: Vec<(u32, u32)>,
-    /// Per-id bitset (`TOKEN_FLAG_SPECIAL | TOKEN_FLAG_ADDED | TOKEN_FLAG_CLOSE_MARKER | TOKEN_FLAG_PLAIN_UTF8`).
-    token_flags: Vec<u8>,
+    /// Compact 8-byte-per-id decoded byte table and flags (`<= 7`-byte tokens
+    /// stored inline alongside `SPECIAL | ADDED | CLOSE_MARKER | PLAIN_UTF8`).
+    decoded: DecodedTable,
     /// Whether any non-special added token is a reasoning close marker.
     has_close_provenance: bool,
+    has_dsml_provenance: bool,
     /// Pre-resolved `<|channel>` and `<channel|>` special token ids (if declared).
     channel_open_id: Option<u32>,
     channel_close_id: Option<u32>,
     /// `((left_sym as u64) << 32) | (right_sym as u64)` → `(rank, merged_sym)`.
-    pair_merges: PairHashMap<u64, (u32, u32)>,
+    pair_merges: MergeRules,
     /// Raw byte `0..=255` → interned symbol id for byte-level BPE.
     byte_sym: [u32; 256],
     /// Raw single byte `0..=255` → direct vocab id for 1-byte byte-level BPE
     /// pieces, or [`NO_DIRECT`] when fallback is required.
     byte_direct: [u32; 256],
+    /// Dense `128 * 128` (`64 KiB`) table for 2-byte ASCII byte-level BPE
+    /// pieces: `< ASCII_PAIR_SPLIT` is a single direct token id,
+    /// `ASCII_PAIR_SPLIT` emits `[byte_direct[a], byte_direct[b]]`, and
+    /// `NO_DIRECT` falls back to general BPE. Empty for SentencePiece.
+    ascii_pair: Box<[u32]>,
     /// Verified single-token byte-level BPE lookup (`raw_piece_bytes -> id`):
     /// every entry was verified at load time to merge through `pair_merges`
     /// into exactly `[id]`, bypassing the BPE merge loop on ~87% of pieces.
@@ -1555,6 +1063,12 @@ pub struct Tokenizer {
     added_by_first_byte: Vec<u32>,
     /// When all non-empty [`Self::added`] tokens share one leading byte, holds `Some(byte)`.
     added_single_first_byte: Option<u8>,
+    /// When all non-empty [`Self::added`] tokens share exactly two leading bytes, holds `Some((a, b))`.
+    added_two_first_bytes: Option<(u8, u8)>,
+    /// Bitset of valid second bytes across all non-empty [`Self::added`] tokens
+    /// (all bits set if any added token has length 1), used to reject false
+    /// leading-byte hits like `<` in Rust generics without touching `added`.
+    added_second_byte_mask: [u64; 4],
     /// True if any [`Self::added`] entry has an empty `content` string.
     added_has_empty: bool,
     /// Exact spelling → added token id (first match in `added` order).
@@ -1573,16 +1087,78 @@ pub struct Tokenizer {
     byte_fallback: bool,
 }
 
+/// Extract the declared pre-tokenizer regex split patterns (falling back to
+/// [`BYTE_LEVEL_PATTERN`] when none are declared).
+fn extract_split_sources(pre_tokenizer: Option<&serde_json::Value>) -> Vec<&str> {
+    let declared: Vec<&str> = match pre_tokenizer {
+        Some(p) => match p.pointer("/pretokenizers").and_then(|v| v.as_array()) {
+            Some(splits) => splits
+                .iter()
+                .filter_map(|s| s.pointer("/pattern/Regex").and_then(|v| v.as_str()))
+                .collect(),
+            None => p
+                .pointer("/pattern/Regex")
+                .and_then(|v| v.as_str())
+                .into_iter()
+                .collect(),
+        },
+        None => Vec::new(),
+    };
+    if declared.is_empty() {
+        vec![BYTE_LEVEL_PATTERN]
+    } else {
+        declared
+    }
+}
+
 impl Tokenizer {
     /// Parse a `tokenizer.json`. The package's blob is valid JSON as stored.
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
-        let json: Json = serde_json::from_slice(bytes)
-            .map_err(|e| Error::Container(format!("tokenizer.json does not parse: {e}")))?;
+        Self::from_json_with_fast(bytes, bytes.len() >= FAST_JSON_MIN_BYTES)
+    }
+
+    fn from_json_with_fast(bytes: &[u8], use_fast_json: bool) -> Result<Self> {
+        let threads = configured_tokenizer_threads();
+        let fast_parsed = if use_fast_json {
+            try_parse_fast_json(bytes, threads)?
+        } else {
+            None
+        };
+        let (
+            added_json,
+            normalizer,
+            pre_tokenizer,
+            byte_fallback,
+            vocab,
+            merges,
+            precompiled_splits,
+        ) = if let Some(parsed) = fast_parsed {
+            (
+                parsed.shell.added_tokens,
+                parsed.shell.normalizer,
+                parsed.shell.pre_tokenizer,
+                parsed.shell.model.byte_fallback,
+                parsed.vocab,
+                ParsedMerges::Fast(parsed.merge_chunks),
+                parsed.splits,
+            )
+        } else {
+            let json: Json = serde_json::from_slice(bytes)
+                .map_err(|e| Error::Container(format!("tokenizer.json does not parse: {e}")))?;
+            (
+                json.added_tokens,
+                json.normalizer,
+                json.pre_tokenizer,
+                json.model.byte_fallback,
+                json.model.vocab.0,
+                ParsedMerges::Serde(json.model.merges),
+                None,
+            )
+        };
 
         // Added tokens first: longest content wins at a given position, and
         // the publisher's list is small enough for a linear scan.
-        let mut added: Vec<AddedToken> = json
-            .added_tokens
+        let mut added: Vec<AddedToken> = added_json
             .into_iter()
             .map(|a| AddedToken {
                 content: a.content,
@@ -1601,8 +1177,7 @@ impl Tokenizer {
         // A normalizer that rewrites `" "` to U+2581 is the SentencePiece spelling
         // (Gemma 3). Files without one are byte-level BPE (Qwen), where the space
         // becomes GPT-2's `\u{0120}` through the byte table.
-        let sentencepiece = json
-            .normalizer
+        let sentencepiece = normalizer
             .as_ref()
             .and_then(|n| {
                 let pattern = n.pointer("/pattern/String")?.as_str()?;
@@ -1610,10 +1185,7 @@ impl Tokenizer {
                 Some(pattern == " " && content == "\u{2581}")
             })
             .unwrap_or(false);
-        let byte_fallback = json.model.byte_fallback;
 
-        let vocab = json.model.vocab.0;
-        let merges = json.model.merges;
         let mut byte_fallback_ids = [None; 256];
         if byte_fallback {
             const HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -1626,218 +1198,107 @@ impl Tokenizer {
             }
         }
 
-        let mut sym_id_map = ArenaStrMap::with_capacity(
-            vocab.len().saturating_add(1024),
-            vocab.arena.len().saturating_add(16_384),
-        );
-        let mut sym_direct: Vec<u32> = Vec::with_capacity(vocab.len().saturating_add(1024));
-        let mut sym_fallback: HashMap<u32, std::result::Result<Vec<u32>, String>> = HashMap::new();
-
-        let intern = |symbol: &str,
-                      vocab: &ArenaStrMap,
-                      sym_id_map: &mut ArenaStrMap,
-                      sym_direct: &mut Vec<u32>,
-                      sym_fallback: &mut HashMap<u32, std::result::Result<Vec<u32>, String>>|
-         -> Result<u32> {
-            if let Some(id) = sym_id_map.get(symbol) {
-                return Ok(id);
-            }
-            let id = u32::try_from(sym_direct.len())
-                .ok()
-                .filter(|&n| n < RAW_CHAR_BIT)
-                .ok_or_else(|| Error::Container("tokenizer symbol table exceeds u31".into()))?;
-            sym_id_map
-                .insert(symbol, id)
-                .map_err(|msg| Error::Container(msg.into()))?;
-            if let Some(vid) = vocab.get(symbol) {
-                sym_direct.push(vid);
-            } else {
-                sym_direct.push(NO_DIRECT);
-                let fallback = if byte_fallback {
-                    let mut ids = Vec::with_capacity(symbol.len());
-                    let mut err = None;
-                    for b in symbol.as_bytes() {
-                        match byte_fallback_ids[*b as usize] {
-                            Some(vid) => ids.push(vid),
-                            None => {
-                                err = Some(format!("tokenizer has no byte token <0x{b:02X}>"));
-                                break;
-                            }
-                        }
-                    }
-                    match err {
-                        Some(msg) => Err(msg),
-                        None => Ok(ids),
-                    }
-                } else {
-                    let mut ids = Vec::with_capacity(symbol.chars().count());
-                    let mut err = None;
-                    let mut utf8 = [0u8; 4];
-                    for c in symbol.chars() {
-                        let one = c.encode_utf8(&mut utf8);
-                        match vocab.get(one) {
-                            Some(vid) => ids.push(vid),
-                            None => {
-                                err = Some(format!("tokenizer has no id for symbol {one:?}"));
-                                break;
-                            }
-                        }
-                    }
-                    match err {
-                        Some(msg) => Err(msg),
-                        None => Ok(ids),
-                    }
-                };
-                sym_fallback.insert(id, fallback);
-            }
-            Ok(id)
-        };
-
-        let mut byte_sym = [0u32; 256];
-        let mut char_sym: HashMap<char, u32> = HashMap::new();
-        if sentencepiece {
-            for &(off, len, _) in &vocab.entries {
-                let tok = vocab.key_at(off, len);
-                let mut chars = tok.chars();
-                if let (Some(c), None) = (chars.next(), chars.next()) {
-                    let id = intern(
-                        tok,
-                        &vocab,
-                        &mut sym_id_map,
-                        &mut sym_direct,
-                        &mut sym_fallback,
-                    )?;
-                    char_sym.insert(c, id);
-                }
-            }
-        } else {
-            for b in 0..=255usize {
-                let mut buf = [0u8; 4];
-                let s = byte_encoder[b].encode_utf8(&mut buf);
-                byte_sym[b] = intern(
-                    s,
-                    &vocab,
-                    &mut sym_id_map,
-                    &mut sym_direct,
-                    &mut sym_fallback,
-                )?;
-            }
-        }
-
-        let mut pair_merges: PairHashMap<u64, (u32, u32)> =
-            PairHashMap::with_capacity_and_hasher(merges.entries.len(), Default::default());
-        let mut merged_buf = String::new();
-        for (rank, m) in merges.entries.iter().enumerate() {
-            let (left, right): (&str, &str) = match m {
-                MergeEntry::Pair {
-                    left_off,
-                    left_len,
-                    right_off,
-                    right_len,
-                } => (
-                    &merges.arena[*left_off as usize..*left_off as usize + *left_len as usize],
-                    &merges.arena[*right_off as usize..*right_off as usize + *right_len as usize],
-                ),
-                MergeEntry::Invalid(bad) => {
-                    return Err(Error::Container(format!(
-                        "merge {rank} is not a pair: {bad:?}"
-                    )));
-                }
-            };
-            let lid = intern(
-                left,
-                &vocab,
-                &mut sym_id_map,
-                &mut sym_direct,
-                &mut sym_fallback,
-            )?;
-            let rid = intern(
-                right,
-                &vocab,
-                &mut sym_id_map,
-                &mut sym_direct,
-                &mut sym_fallback,
-            )?;
-            if sentencepiece {
-                let mut lc = left.chars();
-                if let (Some(c), None) = (lc.next(), lc.next()) {
-                    char_sym.insert(c, lid);
-                }
-                let mut rc = right.chars();
-                if let (Some(c), None) = (rc.next(), rc.next()) {
-                    char_sym.insert(c, rid);
-                }
-            }
-            merged_buf.clear();
-            merged_buf.push_str(left);
-            merged_buf.push_str(right);
-            let mid = intern(
-                &merged_buf,
-                &vocab,
-                &mut sym_id_map,
-                &mut sym_direct,
-                &mut sym_fallback,
-            )?;
-            let key = (u64::from(lid) << 32) | u64::from(rid);
-            pair_merges.insert(key, (rank as u32, mid));
-        }
+        let BuiltMerges {
+            pair_merges,
+            byte_sym,
+            char_sym,
+            sym_direct,
+            sym_fallback,
+            slot_to_sym,
+            total_merges,
+        } = build_merge_rules(
+            &vocab,
+            &merges,
+            sentencepiece,
+            byte_fallback,
+            &byte_fallback_ids,
+            &byte_encoder,
+            &byte_dec_fast,
+            threads,
+        )?;
         drop(merges);
-        drop(sym_id_map);
 
         // A DeepSeek-style tokenizer declares a `Sequence` of isolated splits
         // (digits, CJK, then the word/punctuation pattern); the reference runs
         // them one after another (see the module docs).
-        let declared: Vec<&str> = match json.pre_tokenizer.as_ref() {
-            Some(p) => match p.pointer("/pretokenizers").and_then(|v| v.as_array()) {
-                Some(splits) => splits
-                    .iter()
-                    .filter_map(|s| s.pointer("/pattern/Regex").and_then(|v| v.as_str()))
-                    .collect(),
-                None => p
-                    .pointer("/pattern/Regex")
-                    .and_then(|v| v.as_str())
-                    .into_iter()
-                    .collect(),
-            },
-            None => Vec::new(),
-        };
-        let sources = if declared.is_empty() {
-            vec![BYTE_LEVEL_PATTERN]
-        } else {
-            declared
-        };
+        let sources = extract_split_sources(pre_tokenizer.as_ref());
         let fast_pretok = FastPretok::detect(&sources);
-        let splits = sources
-            .into_iter()
-            .map(Split::new)
-            .collect::<Result<Vec<_>>>()?;
+        let splits = match precompiled_splits {
+            Some(compiled) => compiled?,
+            None => sources
+                .into_iter()
+                .map(Split::new)
+                .collect::<Result<Vec<_>>>()?,
+        };
 
         let mut byte_direct = [NO_DIRECT; 256];
+        let mut ascii_pair: Box<[u32]> = Box::new([]);
         let mut direct_vocab = DirectVocab::default();
         if !sentencepiece {
             for b in 0..=255usize {
                 byte_direct[b] = sym_direct[byte_sym[b] as usize];
             }
-            let vocab_arena = vocab.arena.as_str();
-            let verify_chunk = |entries: &[(u32, u32, u32)]| -> (Vec<u8>, Vec<(u32, u16, u32)>) {
-                let mut arena = Vec::with_capacity(entries.len().saturating_mul(7));
-                let mut verified = Vec::with_capacity(entries.len());
-                let mut raw = Vec::with_capacity(64);
-                let mut syms = Vec::with_capacity(64);
-                for &(off, len, vid) in entries {
-                    let tok_str = &vocab_arena[off as usize..off as usize + len as usize];
-                    raw.clear();
-                    let mut ok = true;
-                    for ch in tok_str.chars() {
-                        let code = ch as usize;
-                        if code < byte_dec_fast.len() && byte_dec_fast[code] != NO_BYTE_DEC {
-                            raw.push(byte_dec_fast[code] as u8);
-                        } else {
-                            ok = false;
-                            break;
+            if vocab.len() >= 256 {
+                let mut pairs = vec![NO_DIRECT; 128 * 128];
+                for a in 0..128usize {
+                    let sa = byte_sym[a];
+                    let da = byte_direct[a];
+                    let row = a << 7;
+                    for b in 0..128usize {
+                        let (rank, merged) = pair_merges.rule(sa, byte_sym[b]);
+                        if rank != u32::MAX {
+                            let direct = sym_direct[merged as usize];
+                            if direct < ASCII_PAIR_SPLIT {
+                                pairs[row | b] = direct;
+                            }
+                        } else if da < ASCII_PAIR_SPLIT && byte_direct[b] < ASCII_PAIR_SPLIT {
+                            pairs[row | b] = ASCII_PAIR_SPLIT;
                         }
                     }
+                }
+                ascii_pair = pairs.into_boxed_slice();
+            }
+            let certified = if vocab.entries.len() >= 4096 {
+                pair_merges.certify_byte_level_tree(sym_direct.len(), total_merges, threads)
+            } else {
+                Vec::new()
+            };
+            let vocab_arena = vocab.arena.as_str();
+            let slot_to_sym_ref = slot_to_sym.as_slice();
+            let certified_ref = certified.as_slice();
+            let verify_chunk = |slot_base: usize, entries: &[(u32, u32, u32)]| {
+                let mut part = VerifiedDirectPart::with_capacity(entries.len());
+                let mut raw = Vec::with_capacity(64);
+                let mut syms = Vec::with_capacity(64);
+                for (i, &(off, len, vid)) in entries.iter().enumerate() {
+                    if len == SUPERSEDED_LEN {
+                        continue;
+                    }
+                    let tok_str = &vocab_arena[off as usize..off as usize + len as usize];
+                    raw.clear();
+                    let ok =
+                        decoded_table::decode_gpt2_token_bytes(tok_str, &byte_dec_fast, &mut raw);
                     if !ok || raw.len() < 2 || raw.len() > DirectVocab::MAX_LEN {
+                        continue;
+                    }
+                    if !certified_ref.is_empty() {
+                        let sym = slot_to_sym_ref[slot_base + i] as usize;
+                        if certified_ref.get(sym).copied().unwrap_or(false)
+                            && sym_direct[sym] == vid
+                        {
+                            part.push(&raw, vid);
+                            continue;
+                        }
+                    }
+                    if raw.len() == 2 {
+                        let (rank, merged) =
+                            pair_merges.rule(byte_sym[raw[0] as usize], byte_sym[raw[1] as usize]);
+                        if rank != u32::MAX {
+                            let direct = sym_direct[merged as usize];
+                            if direct != NO_DIRECT && direct == vid {
+                                part.push(&raw, direct);
+                            }
+                        }
                         continue;
                     }
                     syms.clear();
@@ -1848,53 +1309,33 @@ impl Tokenizer {
                     if syms.len() == 1 {
                         let direct = sym_direct[syms[0] as usize];
                         if direct != NO_DIRECT && direct == vid {
-                            let off = arena.len() as u32;
-                            let len = raw.len() as u16;
-                            arena.extend_from_slice(&raw);
-                            verified.push((off, len, direct));
+                            part.push(&raw, direct);
                         }
                     }
                 }
-                (arena, verified)
+                part
             };
             let entries = vocab.entries.as_slice();
-            let threads = if entries.len() >= 4096 {
-                configured_tokenizer_threads()
-            } else {
-                1
-            };
-            let parts = if threads > 1 {
-                let chunk = entries.len().div_ceil(threads);
-                let groups: Vec<&[(u32, u32, u32)]> = entries.chunks(chunk).collect();
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = groups[1..]
-                        .iter()
-                        .map(|g| scope.spawn(move || verify_chunk(g)))
-                        .collect();
-                    let mut out = Vec::with_capacity(groups.len());
-                    out.push(verify_chunk(groups[0]));
-                    for h in handles {
-                        out.push(h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
-                    }
-                    out
+            let verify_threads = if entries.len() >= 4096 { threads } else { 1 };
+            let parts = if verify_threads > 1 {
+                let chunk = entries.len().div_ceil(verify_threads);
+                let chunk_count = entries.len().div_ceil(chunk);
+                worker_pool::run_parallel(chunk_count, verify_threads, |idx| {
+                    let lo = idx * chunk;
+                    let hi = (lo + chunk).min(entries.len());
+                    verify_chunk(lo, &entries[lo..hi])
                 })
             } else {
-                vec![verify_chunk(entries)]
+                vec![verify_chunk(0, entries)]
             };
-            let total_verified: usize = parts.iter().map(|(_, v)| v.len()).sum();
-            direct_vocab = DirectVocab::with_capacity(total_verified);
-            for (arena, verified) in parts {
-                for (off, len, id) in verified {
-                    let start = off as usize;
-                    direct_vocab.insert(&arena[start..start + len as usize], id);
-                }
-            }
+            direct_vocab = DirectVocab::from_verified_parts(parts, verify_threads);
         }
 
         let vocab_len = vocab.len();
         let max_id = vocab
             .entries
             .iter()
+            .filter(|&&(_, len, _)| len != SUPERSEDED_LEN)
             .map(|&(_, _, id)| id)
             .chain(added.iter().map(|a| a.id))
             .max()
@@ -1902,6 +1343,9 @@ impl Tokenizer {
         let mut token_arena = vocab.arena;
         let mut token_spans = vec![(NO_DECODED_SPAN, 0u32); max_id + 1];
         for (off, len, id) in vocab.entries {
+            if len == SUPERSEDED_LEN {
+                continue;
+            }
             if let Some(slot) = token_spans.get_mut(id as usize) {
                 *slot = (off, len);
             }
@@ -1917,99 +1361,65 @@ impl Tokenizer {
             }
         }
 
-        let mut token_flags = vec![0u8; token_spans.len()];
         let mut special_by_content = PairHashMap::default();
         let mut has_close_provenance = false;
+        let mut has_dsml_provenance = false;
         for a in &added {
-            if let Some(flags) = token_flags.get_mut(a.id as usize) {
-                *flags |= TOKEN_FLAG_ADDED;
-                if a.special {
-                    *flags |= TOKEN_FLAG_SPECIAL;
-                }
-            }
             if a.special {
                 special_by_content.entry(a.content.clone()).or_insert(a.id);
             } else if crate::reasoning::is_close_marker(&a.content) {
                 has_close_provenance = true;
+            } else if a.content == "｜DSML｜" {
+                has_dsml_provenance = true;
             }
         }
-        let mut decoded_arena = Vec::with_capacity(token_spans.len().saturating_mul(6));
-        let mut decoded_spans = vec![(NO_DECODED_SPAN, 0u32); token_spans.len()];
-        for (id, &(tok_off, tok_len)) in token_spans.iter().enumerate() {
-            if tok_off == NO_DECODED_SPAN {
-                continue;
-            }
-            let tok = &token_arena[tok_off as usize..tok_off as usize + tok_len as usize];
-            let flags = &mut token_flags[id];
-            if (*flags & TOKEN_FLAG_ADDED) != 0
-                && (*flags & TOKEN_FLAG_SPECIAL) == 0
-                && crate::reasoning::is_close_marker(tok)
-            {
-                *flags |= TOKEN_FLAG_CLOSE_MARKER;
-            }
-            let start = u32::try_from(decoded_arena.len())
-                .map_err(|_| Error::Container("tokenizer decoded byte arena exceeds u32".into()))?;
-            if (*flags & TOKEN_FLAG_SPECIAL) != 0 {
-                decoded_arena.extend_from_slice(tok.as_bytes());
-            } else if sentencepiece
-                && byte_fallback
-                && tok
-                    .strip_prefix("<0x")
-                    .and_then(|t| t.strip_suffix('>'))
-                    .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-                    .is_some()
-            {
-                let hex = &tok[3..tok.len() - 1];
-                let b = u8::from_str_radix(hex, 16).expect("validated above");
-                decoded_arena.push(b);
-            } else {
-                for c in tok.chars() {
-                    if sentencepiece && c == '\u{2581}' {
-                        decoded_arena.push(b' ');
-                    } else {
-                        let code = c as usize;
-                        if code < byte_dec_fast.len() && byte_dec_fast[code] != NO_BYTE_DEC {
-                            decoded_arena.push(byte_dec_fast[code] as u8);
-                        } else {
-                            let mut utf8 = [0u8; 4];
-                            decoded_arena.extend_from_slice(c.encode_utf8(&mut utf8).as_bytes());
-                        }
-                    }
-                }
-            }
-            let len = u32::try_from(decoded_arena.len() - start as usize)
-                .map_err(|_| Error::Container("decoded token length exceeds u32".into()))?;
-            if (*flags & TOKEN_FLAG_SPECIAL) == 0 && len > 0 {
-                let slice = &decoded_arena[start as usize..start as usize + len as usize];
-                if std::str::from_utf8(slice).is_ok_and(|s| !s.ends_with('\u{FFFD}')) {
-                    *flags |= TOKEN_FLAG_PLAIN_UTF8;
-                }
-            }
-            decoded_spans[id] = (start, len);
-        }
+        let decoded = DecodedTable::build(
+            token_arena.as_str(),
+            &token_spans,
+            &added,
+            sentencepiece,
+            byte_fallback,
+            &byte_dec_fast,
+            threads,
+        )?;
         let channel_open_id = special_by_content.get("<|channel>").copied();
         let channel_close_id = special_by_content.get("<channel|>").copied();
 
         let mut first_byte_counts = [0u32; 256];
+        let mut added_second_byte_mask = [0u64; 4];
+        let mut added_has_len1 = false;
         let mut added_has_empty = false;
         for a in &added {
-            if let Some(&b) = a.content.as_bytes().first() {
+            let ab = a.content.as_bytes();
+            if let Some(&b) = ab.first() {
                 first_byte_counts[b as usize] += 1;
+                if let Some(&b1) = ab.get(1) {
+                    added_second_byte_mask[(b1 >> 6) as usize] |= 1u64 << (b1 & 63);
+                } else {
+                    added_has_len1 = true;
+                }
             } else {
                 added_has_empty = true;
             }
         }
+        if added_has_len1 {
+            added_second_byte_mask = [u64::MAX; 4];
+        }
         let mut added_first_byte_starts = [0u32; 257];
         let mut distinct_first_bytes = 0usize;
-        let mut only_first_byte = 0u8;
+        let mut first_pair = [0u8; 2];
         for b in 0..256 {
             added_first_byte_starts[b + 1] = added_first_byte_starts[b] + first_byte_counts[b];
             if first_byte_counts[b] > 0 {
+                if distinct_first_bytes < 2 {
+                    first_pair[distinct_first_bytes] = b as u8;
+                }
                 distinct_first_bytes += 1;
-                only_first_byte = b as u8;
             }
         }
-        let added_single_first_byte = (distinct_first_bytes == 1).then_some(only_first_byte);
+        let added_single_first_byte = (distinct_first_bytes == 1).then_some(first_pair[0]);
+        let added_two_first_bytes =
+            (distinct_first_bytes == 2).then_some((first_pair[0], first_pair[1]));
         let mut added_by_first_byte = vec![0u32; added_first_byte_starts[256] as usize];
         let mut write_pos = [0u32; 256];
         write_pos.copy_from_slice(&added_first_byte_starts[..256]);
@@ -2022,18 +1432,19 @@ impl Tokenizer {
         }
 
         Ok(Tokenizer {
+            uid: next_tokenizer_uid(),
             vocab_len,
             token_arena,
             token_spans,
-            decoded_arena,
-            decoded_spans,
-            token_flags,
+            decoded,
             has_close_provenance,
+            has_dsml_provenance,
             channel_open_id,
             channel_close_id,
             pair_merges,
             byte_sym,
             byte_direct,
+            ascii_pair,
             direct_vocab,
             char_sym,
             sym_direct,
@@ -2043,6 +1454,8 @@ impl Tokenizer {
             added_first_byte_starts,
             added_by_first_byte,
             added_single_first_byte,
+            added_two_first_bytes,
+            added_second_byte_mask,
             added_has_empty,
             added_by_content,
             special_by_content,
@@ -2072,35 +1485,24 @@ impl Tokenizer {
     /// without allocating. Matches [`Self::token_bytes`] byte-for-byte.
     #[inline]
     pub fn token_bytes_slice(&self, id: u32) -> Option<&[u8]> {
-        let &(start, len) = self.decoded_spans.get(id as usize)?;
-        if start == NO_DECODED_SPAN {
-            return None;
-        }
-        let start = start as usize;
-        Some(&self.decoded_arena[start..start + len as usize])
+        self.decoded.bytes_slice(id)
     }
 
     /// Borrow a non-special, non-empty token whose decoded bytes were verified
     /// at load time to be valid UTF-8 without a trailing U+FFFD replacement.
     #[inline]
     pub fn visible_plain_utf8(&self, id: u32) -> Option<&str> {
-        let idx = id as usize;
-        if (*self.token_flags.get(idx)? & TOKEN_FLAG_PLAIN_UTF8) == 0 {
-            return None;
-        }
-        let &(start, len) = self.decoded_spans.get(idx)?;
-        let start = start as usize;
-        let bytes = &self.decoded_arena[start..start + len as usize];
-        // SAFETY: `TOKEN_FLAG_PLAIN_UTF8` is only set in `Tokenizer::from_json`
-        // after `std::str::from_utf8` validated this exact slice of immutable
-        // `decoded_arena`.
+        let bytes = self.decoded.plain_utf8_bytes(id)?;
+        // SAFETY: `FLAG_PLAIN_UTF8` is only set in `DecodedTable::build` after
+        // `std::str::from_utf8` validated this exact byte slice in immutable
+        // `self.decoded`.
         Some(unsafe { std::str::from_utf8_unchecked(bytes) })
     }
 
     /// The bytes one token renders to — the same rules [`Self::decode`] applies,
     /// for a single id. A logprob entry's `bytes` field is the authoritative
     /// form of a token because a byte-fallback piece can be invalid UTF-8
-    /// `token` on the wire is the lossy rendering of this.
+    /// (`docs/56`); `token` on the wire is the lossy rendering of this.
     pub fn token_bytes(&self, id: u32) -> Option<Vec<u8>> {
         self.token_bytes_slice(id).map(<[u8]>::to_vec)
     }
@@ -2110,9 +1512,7 @@ impl Tokenizer {
     /// acquire a content entry merely because `token_bytes` can render it.
     #[inline]
     pub fn is_special(&self, id: u32) -> bool {
-        self.token_flags
-            .get(id as usize)
-            .is_some_and(|&flags| (flags & TOKEN_FLAG_SPECIAL) != 0)
+        self.decoded.is_special(id)
     }
 
     /// Whether an id belongs to the added vocabulary. Unlike [`Self::is_special`]
@@ -2122,17 +1522,19 @@ impl Tokenizer {
     /// even when it decodes to the same characters.
     #[inline]
     pub fn is_added(&self, id: u32) -> bool {
-        self.token_flags
-            .get(id as usize)
-            .is_some_and(|&flags| (flags & TOKEN_FLAG_ADDED) != 0)
+        self.decoded.is_added(id)
+    }
+
+    /// Added controls seen by the output parser. Special IDs are invisible.
+    #[inline]
+    pub fn is_visible_added(&self, id: u32) -> bool {
+        self.decoded.is_visible_added(id)
     }
 
     /// Whether an id is a visible (`special = false`) added reasoning close token.
     #[inline]
     pub fn is_close_marker_token(&self, id: u32) -> bool {
-        self.token_flags
-            .get(id as usize)
-            .is_some_and(|&flags| (flags & TOKEN_FLAG_CLOSE_MARKER) != 0)
+        self.decoded.is_close_marker(id)
     }
 
     /// Whether this tokenizer declares any visible (`special = false`) added
@@ -2140,6 +1542,12 @@ impl Tokenizer {
     #[inline]
     pub fn has_close_provenance(&self) -> bool {
         self.has_close_provenance
+    }
+
+    /// Whether visible output can distinguish an added DSML control from
+    /// ordinary tokens with the same spelling.
+    pub fn has_dsml_provenance(&self) -> bool {
+        self.has_dsml_provenance
     }
 
     /// Decode output into pieces that remember whether each piece came from
@@ -2252,17 +1660,83 @@ impl Tokenizer {
         self.match_added_in_bucket(bytes, at, s, e)
     }
 
+    #[inline(always)]
+    fn added_second_byte_possible(&self, bytes: &[u8], at: usize) -> bool {
+        match bytes.get(at + 1) {
+            Some(&b1) => {
+                (self.added_second_byte_mask[(b1 >> 6) as usize] & (1u64 << (b1 & 63))) != 0
+            }
+            None => self.added_second_byte_mask == [u64::MAX; 4],
+        }
+    }
+
+    /// Find the next non-empty added-token match at or after `from` inside `bytes`.
+    #[inline]
+    fn find_next_added(&self, bytes: &[u8], from: usize) -> Option<(usize, &AddedToken)> {
+        if let Some(trigger) = self.added_single_first_byte {
+            let s = self.added_first_byte_starts[trigger as usize] as usize;
+            let e = self.added_first_byte_starts[trigger as usize + 1] as usize;
+            let mut scan = from;
+            while scan < bytes.len() {
+                let rel = find_byte(&bytes[scan..], trigger)?;
+                let at = scan + rel;
+                if self.added_second_byte_possible(bytes, at) {
+                    if let Some(a) = self.match_added_in_bucket(bytes, at, s, e) {
+                        return Some((at, a));
+                    }
+                }
+                scan = at + 1;
+            }
+            return None;
+        }
+        if let Some((t0, t1)) = self.added_two_first_bytes {
+            let mut scan = from;
+            while scan < bytes.len() {
+                let rel = find_byte2(&bytes[scan..], t0, t1)?;
+                let at = scan + rel;
+                if self.added_second_byte_possible(bytes, at) {
+                    let b = bytes[at] as usize;
+                    let s = self.added_first_byte_starts[b] as usize;
+                    let e = self.added_first_byte_starts[b + 1] as usize;
+                    if let Some(a) = self.match_added_in_bucket(bytes, at, s, e) {
+                        return Some((at, a));
+                    }
+                }
+                scan = at + 1;
+            }
+            return None;
+        }
+        let mut scan = from;
+        while scan < bytes.len() {
+            let b = bytes[scan] as usize;
+            let s = self.added_first_byte_starts[b] as usize;
+            let e = self.added_first_byte_starts[b + 1] as usize;
+            if s < e && self.added_second_byte_possible(bytes, scan) {
+                if let Some(a) = self.match_added_in_bucket(bytes, scan, s, e) {
+                    return Some((scan, a));
+                }
+            }
+            scan += 1;
+        }
+        None
+    }
+
     /// Raw text → token ids.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
-        let mut out = Vec::with_capacity(text.len() / 3);
-        let mut cache = PieceCache::with_capacity(text.len() / 8);
         if self.added.is_empty() {
+            let mut out = Vec::new();
             if !text.is_empty() {
+                let mut cache = PieceCache::with_capacity(text.len() / 8);
+                if segment_threads(text.len()) <= 1 {
+                    out.reserve(text.len() / 3);
+                }
                 self.encode_segment_cached(text, &mut cache, &mut out)?;
             }
             return Ok(out);
         }
         if self.added_has_empty {
+            let mut out = Vec::with_capacity(text.len() / 3);
+            let mut cache = PieceCache::with_capacity(text.len() / 8);
             let mut rest = text;
             while !rest.is_empty() {
                 if let Some(a) = self.added.iter().find(|a| rest.starts_with(&a.content)) {
@@ -2283,6 +1757,67 @@ impl Tokenizer {
             return Ok(out);
         }
         let bytes = text.as_bytes();
+        if bytes.len() >= PARALLEL_SEGMENT_BYTES && segment_threads(bytes.len()) > 1 {
+            let mut items: Vec<EncodeItem<'_>> = Vec::with_capacity(64);
+            let mut plain_bytes = 0usize;
+            let mut pos = 0usize;
+            while pos < bytes.len() {
+                if let Some(a) = self.match_added_at(bytes, pos) {
+                    items.push(EncodeItem::Added(a.id));
+                    pos += a.content.len();
+                    continue;
+                }
+                match self.find_next_added(bytes, pos + 1) {
+                    Some((at, a)) => {
+                        let seg = &text[pos..at];
+                        plain_bytes += seg.len();
+                        items.push(EncodeItem::Plain(seg));
+                        items.push(EncodeItem::Added(a.id));
+                        pos = at + a.content.len();
+                    }
+                    None => {
+                        let seg = &text[pos..];
+                        plain_bytes += seg.len();
+                        items.push(EncodeItem::Plain(seg));
+                        break;
+                    }
+                }
+            }
+            let threads = segment_threads(plain_bytes);
+            if threads > 1 {
+                let (flat, groups, max_group) =
+                    partition_encode_items_balanced(items, plain_bytes, threads, self.fast_pretok);
+                if groups.len() >= 2 && max_group <= plain_bytes * 3 / 4 {
+                    let mut out = Vec::new();
+                    self.encode_items_parallel(&flat, &groups, &mut out)?;
+                    return Ok(out);
+                }
+                let mut out = Vec::with_capacity(text.len() / 3);
+                let mut cache = PieceCache::with_capacity(plain_bytes / 8);
+                for item in flat {
+                    match item {
+                        EncodeItem::Plain(seg) => {
+                            self.encode_segment_cached(seg, &mut cache, &mut out)?;
+                        }
+                        EncodeItem::Added(id) => out.push(id),
+                    }
+                }
+                return Ok(out);
+            }
+            let mut out = Vec::with_capacity(text.len() / 3);
+            let mut cache = PieceCache::with_capacity(plain_bytes / 8);
+            for item in items {
+                match item {
+                    EncodeItem::Plain(seg) => {
+                        self.encode_segment_cached(seg, &mut cache, &mut out)?;
+                    }
+                    EncodeItem::Added(id) => out.push(id),
+                }
+            }
+            return Ok(out);
+        }
+        let mut out = Vec::with_capacity(text.len() / 3);
+        let mut cache = PieceCache::with_capacity(text.len() / 8);
         let mut pos = 0usize;
         while pos < bytes.len() {
             if let Some(a) = self.match_added_at(bytes, pos) {
@@ -2290,38 +1825,7 @@ impl Tokenizer {
                 pos += a.content.len();
                 continue;
             }
-            let mut next_match: Option<(usize, &AddedToken)> = None;
-            if let Some(trigger) = self.added_single_first_byte {
-                let s = self.added_first_byte_starts[trigger as usize] as usize;
-                let e = self.added_first_byte_starts[trigger as usize + 1] as usize;
-                let mut scan = pos + 1;
-                while scan < bytes.len() {
-                    let Some(rel) = bytes[scan..].iter().position(|&b| b == trigger) else {
-                        break;
-                    };
-                    let at = scan + rel;
-                    if let Some(a) = self.match_added_in_bucket(bytes, at, s, e) {
-                        next_match = Some((at, a));
-                        break;
-                    }
-                    scan = at + 1;
-                }
-            } else {
-                let mut scan = pos + 1;
-                while scan < bytes.len() {
-                    let b = bytes[scan] as usize;
-                    let s = self.added_first_byte_starts[b] as usize;
-                    let e = self.added_first_byte_starts[b + 1] as usize;
-                    if s < e {
-                        if let Some(a) = self.match_added_in_bucket(bytes, scan, s, e) {
-                            next_match = Some((scan, a));
-                            break;
-                        }
-                    }
-                    scan += 1;
-                }
-            }
-            match next_match {
+            match self.find_next_added(bytes, pos + 1) {
                 Some((at, a)) => {
                     self.encode_segment_cached(&text[pos..at], &mut cache, &mut out)?;
                     out.push(a.id);
@@ -2336,6 +1840,38 @@ impl Tokenizer {
         Ok(out)
     }
 
+    fn encode_items_parallel(
+        &self,
+        flat: &[EncodeItem<'_>],
+        groups: &[Range<usize>],
+        out: &mut Vec<u32>,
+    ) -> Result<()> {
+        worker_pool::try_run_slot_ids(groups.len(), out, |gi, ids| {
+            let group = &flat[groups[gi].clone()];
+            let group_bytes: usize = group
+                .iter()
+                .map(|item| match item {
+                    EncodeItem::Plain(seg) => seg.len(),
+                    EncodeItem::Added(_) => 0,
+                })
+                .sum();
+            let want_cap = group_bytes / 3 + group.len();
+            if ids.capacity() < want_cap {
+                ids.reserve(want_cap - ids.len());
+            }
+            let mut cache = PieceCache::with_capacity(group_bytes / 8);
+            for &item in group {
+                match item {
+                    EncodeItem::Plain(seg) => {
+                        self.encode_segment_pieces(seg, &mut cache, ids)?;
+                    }
+                    EncodeItem::Added(id) => ids.push(id),
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn encode_segment_cached<'a>(
         &self,
         segment: &'a str,
@@ -2348,7 +1884,7 @@ impl Tokenizer {
         let threads = segment_threads(segment.len());
         if threads > 1 {
             if self.fast_pretok.is_enabled() {
-                let cuts = self.fast_pretok.safe_chunk_cuts(segment, threads);
+                let cuts = self.fast_pretok.balanced_chunk_cuts(segment, threads);
                 if cuts.len() > 2 {
                     return self.encode_fast_chunks_parallel(segment, &cuts, out);
                 }
@@ -2362,17 +1898,7 @@ impl Tokenizer {
         // pre-tokenizer leaves text its patterns do not cover (a ZWJ between two
         // emoji, for example) as an unmatched span, and dropping that span
         // silently changed the prompt's token ids.
-        match self.visit_pieces(segment, &mut |piece| match self.encode_piece_cached(
-            &segment[piece],
-            cache,
-            out,
-        ) {
-            Ok(()) => ControlFlow::Continue(()),
-            Err(error) => ControlFlow::Break(error),
-        }) {
-            ControlFlow::Continue(()) => Ok(()),
-            ControlFlow::Break(error) => Err(error),
-        }
+        self.encode_segment_pieces(segment, cache, out)
     }
 
     /// Fused parallel pre-tokenization + BPE across provably-exact chunk cuts
@@ -2383,45 +1909,16 @@ impl Tokenizer {
         cuts: &[usize],
         out: &mut Vec<u32>,
     ) -> Result<()> {
-        let encode_chunk = |sub: &str| {
-            let mut ids = Vec::with_capacity(sub.len() / 3);
+        let chunks = cuts.len() - 1;
+        worker_pool::try_run_slot_ids(chunks, out, |ci, ids| {
+            let sub = &segment[cuts[ci]..cuts[ci + 1]];
+            let want_cap = sub.len() / 3;
+            if ids.capacity() < want_cap {
+                ids.reserve(want_cap - ids.len());
+            }
             let mut cache = PieceCache::with_capacity(sub.len() / 16);
-            match self.visit_pieces(sub, &mut |piece| match self.encode_piece_cached(
-                &sub[piece],
-                &mut cache,
-                &mut ids,
-            ) {
-                Ok(()) => ControlFlow::Continue(()),
-                Err(error) => ControlFlow::Break(error),
-            }) {
-                ControlFlow::Continue(()) => Ok::<_, Error>(ids),
-                ControlFlow::Break(error) => Err(error),
-            }
-        };
-        let parts = std::thread::scope(|scope| {
-            let handles: Vec<_> = cuts[1..]
-                .windows(2)
-                .map(|w| {
-                    let sub = &segment[w[0]..w[1]];
-                    scope.spawn(move || encode_chunk(sub))
-                })
-                .collect();
-            let mut out = Vec::with_capacity(handles.len() + 1);
-            out.push(encode_chunk(&segment[cuts[0]..cuts[1]])?);
-            for h in handles {
-                out.push(
-                    h.join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
-                );
-            }
-            Ok::<_, Error>(out)
-        })?;
-        let total: usize = parts.iter().map(Vec::len).sum();
-        out.reserve(total);
-        for part in parts {
-            out.extend_from_slice(&part);
-        }
-        Ok(())
+            self.encode_segment_pieces(sub, &mut cache, ids)
+        })
     }
 
     /// Encode one plain segment using a caller-owned piece cache, optionally
@@ -2438,79 +1935,61 @@ impl Tokenizer {
         cache: &mut PieceCache<'a>,
         buf: &mut PromptBuffer,
     ) -> Result<()> {
-        if edge_start {
+        // Pieces cover the whole segment, without gaps or empty pieces:
+        // after the first start, each piece start is the preceding end.
+        if edge_start || record_piece_edges {
             push_edge(&mut buf.edges, base, buf.ids.len());
         }
         if allow_inner_threads {
             let threads = segment_threads(segment.len());
             if threads > 1 {
                 if self.fast_pretok.is_enabled() {
-                    let cuts = self.fast_pretok.safe_chunk_cuts(segment, threads);
+                    let cuts = self.fast_pretok.balanced_chunk_cuts(segment, threads);
                     if cuts.len() > 2 {
-                        let encode_sub = |sub_start: usize, sub: &str| {
-                            let mut ids = Vec::with_capacity(sub.len() / 3);
-                            let mut edges = if record_piece_edges {
-                                Vec::with_capacity(sub.len() / 4)
-                            } else {
-                                Vec::new()
-                            };
-                            let mut local_cache = PieceCache::with_capacity(sub.len() / 16);
-                            let flow = self.visit_pieces(sub, &mut |piece| {
-                                if record_piece_edges {
-                                    push_edge(
-                                        &mut edges,
-                                        base + sub_start + piece.start,
-                                        ids.len(),
-                                    );
-                                }
-                                if let Err(error) = self.encode_piece_cached(
-                                    &sub[piece.clone()],
-                                    &mut local_cache,
-                                    &mut ids,
-                                ) {
-                                    return ControlFlow::Break(error);
-                                }
-                                if record_piece_edges {
-                                    push_edge(&mut edges, base + sub_start + piece.end, ids.len());
-                                }
-                                ControlFlow::Continue(())
-                            });
-                            if let ControlFlow::Break(error) = flow {
-                                return Err(error);
-                            }
-                            Ok::<_, Error>((ids, edges))
-                        };
-                        let parts = std::thread::scope(|scope| {
-                            let handles: Vec<_> = cuts[1..]
-                                .windows(2)
-                                .map(|w| {
-                                    let sub_start = w[0];
-                                    let sub = &segment[w[0]..w[1]];
-                                    scope.spawn(move || encode_sub(sub_start, sub))
-                                })
-                                .collect();
-                            let mut out = Vec::with_capacity(handles.len() + 1);
-                            out.push(encode_sub(cuts[0], &segment[cuts[0]..cuts[1]])?);
-                            for h in handles {
-                                out.push(
-                                    h.join()
-                                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
-                                );
-                            }
-                            Ok::<_, Error>(out)
-                        })?;
-                        let total_ids: usize = parts.iter().map(|(ids, _)| ids.len()).sum();
-                        buf.ids.reserve(total_ids);
+                        let chunks = cuts.len() - 1;
                         if record_piece_edges {
-                            let total_edges: usize = parts.iter().map(|(_, e)| e.len()).sum();
-                            buf.edges.reserve(total_edges);
-                        }
-                        for (part_ids, part_edges) in parts {
-                            let tok_base = buf.ids.len();
-                            buf.ids.extend_from_slice(&part_ids);
-                            for (byte, tok) in part_edges {
-                                push_edge(&mut buf.edges, byte, tok_base + tok);
-                            }
+                            worker_pool::try_run_slot_prompt(
+                                chunks,
+                                &mut buf.ids,
+                                &mut buf.edges,
+                                |ci, ids, edges| {
+                                    let sub_start = cuts[ci];
+                                    let sub = &segment[sub_start..cuts[ci + 1]];
+                                    let mut sub_buf = PromptBuffer {
+                                        ids: std::mem::take(ids),
+                                        edges: std::mem::take(edges),
+                                    };
+                                    let want_ids = sub.len() / 3;
+                                    if sub_buf.ids.capacity() < want_ids {
+                                        sub_buf.ids.reserve(want_ids);
+                                    }
+                                    let want_edges = sub.len() / 3 + 2;
+                                    if sub_buf.edges.capacity() < want_edges {
+                                        sub_buf.edges.reserve(want_edges);
+                                    }
+                                    let mut local_cache = PieceCache::with_capacity(sub.len() / 16);
+                                    sub_buf.edges.push((base + sub_start, 0));
+                                    let res = self.encode_segment_pieces_with_edges(
+                                        sub,
+                                        base + sub_start,
+                                        &mut local_cache,
+                                        &mut sub_buf,
+                                    );
+                                    *ids = sub_buf.ids;
+                                    *edges = sub_buf.edges;
+                                    res
+                                },
+                            )?;
+                        } else {
+                            worker_pool::try_run_slot_ids(chunks, &mut buf.ids, |ci, ids| {
+                                let sub = &segment[cuts[ci]..cuts[ci + 1]];
+                                let want_ids = sub.len() / 3;
+                                if ids.capacity() < want_ids {
+                                    ids.reserve(want_ids);
+                                }
+                                let mut local_cache = PieceCache::with_capacity(sub.len() / 16);
+                                self.encode_segment_pieces(sub, &mut local_cache, ids)
+                            })?;
                         }
                         if edge_end {
                             push_edge(&mut buf.edges, base + segment.len(), buf.ids.len());
@@ -2525,9 +2004,8 @@ impl Tokenizer {
                 if record_piece_edges {
                     let mut token = first;
                     for (piece, count) in pieces.iter().zip(&counts) {
-                        push_edge(&mut buf.edges, base + piece.start, token);
                         token += *count;
-                        push_edge(&mut buf.edges, base + piece.end, token);
+                        buf.edges.push((base + piece.end, token));
                     }
                 }
                 if edge_end {
@@ -2536,22 +2014,10 @@ impl Tokenizer {
                 return Ok(());
             }
         }
-        let flow = self.visit_pieces(segment, &mut |piece| {
-            if record_piece_edges {
-                push_edge(&mut buf.edges, base + piece.start, buf.ids.len());
-            }
-            if let Err(error) =
-                self.encode_piece_cached(&segment[piece.clone()], cache, &mut buf.ids)
-            {
-                return ControlFlow::Break(error);
-            }
-            if record_piece_edges {
-                push_edge(&mut buf.edges, base + piece.end, buf.ids.len());
-            }
-            ControlFlow::Continue(())
-        });
-        if let ControlFlow::Break(error) = flow {
-            return Err(error);
+        if record_piece_edges {
+            self.encode_segment_pieces_with_edges(segment, base, cache, buf)?;
+        } else {
+            self.encode_segment_pieces(segment, cache, &mut buf.ids)?;
         }
         if edge_end {
             push_edge(&mut buf.edges, base + segment.len(), buf.ids.len());
@@ -2561,59 +2027,13 @@ impl Tokenizer {
 
     /// Visit the pre-tokenizer pieces of one plain segment in order, covering
     /// every byte, until `f` breaks.
+    #[inline]
     fn visit_pieces<B>(
         &self,
         segment: &str,
         f: &mut impl FnMut(Range<usize>) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
-        if self.fast_pretok.is_enabled() {
-            if segment.is_ascii() {
-                return self.fast_pretok.visit_ascii(segment, 0, f);
-            }
-            // Mixed ASCII + non-ASCII segment: isolate only the narrow span
-            // around each non-ASCII cluster bounded by provably exact cuts for
-            // regex, keeping every surrounding ASCII span on the state machine.
-            let bytes = segment.as_bytes();
-            let n = bytes.len();
-            let mut cur = 0usize;
-            while cur < n {
-                let Some(rel_non_ascii) = bytes[cur..].iter().position(|&b| b >= 0x80) else {
-                    return self.fast_pretok.visit_ascii(&segment[cur..], cur, f);
-                };
-                let non_ascii = cur + rel_non_ascii;
-                let mut safe_before = cur;
-                let mut back = non_ascii;
-                while back > cur {
-                    if self.fast_pretok.is_safe_cut(bytes, back) {
-                        safe_before = back;
-                        break;
-                    }
-                    back -= 1;
-                }
-                if safe_before > cur {
-                    self.fast_pretok
-                        .visit_ascii(&segment[cur..safe_before], cur, f)?;
-                }
-                let mut safe_after = n;
-                let mut fwd = non_ascii + 1;
-                while fwd < n {
-                    if self.fast_pretok.is_safe_cut(bytes, fwd) {
-                        safe_after = fwd;
-                        break;
-                    }
-                    fwd += 1;
-                }
-                visit_split_pieces(
-                    &self.splits,
-                    &segment[safe_before..safe_after],
-                    safe_before,
-                    f,
-                )?;
-                cur = safe_after;
-            }
-            return ControlFlow::Continue(());
-        }
-        visit_split_pieces(&self.splits, segment, 0, f)
+        self.fast_pretok.visit_pieces(segment, 0, &self.splits, f)
     }
 
     /// The pre-tokenizer pieces of one plain segment, in order, covering every
@@ -2645,44 +2065,46 @@ impl Tokenizer {
     ) -> Result<()> {
         if threads <= 1 || pieces.len() < 2 {
             let mut cache = PieceCache::with_capacity(pieces.len());
-            for piece in pieces {
-                let before = out.len();
-                self.encode_piece_cached(&segment[piece.clone()], &mut cache, out)?;
-                counts.push(out.len() - before);
+            if !self.sentencepiece {
+                self.encode_byte_level_pieces_slice(
+                    segment.as_bytes(),
+                    pieces,
+                    &mut cache,
+                    out,
+                    counts,
+                )?;
+            } else {
+                for piece in pieces {
+                    let before = out.len();
+                    self.encode_sentencepiece_piece(&segment[piece.clone()], &mut cache, out)?;
+                    counts.push(out.len() - before);
+                }
             }
             return Ok(());
         }
         let chunk = pieces.len().div_ceil(threads);
         let groups: Vec<&[std::ops::Range<usize>]> = pieces.chunks(chunk).collect();
-        let encoded = std::thread::scope(|scope| {
-            let handles: Vec<_> = groups
-                .iter()
-                .map(|group| {
-                    scope.spawn(move || {
-                        let mut ids = Vec::with_capacity(group.len());
-                        let mut piece_counts = Vec::with_capacity(group.len());
-                        let mut cache = PieceCache::with_capacity(group.len());
-                        for piece in *group {
-                            let before = ids.len();
-                            self.encode_piece_cached(
-                                &segment[piece.clone()],
-                                &mut cache,
-                                &mut ids,
-                            )?;
-                            piece_counts.push(ids.len() - before);
-                        }
-                        Ok::<_, Error>((ids, piece_counts))
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                })
-                .collect::<Result<Vec<_>>>()
+        let encoded = worker_pool::try_run_indexed(groups.len(), |gi| {
+            let group = groups[gi];
+            let mut ids = Vec::with_capacity(group.len());
+            let mut piece_counts = Vec::with_capacity(group.len());
+            let mut cache = PieceCache::with_capacity(group.len());
+            if !self.sentencepiece {
+                self.encode_byte_level_pieces_slice(
+                    segment.as_bytes(),
+                    group,
+                    &mut cache,
+                    &mut ids,
+                    &mut piece_counts,
+                )?;
+            } else {
+                for piece in group {
+                    let before = ids.len();
+                    self.encode_sentencepiece_piece(&segment[piece.clone()], &mut cache, &mut ids)?;
+                    piece_counts.push(ids.len() - before);
+                }
+            }
+            Ok::<_, Error>((ids, piece_counts))
         })?;
         for (ids, piece_counts) in encoded {
             out.extend_from_slice(&ids);
@@ -2774,10 +2196,218 @@ impl Tokenizer {
         self.piece_boundary(&text[segment_start..], at - segment_start)
     }
 
-    /// Encode one pre-tokenizer piece with verified direct-vocab shortcut and
-    /// per-call memoization.
     #[inline]
+    fn encode_segment_pieces<'a>(
+        &self,
+        segment: &'a str,
+        cache: &mut PieceCache<'a>,
+        out: &mut Vec<u32>,
+    ) -> Result<()> {
+        if let Some(res) = self.try_encode_byte_level_segment_avx2(segment, cache, out) {
+            return res;
+        }
+        let flow = if !self.sentencepiece {
+            let seg_bytes = segment.as_bytes();
+            self.visit_pieces(segment, &mut |piece| match self.encode_byte_level_piece(
+                &seg_bytes[piece.start..piece.end],
+                cache,
+                out,
+            ) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(error) => ControlFlow::Break(error),
+            })
+        } else {
+            self.visit_pieces(segment, &mut |piece| match self.encode_sentencepiece_piece(
+                &segment[piece],
+                cache,
+                out,
+            ) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(error) => ControlFlow::Break(error),
+            })
+        };
+        match flow {
+            ControlFlow::Continue(()) => Ok(()),
+            ControlFlow::Break(error) => Err(error),
+        }
+    }
+
+    #[inline]
+    fn encode_segment_pieces_with_edges<'a>(
+        &self,
+        segment: &'a str,
+        base: usize,
+        cache: &mut PieceCache<'a>,
+        buf: &mut PromptBuffer,
+    ) -> Result<()> {
+        if let Some(res) =
+            self.try_encode_byte_level_segment_with_edges_avx2(segment, base, cache, buf)
+        {
+            return res;
+        }
+        let flow = if !self.sentencepiece {
+            let seg_bytes = segment.as_bytes();
+            self.visit_pieces(segment, &mut |piece| {
+                if let Err(error) = self.encode_byte_level_piece(
+                    &seg_bytes[piece.start..piece.end],
+                    cache,
+                    &mut buf.ids,
+                ) {
+                    return ControlFlow::Break(error);
+                }
+                buf.edges.push((base + piece.end, buf.ids.len()));
+                ControlFlow::Continue(())
+            })
+        } else {
+            self.visit_pieces(segment, &mut |piece| {
+                if let Err(error) =
+                    self.encode_sentencepiece_piece(&segment[piece.clone()], cache, &mut buf.ids)
+                {
+                    return ControlFlow::Break(error);
+                }
+                buf.edges.push((base + piece.end, buf.ids.len()));
+                ControlFlow::Continue(())
+            })
+        };
+        match flow {
+            ControlFlow::Continue(()) => Ok(()),
+            ControlFlow::Break(error) => Err(error),
+        }
+    }
+
+    /// Encode one pre-tokenizer piece with verified direct-vocab shortcut and
+    /// lock-free thread-local + per-call memoization.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline(always)]
     fn encode_piece_cached<'a>(
+        &self,
+        piece: &'a str,
+        cache: &mut PieceCache<'a>,
+        out: &mut Vec<u32>,
+    ) -> Result<()> {
+        if !self.sentencepiece {
+            self.encode_byte_level_piece(piece.as_bytes(), cache, out)
+        } else {
+            self.encode_sentencepiece_piece(piece, cache, out)
+        }
+    }
+
+    /// Byte-level BPE piece hot path operating directly on raw UTF-8 bytes
+    /// without per-piece `str::is_char_boundary` checks and reusing the hash
+    /// computed by [`DirectVocab::get_or_hash`] on multi-ID fallbacks.
+    #[inline(always)]
+    fn encode_byte_level_piece<'a>(
+        &self,
+        bytes: &'a [u8],
+        cache: &mut PieceCache<'a>,
+        out: &mut Vec<u32>,
+    ) -> Result<()> {
+        let len = bytes.len();
+        if len == 0 {
+            return Ok(());
+        }
+        if len == 1 {
+            let direct = self.byte_direct[bytes[0] as usize];
+            if direct != NO_DIRECT {
+                out.push(direct);
+                return Ok(());
+            }
+            return self.encode_byte_level_fallback(
+                bytes,
+                avalanche_hash(bytes) as usize,
+                cache,
+                out,
+            );
+        }
+        if len == 2 && (bytes[0] | bytes[1]) < 128 {
+            if let Some(&entry) = self
+                .ascii_pair
+                .get(((bytes[0] as usize) << 7) | (bytes[1] as usize))
+            {
+                if entry < ASCII_PAIR_SPLIT {
+                    out.push(entry);
+                    return Ok(());
+                }
+                if entry == ASCII_PAIR_SPLIT {
+                    out.push(self.byte_direct[bytes[0] as usize]);
+                    out.push(self.byte_direct[bytes[1] as usize]);
+                    return Ok(());
+                }
+            }
+        }
+        match self.direct_vocab.get_or_hash(bytes) {
+            Ok(id) => {
+                out.push(id);
+                Ok(())
+            }
+            Err(hash) => self.encode_byte_level_fallback(bytes, hash, cache, out),
+        }
+    }
+
+    #[inline(always)]
+    fn encode_cached_miss<'a>(
+        &self,
+        bytes: &'a [u8],
+        hash: usize,
+        cache: &mut PieceCache<'a>,
+        out: &mut Vec<u32>,
+        encode: impl FnOnce(&mut Vec<u32>, &mut Vec<u32>) -> Result<()>,
+    ) -> Result<()> {
+        if bytes.len() <= INLINE_PIECE_MAX_BYTES && cache.allows_tl() {
+            if !cache.slots.is_empty() {
+                let index = hash & (cache.slots.len() - 1);
+                if let Some((_, ids)) = cache.slots[index].as_ref().filter(|(key, _)| *key == bytes)
+                {
+                    out.extend_from_within(ids.clone());
+                    return Ok(());
+                }
+            }
+            let start = out.len();
+            let handled = tl_get_or_encode(self.uid, hash, bytes, out, |dst| {
+                encode(&mut cache.syms, dst)
+            })?;
+            if handled {
+                return Ok(());
+            }
+            // Rare short piece that emitted > 6 IDs: remember in per-call overflow slots.
+            if cache.slots.is_empty() {
+                cache.slots = vec![None; cache.slot_count];
+            }
+            let index = hash & (cache.slots.len() - 1);
+            cache.slots[index] = Some((bytes, start..out.len()));
+            return Ok(());
+        }
+        if cache.slots.is_empty() {
+            cache.slots = vec![None; cache.slot_count];
+        }
+        let index = hash & (cache.slots.len() - 1);
+        let slot = &mut cache.slots[index];
+        if let Some((_, ids)) = slot.as_ref().filter(|(key, _)| *key == bytes) {
+            out.extend_from_within(ids.clone());
+        } else {
+            let start = out.len();
+            encode(&mut cache.syms, out)?;
+            *slot = Some((bytes, start..out.len()));
+        }
+        Ok(())
+    }
+
+    // Keep the cache-entry and merge machinery off the single-ID path.
+    #[inline(never)]
+    fn encode_byte_level_fallback<'a>(
+        &self,
+        bytes: &'a [u8],
+        hash: usize,
+        cache: &mut PieceCache<'a>,
+        out: &mut Vec<u32>,
+    ) -> Result<()> {
+        self.encode_cached_miss(bytes, hash, cache, out, |syms, dst| {
+            self.encode_byte_level_into(bytes, syms, dst)
+        })
+    }
+
+    #[inline(never)]
+    fn encode_sentencepiece_piece<'a>(
         &self,
         piece: &'a str,
         cache: &mut PieceCache<'a>,
@@ -2787,62 +2417,15 @@ impl Tokenizer {
         if bytes.is_empty() {
             return Ok(());
         }
-        if !self.sentencepiece {
-            if bytes.len() == 1 {
-                let direct = self.byte_direct[bytes[0] as usize];
-                if direct != NO_DIRECT {
-                    out.push(direct);
-                    return Ok(());
-                }
-            } else if let Some(id) = self.direct_vocab.get(bytes) {
-                out.push(id);
-                return Ok(());
-            }
-        }
-        if let Some(&(start, len)) = cache.map.get(piece) {
-            out.extend_from_slice(&cache.pool[start..start + len]);
-            return Ok(());
-        }
-        if cache.map.len() < MAX_PIECE_CACHE_ENTRIES {
-            let start = cache.pool.len();
-            self.encode_piece_into(piece, &mut cache.syms, &mut cache.pool)?;
-            let len = cache.pool.len() - start;
-            cache.map.insert(piece, (start, len));
-            out.extend_from_slice(&cache.pool[start..start + len]);
-            Ok(())
-        } else {
-            self.encode_piece_into(piece, &mut cache.syms, out)
-        }
+        let hash = avalanche_hash(bytes) as usize;
+        self.encode_cached_miss(bytes, hash, cache, out, |syms, dst| {
+            self.encode_sentencepiece_into(piece, syms, dst)
+        })
     }
 
-    /// Encode one pre-tokenizer piece through the byte-level (or SentencePiece)
-    /// map and precompiled integer-ID BPE merges.
-    #[inline]
-    fn encode_piece_into(
-        &self,
-        piece: &str,
-        syms: &mut Vec<u32>,
-        out: &mut Vec<u32>,
-    ) -> Result<()> {
-        syms.clear();
-        if self.sentencepiece {
-            // The normalizer's job: a space is the SentencePiece marker.
-            for c in piece.chars() {
-                let mapped = if c == ' ' { '\u{2581}' } else { c };
-                match self.char_sym.get(&mapped) {
-                    Some(&sym) => syms.push(sym),
-                    None => syms.push(RAW_CHAR_BIT | (mapped as u32)),
-                }
-            }
-        } else {
-            // Byte-level encode: each UTF-8 byte maps to its interned vocab
-            // character without heap allocation.
-            for &b in piece.as_bytes() {
-                syms.push(self.byte_sym[b as usize]);
-            }
-        }
-        merge_by_rank(syms, &self.pair_merges);
-        for &sym in syms.iter() {
+    #[inline(always)]
+    fn emit_merged_syms(&self, syms: &[u32], out: &mut Vec<u32>) -> Result<()> {
+        for &sym in syms {
             if sym & RAW_CHAR_BIT != 0 {
                 let c = char::from_u32(sym & !RAW_CHAR_BIT).unwrap_or('\u{fffd}');
                 if self.byte_fallback {
@@ -2878,6 +2461,51 @@ impl Tokenizer {
             }
         }
         Ok(())
+    }
+
+    /// Encode one byte-level BPE piece through precompiled integer-ID merges.
+    #[inline]
+    fn encode_byte_level_into(
+        &self,
+        bytes: &[u8],
+        syms: &mut Vec<u32>,
+        out: &mut Vec<u32>,
+    ) -> Result<()> {
+        let len = bytes.len();
+        if len <= 32 {
+            let mut stack = [0u32; 32];
+            for (dst, &b) in stack[..len].iter_mut().zip(bytes) {
+                *dst = self.byte_sym[b as usize];
+            }
+            let out_len = self.pair_merges.merge_slice_small(&mut stack, len);
+            return self.emit_merged_syms(&stack[..out_len], out);
+        }
+        syms.clear();
+        for &b in bytes {
+            syms.push(self.byte_sym[b as usize]);
+        }
+        merge_by_rank(syms, &self.pair_merges);
+        self.emit_merged_syms(syms, out)
+    }
+
+    /// Encode one SentencePiece pre-tokenizer piece through char-symbol BPE.
+    fn encode_sentencepiece_into(
+        &self,
+        piece: &str,
+        syms: &mut Vec<u32>,
+        out: &mut Vec<u32>,
+    ) -> Result<()> {
+        syms.clear();
+        // The normalizer's job: a space is the SentencePiece marker.
+        for c in piece.chars() {
+            let mapped = if c == ' ' { '\u{2581}' } else { c };
+            match self.char_sym.get(&mapped) {
+                Some(&sym) => syms.push(sym),
+                None => syms.push(RAW_CHAR_BIT | (mapped as u32)),
+            }
+        }
+        merge_by_rank(syms, &self.pair_merges);
+        self.emit_merged_syms(syms, out)
     }
 
     /// Encode a rendered prompt with explicit special-token byte ranges.
@@ -2993,15 +2621,16 @@ impl Tokenizer {
     /// 98%+ of their plain segments sequential. When fewer segments exist than
     /// twice the thread count, any single large segment still parallelizes over
     /// its own pieces.
-    fn encode_prompt_slice(
+    fn encode_prompt_slice<'a>(
         &self,
-        text: &str,
+        text: &'a str,
         special_ranges: &[std::ops::Range<usize>],
         start: usize,
         declared: &[DeclaredControl],
         piece_edges_from: usize,
     ) -> Result<PromptSuffix> {
-        self.check_special_ranges(text, special_ranges)?;
+        let (plain_bytes, plain_count) =
+            self.check_special_ranges_and_count(text, special_ranges, start)?;
         if !declared.is_empty() {
             self.check_declared_controls(special_ranges, declared)?;
         }
@@ -3028,30 +2657,190 @@ impl Tokenizer {
         } else {
             None
         };
-        let mut items: Vec<PromptItem<'_>> =
-            Vec::with_capacity(special_ranges.len().saturating_mul(2) + 1);
+
+        let threads = segment_threads(plain_bytes);
+        let want_groups =
+            threads > 1 && (self.fast_pretok.is_enabled() || plain_count >= threads * 2);
+        let split_pretok = if self.fast_pretok.is_enabled() {
+            self.fast_pretok
+        } else {
+            FastPretok::None
+        };
+
+        // Single-pass `items`/`groups` construction with a 2-slot MRU cache for
+        // repeated control spellings (e.g. `<｜User｜>` / `<｜Assistant｜>`),
+        // eliminating both the double `Vec<PromptItem>` copy and thousands of
+        // redundant `added_by_content` hash lookups on long multi-turn prompts.
+        let mut flat: Vec<PromptItem<'_>> =
+            Vec::with_capacity(special_ranges.len().saturating_mul(2) + threads + 1);
+        let mut groups: Vec<Range<usize>> = if want_groups {
+            Vec::with_capacity(threads)
+        } else {
+            Vec::new()
+        };
+        let mut rem_bytes = plain_bytes;
+        let mut rem_groups = if want_groups { threads } else { 1 };
+        let mut group_start = 0usize;
+        let mut acc = 0usize;
+        let mut max_group = 0usize;
+        let mut budget = next_group_budget(rem_bytes, rem_groups);
+
+        let close_group = |flat_len: usize,
+                           group_start: &mut usize,
+                           acc: &mut usize,
+                           rem_bytes: &mut usize,
+                           rem_groups: &mut usize,
+                           max_group: &mut usize,
+                           budget: &mut usize,
+                           groups: &mut Vec<Range<usize>>| {
+            groups.push(*group_start..flat_len);
+            *max_group = (*max_group).max(*acc);
+            *rem_bytes = rem_bytes.saturating_sub(*acc);
+            *rem_groups -= 1;
+            *group_start = flat_len;
+            *acc = 0;
+            *budget = next_group_budget(*rem_bytes, *rem_groups);
+        };
+
+        let push_plain = |mut base: usize,
+                          mut seg: &'a str,
+                          edge_end: bool,
+                          record_pieces: bool,
+                          flat: &mut Vec<PromptItem<'a>>,
+                          groups: &mut Vec<Range<usize>>,
+                          group_start: &mut usize,
+                          acc: &mut usize,
+                          rem_bytes: &mut usize,
+                          rem_groups: &mut usize,
+                          max_group: &mut usize,
+                          budget: &mut usize| {
+            if seg.is_empty() {
+                return;
+            }
+            let mut edge_start = true;
+            if want_groups {
+                while *rem_groups > 1 && *acc + seg.len() > *budget {
+                    let need = budget.saturating_sub(*acc);
+                    if need == 0 {
+                        if flat.len() > *group_start {
+                            close_group(
+                                flat.len(),
+                                group_start,
+                                acc,
+                                rem_bytes,
+                                rem_groups,
+                                max_group,
+                                budget,
+                                groups,
+                            );
+                            continue;
+                        }
+                        break;
+                    }
+                    if let Some(cut) = split_pretok.safe_cut_near(seg, need) {
+                        flat.push(PromptItem::Plain {
+                            base,
+                            text: &seg[..cut],
+                            edge_start,
+                            edge_end: false,
+                            record_pieces,
+                        });
+                        *acc += cut;
+                        base += cut;
+                        seg = &seg[cut..];
+                        edge_start = false;
+                        close_group(
+                            flat.len(),
+                            group_start,
+                            acc,
+                            rem_bytes,
+                            rem_groups,
+                            max_group,
+                            budget,
+                            groups,
+                        );
+                    } else if *acc > 0 && flat.len() > *group_start {
+                        close_group(
+                            flat.len(),
+                            group_start,
+                            acc,
+                            rem_bytes,
+                            rem_groups,
+                            max_group,
+                            budget,
+                            groups,
+                        );
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if !seg.is_empty() {
+                let len = seg.len();
+                flat.push(PromptItem::Plain {
+                    base,
+                    text: seg,
+                    edge_start,
+                    edge_end,
+                    record_pieces,
+                });
+                *acc += len;
+                if want_groups && *rem_groups > 1 && *acc >= *budget {
+                    close_group(
+                        flat.len(),
+                        group_start,
+                        acc,
+                        rem_bytes,
+                        rem_groups,
+                        max_group,
+                        budget,
+                        groups,
+                    );
+                }
+            }
+        };
+
         let mut cursor = start;
-        let mut plain_bytes = 0usize;
-        let mut plain_count = 0usize;
+        let mut mru0: (&str, u32) = ("", 0);
+        let mut mru1: (&str, u32) = ("", 0);
         for range in special_ranges {
             if range.end <= start {
                 continue;
             }
             let seg = &text[cursor..range.start];
             if !seg.is_empty() {
-                plain_bytes += seg.len();
-                plain_count += 1;
-                items.push(PromptItem::Plain {
-                    base: cursor,
-                    text: seg,
-                    edge_start: true,
-                    edge_end: true,
-                    record_pieces: cursor + seg.len() > piece_edges_from,
-                });
+                push_plain(
+                    cursor,
+                    seg,
+                    true,
+                    cursor + seg.len() > piece_edges_from,
+                    &mut flat,
+                    &mut groups,
+                    &mut group_start,
+                    &mut acc,
+                    &mut rem_bytes,
+                    &mut rem_groups,
+                    &mut max_group,
+                    &mut budget,
+                );
             }
-            let id =
-                self.control_id_with_map(&text[range.clone()], range, declared_map.as_ref())?;
-            items.push(PromptItem::Control {
+            let spelling = &text[range.clone()];
+            let id = if declared_map.is_none() {
+                if !mru0.0.is_empty() && mru0.0 == spelling {
+                    mru0.1
+                } else if !mru1.0.is_empty() && mru1.0 == spelling {
+                    std::mem::swap(&mut mru0, &mut mru1);
+                    mru0.1
+                } else {
+                    let resolved = self.added_id(spelling)?;
+                    mru1 = mru0;
+                    mru0 = (spelling, resolved);
+                    resolved
+                }
+            } else {
+                self.control_id_with_map(spelling, range, declared_map.as_ref())?
+            };
+            flat.push(PromptItem::Control {
                 start: range.start,
                 end: range.end,
                 id,
@@ -3060,97 +2849,38 @@ impl Tokenizer {
         }
         let tail = &text[cursor..];
         if !tail.is_empty() {
-            plain_bytes += tail.len();
-            plain_count += 1;
-            items.push(PromptItem::Plain {
-                base: cursor,
-                text: tail,
-                edge_start: true,
-                edge_end: true,
-                record_pieces: cursor + tail.len() > piece_edges_from,
-            });
+            push_plain(
+                cursor,
+                tail,
+                true,
+                cursor + tail.len() > piece_edges_from,
+                &mut flat,
+                &mut groups,
+                &mut group_start,
+                &mut acc,
+                &mut rem_bytes,
+                &mut rem_groups,
+                &mut max_group,
+                &mut budget,
+            );
+        }
+        if want_groups && group_start < flat.len() {
+            groups.push(group_start..flat.len());
+            max_group = max_group.max(acc);
         }
 
-        let threads = segment_threads(plain_bytes);
-        if threads > 1 {
-            if self.fast_pretok.is_enabled() {
-                let target = plain_bytes.div_ceil(threads).max(4096);
-                let needs_split = items.iter().any(|item| match item {
-                    PromptItem::Plain { text, .. } => text.len() > target,
-                    PromptItem::Control { .. } => false,
-                });
-                if needs_split {
-                    let mut balanced = Vec::with_capacity(items.len() + threads * 2);
-                    plain_count = 0;
-                    for item in items {
-                        match item {
-                            PromptItem::Plain {
-                                base,
-                                text: seg,
-                                edge_start,
-                                edge_end,
-                                record_pieces,
-                            } if seg.len() > target => {
-                                let parts = seg.len().div_ceil(target).max(2);
-                                let cuts = self.fast_pretok.safe_chunk_cuts(seg, parts);
-                                let last_w = cuts.len().saturating_sub(2);
-                                for (wi, w) in cuts.windows(2).enumerate() {
-                                    plain_count += 1;
-                                    balanced.push(PromptItem::Plain {
-                                        base: base + w[0],
-                                        text: &seg[w[0]..w[1]],
-                                        edge_start: edge_start && wi == 0,
-                                        edge_end: edge_end && wi == last_w,
-                                        record_pieces,
-                                    });
-                                }
-                            }
-                            PromptItem::Plain { .. } => {
-                                plain_count += 1;
-                                balanced.push(item);
-                            }
-                            PromptItem::Control { .. } => balanced.push(item),
-                        }
-                    }
-                    items = balanced;
-                }
-                let max_plain = items
-                    .iter()
-                    .map(|item| match item {
-                        PromptItem::Plain { text, .. } => text.len(),
-                        PromptItem::Control { .. } => 0,
-                    })
-                    .max()
-                    .unwrap_or(0);
-                // Only take outer item parallelism when plain bytes are
-                // actually distributed across >=2 items; if an oversized
-                // non-ASCII segment had no ASCII safe cuts (e.g. long CJK),
-                // fall through so `encode_segment_edges_cached` retains inner
-                // piece-level parallelism on that segment.
-                if plain_count >= 2 && max_plain <= plain_bytes * 3 / 4 {
-                    return self.encode_prompt_items_parallel(
-                        &items,
-                        start,
-                        text.len(),
-                        plain_bytes,
-                        threads,
-                    );
-                }
-            } else if plain_count >= threads * 2 {
-                return self.encode_prompt_items_parallel(
-                    &items,
-                    start,
-                    text.len(),
-                    plain_bytes,
-                    threads,
-                );
-            }
+        if want_groups
+            && groups.len() >= 2
+            && (!self.fast_pretok.is_enabled() || max_group <= plain_bytes * 3 / 4)
+        {
+            return self.encode_prompt_items_parallel(&flat, &groups, start, text.len());
         }
+        let items = flat;
 
         let mut buf = PromptBuffer {
             ids: Vec::with_capacity(plain_bytes / 3 + special_ranges.len()),
             edges: Vec::with_capacity(if piece_edges_from < text.len() {
-                (text.len() - piece_edges_from) / 4 + special_ranges.len().saturating_mul(2) + 2
+                (text.len() - piece_edges_from) / 3 + special_ranges.len().saturating_mul(2) + 2
             } else {
                 special_ranges.len().saturating_mul(2) + 2
             }),
@@ -3197,43 +2927,44 @@ impl Tokenizer {
 
     fn encode_prompt_items_parallel(
         &self,
-        items: &[PromptItem<'_>],
+        flat: &[PromptItem<'_>],
+        groups: &[Range<usize>],
         start: usize,
         text_len: usize,
-        plain_bytes: usize,
-        threads: usize,
     ) -> Result<PromptSuffix> {
-        let target = plain_bytes.div_ceil(threads).max(1);
-        let mut groups: Vec<&[PromptItem<'_>]> = Vec::with_capacity(threads);
-        let mut group_start = 0usize;
-        let mut acc = 0usize;
-        for (idx, item) in items.iter().enumerate() {
-            if let PromptItem::Plain { text, .. } = item {
-                acc += text.len();
+        let mut out = Vec::new();
+        let mut edges = vec![(start, 0)];
+        worker_pool::try_run_slot_prompt(groups.len(), &mut out, &mut edges, |gi, ids, ed| {
+            let group = &flat[groups[gi].clone()];
+            let mut group_bytes = 0usize;
+            let mut edge_bytes = 0usize;
+            for item in group {
+                if let PromptItem::Plain {
+                    text,
+                    record_pieces,
+                    ..
+                } = item
+                {
+                    group_bytes += text.len();
+                    if *record_pieces {
+                        edge_bytes += text.len();
+                    }
+                }
             }
-            if acc >= target && groups.len() + 1 < threads && idx + 1 < items.len() {
-                groups.push(&items[group_start..=idx]);
-                group_start = idx + 1;
-                acc = 0;
-            }
-        }
-        if group_start < items.len() {
-            groups.push(&items[group_start..]);
-        }
-
-        let encode_group = |group: &[PromptItem<'_>]| -> Result<PromptBuffer> {
-            let group_bytes: usize = group
-                .iter()
-                .map(|item| match item {
-                    PromptItem::Plain { text, .. } => text.len(),
-                    PromptItem::Control { .. } => 0,
-                })
-                .sum();
             let mut buf = PromptBuffer {
-                ids: Vec::with_capacity(group_bytes / 3 + group.len()),
-                edges: Vec::with_capacity(group.len().saturating_mul(2) + 2),
+                ids: std::mem::take(ids),
+                edges: std::mem::take(ed),
             };
+            let want_ids = group_bytes / 3 + group.len();
+            if buf.ids.capacity() < want_ids {
+                buf.ids.reserve(want_ids);
+            }
+            let want_edges = edge_bytes / 3 + group.len().saturating_mul(2) + 2;
+            if buf.edges.capacity() < want_edges {
+                buf.edges.reserve(want_edges);
+            }
             let mut cache = PieceCache::with_capacity(group_bytes / 8);
+            let mut res = Ok(());
             for item in group {
                 match *item {
                     PromptItem::Plain {
@@ -3243,7 +2974,7 @@ impl Tokenizer {
                         edge_end,
                         record_pieces,
                     } => {
-                        self.encode_segment_edges_cached(
+                        if let Err(err) = self.encode_segment_edges_cached(
                             seg,
                             base,
                             edge_start,
@@ -3252,7 +2983,10 @@ impl Tokenizer {
                             false,
                             &mut cache,
                             &mut buf,
-                        )?;
+                        ) {
+                            res = Err(err);
+                            break;
+                        }
                     }
                     PromptItem::Control {
                         start: rstart,
@@ -3265,38 +2999,10 @@ impl Tokenizer {
                     }
                 }
             }
-            Ok(buf)
-        };
-
-        let parts = std::thread::scope(|scope| {
-            let handles: Vec<_> = groups[1..]
-                .iter()
-                .map(|group| scope.spawn(move || encode_group(group)))
-                .collect();
-            let mut out = Vec::with_capacity(groups.len());
-            out.push(encode_group(groups[0])?);
-            for handle in handles {
-                out.push(
-                    handle
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
-                );
-            }
-            Ok::<_, Error>(out)
+            *ids = buf.ids;
+            *ed = buf.edges;
+            res
         })?;
-
-        let total_ids: usize = parts.iter().map(|part| part.ids.len()).sum();
-        let total_edges: usize = parts.iter().map(|part| part.edges.len()).sum();
-        let mut out = Vec::with_capacity(total_ids);
-        let mut edges = Vec::with_capacity(total_edges + 2);
-        edges.push((start, 0));
-        for part in parts {
-            let base_tok = out.len();
-            out.extend_from_slice(&part.ids);
-            for (byte, tok) in part.edges {
-                push_edge(&mut edges, byte, base_tok + tok);
-            }
-        }
         push_edge(&mut edges, text_len, out.len());
         Ok(PromptSuffix { ids: out, edges })
     }
@@ -3354,7 +3060,7 @@ impl Tokenizer {
     /// bytes before it, up to `limit`.
     ///
     /// The set is `0`, every special-token range start and end, and every
-    /// pre-tokenizer piece boundary at or below `limit` plus `text.len()`
+    /// pre-tokenizer piece boundary at or below `limit` (plus `text.len()`
     /// when `limit` reaches it). It is computed without encoding any piece, so
     /// an admission cache can resolve a candidate cut before deciding to
     /// encode a suffix. Offsets are ascending and duplicate-free.
@@ -3369,7 +3075,7 @@ impl Tokenizer {
 
     /// [`Self::prompt_cut_offsets`] for the region at or after `from`.
     ///
-    /// `from` must itself be a cut `0`, `text.len()`, a special-range
+    /// `from` must itself be a cut (`0`, `text.len()`, a special-range
     /// start/end, or a piece boundary). Every returned offset is still a cut
     /// of the whole text; offsets before `from` are omitted. A caller that has
     /// already proved a structural prefix uses this to scan only the bytes
@@ -3505,8 +3211,19 @@ impl Tokenizer {
         }
         let mut ids = Vec::with_capacity(best_count);
         let mut cache = PieceCache::with_capacity(best_count);
-        for piece in &pieces[..best_count] {
-            self.encode_piece_cached(&segment[piece.clone()], &mut cache, &mut ids)?;
+        if !self.sentencepiece {
+            let seg_bytes = segment.as_bytes();
+            for piece in &pieces[..best_count] {
+                self.encode_byte_level_piece(
+                    &seg_bytes[piece.start..piece.end],
+                    &mut cache,
+                    &mut ids,
+                )?;
+            }
+        } else {
+            for piece in &pieces[..best_count] {
+                self.encode_sentencepiece_piece(&segment[piece.clone()], &mut cache, &mut ids)?;
+            }
         }
         Ok(Some((base + best_end, ids.len())))
     }
@@ -3570,6 +3287,92 @@ impl Tokenizer {
         self.encode_prompt_slice(text, special_ranges, start, &[], start)
     }
 
+    /// Like [`Self::encode_prompt_from`], but record interior piece edges only
+    /// in plain segments overlapping `piece_edges_from..`. The suffix start
+    /// and all structural edges in the suffix are still returned.
+    pub fn encode_prompt_from_with_tail_edges(
+        &self,
+        text: &str,
+        special_ranges: &[std::ops::Range<usize>],
+        start: usize,
+        piece_edges_from: usize,
+    ) -> Result<PromptSuffix> {
+        self.encode_prompt_slice(
+            text,
+            special_ranges,
+            start,
+            &[],
+            piece_edges_from.max(start),
+        )
+    }
+
+    /// Like [`Self::encode_prompt_from_with_tail_edges`], on a suffix chunk
+    /// covering logical bytes `chunk_base..chunk_base + chunk.len()` where
+    /// `chunk_base` is `0` or the end of a preceding special range. Returned
+    /// edge byte offsets are rebased into absolute prompt coordinates.
+    pub fn encode_prompt_chunk_from_with_tail_edges(
+        &self,
+        chunk: &str,
+        chunk_base: usize,
+        abs_special_ranges: &[std::ops::Range<usize>],
+        start: usize,
+        piece_edges_from: usize,
+    ) -> Result<PromptSuffix> {
+        if chunk_base == 0 {
+            return self.encode_prompt_from_with_tail_edges(
+                chunk,
+                abs_special_ranges,
+                start,
+                piece_edges_from,
+            );
+        }
+        let chunk_end = chunk_base.saturating_add(chunk.len());
+        if start < chunk_base || start > chunk_end {
+            return Err(Error::Container(format!(
+                "the prompt start byte {start} lies outside chunk {chunk_base}..{chunk_end}"
+            )));
+        }
+        let mut stack: [std::ops::Range<usize>; 32] = std::array::from_fn(|_| 0..0);
+        let mut stack_len = 0usize;
+        let mut heap: Vec<std::ops::Range<usize>> = Vec::new();
+        for r in abs_special_ranges {
+            if r.end <= chunk_base {
+                continue;
+            }
+            if r.start < chunk_base || r.end > chunk_end {
+                return Err(Error::Container(
+                    "special-token ranges must be ascending, disjoint and inside the prompt".into(),
+                ));
+            }
+            let rel = (r.start - chunk_base)..(r.end - chunk_base);
+            if heap.is_empty() && stack_len < stack.len() {
+                stack[stack_len] = rel;
+                stack_len += 1;
+            } else {
+                if heap.is_empty() {
+                    heap.reserve(abs_special_ranges.len());
+                    heap.extend_from_slice(&stack[..stack_len]);
+                }
+                heap.push(rel);
+            }
+        }
+        let rel = if heap.is_empty() {
+            &stack[..stack_len]
+        } else {
+            &heap
+        };
+        let mut out = self.encode_prompt_from_with_tail_edges(
+            chunk,
+            rel,
+            start - chunk_base,
+            piece_edges_from.saturating_sub(chunk_base),
+        )?;
+        for (byte, _) in &mut out.edges {
+            *byte += chunk_base;
+        }
+        Ok(out)
+    }
+
     /// The range rules shared by every prompt encoder: ascending, disjoint,
     /// inside the text, and on character boundaries. A malformed range table is
     /// refused before any segment is encoded, so a suffix encode reports the
@@ -3579,9 +3382,22 @@ impl Tokenizer {
         text: &str,
         special_ranges: &[std::ops::Range<usize>],
     ) -> Result<()> {
-        let mut start = 0;
+        let _ = self.check_special_ranges_and_count(text, special_ranges, 0)?;
+        Ok(())
+    }
+
+    fn check_special_ranges_and_count(
+        &self,
+        text: &str,
+        special_ranges: &[std::ops::Range<usize>],
+        slice_start: usize,
+    ) -> Result<(usize, usize)> {
+        let mut prev = 0usize;
+        let mut cursor = slice_start;
+        let mut plain_bytes = 0usize;
+        let mut plain_count = 0usize;
         for range in special_ranges {
-            if range.start < start || range.end < range.start || range.end > text.len() {
+            if range.start < prev || range.end < range.start || range.end > text.len() {
                 return Err(Error::Container(
                     "special-token ranges must be ascending, disjoint and inside the prompt".into(),
                 ));
@@ -3591,9 +3407,20 @@ impl Tokenizer {
                     "special-token range boundaries must lie on character boundaries".into(),
                 ));
             }
-            start = range.end;
+            if range.end > slice_start {
+                if range.start > cursor {
+                    plain_bytes += range.start - cursor;
+                    plain_count += 1;
+                }
+                cursor = range.end;
+            }
+            prev = range.end;
         }
-        Ok(())
+        if cursor < text.len() {
+            plain_bytes += text.len() - cursor;
+            plain_count += 1;
+        }
+        Ok((plain_bytes, plain_count))
     }
 
     /// The added-vocabulary id whose spelling is exactly `spelling`. The
@@ -3616,34 +3443,11 @@ impl Tokenizer {
     /// the other case: a package's end-of-turn id (`<|im_end|>`, `<end_of_turn>`) is a
     /// control token, and rendering it puts it in the answer.
     pub fn decode_visible(&self, ids: &[u32]) -> Result<String> {
-        let mut bytes = Vec::with_capacity(ids.len().saturating_mul(4));
-        for &id in ids {
-            if self.is_special(id) {
-                continue;
-            }
-            let slice = self
-                .token_bytes_slice(id)
-                .ok_or_else(|| Error::Container(format!("no token for id {id}")))?;
-            bytes.extend_from_slice(slice);
-        }
-        Ok(match String::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-        })
+        self.decoded.decode_ids(ids, true)
     }
 
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
-        let mut bytes = Vec::with_capacity(ids.len().saturating_mul(4));
-        for &id in ids {
-            let slice = self
-                .token_bytes_slice(id)
-                .ok_or_else(|| Error::Container(format!("no token for id {id}")))?;
-            bytes.extend_from_slice(slice);
-        }
-        Ok(match String::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-        })
+        self.decoded.decode_ids(ids, false)
     }
 }
 
@@ -3676,6 +3480,9 @@ fn byte_tables() -> (Vec<char>, [u16; 324]) {
 
 #[cfg(test)]
 mod tests {
+    mod from_json_parity;
+    mod prompt_pieces;
+
     /// Model output must not carry control tokens. `decode` prints them on purpose
     /// (a prompt is built from them); `decode_visible` is what a client sees.
     #[test]
@@ -3814,56 +3621,6 @@ mod tests {
         }
     }
 
-    /// A large segment is encoded on scoped threads one pre-tokenizer piece at
-    /// a time. The ids and the token index at every piece boundary must be the
-    /// sequential encode's, including across a special-token range.
-    #[test]
-    fn parallel_pieces_match_the_sequential_encode() {
-        let t = tiny();
-        let mut text = "abc hi ".repeat(5_000);
-        let special = text.len()..text.len() + "<|im_start|>".len();
-        text.push_str("<|im_start|>");
-        text.push_str(&"abc hi ".repeat(1_000));
-        let ranges = [special];
-
-        let sequential = with_tokenizer_threads(1, || t.encode_prompt_with_edges(&text, &ranges))
-            .expect("sequential prompt");
-        let parallel = with_tokenizer_threads(4, || t.encode_prompt_with_edges(&text, &ranges))
-            .expect("parallel prompt");
-        assert_eq!(parallel.ids, sequential.ids, "ids differ");
-        assert_eq!(parallel.edges, sequential.edges, "edges differ");
-        assert!(sequential.edges.len() > 10_000, "the text has many pieces");
-
-        // `encode` (no ranges) takes the other parallel seam.
-        let sequential = with_tokenizer_threads(1, || t.encode(&text)).expect("sequential");
-        let parallel = with_tokenizer_threads(4, || t.encode(&text)).expect("parallel");
-        assert_eq!(parallel, sequential);
-    }
-
-    /// The replay boundary is reported on the same pass as the ids, at a
-    /// control-token edge, and an offset that would split a token is an error:
-    /// a caller advertising a prompt prefix must never key a partial token.
-    #[test]
-    fn encode_prompt_split_reports_the_token_index_at_a_control_edge() {
-        let t = tiny();
-        let text = "abc<|im_start|>hi";
-        let control = 3..15;
-        let ranges = [control];
-        let (ids, at) = t
-            .encode_prompt_split(text, &ranges, 3)
-            .expect("the control edge reports");
-        assert_eq!(at, 1, "\"abc\" is one token");
-        assert_eq!(ids, t.encode_prompt(text, &ranges).unwrap());
-        let (ids, past) = t
-            .encode_prompt_split(text, &ranges, text.len())
-            .expect("the prompt end reports");
-        assert_eq!(past, ids.len());
-        assert!(
-            t.encode_prompt_split(text, &ranges, 4).is_err(),
-            "a boundary inside the control token is not a structure edge"
-        );
-    }
-
     /// A package's signed control-token id is authoritative: the range may
     /// spell a string this tokenizer carries at another id (the live
     /// checkpoint's image marker), and the declared id still encodes. A
@@ -3988,6 +3745,8 @@ mod tests {
         // `G G` matches only the two G runs; the space between them is a gap
         // and must still be encoded.
         assert_eq!(tok.encode("G G").unwrap(), vec![0, 1, 0]);
+        let full = tok.encode_prompt_with_edges("G G", &[]).unwrap();
+        assert_eq!(full.edges, [(0, 0), (1, 1), (2, 2), (3, 3)]);
     }
 
     /// A tokenizer with a digit split, then the published word pattern's
@@ -4009,6 +3768,9 @@ mod tests {
         Tokenizer::from_json(json.as_bytes()).expect("tokenizer")
     }
 
+    /// `\s+(?!\S)` backtracks one space off a run that a word follows, so the
+    /// word takes its leading space. Matching `\s+` alone encoded `"  ab"` as
+    /// `[ĠĠ, ab]` (#998 c47852).
     #[test]
     fn a_space_run_before_a_word_leaves_its_last_space_to_the_word() {
         let t = lookahead_tokenizer();
@@ -4439,6 +4201,19 @@ mod tests {
     }
 
     #[test]
+    fn merge_pairs_with_a_common_right_operand_spread_across_buckets() {
+        // Hash tables select the initial bucket with low bits. Rules
+        // ending in the same symbol must not all start the same probe.
+        let mut buckets = [false; 256];
+        for left in 0..64u64 {
+            let mut hasher = PairHasher::default();
+            hasher.write_u64((left << 32) | u64::from(b's'));
+            buckets[(hasher.finish() & 255) as usize] = true;
+        }
+        assert!(buckets.into_iter().filter(|&used| used).count() >= 32);
+    }
+
+    #[test]
     fn merge_by_rank_heap_matches_linear_oracle_across_lengths_and_ties() {
         fn linear_oracle(syms: &mut Vec<u32>, pair_merges: &PairHashMap<u64, (u32, u32)>) {
             while syms.len() > 1 {
@@ -4484,25 +4259,30 @@ mod tests {
         for &(l, r, rank, merged) in rules {
             pair_merges.insert((u64::from(l) << 32) | u64::from(r), (rank, merged));
         }
+        // Unreachable high operands activate the dense low-symbol index
+        // without altering the oracle's reachable ranks or leftmost ties.
+        for extra in 0..4096u64 {
+            pair_merges.insert(((extra + 1000) << 32) | 999, (100, 1000));
+        }
+        let compiled = MergeRules::new(pair_merges.clone());
 
         // Sweep lengths spanning below and well above the heap cutoff (32),
         // including all-same runs (maximal leftmost ties) and mixed pseudo-random runs.
         for len in [0usize, 1, 2, 15, 32, 33, 48, 64, 129, 256] {
             let mut all_zeros = vec![0u32; len];
             let mut expected = all_zeros.clone();
-            merge_by_rank(&mut all_zeros, &pair_merges);
+            merge_by_rank(&mut all_zeros, &compiled);
             linear_oracle(&mut expected, &pair_merges);
             assert_eq!(all_zeros, expected, "all-zeros len={len}");
             if len > 1 {
                 let mut direct_heap = vec![0u32; len];
-                merge_by_rank_heap(&mut direct_heap, &pair_merges);
+                merge_by_rank_heap(&mut direct_heap, &compiled);
                 assert_eq!(direct_heap, expected, "direct heap all-zeros len={len}");
             }
         }
 
         let mut rng = 0x1234_5678_9abc_def0u64;
-        for case in 0..80usize {
-            let len = 33 + (case * 3) % 160;
+        for len in (3..=32).chain((0..80).map(|case| 33 + (case * 3) % 160)) {
             let mut input = Vec::with_capacity(len);
             for _ in 0..len {
                 rng = rng
@@ -4513,9 +4293,9 @@ mod tests {
             }
             let mut got = input.clone();
             let mut want = input;
-            merge_by_rank(&mut got, &pair_merges);
+            merge_by_rank(&mut got, &compiled);
             linear_oracle(&mut want, &pair_merges);
-            assert_eq!(got, want, "random case={case} len={len}");
+            assert_eq!(got, want, "random len={len}");
         }
     }
 
@@ -4969,6 +4749,177 @@ mod tests {
             .unwrap();
             assert_eq!(fast_slice.ids, ref_slice.ids, "{label} suffix ids");
             assert_eq!(fast_slice.edges, ref_slice.edges, "{label} suffix edges");
+        }
+    }
+
+    #[test]
+    fn safe_non_num_non_cjk_matches_neither_number_nor_cjk_across_all_unicode_scalars() {
+        let re_num = Regex::new(r"\p{N}").unwrap();
+        let re_cjk = Regex::new(DEEPSEEK_V41_SPLIT_1).unwrap();
+        let mut buf = [0u8; 4];
+        for c in '\0'..=char::MAX {
+            if is_safe_non_num_non_cjk(c) {
+                let s = c.encode_utf8(&mut buf);
+                assert!(
+                    !re_num.is_match(s),
+                    "U+{:04X} ({c:?}) matched \\p{{N}} despite is_safe_non_num_non_cjk",
+                    c as u32
+                );
+                assert!(
+                    !re_cjk.is_match(s),
+                    "U+{:04X} ({c:?}) matched CJK/Kana split despite is_safe_non_num_non_cjk",
+                    c as u32
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decoded_table_inline_and_arena_match_across_lengths_flags_and_lossy_utf8() {
+        let json = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 10, "content": "<|sp|>", "special": true},
+                {"id": 11, "content": "</think>", "special": false},
+                {"id": 12, "content": "", "special": false},
+                {"id": 13, "content": "<|very_long_special_marker_1234|>", "special": true}
+            ],
+            "pre_tokenizer": null,
+            "decoder": {"type": "ByteLevel"},
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "a": 0,
+                    "ab": 1,
+                    "abcdefg": 2,
+                    "abcdefgh": 3,
+                    "abcdefghijklmnop": 4,
+                    "À": 5,
+                    "Ã": 6
+                },
+                "merges": []
+            }
+        });
+        let tok = Tokenizer::from_json(json.to_string().as_bytes()).unwrap();
+        assert_eq!(tok.token_bytes_slice(0), Some(&b"a"[..]));
+        assert_eq!(tok.token_bytes_slice(2), Some(&b"abcdefg"[..]));
+        assert_eq!(tok.token_bytes_slice(3), Some(&b"abcdefgh"[..]));
+        assert_eq!(tok.token_bytes_slice(4), Some(&b"abcdefghijklmnop"[..]));
+        assert_eq!(tok.token_bytes_slice(7), None);
+        assert_eq!(tok.token_bytes_slice(12), Some(&b""[..]));
+        assert!(tok.is_special(10));
+        assert!(tok.is_added(10));
+        assert!(!tok.is_visible_added(10));
+        assert!(tok.is_visible_added(11));
+        assert!(tok.is_close_marker_token(11));
+        assert_eq!(tok.visible_plain_utf8(2), Some("abcdefg"));
+        assert_eq!(tok.visible_plain_utf8(3), Some("abcdefgh"));
+        assert_eq!(tok.visible_plain_utf8(10), None);
+        assert_eq!(tok.visible_plain_utf8(12), None);
+
+        let ids = [0, 10, 1, 2, 3, 13, 4, 11, 12];
+        assert_eq!(
+            tok.decode(&ids).unwrap(),
+            "a<|sp|>ababcdefgabcdefgh<|very_long_special_marker_1234|>abcdefghijklmnop</think>"
+        );
+        assert_eq!(
+            tok.decode_visible(&ids).unwrap(),
+            "aababcdefgabcdefghabcdefghijklmnop</think>"
+        );
+        assert!(tok.decode(&[0, 7]).is_err());
+        assert!(tok.decode_visible(&[0, 999]).is_err());
+        // Single invalid UTF-8 lead byte (0xC3 in GPT-2 byte-level = 'Ã') falls back lossily.
+        assert_eq!(tok.decode(&[6]).unwrap(), "\u{FFFD}");
+        assert_eq!(tok.decode_visible(&[6]).unwrap(), "\u{FFFD}");
+        assert_eq!(tok.visible_plain_utf8(6), None);
+    }
+
+    #[test]
+    fn balanced_parallel_encode_and_encode_prompt_match_sequential_with_added_tokens() {
+        let mut vocab = serde_json::Map::new();
+        let (byte_enc, _) = byte_tables();
+        for b in 0u8..=255 {
+            vocab.insert(byte_enc[b as usize].to_string(), serde_json::json!(b));
+        }
+        for (idx, added_cases) in [
+            vec![(300u32, "<|a|>", true)],
+            vec![(300u32, "<|a|>", true), (301u32, "｜DSML｜", false)],
+            vec![
+                (300u32, "<|a|>", true),
+                (301u32, "｜DSML｜", false),
+                (302u32, "[MASK]", true),
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let added_json: Vec<serde_json::Value> = added_cases
+                .iter()
+                .map(|&(id, content, special)| {
+                    serde_json::json!({"id": id, "content": content, "special": special})
+                })
+                .collect();
+            let doc = serde_json::json!({
+                "version": "1.0",
+                "added_tokens": added_json,
+                "pre_tokenizer": {
+                    "type": "Sequence",
+                    "pretokenizers": [
+                        {"type": "Split", "pattern": {"Regex": DEEPSEEK_V41_SPLIT_0}},
+                        {"type": "Split", "pattern": {"Regex": DEEPSEEK_V41_SPLIT_1}},
+                        {"type": "Split", "pattern": {"Regex": DEEPSEEK_V41_SPLIT_2_LITERAL}}
+                    ]
+                },
+                "model": {"type": "BPE", "vocab": vocab, "merges": []}
+            });
+            let tok = Tokenizer::from_json(doc.to_string().as_bytes()).unwrap();
+            if idx == 1 {
+                assert_eq!(tok.added_single_first_byte, None);
+                assert!(tok.added_two_first_bytes.is_some());
+            }
+            let mut prompt = String::with_capacity(96 * 1024);
+            let mut special_ranges = Vec::new();
+            for step in 0..200usize {
+                let marker = added_cases[step % added_cases.len()].1;
+                let s = prompt.len();
+                prompt.push_str(marker);
+                special_ranges.push(s..prompt.len());
+                prompt.push_str(
+                    " fn solve_step_42(x: u64) -> usize { // check — arrows → ellipsis … §10\n",
+                );
+                if step % 17 == 0 {
+                    prompt.push_str("    // 中文と日本語の混在テスト 1234567890\n");
+                }
+                for _ in 0..6 {
+                    prompt.push_str("    let acc = (x + 123) * 456; // foo_bar_baz\n");
+                }
+            }
+            assert!(prompt.len() > 64 * 1024);
+
+            let seq_ids = with_tokenizer_threads(1, || tok.encode(&prompt)).unwrap();
+            let par4_ids = with_tokenizer_threads(4, || tok.encode(&prompt)).unwrap();
+            let par8_ids = with_tokenizer_threads(8, || tok.encode(&prompt)).unwrap();
+            assert_eq!(par4_ids, seq_ids, "case {idx} encode 4t");
+            assert_eq!(par8_ids, seq_ids, "case {idx} encode 8t");
+
+            let tail_from = prompt.len() - 4096;
+            let seq_ep = with_tokenizer_threads(1, || {
+                tok.encode_prompt_with_tail_edges(&prompt, &special_ranges, tail_from)
+            })
+            .unwrap();
+            let par8_ep = with_tokenizer_threads(8, || {
+                tok.encode_prompt_with_tail_edges(&prompt, &special_ranges, tail_from)
+            })
+            .unwrap();
+            assert_eq!(par8_ep.ids, seq_ep.ids, "case {idx} encode_prompt ids 8t");
+            assert_eq!(
+                par8_ep.edges, seq_ep.edges,
+                "case {idx} encode_prompt edges 8t"
+            );
+            assert_eq!(par8_ep.ids, seq_ids, "case {idx} prompt vs raw encode");
+
+            // Decode round-trip parity.
+            assert_eq!(tok.decode(&seq_ids).unwrap(), prompt);
         }
     }
 }

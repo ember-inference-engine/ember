@@ -3,16 +3,30 @@
 
     const QWEN38: &str = "<|im_start|>system\n# Tools\n<function=example_function_name>";
     const GLM53: &str = "[gMASK]<sop><|assistant|><arg_key>";
+    /// The real canonical templates, copied verbatim from the checkpoints (and
+    /// for the annotated E2B file, from the producer/control asset). The tests
+    /// pin their bytes and digests; a shape-only fixture is intentionally not
+    /// part of the compatibility identity.
+    const GEMMA4_CANONICAL_E2B: &str =
+        include_str!("../../../../fixtures/chat-templates/gemma4-canonical-e2b.jinja");
+    const GEMMA4_CANONICAL_E2B_ANNOTATED: &str =
+        include_str!("../../../../fixtures/chat-templates/gemma4-canonical-e2b-annotated.jinja");
+    const GEMMA4_CANONICAL_12B_26B: &str =
+        include_str!("../../../../fixtures/chat-templates/gemma4-canonical-12b-26b.jinja");
+    /// Review 2093's exact legacy-Qwen template: it contains both Gemma 4 turn
+    /// tokens, but it is not a canonical Gemma template.
+    const REVIEW_MIXED_LEGACY_QWEN: &str = "{{ messages }}<|im_start|>assistant\n<|turn><turn|>";
 
-    /// The exact 303-byte document `packager dsv41-encoder` writes. It is the
+    /// The exact 303-byte document `flarepack dsv41-encoder` writes. It is the
     /// patched package's `deepseek_encoder` asset and the raw path's built-in
     /// description; the equivalence test compares both paths against this one
     /// tokenizer.
     const DSV41_OFFICIAL_ASSET: &str =
-        include_str!("../../../../fixtures/deepseek/encoder/deepseek_encoder.official.json");
+        include_str!("../../../../fixtures/deepseek-encoder/deepseek_encoder.official.json");
 
+    /// The real DeepSeek V4.1 recipe tokenizer, frozen by `tools/recipe-fixtures`.
     const DSV41_TOKENIZER_ZST: &[u8] =
-        include_bytes!("../../../../fixtures/deepseek/recipe/tokenizer.json.zst");
+        include_bytes!("../../../../fixtures/deepseek-recipe/tokenizer.json.zst");
 
     fn dsv41_tokenizer() -> ember_core::Tokenizer {
         let bytes = zstd::stream::decode_all(DSV41_TOKENIZER_ZST)
@@ -71,6 +85,8 @@
         })
     }
 
+    /// The six serving shapes the ticket names. Each case is rendered through
+    /// both frontends and encoded with the same package tokenizer.
     fn dsv41_conversation_cases() -> Vec<(
         &'static str,
         Vec<Message>,
@@ -625,7 +641,7 @@
     /// The checked-in vendored encoder document, the exact bytes a package
     /// carries as its `deepseek_encoder` asset.
     const DSML_ENCODER_ASSET: &str =
-        include_str!("../../../../fixtures/deepseek/encoder/deepseek_encoder.json");
+        include_str!("../../../../fixtures/deepseek-encoder/deepseek_encoder.json");
 
     #[test]
     fn the_vendored_encoder_asset_selects_the_native_dsml_renderer() {
@@ -683,6 +699,12 @@
         assert_eq!(rendered, want);
     }
 
+    /// The prompt a GSM8K request renders with no `thinking` control is the
+    /// official runtime's thinking prompt. The #254 ledger's 46.92 % run sent
+    /// exactly this shape (messages only, `temperature: 0`); Ember answered it
+    /// with the chat-mode prompt below, which closes the thinking block before
+    /// the model can reason. The difference is the model contract, not a
+    /// sampling coincidence: every GSM8K item rendered this way.
     #[test]
     fn a_gsm8k_prompt_opens_thinking_like_the_official_runtime() {
         let front =
@@ -816,3 +838,318 @@
         ));
     }
 
+    /// The real E2B/12B/26B canonical templates are the only authenticated
+    /// Gemma 4 identities. Each passes under the stale producer/control marker
+    /// and renders the Gemma 4 generation prompt.
+    #[test]
+    fn the_real_canonical_gemma4_templates_are_authenticated() {
+        for (label, source, bytes, sha256) in [
+            (
+                "E2B checkpoint",
+                GEMMA4_CANONICAL_E2B,
+                18_569usize,
+                "0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5",
+            ),
+            (
+                "E2B annotated producer/control",
+                GEMMA4_CANONICAL_E2B_ANNOTATED,
+                18_593usize,
+                "da76abd7d9f6d3fb5e095998c3a7d02b13d3ea0305a29270577c9086e622c153",
+            ),
+            (
+                "12B/26B checkpoint",
+                GEMMA4_CANONICAL_12B_26B,
+                18_683usize,
+                "ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4",
+            ),
+        ] {
+            assert_eq!(source.len(), bytes, "{label}");
+            assert_eq!(
+                hex::encode(sha2::Sha256::digest(source.as_bytes())),
+                sha256,
+                "{label}"
+            );
+            assert!(is_authenticated_canonical_gemma4(source), "{label}");
+
+            let front = ChatFrontend::select(Some(source), STALE_GEMMA4_ASSISTANT_MARKER, None);
+            assert!(front.refusal().is_none(), "{label}: {:?}", front.refusal());
+            assert!(matches!(
+                front.kind,
+                ChatFrontendKind::Legacy(ChatFormat::Gemma4)
+            ));
+            assert_eq!(front.style.format, ChatFormat::Gemma4, "{label}");
+            assert!(!front.style.thinking_by_default, "{label}");
+
+            let opts = RenderOptions {
+                style: front.style,
+                ..RenderOptions::default()
+            };
+            let rendered = front
+                .render(&[Message::user("hi")], None, &opts)
+                .expect("the authenticated Gemma 4 template renders chat");
+            assert_eq!(
+                rendered, "<bos><|turn>user\nhi<turn|>\n<|turn>model\n",
+                "{label}"
+            );
+            assert!(!rendered.contains("<|im_start|>"), "{label}: {rendered}");
+        }
+    }
+
+    /// The real producer/control marker paired with the real annotated E2B
+    /// template bytes. This is the fail-before/pass-after regression for the
+    /// #196 guard: before the carve-out it returned `template_required`; now
+    /// the template is the renderer's authority and chat reaches generation.
+    #[test]
+    fn the_existing_gemma4_package_pair_renders_its_authenticated_template() {
+        let front = ChatFrontend::select(
+            Some(GEMMA4_CANONICAL_E2B_ANNOTATED),
+            STALE_GEMMA4_ASSISTANT_MARKER,
+            None,
+        );
+        assert!(
+            front.refusal().is_none(),
+            "unexpected refusal: {:?}",
+            front.refusal()
+        );
+        assert!(matches!(
+            front.kind,
+            ChatFrontendKind::Legacy(ChatFormat::Gemma4)
+        ));
+        assert_eq!(front.style.format, ChatFormat::Gemma4);
+        assert!(!front.style.thinking_by_default);
+
+        let opts = RenderOptions {
+            style: front.style,
+            ..RenderOptions::default()
+        };
+        let rendered = front
+            .render(&[Message::user("hi")], None, &opts)
+            .expect("the authenticated Gemma 4 template renders chat");
+        assert_eq!(rendered, "<bos><|turn>user\nhi<turn|>\n<|turn>model\n");
+        assert!(
+            !rendered.contains("<|im_start|>"),
+            "the stale marker must not select Qwen markers: {rendered}"
+        );
+    }
+
+    /// A boot/chat smoke at the selection boundary: the regression was a 400
+    /// `template_required` before generation, so success is a normal system/user
+    /// render ending in the model generation turn.
+    #[test]
+    fn boot_chat_smoke_for_the_existing_gemma4_packages_reaches_generation() {
+        let front = ChatFrontend::select(
+            Some(GEMMA4_CANONICAL_E2B_ANNOTATED),
+            STALE_GEMMA4_ASSISTANT_MARKER,
+            None,
+        );
+        assert!(
+            front.refusal().is_none(),
+            "boot must not store template_required: {:?}",
+            front.refusal()
+        );
+        let opts = RenderOptions {
+            style: front.style,
+            ..RenderOptions::default()
+        };
+        let rendered = front
+            .render(
+                &[Message::system("Be brief."), Message::user("hi")],
+                None,
+                &opts,
+            )
+            .expect("chat input reaches generation");
+        assert!(
+            rendered.starts_with("<bos><|turn>system\nBe brief.<turn|>\n"),
+            "{rendered}"
+        );
+        assert!(rendered.ends_with("<|turn>model\n"), "{rendered}");
+        assert!(!rendered.contains("<|im_start|>"), "{rendered}");
+    }
+
+    /// Review 2093's exact legacy-Qwen template contains both Gemma 4 turn
+    /// tokens. Before the canonical-identity check it was silently rendered as
+    /// Gemma; it must stay a typed `template_required` refusal.
+    #[test]
+    fn the_review_2093_mixed_legacy_qwen_template_is_refused() {
+        let front = ChatFrontend::select(
+            Some(REVIEW_MIXED_LEGACY_QWEN),
+            STALE_GEMMA4_ASSISTANT_MARKER,
+            None,
+        );
+        let refusal = front
+            .refusal()
+            .expect("the mixed legacy-Qwen template must refuse");
+        assert_eq!(refusal.code(), "template_required");
+        assert_eq!(front.style.format, ChatFormat::Unknown);
+        assert!(!front.is_native());
+    }
+
+    /// Every mixed-family template that carries the Gemma 4 turn pair stays a
+    /// typed refusal under the stale marker, including families that would
+    /// otherwise enter the native GLM/DeepSeek paths first.
+    #[test]
+    fn mixed_family_templates_with_gemma4_tokens_are_template_required() {
+        for (label, source) in [
+            ("legacy Qwen/ImStart", REVIEW_MIXED_LEGACY_QWEN),
+            (
+                "Qwen/ImStart",
+                "{{ messages }}<|im_start|>system\nhi<|im_end|><|turn>user\nhi<turn|>",
+            ),
+            (
+                "Mistral/[INST]",
+                "{{ bos_token }}[INST]hi[/INST]<|turn>user\nhi<turn|>",
+            ),
+            (
+                "GLM/gMASK",
+                "[gMASK]<sop><|assistant|><arg_key><|turn>user\nhi<turn|>",
+            ),
+            (
+                "DeepSeek/DSML",
+                "{{ messages }}<|turn>user\nhi<turn|><｜DSML｜tool_calls>",
+            ),
+            (
+                "Gemma 3/<start_of_turn>",
+                "<start_of_turn>user\nhi<end_of_turn><|turn>user\nhi<turn|>",
+            ),
+        ] {
+            let front = ChatFrontend::select(Some(source), STALE_GEMMA4_ASSISTANT_MARKER, None);
+            let refusal = front
+                .refusal()
+                .unwrap_or_else(|| panic!("{label}: mixed template was accepted"));
+            assert_eq!(refusal.code(), "template_required", "{label}");
+            assert_eq!(front.style.format, ChatFormat::Unknown, "{label}");
+            assert!(!front.is_native(), "{label}");
+        }
+    }
+
+    /// Even the real canonical bytes stop being canonical if another family's
+    /// marker is appended. The digest is the identity, not the turn-token pair.
+    #[test]
+    fn canonical_gemma4_bytes_with_another_family_marker_are_refused() {
+        for suffix in [
+            "<|im_start|>assistant\n",
+            "[INST]",
+            "[gMASK]<sop><|assistant|><arg_key>",
+            "<｜DSML｜tool_calls>",
+            "<start_of_turn>",
+        ] {
+            let source = format!("{GEMMA4_CANONICAL_E2B_ANNOTATED}{suffix}");
+            assert!(!is_authenticated_canonical_gemma4(&source), "{suffix}");
+            let front = ChatFrontend::select(Some(&source), STALE_GEMMA4_ASSISTANT_MARKER, None);
+            let refusal = front
+                .refusal()
+                .unwrap_or_else(|| panic!("mixed suffix {suffix:?} was accepted"));
+            assert_eq!(refusal.code(), "template_required", "{suffix}");
+        }
+    }
+
+    /// A single-byte change, or a shape-only synthetic template, is not one of
+    /// the pinned canonical identities.
+    #[test]
+    fn only_the_pinned_canonical_bytes_are_authenticated() {
+        let mutated = GEMMA4_CANONICAL_E2B.replacen("Google", "google", 1);
+        assert_ne!(mutated.as_str(), GEMMA4_CANONICAL_E2B);
+        assert!(!is_authenticated_canonical_gemma4(&mutated));
+        let front = ChatFrontend::select(Some(&mutated), STALE_GEMMA4_ASSISTANT_MARKER, None);
+        assert_eq!(
+            front.refusal().expect("mutated bytes refuse").code(),
+            "template_required"
+        );
+
+        let shape_only = "{{ bos_token }}<|turn>{{ messages }}<turn|>";
+        assert!(!is_authenticated_canonical_gemma4(shape_only));
+        assert_eq!(
+            ChatFrontend::select(Some(shape_only), STALE_GEMMA4_ASSISTANT_MARKER, None)
+                .refusal()
+                .expect("shape-only template refuses")
+                .code(),
+            "template_required"
+        );
+    }
+
+    /// Matching Gemma markers still select Gemma 4 without the canonical hash;
+    /// the new identity check only narrows the stale-marker exception.
+    #[test]
+    fn matching_gemma4_markers_are_not_narrowed() {
+        let shape_only = "{{ bos_token }}<|turn>{{ messages }}<turn|>";
+        for source in [shape_only, GEMMA4_CANONICAL_E2B] {
+            let front = ChatFrontend::select(Some(source), "<|turn>model\n", None);
+            assert!(front.refusal().is_none(), "{source:?}");
+            assert!(matches!(
+                front.kind,
+                ChatFrontendKind::Legacy(ChatFormat::Gemma4)
+            ));
+        }
+    }
+
+    /// The docs correction for review 2093: a Gemma template plus a DeepSeek
+    /// marker takes the external-encoder path, not the Gemma or GLM path.
+    #[test]
+    fn a_gemma_template_with_a_deepseek_marker_requires_the_external_encoder() {
+        let front = ChatFrontend::select(
+            Some(GEMMA4_CANONICAL_E2B_ANNOTATED),
+            "<｜Assistant｜>",
+            None,
+        );
+        let refusal = front
+            .refusal()
+            .expect("DeepSeek marker without encoder refuses");
+        assert_eq!(refusal.code(), "external_encoder_required");
+        assert!(refusal.message().contains("deepseek_encoder"));
+
+        let asset = r#"{"schema":"deepseek-encoder/1","chat_template":"{{ messages }}<｜DSML｜tool_calls>"}"#;
+        let front = ChatFrontend::select(
+            Some(GEMMA4_CANONICAL_E2B_ANNOTATED),
+            "<｜Assistant｜>",
+            Some(asset.as_bytes()),
+        );
+        assert!(front.refusal().is_none(), "{:?}", front.refusal());
+        assert!(front.is_native());
+        let rendered = front
+            .render(&[Message::user("hi")], None, &RenderOptions::default())
+            .expect("the encoder template renders");
+        assert!(rendered.contains("<｜DSML｜tool_calls>"), "{rendered}");
+        assert!(!rendered.contains("<|turn>"), "{rendered}");
+    }
+
+    /// The carve-out is exact: it does not make the authenticated template
+    /// advisory, and it does not widen Qwen/GLM, Gemma 3, truncated Gemma 4 or
+    /// any other mismatch into a fallback.
+    #[test]
+    fn the_gemma4_stale_marker_exception_is_not_a_generic_fallback() {
+        let gemma3 = "<start_of_turn>user\n{{ messages[0].content }}<end_of_turn>";
+        let qwen = "{{ messages }}<|im_start|>assistant\n";
+        let truncated_gemma4 = "{{ bos_token }}<|turn>user\n{{ messages[0].content }}";
+        let mixed_gemma3_and_gemma4 =
+            "<start_of_turn>user\n{{ messages[0].content }}<end_of_turn><|turn><turn|>";
+        for (source, marker) in [
+            // The exception is Gemma 4 only; Gemma 3 keeps the #196 guard.
+            (gemma3, STALE_GEMMA4_ASSISTANT_MARKER),
+            // Not the exact known stale bytes.
+            (GEMMA4_CANONICAL_E2B_ANNOTATED, "<|im_start|>assistant"),
+            (GEMMA4_CANONICAL_E2B_ANNOTATED, "<|im_start|>system\n"),
+            // A GLM marker cannot override a Gemma template.
+            (GEMMA4_CANONICAL_E2B_ANNOTATED, "<|assistant|>"),
+            // A Gemma marker cannot override a Qwen template.
+            (qwen, "<|turn>model\n"),
+            // The opening marker alone is not a verified canonical template.
+            (truncated_gemma4, STALE_GEMMA4_ASSISTANT_MARKER),
+            // `<start_of_turn>` precedence keeps an ambiguous mixed template
+            // classified as Gemma 3, not Gemma 4.
+            (mixed_gemma3_and_gemma4, STALE_GEMMA4_ASSISTANT_MARKER),
+            // The review's mixed legacy-Qwen template is not a fallback.
+            (REVIEW_MIXED_LEGACY_QWEN, STALE_GEMMA4_ASSISTANT_MARKER),
+        ] {
+            let front = ChatFrontend::select(Some(source), marker, None);
+            let refusal = front
+                .refusal()
+                .unwrap_or_else(|| panic!("expected a typed refusal for {source:?} / {marker:?}"));
+            assert_eq!(
+                refusal.code(),
+                "template_required",
+                "{source:?} / {marker:?}"
+            );
+            assert_eq!(front.style.format, ChatFormat::Unknown, "{source:?}");
+            assert!(!front.is_native(), "{source:?}");
+        }
+    }

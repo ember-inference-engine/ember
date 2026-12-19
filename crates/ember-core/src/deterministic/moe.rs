@@ -1,4 +1,39 @@
-//! Classify MoE phase-2 kernels by their use of order-dependent atomic accumulation.
+//! The D3 MoE phase-2 classification, fail-closed half
+//! (`docs/498-deterministic-kernel-mode.md` §3.2, D3).
+//!
+//! `W4A8MaterializedPhase2Kernel` is the MoE expert scatter-add. The payload
+//! exports it in two classes (`docs/receipts/deterministic-2026-11-14/`):
+//!
+//! * **capacity-specialised** signatures, whose mangled first tensor offset
+//!   is a capacity proxy — `width * 9900 + 1` for the 45 integer packed
+//!   widths the plan carries (decode1 `o9901`, decode2 `o19801`, decode4
+//!   `o39601`, decode8 `o79201`, .. up to `o1069201`), plus non-integer
+//!   packings such as `o34651` (`3.5 * 9900 + 1`); 47 distinct offsets
+//!   across the plan table's 51 phase-2 rows;
+//! * **dynamic** signatures, whose first tensor offset is `1` — no capacity
+//!   is baked, so they are the only class a variable-width graph can bind.
+//!
+//! Every exported dynamic signature carries `REDG.E.ADD.BF16x2`
+//! (`atomics.txt` frames 593 and 1453 — `o1_.._o1415577601_.._o88473601` and
+//! `o1_.._o471859201_.._o29491201`; the same two names ship in the five
+//! cubins `0593/0635/1453/1625/2739` per `nodes.md`): a BF16 rounding atomic,
+//! so the accumulated expert sum depends on the order CTAs reach the output
+//! row. The capacity class is not automatically clean — only the two
+//! signatures that were disassembled (`o9901`, `o79201`: frames 947 and 731,
+//! `atoms=0`) are proven atom-free.
+//!
+//! The plan table has **no** capacity signature at any prefill width: the
+//! offsets stop at `o1069201` (width 108) while the twenty prefill graphs
+//! pack 128..=4096 tokens (`rank0-plan.tsv`, `docs/receipts/`
+//! `launch-args-2026-11-09/args/rank0-plan.tsv.zst`). Every prefill graph
+//! therefore binds a dynamic, atomic signature, and a `full` boot that serves
+//! one runs order-dependent arithmetic the D2 departure fence cannot see —
+//! the divergence the #511 A1 re-run measured at the prefill sampling launch.
+//!
+//! This module is the classification only. `full` refuses a graph it cannot
+//! prove clean — the designed D3 behaviour ("never a silent nondeterministic
+//! run"); the two-pass substitute (`phase2_partial` + `phase2_sum`) is the
+//! follow-up that makes prefill servable under `full` again.
 
 use std::collections::BTreeSet;
 
@@ -12,7 +47,7 @@ pub const PHASE2: &str = "W4A8MaterializedPhase2Kernel";
 /// First tensor offsets of the two phase-2 signatures whose SASS was
 /// disassembled and carries no `ATOM`/`REDG` instruction: `o9901..` (decode1,
 /// `cubins/0947`) and `o79201..` (decode8, `cubins/0731`) —
-/// frames 947 and 731.
+/// `docs/receipts/deterministic-2026-11-14/atomics.txt`, frames 947 and 731.
 ///
 /// A capacity signature outside this list is refused, not assumed clean: the
 /// family's other widths were never disassembled. The list is an allow-list
@@ -47,7 +82,8 @@ pub enum MoeError {
         "graph record {record}: the MoE phase-2 kernel {function} is the dynamic signature \
          (first tensor offset 1); every exported instance accumulates its routed experts with \
          REDG.E.ADD.BF16x2, so the output depends on CTA order and no departure fence can \
-         cover it. Full mode refuses this graph: the two-pass substitute is not built."
+         cover it. full refuses it: the D3 two-pass substitute is not built \
+         (docs/498-deterministic-kernel-mode.md 3.2 D3)"
     )]
     AtomicScatter { record: usize, function: String },
     /// A phase-2 signature that was never disassembled.
@@ -55,7 +91,8 @@ pub enum MoeError {
         "graph record {record}: the MoE phase-2 kernel {function} is not in the proven-clean \
          list ({proved}); a capacity width this build has not disassembled may still carry \
          REDG.E.ADD.BF16x2. full refuses variants it cannot prove atom-free — extend \
-         PROVEN_CLEAN after a cuobjdump scan of the payload.",
+         PROVEN_CLEAN after a cuobjdump scan of the payload (docs/history/receipts/\
+         deterministic-2026-11-14/README.md)",
         proved = PROVEN_CLEAN
             .iter()
             .map(|offset| format!("o{offset}"))
@@ -166,6 +203,7 @@ impl MoePlan {
         self.nodes == 0
     }
 
+    /// The one-line boot summary, in the offset vocabulary of the receipt.
     #[must_use]
     pub fn summary(&self) -> String {
         let offsets = self
@@ -183,7 +221,8 @@ mod tests {
     use super::*;
 
     // The four signatures the payload exports, verbatim shapes from
-    //  and.
+    // `docs/receipts/launch-args-2026-11-09/args/rank0-plan.tsv` and
+    // `docs/receipts/deterministic-2026-11-14/atomics.txt`.
     const DECODE1_CLEAN: &str = "kernel_cutlass_kernel_b12xmoe_sharedkernelsw4a8_phase2\
 W4A8MaterializedPhase2Kernel_object_at__tensorptri32gmemalign16o9901_\
 tensorptri32gmemalign16o1415577601_tensorptri32gmemalign16o88473_2";

@@ -2,11 +2,11 @@
 //!
 //! The driver does not promise that `cuMemCreate` pages start zeroed, and a
 //! released KV page keeps whatever the previous owner wrote. This module owns the
-//! policy (`off`, `boot`, `strict`) and the CPU-only half of the enforcement:
-//! which pages a lease has to clear, whether physical page 0 is reserved, and the
-//! counters a boot log or a metrics surface reports. Device memsets live in the
-//! CLI, which also guards every call, so the bookkeeping here is testable without
-//! a GPU.
+//! policy (`off`, `boot`, `reuse-async`, `strict`) and the CPU-only half of the
+//! enforcement: which pages a lease has to clear, whether physical page 0 is
+//! reserved, and the counters a boot log or a metrics surface reports. Device
+//! memsets live in the CLI, which also guards every call, so the bookkeeping
+//! here is testable without a GPU.
 
 use std::collections::BTreeSet;
 
@@ -19,9 +19,16 @@ pub enum KvHygiene {
     /// Zero every KV plane, state pool, snapshot pool and scratch allocation
     /// once after mapping, then fence before the first launch.
     Boot,
-    /// `Boot`, plus clear a page before its first use by a new owner, clear a
-    /// released snapshot alias, and keep physical page 0 of every KV plane out
-    /// of every request lease.
+    /// `Boot`, plus track released KV pages and zero dirty reused pages
+    /// asynchronously on the serving stream (`cuMemsetD8Async`, zero
+    /// `cuStreamSynchronize`) before a new owner's first launch. Shields
+    /// partially filled final KV pages (e.g. DSA supertiles on reclaimed pages)
+    /// at near-zero overhead without withholding physical page 0 or fencing on
+    /// release.
+    ReuseAsync,
+    /// `Boot`, plus fenced clear-on-reuse, fenced clear-on-release, clear of
+    /// released snapshot aliases, and withholding physical page 0 of every KV
+    /// plane from every request lease.
     Strict,
 }
 
@@ -32,6 +39,7 @@ impl KvHygiene {
         match self {
             Self::Off => "off",
             Self::Boot => "boot",
+            Self::ReuseAsync => "reuse-async",
             Self::Strict => "strict",
         }
     }
@@ -39,12 +47,29 @@ impl KvHygiene {
     /// Whether mapping performs the one-time zero pass.
     #[must_use]
     pub fn zeroes_at_boot(self) -> bool {
-        matches!(self, Self::Boot | Self::Strict)
+        matches!(self, Self::Boot | Self::ReuseAsync | Self::Strict)
     }
 
-    /// Whether a page reused by a later owner is cleared first.
+    /// Whether a page reused by a later owner is cleared before first use.
     #[must_use]
     pub fn clears_on_reuse(self) -> bool {
+        matches!(self, Self::ReuseAsync | Self::Strict)
+    }
+
+    /// Whether releasing a lane, evicted prefix, snapshot alias, or rolled-back
+    /// restore clears its pages immediately with a stream fence.
+    #[must_use]
+    pub fn clears_on_release(self) -> bool {
+        matches!(self, Self::Strict)
+    }
+
+    /// Whether a clear-on-reuse pass fences the serving stream with a host
+    /// `cuStreamSynchronize` after enqueuing the memsets.
+    ///
+    /// `ReuseAsync` relies on CUDA FIFO ordering on the serving stream (and the
+    /// GPU event wait before host-tier H2D uploads), paying zero host syncs.
+    #[must_use]
+    pub fn fences_reuse_clear(self) -> bool {
         matches!(self, Self::Strict)
     }
 
@@ -68,9 +93,10 @@ impl std::str::FromStr for KvHygiene {
         match value.trim().to_ascii_lowercase().as_str() {
             "off" => Ok(Self::Off),
             "boot" => Ok(Self::Boot),
+            "reuse-async" => Ok(Self::ReuseAsync),
             "strict" => Ok(Self::Strict),
             other => Err(format!(
-                "unknown kv hygiene mode {other:?}; expected off, boot or strict"
+                "unknown kv hygiene mode {other:?}; expected off, boot, reuse-async or strict"
             )),
         }
     }
@@ -354,11 +380,43 @@ mod tests {
 
     #[test]
     fn hygiene_mode_parses_and_renders_the_cli_spelling() {
-        for mode in [KvHygiene::Off, KvHygiene::Boot, KvHygiene::Strict] {
+        for mode in [
+            KvHygiene::Off,
+            KvHygiene::Boot,
+            KvHygiene::ReuseAsync,
+            KvHygiene::Strict,
+        ] {
             assert_eq!(mode.as_str().parse::<KvHygiene>(), Ok(mode));
             assert_eq!(mode.to_string(), mode.as_str());
         }
         assert!("sometimes".parse::<KvHygiene>().is_err());
         assert_eq!(KvHygiene::default(), KvHygiene::Off);
+    }
+
+    #[test]
+    fn reuse_async_tracks_dirty_pages_without_reserving_page_zero_or_fencing() {
+        assert!(KvHygiene::ReuseAsync.zeroes_at_boot());
+        assert!(KvHygiene::ReuseAsync.clears_on_reuse());
+        assert!(!KvHygiene::ReuseAsync.clears_on_release());
+        assert!(!KvHygiene::ReuseAsync.fences_reuse_clear());
+        assert!(!KvHygiene::ReuseAsync.reserves_page_zero());
+
+        assert!(KvHygiene::Strict.clears_on_release());
+        assert!(KvHygiene::Strict.fences_reuse_clear());
+
+        let mut hygiene = PageHygiene::new(KvHygiene::ReuseAsync, 4);
+        assert_eq!(hygiene.reserved_page(), None);
+        assert_eq!(
+            hygiene.initial_free(4).iter().copied().collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+        assert!(hygiene.lease(&[0, 1]).is_empty(), "first use is clean");
+        hygiene.released(&[0, 1]);
+        assert_eq!(hygiene.dirty_pages(), 2);
+        assert_eq!(hygiene.lease(&[0, 1, 2]), vec![0, 1]);
+        hygiene.cleared(&[0, 1]);
+        assert_eq!(hygiene.dirty_pages(), 0);
+        assert!(hygiene.lease(&[0, 1]).is_empty());
+        assert_eq!(hygiene.stats().pages_cleared_on_reuse, 2);
     }
 }

@@ -1,16 +1,13 @@
-//! Dense decode device-resident shadow, `memcmp`-accelerated subrange diffing,
+//! Dense decode device-resident shadow, Zen-3 AVX2 subrange diffing,
 //! linear-merge cursor, and zero-allocation upload packing.
 
 use anyhow::Result;
 
-/// Static zero-filled staging page used by writeless zero fills (`data == None`)
-/// up to 64 KiB on both synchronous and asynchronous HtoD staging paths, and as
-/// a hot `memcmp` reference for `0x00` uniform scans.
-pub(super) static ZERO_STAGING_PAGE: [u8; 65_536] = [0u8; 65_536];
+use crate::serve::mtp::wave_upload::simd_diff;
 
-/// 16 KiB `0xFF` reference page so uniform scans on unconstrained grammar masks
-/// and padded page tables dispatch to glibc's AVX2/AVX-512 `memcmp`.
-static DENSE_ALL_FF_PAGE: [u8; 16_384] = [0xFF; 16_384];
+/// Static zero-filled staging page used by writeless zero fills (`data == None`)
+/// up to 64 KiB on both synchronous and asynchronous HtoD staging paths.
+pub(super) static ZERO_STAGING_PAGE: [u8; 65_536] = [0u8; 65_536];
 
 /// Strict fail-closed whitelist of pure host-written, GPU read-only dense
 /// decode control buffers eligible for resident device-image elision.
@@ -34,251 +31,6 @@ pub(super) fn is_dense_resident_eligible(buffer: &str) -> bool {
     )
 }
 
-#[inline(always)]
-fn dense_load_le_u64_4(block: &[u8; 32]) -> [u64; 4] {
-    let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17, b18, b19, b20, b21, b22, b23, b24, b25, b26, b27, b28, b29, b30, b31] =
-        *block;
-    [
-        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
-        u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]),
-        u64::from_le_bytes([b16, b17, b18, b19, b20, b21, b22, b23]),
-        u64::from_le_bytes([b24, b25, b26, b27, b28, b29, b30, b31]),
-    ]
-}
-
-#[inline]
-fn dense_first_not_byte_scalar(bytes: &[u8], fill: u8) -> Option<usize> {
-    let word = u64::from_le_bytes([fill; 8]);
-    let (wide, tail) = bytes.as_chunks::<32>();
-    for (i, block) in wide.iter().enumerate() {
-        let [w0, w1, w2, w3] = dense_load_le_u64_4(block);
-        let (d0, d1, d2, d3) = (w0 ^ word, w1 ^ word, w2 ^ word, w3 ^ word);
-        if (d0 | d1 | d2 | d3) != 0 {
-            let base = i * 32;
-            if d0 != 0 {
-                return Some(base + (d0.trailing_zeros() as usize / 8));
-            }
-            if d1 != 0 {
-                return Some(base + 8 + (d1.trailing_zeros() as usize / 8));
-            }
-            if d2 != 0 {
-                return Some(base + 16 + (d2.trailing_zeros() as usize / 8));
-            }
-            return Some(base + 24 + (d3.trailing_zeros() as usize / 8));
-        }
-    }
-    let base = wide.len() * 32;
-    let (chunks, rem) = tail.as_chunks::<8>();
-    for (i, chunk) in chunks.iter().enumerate() {
-        let diff = u64::from_le_bytes(*chunk) ^ word;
-        if diff != 0 {
-            return Some(base + i * 8 + (diff.trailing_zeros() as usize / 8));
-        }
-    }
-    rem.iter()
-        .position(|&b| b != fill)
-        .map(|off| base + chunks.len() * 8 + off)
-}
-
-#[inline]
-fn dense_first_not_byte(bytes: &[u8], fill: u8) -> Option<usize> {
-    if bytes.len() >= 128 && matches!(fill, 0x00 | 0xFF) {
-        let page: &[u8] = if fill == 0xFF {
-            &DENSE_ALL_FF_PAGE
-        } else {
-            &ZERO_STAGING_PAGE
-        };
-        let mut off = 0usize;
-        while off < bytes.len() {
-            let take = (bytes.len() - off).min(page.len());
-            if bytes[off..off + take] != page[..take] {
-                let mut sub = off;
-                while sub < off + take {
-                    let step = (off + take - sub).min(1024);
-                    if bytes[sub..sub + step] != page[..step] {
-                        return dense_first_not_byte_scalar(&bytes[sub..sub + step], fill)
-                            .map(|pos| sub + pos);
-                    }
-                    sub += step;
-                }
-            }
-            off += take;
-        }
-        return None;
-    }
-    dense_first_not_byte_scalar(bytes, fill)
-}
-
-#[inline]
-fn dense_last_not_byte_scalar(bytes: &[u8], fill: u8) -> usize {
-    let word = u64::from_le_bytes([fill; 8]);
-    let (wide, tail) = bytes.as_chunks::<32>();
-    let base = wide.len() * 32;
-    let (chunks, rem) = tail.as_chunks::<8>();
-    if let Some(off) = rem.iter().rposition(|&b| b != fill) {
-        return base + chunks.len() * 8 + off;
-    }
-    for (i, chunk) in chunks.iter().enumerate().rev() {
-        let diff = u64::from_le_bytes(*chunk) ^ word;
-        if diff != 0 {
-            return base + i * 8 + (7 - (diff.leading_zeros() as usize / 8));
-        }
-    }
-    for (i, block) in wide.iter().enumerate().rev() {
-        let [w0, w1, w2, w3] = dense_load_le_u64_4(block);
-        let (d0, d1, d2, d3) = (w0 ^ word, w1 ^ word, w2 ^ word, w3 ^ word);
-        if (d0 | d1 | d2 | d3) != 0 {
-            let block_base = i * 32;
-            if d3 != 0 {
-                return block_base + 24 + (7 - (d3.leading_zeros() as usize / 8));
-            }
-            if d2 != 0 {
-                return block_base + 16 + (7 - (d2.leading_zeros() as usize / 8));
-            }
-            if d1 != 0 {
-                return block_base + 8 + (7 - (d1.leading_zeros() as usize / 8));
-            }
-            return block_base + (7 - (d0.leading_zeros() as usize / 8));
-        }
-    }
-    unreachable!("slice contained a non-fill byte")
-}
-
-#[inline]
-fn dense_last_not_byte(bytes: &[u8], fill: u8) -> usize {
-    if bytes.len() > 1024 && matches!(fill, 0x00 | 0xFF) {
-        let page: &[u8] = if fill == 0xFF {
-            &DENSE_ALL_FF_PAGE
-        } else {
-            &ZERO_STAGING_PAGE
-        };
-        let mut end = bytes.len();
-        while end > 0 {
-            let start = end.saturating_sub(1024);
-            let len = end - start;
-            if bytes[start..end] != page[..len] {
-                return start + dense_last_not_byte_scalar(&bytes[start..end], fill);
-            }
-            end = start;
-        }
-        unreachable!("slice contained a non-fill byte")
-    }
-    dense_last_not_byte_scalar(bytes, fill)
-}
-
-#[inline]
-fn dense_first_diff_bytes_scalar(a: &[u8], b: &[u8]) -> Option<usize> {
-    let (wide_a, tail_a) = a.as_chunks::<32>();
-    let (wide_b, tail_b) = b.as_chunks::<32>();
-    for (i, (ba, bb)) in wide_a.iter().zip(wide_b).enumerate() {
-        let [a0, a1, a2, a3] = dense_load_le_u64_4(ba);
-        let [b0, b1, b2, b3] = dense_load_le_u64_4(bb);
-        let (d0, d1, d2, d3) = (a0 ^ b0, a1 ^ b1, a2 ^ b2, a3 ^ b3);
-        if (d0 | d1 | d2 | d3) != 0 {
-            let base = i * 32;
-            if d0 != 0 {
-                return Some(base + (d0.trailing_zeros() as usize / 8));
-            }
-            if d1 != 0 {
-                return Some(base + 8 + (d1.trailing_zeros() as usize / 8));
-            }
-            if d2 != 0 {
-                return Some(base + 16 + (d2.trailing_zeros() as usize / 8));
-            }
-            return Some(base + 24 + (d3.trailing_zeros() as usize / 8));
-        }
-    }
-    let base = wide_a.len() * 32;
-    let (chunks_a, rem_a) = tail_a.as_chunks::<8>();
-    let (chunks_b, rem_b) = tail_b.as_chunks::<8>();
-    for (i, (ca, cb)) in chunks_a.iter().zip(chunks_b).enumerate() {
-        let diff = u64::from_le_bytes(*ca) ^ u64::from_le_bytes(*cb);
-        if diff != 0 {
-            return Some(base + i * 8 + (diff.trailing_zeros() as usize / 8));
-        }
-    }
-    rem_a
-        .iter()
-        .zip(rem_b)
-        .position(|(x, y)| x != y)
-        .map(|off| base + chunks_a.len() * 8 + off)
-}
-
-#[inline]
-fn dense_first_diff_bytes(a: &[u8], b: &[u8]) -> Option<usize> {
-    debug_assert_eq!(a.len(), b.len());
-    if a.len() >= 128 {
-        if a == b {
-            return None;
-        }
-        let mut off = 0usize;
-        while off < a.len() {
-            let end = (off + 1024).min(a.len());
-            if a[off..end] != b[off..end] {
-                return dense_first_diff_bytes_scalar(&a[off..end], &b[off..end])
-                    .map(|pos| off + pos);
-            }
-            off = end;
-        }
-        return None;
-    }
-    dense_first_diff_bytes_scalar(a, b)
-}
-
-#[inline]
-fn dense_last_diff_bytes_scalar(a: &[u8], b: &[u8]) -> usize {
-    let (wide_a, tail_a) = a.as_chunks::<32>();
-    let (wide_b, tail_b) = b.as_chunks::<32>();
-    let base = wide_a.len() * 32;
-    let (chunks_a, rem_a) = tail_a.as_chunks::<8>();
-    let (chunks_b, rem_b) = tail_b.as_chunks::<8>();
-    if let Some(off) = rem_a.iter().zip(rem_b).rposition(|(x, y)| x != y) {
-        return base + chunks_a.len() * 8 + off;
-    }
-    for (i, (ca, cb)) in chunks_a.iter().zip(chunks_b).enumerate().rev() {
-        let diff = u64::from_le_bytes(*ca) ^ u64::from_le_bytes(*cb);
-        if diff != 0 {
-            return base + i * 8 + (7 - (diff.leading_zeros() as usize / 8));
-        }
-    }
-    for (i, (ba, bb)) in wide_a.iter().zip(wide_b).enumerate().rev() {
-        let [a0, a1, a2, a3] = dense_load_le_u64_4(ba);
-        let [b0, b1, b2, b3] = dense_load_le_u64_4(bb);
-        let (d0, d1, d2, d3) = (a0 ^ b0, a1 ^ b1, a2 ^ b2, a3 ^ b3);
-        if (d0 | d1 | d2 | d3) != 0 {
-            let block_base = i * 32;
-            if d3 != 0 {
-                return block_base + 24 + (7 - (d3.leading_zeros() as usize / 8));
-            }
-            if d2 != 0 {
-                return block_base + 16 + (7 - (d2.leading_zeros() as usize / 8));
-            }
-            if d1 != 0 {
-                return block_base + 8 + (7 - (d1.leading_zeros() as usize / 8));
-            }
-            return block_base + (7 - (d0.leading_zeros() as usize / 8));
-        }
-    }
-    unreachable!("slices differed")
-}
-
-#[inline]
-fn dense_last_diff_bytes(a: &[u8], b: &[u8]) -> usize {
-    debug_assert_eq!(a.len(), b.len());
-    if a.len() > 1024 {
-        let mut end = a.len();
-        while end > 0 {
-            let start = end.saturating_sub(1024);
-            if a[start..end] != b[start..end] {
-                return start + dense_last_diff_bytes_scalar(&a[start..end], &b[start..end]);
-            }
-            end = start;
-        }
-        unreachable!("slices differed")
-    }
-    dense_last_diff_bytes_scalar(a, b)
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum DenseResidentValue {
     AllOnes(usize),
@@ -290,25 +42,42 @@ impl DenseResidentValue {
     pub(super) fn from_slice(bytes: &[u8]) -> Self {
         match bytes.first().copied() {
             None => Self::AllOnes(0),
-            Some(0xFF) if dense_first_not_byte(bytes, 0xFF).is_none() => Self::AllOnes(bytes.len()),
-            Some(0x00) if dense_first_not_byte(bytes, 0x00).is_none() => {
-                Self::AllZeros(bytes.len())
-            }
+            Some(0xFF) if simd_diff::is_all_byte(bytes, 0xFF) => Self::AllOnes(bytes.len()),
+            Some(0x00) if simd_diff::is_all_byte(bytes, 0x00) => Self::AllZeros(bytes.len()),
             _ => Self::Bytes(bytes.to_vec()),
         }
     }
 
     pub(super) fn from_u32_le(words: &[u32]) -> Self {
         let byte_len = words.len() * 4;
-        if words.iter().all(|&w| w == u32::MAX) {
+        if words.is_empty() {
+            return Self::AllOnes(0);
+        }
+        if words[0] == u32::MAX && simd_diff::is_all_u32(words, u32::MAX) {
             return Self::AllOnes(byte_len);
         }
-        if words.iter().all(|&w| w == 0) {
+        if words[0] == 0 && simd_diff::is_all_u32(words, 0) {
             return Self::AllZeros(byte_len);
         }
         let mut bytes = Vec::with_capacity(byte_len);
-        for &w in words {
-            bytes.extend_from_slice(&w.to_le_bytes());
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: On little-endian targets `u32` has identical byte layout
+            // to little-endian bytes; `bytes` has capacity `byte_len == words.len() * 4`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    words.as_ptr().cast::<u8>(),
+                    bytes.as_mut_ptr(),
+                    byte_len,
+                );
+                bytes.set_len(byte_len);
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for &w in words {
+                bytes.extend_from_slice(&w.to_le_bytes());
+            }
         }
         Self::Bytes(bytes)
     }
@@ -329,18 +98,18 @@ impl DenseResidentValue {
         }
         match self {
             Self::AllOnes(_) => {
-                let first = dense_first_not_byte(new, 0xFF)?;
-                let last = first + dense_last_not_byte(&new[first..], 0xFF) + 1;
+                let first = simd_diff::first_not_byte(new, 0xFF)?;
+                let last = first + simd_diff::last_not_byte(&new[first..], 0xFF) + 1;
                 Some((first, last))
             }
             Self::AllZeros(_) => {
-                let first = dense_first_not_byte(new, 0x00)?;
-                let last = first + dense_last_not_byte(&new[first..], 0x00) + 1;
+                let first = simd_diff::first_not_byte(new, 0x00)?;
+                let last = first + simd_diff::last_not_byte(&new[first..], 0x00) + 1;
                 Some((first, last))
             }
             Self::Bytes(prev) => {
-                let first = dense_first_diff_bytes(prev, new)?;
-                let last = first + dense_last_diff_bytes(&prev[first..], &new[first..]) + 1;
+                let first = simd_diff::first_diff_bytes(prev, new)?;
+                let last = first + simd_diff::last_diff_bytes(&prev[first..], &new[first..]) + 1;
                 Some((first, last))
             }
         }
@@ -354,41 +123,12 @@ impl DenseResidentValue {
             return None;
         }
         match self {
-            Self::AllOnes(_) => {
-                let first = mask.iter().position(|&w| w != u32::MAX)?;
-                let last = first
-                    + mask[first..]
-                        .iter()
-                        .rposition(|&w| w != u32::MAX)
-                        .expect("at least one word differed")
-                    + 1;
-                Some((first, last))
-            }
+            Self::AllOnes(_) => simd_diff::changed_words_vs_fill_u32(mask, u32::MAX)
+                .map(|range| (range.start, range.end)),
             Self::AllZeros(_) => {
-                let first = mask.iter().position(|&w| w != 0)?;
-                let last = first
-                    + mask[first..]
-                        .iter()
-                        .rposition(|&w| w != 0)
-                        .expect("at least one word differed")
-                    + 1;
-                Some((first, last))
+                simd_diff::changed_words_vs_fill_u32(mask, 0).map(|range| (range.start, range.end))
             }
-            Self::Bytes(prev) => {
-                let (chunks, _) = prev.as_chunks::<4>();
-                let first = chunks
-                    .iter()
-                    .zip(mask)
-                    .position(|(c, &m)| u32::from_le_bytes(*c) != m)?;
-                let last = first
-                    + chunks[first..]
-                        .iter()
-                        .zip(&mask[first..])
-                        .rposition(|(c, &m)| u32::from_le_bytes(*c) != m)
-                        .expect("at least one word differed")
-                    + 1;
-                Some((first, last))
-            }
+            Self::Bytes(prev) => simd_diff::changed_u32_le_bytes_vs_words(prev, mask),
         }
     }
 }
@@ -431,6 +171,13 @@ impl DenseArenaSink for crate::session::RoundUploadArena {
     }
 }
 
+/// Returns `true` when a custom `--vmm` layout maps two virtual ranges to the
+/// same physical bytes and either alias overlaps any plan/scheduler staging
+/// buffer. VA disjointness does not prove physical disjointness under aliased
+/// VMM layouts, so `DenseResident` disables elision and VA reordering when this
+/// returns `true`. Cache-only aliases (such as `fixtures/gb202-vmm.txt`) do not
+/// touch staging buffers and return `false`.
+#[cfg(test)]
 pub(crate) fn vmm_has_aliased_staging(
     vmm: &ember_core::VmmPlan,
     plan: &ember_core::LoadPlan,
@@ -675,8 +422,8 @@ fn dense_btree_clear_overlap(
 pub(crate) struct DenseResident {
     pub(super) entries: std::collections::BTreeMap<u64, DenseResidentValue>,
     compiled_graphs: Vec<(String, crate::contract_stage::CompiledDenseGraph)>,
+    contract_cache: crate::contract_stage::CompiledContractCache,
     pub(super) enabled: bool,
-    skip_staging: bool,
     seen_non_dense_epoch: u64,
     seen_submission: i64,
     pub(super) raw_scratch: Vec<DenseRawMeta>,
@@ -689,23 +436,19 @@ pub(crate) struct DenseResident {
 
 impl DenseResident {
     pub(crate) fn from_boot(deterministic: bool, vmm_aliased_staging: bool) -> Self {
-        let skip_staging = std::env::var_os("EMBER_SKIP_STAGING").is_some();
-        Self::new(
-            !deterministic && !skip_staging && !vmm_aliased_staging,
-            skip_staging,
-        )
+        Self::new(!deterministic && !vmm_aliased_staging)
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
         self.enabled
     }
 
-    pub(crate) fn new(enabled: bool, skip_staging: bool) -> Self {
+    pub(crate) fn new(enabled: bool) -> Self {
         Self {
             entries: std::collections::BTreeMap::new(),
             compiled_graphs: Vec::new(),
+            contract_cache: crate::contract_stage::CompiledContractCache::default(),
             enabled,
-            skip_staging,
             seen_non_dense_epoch: 0,
             seen_submission: -1,
             raw_scratch: Vec::new(),
@@ -715,6 +458,18 @@ impl DenseResident {
             pending_ops: Vec::new(),
             coalesced_copies: Vec::new(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn contract_cache(&self) -> &crate::contract_stage::CompiledContractCache {
+        &self.contract_cache
+    }
+
+    #[inline]
+    pub(crate) fn contract_cache_mut(
+        &mut self,
+    ) -> &mut crate::contract_stage::CompiledContractCache {
+        &mut self.contract_cache
     }
 
     pub(super) fn compiled_graph(
@@ -737,10 +492,6 @@ impl DenseResident {
             .last()
             .expect("compiled dense graph just pushed")
             .1)
-    }
-
-    pub(crate) fn skip_staging(&self) -> bool {
-        self.skip_staging
     }
 
     pub(crate) fn invalidate(&mut self) {
@@ -1101,7 +852,8 @@ pub(super) fn pack_dense_step_from_raw<'a, A: DenseArenaSink>(
                         if let DenseResidentValue::Bytes(prev_bytes) = prev_val {
                             let prev_len = prev_bytes.len();
                             if bytes.len() > prev_len
-                                && dense_first_diff_bytes(prev_bytes, &bytes[..prev_len]).is_none()
+                                && simd_diff::first_diff_bytes(prev_bytes, &bytes[..prev_len])
+                                    .is_none()
                             {
                                 let tail_len = bytes.len() - prev_len;
                                 total_bytes =

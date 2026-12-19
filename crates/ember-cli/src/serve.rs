@@ -10,7 +10,6 @@
 use anyhow::{Context, Result};
 use std::path::Path;
 use std::rc::Rc;
-#[cfg(test)]
 use std::sync::Arc;
 
 use crate::contract_stage::{image_support_error, VisionCoverage, VisionLimits};
@@ -44,10 +43,9 @@ use crate::protocols::{
     ResponsesItemStatus, ResponsesOutputKind, ResponsesRequest, ResponsesStatus, ResponsesStream,
     ResponsesToolChoice, WireProtocol,
 };
-use crate::session::{
-    cached_slot, map_cache_and_patch, read_i64, read_pending, read_record_full, BackedPages,
-    Declared,
-};
+#[cfg(test)]
+use crate::session::staging_va;
+use crate::session::{cached_slot, read_i64, read_pending, read_record_full, BackedPages};
 use crate::{build_graphs, Session};
 
 pub(crate) use crate::decode_batch::DecodeStep;
@@ -58,8 +56,13 @@ pub(crate) use crate::prefill_policy::PrefillPolicy;
 pub(crate) mod api_keys;
 // The bounded poll(2) front that replaces one reader thread per connection.
 mod front;
+pub(crate) use front::local_lane_witness_tables;
+#[cfg(test)]
+pub(crate) use front::LocalWitnessGuard;
 // The Anthropic Files API store: upload, delete and document resolution.
 mod files;
+// Non-blocking poll-front and dispatch-fallback `/tokenize` + `/detokenize`.
+pub(crate) mod tokenize;
 #[cfg(test)]
 use self::front::old_read_http;
 
@@ -69,21 +72,36 @@ mod kv_boot;
 pub(crate) mod shutdown;
 // SIGTERM / admin drain: refuse new requests, finish admitted ones, then stop.
 pub(crate) mod drain;
+// Lockstep DP-Attention + EP-MoE wave execution across W ranks.
+pub(crate) mod dp_ep_wave;
+// Background off-rank request preparation for DP-Attention + EP-MoE ranks.
+pub(crate) mod dp_ep_prep;
+// Chained zero-live DP-EP split execution (eliminating idle-rank midpoint syncs).
+mod dp_ep_zero_live_split;
 // The one publication choke point for a batch lane's client-visible bytes.
 mod lane_sink;
 // One hand-off per round from the round thread to the stream writers.
 mod round_publisher;
 // The SSE and completions response writers.
 mod wire;
+// Zero-recompute multi-choice (n > 1) fan-out on /v1/chat/completions.
+mod chat_group;
+pub(crate) use self::chat_group::*;
 // SIM4: the four-rank CPU replay simulator (tests only).
 #[cfg(test)]
 pub(crate) mod sim4;
+// The recorded front-load ladder (tests only).
+#[cfg(test)]
+mod front_load;
+
 pub(crate) use self::kv_boot::*;
 pub(crate) use self::lane_sink::{LaneFact, LaneReplyRoute, LaneSink};
 pub(crate) use self::wire::*;
 
 // The request front end: media normalisation and request-side validation.
 mod request;
+// Zero-DOM raw-byte prefix and tool-menu cache for /v1/chat/completions.
+pub(crate) mod raw_body_cache;
 
 pub(crate) use self::request::*;
 
@@ -92,6 +110,8 @@ mod cache;
 mod cache_admit;
 mod cache_events;
 mod cache_glue;
+mod dual_checkpoint;
+mod packed_prefill;
 mod plan;
 mod prefill;
 
@@ -106,10 +126,12 @@ pub(crate) mod journal;
 mod metrics;
 pub(crate) use self::digest::DigestBoot;
 pub(crate) use self::metrics::*;
-// The boot self-test driver, gate and window state.
+// The boot self-test driver, gate and window state (docs/1119).
 pub(crate) mod self_test;
-// NUMA placement of a `--gpus` world (`EMBER_NUMA_PLACEMENT`).
+// NUMA placement of a `--gpus` world (docs/numa-placement-998.md).
 pub(crate) mod placement;
+// The open-file budget of a `--gpus` world (RLIMIT_NOFILE).
+pub(crate) mod open_files;
 // Opt-in host-side round timing (`EMBER_TRACE_HOST=1`).
 mod host_trace;
 pub(crate) use self::host_trace::*;
@@ -122,6 +144,9 @@ mod contract;
 mod ladder;
 mod mtp;
 pub(crate) use self::contract::*;
+pub(crate) use self::mtp::packed_mask::MaskLane;
+#[cfg(test)]
+pub(crate) use self::mtp::{cohort_plan_min_lanes, WIDE_COHORT_PLAN_MIN_LANES};
 pub(crate) use self::mtp::{CohortKind, CohortPlan, LegacyKind, LegacyRound};
 mod engram;
 mod net;
@@ -132,9 +157,12 @@ mod admission;
 pub(crate) use self::admission::*;
 mod replies;
 pub(crate) use self::replies::*;
+mod timings;
+pub(crate) use self::timings::*;
 mod width;
 pub(crate) use self::width::*;
 mod boot;
+mod cache_boot;
 pub(crate) use self::boot::*;
 mod batch;
 pub(crate) use self::batch::*;
@@ -173,17 +201,21 @@ pub(crate) use self::round_account::RoundSpan;
 mod planner_summary;
 pub(crate) use self::planner_summary::PlannerSummary;
 mod device_perf;
+mod live_tokens;
+pub(crate) mod phase_metrics;
 pub(crate) use self::device_perf::{
-    write_shape_metric, DevicePerf, DevicePerfSummary, PendingPerf, PerfRow, Shape, ShapeKey,
+    write_shape_metric, DevicePerf, DevicePerfSummary, PendingPerf, PerfRow, Shape, ShapeFamily,
     TimelineEventPool,
 };
 mod round_trace;
 pub(crate) use self::round_trace::{DenseLaunchTrace, RoundArm, WorldRoundTrace};
 mod round_journal;
 pub(crate) use self::round_journal::RoundJournal;
+pub(crate) mod boot_overlap;
 mod continuous;
 mod decode_agreement;
 mod dense;
+pub(crate) mod dual_mode_probe;
 mod gate_skew;
 mod host_tier;
 mod launch;
@@ -192,16 +224,16 @@ mod queued;
 pub(crate) use self::queued::QueueRefusal;
 mod reply_continue;
 mod snapshot_overflow;
-#[cfg(test)]
-pub(crate) use self::snapshot_overflow::RowCopyProbe;
 pub(crate) use self::snapshot_overflow::{
-    boot_host_overflow_rows, overflow_rows, snapshot_overflow_rows, RowAt, SnapshotOverflow,
-    DEFAULT_HOST_OVERFLOW_ROWS, TRANSFER_ROWS,
+    boot_host_overflow_rows, RowAt, SnapshotOverflow, DEFAULT_SNAPSHOT_OVERFLOW_ROWS, TRANSFER_ROWS,
 };
+#[cfg(test)]
+pub(crate) use self::snapshot_overflow::{overflow_rows, snapshot_overflow_rows, RowCopyProbe};
 mod speculative_only;
 pub(crate) use self::speculative_only::Speculation;
 pub(crate) mod stall;
 mod step_plan;
+pub(crate) mod trace_sim;
 mod tuning;
 pub(crate) use self::step_plan::PreparedStepPlan;
 
@@ -529,6 +561,8 @@ mod staging {
         pub(super) launch_index: Option<ember_core::frame::LaunchIndex>,
     }
 
+    /// Bytes the first arena lock asks for. The in-tree gb202 rung stages
+    /// 179,436 B; the arena grows if a package stages more.
     const PREFILL_STAGE_BYTES: usize = 256 << 10;
 
     /// Stage one prefill rung's frame writes from the ladder's locked arena.
@@ -625,7 +659,7 @@ mod staging {
 
     impl PrefillStage {
         /// Leak any locked arena on SIGINT/stop teardown so `cuMemFreeHost` is
-        /// never invoked against a dead or busy CUDA context.
+        /// never invoked against a dead or busy CUDA context (#563).
         pub(super) fn forget_for_stop(&mut self) {
             if let Some(arena) = self.arena.take() {
                 std::mem::forget(arena);
@@ -751,18 +785,18 @@ const LANE_WITNESS_CAPACITY: usize = 4096;
 /// digests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LaneWitnessRecord {
-    digest: String,
-    tokens: usize,
-    usage: usize,
+    pub(crate) digest: String,
+    pub(crate) tokens: usize,
+    pub(crate) usage: usize,
     /// Whether the digest is provable from the lane's published answer and
     /// counters. A dense lane with `ignore_eos`/`min_tokens` can suppress a
     /// terminal id between published tokens; that id is neither in `out` nor
     /// in `pending`, so the record is inexact and the front falls back to the
     /// body comparison.
-    exact: bool,
+    pub(crate) exact: bool,
     /// Two lanes shared one front stamp (a multi-choice request): neither
     /// record can be attributed to the front's lane, so the front falls back.
-    ambiguous: bool,
+    pub(crate) ambiguous: bool,
 }
 
 /// A bounded first-in/first-out table of per-lane token witnesses, keyed by the
@@ -788,6 +822,10 @@ impl LaneWitnessTable {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     pub(crate) fn record(&self, key: String, record: LaneWitnessRecord) {
@@ -830,23 +868,31 @@ impl LaneWitnessTable {
 /// at its lane's finalization and keyed by the front's stamp. A missing or
 /// ambiguous record returns `None` (the front falls back to body agreement)
 /// rather than a digest that only covers part of the cohort.
-fn cohort_witness_digest(table: &LaneWitnessTable, stamps: &[&str]) -> Option<(String, bool)> {
-    let mut bytes = Vec::with_capacity(64 + stamps.len() * 64);
-    bytes.extend_from_slice(b"ember-cohort-witness-v1");
-    bytes.extend_from_slice(&(stamps.len() as u64).to_le_bytes());
+pub(crate) fn cohort_witness_digest(
+    table: &LaneWitnessTable,
+    stamps: &[&str],
+) -> Option<(String, bool)> {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"ember-cohort-witness-v1");
+    hasher.update((stamps.len() as u64).to_le_bytes());
     let mut exact = true;
-    for stamp in stamps {
-        let record = table.lookup(stamp)?;
-        bytes.extend_from_slice(&(stamp.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(stamp.as_bytes());
-        bytes.extend_from_slice(&(record.digest.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(record.digest.as_bytes());
-        bytes.extend_from_slice(&(record.tokens as u64).to_le_bytes());
-        bytes.extend_from_slice(&(record.usage as u64).to_le_bytes());
-        bytes.push(u8::from(record.exact));
-        exact &= record.exact;
+    {
+        let inner = table.inner();
+        for stamp in stamps {
+            let record = inner.records.get(*stamp).filter(|r| !r.ambiguous)?;
+            hasher.update((stamp.len() as u64).to_le_bytes());
+            hasher.update(stamp.as_bytes());
+            hasher.update((record.digest.len() as u64).to_le_bytes());
+            hasher.update(record.digest.as_bytes());
+            hasher.update((record.tokens as u64).to_le_bytes());
+            hasher.update((record.usage as u64).to_le_bytes());
+            hasher.update([u8::from(record.exact)]);
+            exact &= record.exact;
+        }
     }
-    Some((hex::encode(ember_core::crypto::sha256(&bytes)), exact))
+    let digest = hasher.finalize();
+    Some((hex::encode(digest), exact))
 }
 
 /// A digest over one lane's committed token ids. Length prefixes keep the
@@ -871,9 +917,63 @@ fn query_value<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
+/// World-wide identity shared by every rank's model card after preflight.
+struct ServedOverlay {
+    package: String,
+    deployment: String,
+    nodes_replaced: usize,
+}
 
 /// One loaded package, ready to answer requests.
 ///
+/// Owner-rank lifetime hold protecting physical KV pages being read
+/// asynchronously over PCIe BAR1 by sibling ranks' `p2p_stream`s during an
+/// in-flight `Wide -> Narrow` Phase-1 mirror.
+///
+/// While `active_pages` is non-empty (only during the 1–2 Wide steps between
+/// `BeginPhase1Mirror` and `CommitWideToNarrow` / `AbortPhase1Mirror`), any
+/// finishing owner lane lease or evicted `SessionCache` entry whose physical
+/// pages overlap `active_pages` is deferred here rather than cleared by
+/// `kv_hygiene` or returned to `kv_pool`, and any existing `SessionCache`
+/// entry backing `active_pages` carries an extra reader pin blocking both
+/// eviction and Two-Tier VMM demotion until every peer rank has synchronized.
+#[derive(Default)]
+pub(in crate::serve) struct Phase1SourceHold {
+    pub(in crate::serve) active_pages: std::collections::HashSet<u32>,
+    pub(in crate::serve) held_leases: Vec<ember_core::PageLease>,
+    pub(in crate::serve) held_entries: Vec<CachedPrefix>,
+    pub(in crate::serve) pinned_seqs: Vec<u64>,
+}
+
+impl Phase1SourceHold {
+    #[inline]
+    pub(in crate::serve) fn is_active(&self) -> bool {
+        !self.active_pages.is_empty()
+            || !self.held_leases.is_empty()
+            || !self.held_entries.is_empty()
+            || !self.pinned_seqs.is_empty()
+    }
+}
+
+/// Reusable resident `PrefixLookup` + `BlockChain` captured by a pre-admission
+/// Wide P2P hydration probe when hydration did not mutate `Serving::cached`.
+///
+/// Consumed once by the immediately following `prefix_admit_inner` call only
+/// when `(ring_key, domain, page_tokens, tokens_ptr, tokens_len, dense_reader,
+/// budget)` match verbatim, eliminating the duplicate `resident_prefix_lookup`
+/// and `PromptTokenCache` mutex probe on every Wide join.
+pub(in crate::serve) struct CachedResidentLookup {
+    pub(in crate::serve) ring_key: (u64, u64),
+    pub(in crate::serve) domain: [u8; 32],
+    pub(in crate::serve) page_tokens: usize,
+    pub(in crate::serve) tokens_ptr: usize,
+    pub(in crate::serve) tokens_len: usize,
+    pub(in crate::serve) dense_reader: bool,
+    pub(in crate::serve) budget: u32,
+    pub(in crate::serve) chain: std::sync::Arc<crate::session_cache::BlockChain>,
+    pub(in crate::serve) lookup: PrefixLookup,
+}
+
 /// This is the state a server keeps between requests: the CUDA context, the
 /// instantiated graphs, the protocol template and the PLE table. Everything
 /// request-specific (the prompt, its frame, its generation) is built per call.
@@ -890,7 +990,7 @@ pub(crate) struct Serving {
     s: SessionSlot,
     /// The opt-in replayable request-body capture (`--capture-dir`). `None` on
     /// the default boot: the two serving seams' capture call is one `if let`.
-    capture: Option<crate::request_capture::RequestCapture>,
+    capture: Option<std::sync::Arc<crate::dogfood::RequestCapture>>,
     /// The package's declared generation-logprob geometry. `None` means absent
     /// (or malformed/unproven and therefore unusable), never an implicit top-K
     /// guess.
@@ -899,6 +999,9 @@ pub(crate) struct Serving {
     /// from `None` so a request gets the named package defect instead of the
     /// generic `logprobs_unavailable`.
     logprob_surface_error: Option<crate::logprobs_claim::SurfaceError>,
+    /// The scored-prefill (prompt logprob) declaration PR #49 emits. Detected
+    /// separately so a request can name the surface and the producer gap
+    /// rather than answer the generic generation-only refusal (docs/87).
     prompt_logprob_surface: PromptLogprobSurface,
     /// The opt-in raw-logit window for GPU acceptance (`EMBER_SERVE_LOGITS_DUMP`).
     logits_dump: Option<crate::logprobs_live::LogitsDump>,
@@ -908,13 +1011,16 @@ pub(crate) struct Serving {
     /// Staging from the package's contracts instead of a captured template.
     contract: bool,
     /// The package's declarations, parsed once at boot. Every request stages
-    /// from these instead of re-reading the 8 MiB manifest tail.
+    /// from these instead of re-reading the 8 MiB manifest tail (docs/60).
     contracts: crate::contract_stage::PackageContracts,
     /// The namespace the package was keyed under: a mismatch surfaces as
     /// `InvalidTag` and reads exactly like damaged crypto.
     namespace: &'static str,
     /// The model id and context the package declares.
     model_id: String,
+    /// The applied experimental overlay, if this boot selected one. `None` is
+    /// the stock boot; discovery then omits the `flare.overlay` block.
+    overlay: Option<ServedOverlay>,
     /// Serving-instance discovery time; the `created` on the model card.
     discovery_created: u64,
     max_tokens: u64,
@@ -934,11 +1040,10 @@ pub(crate) struct Serving {
     /// graph's width; a `batch_capacity: 1` prefill graph is never staged with
     /// more than one lane's rows.
     prefill_batch: PrefillBatch,
-    /// The package's signed prefill graphs with `batch_capacity > 1`, smallest
-    /// token bucket first. Empty on every package measured so far: the DSV41
-    /// catalogue declares `batch_capacity: 1` for all twenty prefill graphs
-    ///, so the serial ladder is the correct path.
+    /// Signed prefill graphs with `batch_capacity > 1`, smallest token bucket first.
     prefill_batches: Vec<BatchGraph>,
+    /// Whether any of those candidates binds a launch-wide sampling or budget input.
+    prefill_shared_sampling: bool,
     /// Whether the cohort gate has printed its one boot-time decision. The
     /// gate is a property of the package, not of a wave; repeating the refusal
     /// on every admission would bury the request lines.
@@ -968,14 +1073,32 @@ pub(crate) struct Serving {
     image_bounds: (u64, u64),
     image_geometry: Option<crate::contract_stage::ImageFrontend>,
     /// AC-coupled RMS floor for the audio no-speech gate. `0.0` disables the
-    /// gate; the default is the compiled no-speech floor.
+    /// gate; the default is the compiled no-speech floor (`docs/84`).
     audio_silence_rms: f32,
+    /// Vision feature slots leased by in-flight image requests. One request owns
+    /// one slot for all of its images; a text request owns none. The pool has one
+    /// slot: only arena slot 0 has been measured as a publish destination, so a
+    /// second slot would replace a clear refusal with a silent wrong answer until
+    /// a package is measured publishing there (docs/80, "Several images" in
+    /// docs/28).
     feature_slots: FeatureSlotPool,
     defaults: Defaults,
     /// Cached prefixes, most recent first. Each owns the snapshot row its closing
     /// snapshot wrote; the row is only reused once the prefix that held it has been
     /// evicted, so a restore can never read a slot a later request overwrote.
-    cached: std::collections::VecDeque<CachedPrefix>,
+    cached: CachedRing,
+    /// Incremental O(1) endpoint-hash `BlockChain` index synchronized with
+    /// `self.cached` by `(ring_id, epoch)`.
+    resident_chain_index: ResidentChainIndex,
+    /// Pin-safe per-rank cache of immutable whole KV blocks harvested from
+    /// follower `LiveMirror`s during Narrow dual-mode serving. Remains empty
+    /// and zero-cost whenever `dp_ep_narrow_lanes == 0`.
+    pub(crate) peer_block_cache: crate::dual_mode::peer_block_cache::DualModePeerBlockCache,
+    /// Persistent per-rank incremental block-digest cache reused across
+    /// consecutive `DualModeEpochState` epochs so idle-to-active transitions
+    /// avoid re-hashing every cached prefix and rebuilding `cached_blocks` /
+    /// `digest_to_page`. Remains empty and zero-cost whenever dual-mode is off.
+    pub(crate) dual_mode_digests: crate::dual_mode::digest_cache::DualModeDigestCache,
     /// The snapshot rows this package offers: `[lo, hi]` inclusive.
     slot_lo: i64,
     slot_hi: i64,
@@ -988,6 +1111,14 @@ pub(crate) struct Serving {
     /// entries. Without this, the ring cursor could hand an in-flight destination
     /// to a replacement before the first request snapshotted.
     reserved_snapshots: std::collections::BTreeSet<i64>,
+    /// Maps monotonic local `CachedPrefix::seq` of a Wide P2P hydrated entry
+    /// to the peer source `checkpoint_id` in `DualModeWorldState` that
+    /// populated it. Keying by `seq` alone (not `(slot, seq)`) stays intact
+    /// across `--snapshot-overflow` slot rekeying (`rekey_slot_in_place`).
+    /// When `invalidate_prefix_entry` rejects the refused row (e.g. refused
+    /// `restore1`), its peer source checkpoint is retired and quarantined so
+    /// subsequent retries do not re-hydrate the same broken source row.
+    wide_p2p_hydrated_sources: std::collections::HashMap<u64, u64>,
     /// Per-request-slot row generation the next admission in that slot claims.
     /// Flare advances the generation of the slot it reuses, not a global
     /// counter: two fresh slots both start at 1, and only a replacement in the
@@ -998,7 +1129,7 @@ pub(crate) struct Serving {
     /// that the epoch is monotonic for its slot. The issuer takes only the
     /// physical slot, so "issued from one slot, staged into another" is not
     /// representable; the check names a future issuer that rewinds a slot's
-    /// counter or bypasses `next_generation`.
+    /// counter or bypasses `next_generation` (docs/384).
     last_admitted_epoch: std::collections::HashMap<i64, i64>,
     /// The PX1 package/session identity, boot facts and capacity. `None` when
     /// `--prefix-cache` is off, where no cache decision or prefix metric exists.
@@ -1010,6 +1141,7 @@ pub(crate) struct Serving {
     /// private journal at request completion. Disabled only where no journal
     /// exists (fixtures and follower ranks).
     pub(crate) cache_events: cache_events::CacheEvents,
+    /// Monotonic insertion sequence for the docs/88 LRU tie-break.
     prefix_seq: u64,
     /// Epoch the cache's activity window measures against. A checkpoint
     /// touched less than `CACHE_ACTIVE_WINDOW_MS` ago is not evicted while an
@@ -1017,7 +1149,7 @@ pub(crate) struct Serving {
     cache_epoch: std::time::Instant,
     /// Ring rows the boot has handed out (store destinations, reply rows,
     /// live-lane reservations): the age clock of the row-eviction account
-    /// (`ChainLink::stored_alloc`). A row
+    /// (`ChainLink::stored_alloc`, docs/1049-reply-continue.md §3). A row
     /// allocation bumps it before the row is reserved.
     ring_alloc_clock: u64,
     /// Finished speculative turns: the second age clock of the row-eviction
@@ -1026,13 +1158,13 @@ pub(crate) struct Serving {
     turn_clock: u64,
     /// Exact or head rows with at least one hit that a reply-driven path
     /// released: the invariant "a reply row never displaces a prefix row that
-    /// has been hit". Every enforcement
+    /// has been hit" (docs/1049-reply-continue.md §3). Every enforcement
     /// makes this impossible; the counter exists so the replay can assert the
     /// invariant per window instead of trusting the review.
     reply_row_displacements: u64,
-    /// Test-only cache clock override (milliseconds since `cache_epoch`), so a
-    /// CPU schedule can age checkpoints without sleeping.
-    #[cfg(test)]
+    /// Virtual cache clock override (milliseconds since `cache_epoch`), so a
+    /// CPU schedule or trace simulator can age checkpoints without sleeping.
+    /// Always `None` during live GPU serving.
     cache_now_override: Option<u64>,
     /// Unused now that only the newest prefix is kept; the startup line still
     /// reports how many snapshot rows the package offers.
@@ -1044,26 +1176,31 @@ pub(crate) struct Serving {
     eos: Vec<u32>,
     /// `--allow-ignore-eos`: accept the benchmark-only `ignore_eos`/`min_tokens`
     /// request controls. Off by default, so a client cannot suppress the
-    /// package's stop ids on a normal deployment.
+    /// package's stop ids on a normal deployment (`docs/186`).
     allow_ignore_eos: bool,
-    /// The automatic exact-end chain: checkpoint a page-aligned
+    /// The automatic exact-end chain (docs/998): checkpoint a page-aligned
     /// prompt's exact end and serve a request whose whole prompt is resident
     /// with `restore` + `resume` instead of prefilling its last page. Enabled
     /// only where the paged session cache and the signed restore/resume graphs
     /// exist; read through [`Serving::full_hit_allowed`].
     exact_resume: bool,
-    /// Turn-level exact continuation: restore at the
+    /// Turn-level exact continuation (docs/998 turnover 2): restore at the
     /// exact prompt end, even inside a page, so the next turn prefills only
     /// new tokens. Requires exact resume and the renderer's `continues_marker`
     /// evidence. See [`Serving::continue_allowed`] and [`Serving::prefix_exact`].
     exact_continue: bool,
-    /// Reply continuation: keep the decode-end
+    /// Reply continuation (docs/1049-reply-continue.md): keep the decode-end
     /// reply row and normalise replayed replies. Requires the exact-continue
     /// arm and a speculative boot; read through
     /// [`Serving::reply_continue_allowed`].
     reply_continue: bool,
+    /// Adaptive hit-rate probe gate for `--reply-continue` decode-end stores
+    /// (`serve/reply_continue.rs`): backs off to sparse probes when consecutive
+    /// reply rows go unhit (replayed traces), resetting immediately on any hit.
+    reply_continue_gate: reply_continue::ReplyContinueGate,
+    pub(crate) trailing_anchor_gate: cache::TrailingAnchorGate,
     /// The automatic Ember-owned overflow tier beside the package's ring
-    ///: exact checkpoints a full ring would evict are demoted into
+    /// (docs/1112): exact checkpoints a full ring would evict are demoted into
     /// it and reply leaves are stored into it, both on virtual rows
     /// (`serve/snapshot_overflow.rs`). `None` when this boot cannot keep reply
     /// rows or has no row to carve.
@@ -1076,7 +1213,7 @@ pub(crate) struct Serving {
     /// `--allow-test-requests`: accept the per-request `ember_test` object
     /// (`session_cache`, `mtp`, `greedy`). Off by default, so a deployment
     /// refuses the namespace unless the operator opted in; an accepted request
-    /// changes only itself (`serve/test_requests.rs`).
+    /// changes only itself (`serve/test_requests.rs`, docs/49).
     allow_test_requests: bool,
     /// Ember-only test switch: stage `top_k = 1` on every request so the
     /// sampler is argmax. Off by default; not conformance, not implied by
@@ -1093,11 +1230,11 @@ pub(crate) struct Serving {
     cors_origins: Vec<String>,
     /// The Anthropic Files API's bounded uploads (`POST /v1/files`), scoped to
     /// the credential that sent each file. Empty until a client uploads.
-    files: files::FileStore,
+    files: std::sync::Arc<files::FileStore>,
     /// Continue a cached prefix instead of prefilling every request. This
     /// selects the legacy single-entry path; the default boot uses the
     /// block-chain session cache, whose GPU record found cached answers
-    /// identical to cold.
+    /// identical to cold (`david/ember#369`).
     prefix_cache: bool,
     /// Use the block-chain index to choose the longest resident span. Enabled
     /// with the automatic session cache; false for the legacy single-entry
@@ -1110,6 +1247,18 @@ pub(crate) struct Serving {
     /// with no speculative graphs (which falls back to the dense ladder). An
     /// incomplete or malformed catalog refuses boot instead.
     mtp_catalog: Option<crate::mtp_serve::SpeculativeCatalog>,
+    /// Embedded `narrow-*` (`TP-Attention + EP-MoE`) speculative catalog for
+    /// dual-mode DP-EP packages (`parallelism.supports_narrow_mode()`); `None`
+    /// on pure-TP and wide-only DP-EP packages.
+    narrow_mtp_catalog: Option<crate::mtp_serve::SpeculativeCatalog>,
+    /// Embedded `cp{G}_*` sharded-KV decode speculative catalog for
+    /// `--dp-ep-cp-sharded-kv-decode` packages (`parallelism.supports_cp_sharded_kv_decode()`);
+    /// `None` on packages without CP sharded-KV decode.
+    cp_decode_mtp_catalog: Option<crate::mtp_serve::SpeculativeCatalog>,
+    /// Embedded `narrow-*` multi-request packed prefill candidates (`None`/empty
+    /// on pure-TP and wide-only DP-EP packages).
+    #[allow(dead_code)]
+    narrow_prefill_batches: Vec<crate::prefill_batch::BatchGraph>,
     /// Per-round draft limit, adaptive prefix selection, verification budget
     /// and survival exponent. Resolved once against the captured catalog.
     mtp_policy: crate::mtp_serve::VerificationPolicy,
@@ -1134,6 +1283,13 @@ pub(crate) struct Serving {
     /// probe instead of a dense calibration request. `None` when the boot has
     /// no receipt path.
     mtp_calibration: Option<crate::mtp_calibration::Store>,
+    /// The leader's live round table: the samples it has observed since the
+    /// last board broadcast. Only rank 0 feeds it (`record_serial_spec_round`)
+    /// and only rank 0's step report carries it. A launch decision must never
+    /// read it directly — that table is ahead of the world between two boards,
+    /// which is the wave-2 launch-gate identity mismatch of #739; read
+    /// [`Self::mtp_round_costs`] instead, or take the round the step plan
+    /// names.
     measured_round_costs: crate::mtp_serve::RoundCosts,
     /// The speculative round the world plan names for the next boundary. The
     /// leader chose the graph, width and lengths from its own live table; the
@@ -1150,6 +1306,11 @@ pub(crate) struct Serving {
     /// field is consumed by one decode step (and cleared on a wave change), so
     /// no second step re-runs a round priced for an earlier boundary state.
     wide_round: Option<std::sync::Arc<CohortPlan>>,
+    /// The world-voted historical narrow round (two to four lanes under both
+    /// the wide family and the default cap; five to seven are above the
+    /// four-lane default cap, where they run the dense control), carried
+    /// verbatim and executed in place with every live lane. Separate from
+    /// `wide_round` so the #841 `priced` marker keeps its meaning.
     legacy_round: Option<std::sync::Arc<crate::serve::LegacyRound>>,
     /// This boundary's plan asked for one fallback plan round after its
     /// joiners/retirements. The flag is a world plan fact; every rank enters
@@ -1177,9 +1338,12 @@ pub(crate) struct Serving {
     /// Whether two-phase split depth-by-confidence (`packed-proposal` ->
     /// `proposal_confidence` -> `packed-verify`) is active for this boot.
     /// Automatically enabled on packages declaring a verified split family and
-    /// `proposal_confidence`, unless disabled via `EMBER_MTP_SPLIT=0`. Always
-    /// false on fused-only packages.
+    /// `proposal_confidence`. Always false on fused-only packages.
     mtp_split_enabled: bool,
+    packed_masks: Option<mtp::packed_mask::PackedMasks>,
+    /// Per-rank front wave-delivery tracker, wired by `serve::run` so DP-EP
+    /// mid-wave joins forget their synthetic wave ids when consumed or purged.
+    pub(in crate::serve) wave_delivery: Option<std::sync::Arc<admission::WaveDelivery>>,
     /// Online causal Dinkelbach depth controller choosing each split round's
     /// `packed-verify` width `P_t` from round `t`'s own draft confidence.
     mtp_split_depth: crate::mtp_serve::split_depth::SplitDepthController,
@@ -1210,10 +1374,21 @@ pub(crate) struct Serving {
     /// its merged copies enqueued once, reused only after a proved stream
     /// sync. Lazily locked; `None` keeps the pageable copies.
     wave_upload: mtp::wave_upload::WaveUpload,
+    /// Persistent write-combined pinned host staging for SA tail Phase-2 H2D
+    /// uploads (`sa_extension_drafts`, `sa_extension_lengths`,
+    /// `speculative_prefix_limits`), avoiding driver pageable bounce copies.
+    sa_upload: mtp::split_stage::sa_pinned_upload::PinnedSaStaging,
     /// The MTP prefill and reply-snapshot path's persistent pinned H2D staging
     /// arena: allocated once per boot and reused across turns once the launch's
     /// serving-stream drain proves the copies consumed.
     prefill_upload: mtp::wave_upload::WaveUpload,
+    /// Alternate pinned H2D staging bank swapped with `prefill_upload` during
+    /// depth-2 event-fenced multi-chunk prefill pipelining so chunk `k + 1`
+    /// packs into idle host memory while chunk `k`'s copies and graph execute
+    /// on the serving stream. Lazily allocated on the first pipelined chunk
+    /// (zero allocation on single-chunk prompts or `--deterministic`).
+    prefill_upload_alt: mtp::wave_upload::WaveUpload,
+    local_state_burst: dp_ep_wave::local_rungs::LocalStateBurstArena,
     /// Device-resident shadow of whitelisted host-written-only speculative
     /// wave control buffers (`sampling_grammar_mask`, `page_tables`, copy
     /// no-proposal rows, etc.). Invalidated before every non-wave staging
@@ -1258,9 +1433,9 @@ pub(crate) struct Serving {
     /// `round`): one buffered row per committed lane-round plus one launch
     /// sample per measured graph. Inert without a journal handle.
     round_journal: RoundJournal,
-    /// The untraced per-minute census (`EMBER_CENSUS`, on by default on rank
-    /// 0). Separate from the trace: the trace formats every round, this
-    /// accumulates one small bucket per launch and prints once a minute.
+    /// The untraced per-minute census (always on on rank 0). Separate from the
+    /// trace: the trace formats every round, this accumulates one small bucket
+    /// per launch and prints once a minute.
     census: Option<RoundCensus>,
     /// The open world round's split inputs: live lanes at the start, whether
     /// any of them runs speculatively, and the one-lane frame decision
@@ -1269,8 +1444,8 @@ pub(crate) struct Serving {
     round_spec: bool,
     round_prepared: Option<(bool, Option<QueueRefusal>)>,
     /// The always-on `ember_planner_*` summary (rank 0 only). It uses the same
-    /// round and launch seams as the census but is not gated by
-    /// `EMBER_CENSUS`; a follower is `None` and emits no planner series.
+    /// round and launch seams as the census; a follower is `None` and emits no
+    /// planner series.
     planner_summary: Option<PlannerSummary>,
     /// A dense launch's graph, real rows and padded rows by its submission
     /// sequence, for the round trace only. A prefetched successor commits one
@@ -1312,13 +1487,24 @@ pub(crate) struct Serving {
     wave_ahead: mtp::WaveAhead,
     /// Scratch stream for the successor's H2D copies, gated on the current
     /// round's completion event so the copies cannot race its reads. Created
-    /// lazily and kept for the process (the context frees it).
+    /// at boot before the KV pool claims remaining VRAM and kept for the process.
     spec_upload_stream: Option<u64>,
     /// Event recorded after the current launch; the upload stream waits on it.
     spec_consumer_event: Option<u64>,
     /// Event recorded after the successor's copies; the serving stream waits on
     /// it before the successor's launch.
     spec_upload_event: Option<u64>,
+    /// Persistent P2P copy stream for dual-mode Narrow/CP4 mirroring, created
+    /// at boot before the KV pool claims remaining VRAM so Wide->Narrow epoch
+    /// transitions never fail `cuStreamCreate: out of memory`.
+    dual_mode_p2p_stream: Option<u64>,
+    /// Persistent completion event for Phase-1 dual-mode P2P copies on
+    /// `dual_mode_p2p_stream`, created at boot and reused across epochs.
+    dual_mode_phase1_event: Option<u64>,
+    /// Owner-rank lifetime hold protecting Phase-1 source KV pages against
+    /// early lane retirement, strict clear, or cache eviction while peers'
+    /// `p2p_stream`s are still reading them over PCIe BAR1.
+    phase1_source_hold: Phase1SourceHold,
     /// The boot's three-build verdict per captured graph. `None` means the
     /// probe could not stage the graph and the post-sync order is kept.
     spec_frame_probe: std::collections::BTreeMap<String, Option<SpecFrameOutcome>>,
@@ -1359,15 +1545,32 @@ pub(crate) struct Serving {
     /// Diagnostic `--diagnostic-forced-decode`: `/v1/completions` may run a
     /// fixed token sequence and return its per-step top-k. Off by default.
     diagnostic_forced_decode: bool,
+    /// Rows one request owns in the state pool, and the stride between lanes:
+    /// `state_slot = 1 + slot * state_block_rows`. One on the dense and ABI-4
+    /// paths; Flare's catalogue-wide `execution_rows` on an ABI-6 boot (eight
+    /// for DSV41's packed family). Every lane of such a boot —
+    /// speculative or dense — uses this one numbering, so a dense joiner can
+    /// never land inside a live speculative lane's block (review 373).
     state_block_rows: i64,
     /// Opt-in per-step timeline (`EMBER_PROFILE_STEPS`): plan / staging / build
     /// / launch / drain / readback for each decode step, one JSON line per rank.
     /// `None` unless the variable names a file (profile.rs).
     step_log: Option<crate::profile::StepLog>,
-    /// Sampled device timeline (`EMBER_STEP_TIMELINE=N`): graph execution, the
-    /// device idle gap and the launch-gate wait, one sample every Nth dense
-    /// step. `None` unless the variable names a stride (step_timeline.rs).
+    /// Sampled device timeline (`EMBER_STEP_TIMELINE=N`): when set, overrides
+    /// the default per-step `/metrics` recording with a stride of `N` steps
+    /// and enables the post-wait wake probe (`step_timeline.rs`).
     step_timeline: Option<crate::step_timeline::StepTimeline>,
+    /// Shared gap flag for always-on per-step device timeline recording when
+    /// `step_timeline` is `None`. Set whenever an armed launch is dropped
+    /// without draining, an event pair is unreadable, or an uninstrumented
+    /// collective (such as a DP-EP zero-live graph) runs on `self.stream`, so
+    /// the next step reports `idle_ns: None` rather than spanning unobserved
+    /// GPU work.
+    timeline_gap: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Host instant when the previous DP-EP active step finished (or a wave
+    /// began), consumed right before launching the next Wide/Narrow GPU step
+    /// to observe `ember_step_stall_us`. Cleared across idle `WaitJoin`/`Done`.
+    dp_ep_step_boundary_started: Option<std::time::Instant>,
     /// The CUDA events the launch currently being staged will record, as
     /// `(begin, end)`. `launch` is `&self`, so the handles ride a `Cell`
     /// instead of a parameter on every launch path; it is set only while a
@@ -1428,11 +1631,22 @@ pub(crate) struct Serving {
     /// The graph a decode step runs, resolved once from the ladder: a batch stages
     /// `decode_graph` for every live lane.
     decode_graph: Option<String>,
+    /// Cached `Arc<str>` matching `decode_graph` so `dense_step_graph` returns
+    /// an O(1) ref-counted handle without allocating a `String` per step.
+    decode_graph_arc: Option<std::sync::Arc<str>>,
+    /// Cached `Arc<str>` for the steady-state `StepReport::prefetch_graph`.
+    cached_prefetch_graph: Option<std::sync::Arc<str>>,
+    /// Leader-only steady-state single-group `StepReport::cover` cache `(width, cover)`
+    /// avoiding per-step `CoverGroup` and slot `Vec` allocations.
+    cached_single_cover: Option<(
+        usize,
+        crate::launch_plan::SharedSlice<crate::launch_plan::CoverGroup>,
+    )>,
     /// The dense launch whose rows have not been committed yet. `Some` means its
     /// graph is on the stream and the next `decode_step` must drain it before any
     /// other decode launch.
     dense_inflight: Option<DenseInflight>,
-    /// Launches a stop abandoned without proof of completion.
+    /// Launches a stop abandoned without proof of completion (#563).
     ///
     /// A launch that was enqueued but never proven complete may still read the
     /// host staging frames its `copy_htod_async` calls point at, so those
@@ -1448,7 +1662,7 @@ pub(crate) struct Serving {
     /// launch may still be inside. Set with the pool freeze; never cleared.
     abandoned_launch: bool,
     /// Whether this rank is returning from the SIGINT stop branch, so
-    /// [`Drop for Serving`] must not run any device teardown.
+    /// [`Drop for Serving`] must not run any device teardown (#563 follow-up).
     ///
     /// After `[  STOP  ] Rank.` the only work left in the rank thread is the
     /// field drops. `Drop for Cuda` is `cuCtxDestroy_v2` over a context that
@@ -1466,6 +1680,12 @@ pub(crate) struct Serving {
     /// admission vote, so a rank that admitted a different set can never pair
     /// its launches with a peer's.
     launch_fingerprint: Option<BatchFingerprint>,
+    /// World-agreed `LaunchGate` graph label override used only by heterogeneous
+    /// DP4-EP4 steps (`ep_hetero_recv_tokens > 0`), where each rank launches its
+    /// own compatible local graph while all ranks synchronize at `LaunchGate` on
+    /// the identical world-step label and fingerprint. `None` on all homogeneous
+    /// steps (TP4 and standard DP4-EP4).
+    launch_gate_graph: Option<String>,
     /// The world's request window in KV pages: the minimum page count over
     /// every rank. Admission uses this, not this rank's own backing, so every
     /// rank makes the same fit decision.
@@ -1478,7 +1698,7 @@ pub(crate) struct Serving {
     /// boundary report is submitted after a joiner's prefill and prices none.
     /// Membership, not `plan.lanes`, therefore decides whether the plan's arm
     /// may be used: a slot reused by a new request on a previous plan must not
-    /// inherit that request's arm.
+    /// inherit that request's arm (`docs/440` §1.3).
     planned_prefill_slots: std::collections::BTreeSet<i64>,
     /// Joining lanes whose admission work (parse/render/match/chain/validate,
     /// lease, staging and first-rung frame/copy) was done while the previous
@@ -1537,6 +1757,10 @@ pub(crate) struct Serving {
     /// rank: the plan is the launch list, not a hint.
     #[cfg(test)]
     prefill_turns: Vec<i64>,
+    /// Multi-request packed prefill launches executed by this rank:
+    /// `(graph_name, physical_slots, total_packed_tokens)`.
+    #[cfg(test)]
+    pub(crate) packed_prefill_launches: Vec<(String, Vec<i64>, usize)>,
     /// The boundary step at which the parked single-path rows ran. `Some` on
     /// the first (and, for a wave, only) deferred drain; a test drives the
     /// real boundary loop and asserts the bound without a GPU.
@@ -1554,7 +1778,7 @@ pub(crate) struct Serving {
     scripted_dense_us: u64,
     /// The scripted step at which a child test raises one real SIGINT, so the
     /// world-less wave stop path is driven at a known step instead of racing
-    /// the first client byte. Absent in production.
+    /// the first client byte (#563, review 3465). Absent in production.
     #[cfg(test)]
     scripted_sigint_at_step: Option<u32>,
     /// A CPU replay has no CUDA session, so the dense-lookahead verdict cannot
@@ -1579,7 +1803,7 @@ pub(crate) struct Serving {
     admission_prefill_chunk: usize,
     /// Whether a continuous join is pending or prefilling right now. A
     /// prefetched dense step stages the same inputs a joining lane's prefill
-    /// stages, so the lookahead is refused on those boundaries.
+    /// stages, so the lookahead is refused on those boundaries (docs/324 §7).
     ///
     /// Rank-local: sampled before the blocking boundary from this rank's
     /// `joining` and the front's live counter. It may gate only a decision
@@ -1590,7 +1814,7 @@ pub(crate) struct Serving {
     /// prefilling, or the admission decision saw an announced join it has not
     /// settled (`continuous::Decision::joins_pending`). Every rank derives it
     /// from the same decision, so the lone-lane pipelining and successor
-    /// pre-fund cannot split on it. Wave mode carries the local flag.
+    /// pre-fund cannot split on it (#998). Wave mode carries the local flag.
     world_join_pending: bool,
     /// The last collective boundary said a peer is decoding. A returning
     /// session's host image may then be promoted through the paced ticket:
@@ -1612,15 +1836,19 @@ pub(crate) struct Serving {
     /// decode launch stages once for every lane. Such a package cannot honor
     /// per-lane temperature or max_tokens in a batch, so the admission seam refuses
     /// a request that disagrees with the lanes already admitted
-    ///
+    /// (`docs/48-batch-mixed-settings.md`).
     decode_shared_sampling: bool,
+    /// Whether the package declares any dense `decode`/`decodeN` graph. A
+    /// package exported speculative-only (`ignition export --mtp-only`)
+    /// declares none; every step that would have been dense then runs on the
+    /// speculative catalog at width one (`docs/design/mtp-only-packages.md`).
     dense_decode: bool,
     /// `submission_sequence`, which the runtime requires positive and monotonic. A
     /// batch keeps its own counter so two lanes' launches never share a number.
     submission: i64,
     /// The cache pages this boot actually backs, whichever mapper produced them (the
     /// package's own declared planes or an arena the runtime placed). A page id past
-    /// it addresses memory nobody mapped, so it bounds every request.
+    /// it addresses memory nobody mapped, so it bounds every request (`docs/43`).
     backed: Option<BackedPages>,
     /// Opt-in fixed KV page allocator (`--kv-pool-pages`). `None` keeps the legacy
     /// static per-lane page slices, byte-for-byte. `Some` leases prompt + answer
@@ -1645,9 +1873,6 @@ pub(crate) struct Serving {
     /// `ok` (it never touches CUDA), the page loaded, and every request died - which reads
     /// as a hung model rather than a dead one.
     context_dead: bool,
-    /// The package's Engram table, built on first use: a request stages the rows the
-    /// previous launch asked for, which is the handshake a replay has no reader for.
-    ple: Option<ember_core::PleTable>,
     /// The Engram arm this boot selected (`--engram`). `full` is the captured
     /// mailbox handshake and the only conformant arm; `skip` is the explicit
     /// non-conformant no-Engram image.
@@ -1663,11 +1888,15 @@ pub(crate) struct Serving {
     self_test_window: self_test::Window,
     /// The front's `/metrics` cache. `None` in a unit-test fixture; production
     /// shares one `Arc` between this serving and its poll front, so a scrape is
-    /// answered without entering the dispatch loop.
+    /// answered without entering the dispatch loop (`docs/520`).
     metrics_snapshot: Option<std::sync::Arc<front::MetricsSnapshot>>,
     /// Prefill launches this rank executed. `ember_step_prefill_turns` reads a
     /// per-boundary delta, so a plan-owned turn and a wave's ladder both count.
     prefill_launches: u64,
+    /// Online measured wall-time medians per prefill/state token bucket,
+    /// populated from real device launches (empty in `--deterministic` and CPU
+    /// replays) and snapshotted onto the leader's `StepReport`.
+    prefill_rung_costs: crate::launch_plan::PrefillCostTracker,
     /// Prefill graph executables the boot catalogue seed uploaded to the
     /// device before `/health`. Pins that the first launch is a device hit and
     /// gives the boot receipt a count; a graph the seed left lazy is not
@@ -1677,9 +1906,22 @@ pub(crate) struct Serving {
     /// `Arc` because a handler clones it before borrowing the session mutably.
     tokenizer: std::sync::Arc<ember_core::Tokenizer>,
     /// The last few renders' ids, so a turn re-tokenizes only its suffix
-    /// (`prompt_token_cache.rs`).
+    /// (`prompt_token_cache.rs`, `docs/454-admitfast-suffix-tokenize.md`).
     /// Shared across ranks on `RankWorld` when a multi-rank world is installed.
     prompt_tokens: std::sync::Arc<std::sync::Mutex<crate::prompt_token_cache::PromptTokenCache>>,
+    raw_body_cache: std::sync::Arc<raw_body_cache::RawChatPrefixCache>,
+    native_schemas: std::sync::Arc<crate::grammar_serve::NativeSchemaCache>,
+    /// True when this DP-EP rank's poll front runs background request
+    /// preparation ([`dp_ep_prep::DpEpPrePrepHandle`]), so local misses record
+    /// a tombstone that lets late background workers skip duplicate work.
+    dp_ep_pre_prep_active: bool,
+    /// Ephemeral single-use resident lookup captured by a Wide P2P hydration
+    /// probe immediately before `prefix_admit_inner` so a non-hydrating probe
+    /// never repeats `resident_prefix_lookup` or `PromptTokenCache` locking.
+    pending_resident_lookup: Option<CachedResidentLookup>,
+    /// Ephemeral single-use pre-computed resident `BlockChain` built off-rank
+    /// by a DP-EP background prep worker for the lane currently being admitted.
+    pending_local_chain: Option<std::sync::Arc<crate::session_cache::BlockChain>>,
     /// The committed-token witness of recently finished front-stamped lanes.
     /// A continuous `Join` has no point-in-time completion-table read, so the
     /// world front compares these per-lane records instead.
@@ -1704,8 +1946,9 @@ pub(crate) struct Serving {
     /// committed step's event so it never waits for the prefetched step.
     readback_stream: u64,
     hash_va: Option<u64>,
-    /// The Engram/PLE table, when the package has one. A dense package has no
-    /// PLE rows, and the contract path never stages them.
+    /// Legacy Engram mailbox geometry resolved from immutable package metadata
+    /// at boot. Both frame decode and MTP use this result, including `None`
+    /// for packages served by the separate Engram catalog.
     table: Option<ember_core::PleTable>,
     /// The cached prefix, once a request has established one:
     /// (state slot, tokens cached, next snapshot destination, generation).
@@ -1722,7 +1965,7 @@ pub(crate) struct Serving {
     /// native Jinja template, with the package's native parser. An unrecognised
     /// or absent declaration is refused by this value, never rendered ImStart.
     chat: crate::chat_frontend::ChatFrontend,
-    /// Ordinal of the next profiled request (`EMBER_PROFILE`); 0 when
+    /// Ordinal of the next profiled request (`EMBER_PROFILE`, docs/60); 0 when
     /// profiling is off and never read then.
     profile_seq: u64,
     /// A CPU test's stand-in for the device scratch: the page the drain would
@@ -1750,7 +1993,7 @@ pub(crate) struct Serving {
 }
 
 impl Drop for Serving {
-    /// Never free or fence what a stop could not prove complete.
+    /// Never free or fence what a stop could not prove complete (#563).
     ///
     /// A launch abandoned at a stop keeps the host staging frames its queued
     /// `copy_htod_async` calls read, so a `DenseInflight` that reached
@@ -1765,10 +2008,24 @@ impl Drop for Serving {
     /// H2D may still read `MailboxTable.staging` and its mapped flag. A
     /// delivery that reports itself [`staging_unproven`] is therefore taken and
     /// leaked — the pinned planes and the consumer events are never freed
-    /// — but its worker threads are joined first
+    /// (#563 review 3499) — but its worker threads are joined first
     /// (`MailboxDelivery::join_at_stop`): a live mailbox thread outlives
     /// `_exit(0)`, and `exit_group` waits for a gather inside an
-    /// uninterruptible read with no bound the drain can see.
+    /// uninterruptible read with no bound the drain can see (#603).
+    ///
+    /// A SIGINT stop goes further and leaks both device owners whole (#563
+    /// follow-up). After `[  STOP  ] Rank.` the rank's remaining work is the
+    /// field drops, and the two that touch the driver have no timeout: `Drop
+    /// for Cuda` is `cuCtxDestroy_v2` over the package's whole virtual
+    /// mapping, every module and every built graph exec, and `Drop for
+    /// MailboxDelivery` frees pinned planes and destroys events. A rank inside
+    /// `cuCtxDestroy_v2` also keeps the watchdog's `_exit(130)` from
+    /// completing (`exit_group` waits for the driver call), which is why the
+    /// receipt's SIGINT→exit is 17–32 s while the FAIL line names 10 s. The
+    /// process is exiting, so the session, the delivery and the timeline event
+    /// are reclaimed by the process exit instead of dropped. The worker
+    /// threads are still joined: leaking a thread is not a terminal
+    /// disposition, because the kernel waits for it after the clean exit.
     ///
     /// [`staging_unproven`]: crate::engram_delivery::MailboxDelivery::staging_unproven
     fn drop(&mut self) {
@@ -1779,7 +2036,9 @@ impl Drop for Serving {
         // owning is torn down; an explicit stop path already flushed, and this
         // covers a fixture or early return.
         self.flush_round_journal();
-        let stopping = self.stop_disposition || shutdown::requested();
+        let stopping = self.stop_disposition
+            || shutdown::requested()
+            || (shutdown::installed() && shutdown::stop_or_world_aborted());
         self.host_tier.release_staging(stopping);
         // A staged successor owns host bytes an asynchronous H2D on the staging
         // stream may still read, and an in-flight round owns its own. Prove
@@ -1838,10 +2097,10 @@ impl Drop for Serving {
         self.release_queued_at_drop(stopping);
         let armed = self.dense_inflight.take();
         let retired = std::mem::take(&mut self.retired_launches);
-        // The dispatch loop's stop branch, or any drop after the flag was
-        // published (a wave error the stop produced), takes the leak. The
+        // The dispatch loop's stop/world-abort branch, or any drop after the
+        // stop or runtime-world-abort flag was published, takes the leak. The
         // record list is forgotten below either way.
-        if self.stop_disposition || shutdown::requested() {
+        if stopping {
             if let Some(scratch) = self.pending_page_scratch.take() {
                 std::mem::forget(scratch);
             }
@@ -1852,13 +2111,16 @@ impl Drop for Serving {
             // delivery itself is still leaked, so its pinned planes and consumer
             // events are not freed under a queued H2D — but no thread outlives
             // `main`'s `_exit(0)`, where `exit_group` would wait for it with no
-            // bound at all.
+            // bound at all (#603 receipt c26322).
             if let Some(delivery) = self.engram_delivery.as_mut() {
                 delivery.abort_at_stop();
                 delivery.join_at_stop();
             }
             if let Some(event) = self.retired_timeline_end.take() {
                 std::mem::forget(event);
+            }
+            if let Some(pool) = self.spec_timeline_event_pool.take() {
+                std::mem::forget(pool);
             }
             for ev in std::mem::take(&mut self.event_pool) {
                 std::mem::forget(ev);
@@ -1869,12 +2131,27 @@ impl Drop for Serving {
             if let Some(arena) = self.mtp_upload_arena.take() {
                 std::mem::forget(arena);
             }
+            if let Some(tier) = self.overflow.take() {
+                tier.forget_for_stop();
+            }
+            if let Some(pending) = self.pending_page.take() {
+                std::mem::forget(pending);
+            }
+            if let Some(masks) = self.packed_masks.as_mut() {
+                masks.forget_cuda_for_stop();
+            }
             self.contract_stage.forget_for_stop();
-            self.wave_ahead.leak_if_inflight();
+            std::mem::forget(std::mem::take(&mut self.wave_ahead));
+            std::mem::forget(std::mem::take(&mut self.wave_upload));
+            std::mem::forget(std::mem::take(&mut self.prefill_upload));
+            std::mem::forget(std::mem::take(&mut self.prefill_upload_alt));
+            std::mem::forget(std::mem::take(&mut self.local_state_burst));
+            std::mem::forget(std::mem::take(&mut self.wide_stage));
             if let Some(delivery) = self.engram_delivery.take() {
                 std::mem::forget(delivery);
             }
             self.s.forget_for_stop();
+            self.sa_upload.forget_for_stop();
             for record in retired {
                 std::mem::forget(record);
             }
@@ -1882,6 +2159,19 @@ impl Drop for Serving {
                 std::mem::forget(record);
             }
             return;
+        }
+        // Drain every cross-rank P2P / HtoD reader pin referencing this rank's
+        // physical or virtual overflow snapshot rows before `self.overflow`
+        // (and its pinned host slabs / device buffer) and `self.s` drop.
+        self.retire_all_parked_checkpoints_blocking();
+        if self.s.session.is_some() {
+            if let Some(ev) = self
+                .overflow
+                .as_mut()
+                .and_then(crate::serve::snapshot_overflow::SnapshotOverflow::take_write_event)
+            {
+                let _ = self.s.cuda.event_destroy(ev);
+            }
         }
         // A record here armed a ticket that will never be finished; clearing
         // the ledger is host state, done without the transfer-stream waits.
@@ -1999,7 +2289,8 @@ impl RequestStamp {
         if token.len() <= native::MAX_TOOL_CALL_ID_LEN - "call-ember-".len() {
             format!("call-ember-{token}")
         } else {
-            native::compact_tool_call_id(token, 0)
+            let mut buf = [0; native::MAX_TOOL_CALL_ID_LEN];
+            native::compact_tool_call_id(token, 0, &mut buf).to_owned()
         }
     }
 
@@ -2047,6 +2338,14 @@ fn direct_mint() -> (u64, String) {
 }
 
 impl Serving {
+    /// Shared prep may run on a follower that owns neither collector.
+    pub(crate) fn keep_batch_payload(&self) -> bool {
+        match self.rank_world_ref() {
+            Some(world) => world.keep_batch_payload,
+            None => self.capture.is_some() || self.metrics.request_log.is_some(),
+        }
+    }
+
     /// Record this boot's one-lane dense window beside the package receipt so
     /// the next boot's first one-lane request can take the speculative arm.
     ///
@@ -2074,7 +2373,7 @@ impl Serving {
     /// The Engram delivery is passed so the dump can drain the transfer
     /// streams that a lookahead armed after the model-stream sync: its HtoD
     /// runs on a non-blocking stream, and the dump's legacy-stream copy is not
-    /// ordered against it.
+    /// ordered against it (`docs/566`).
     fn dump_logits(&mut self) -> Result<()> {
         let Some(dump) = self.logits_dump.as_mut() else {
             return Ok(());
@@ -2118,28 +2417,71 @@ impl Serving {
             live.state_slot =
                 crate::contract_stage::speculative_state_slot(live.slot, catalog.execution_rows());
         }
-        let store_boundary = self.mtp_store_boundary(
-            live.ids.len(),
-            live.session_boundary,
-            resume.prefix_len,
-            self.prefix_exact(live.exact_end_ok),
-        );
-        let state = self.stage_mtp_lane(
-            &live.ids,
-            live.budget.max(1),
-            resume,
-            &live.pages,
-            live.slot,
-            live.state_slot,
-            self.mtp_catalog
-                .as_ref()
-                .map_or(1, crate::mtp_serve::SpeculativeCatalog::execution_rows),
-            &live.sampling,
-            live.eos,
-            host_stop,
-            store_boundary,
-            cohort,
-        )?;
+        let execution_rows = self
+            .mtp_catalog
+            .as_ref()
+            .map_or(1, crate::mtp_serve::SpeculativeCatalog::execution_rows);
+        let state = if !live.images.is_empty() {
+            let feature_slot = live.vision_feature_slot();
+            anyhow::ensure!(
+                feature_slot >= 0,
+                "an image MTP batch lane was admitted without a leased vision feature slot"
+            );
+            self.stage_mtp_media_lane(
+                mtp::MtpMedia {
+                    images: &live.images,
+                    feature_slot,
+                },
+                &live.ids,
+                live.budget.max(1),
+                resume,
+                &live.pages,
+                live.slot,
+                live.state_slot,
+                execution_rows,
+                &live.sampling,
+                live.eos,
+                host_stop,
+                cohort,
+            )?
+        } else {
+            let store_boundary = self.mtp_request_store_boundary(
+                live.ids.len(),
+                live.session_boundary,
+                resume.prefix_len,
+                live.cache_bypass(),
+                self.prefix_exact_for_budget(
+                    live.exact_end_ok,
+                    live.budget,
+                    live.cold_reply_head || live.cold_shared_head,
+                ),
+            );
+            if let Some(dual_state) = self.try_stage_dual_checkpoint_mtp_lane(
+                live,
+                resume,
+                execution_rows,
+                host_stop,
+                store_boundary,
+                cohort,
+            )? {
+                dual_state
+            } else {
+                self.stage_mtp_lane(
+                    &live.ids,
+                    live.budget.max(1),
+                    resume,
+                    &live.pages,
+                    live.slot,
+                    live.state_slot,
+                    execution_rows,
+                    &live.sampling,
+                    live.eos,
+                    host_stop,
+                    store_boundary,
+                    cohort,
+                )?
+            }
+        };
         live.mtp_prefill = Some(Box::new(state));
         // The plan reports the rungs that have actually launched; a staged
         // ladder has launched none, so a world prefix/state disagreement can
@@ -2330,6 +2672,10 @@ pub(crate) fn log_planner_fleet_stats(
 }
 
 #[cfg(test)]
+#[path = "agent_conformance.rs"]
+mod agent_conformance;
+
+#[cfg(test)]
 mod cache_plan_bench;
 #[cfg(test)]
 mod tests;
@@ -2337,7 +2683,7 @@ mod tests;
 pub(crate) use tests::run_isolated_test;
 
 #[cfg(test)]
-mod io_parity_tests {
+mod pr38_parity_tests {
     use super::*;
 
     #[test]

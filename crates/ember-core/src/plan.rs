@@ -14,10 +14,10 @@
 //! lies outside its reservation`, `allocation range overflow`,
 //! `rank allocation addresses overlap`, `execution buffer exceeds its allocation`.
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::manifest::{Backing, Device, Directory, Extent, Reservation};
+use crate::rank::plan::{fast_map_with_capacity, FastMap};
 use crate::Result;
 use serde::Serialize;
 
@@ -76,12 +76,12 @@ fn host_page_size() -> u64 {
     })
 }
 
-/// The byte ranges inside `[0, size` that no payload extent fills.
+/// The byte ranges inside `[0, size)` that no payload extent fills.
 ///
 /// [`Allocation::stored`] is the **sum** of the extent lengths, not the end of a
 /// prefix. A package may place a tensor at a non-zero destination offset inside
 /// a multi-tensor allocation, and extents need not be adjacent. A boot pass
-/// that clears `[stored, size` for such an allocation erases package bytes, so
+/// that clears `[stored, size)` for such an allocation erases package bytes, so
 /// callers that want "the bytes the package never supplies" must use this
 /// complement of the union of the extents instead.
 ///
@@ -113,7 +113,7 @@ pub fn package_free_ranges(size: u64, extents: &[Extent]) -> Vec<(u64, u64)> {
     free
 }
 
-/// Bytes of stored payload a `[stored, size` tail clear would have erased.
+/// Bytes of stored payload a `[stored, size)` tail clear would have erased.
 ///
 /// This is the diagnostic that names the allocations the old prefix model
 /// mis-classified. It is zero for a package whose extents fill a prefix.
@@ -166,12 +166,28 @@ pub struct LoadPlan {
     pub notes: Vec<String>,
 }
 
-fn arena_of(res: &[Reservation], addr: u64, size: u64) -> Option<usize> {
-    res.iter().position(|r| {
-        r.base
-            .checked_add(r.size)
-            .is_some_and(|end| addr >= r.base && addr.saturating_add(size) <= end)
-    })
+#[inline]
+fn arena_of_bounds(
+    bounds: &[Option<(u64, u64)>],
+    addr: u64,
+    size: u64,
+    hint: &mut usize,
+) -> Option<usize> {
+    let end = addr.saturating_add(size);
+    if let Some(Some((base, r_end))) = bounds.get(*hint) {
+        if addr >= *base && end <= *r_end {
+            return Some(*hint);
+        }
+    }
+    for (idx, bound) in bounds.iter().enumerate() {
+        if let Some((base, r_end)) = bound {
+            if addr >= *base && end <= *r_end {
+                *hint = idx;
+                return Some(idx);
+            }
+        }
+    }
+    None
 }
 
 impl LoadPlan {
@@ -185,6 +201,21 @@ impl LoadPlan {
         let mut allocations = Vec::with_capacity(dir.devices.len());
         let mut model_bytes = 0u64;
         let mut stored_bytes = 0u64;
+        let mut inline_bounds: [Option<(u64, u64)>; 16] = [None; 16];
+        let heap_bounds: Vec<Option<(u64, u64)>>;
+        let res_bounds: &[Option<(u64, u64)>] = if reservations.len() <= inline_bounds.len() {
+            for (slot, r) in inline_bounds.iter_mut().zip(reservations.iter()) {
+                *slot = r.base.checked_add(r.size).map(|end| (r.base, end));
+            }
+            &inline_bounds[..reservations.len()]
+        } else {
+            heap_bounds = reservations
+                .iter()
+                .map(|r| r.base.checked_add(r.size).map(|end| (r.base, end)))
+                .collect();
+            &heap_bounds
+        };
+        let mut last_arena = 0usize;
 
         for d in &dir.devices {
             let extents: u64 = d
@@ -227,18 +258,19 @@ impl LoadPlan {
             model_bytes = model_bytes
                 .checked_add(d.size)
                 .ok_or_else(|| crate::Error::Manifest("total model bytes overflow u64".into()))?;
-            let arena = match arena_of(reservations, d.va, d.size.max(d.size2)) {
-                Some(a) => a,
-                None => {
-                    if d.va != 0 && d.name.starts_with("device-") {
-                        violations.push(format!(
-                            "{} at {:#x} (+{} B) is outside every reservation",
-                            d.name, d.va, d.size
-                        ));
+            let arena =
+                match arena_of_bounds(res_bounds, d.va, d.size.max(d.size2), &mut last_arena) {
+                    Some(a) => a,
+                    None => {
+                        if d.va != 0 && d.name.starts_with("device-") {
+                            violations.push(format!(
+                                "{} at {:#x} (+{} B) is outside every reservation",
+                                d.name, d.va, d.size
+                            ));
+                        }
+                        usize::MAX
                     }
-                    usize::MAX
-                }
-            };
+                };
             if d.memory == crate::manifest::Memory::MappedHost || d.name.starts_with("host-") {
                 // `Cuda::map_host_at` calls `mmap` at this exact VA with
                 // `MAP_FIXED_NOREPLACE` and then registers the range. The
@@ -301,11 +333,15 @@ impl LoadPlan {
         // address space and are allowed to alias what this rank owns (the
         // owner's range is the view), so they are excluded here exactly as
         // `RankSchedule` excludes them from owned-allocation disjointness.
-        let mut sorted: Vec<&Allocation> = allocations
-            .iter()
-            .filter(|a| a.va != 0 && a.memory != crate::manifest::Memory::Peer)
-            .collect();
-        sorted.sort_by_key(|a| a.va);
+        let mut sorted: Vec<&Allocation> = Vec::with_capacity(allocations.len());
+        for a in &allocations {
+            if a.va != 0 && a.memory != crate::manifest::Memory::Peer {
+                sorted.push(a);
+            }
+        }
+        if !sorted.is_sorted_by_key(|a| a.va) {
+            sorted.sort_by_key(|a| a.va);
+        }
         for w in sorted.windows(2) {
             let (a, b) = (w[0], w[1]);
             match a.va.checked_add(a.size.max(a.declared)) {
@@ -326,12 +362,12 @@ impl LoadPlan {
         // Scheduler buffers must land inside a declared allocation.
         let mut buffers = Vec::with_capacity(dir.scheduler.as_ref().map_or(0, |s| s.buffers.len()));
         if let Some(s) = &dir.scheduler {
-            // Only pay HashMap construction when the device table is large
+            // Only pay FastMap construction when the device table is large
             // enough to amortize hashing; preserve `dir.device(name)`
             // first-match semantics either way.
-            let device_by_name: Option<HashMap<&str, &Device>> =
-                (dir.devices.len() > 128 && s.buffers.len() > 16).then(|| {
-                    let mut map = HashMap::with_capacity(dir.devices.len());
+            let device_by_name: Option<FastMap<&str, &Device>> =
+                (dir.devices.len() > 32 && s.buffers.len() > 8).then(|| {
+                    let mut map = fast_map_with_capacity(dir.devices.len());
                     for d in &dir.devices {
                         map.entry(d.name.as_str()).or_insert(d);
                     }
@@ -344,11 +380,11 @@ impl LoadPlan {
                 }
             };
             for b in &s.buffers {
-                let (device, offset, selector) = match &b.backing {
+                let (device, offset, selector, prefetched) = match &b.backing {
                     Backing::Device { device, offset } => {
-                        (Some(device.clone()), Some(*offset), None)
+                        (Some(device.clone()), Some(*offset), None, None)
                     }
-                    Backing::Kv { selector } => (None, None, Some(selector.clone())),
+                    Backing::Kv { selector } => (None, None, Some(selector.clone()), None),
                     // A backing that names a real device but carries no offset
                     // means offset 0: protobuf omits a zero scalar, so the field is
                     // simply absent. That lost `vision_interpolation_weights` (zero
@@ -360,18 +396,24 @@ impl LoadPlan {
                     // described by some other mechanism, and pretending it starts at
                     // zero makes it look like an overflow.
                     Backing::Other { name, .. } => {
-                        let fits =
-                            lookup_device(name).is_some_and(|d| b.capacity <= d.size.max(d.size2));
-                        (Some(name.clone()), if fits { Some(0) } else { None }, None)
+                        let found = lookup_device(name);
+                        let fits = found.is_some_and(|d| b.capacity <= d.size.max(d.size2));
+                        (
+                            Some(name.clone()),
+                            if fits { Some(0) } else { None },
+                            None,
+                            found,
+                        )
                     }
                 };
                 if let (Some(dev), Some(off)) = (&device, offset) {
-                    match lookup_device(dev) {
+                    let found = prefetched.or_else(|| lookup_device(dev));
+                    match found {
                         Some(d) => {
                             // `capacity` is a **byte** count, not an element
                             // count: all 57 device-backed buffers fit their
                             // allocation exactly under that reading and only
-                            // 44 do under capacity*width(). e.g. token_ids
+                            // 44 do under capacity*width(). (e.g. token_ids
                             // 32768 B = 4096 int64 tokens = the prefill chunk;
                             // page_tables 262144 B = 65536 int32 pages.)
                             let limit = d.size.max(d.size2);
@@ -444,7 +486,7 @@ impl LoadPlan {
         self.allocations.iter().filter(|a| a.extents > 0)
     }
 
-    /// Whether `[va, va + len` lies inside one allocation this plan maps as
+    /// Whether `[va, va + len)` lies inside one allocation this plan maps as
     /// process host memory.
     ///
     /// `build_with` refuses a mapped-host allocation whose address or size is
@@ -467,7 +509,7 @@ impl LoadPlan {
     }
 
     /// The package's generation-logprob capability, or `Ok(None)` when it
-    /// declares none. `Err` means the buffers exist
+    /// declares none (`logprobs.rs`; `docs/56`). `Err` means the buffers exist
     /// but do not form the layout the reference runtime accepts — the plan is
     /// loadable but logprobs must not be served from it.
     pub fn logprob_geometry(&self) -> Result<Option<crate::logprobs::LogprobGeometry>> {
@@ -522,35 +564,285 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Manifest;
 
-    fn extent(dst_offset: u64, length: u64) -> Extent {
-        Extent { dst_offset, length }
+    fn dir() -> crate::Directory {
+        let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+        let raw = std::fs::read(format!("{base}/gb202-manifest.bin")).unwrap();
+        Manifest::parse(&raw).unwrap().directory().unwrap()
     }
 
     #[test]
-    fn free_ranges_are_the_complement_of_the_stored_extents() {
-        assert_eq!(package_free_ranges(0x3000, &[]), [(0, 0x3000)]);
-        assert_eq!(package_free_ranges(0x3000, &[extent(0, 0x1000)]), [(0x1000, 0x3000)]);
+    fn reservations_are_the_three_arenas() {
+        let d = dir();
+        assert_eq!(d.reservations.len(), 3);
+        assert_eq!(d.reservations[0].base, 0x0800_0000_0000);
+        assert_eq!(d.reservations[0].size, 80_530_636_800);
+        assert_eq!(d.reservations[2].base, 0x0880_0000_0000);
+    }
+
+    #[test]
+    fn load_plan_matches_the_boot_transcript() {
+        let plan = LoadPlan::build(&dir()).unwrap();
+        // docs/09 recorded: 74.8 GiB allocated, 72.4 GiB loaded, c16.
+        assert!(
+            (LoadPlan::gib(plan.model_bytes) - 74.8).abs() < 0.05,
+            "{:.2}",
+            LoadPlan::gib(plan.model_bytes)
+        );
+        assert!(
+            (LoadPlan::gib(plan.stored_bytes) - 72.4).abs() < 0.05,
+            "{:.2}",
+            LoadPlan::gib(plan.stored_bytes)
+        );
+        assert_eq!(plan.concurrency, 16);
+        assert_eq!(plan.kernels, 2704);
+        assert_eq!(plan.modules, 2658);
+        assert_eq!(plan.graphs, 88);
+        assert!(plan.violations.is_empty(), "{:?}", plan.violations);
+    }
+
+    #[test]
+    fn a_real_plan_without_the_buffers_has_no_logprob_capability() {
+        // The gb202 layout declares completion_records and admission buffers but
+        // no `completion_logprobs`/`logprob_requested`, the flarepack signature
+        // (`docs/41` §2.2). The capability comes from the plan, not from a guess.
+        let plan = LoadPlan::build(&dir()).unwrap();
+        assert_eq!(plan.logprob_geometry().unwrap(), None);
+    }
+
+    #[test]
+    fn scheduler_capacity_is_in_bytes() {
+        let d = dir();
+        let s = d.scheduler.as_ref().unwrap();
+        let mut checked = 0;
+        for b in &s.buffers {
+            if let Backing::Device { device, offset } = &b.backing {
+                let dev = d.device(device).unwrap();
+                assert!(
+                    offset + b.capacity <= dev.size.max(dev.size2),
+                    "{} does not fit as bytes",
+                    b.name
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 50, "{checked} device-backed buffers");
+    }
+
+    #[test]
+    fn kv_buffers_name_selectors() {
+        let d = dir();
+        let kv: Vec<_> = d
+            .scheduler
+            .as_ref()
+            .unwrap()
+            .buffers
+            .iter()
+            .filter(|b| matches!(b.backing, Backing::Kv { .. }))
+            .collect();
+        assert_eq!(kv.len(), 39, "13 groups x (K, V, compressed)");
+        assert!(kv.iter().any(|b| b.name == "cache.48.compressed_k_cache"));
+    }
+
+    #[test]
+    fn the_reference_host_allocation_is_page_aligned_and_covered() {
+        let d = dir();
+        let plan = LoadPlan::build(&d).unwrap();
+        let host = plan
+            .allocations
+            .iter()
+            .find(|a| a.is_mapped_host())
+            .expect("the reference package maps host-0");
+        assert_eq!(host.va, 0xc0000000000);
+        assert_eq!(host.size, 528_384);
+        assert!(host.va % 4096 == 0 && host.size % 4096 == 0);
+        // The fixed host mailbox the replay diagnostic reads.
+        assert!(plan.is_mapped_host_range(0xc0000080000, 8));
+        // A device allocation is not host memory, and a range that leaves the
+        // allocation is refused.
+        assert!(!plan.is_mapped_host_range(host.va + host.size, 1));
+        assert!(!plan.is_mapped_host_range(host.va, host.size + 1));
+    }
+
+    #[test]
+    fn a_host_allocation_off_a_page_boundary_is_refused_at_load() {
+        let mut d = dir();
+        let host = d
+            .devices
+            .iter_mut()
+            .find(|device| device.name.starts_with("host-"))
+            .expect("the reference package declares host-0");
+        host.va += 1;
+        let error = LoadPlan::build(&d).unwrap_err().to_string();
+        assert!(error.contains("not 4096-byte aligned"), "{error}");
+
+        let mut d = dir();
+        let host = d
+            .devices
+            .iter_mut()
+            .find(|device| device.name.starts_with("host-"))
+            .unwrap();
+        host.size -= 1;
+        let error = LoadPlan::build(&d).unwrap_err().to_string();
+        assert!(error.contains("not 4096-byte aligned"), "{error}");
+    }
+
+    #[test]
+    fn a_host_allocation_with_no_mapped_size_is_refused_at_load() {
+        let mut d = dir();
+        let host = d
+            .devices
+            .iter_mut()
+            .find(|device| device.name.starts_with("host-"))
+            .unwrap();
+        host.size = 0;
+        let error = LoadPlan::build(&d).unwrap_err().to_string();
+        assert!(error.contains("declares"), "{error}");
+
+        let mut d = dir();
+        let host = d
+            .devices
+            .iter_mut()
+            .find(|device| device.name.starts_with("host-"))
+            .unwrap();
+        host.size2 = host.size + 4096;
+        let error = LoadPlan::build(&d).unwrap_err().to_string();
+        assert!(error.contains("declares"), "{error}");
+    }
+
+    #[test]
+    fn hostile_reservation_and_extent_totals_do_not_panic() {
+        let mut d = dir();
+        d.reservations[0].base = u64::MAX;
+        d.reservations[0].size = 16;
+        let _ = LoadPlan::build(&d);
+
+        let mut d = dir();
+        let dev = d
+            .devices
+            .iter_mut()
+            .find(|device| device.extents.len() >= 2)
+            .unwrap();
+        dev.extents[0].length = u64::MAX;
+        dev.extents[1].length = 1;
+        let error = LoadPlan::build(&d).unwrap_err().to_string();
+        assert!(error.contains("overflows u64"), "{error}");
+    }
+
+    fn extent(dst_offset: u64, length: u64) -> crate::manifest::Extent {
+        crate::manifest::Extent { dst_offset, length }
+    }
+
+    #[test]
+    fn package_free_ranges_are_the_extent_complement() {
+        assert_eq!(package_free_ranges(0x3000, &[]), vec![(0, 0x3000)]);
+        // A prefix leaves exactly its tail.
+        assert_eq!(
+            package_free_ranges(0x3000, &[extent(0, 0x1000)]),
+            vec![(0x1000, 0x3000)]
+        );
+        // `stored` is the sum of lengths (0x1000), but the tensor starts at
+        // 0x1000: the old [stored, size) clear would erase it.
         assert_eq!(
             package_free_ranges(0x3000, &[extent(0x1000, 0x1000)]),
-            [(0, 0x1000), (0x2000, 0x3000)]
+            vec![(0, 0x1000), (0x2000, 0x3000)]
         );
+        // Adjacent extents merge into one stored span.
         assert_eq!(
             package_free_ranges(0x3000, &[extent(0, 0x800), extent(0x800, 0x800)]),
-            [(0x1000, 0x3000)]
+            vec![(0x1000, 0x3000)]
         );
-        assert_eq!(package_free_ranges(0x3000, &[extent(0x2000, 0x2000)]), [(0, 0x2000)]);
+        // Clipping and overlap are safe.
+        assert_eq!(
+            package_free_ranges(0x3000, &[extent(0x2000, 0x2000)]),
+            vec![(0, 0x2000)]
+        );
         assert_eq!(
             package_free_ranges(0x3000, &[extent(0, 0x1000), extent(0x800, 0x1000)]),
-            [(0x1800, 0x3000)]
+            vec![(0x1800, 0x3000)]
         );
     }
 
     #[test]
-    fn a_tail_clear_reports_bytes_it_would_overwrite() {
+    fn a_tail_clear_over_a_non_prefix_extent_names_the_bytes_it_would_erase() {
         let extents = [extent(0x3800, 0x100), extent(0x4400, 0x100)];
-        assert_eq!(bytes_a_tail_clear_would_erase(0x200000, 0x200, &extents), 0x200);
-        assert_eq!(bytes_a_tail_clear_would_erase(0x200000, 0x2000, &[extent(0, 0x2000)]), 0);
+        assert_eq!(
+            bytes_a_tail_clear_would_erase(0x200000, 0x200, &extents),
+            0x200
+        );
+        // A genuine prefix is reported safe.
+        assert_eq!(
+            bytes_a_tail_clear_would_erase(0x200000, 0x2000, &[extent(0, 0x2000)]),
+            0
+        );
     }
 
+    #[test]
+    fn arena_lookup_handles_more_than_16_reservations_and_backing_other_fit_and_overflow() {
+        let mut d = dir();
+        // Add 24 extra disjoint reservations above the inline 16-entry threshold.
+        let base_start = 0x5000_0000_0000u64;
+        for i in 0..24u64 {
+            d.reservations.push(crate::manifest::Reservation {
+                base: base_start + i * 0x10_0000,
+                size: 0x8_0000,
+            });
+        }
+        let target_res_idx = d.reservations.len() - 1;
+        let target_base = d.reservations[target_res_idx].base;
+        d.devices.push(crate::manifest::Device {
+            name: "device-high-arena".into(),
+            size: 0x4_0000,
+            size2: 0x4_0000,
+            storage: String::new(),
+            extents: Vec::new(),
+            va: target_base + 0x1000,
+            memory: crate::manifest::Memory::Device,
+            relocations: 0,
+        });
+        if let Some(sched) = d.scheduler.as_mut() {
+            sched.buffers.push(crate::manifest::SchedulerBuffer {
+                name: "other_fits".into(),
+                dtype: "bfloat16".into(),
+                capacity: 0x2_0000,
+                shape: vec![128, 512],
+                layout: Vec::new(),
+                backing: crate::manifest::Backing::Other {
+                    name: "device-high-arena".into(),
+                    extra: Vec::new(),
+                },
+            });
+            sched.buffers.push(crate::manifest::SchedulerBuffer {
+                name: "other_too_large".into(),
+                dtype: "bfloat16".into(),
+                capacity: 0x10_0000,
+                shape: vec![1024, 512],
+                layout: Vec::new(),
+                backing: crate::manifest::Backing::Other {
+                    name: "device-high-arena".into(),
+                    extra: Vec::new(),
+                },
+            });
+        }
+        let plan = LoadPlan::build(&d).expect("plan with >16 reservations and Backing::Other");
+        let high = plan
+            .allocations
+            .iter()
+            .find(|a| a.name == "device-high-arena")
+            .unwrap();
+        assert_eq!(high.arena, target_res_idx);
+        let fits = plan
+            .buffers
+            .iter()
+            .find(|b| b.name == "other_fits")
+            .unwrap();
+        assert_eq!(fits.offset, Some(0));
+        let too_large = plan
+            .buffers
+            .iter()
+            .find(|b| b.name == "other_too_large")
+            .unwrap();
+        assert_eq!(too_large.offset, None);
+    }
 }

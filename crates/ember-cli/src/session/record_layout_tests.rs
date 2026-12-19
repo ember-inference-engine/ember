@@ -173,6 +173,34 @@ fn a_pinned_page_answers_each_slot_and_keeps_an_unlanded_word_visible() {
     assert_eq!(words, vec![248_044, PENDING_UNLANDED, 11, -1, -1]);
     assert_eq!(landed_or_unsampled(words[1]), -1);
     assert_eq!(landed_or_unsampled(words[0]), 248_044);
+    // Grouped speculative readback borrows the validated usize slot order.
+    let mut from_wave = Vec::new();
+    super::pending_slot_words_into(&page, 0, &[2usize, 1, 0, 3, usize::MAX], &mut from_wave);
+    assert_eq!(from_wave, words);
+}
+
+#[test]
+fn speculative_pending_reads_copy_the_physical_slot_window() {
+    // #998 c98055: all four rank bodies bind an int64[64] request_pending_token.
+    let page: Vec<_> = (0..64i64)
+        .map(|i| if i == 5 { PENDING_UNLANDED } else { i + 100 })
+        .flat_map(i64::to_le_bytes)
+        .collect();
+    for (slots, expected) in [
+        (&[19][..], 152..160),
+        (&[7, 4, 6, 5, 4], 32..64),
+        (&[0, 63], 0..512),
+        (&[3, -1], 0..512),
+        (&[64, 5], 0..512),
+        (&[], 0..512),
+    ] {
+        let range =
+            super::CompletionRows::covering(slots.iter().copied()).pending_range(page.len());
+        assert_eq!(range, expected);
+        let mut words = Vec::new();
+        super::pending_slot_words_into(&page[range.clone()], range.start / 8, slots, &mut words);
+        assert_eq!(words, pending_slot_words(&page, slots));
+    }
 }
 
 /// The bulk reader's row rule is the per-lane pair's: a valid ABI3 row
@@ -293,8 +321,11 @@ fn feedback_uses_mapped_host_covers_pipelined_c1_side_ahead_and_preserves_device
 }
 
 #[test]
-fn cached_pending_page_and_completion_table_match_map_lookups() {
-    let dir = super::staging_test_directory();
+fn cached_pending_page_and_completion_table_match_map_lookups_on_gb202() {
+    let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+    let raw = std::fs::read(format!("{base}/gb202-manifest.bin")).unwrap();
+    let man = ember_core::Manifest::parse(&raw).unwrap();
+    let dir = man.directory().unwrap();
     let plan = ember_core::LoadPlan::build(&dir).unwrap();
     let index = StagingIndex::new(&plan, &dir);
 

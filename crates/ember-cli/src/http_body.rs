@@ -70,18 +70,13 @@ fn content_encoding(headers: &str) -> &str {
         .unwrap_or("identity")
 }
 
-/// Read at most `limit + 1` decoded bytes. Exactly `limit` is accepted.
-///
-/// The read stops as soon as one byte beyond the limit arrives, so neither the
-/// stream's declared sizes nor a decompression bomb can force a larger
-/// allocation.
+/// Finish a bounded decode. Do not grow the output just to probe for EOF.
 fn read_bounded(
     mut reader: impl Read,
-    initial_cap: usize,
+    mut decoded: Vec<u8>,
     limit: usize,
 ) -> Result<Vec<u8>, DecodeError> {
     let cap = limit.saturating_add(1);
-    let mut decoded = Vec::with_capacity(initial_cap.min(limit).min(1024 * 1024));
     let mut buffer = [0u8; 32 * 1024];
     while decoded.len() < cap {
         let want = (cap - decoded.len()).min(buffer.len());
@@ -99,26 +94,57 @@ fn read_bounded(
     }
 }
 
-fn decode_compressed(body: &[u8], encoding: &str, limit: usize) -> Result<Vec<u8>, DecodeError> {
+/// Inflate into the output allocation first. A larger contiguous write lets
+/// DEFLATE resolve backreferences there instead of across short reads.
+fn read_flate(
+    mut reader: impl Read,
+    initial_cap: usize,
+    limit: usize,
+) -> Result<Vec<u8>, DecodeError> {
+    let mut decoded = vec![0; initial_cap];
+    let mut used = 0;
+    while used < decoded.len() {
+        match reader.read(&mut decoded[used..]) {
+            Ok(0) => {
+                decoded.truncate(used);
+                return Ok(decoded);
+            }
+            Ok(n) => used += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(DecodeError::Invalid(error.to_string())),
+        }
+    }
+    read_bounded(reader, decoded, limit)
+}
+
+pub(crate) fn decode_compressed(
+    body: &[u8],
+    encoding: &str,
+    limit: usize,
+) -> Result<Vec<u8>, DecodeError> {
     let invalid = |error: std::io::Error| DecodeError::Invalid(error.to_string());
-    let initial_cap = body.len().saturating_mul(2);
+    let initial_cap = body.len().saturating_mul(2).min(limit).min(1024 * 1024);
     if encoding.eq_ignore_ascii_case("gzip") {
-        read_bounded(flate2::read::MultiGzDecoder::new(body), initial_cap, limit)
-    } else if encoding.eq_ignore_ascii_case("deflate") {
-        read_bounded(flate2::read::ZlibDecoder::new(body), initial_cap, limit)
-    } else if encoding.eq_ignore_ascii_case("br") {
-        read_bounded(
-            brotli::Decompressor::new(body, 16 * 1024),
+        read_flate(
+            flate2::bufread::MultiGzDecoder::new(body),
             initial_cap,
             limit,
         )
+    } else if encoding.eq_ignore_ascii_case("deflate") {
+        read_flate(flate2::bufread::ZlibDecoder::new(body), initial_cap, limit)
+    } else if encoding.eq_ignore_ascii_case("br") {
+        read_bounded(
+            brotli::Decompressor::new(body, 16 * 1024),
+            Vec::with_capacity(initial_cap),
+            limit,
+        )
     } else if encoding.eq_ignore_ascii_case("zstd") {
-        let mut reader = zstd::stream::read::Decoder::new(body).map_err(invalid)?;
+        let mut reader = zstd::stream::read::Decoder::with_buffer(body).map_err(invalid)?;
         // A frame declares its history window in the `Window_Descriptor`.
         // Refuse one above 25 bits (32 MiB) so decompression history stays
         // bounded.
         reader.window_log_max(25).map_err(invalid)?;
-        read_bounded(reader, initial_cap, limit)
+        read_bounded(reader, Vec::with_capacity(initial_cap), limit)
     } else {
         Err(DecodeError::Unsupported)
     }

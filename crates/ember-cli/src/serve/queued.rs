@@ -7,6 +7,12 @@
 //!
 //! Two things make that legal.
 //!
+//! **A different executable.** #613 launched the successor on the
+//! `cuGraphExec` the device was still running, and that `cuGraphLaunch` took
+//! one whole round to return. Boot instantiates every speculative graph a
+//! second time (its *twin*), and a round queues only on an executable the
+//! running round does not hold ([`exec_behind`]).
+//!
 //! **Nothing of N is read after N+1 can write it.** N+1 writes the other
 //! completion frame and the other feedback frame; the one word both rounds
 //! write, the lane's pending token, is copied to pinned host memory by a copy
@@ -450,7 +456,7 @@ impl Serving {
     /// ([`Self::mtp_fetch_ple`]). Those rows are named by the mailbox the
     /// previous round writes, so the next launch cannot precede that read.
     fn host_serves_ple(&self) -> bool {
-        self.ple.is_some()
+        self.table.is_some()
             && ["ple_hashes", "ple_weights", "ple_scales"]
                 .iter()
                 .all(|name| crate::session::buffer_va(&self.s, name).is_some())
@@ -652,6 +658,7 @@ impl Serving {
                 let want_feedback = self.needs_spec_feedback();
                 let reads = super::mtp::AheadReads {
                     frame: inflight.frame,
+                    rows: crate::session::CompletionRows::one(lane.slot),
                     confidence: inflight.split.is_none()
                         && want_feedback
                         && inflight.plan.named.device_prefix
@@ -705,7 +712,7 @@ impl Serving {
         // count (`fund_window_pages`), so a page edge no longer breaks the
         // queue. Its Engram ticket is armed only by the launch that runs it
         // (`submit_spec_round`): behind this round below, or at the next
-        // boundary when a refusal leaves it staged.
+        // boundary when a refusal leaves it staged (#998).
         let queued = voted.and_then(|agreed| {
             if !agreed {
                 reason.get_or_insert(QueueRefusal::WorldVoteNo);
@@ -794,7 +801,17 @@ impl Serving {
                 return Err(error);
             }
         };
-        self.settle_spec_round(live, trace_step, behind)
+        // Overlap one bounded host-tier KV restore slice on `write_stream`
+        // behind the running single-lane speculative round; `wait_spec_round`
+        // fences it right after the stream/readback sync, and the fallback
+        // below guarantees teardown even if `settle_spec_round` errors early.
+        let host_return_shadow = self
+            .enqueue_host_return_shadow(u64::try_from(trace_step.saturating_add(1)).unwrap_or(0));
+        let settled = self.settle_spec_round(live, trace_step, behind);
+        if host_return_shadow {
+            self.finish_host_return_shadow();
+        }
+        settled
     }
 
     /// Print the reason this rank stopped (or resumed) queueing, once per
@@ -823,6 +840,7 @@ impl Serving {
     pub(super) fn wait_spec_round(
         &mut self,
         behind: bool,
+        slot: i64,
     ) -> Result<Option<(RecordLayout, RecycledSpecTable)>> {
         if !behind || self.s.session.is_none() {
             if self.s.session.is_some() {
@@ -830,6 +848,7 @@ impl Serving {
                     let want_feedback = self.needs_spec_feedback();
                     let reads = super::mtp::AheadReads {
                         frame: inflight.frame,
+                        rows: crate::session::CompletionRows::one(slot),
                         confidence: inflight.split.is_none()
                             && want_feedback
                             && inflight.plan.named.device_prefix
@@ -847,12 +866,9 @@ impl Serving {
             if waited.is_err() {
                 self.wave_ahead.leak_if_inflight();
             }
+            self.finish_host_return_shadow();
             return waited.map(|()| None);
         }
-        let copied = self
-            .spec_queue
-            .copied_event
-            .ok_or_else(|| anyhow::anyhow!("a queued launch recorded no pending-word copy"))?;
         if self.wave_ahead.is_in_flight() {
             let waited = self.sync_stream_watched_on(
                 "queued readback",
@@ -863,20 +879,35 @@ impl Serving {
             if waited.is_err() {
                 self.wave_ahead.leak_if_inflight();
             }
+            self.finish_host_return_shadow();
             waited?;
         }
         let frame = self.spec_inflight_round.as_ref().map(|r| r.frame);
+        let copied = self.copy_queued_table(frame, slot);
+        self.finish_host_return_shadow();
+        copied.map(Some)
+    }
+
+    fn copy_queued_table(
+        &mut self,
+        frame: Option<usize>,
+        slot: i64,
+    ) -> Result<(RecordLayout, RecycledSpecTable)> {
+        let copied = self
+            .spec_queue
+            .copied_event
+            .ok_or_else(|| anyhow::anyhow!("a queued launch recorded no pending-word copy"))?;
         let ahead = self.wave_ahead.table();
         let mut raw = RecycledSpecTable::take_or_new();
         let layout = crate::session::read_completion_table_async_from_into(
             &self.s,
             self.readback_stream,
             copied,
-            frame,
+            frame.map(|f| (f, crate::session::CompletionRows::one(slot))),
             ahead,
             raw.as_vec_mut(),
         )?;
-        Ok(Some((layout, raw)))
+        Ok((layout, raw))
     }
 
     /// Read what the round that just ended wrote. `table` is the copy
@@ -916,7 +947,7 @@ impl Serving {
         };
         let mut read = crate::session::settle_read("spec-round", first, stale, || {
             let table = if behind {
-                self.wait_spec_round(true)?
+                Some(self.copy_queued_table(Some(inflight.frame), slot)?)
             } else {
                 None
             };
@@ -1002,6 +1033,7 @@ impl Serving {
                 let (layout, _frame_index) = crate::session::read_completion_frame_into(
                     &self.s,
                     frame,
+                    crate::session::CompletionRows::one(slot),
                     ahead,
                     table.as_vec_mut(),
                 )?;
@@ -1302,7 +1334,7 @@ impl Serving {
     pub(super) fn release_queued_at_drop(&mut self, stopping: bool) {
         let Some(round) = self.spec_queue.round.take() else {
             // Leak any read-ahead arenas still unproven even on a non-stop
-            // teardown so a failed wait never frees active DMA targets.
+            // teardown so a failed wait never frees active DMA targets (#563).
             self.wave_ahead.leak_if_inflight();
             if stopping {
                 std::mem::forget(self.spec_queue.pending_word.take());
@@ -1380,62 +1412,90 @@ impl Serving {
     ///
     /// All or nothing: a boot that cannot hold every twin inside the
     /// allocator margin keeps none and launches one round at a time. The fit
-    /// gates are the speculative ladder's. A deterministic boot never runs the
-    /// one-lane pipeline and builds none.
+    /// gates are the speculative ladder's. Deterministic boots and DP-EP worlds
+    /// never run the one-lane pipeline and build none.
     pub(crate) fn preinstantiate_speculative_twins(&mut self) {
+        let _ = self
+            .preinstantiate_speculative_twins_with_margin(crate::session::PLANE_FREE_MARGIN, true);
+    }
+
+    /// [`Self::preinstantiate_speculative_twins`] with an explicit free-memory
+    /// margin (`margin`). Returns `true` iff no eligible twin was left unbuilt.
+    pub(crate) fn preinstantiate_speculative_twins_with_margin(
+        &mut self,
+        margin: u64,
+        allow_clamped_floor: bool,
+    ) -> bool {
         // Move any retained `CUgraph` templates out up front so every early
         // exit or error path destroys them immediately on drop.
         let mut templates = std::mem::take(&mut self.spec_queue.seed_templates);
         let graphs = self.speculative_ladder();
-        if graphs.is_empty() || self.deterministic {
+        if !should_build_speculative_twins(
+            !graphs.is_empty(),
+            self.deterministic,
+            self.is_dp_ep_world(),
+        ) {
             serve_out!(
                 "[    OK    ] Speculative twins.  no one-lane pipeline on this boot; one launch \
                  per round"
             );
-            return;
+            return true;
         }
-        self.resolve_ple();
         if self.host_serves_ple() {
             serve_out!(
                 "[    OK    ] Speculative twins.  the host serves this package's Engram rows \
                  after each round; one launch per round"
             );
-            return;
+            return true;
         }
         let started = std::time::Instant::now();
         let mut execs: Vec<u64> = Vec::new();
-        let (free_before, free_after) =
-            match self.build_speculative_twins(&graphs, &mut templates, &mut execs) {
-                Ok(free) => free,
-                Err(error) => {
-                    for &exec in &execs {
-                        if let Err(destroy) = self.s.cuda.graph_exec_destroy(exec) {
-                            serve_err!(
-                                "[  warn  ] Speculative twins.  could not release a twin: \
-                                 {destroy:#}"
-                            );
-                        }
+        let mut uploads = super::ladder::LadderUploadBatch::new();
+        let (free_before, free_after) = match self.build_speculative_twins(
+            &graphs,
+            &mut templates,
+            &mut execs,
+            &mut uploads,
+            margin,
+            allow_clamped_floor,
+        ) {
+            Ok(free) => free,
+            Err(error) => {
+                uploads.rollback(|| self.s.cuda.stream_sync(self.stream));
+                for &exec in &execs {
+                    if let Err(destroy) = self.s.cuda.graph_exec_destroy(exec) {
+                        serve_err!(
+                            "[  warn  ] Speculative twins.  could not release a twin: \
+                             {destroy:#}"
+                        );
                     }
-                    self.spec_queue.pending_word = None;
-                    serve_err!(
-                        "[  warn  ] Speculative twins.  {error:#}; released {} twin(s), one launch \
-                         per round",
-                        execs.len()
-                    );
-                    return;
                 }
-            };
+                self.spec_queue.pending_word = None;
+                serve_err!(
+                    "[  warn  ] Speculative twins.  {error:#}; released {} twin(s), one launch \
+                     per round",
+                    execs.len()
+                );
+                return false;
+            }
+        };
+        let uploaded = uploads.commit(
+            || self.s.cuda.stream_sync(self.stream),
+            &mut self.graph_uploads,
+        );
         self.spec_queue.twins = graphs.into_iter().zip(execs).collect();
         self.spec_queue.twins_complete = true;
         serve_out!(
-            "[    OK    ] Speculative twins.  {} graph(s) in {:.1}s; {:.1} MiB resident (free \
-             {:.2} -> {:.2} GiB)",
+            "[    OK    ] Speculative twins.  {} graph(s) ({} uploaded) in {:.1}s; {:.1} MiB \
+             resident (free {:.2} -> {:.2} GiB)",
             self.spec_queue.twins.len(),
+            uploaded,
             started.elapsed().as_secs_f32(),
             free_before.saturating_sub(free_after) as f64 / (1024.0 * 1024.0),
             free_before as f64 / (1024.0 * 1024.0 * 1024.0),
             free_after as f64 / (1024.0 * 1024.0 * 1024.0),
         );
+        true
     }
 
     /// Build one twin per graph into `execs` (the caller releases them on an
@@ -1446,11 +1506,14 @@ impl Serving {
         graphs: &[String],
         templates: &mut SpecSeedTemplates,
         execs: &mut Vec<u64>,
+        uploads: &mut super::ladder::LadderUploadBatch,
+        margin: u64,
+        allow_clamped_floor: bool,
     ) -> Result<(u64, u64)> {
-        let margin = crate::session::PLANE_FREE_MARGIN;
         let free_before = self.s.cuda.mem_info()?.0;
-        let mut free_after = free_before;
-        let mut per_graph = crate::decode_ladder::FIRST_GRAPH_FLOOR;
+        let margin =
+            super::ladder::effective_boot_seed_margin(free_before, margin, allow_clamped_floor);
+        let mut budget = super::ladder::LadderBudget::new(free_before, margin);
 
         // Pre-load only graphs lacking a retained `CUgraph` template (empty on
         // the normal serving boot; used under `EMBER_CAPTURE`/`EMBER_PROFILER_SAFE`
@@ -1481,9 +1544,17 @@ impl Serving {
             if !self.built.contains_key(&self.speculative_launch_key(name)) {
                 anyhow::bail!("{name} has no pre-instantiated executable to pair");
             }
-            let free = self.s.cuda.mem_info()?.0;
-            crate::decode_ladder::fits(free, margin, per_graph, index + 1, graphs.len() - index)
-                .map_err(|refusal| anyhow::anyhow!("{}", refusal.reason(margin)))?;
+            budget
+                .check_before(execs.len(), index + 1, graphs.len() - index, || {
+                    uploads.sync_pending(|| self.s.cuda.stream_sync(self.stream));
+                    self.s.cuda.mem_info().map(|(free, _total)| free)
+                })
+                .map_err(|err| match err {
+                    super::ladder::LadderProbeErr::Probe(error) => error,
+                    super::ladder::LadderProbeErr::Refusal(refusal) => {
+                        anyhow::anyhow!("{}", refusal.reason(margin))
+                    }
+                })?;
             let exec = if let Some(built) = templates.take(name.as_str()) {
                 let res = crate::session::instantiate_built_graph(&mut self.s, &built);
                 crate::session::destroy_built_graph(&self.s.cuda, built);
@@ -1507,15 +1578,33 @@ impl Serving {
                     None,
                 )?
             };
+            uploads.enqueue(name, exec, |e| {
+                self.s.cuda.graph_upload_async(e, self.stream)
+            });
             execs.push(exec);
-            free_after = self.s.cuda.mem_info()?.0;
-            crate::decode_ladder::fits_after(free_after, margin, index + 1)
-                .map_err(|refusal| anyhow::anyhow!("{}", refusal.reason(margin)))?;
-            per_graph = crate::decode_ladder::per_graph(
-                free_before.saturating_sub(free_after),
-                execs.len(),
-            );
+            budget
+                .record_and_maybe_probe(execs.len(), index + 1, || {
+                    uploads.sync_pending(|| self.s.cuda.stream_sync(self.stream));
+                    self.s.cuda.mem_info().map(|(free, _total)| free)
+                })
+                .map_err(|err| match err {
+                    super::ladder::LadderProbeErr::Probe(error) => error,
+                    super::ladder::LadderProbeErr::Refusal(refusal) => {
+                        anyhow::anyhow!("{}", refusal.reason(margin))
+                    }
+                })?;
         }
+        let free_after = budget
+            .finish_probe(graphs.len(), || {
+                uploads.sync_pending(|| self.s.cuda.stream_sync(self.stream));
+                self.s.cuda.mem_info().map(|(free, _total)| free)
+            })
+            .map_err(|err| match err {
+                super::ladder::LadderProbeErr::Probe(error) => error,
+                super::ladder::LadderProbeErr::Refusal(refusal) => {
+                    anyhow::anyhow!("{}", refusal.reason(margin))
+                }
+            })?;
         self.spec_queue.copied_event = Some(self.s.cuda.event_create_disable_timing()?);
         self.spec_queue.pending_word = Some(ember_cuda::Pinned::new(8)?);
         Ok((free_before, free_after))
@@ -1546,6 +1635,14 @@ impl Serving {
     /// Fund the page a lone C1 lane's queued successor would write, before the
     /// pipeline asks to queue it.
     ///
+    /// The ordinary boundary growth funds only the step the plan names.
+    /// `pooled_spec_refusal` instead requires the
+    /// allocator's two-step horizon before a successor may be staged. A lane
+    /// that is within the catalogue width of a page boundary therefore refuses
+    /// for up to that many committed tokens (six rounds on the recorded c48334
+    /// edge) even though the pool has the page free. This seam funds the second
+    /// step at a safe boundary:
+    ///
     /// * one live lane and no join;
     /// * no round queued, drained, staged or in flight for it — growing the
     ///   table would invalidate a page row already on/for the stream;
@@ -1560,7 +1657,7 @@ impl Serving {
     /// Every input is a world fact, so every rank grows the same page suffix
     /// or none. A rank that funded alone left its peers refusing the
     /// pipelined round with `PooledPage`, and the decode-stage vote then
-    /// compared different page rows.
+    /// compared different page rows (#998).
     pub(crate) fn prefund_lone_c1_successor(
         &mut self,
         live: &mut [Live],
@@ -1625,7 +1722,7 @@ impl Serving {
     }
 
     /// Lease the pages the successor staged in this device window needs, from
-    /// the window board's world free count.
+    /// the window board's world free count (#998).
     ///
     /// The boundary pre-fund ([`Self::prefund_lone_c1_successor`]) cannot run
     /// while a round is queued, which is every steady round, so a lane at a
@@ -1788,6 +1885,22 @@ impl Serving {
     }
 }
 
+/// Whether this boot should retain `CUgraph` templates and pre-instantiate
+/// twin speculative executables for the one-lane queued pipeline.
+///
+/// Deterministic boots and DP-EP worlds (`dp_ep_wave.rs`) never enter the
+/// one-lane queued pipeline (`spec_queue.twins`), so skipping twin templates
+/// and executables saves both pre-`/health` boot time and per-GPU VRAM on
+/// DP4-EP4 without changing TP4 or single-rank one-lane pipelining.
+#[inline]
+pub(super) fn should_build_speculative_twins(
+    has_graphs: bool,
+    deterministic: bool,
+    dp_ep_world: bool,
+) -> bool {
+    has_graphs && !deterministic && !dp_ep_world
+}
+
 #[cfg(test)]
 mod template_tests {
     use super::*;
@@ -1866,5 +1979,17 @@ mod template_tests {
             };
         }
         assert!(take_recycled_spec_table().is_empty());
+    }
+
+    #[test]
+    fn speculative_twins_skip_dp_ep_and_deterministic_boots() {
+        // Single-rank and TP4 non-deterministic boots with speculative graphs
+        // retain templates and build one-lane pipeline twins.
+        assert!(should_build_speculative_twins(true, false, false));
+        // DP-EP worlds, deterministic boots, and empty ladders skip dead twins.
+        assert!(!should_build_speculative_twins(true, false, true));
+        assert!(!should_build_speculative_twins(true, true, false));
+        assert!(!should_build_speculative_twins(true, true, true));
+        assert!(!should_build_speculative_twins(false, false, false));
     }
 }

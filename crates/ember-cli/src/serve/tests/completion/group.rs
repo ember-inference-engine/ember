@@ -1,3 +1,4 @@
+//! The `completion` group tests; split out of `completion.rs` unchanged.
 use super::super::protocol::status_line;
 use super::*;
 
@@ -159,7 +160,7 @@ fn completion_group_boot_refusals_name_their_escapes() {
     );
 }
 
-/// Drive the production wave driver, admission and
+/// Review 1795 major 2: drive the production wave driver, admission and
 /// finalization bodies over real prefix tickets, the real snapshot-ring
 /// allocator, real lease admission and the real generation counter. Only
 /// the CUDA stage/prepare/decode transitions are deterministic.
@@ -212,6 +213,10 @@ fn completion_group_real_lanes_advance_generations_and_release_reservations() {
     assert_eq!(body["usage"]["completion_tokens"], 5);
 }
 
+/// Duplicate prompt values are two prompt-usage rows, while only the first
+/// position's first choice publishes a prefix. The real admission still
+/// gives every choice its own ticket/row and the real finalization closes
+/// all of them.
 #[test]
 fn completion_group_real_lanes_count_duplicate_prompts_per_position() {
     let tokenizer = wire_tokenizer();
@@ -244,6 +249,9 @@ fn completion_group_real_lanes_count_duplicate_prompts_per_position() {
     assert_eq!(body["usage"]["completion_tokens"], 5);
 }
 
+/// A decode failure beside an already-finished sibling releases only the
+/// live lane through the real ticket/snapshot lifecycle and writes no
+/// second status line.
 #[test]
 fn completion_group_real_lane_decode_failure_releases_live_siblings() {
     let tokenizer = wire_tokenizer();
@@ -278,6 +286,8 @@ fn completion_group_real_lane_decode_failure_releases_live_siblings() {
     );
 }
 
+/// Cancellation releases every still-live real lane and leaves no ticket or
+/// snapshot reservation behind.
 #[test]
 fn completion_group_real_lane_cancellation_releases_everything() {
     let tokenizer = wire_tokenizer();
@@ -313,6 +323,10 @@ fn completion_group_real_lane_cancellation_releases_everything() {
     assert_eq!(read_reply(client), "", "a cancelled group writes no body");
 }
 
+/// A cancelled group keeps a sibling's completed prompt checkpoint through the
+/// real completion prefix settlement: its ticket closes as a miss (the CPU
+/// host has no signed cache identity, so no entry is inserted) and nothing is
+/// abandoned. The cancelled answer is never published.
 #[test]
 fn completion_group_real_lane_cancellation_settles_a_completed_checkpoint() {
     let tokenizer = wire_tokenizer();

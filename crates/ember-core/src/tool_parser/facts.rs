@@ -16,9 +16,10 @@
 //! * DSML frame and value grammar — `output/dsml.rs` at
 //!   `NVIDIA/hyperflare-inference` commit `18b16e17`, Apache License 2.0
 //!   (Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES and Flare contributors);
-//!   read 2026-11-27. The frame follows the MIT-licensed deepseek-recipe parser.
+//!   read 2026-11-27. The frame follows the Apache-2.0 deepseek-recipe parser.
 //!
-//! Regression tests in `tool_parser/tests.rs` cover:
+//! Proving tests (in `tool_parser.rs`):
+//! * the 258-row corpus at every chunk split — `corpus_fixtures_match_at_every_split`
 //! * the official spaced literal — `dsml_official_spaced_literal_parses_one_call`
 //! * both spellings with either declared separator —
 //!   `dsml_both_spellings_parse_with_either_declared_separator`
@@ -35,7 +36,7 @@ pub const DSML_MAX_CALL_BYTES: usize = 1024 * 1024;
 // Every accepted DSML tag spelling.
 //
 // The official DeepSeek 4.1 encoder declares `tag_separator = " "` and writes
-// `<｜DSML｜ calls>` / `<｜DSML｜ invoke...>`; older model output and Ember
+// `<｜DSML｜ calls>` / `<｜DSML｜ invoke ...>`; older model output and Ember
 // releases use the unspaced `<｜DSML｜tool_calls>` family. Both families (and
 // the space-only mix the old Ember composer produced) are accepted no matter
 // which separator the package declares, so one package reads either encoder's
@@ -81,8 +82,9 @@ pub(super) const DSML_OUTER_OPEN: &[&str] = &[
 
 /// DSML markers recognized in ordinary text. The outer opens start a
 /// structural frame; a bare invoke open starts one only if its name is
-/// declared. Stray closes are recognized so they can be
-/// dropped rather than published as content.
+/// declared (round 2 of #1147). Stray closes are recognized so they can be
+/// dropped rather than published as content (the frozen TC-034 "extra close
+/// frame" row expects no content).
 pub(super) const DSML_TEXT_MARKERS: &[&str] = &[
     "<｜DSML｜ calls>",
     "<｜DSML｜calls>",
@@ -489,6 +491,7 @@ impl NativeParser {
             let key = std::mem::take(&mut self.key);
             let value = self.finish_value_stream(&key, events)?;
             self.push_argument(key, value);
+            self.glm_args_prose = false;
             self.mode = Mode::GlmArgs;
             Ok(true)
         } else {
@@ -510,7 +513,7 @@ impl NativeParser {
         }
         let markers = ["<arg_key>", "</tool_call>", "</arg_value>", "</arg_key>"];
         if let Some((pos, len, index)) = find_marker(&self.buf, &self.kinds, &markers) {
-            if !self.buf[..pos].trim().is_empty() {
+            if self.glm_args_prose || !self.buf[..pos].trim().is_empty() {
                 // A stray argument close is a malformed frame; arbitrary prose
                 // before the tool-call close contradicts the frame.
                 return if index == 1 {
@@ -523,17 +526,24 @@ impl NativeParser {
                 0 => {
                     self.drain_buf(pos + len);
                     self.key.clear();
+                    self.glm_args_prose = false;
                     self.mode = Mode::GlmKey;
                 }
                 1 => {
                     self.drain_buf(pos + len);
                     self.finish_call(events)?;
+                    self.glm_args_prose = false;
                     self.mode = Mode::Text;
                 }
                 _ => return Err(self.fail_emit(AMBIGUOUS)),
             }
             Ok(true)
         } else {
+            let safe = safe_prefix_len(&self.buf, &self.kinds, &markers);
+            if !self.buf[..safe].trim().is_empty() {
+                self.glm_args_prose = true;
+            }
+            self.drain_buf(safe);
             Ok(false)
         }
     }
@@ -550,6 +560,11 @@ impl NativeParser {
         self.typed_or_source(raw, raw)
     }
 
+    /// A `string="false"` value is the JSON text the model wrote. Text that is
+    /// not exactly one JSON value is kept as a string of the raw text, never a
+    /// failed call (official #359, `helios/src/output/dsml.rs:48-61`). Text
+    /// that announced itself as JSON and then failed is the same malformed
+    /// arguments case as the other families.
     pub(super) fn dsml_value(&mut self, raw: &str) -> Value {
         if self.string_literal {
             return Value::String(raw.to_owned());

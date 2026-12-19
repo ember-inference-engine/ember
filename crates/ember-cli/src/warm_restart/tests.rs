@@ -594,6 +594,9 @@ fn streaming_validate_and_coalesced_runs_preserve_refusal_precedence() {
         let fleet = 36 * per_session;
         assert_eq!(per_session, 149_544_960);
         assert_eq!(fleet, 5_383_618_560);
+        // The ticket's 890 B/token arithmetic is the same payload without the
+        // page rounding and without the state rows. The difference is exactly
+        // those two terms, not an approximation.
         let ticket = 36 * 164_500 * 890;
         let rows = 36 * row;
         let padding = 36 * (1_286 * 128 - 164_500) * 890;
@@ -606,6 +609,8 @@ fn streaming_validate_and_coalesced_runs_preserve_refusal_precedence() {
         assert!(framed < DEFAULT_LIMIT_BYTES);
     }
 
+    /// The ticket store's real shape: 8 planes totalling 113,920 B per
+    /// 128-token page, 1,286 pages (164,608 tokens), plus the 3,043,840 B row.
     const REAL_WIDTHS: [u64; 8] = [14_240; 8];
 
     /// A device-free `ParkIo` that generates and verifies bytes from
@@ -662,6 +667,10 @@ fn streaming_validate_and_coalesced_runs_preserve_refusal_precedence() {
         }
     }
 
+    /// The CPU size/timing harness for the ticket's 36-session store. It is
+    /// ignored by default because it writes 5.38 GB; run it to re-measure the
+    /// park/restore wall clock on the host in question. It does not need CUDA
+    /// and it is not a hit-rate claim.
     #[test]
     #[ignore = "writes the 5.41 GB ticket store; run manually"]
     fn the_ticket_store_round_trips_at_a_realistic_size() {
@@ -1283,7 +1292,7 @@ fn streaming_validate_and_coalesced_runs_preserve_refusal_precedence() {
         }
 
         #[test]
-        fn pinned_transfer_error_drains_cleanly_or_poisons_with_fault_stop() {
+        fn pinned_transfer_error_drains_cleanly_or_poisons_with_fault_stop_563() {
             let _ = take_test_fault_stops();
             let widths = vec![4096u64; 2];
             let page_ids = vec![0u32];
@@ -1329,6 +1338,7 @@ fn streaming_validate_and_coalesced_runs_preserve_refusal_precedence() {
             staging.finish_writes_with(&mut ops).expect("finish");
             assert_eq!(ops.row, src_row);
 
+            // 2. Undrained H2D error (#563): stream_sync fails -> poisoned + fault_stop.
             ops.fail_htod_at = Some(ops.htod_calls + 1);
             ops.fail_stream_sync = true;
             let _ = staging
@@ -1352,6 +1362,7 @@ fn streaming_validate_and_coalesced_runs_preserve_refusal_precedence() {
             // Drop of an already-faulted window does not emit a duplicate fault stop.
             assert_eq!(take_test_fault_stops(), 0);
 
+            // 3. Undrained D2H error (#563): stream_sync fails -> poisoned + fault_stop.
             let mut d2h_ops = MockTransferOps::new(2, 2, 4096, 1024);
             d2h_ops.fail_dtoh_at = Some(1);
             d2h_ops.fail_stream_sync = true;

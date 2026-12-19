@@ -6,6 +6,9 @@ pub use super::facts::{DEAD, DEAD_ROW};
 use super::{EngramCatalog, EngramTable};
 use crate::{Error, Result};
 
+mod partitioned;
+use partitioned::{PartitionedWindow, PrefillCol, ORDER4_TILE};
+
 /// Precomputed column parameters for exact Lemire/Barrett 128-bit modulo
 /// reduction without a runtime 64-bit hardware division instruction.
 #[derive(Debug, Clone, Copy, Default)]
@@ -72,6 +75,20 @@ struct OwnedCol {
     offset: u64,
 }
 
+impl OwnedCol {
+    #[inline(always)]
+    fn row(self, word: u64) -> u64 {
+        let q = ((u128::from(word) * u128::from(self.recip)) >> 64) as u64;
+        let rem = word.wrapping_sub(q.wrapping_mul(self.prime));
+        let reduced = if rem >= self.prime {
+            rem - self.prime
+        } else {
+            rem
+        };
+        self.offset + reduced
+    }
+}
+
 /// Inline column capacity covering DSV4.1's 24 canonical heads (and up to 32)
 /// with zero heap allocations in [`EngramHasher::new`].
 const INLINE_MAX_COLUMNS: usize = 32;
@@ -122,23 +139,51 @@ impl FastBlocks {
     }
 }
 
-#[inline(always)]
-fn reduce_owned_block(rolling: u64, cols: &[OwnedCol], out: &mut [u64]) {
-    for (slot, c) in out.iter_mut().zip(cols) {
-        let q = ((u128::from(rolling) * u128::from(c.recip)) >> 64) as u64;
-        let rem = rolling.wrapping_sub(q.wrapping_mul(c.prime));
-        let m = if rem >= c.prime { rem - c.prime } else { rem };
-        *slot = c.offset + m;
+/// Pre-folded [`PrefillCol`] blocks computed once in [`EngramHasher::new`] so
+/// per-lane decode (`push_row_ids_last`) and slice hashing skip repeating 6–24
+/// `PrefillCol::from` (`is_power_of_two` + add) conversions on every call.
+#[derive(Debug, Clone)]
+enum FastPrefill {
+    None,
+    Full24(Box<[[PrefillCol; 8]; 3]>),
+    CompactTp4([PrefillCol; 6]),
+}
+
+impl FastPrefill {
+    fn from_fast_blocks(fast_blocks: Option<&FastBlocks>, span_rows: u64) -> Self {
+        if span_rows > i64::MAX as u64 {
+            return Self::None;
+        }
+        let Some(fb) = fast_blocks else {
+            return Self::None;
+        };
+        let [f0, f1, f2] = fb.slices();
+        if let (Ok(a0), Ok(a1), Ok(a2)) = (
+            <[OwnedCol; 8]>::try_from(f0),
+            <[OwnedCol; 8]>::try_from(f1),
+            <[OwnedCol; 8]>::try_from(f2),
+        ) {
+            return Self::Full24(Box::new([
+                a0.map(PrefillCol::from),
+                a1.map(PrefillCol::from),
+                a2.map(PrefillCol::from),
+            ]));
+        }
+        if let (Ok([a, b]), Ok([c, d]), Ok([e, f])) = (
+            <[OwnedCol; 2]>::try_from(f0),
+            <[OwnedCol; 2]>::try_from(f1),
+            <[OwnedCol; 2]>::try_from(f2),
+        ) {
+            return Self::CompactTp4([a, b, c, d, e, f].map(PrefillCol::from));
+        }
+        Self::None
     }
 }
 
 #[inline(always)]
-fn reduce_owned_block_i64(rolling: u64, cols: &[OwnedCol], out: &mut [i64]) {
+fn reduce_owned_block(rolling: u64, cols: &[OwnedCol], out: &mut [u64]) {
     for (slot, c) in out.iter_mut().zip(cols) {
-        let q = ((u128::from(rolling) * u128::from(c.recip)) >> 64) as u64;
-        let rem = rolling.wrapping_sub(q.wrapping_mul(c.prime));
-        let m = if rem >= c.prime { rem - c.prime } else { rem };
-        *slot = (c.offset + m) as i64;
+        *slot = c.row(rolling);
     }
 }
 
@@ -156,36 +201,11 @@ fn hash_window_u32_to_i64_fast(
     prompt: &[u32],
     window: std::ops::Range<usize>,
 ) -> Vec<i64> {
-    // Two columns per n-gram order on compact TP4. Resolve their widths once
-    // so the inner reductions unroll without variable-length slice splits.
-    if let [a @ [_, _], b @ [_, _], c @ [_, _]] = fast_blocks {
-        return hash_window_order4(token_map, pad, multipliers, [a, b, c], 6, prompt, window);
-    }
-    hash_window_order4(
-        token_map,
-        pad,
-        multipliers,
-        fast_blocks,
-        heads,
-        prompt,
-        window,
-    )
+    PartitionedWindow::compact(fast_blocks).hash(token_map, pad, multipliers, heads, prompt, window)
 }
 
-#[inline(always)]
-fn hash_window_order4(
-    token_map: &[u32],
-    pad: u64,
-    multipliers: [u64; 4],
-    fast_blocks: [&[OwnedCol]; 3],
-    heads: usize,
-    prompt: &[u32],
-    window: std::ops::Range<usize>,
-) -> Vec<i64> {
-    let start = window.start;
-    let end = window.end;
-    let [m0, m1, m2, m3] = multipliers;
-    let [f0, f1, f2] = fast_blocks;
+#[inline]
+fn order4_history(token_map: &[u32], pad: u64, prompt: &[u32], start: usize) -> [u64; 3] {
     let context = start.saturating_sub(3);
     // Only the consecutive valid suffix can contribute to the next n-gram.
     // Resetting all three predecessors at a dead token is equivalent to
@@ -197,33 +217,245 @@ fn hash_window_order4(
             None => [pad; 3],
         };
     }
-    let live_len = end - start;
-    let mut out = vec![0i64; live_len * heads];
-    for (&tok, row_out) in prompt[start..end].iter().zip(out.chunks_exact_mut(heads)) {
-        let Some(&c) = token_map.get(tok as usize) else {
-            history = [pad; 3];
-            row_out.fill(-1);
-            continue;
-        };
-        let c = u64::from(c);
-        let r1 = c.wrapping_mul(m0) ^ history[0].wrapping_mul(m1);
-        let r2 = r1 ^ history[1].wrapping_mul(m2);
-        let r3 = r2 ^ history[2].wrapping_mul(m3);
-        history = [c, history[0], history[1]];
+    history
+}
 
-        let (s0, rest) = row_out.split_at_mut(f0.len());
-        let (s1, s2) = rest.split_at_mut(f1.len());
-        reduce_owned_block_i64(r1, f0, s0);
-        reduce_owned_block_i64(r2, f1, s1);
-        reduce_owned_block_i64(r3, f2, s2);
+#[inline(always)]
+fn order4_words(
+    token_map: &[u32],
+    pad: u64,
+    [m0, m1, m2, m3]: [u64; 4],
+    history: &mut [u64; 3],
+    tok: u32,
+) -> Option<[u64; 3]> {
+    let [h0, h1, h2] = *history;
+    // Pre-combine the history terms while `token_map.get(tok)` resolves so the
+    // dependent chain after `c * m0` is a single parallel XOR per order.
+    let t1 = h0.wrapping_mul(m1);
+    let t2 = t1 ^ h1.wrapping_mul(m2);
+    let t3 = t2 ^ h2.wrapping_mul(m3);
+    let Some(&c) = token_map.get(tok as usize) else {
+        *history = [pad; 3];
+        return None;
+    };
+    let c = u64::from(c);
+    let p0 = c.wrapping_mul(m0);
+    *history = [c, h0, h1];
+    Some([p0 ^ t1, p0 ^ t2, p0 ^ t3])
+}
+
+#[inline(always)]
+fn order4_words_slice_token(
+    token_map: &[u32],
+    pad: u64,
+    [m0, m1, m2, m3]: [u64; 4],
+    pad_words: [u64; 3],
+    history: &mut [u64; 3],
+    tok: i64,
+) -> [u64; 3] {
+    let [h0, h1, h2] = *history;
+    let t1 = h0.wrapping_mul(m1);
+    let t2 = t1 ^ h1.wrapping_mul(m2);
+    let t3 = t2 ^ h2.wrapping_mul(m3);
+    if let Some(&c) = usize::try_from(tok).ok().and_then(|i| token_map.get(i)) {
+        let c = u64::from(c);
+        let p0 = c.wrapping_mul(m0);
+        *history = [c, h0, h1];
+        [p0 ^ t1, p0 ^ t2, p0 ^ t3]
+    } else {
+        *history = [pad; 3];
+        pad_words
     }
-    out
+}
+
+/// Gather compressed ids for `ORDER4_TILE` `i64` tokens into `words`, resetting
+/// history and writing `pad_words` on negative or OOV entries. Uses an explicit
+/// bitmask so `token_map` may contain `u32::MAX`.
+#[inline(always)]
+fn fill_i64_words_tile(
+    token_map: &[u32],
+    pad: u64,
+    [m0, m1, m2, m3]: [u64; 4],
+    pad_words: [u64; 3],
+    history: &mut [u64; 3],
+    tokens: &[i64; ORDER4_TILE],
+    words: &mut [[u64; 3]; ORDER4_TILE],
+) {
+    let mut cs = [0u32; ORDER4_TILE];
+    let map_len = token_map.len() as i64;
+    let mut dead_mask = 0u32;
+    for i in 0..ORDER4_TILE {
+        let tok = tokens[i];
+        if tok >= 0 && tok < map_len {
+            cs[i] = token_map[tok as usize];
+        } else {
+            dead_mask |= 1u32 << i;
+        }
+    }
+    let [mut h0, mut h1, mut h2] = *history;
+    if dead_mask == 0 {
+        for i in 0..ORDER4_TILE {
+            let c = u64::from(cs[i]);
+            let r1 = c.wrapping_mul(m0) ^ h0.wrapping_mul(m1);
+            let r2 = r1 ^ h1.wrapping_mul(m2);
+            let r3 = r2 ^ h2.wrapping_mul(m3);
+            words[i] = [r1, r2, r3];
+            h2 = h1;
+            h1 = h0;
+            h0 = c;
+        }
+    } else {
+        for i in 0..ORDER4_TILE {
+            if (dead_mask & (1u32 << i)) != 0 {
+                h0 = pad;
+                h1 = pad;
+                h2 = pad;
+                words[i] = pad_words;
+            } else {
+                let c = u64::from(cs[i]);
+                let r1 = c.wrapping_mul(m0) ^ h0.wrapping_mul(m1);
+                let r2 = r1 ^ h1.wrapping_mul(m2);
+                let r3 = r2 ^ h2.wrapping_mul(m3);
+                words[i] = [r1, r2, r3];
+                h2 = h1;
+                h1 = h0;
+                h0 = c;
+            }
+        }
+    }
+    *history = [h0, h1, h2];
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn hash_slice_full24(
+    b0: &[PrefillCol; 8],
+    b1: &[PrefillCol; 8],
+    b2: &[PrefillCol; 8],
+    token_map: &[u32],
+    pad: u64,
+    multipliers: [u64; 4],
+    pad_words: [u64; 3],
+    tokens: &[i64],
+    out: &mut Vec<u64>,
+) {
+    let need = tokens.len() * 24;
+    out.reserve(need);
+    let base = out.len();
+    let spare = &mut out.spare_capacity_mut()[..need];
+    let mut history = [pad; 3];
+    let mut words = [[0u64; 3]; ORDER4_TILE];
+    let (chunks, rem_tokens) = tokens.as_chunks::<ORDER4_TILE>();
+    let mut dst_tiles = spare.chunks_exact_mut(ORDER4_TILE * 24);
+    for (tc, dc) in chunks.iter().zip(&mut dst_tiles) {
+        fill_i64_words_tile(
+            token_map,
+            pad,
+            multipliers,
+            pad_words,
+            &mut history,
+            tc,
+            &mut words,
+        );
+        for (&[r1, r2, r3], dst) in words.iter().zip(dc.chunks_exact_mut(24)) {
+            for i in 0..8 {
+                dst[i].write(b0[i].row_u64(r1));
+            }
+            for i in 0..8 {
+                dst[8 + i].write(b1[i].row_u64(r2));
+            }
+            for i in 0..8 {
+                dst[16 + i].write(b2[i].row_u64(r3));
+            }
+        }
+    }
+    for (&tok, dst) in rem_tokens
+        .iter()
+        .zip(dst_tiles.into_remainder().chunks_exact_mut(24))
+    {
+        let [r1, r2, r3] =
+            order4_words_slice_token(token_map, pad, multipliers, pad_words, &mut history, tok);
+        for i in 0..8 {
+            dst[i].write(b0[i].row_u64(r1));
+        }
+        for i in 0..8 {
+            dst[8 + i].write(b1[i].row_u64(r2));
+        }
+        for i in 0..8 {
+            dst[16 + i].write(b2[i].row_u64(r3));
+        }
+    }
+    // SAFETY: `out.reserve(need)` guaranteed capacity `>= base + need`, and
+    // every element in `spare[..need]` (`chunks.len() * ORDER4_TILE * 24` plus
+    // `rem_tokens.len() * 24 == need`) was unconditionally initialized above.
+    unsafe {
+        out.set_len(base + need);
+    }
+}
+
+#[inline(never)]
+fn hash_slice_compact_tp4(
+    live: [PrefillCol; 6],
+    token_map: &[u32],
+    pad: u64,
+    multipliers: [u64; 4],
+    pad_words: [u64; 3],
+    tokens: &[i64],
+    out: &mut Vec<u64>,
+) {
+    let [a, b, c, d, e, f] = live;
+    let need = tokens.len() * 6;
+    out.reserve(need);
+    let base = out.len();
+    let spare = &mut out.spare_capacity_mut()[..need];
+    let mut history = [pad; 3];
+    let mut words = [[0u64; 3]; ORDER4_TILE];
+    let (chunks, rem_tokens) = tokens.as_chunks::<ORDER4_TILE>();
+    let mut dst_tiles = spare.chunks_exact_mut(ORDER4_TILE * 6);
+    for (tc, dc) in chunks.iter().zip(&mut dst_tiles) {
+        fill_i64_words_tile(
+            token_map,
+            pad,
+            multipliers,
+            pad_words,
+            &mut history,
+            tc,
+            &mut words,
+        );
+        for (&[r1, r2, r3], dst) in words.iter().zip(dc.chunks_exact_mut(6)) {
+            dst[0].write(a.row_u64(r1));
+            dst[1].write(b.row_u64(r1));
+            dst[2].write(c.row_u64(r2));
+            dst[3].write(d.row_u64(r2));
+            dst[4].write(e.row_u64(r3));
+            dst[5].write(f.row_u64(r3));
+        }
+    }
+    for (&tok, dst) in rem_tokens
+        .iter()
+        .zip(dst_tiles.into_remainder().chunks_exact_mut(6))
+    {
+        let [r1, r2, r3] =
+            order4_words_slice_token(token_map, pad, multipliers, pad_words, &mut history, tok);
+        dst[0].write(a.row_u64(r1));
+        dst[1].write(b.row_u64(r1));
+        dst[2].write(c.row_u64(r2));
+        dst[3].write(d.row_u64(r2));
+        dst[4].write(e.row_u64(r3));
+        dst[5].write(f.row_u64(r3));
+    }
+    // SAFETY: `out.reserve(need)` guaranteed capacity `>= base + need`, and
+    // every element in `spare[..need]` (`chunks.len() * ORDER4_TILE * 6` plus
+    // `rem_tokens.len() * 6 == need`) was unconditionally initialized above.
+    unsafe {
+        out.set_len(base + need);
+    }
 }
 
 /// Fast path for the 4-multiplier (orders 2, 3, 4) DSV41 Engram hash over a
-/// whole token slice: keeps a 4-element rolling compressed-token window and
-/// precomputed column reciprocals/offsets, avoiding per-head hardware division
-/// and per-position table-offset lookups.
+/// whole token slice: keeps a 3-element rolling compressed-token history in
+/// registers and precomputed column reciprocals/offsets, avoiding per-head
+/// hardware division and per-position table-offset lookups.
 #[allow(clippy::too_many_arguments)]
 fn hash_slice_order4(
     token_map: &[u32],
@@ -231,6 +463,7 @@ fn hash_slice_order4(
     multipliers: &[u64; 4],
     columns: &[ColumnHash],
     fast_blocks: Option<[&[OwnedCol]; 3]>,
+    fast_prefill: &FastPrefill,
     head_width: usize,
     heads: usize,
     compact: bool,
@@ -239,31 +472,47 @@ fn hash_slice_order4(
     tokens: &[i64],
     out: &mut Vec<u64>,
 ) -> Result<()> {
-    let map_len = token_map.len() as i64;
     let [m0, m1, m2, m3] = *multipliers;
+    let pad_r1 = pad.wrapping_mul(m0) ^ pad.wrapping_mul(m1);
+    let pad_r2 = pad_r1 ^ pad.wrapping_mul(m2);
+    let pad_r3 = pad_r2 ^ pad.wrapping_mul(m3);
+    let pad_words = [pad_r1, pad_r2, pad_r3];
+    match fast_prefill {
+        FastPrefill::Full24(blocks) => {
+            let [b0, b1, b2] = blocks.as_ref();
+            hash_slice_full24(
+                b0,
+                b1,
+                b2,
+                token_map,
+                pad,
+                *multipliers,
+                pad_words,
+                tokens,
+                out,
+            );
+            return Ok(());
+        }
+        FastPrefill::CompactTp4(live) => {
+            hash_slice_compact_tp4(*live, token_map, pad, *multipliers, pad_words, tokens, out);
+            return Ok(());
+        }
+        FastPrefill::None => {}
+    }
     if let Some([f0, f1, f2]) = fast_blocks {
+        let mut history = [pad; 3];
         let start = out.len();
         out.resize(start + tokens.len() * heads, 0);
         let dst = &mut out[start..];
-        let mut c_hist = [None::<u64>; 4];
         for (&tok, row_out) in tokens.iter().zip(dst.chunks_exact_mut(heads)) {
-            c_hist[3] = c_hist[2];
-            c_hist[2] = c_hist[1];
-            c_hist[1] = c_hist[0];
-            c_hist[0] = if tok >= 0 && tok < map_len {
-                Some(u64::from(token_map[tok as usize]))
-            } else {
-                None
-            };
-            let mut blocked = c_hist[0].is_none();
-            let p0 = c_hist[0].unwrap_or(pad).wrapping_mul(m0);
-            blocked |= c_hist[1].is_none();
-            let r1 = p0 ^ (if blocked { pad } else { c_hist[1].unwrap() }).wrapping_mul(m1);
-            blocked |= c_hist[2].is_none();
-            let r2 = r1 ^ (if blocked { pad } else { c_hist[2].unwrap() }).wrapping_mul(m2);
-            blocked |= c_hist[3].is_none();
-            let r3 = r2 ^ (if blocked { pad } else { c_hist[3].unwrap() }).wrapping_mul(m3);
-
+            let [r1, r2, r3] = order4_words_slice_token(
+                token_map,
+                pad,
+                *multipliers,
+                pad_words,
+                &mut history,
+                tok,
+            );
             let (s0, rest) = row_out.split_at_mut(f0.len());
             let (s1, s2) = rest.split_at_mut(f1.len());
             reduce_owned_block(r1, f0, s0);
@@ -272,28 +521,14 @@ fn hash_slice_order4(
         }
         return Ok(());
     }
+    let mut history = [pad; 3];
     let b0 = &columns[..head_width];
     let b1 = &columns[head_width..2 * head_width];
     let b2 = &columns[2 * head_width..3 * head_width];
     let all_guaranteed = columns.iter().all(|c| c.offset.is_none() || c.in_bounds);
-    let mut c_hist = [None::<u64>; 4];
     for &tok in tokens {
-        c_hist[3] = c_hist[2];
-        c_hist[2] = c_hist[1];
-        c_hist[1] = c_hist[0];
-        c_hist[0] = if tok >= 0 && tok < map_len {
-            Some(u64::from(token_map[tok as usize]))
-        } else {
-            None
-        };
-        let mut blocked = c_hist[0].is_none();
-        let p0 = c_hist[0].unwrap_or(pad).wrapping_mul(m0);
-        blocked |= c_hist[1].is_none();
-        let r1 = p0 ^ (if blocked { pad } else { c_hist[1].unwrap() }).wrapping_mul(m1);
-        blocked |= c_hist[2].is_none();
-        let r2 = r1 ^ (if blocked { pad } else { c_hist[2].unwrap() }).wrapping_mul(m2);
-        blocked |= c_hist[3].is_none();
-        let r3 = r2 ^ (if blocked { pad } else { c_hist[3].unwrap() }).wrapping_mul(m3);
+        let [r1, r2, r3] =
+            order4_words_slice_token(token_map, pad, *multipliers, pad_words, &mut history, tok);
 
         if all_guaranteed {
             for &(rolling, slice) in &[(r1, b0), (r2, b1), (r3, b2)] {
@@ -342,6 +577,7 @@ pub struct CompiledEngramHasher {
     pad: u64,
     columns: ColumnStorage,
     fast_blocks: Option<FastBlocks>,
+    partitioned_window: Option<PartitionedWindow>,
     heads: usize,
     head_width: usize,
     compact: bool,
@@ -352,16 +588,49 @@ pub struct CompiledEngramHasher {
 impl CompiledEngramHasher {
     pub(super) fn new(table: &EngramTable, catalog: &EngramCatalog) -> Result<Self> {
         let hasher = EngramHasher::new(table, catalog)?;
+        let columns = hasher.columns.as_slice();
+        let partitioned_window =
+            if table.hash.multipliers.len() != 4 || hasher.span_rows > i64::MAX as u64 {
+                None
+            } else if let Some(fb) = &hasher.fast_blocks {
+                Some(PartitionedWindow::compact(fb.slices()))
+            } else {
+                (!hasher.compact
+                    && columns.iter().any(|c| c.offset.is_none())
+                    && columns
+                        .iter()
+                        .all(|c| c.offset.is_none() || (c.in_bounds && c.prime >= 2)))
+                .then(|| PartitionedWindow::new(columns, hasher.head_width))
+            };
         Ok(Self {
             pad: hasher.pad,
             columns: hasher.columns,
             fast_blocks: hasher.fast_blocks,
+            partitioned_window,
             heads: hasher.heads,
             head_width: hasher.head_width,
             compact: hasher.compact,
             span_rows: hasher.span_rows,
             layer: hasher.layer,
         })
+    }
+
+    /// Compact row count emitted per prompt token.
+    #[must_use]
+    pub fn heads(&self) -> usize {
+        self.heads
+    }
+
+    /// True when [`Self::hash_window_u32_into_i64`] takes one of the
+    /// statically bounds-checked order-4 fast paths and therefore cannot return
+    /// an out-of-bounds manifest error for any token slice. Callers use this to
+    /// safely offload hashing to worker threads after validating window bounds
+    /// and row counts synchronously.
+    #[must_use]
+    pub fn is_infallible_window_hash(&self, table: &EngramTable) -> bool {
+        table.hash.multipliers.len() == 4
+            && (self.partitioned_window.is_some()
+                || (self.fast_blocks.is_some() && self.span_rows <= i64::MAX as u64))
     }
 
     /// Hash `prompt[start..end]` directly into compact `i64` row ids (with `-1`
@@ -374,21 +643,52 @@ impl CompiledEngramHasher {
         start: usize,
         end: usize,
     ) -> Result<Vec<i64>> {
-        if let (Ok(&multipliers), Some(fb)) = (
+        let mut out = Vec::new();
+        self.hash_window_u32_into_i64(catalog, table, prompt, start, end, &mut out)?;
+        Ok(out)
+    }
+
+    /// Hash `prompt[start..end]` into a caller-owned reusable `out` buffer so
+    /// worker threads avoid per-chunk `Vec<i64>` `mmap`/`munmap` allocations.
+    pub fn hash_window_u32_into_i64(
+        &self,
+        catalog: &EngramCatalog,
+        table: &EngramTable,
+        prompt: &[u32],
+        start: usize,
+        end: usize,
+        out: &mut Vec<i64>,
+    ) -> Result<()> {
+        out.clear();
+        self.push_window_u32_into_i64(catalog, table, prompt, start, end, out)
+    }
+
+    /// Append hashed `i64` row ids for `prompt[start..end]` directly onto
+    /// `out`, eliminating per-lane scratch buffers and copies on multi-lane
+    /// packed prefill cohorts (`JobIds::HashWindows`).
+    pub fn push_window_u32_into_i64(
+        &self,
+        catalog: &EngramCatalog,
+        table: &EngramTable,
+        prompt: &[u32],
+        start: usize,
+        end: usize,
+        out: &mut Vec<i64>,
+    ) -> Result<()> {
+        if let (Ok(&multipliers), Some(columns)) = (
             <&[u64; 4]>::try_from(table.hash.multipliers.as_slice()),
-            self.fast_blocks.as_ref(),
+            &self.partitioned_window,
         ) {
-            if self.span_rows <= i64::MAX as u64 {
-                return Ok(hash_window_u32_to_i64_fast(
-                    &catalog.token_map,
-                    self.pad,
-                    multipliers,
-                    fb.slices(),
-                    self.heads,
-                    prompt,
-                    start..end,
-                ));
-            }
+            columns.hash_append_into(
+                &catalog.token_map,
+                self.pad,
+                multipliers,
+                self.heads,
+                prompt,
+                start..end,
+                out,
+            );
+            return Ok(());
         }
         let hasher = EngramHasher {
             token_map: &catalog.token_map,
@@ -397,6 +697,7 @@ impl CompiledEngramHasher {
             primes: &table.hash.primes,
             table,
             columns: self.columns.clone(),
+            fast_prefill: FastPrefill::from_fast_blocks(self.fast_blocks.as_ref(), self.span_rows),
             fast_blocks: self.fast_blocks.clone(),
             heads: self.heads,
             head_width: self.head_width,
@@ -404,7 +705,9 @@ impl CompiledEngramHasher {
             span_rows: self.span_rows,
             layer: self.layer,
         };
-        hasher.hash_window_u32_to_i64(prompt, start, end)
+        let ids = hasher.hash_window_u32_to_i64(prompt, start, end)?;
+        out.extend_from_slice(&ids);
+        Ok(())
     }
 }
 
@@ -423,6 +726,9 @@ pub struct EngramHasher<'a> {
     /// columns satisfy `prime >= 2` and `offset + prime <= span_rows`, and
     /// either `compact` is set or every canonical column is owned.
     fast_blocks: Option<FastBlocks>,
+    /// Pre-folded [`PrefillCol`] representation of `fast_blocks` when
+    /// `span_rows <= i64::MAX`, avoiding per-call `PrefillCol::from` on decode.
+    fast_prefill: FastPrefill,
     /// Columns this rank stages per position: canonical for the full layout,
     /// the rank-local compact width otherwise.
     heads: usize,
@@ -554,6 +860,7 @@ impl<'a> EngramHasher<'a> {
             };
             (ColumnStorage::Heap(columns), fast)
         };
+        let fast_prefill = FastPrefill::from_fast_blocks(fast_blocks.as_ref(), table.selected.rows);
         Ok(EngramHasher {
             token_map: &catalog.token_map,
             pad,
@@ -562,6 +869,7 @@ impl<'a> EngramHasher<'a> {
             table,
             columns,
             fast_blocks,
+            fast_prefill,
             heads,
             head_width,
             compact,
@@ -598,7 +906,7 @@ impl<'a> EngramHasher<'a> {
     /// DEAD marker (an image span), and an id at or beyond the token map is
     /// dead too: `ignition/recipes/deepseek41/engram.py:131-132` maps every
     /// raw id outside the map to `-1` (`text = (raw >= 0) & (raw <
-    /// self.token_map.numel()`, and DSV41's prepared image span
+    /// self.token_map.numel())`), and DSV41's prepared image span
     /// 129_280..=129_283 is outside the 129_280-entry text map, so an image
     /// boundary stops every n-gram instead of failing the request. A dead row
     /// is zero-filled by the reader (`helios/src/engram/reader.rs:449-457`).
@@ -612,6 +920,7 @@ impl<'a> EngramHasher<'a> {
                 multipliers,
                 self.columns.as_slice(),
                 self.fast_blocks.as_ref().map(FastBlocks::slices),
+                &self.fast_prefill,
                 self.head_width,
                 self.heads,
                 self.compact,
@@ -720,6 +1029,52 @@ impl<'a> EngramHasher<'a> {
             blocked |= c3.is_none();
             let r3 = r2 ^ (if blocked { pad } else { c3.unwrap() }).wrapping_mul(m3);
 
+            match &self.fast_prefill {
+                FastPrefill::Full24(blocks) => {
+                    let [b0, b1, b2] = blocks.as_ref();
+                    let row = [
+                        b0[0].row_u64(r1),
+                        b0[1].row_u64(r1),
+                        b0[2].row_u64(r1),
+                        b0[3].row_u64(r1),
+                        b0[4].row_u64(r1),
+                        b0[5].row_u64(r1),
+                        b0[6].row_u64(r1),
+                        b0[7].row_u64(r1),
+                        b1[0].row_u64(r2),
+                        b1[1].row_u64(r2),
+                        b1[2].row_u64(r2),
+                        b1[3].row_u64(r2),
+                        b1[4].row_u64(r2),
+                        b1[5].row_u64(r2),
+                        b1[6].row_u64(r2),
+                        b1[7].row_u64(r2),
+                        b2[0].row_u64(r3),
+                        b2[1].row_u64(r3),
+                        b2[2].row_u64(r3),
+                        b2[3].row_u64(r3),
+                        b2[4].row_u64(r3),
+                        b2[5].row_u64(r3),
+                        b2[6].row_u64(r3),
+                        b2[7].row_u64(r3),
+                    ];
+                    out.extend_from_slice(&row);
+                    return Ok(());
+                }
+                FastPrefill::CompactTp4(live) => {
+                    let [a, b, c, d, e, f] = *live;
+                    out.extend_from_slice(&[
+                        a.row_u64(r1),
+                        b.row_u64(r1),
+                        c.row_u64(r2),
+                        d.row_u64(r2),
+                        e.row_u64(r3),
+                        f.row_u64(r3),
+                    ]);
+                    return Ok(());
+                }
+                FastPrefill::None => {}
+            }
             if let Some(fb) = self.fast_blocks.as_ref() {
                 let [f0, f1, f2] = fb.slices();
                 let start = out.len();
@@ -769,7 +1124,7 @@ impl<'a> EngramHasher<'a> {
 
     /// The row ids of the **last** token position only, in the same column
     /// order as the tail of [`Self::row_ids`]: exactly
-    /// `row_ids(tokens)[tokens.len()·heads - heads..]`. Empty input has no
+    /// `row_ids(tokens)[tokens.len()·heads - heads ..]`. Empty input has no
     /// position and yields an empty vector.
     ///
     /// This is the speculative pending launch's whole hash: the host knows
@@ -987,7 +1342,7 @@ mod tests {
     }
 
     /// DSV41's prepared image span: `129280` start, `129281` feature,
-    /// `129282` newline, `129283` end;
+    /// `129282` newline, `129283` end (`docs/349-dsv41-vision.md:50-60`;
     /// `ignition/recipes/deepseek41/contract.py:24-25`). The ids are produced
     /// by the image expansion inside the 129,284-token prepared input
     /// vocabulary, but the Engram map is the 129,280-entry text vocabulary, so
@@ -1329,7 +1684,8 @@ mod tests {
         for table in &catalog.tables {
             let hasher = table.hasher(&catalog).expect("hasher");
             let compiled = table.compile_hasher(&catalog).expect("compiled");
-            for (start, end) in [(0, 1), (0, 6), (1, 8), (3, 12), (4, 16), (10, 16)] {
+            let mut scratch = vec![777; prompt.len() * table.staged_heads()];
+            for (start, end) in [(0, 1), (0, 6), (1, 8), (3, 12), (4, 16), (10, 16), (7, 7)] {
                 let want = reference(table, start, end);
                 assert_eq!(
                     hasher.hash_window_u32_to_i64(&prompt, start, end).unwrap(),
@@ -1337,12 +1693,210 @@ mod tests {
                     "borrowed hasher window {start}..{end} layer {}",
                     table.layer
                 );
+                compiled
+                    .hash_window_u32_into_i64(&catalog, table, &prompt, start, end, &mut scratch)
+                    .unwrap();
                 assert_eq!(
-                    compiled
-                        .hash_window_u32_to_i64(&catalog, table, &prompt, start, end)
-                        .unwrap(),
-                    want,
-                    "compiled hasher window {start}..{end} layer {}",
+                    scratch, want,
+                    "worker window {start}..{end} layer {}",
+                    table.layer
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn full_partitioned_compiled_windows_preserve_dead_columns_and_lookback() {
+        let mut catalog = golden_catalog();
+        let table = &mut catalog.tables[0];
+        table.row_layout = crate::engram::EngramRowLayout::HeadPartitioned;
+        // Interleave the six owned columns with three DEAD columns apiece.
+        // Across ranks either the first or last slot of a block can be DEAD.
+        for rank in 0..4 {
+            let table = &mut catalog.tables[0];
+            table.selected.first_row = 10_000;
+            table.selected.rows = 2048;
+            let mut offset = 0;
+            for (i, (&prime, target)) in table
+                .hash
+                .primes
+                .iter()
+                .zip(&mut table.hash.offsets)
+                .enumerate()
+            {
+                *target = if i % 4 == rank {
+                    let local = offset;
+                    offset += prime;
+                    table.selected.first_row + local
+                } else {
+                    0
+                };
+            }
+            for compact in [false, true] {
+                let table = &mut catalog.tables[0];
+                table.staged = compact.then(|| (rank..24).step_by(4).map(|i| i as u32).collect());
+                let table = &catalog.tables[0];
+                let compiled = table.compile_hasher(&catalog).unwrap();
+                assert!(matches!(
+                    (&compiled.partitioned_window, compact),
+                    (Some(PartitionedWindow::CompactTp4 { .. }), true)
+                        | (Some(PartitionedWindow::StridedTp4 { .. }), false)
+                ));
+                let reference = table.hasher(&catalog).unwrap();
+                let prompt = [12, 8, u32::MAX, 3, 4, 5, 9, u32::MAX, u32::MAX, 2];
+                // Independent per-position rule (native %, not the compiled reducer).
+                let raw: Vec<i64> = prompt.iter().copied().map(i64::from).collect();
+                let mut expected = Vec::new();
+                for (i, &tok) in prompt.iter().enumerate() {
+                    if tok == u32::MAX {
+                        expected.resize(expected.len() + table.staged_heads(), -1i64);
+                    } else {
+                        let mut row = Vec::new();
+                        reference
+                            .hash_position(&raw, i, &mut [0; 4], &mut row)
+                            .unwrap();
+                        expected.extend(row.into_iter().map(|r| r as i64));
+                    }
+                }
+                for start in 0..=prompt.len() {
+                    for end in start..=prompt.len() {
+                        let got = compiled
+                            .hash_window_u32_to_i64(&catalog, table, &prompt, start, end)
+                            .unwrap();
+                        let width = table.staged_heads();
+                        assert_eq!(got, &expected[start * width..end * width]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partitioned_window_keeps_the_checked_fallback_for_wide_or_partial_spans() {
+        let mut catalog = golden_catalog();
+        let table = &mut catalog.tables[0];
+        table.row_layout = crate::engram::EngramRowLayout::HeadPartitioned;
+        table.selected.first_row = 1;
+        for rows in [1, i64::MAX as u64 + 1] {
+            let table = &mut catalog.tables[0];
+            table.selected.rows = rows;
+            // First column is unowned; second is owned but either does not fit
+            // the span or can hash to a row outside the signed mailbox type.
+            table.hash.offsets[1] = rows;
+            let table = &catalog.tables[0];
+            let compiled = table.compile_hasher(&catalog).unwrap();
+            assert!(compiled.partitioned_window.is_none());
+            let prompt = [3, 4, 5];
+            let got = compiled.hash_window_u32_to_i64(&catalog, table, &prompt, 0, 3);
+            let want = table
+                .hasher(&catalog)
+                .unwrap()
+                .hash_window_u32_to_i64(&prompt, 0, 3);
+            assert_eq!(
+                got.map_err(|e| e.to_string()),
+                want.map_err(|e| e.to_string())
+            );
+            assert!(!compiled.is_infallible_window_hash(table));
+        }
+    }
+
+    #[test]
+    fn hash_window_u32_into_i64_reuses_buffer_and_matches_allocating_path() {
+        let catalog = golden_catalog();
+        let table = &catalog.tables[0];
+        let compiled = table.compile_hasher(&catalog).unwrap();
+        assert!(compiled.is_infallible_window_hash(table));
+        assert_eq!(compiled.heads(), table.staged_heads());
+        let prompt: Vec<u32> = (0..128)
+            .map(|i| {
+                if i % 19 == 0 {
+                    999_999
+                } else {
+                    (i * 7 + 3) % 16
+                }
+            })
+            .collect();
+        let mut scratch = Vec::with_capacity(prompt.len() * compiled.heads() + 16);
+        let initial_ptr = scratch.as_ptr();
+        let initial_cap = scratch.capacity();
+        for (start, end) in [(0, 128), (16, 96), (0, 1), (64, 128), (5, 5)] {
+            scratch.extend_from_slice(&[777, 888, 999]);
+            compiled
+                .hash_window_u32_into_i64(&catalog, table, &prompt, start, end, &mut scratch)
+                .unwrap();
+            let want = compiled
+                .hash_window_u32_to_i64(&catalog, table, &prompt, start, end)
+                .unwrap();
+            assert_eq!(scratch, want, "window {start}..{end}");
+            assert_eq!(scratch.as_ptr(), initial_ptr, "must reuse allocation");
+            assert_eq!(scratch.capacity(), initial_cap);
+        }
+    }
+
+    #[test]
+    fn push_window_u32_into_i64_and_register_slice_match_golden_and_fallback() {
+        let catalog = golden_catalog();
+        let prompt: Vec<u32> = (0..160)
+            .map(|i| {
+                if i % 23 == 0 {
+                    129_280 + (i % 4)
+                } else {
+                    (i * 5 + 1) % 32
+                }
+            })
+            .collect();
+        for table in &catalog.tables {
+            let compiled = table.compile_hasher(&catalog).unwrap();
+            let hasher = table.hasher(&catalog).unwrap();
+            assert!(compiled.is_infallible_window_hash(table));
+            let windows = [(0, 32), (16, 48), (48, 48), (48, 128), (120, 160)];
+            let mut appended = Vec::new();
+            let mut expected = Vec::new();
+            for (start, end) in windows {
+                compiled
+                    .push_window_u32_into_i64(&catalog, table, &prompt, start, end, &mut appended)
+                    .unwrap();
+                expected.extend_from_slice(
+                    &hasher.hash_window_u32_to_i64(&prompt, start, end).unwrap(),
+                );
+            }
+            assert_eq!(
+                appended, expected,
+                "layer {} multi-window append",
+                table.layer
+            );
+
+            // Verify `push_row_ids` and `push_row_ids_last` on Full24 against `facts::hash_position`
+            // across >2 full 32-token tiles plus remainder, with DEAD markers at tile edges.
+            let slice_tokens: Vec<i64> = prompt[..75]
+                .iter()
+                .enumerate()
+                .map(|(i, &t)| match i {
+                    0 | 31 | 32 | 63 | 64 | 74 => DEAD,
+                    _ if i % 17 == 5 => DEAD,
+                    _ => i64::from(t),
+                })
+                .collect();
+            let fast_rows = hasher.row_ids(&slice_tokens).unwrap();
+            let mut ref_rows = Vec::with_capacity(fast_rows.len());
+            let mut products = vec![0u64; table.hash.multipliers.len()];
+            for pos in 0..slice_tokens.len() {
+                hasher
+                    .hash_position(&slice_tokens, pos, &mut products, &mut ref_rows)
+                    .unwrap();
+            }
+            assert_eq!(
+                fast_rows, ref_rows,
+                "layer {} slice_order4 parity",
+                table.layer
+            );
+            for len in [1usize, 2, 3, 4, 5, 19, 32, 64, 75] {
+                let tail = hasher.row_ids_last(&slice_tokens[..len]).unwrap();
+                let heads = hasher.heads();
+                assert_eq!(
+                    tail,
+                    ref_rows[(len - 1) * heads..len * heads],
+                    "layer {} last parity at len {len}",
                     table.layer
                 );
             }

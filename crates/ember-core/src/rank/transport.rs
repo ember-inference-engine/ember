@@ -13,10 +13,10 @@
 //!   refusal):
 //!
 //! ```text
-//! rank A rank B
-//! HELLO {world_size, rank, HELLO {world_size, rank,
-//!        protocol_version, model_id} protocol_version, model_id}
-//! ACCEPT / REFUSE ACCEPT / REFUSE
+//! rank A                              rank B
+//! HELLO {world_size, rank,            HELLO {world_size, rank,
+//!        protocol_version, model_id}        protocol_version, model_id}
+//! ACCEPT / REFUSE                     ACCEPT / REFUSE
 //! ```
 //!
 //! A protocol-version mismatch, world-size mismatch, model-id mismatch,

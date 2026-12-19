@@ -5,7 +5,7 @@ use super::*;
 /// and they are decided before the capability parse: on a template-replay
 /// server with no logprob buffers the parse alone would answer
 /// `logprobs_unavailable`, so the surface message winning is the regression
-/// pin for the ordering.
+/// pin for the ordering (docs/35).
 #[test]
 fn grammar_requests_are_refused_by_surface_then_capability() {
     let template = grammar_request_refusal(false, true, Speculation::Off).unwrap();
@@ -100,6 +100,7 @@ fn a_complete_scored_prefill_surface_is_recognised() {
         PromptLogprobSurface::from_parts(&[], &[]),
         PromptLogprobSurface::Absent
     );
+    // The PR #49 receipt shape: capacity 256, fields 43, top_k 20.
     let real = PromptLogprobSurface::from_parts(
         &[
             prompt_buffer(PROMPT_TARGET_BUFFER, "int32", &[256], 1024),
@@ -108,7 +109,7 @@ fn a_complete_scored_prefill_surface_is_recognised() {
         &[prompt_graph("logprob256", PROMPT_TARGET_SOURCE)],
     );
     let PromptLogprobSurface::Declared(real) = real else {
-        panic!("the sample shape must be declared");
+        panic!("the receipt shape must be declared");
     };
     assert_eq!((real.capacity, real.fields, real.top_k), (256, 43, 20));
 }
@@ -503,6 +504,11 @@ fn stop_strings_cut_the_answer_at_the_first_match() {
     assert_eq!(cut(&serde_json::json!({"stop": ["x"]}), "hello"), None);
 }
 
+/// The official string-stop surface: four nonempty strings / 4096 bytes,
+/// and no stop on a grammar answer (`helios/src/server/stops.rs:63-90`).
+/// Token stops are a named route control (#410 owns the hold-back), not
+/// part of this validation; `stop_sequences` is the Messages field and
+/// the chat decoder never reads it (`server/protocol/decode.rs:429-433`).
 #[test]
 fn the_stop_surface_matches_the_official_limits() {
     let ok = |req: &serde_json::Value| validate_stop_surface(req, false);
@@ -554,6 +560,10 @@ fn the_conversation_is_read_in_order() {
     assert_eq!(msgs[3].content, "again");
 }
 
+/// The official lowering joins content parts with `\n\n`, keeps an image
+/// placeholder at its part position, and merges system+developer turns
+/// into one labelled leading system turn
+/// (`helios/src/server/inference.rs:225-260`, `frontend/deepseek.rs:29-79`).
 #[test]
 fn dsml_messages_keep_part_positions_and_normalize_developer_turns() {
     let req = serde_json::json!({
@@ -609,6 +619,23 @@ fn an_empty_request_still_has_a_turn() {
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].content, "hello");
 }
+
+#[test]
+fn chat_render_uses_literal_fallback_only_when_no_message_is_retained() {
+    let serving = replay_serving(false, &[1], false);
+    let ids = |content: serde_json::Value, fallback: Option<&str>| {
+        let mut req = serde_json::json!({"messages": [{"role": "user", "content": content}]});
+        if let Some(fallback) = fallback {
+            req["prompt"] = fallback.into();
+        }
+        chat_input(&serving, &serving.tokenizer, &req, "/v1/chat/completions")
+            .expect("valid text request")
+            .ids
+    };
+    let explicit = ids("hi".into(), None);
+    assert_eq!(ids(serde_json::Value::Null, Some("hi")), explicit);
+    assert_eq!(ids("hi".into(), Some("unused")), explicit);
+}
 /// The DSML renderer needs an empty assistant turn; every other frontend
 /// keeps the historical drop, so its prompt is byte-identical.
 #[test]
@@ -657,4 +684,511 @@ fn the_legacy_system_merge_folds_only_non_empty_turns() {
     merge_legacy_system_turns(&mut empty);
     assert_eq!(empty.len(), 3, "no empty system slot is inserted");
     assert!(empty[..2].iter().all(|message| message.role == "system"));
+}
+
+#[test]
+fn dsml_chat_input_raw_render_cache_matches_cold_full_conversion() {
+    let make_dsml_serving = |reply_continue: bool| {
+        let mut s = replay_serving(false, &[1], false);
+        s.tokenizer = Arc::new(crate::recipe_conformance::tokenizer());
+        s.chat = crate::recipe_conformance::dsml_frontend();
+        s.render = ember_core::RenderOptions {
+            enable_thinking: Some(true),
+            style: s.chat.style,
+            ..ember_core::RenderOptions::default()
+        };
+        s.page_tokens = 16;
+        s.exact_continue = true;
+        s.reply_continue = reply_continue;
+        s
+    };
+
+    let tools = serde_json::json!([{
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": "Edit a file",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "target": {"type": "string"}
+                },
+                "required": ["path", "target"]
+            }
+        }
+    }]);
+
+    let turn1 = serde_json::json!({
+        "tools": tools,
+        "messages": [
+            {"role": "system", "content": "Base instructions."},
+            {"role": "system", "content": "Workspace rules."},
+            {"role": "user", "content": "Fix the bug."},
+            {
+                "role": "assistant",
+                "content": ".",
+                "reasoning_content": "Inspecting module.",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "edit_file",
+                        "arguments": "{\"path\":\"src/lib.rs\",\"target\":\"old\"}"
+                    }
+                }]
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "patched"}
+        ]
+    });
+
+    let mut turn2_msgs = turn1["messages"].as_array().unwrap().clone();
+    turn2_msgs.push(serde_json::json!({
+        "role": "assistant",
+        "content": "Checking second file\n\n",
+        "reasoning_content": "Verify callsite.",
+        "tool_calls": [{
+            "id": "call_2",
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "arguments": "{\"path\":\"src/main.rs\",\"target\":\"foo\"}"
+            }
+        }]
+    }));
+    turn2_msgs.push(serde_json::json!({
+        "role": "tool",
+        "tool_call_id": "call_2",
+        "content": "clean"
+    }));
+    let turn2 = serde_json::json!({"tools": tools, "messages": turn2_msgs});
+
+    let mut turn3_msgs = turn2["messages"].as_array().unwrap().clone();
+    turn3_msgs.push(serde_json::json!({
+        "role": "assistant",
+        "content": "One more edit",
+        "tool_calls": [{
+            "id": "call_3",
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "arguments": "{\"path\":\"src/util.rs\",\"target\":\"bar\"}"
+            }
+        }]
+    }));
+    turn3_msgs.push(serde_json::json!({
+        "role": "tool",
+        "tool_call_id": "call_3",
+        "content": "ok"
+    }));
+    let turn3 = serde_json::json!({"tools": tools, "messages": turn3_msgs});
+
+    let mut reformatted_msgs = turn2["messages"].as_array().unwrap().clone();
+    reformatted_msgs[3]["tool_calls"][0]["function"]["arguments"] =
+        serde_json::json!("{ \"path\": \"src/lib.rs\", \"target\": \"old\" }");
+    let reformatted = serde_json::json!({"tools": tools, "messages": reformatted_msgs});
+
+    let mut dropped_suffix_msgs = turn2["messages"].as_array().unwrap().clone();
+    dropped_suffix_msgs.push(serde_json::json!({"role": "user", "content": ""}));
+    let dropped_suffix = serde_json::json!({"tools": tools, "messages": dropped_suffix_msgs});
+
+    let parallel_false = serde_json::json!({
+        "tools": tools,
+        "parallel_tool_calls": false,
+        "messages": turn2["messages"]
+    });
+
+    let mut dev_msgs = turn1["messages"].as_array().unwrap().clone();
+    dev_msgs.insert(
+        1,
+        serde_json::json!({"role": "developer", "content": "Be brief."}),
+    );
+    let dev_turn = serde_json::json!({"tools": tools, "messages": dev_msgs});
+
+    let mut bad_suffix_msgs = turn2["messages"].as_array().unwrap().clone();
+    bad_suffix_msgs.push(serde_json::json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "call_bad",
+            "type": "function",
+            "function": {"name": "edit_file", "arguments": "{broken"}
+        }]
+    }));
+    let bad_suffix = serde_json::json!({"tools": tools, "messages": bad_suffix_msgs});
+
+    for reply_continue in [false, true] {
+        let warm = make_dsml_serving(reply_continue);
+        let assert_matches_cold = |label: &str, req: &serde_json::Value| {
+            let cold = make_dsml_serving(reply_continue);
+            let got = chat_input(&warm, &warm.tokenizer, req, "/v1/chat/completions")
+                .unwrap_or_else(|e| {
+                    panic!("{label} (reply_continue={reply_continue}) warm err: {e:#}")
+                });
+            let want = chat_input(&cold, &cold.tokenizer, req, "/v1/chat/completions")
+                .unwrap_or_else(|e| {
+                    panic!("{label} (reply_continue={reply_continue}) cold err: {e:#}")
+                });
+            assert_eq!(got.ids, want.ids, "{label}: ids mismatch");
+            assert_eq!(
+                got.session_boundary, want.session_boundary,
+                "{label}: session_boundary mismatch"
+            );
+            assert_eq!(
+                got.exact_end_ok, want.exact_end_ok,
+                "{label}: exact_end_ok mismatch"
+            );
+            assert_eq!(
+                got.shared_head, want.shared_head,
+                "{label}: shared_head mismatch"
+            );
+            assert_eq!(
+                got.reasoning_expected, want.reasoning_expected,
+                "{label}: reasoning_expected mismatch"
+            );
+        };
+
+        assert_matches_cold("turn1_cold", &turn1);
+        assert_matches_cold("turn1_exact_hit", &turn1);
+        assert_matches_cold("turn2_prefix_hit", &turn2);
+        assert_matches_cold("turn2_exact_hit", &turn2);
+        assert_matches_cold("turn3_chained_hit", &turn3);
+        assert_matches_cold("reformatted_args_fallback", &reformatted);
+        assert_matches_cold("dropped_empty_suffix_fallback", &dropped_suffix);
+        assert_matches_cold("parallel_false_fallback", &parallel_false);
+        assert_matches_cold("developer_turn_fallback", &dev_turn);
+
+        let stats = warm.prompt_tokens.lock().unwrap().stats();
+        assert!(
+            stats.render_hits >= 4,
+            "expected warm render hits (got {stats:?})"
+        );
+
+        let cold_err = make_dsml_serving(reply_continue);
+        let warm_e = chat_input(&warm, &warm.tokenizer, &bad_suffix, "/v1/chat/completions")
+            .err()
+            .expect("malformed suffix must fail")
+            .to_string();
+        let cold_e = chat_input(
+            &cold_err,
+            &cold_err.tokenizer,
+            &bad_suffix,
+            "/v1/chat/completions",
+        )
+        .err()
+        .expect("malformed suffix must fail cold")
+        .to_string();
+        assert_eq!(
+            warm_e, cold_e,
+            "malformed suffix error text must match cold"
+        );
+    }
+}
+
+#[test]
+fn native_jinja_chat_input_plain_token_cache_matches_cold_full_encode() {
+    let tok = Arc::new(crate::recipe_conformance::tokenizer());
+    let tools = serde_json::json!([{
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": "Edit a file",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "target": {"type": "string"}
+                },
+                "required": ["path", "target"]
+            }
+        }
+    }]);
+
+    let turn1 = serde_json::json!({
+        "tools": tools,
+        "messages": [
+            {"role": "system", "content": "Base instructions."},
+            {"role": "user", "content": "Fix the bug."},
+            {
+                "role": "assistant",
+                "content": "Checking first file.",
+                "reasoning_content": "Inspecting module.",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "edit_file",
+                        "arguments": "{\"path\":\"src/lib.rs\",\"target\":\"old\"}"
+                    }
+                }]
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "patched"}
+        ]
+    });
+    let mut turn2_msgs = turn1["messages"].as_array().unwrap().clone();
+    turn2_msgs.push(serde_json::json!({
+        "role": "assistant",
+        "content": "Checking second file.",
+        "reasoning_content": "Verify callsite.",
+        "tool_calls": [{
+            "id": "call_2",
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "arguments": "{\"path\":\"src/main.rs\",\"target\":\"foo\"}"
+            }
+        }]
+    }));
+    turn2_msgs.push(serde_json::json!({
+        "role": "tool",
+        "tool_call_id": "call_2",
+        "content": "clean"
+    }));
+    let turn2 = serde_json::json!({"tools": tools, "messages": turn2_msgs});
+
+    let mut turn3_msgs = turn2["messages"].as_array().unwrap().clone();
+    turn3_msgs.push(serde_json::json!({
+        "role": "assistant",
+        "content": "All checks passed."
+    }));
+    turn3_msgs.push(serde_json::json!({
+        "role": "user",
+        "content": "Summarize the patch."
+    }));
+    let turn3 = serde_json::json!({"tools": tools, "messages": turn3_msgs});
+
+    for (family, make_frontend) in [
+        (
+            "qwen38",
+            crate::serve::tests::native_qwen_frontend as fn() -> crate::chat_frontend::ChatFrontend,
+        ),
+        (
+            "glm53",
+            crate::serve::tests::native_glm_frontend as fn() -> crate::chat_frontend::ChatFrontend,
+        ),
+    ] {
+        let make_serving = || {
+            let mut s = replay_serving(false, &[1], false);
+            s.tokenizer = Arc::clone(&tok);
+            s.chat = make_frontend();
+            s.render = ember_core::RenderOptions {
+                enable_thinking: Some(true),
+                style: s.chat.style,
+                ..ember_core::RenderOptions::default()
+            };
+            s.contracts.model.frontend.image_token = None;
+            s.max_tokens = 262_144;
+            s.backed = None;
+            s
+        };
+        let warm = make_serving();
+        for (label, req) in [
+            ("turn1_cold", &turn1),
+            ("turn1_exact", &turn1),
+            ("turn2_prefix", &turn2),
+            ("turn3_prefix", &turn3),
+        ] {
+            let cold = make_serving();
+            let got = chat_input(&warm, &warm.tokenizer, req, "/v1/chat/completions")
+                .unwrap_or_else(|e| panic!("{family}/{label} warm: {e}"));
+            let want = chat_input(&cold, &cold.tokenizer, req, "/v1/chat/completions")
+                .unwrap_or_else(|e| panic!("{family}/{label} cold: {e}"));
+            assert_eq!(got.ids, want.ids, "{family}/{label} ids mismatch");
+        }
+        let stats = warm.prompt_tokens.lock().unwrap().stats();
+        assert!(
+            stats.hits >= 3 && stats.reused_tokens > 0,
+            "{family}: expected plain cache hits and token reuse, got {stats:?}"
+        );
+
+        // Exercise raw-JSON fallback cases, error-index parity, and distinct
+        // `PromptTokenCache` isolation on the same compiled `JinjaChatTemplate`.
+        let mut reformatted_msgs = turn2["messages"].as_array().unwrap().clone();
+        reformatted_msgs[2]["tool_calls"][0]["function"]["arguments"] =
+            serde_json::json!("{ \"path\": \"src/lib.rs\", \"target\": \"old\" }");
+        let reformatted = serde_json::json!({"tools": tools, "messages": reformatted_msgs});
+
+        let mut dropped_suffix_msgs = turn2["messages"].as_array().unwrap().clone();
+        dropped_suffix_msgs.push(serde_json::json!({"role": "user", "content": ""}));
+        let dropped_suffix = serde_json::json!({"tools": tools, "messages": dropped_suffix_msgs});
+
+        let parallel_false = serde_json::json!({
+            "tools": tools,
+            "parallel_tool_calls": false,
+            "messages": turn2["messages"]
+        });
+
+        let alt_tools = serde_json::json!([{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }
+        }]);
+        let changed_tools = serde_json::json!({"tools": alt_tools, "messages": turn2["messages"]});
+
+        for (label, req) in [
+            ("reformatted_args", &reformatted),
+            ("dropped_empty_suffix", &dropped_suffix),
+            ("parallel_false", &parallel_false),
+            ("changed_tools", &changed_tools),
+        ] {
+            let cold = make_serving();
+            let got = chat_input(&warm, &warm.tokenizer, req, "/v1/chat/completions")
+                .unwrap_or_else(|e| panic!("{family}/{label} warm: {e}"));
+            let want = chat_input(&cold, &cold.tokenizer, req, "/v1/chat/completions")
+                .unwrap_or_else(|e| panic!("{family}/{label} cold: {e}"));
+            assert_eq!(got.ids, want.ids, "{family}/{label} ids mismatch");
+        }
+
+        // Malformed suffix must keep exact 0-based message index parity.
+        let mut bad_suffix_msgs = turn2["messages"].as_array().unwrap().clone();
+        bad_suffix_msgs.push(serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_bad",
+                "type": "function",
+                "function": {"name": "edit_file", "arguments": "{broken"}
+            }]
+        }));
+        let bad_suffix = serde_json::json!({"tools": tools, "messages": bad_suffix_msgs});
+        let cold_err = make_serving();
+        let warm_e = chat_input(&warm, &warm.tokenizer, &bad_suffix, "/v1/chat/completions")
+            .err()
+            .expect("malformed suffix must fail")
+            .to_string();
+        let cold_e = chat_input(
+            &cold_err,
+            &cold_err.tokenizer,
+            &bad_suffix,
+            "/v1/chat/completions",
+        )
+        .err()
+        .expect("malformed suffix must fail cold")
+        .to_string();
+        assert_eq!(warm_e, cold_e, "{family}: malformed suffix error mismatch");
+
+        // Sharing the exact same `ChatFrontend` (`Arc<JinjaChatTemplate>`) with
+        // a second `Serving` holding a distinct `PromptTokenCache` must never
+        // alias cached token ids across caches.
+        let mut peer = make_serving();
+        peer.chat = warm.chat.clone();
+        let got_peer = chat_input(&peer, &peer.tokenizer, &turn2, "/v1/chat/completions")
+            .unwrap_or_else(|e| panic!("{family}/peer: {e}"));
+        let cold2 = make_serving();
+        let want2 = chat_input(&cold2, &cold2.tokenizer, &turn2, "/v1/chat/completions").unwrap();
+        assert_eq!(got_peer.ids, want2.ids, "{family}: peer cache ids mismatch");
+        assert_eq!(
+            peer.prompt_tokens.lock().unwrap().stats().misses,
+            1,
+            "{family}: fresh peer PromptTokenCache must encode rather than alias warm cache"
+        );
+    }
+}
+
+#[test]
+fn single_pass_type_errors_preserves_canonical_order_and_null_handling() {
+    // Send malformed keys in reverse canonical order to prove output still
+    // follows canonical slot order.
+    let req: serde_json::Value = serde_json::from_str(
+        r#"{
+            "web_search_options": 1,
+            "modalities": [],
+            "reasoning": "yes",
+            "prompt_logprobs": 1.5,
+            "top_logprobs": "3",
+            "logprobs": 1,
+            "stream_options": [],
+            "response_format": "json",
+            "function_call": 42,
+            "functions": {},
+            "return_token_ids": "true",
+            "store": 0,
+            "service_tier": 1,
+            "prompt_cache_key": 2,
+            "metadata": "x",
+            "user": 3,
+            "model": 4,
+            "messages": {},
+            "stop": [123],
+            "parallel_tool_calls": "no",
+            "tool_choice": 5,
+            "tools": {},
+            "logit_bias": [],
+            "min_tokens": -1,
+            "continue_final_message": 1,
+            "ignore_eos": "yes",
+            "chat_template_kwargs": [],
+            "reasoning_effort": {},
+            "stream": "true",
+            "min_p": "0.1",
+            "repetition_penalty": true,
+            "presence_penalty": [],
+            "frequency_penalty": {},
+            "top_k": 1.5,
+            "top_p": "0.9",
+            "temperature": "0.5",
+            "max_completion_tokens": 1.2,
+            "max_tokens": "10",
+            "n": 1.5,
+            "unknown_field": [1, 2, 3]
+        }"#,
+    )
+    .unwrap();
+    let errors = crate::serve::type_errors(&req);
+    assert_eq!(
+        errors,
+        vec![
+            "n must be an integer",
+            "max_tokens must be an integer",
+            "max_completion_tokens must be an integer",
+            "temperature must be a number",
+            "top_p must be a number",
+            "top_k must be an integer",
+            "frequency_penalty must be a number",
+            "presence_penalty must be a number",
+            "repetition_penalty must be a number",
+            "min_p must be a number",
+            "stream must be a boolean",
+            "reasoning_effort must be a string or a number",
+            "chat_template_kwargs must be an object",
+            "ignore_eos must be a boolean",
+            "continue_final_message must be a boolean",
+            "min_tokens must be a non-negative integer",
+            "logit_bias must be an object",
+            "tools must be an array",
+            "tool_choice must be a string or an object",
+            "parallel_tool_calls must be a boolean",
+            "stop must be a string or an array of strings",
+            "messages must be an array",
+            "model must be a string",
+            "user must be a string",
+            "metadata must be an object",
+            "prompt_cache_key must be a string",
+            "service_tier must be a string",
+            "store must be a boolean",
+            "return_token_ids must be a boolean",
+            "functions must be an array",
+            "function_call must be a string or an object",
+            "response_format must be an object",
+            "stream_options must be an object",
+            "logprobs must be a boolean",
+            "top_logprobs must be an integer",
+            "prompt_logprobs must be an integer",
+            "reasoning must be an object",
+            "modalities must be an array of strings",
+            "web_search_options must be an object",
+        ]
+    );
+    // Nulls and non-object roots stay accepted.
+    assert!(crate::serve::type_errors(&serde_json::json!({
+        "n": null,
+        "max_tokens": null,
+        "stop": null,
+        "modalities": null
+    }))
+    .is_empty());
+    assert!(crate::serve::type_errors(&serde_json::json!([1, 2, 3])).is_empty());
 }

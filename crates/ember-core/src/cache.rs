@@ -6,7 +6,7 @@
 //! graph), so the cache is reached indirectly: the runtime patches data blobs
 //! inside the package with the addresses it chose, and the kernels read those.
 //!
-//! Measured on the publisher's boot:
+//! Measured on the publisher's boot (`docs/10`):
 //!
 //! * 13 blocks, one per cache group, stride `0x1d3e00000`, first block at
 //!   `0x897c0000000`, all inside the third reservation;
@@ -14,6 +14,17 @@
 //!   compressed-K plane at `+0x1b8400000`;
 //! * plane sizes are `262 144 × 2 688 B` (672 MiB) for K and V and
 //!   `262 144 × 360 B` (90 MiB) for compressed K — one page of 262 144 tokens;
+//!
+//! These are token *geometries*, not the mapped extents. The VMM trace (`vmm.rs`,
+//! `fixtures/gb202-vmm.txt`) shows 640 MiB mapped per K/V plane as one 66 MiB
+//! chunk plus 287 two-MiB pages, 80 MiB per compressed-K plane, and all 7 447 of
+//! those pages aliased into a 16.48 GiB pool at the reservation's base; the
+//! snapshot kernels address the cache through that pool. `ember infer --vmm`
+//! replays the trace, and this module stays for the geometry and the patch
+//! records, which are still exact.
+//! * 180 patch records (90 of 192 B carrying twelve pointers, 90 of 16 B carrying
+//!   one) land in the layer blobs at `device-543` / `device-544`.
+//!
 //! Reproducing the publisher's *layout* rather than inventing one is deliberate:
 //! the patch records are then exactly the ones it wrote, so the replay does not
 //! have to derive their unknown second column.
@@ -137,6 +148,12 @@ pub fn parse_patches(text: &str) -> Result<Vec<Patch>> {
 mod tests {
     use super::*;
 
+    fn patches() -> Vec<Patch> {
+        let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+        let text = std::fs::read_to_string(format!("{base}/gb202-cache-patches.txt")).unwrap();
+        parse_patches(&text).unwrap()
+    }
+
     /// The layout is regular, so the arithmetic has to close: each block starts
     /// one stride after the last, and the three planes sit at fixed offsets.
     #[test]
@@ -164,5 +181,32 @@ mod tests {
             assert!(pl.va >= lo && pl.va + pl.bytes <= lo + size, "{pl:?}");
         }
         assert!(SNAPSHOT_BASE >= lo && SNAPSHOT_BASE + SNAPSHOT_BYTES <= lo + size);
+    }
+
+    /// The captured records are the publisher's own: 90 twelve-pointer records and
+    /// 90 single-pointer records, every pointer landing on a plane we map.
+    #[test]
+    fn the_captured_patches_name_the_planes_we_map() {
+        let ps = patches();
+        assert_eq!(ps.len(), 180);
+        assert_eq!(ps.iter().filter(|p| p.bytes.len() == 192).count(), 90);
+        assert_eq!(ps.iter().filter(|p| p.bytes.len() == 16).count(), 90);
+
+        let known: std::collections::BTreeSet<u64> = planes().iter().map(|p| p.va).collect();
+        let mut unknown = 0usize;
+        for p in &ps {
+            for ptr in p.pointers() {
+                if !known.contains(&ptr) {
+                    unknown += 1;
+                }
+            }
+        }
+        assert_eq!(unknown, 0, "patches point at addresses we do not map");
+
+        // The twelve-pointer records step by exactly one block stride - the fact
+        // that made the layout legible.
+        let twelve = ps.iter().find(|p| p.bytes.len() == 192).unwrap();
+        let steps: Vec<u64> = twelve.pointers().windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(steps.iter().all(|s| *s == BLOCK_STRIDE), "{steps:x?}");
     }
 }

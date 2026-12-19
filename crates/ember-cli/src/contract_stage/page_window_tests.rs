@@ -78,9 +78,12 @@ fn a_pooled_window_must_hold_at_least_the_prompt_pages() {
     let legacy = page_window(PAGE_TOKENS, 200, 100, 0, Some(100)).unwrap();
     assert_eq!(legacy, vec![0, 1, 2], "prompt + budget, contiguous");
 
-    let prompt_only = validated_page_window(PAGE_TOKENS, 200, 100, 0, Some(100), &[9, 4])
+    let lease = [9, 4];
+    let prompt_only = validated_page_window(PAGE_TOKENS, 200, 100, 0, Some(100), &lease)
         .expect("two prompt pages are enough");
-    assert_eq!(prompt_only, vec![9, 4], "returned verbatim, in lease order");
+    assert!(matches!(prompt_only, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(prompt_only.as_ptr(), lease.as_ptr());
+    assert_eq!(prompt_only.as_ref(), lease.as_slice());
 
     let growth =
         validated_page_window(PAGE_TOKENS, 200, 100, 0, Some(100), &[9, 4, 2]).unwrap();

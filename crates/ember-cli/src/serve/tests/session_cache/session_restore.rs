@@ -23,6 +23,7 @@ fn a_world_refused_host_restore_releases_pages_only_after_the_last_reader() {
         stored_turns: 0,
         had_child: false,
         shared_or_forked: false,
+        reused: false,
     });
     let pool = serving.kv_pool.clone().unwrap();
     let occupied = pool.free_pages();
@@ -75,11 +76,19 @@ fn a_refused_snapshot_on_one_rank_stores_on_no_rank_and_answers() {
     refused_snapshot_world(true);
 }
 
+/// The ticket's legacy path: `--prefix-cache` with `session_cache == false`.
+/// That boot takes `prefix_store`'s legacy span rule (`storable_span` from
+/// the prompt length), so clearing `cache_boundary` alone did not suppress
+/// its store; the refused row was still advertised on every rank.
 #[test]
 fn a_refused_snapshot_is_not_stored_on_the_legacy_prefix_cache_path() {
     refused_snapshot_world(false);
 }
 
+/// A refused batch restore closes its hit ticket as a release and returns
+/// the admitted source pin. Before `Live::hit_refused`, the finalizer saw
+/// `resume.prefix_len == 0`, called `prefix_finish_miss` on a hit ticket,
+/// and left both the ticket open (`NotThatKind`) and the source pinned.
 #[test]
 fn a_refused_batch_restore_closes_the_hit_ticket() {
     use crate::contract_stage::kind;
@@ -114,6 +123,9 @@ fn a_refused_batch_restore_closes_the_hit_ticket() {
         "the admitted slot survives the re-plan so the finalizer can unpin it"
     );
     assert_eq!(serving.metrics.prefix_refused_restores, 1);
+    // The caller stages the replacement ladder; no device exists here, so
+    // finish the lane directly. The finalizer must close the hit ticket and
+    // give the snapshot row back.
     lane.done = true;
     let mut first_error = None;
     assert!(

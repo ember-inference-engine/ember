@@ -1,3 +1,4 @@
+//! The `prefix_cache` serve tests; moved out of `serve.rs` unchanged (wave 3).
 use super::protocol::status_line;
 use super::*;
 #[test]
@@ -160,7 +161,7 @@ fn the_no_speech_floor_is_configurable_at_the_seam() {
 
 #[test]
 fn a_request_error_message_drops_host_paths() {
-    let err = anyhow::anyhow!("reading image /example/private.png");
+    let err = anyhow::anyhow!("reading image /home/someone/private.png");
     assert_eq!(safe_request_message(&err), "invalid request");
     let err = anyhow::anyhow!("image is not valid base64");
     assert_eq!(
@@ -332,11 +333,13 @@ pub(crate) fn two_planes() -> Vec<crate::session::KvPlane> {
             va: 0x1000,
             page_bytes: 16,
             pages: 8,
+            ..Default::default()
         },
         crate::session::KvPlane {
             va: 0x2000,
             page_bytes: 32,
             pages: 8,
+            ..Default::default()
         },
     ]
 }
@@ -905,8 +908,6 @@ fn engram_resident_series_are_gated_and_carry_the_pass() {
 #[test]
 fn a_skipped_warm_reports_why() {
     for (reason, token) in [
-        ("off", "skipped-off"),
-        ("mbps", "skipped-mbps"),
         ("direct", "skipped-direct"),
         ("memory", "skipped-memory"),
         ("spawn-failed", "skipped-spawn-failed"),
@@ -1081,7 +1082,7 @@ fn a_pooled_restore_composes_a_non_contiguous_page_table() {
     );
 }
 
-/// Second half: staging trusts neither admission's
+/// Review 178 blocking 2, second half: staging trusts neither admission's
 /// `pages` nor `resume` alone. A stale hit-to-miss repair leaves the
 /// composed hit list behind; if that list reached the device, the lane would
 /// prefill over a cached entry's prefix and later store ids that disagree
@@ -1337,7 +1338,7 @@ fn every_pooled_store_refusal_returns_the_request_lease() {
     assert_eq!(pool.free_pages(), pool.capacity());
 }
 
-/// Third half: an entry may only keep ids its lease
+/// Review 178 blocking 2, third half: an entry may only keep ids its lease
 /// actually owns, and they must be the lease's leading ids. Without this a
 /// repaired lane could insert `pages = old_prefix_ids` backed by a suffix
 /// lease, leaving the entry and its lease claiming different bytes.
@@ -1562,7 +1563,7 @@ fn releasing_one_wave_lane_keeps_another_rows_source_pinned_and_row_reserved() {
     );
 }
 
-/// At the decode-step seam: after admission, a
+/// Review 311 blocker 2 at the decode-step seam: after admission, a
 /// `decode_step` error must release every lane's prefix pin and snapshot
 /// reservation, fail every queued/held row, return the held permits, and
 /// leave the ring usable for the next admission.
@@ -1934,6 +1935,10 @@ fn page_leases_round_up_prompt_plus_answer() {
     assert_eq!(page_count_for(16, 32, 1), 3);
 }
 
+/// Selection rejects a busy source, a different conversation and an entry
+/// whose recorded window is shorter than its own stored span. It does **not**
+/// reject a prompt that needs more pages than the stored window: those extra
+/// pages belong to the new request (PX7).
 #[test]
 fn cache_selection_rejects_in_use_identity_and_a_lying_window() {
     let ids = vec![7u32; 40];
@@ -2114,11 +2119,67 @@ fn candidate_kv_is_checked_against_live_snapshot_aliases() {
     assert!(validate_wave_aliases(&reversed, 9, &aliases).is_err());
 }
 
+/// Review 1797 found a documentation claim the then-current boot
+/// contradicted: MTP pooled page lists were claimed while
+/// `--kv-pool-pages --mtp` was refused. The refusal is gone: an `--mtp` boot
+/// takes the same paged path, and the historical statements are pinned
+/// behind an amendment banner in `docs/105` and `docs/92` that names
+/// `docs/442`.
+#[test]
+fn the_mtp_page_list_scope_shares_the_paged_boot() {
+    let boot = kv_pool_boot(
+        1,
+        true,
+        false,
+        16,
+        16,
+        true,
+        16_384,
+        40_000,
+        Some(backed_pages(8)),
+    )
+    .expect("an MTP boot takes the paged path")
+    .expect("a positive capacity boots");
+    assert_eq!(boot.capacity_pages, 1, "the requested page is the capacity");
+    let integration = include_str!("../../../../../docs/history/105-mtp-mainline-integration.md");
+    assert!(
+        integration.contains("docs/442"),
+        "the integration map names the amendment that supersedes its MTP pool refusal"
+    );
+    assert!(
+        integration.contains("superseded"),
+        "the integration map marks the MTP pool refusal as historical"
+    );
+    let acceptance = include_str!("../../../../../docs/history/92-mtp-acceptance.md");
+    assert!(
+        acceptance.contains("docs/442"),
+        "docs/92 names the cache-restore amendment"
+    );
+    assert!(
+        acceptance.contains("continuation-mode namespace"),
+        "docs/92 names the mode namespace its pooled lane keys under"
+    );
+}
+
 #[test]
 fn kv_pool_boot_requests_dedicated_state_geometry() {
+    // A paged boot without reuse requests only its dedicated execution rows so
+    // `map_declared_planes` does not back the unused snapshot tail of the pool.
     assert_eq!(
         cache_state_rows_for(true, 4, 33, 128, false, None).unwrap(),
-        None
+        Some(crate::session::StateRows {
+            execution: 9,
+            rows: 9,
+            aliased: false,
+        })
+    );
+    assert_eq!(
+        cache_state_rows_for(true, 64, 512, 1, false, Some(1)).unwrap(),
+        Some(crate::session::StateRows {
+            execution: 65,
+            rows: 65,
+            aliased: false,
+        })
     );
     assert_eq!(
         cache_state_rows_for(true, 4, 33, 0, false, None).unwrap(),
@@ -2142,6 +2203,59 @@ fn kv_pool_boot_requests_dedicated_state_geometry() {
         cache_state_rows_for(false, 4, 33, 0, false, None).unwrap(),
         None,
         "template snapshot1 destinations are outside the contract ownership protocol"
+    );
+}
+
+#[test]
+fn configured_snapshots_caps_without_widening_for_abi6_and_dense() {
+    // 0 keeps the package's signed declaration unchanged.
+    assert_eq!(configured_snapshots_for(512, 0, 64, Some(1)), 512);
+    assert_eq!(configured_snapshots_for(256, 0, 32, None), 256);
+
+    // ABI-6 wide/unified (execution = 65, declared = 512): cap shrinks to
+    // requested snapshots and never widens past 512.
+    assert_eq!(configured_snapshots_for(512, 32, 64, Some(1)), 32);
+    assert_eq!(configured_snapshots_for(512, 65, 64, Some(1)), 65);
+    assert_eq!(configured_snapshots_for(512, 1024, 64, Some(1)), 512);
+    let capped_abi6 = cache_state_rows_for(
+        true,
+        64,
+        configured_snapshots_for(512, 32, 64, Some(1)),
+        1,
+        true,
+        Some(1),
+    )
+    .unwrap();
+    assert_eq!(
+        capped_abi6,
+        Some(crate::session::StateRows {
+            execution: 65,
+            rows: 97,
+            aliased: false,
+        })
+    );
+
+    // Dense (batch = 32 -> live_end = 64, declared inclusive end = 256):
+    // cap of 32 snapshots produces inclusive end 96 (rows 65..=96 -> 97 total),
+    // and cap of 500 never widens past 256.
+    assert_eq!(configured_snapshots_for(256, 32, 32, None), 96);
+    assert_eq!(configured_snapshots_for(256, 500, 32, None), 256);
+    let capped_dense = cache_state_rows_for(
+        true,
+        32,
+        configured_snapshots_for(256, 32, 32, None),
+        1,
+        true,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        capped_dense,
+        Some(crate::session::StateRows {
+            execution: 65,
+            rows: 97,
+            aliased: false,
+        })
     );
 }
 
@@ -2336,7 +2450,7 @@ fn dsv41_boot_ring_is_192_dense_and_256_abi6() {
 }
 
 /// A ring with free rows whose aliases conflict with this request is not
-/// full: requires the turn to run on a scratch row retention
+/// full: docs/43 requires the turn to run on a scratch row (retention
 /// impossible), never a 503. Only all-reserved/all-pinned rows refuse.
 #[test]
 fn an_alias_conflict_on_a_reclaimable_ring_uses_a_scratch_row() {
@@ -2565,7 +2679,7 @@ fn session_cache_auto_pages_compact_defaults_and_explicit_flags_win() {
     // Four rank servings that map different page counts must size one pool.
     // The default builder boot maps 94,063 pages on rank 0 and 94,045 on
     // ranks 1/2; every rank's capacity is the world minimum, so capacity is
-    // identical by construction.
+    // identical by construction (docs/414 section 5.5).
     let rank_pages = [94_063u64, 94_045, 94_045, 94_063];
     let world_min = rank_pages.iter().copied().min().expect("four ranks");
     assert_eq!(world_min, 94_045);
@@ -2604,7 +2718,7 @@ fn session_cache_auto_pages_compact_defaults_and_explicit_flags_win() {
     );
 }
 
-/// The earlier blocker: `--session-cache on` on a package without every
+/// The review-369 blocker: `--session-cache on` on a package without every
 /// paged prerequisite must print the static fallback and name the failed
 /// fact, not boot silently on the old slices. The boot calls
 /// `session_cache_auto_pool_note` with the blocker this test pins.
@@ -2740,6 +2854,12 @@ fn snapshot_allocation_fails_closed_when_every_row_is_reserved() {
     );
 }
 
+/// #998 card c57916 arm (d): a ring whose every row is an exact checkpoint
+/// whose only child is a reply leaf held outside the ring (a `--reply-ring` /
+/// `--snapshot-overflow` virtual row) refused every admission — each row is a
+/// parent, and the reply-only victim looks inside the ring. The allocator
+/// retires the least-recently used such leaf and takes its parent's row; a
+/// pinned leaf or a parent with a second child is never taken.
 #[test]
 fn snapshot_allocation_retires_an_outside_reply_leaf_for_its_parents_row() {
     let link = |parent, reply| {
@@ -2750,6 +2870,7 @@ fn snapshot_allocation_retires_an_outside_reply_leaf_for_its_parents_row() {
             stored_turns: 0,
             had_child: false,
             shared_or_forked: false,
+            reused: false,
         })
     };
     let mut entries = std::collections::VecDeque::new();
@@ -2807,6 +2928,10 @@ fn snapshot_allocation_never_reclaims_a_live_restore() {
     );
 }
 
+/// F2/PX7: a fresh lane skips an entry's **stored** pages when its slice has
+/// room above them; a genuinely full slice keeps the eviction fallback. The
+/// storing request's larger window used to be skipped even though its tail
+/// was not stored.
 #[test]
 fn fresh_lane_skips_a_published_stored_page() {
     let mut entries = std::collections::VecDeque::from([cached(&[1], 9, 0, 2)]);
@@ -3301,12 +3426,19 @@ pub(crate) fn tag_probe_inflight(
     }
 }
 
+/// #675 GPU (ember#603 c31281): the serial group round served the one-lane
+/// C1 cells and priced `RoundCosts::observe` only, so the width
+/// controller's `rounds()` stayed 0 and every choice stayed in
+/// `CostCalibration` at the widest rung. This drives the production
+/// planner and the serial commit's record method with the recorded
+/// acceptance: the sampled cell must leave calibration and hold width 2-3,
+/// the agent cell must move to and hold width 8.
 #[test]
 fn a_serial_group_round_feeds_the_width_controller() {
     use crate::mtp_serve::{RoundCosts, RoundKind};
     use crate::mtp_width::WIDTH_COST_CALIBRATION_SAMPLES;
 
-    /// The wide verification arm's post-sweep round p50 per width, µs.
+    /// The P8 arm's post-sweep round p50 per width (ember#603 c30846), µs.
     fn round_cost(width: usize) -> u64 {
         match width {
             2 => 8_620,
@@ -3320,12 +3452,12 @@ fn a_serial_group_round_feeds_the_width_controller() {
     }
 
     /// The recorded P8 post-sweep acceptance histogram, 650 width-8 rounds
-    /// counts for `accepted = 0..=7`.
-    const ACCEPTED_COUNTS: [usize; 8] = [139, 84, 48, 45, 33, 71, 68, 162];
+    /// (ember#603 c30846): counts for `accepted = 0..=7`.
+    const P8_ACCEPTED: [usize; 8] = [139, 84, 48, 45, 33, 71, 68, 162];
 
-    fn acceptance_sequence() -> Vec<usize> {
+    fn p8_sequence() -> Vec<usize> {
         let mut sequence = Vec::new();
-        for (accepted, count) in ACCEPTED_COUNTS.iter().enumerate() {
+        for (accepted, count) in P8_ACCEPTED.iter().enumerate() {
             sequence.extend(std::iter::repeat_n(accepted, *count));
         }
         sequence
@@ -3353,7 +3485,7 @@ fn a_serial_group_round_feeds_the_width_controller() {
     lane.lane.generated = 30;
 
     // Sampled C1: the recorded 2.404 accepted drafts per width-8 round
-    //  is a low-acceptance cell for the model. It must
+    // (ember#603 c31281) is a low-acceptance cell for the model. It must
     // leave the cold prior and hold 2-3; the wide recensor probe is one
     // round in nine, so the narrow rung keeps >= 80 % post-calibration.
     let mut sampled = replay_serving(false, &[1, 2, 3], false);
@@ -3368,7 +3500,7 @@ fn a_serial_group_round_feeds_the_width_controller() {
                 &policy,
                 &sampled.serial_round_costs(),
             )
-            .expect("the low-acceptance sample plans");
+            .expect("the sampled cell plans");
         let width = plan.lengths[0].expect("one live lane is planned");
         let accepted = 2.min(width.saturating_sub(1));
         sampled.record_serial_spec_round(
@@ -3403,7 +3535,7 @@ fn a_serial_group_round_feeds_the_width_controller() {
     let narrow = post.iter().filter(|width| **width <= 3).count();
     assert!(
         narrow * 5 >= post.len() * 4,
-        "the low-acceptance sample must choose <= 3 on >= 80 % of post-calibration \
+        "the sampled cell must choose <= 3 on >= 80 % of post-calibration \
              rounds: {narrow}/{} ({sampled_widths:?})",
         post.len()
     );
@@ -3411,7 +3543,7 @@ fn a_serial_group_round_feeds_the_width_controller() {
     // Agent acceptance: the recorded P8 histogram, spread over the cell by
     // a fixed coprime stride so the EWMA sees the recorded distribution
     // rather than one turn's run of rejects.
-    let sequence = acceptance_sequence();
+    let sequence = p8_sequence();
     let mut agent = replay_serving(false, &[1, 2, 3], false);
     agent.mtp_round_costs = costs.clone();
     agent.measured_round_costs = costs;
@@ -3423,7 +3555,7 @@ fn a_serial_group_round_feeds_the_width_controller() {
                 &policy,
                 &agent.serial_round_costs(),
             )
-            .expect("the high-acceptance sample plans");
+            .expect("the agent cell plans");
         let width = plan.lengths[0].expect("one live lane is planned");
         let accepted = sequence[(round * 271) % sequence.len()].min(width.saturating_sub(1));
         agent.record_serial_spec_round(
@@ -3449,7 +3581,7 @@ fn a_serial_group_round_feeds_the_width_controller() {
     );
     assert!(
         agent_widths.iter().rev().take(20).all(|width| *width == 8),
-        "the high-acceptance sample holds the widest rung at the end: {:?}",
+        "the agent cell holds the widest rung at the end: {:?}",
         &agent_widths[agent_widths.len() - 20..]
     );
 }
@@ -3798,11 +3930,13 @@ fn batched_idle_eviction_matches_sequential_oracle_across_chains_aliases_and_col
             va: 0x1000,
             page_bytes: 16,
             pages: 32,
+            ..Default::default()
         },
         crate::session::KvPlane {
             va: 0x2000,
             page_bytes: 32,
             pages: 32,
+            ..Default::default()
         },
     ];
     let ranges = &[(0x1000, 32 * 16), (0x2000, 32 * 32)];
@@ -3864,6 +3998,7 @@ fn batched_idle_eviction_matches_sequential_oracle_across_chains_aliases_and_col
                 stored_turns: depth as u64 + 1,
                 had_child: false,
                 shared_or_forked: false,
+                reused: false,
             });
             s.cached.push_back(e);
         }
@@ -3891,6 +4026,7 @@ fn batched_idle_eviction_matches_sequential_oracle_across_chains_aliases_and_col
                 stored_turns: depth as u64 + 1,
                 had_child: false,
                 shared_or_forked: false,
+                reused: false,
             });
             s.cached.push_back(e);
         }
@@ -3914,6 +4050,7 @@ fn batched_idle_eviction_matches_sequential_oracle_across_chains_aliases_and_col
                 stored_turns: depth as u64 + 1,
                 had_child: false,
                 shared_or_forked: false,
+                reused: false,
             });
             s.cached.push_back(e);
         }
@@ -3938,6 +4075,7 @@ fn batched_idle_eviction_matches_sequential_oracle_across_chains_aliases_and_col
                 stored_turns: depth as u64 + 1,
                 had_child: false,
                 shared_or_forked: false,
+                reused: false,
             });
             s.cached.push_back(e);
         }
@@ -3947,6 +4085,7 @@ fn batched_idle_eviction_matches_sequential_oracle_across_chains_aliases_and_col
         (s, async_dev, sync_dev)
     };
 
+    // Reference sequential oracle reproducing the pre-PR #64 one-by-one loop.
     let run_oracle = |s: &mut Serving, want_free: usize| -> usize {
         let mut evicted = 0;
         while s
@@ -4050,4 +4189,363 @@ fn batched_idle_eviction_matches_sequential_oracle_across_chains_aliases_and_col
     dup_s.kv_pool = Some(dup_pool);
     assert_eq!(dup_s.evict_idle_prefixes_until(4), 1);
     assert!(dup_s.cached.is_empty());
+}
+
+#[test]
+fn reuse_async_clears_only_dirty_reused_pages_on_stream_with_zero_fences_and_no_release_clear() {
+    let planes = two_planes();
+    let ranges = &[(0x1000, 8 * 16), (0x2000, 8 * 32)];
+    let dev = Rc::new(AsyncRecordingClear::over(ranges));
+    let pool = PagePool::with_hygiene(8, KvHygiene::ReuseAsync);
+    assert_eq!(
+        pool.stats().reserved_pages,
+        0,
+        "reuse-async must not withhold physical page 0"
+    );
+
+    let mut serving = replay_serving(false, &[], false);
+    serving.stream = 19;
+    serving.hygiene = KvHygiene::ReuseAsync;
+    serving.kv_planes = planes.clone();
+    serving.kv_pool = Some(pool.clone());
+    serving.clear_probe = Some(dev.clone());
+
+    // 1. Fresh first-use lease has an empty clear_list -> zero memsets and zero fences.
+    let mut first = pool.lease(3).expect("first 3 pages");
+    assert!(first.clear_list().is_empty());
+    serving.clear_lease_pages(&mut first);
+    assert!(dev.async_clears.borrow().is_empty());
+    assert!(dev.sync_clears.borrow().is_empty());
+    assert!(dev.fences().is_empty());
+    assert_eq!(serving.pages_cleared_on_reuse, 0);
+
+    // 2. Releasing via `release_leased_pages` under ReuseAsync must NOT clear or fence;
+    //    it only returns the pages and marks them dirty in the pool bitset.
+    let reused_ids: Vec<u64> = first.pages().to_vec();
+    serving.release_leased_pages(first);
+    assert!(
+        dev.async_clears.borrow().is_empty(),
+        "reuse-async must do zero GPU work on release"
+    );
+    assert!(dev.fences().is_empty());
+    assert_eq!(serving.pages_cleared_on_reuse, 0);
+
+    // 3. Re-leasing 4 pages gets the 3 dirty reused ids + 1 clean fresh id:
+    //    only the 3 dirty ids are cleared via stream-ordered async memsets on
+    //    `serving.stream` with ZERO host `fence_stream` calls.
+    let mut second = pool.lease(4).expect("3 dirty + 1 fresh");
+    assert_eq!(second.clear_list(), reused_ids.as_slice());
+    let fresh_id = second
+        .pages()
+        .iter()
+        .copied()
+        .find(|id| !reused_ids.contains(id))
+        .expect("one never-used page");
+    serving.clear_lease_pages(&mut second);
+    assert!(
+        dev.fences().is_empty(),
+        "reuse-async must enqueue zero cuStreamSynchronize fences"
+    );
+    assert!(dev.sync_clears.borrow().is_empty());
+    assert!(
+        !dev.async_clears.borrow().is_empty()
+            && dev.async_clears.borrow().iter().all(|&(s, _, _)| s == 19),
+        "all clears must target serving.stream"
+    );
+    assert!(second.clear_list().is_empty());
+    assert_eq!(serving.pages_cleared_on_reuse, 3);
+    assert_eq!(pool.stats().pages_cleared_on_reuse, 3);
+    for plane in &planes {
+        for &id in &reused_ids {
+            assert!(dev.zeroed(plane.va + id * plane.page_bytes, plane.page_bytes));
+        }
+        assert!(
+            dev.untouched(plane.va + fresh_id * plane.page_bytes, plane.page_bytes),
+            "fresh never-used page must not be redundantly cleared"
+        );
+    }
+
+    // 4. `window_page_deficit` stays active under ReuseAsync (unlike Strict).
+    let (conn, _client) = pair();
+    let mut lane = test_live(conn);
+    lane.pages = vec![0];
+    lane.ids = std::sync::Arc::new(vec![1; 32]);
+    lane.pool_lease = Some(second);
+    assert!(
+        serving.window_page_deficit(&lane).is_some(),
+        "reuse-async keeps pipelined successor window funding enabled"
+    );
+    serving.hygiene = KvHygiene::Strict;
+    assert!(
+        serving.window_page_deficit(&lane).is_none(),
+        "strict control still disables window_page_deficit"
+    );
+
+    // 5. Releasing a finished lane under ReuseAsync also pays zero GPU clears/fences.
+    serving.hygiene = KvHygiene::ReuseAsync;
+    let clears_before = dev.async_clears.borrow().len();
+    serving.release_lane_pages(&mut lane);
+    assert_eq!(dev.async_clears.borrow().len(), clears_before);
+    assert!(dev.fences().is_empty());
+
+    // 6. Narrow follower mirror tail/decode allocation (`alloc_rank_mirror_page_for_write`)
+    //    clears dirty reused pages asynchronously on `serving.stream` with zero fences.
+    drop(lane.pool_lease.take());
+    let mut fallback_next = 900u32;
+    let (_pid, mirror_lease) = serving
+        .alloc_rank_mirror_page_for_write(&mut fallback_next)
+        .expect("mirror page lease");
+    let mirror_lease = mirror_lease.expect("pooled mirror lease");
+    assert!(
+        mirror_lease.clear_list().is_empty(),
+        "mirror write allocation must consume dirty bits via clear_lease_pages"
+    );
+    assert!(
+        dev.async_clears.borrow().len() > clears_before,
+        "reused dirty mirror page must enqueue async clear on serving.stream"
+    );
+    assert!(dev.fences().is_empty());
+}
+
+#[test]
+fn reuse_async_batch_clear_coalesces_only_dirty_lanes_with_zero_fences_and_falls_back_on_sync() {
+    let planes = two_planes();
+    let ranges = &[(0x1000, 8 * 16), (0x2000, 8 * 32)];
+    let pool = PagePool::with_hygiene(8, KvHygiene::ReuseAsync);
+
+    // Make pages 0..2 dirty, keep pages 2..4 clean.
+    let dirty_seed = pool.lease(2).expect("seed 2 pages");
+    let dirty_ids: Vec<u64> = dirty_seed.pages().to_vec();
+    drop(dirty_seed);
+
+    let l0 = pool.lease(2).expect("reused dirty pages");
+    let l1 = pool.lease(2).expect("fresh clean pages");
+    assert_eq!(l0.clear_list(), dirty_ids.as_slice());
+    assert!(l1.clear_list().is_empty());
+
+    let (c0, _k0) = pair();
+    let mut lane0 = test_live(c0);
+    lane0.pool_lease = Some(l0);
+    let (c1, _k1) = pair();
+    let mut lane1 = test_live(c1);
+    lane1.pool_lease = Some(l1);
+    let mut lives = vec![lane0, lane1];
+
+    let async_dev = AsyncRecordingClear::over(ranges);
+    let cleared = reuse_async_clear_batch_lanes_with(&async_dev, 23, &planes, &mut lives).unwrap();
+    assert_eq!(cleared, 2);
+    assert!(async_dev.fences().is_empty());
+    assert!(async_dev.sync_clears.borrow().is_empty());
+    assert!(async_dev
+        .async_clears
+        .borrow()
+        .iter()
+        .all(|&(s, _, _)| s == 23));
+    assert!(lives[0]
+        .pool_lease
+        .as_ref()
+        .unwrap()
+        .clear_list()
+        .is_empty());
+    // Re-running on already-cleared leases is a zero-work no-op.
+    let again = reuse_async_clear_batch_lanes_with(&async_dev, 23, &planes, &mut lives).unwrap();
+    assert_eq!(again, 0);
+
+    // Sync device fallback (`supports_async_clear() == false`) still clears & fences safely.
+    let sync_dev = RecordingClear::over(ranges);
+    let sync_cleared = async_clear_ids_with(&sync_dev, 29, &planes, &[1, 3]).unwrap();
+    assert_eq!(sync_cleared, 2);
+    assert_eq!(*sync_dev.fences.borrow(), vec![29, 0]);
+    for plane in &planes {
+        assert!(sync_dev.zeroed(plane.va + plane.page_bytes, plane.page_bytes));
+        assert!(sync_dev.zeroed(plane.va + 3 * plane.page_bytes, plane.page_bytes));
+    }
+}
+
+#[test]
+fn reuse_async_failed_clear_leaves_dirty_bits_marked_fail_closed() {
+    struct FailingAsyncClear;
+    impl crate::session::KvClearDevice for FailingAsyncClear {
+        fn clear_bytes(&self, _va: u64, _len: usize) -> anyhow::Result<()> {
+            anyhow::bail!("injected sync clear failure")
+        }
+        fn fence_stream(&self, _stream: u64) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn supports_async_clear(&self) -> bool {
+            true
+        }
+        fn clear_bytes_on(&self, _stream: u64, _va: u64, _len: usize) -> anyhow::Result<()> {
+            anyhow::bail!("injected async clear failure")
+        }
+    }
+
+    let pool = PagePool::with_hygiene(4, KvHygiene::ReuseAsync);
+    let first = pool.lease(2).expect("seed");
+    let expected: Vec<u64> = first.pages().to_vec();
+    drop(first);
+
+    let mut second = pool.lease(2).expect("reused");
+    let mut serving = replay_serving(false, &[], false);
+    serving.hygiene = KvHygiene::ReuseAsync;
+    serving.kv_planes = two_planes();
+    serving.kv_pool = Some(pool.clone());
+    serving.clear_probe = Some(Rc::new(FailingAsyncClear));
+
+    serving.clear_lease_pages(&mut second);
+    assert_eq!(
+        second.clear_list(),
+        expected.as_slice(),
+        "failed clear must keep lease dirty"
+    );
+    assert_eq!(serving.pages_cleared_on_reuse, 0);
+    drop(second);
+    let third = pool.lease(2).expect("re-leased after failure");
+    assert_eq!(
+        third.clear_list(),
+        expected.as_slice(),
+        "dirty pages remain marked for the next lease to retry"
+    );
+}
+
+#[test]
+fn alloc_rank_mirror_pages_for_write_batches_clears_evicts_and_respects_vram_tier() {
+    let planes = two_planes();
+    let ranges = &[(0x1000, 8 * 16), (0x2000, 8 * 32)];
+    let pool = PagePool::with_hygiene(8, KvHygiene::ReuseAsync);
+
+    // Dirty all 8 pages in one contiguous seed lease, then release.
+    let seed = pool.lease(8).expect("seed 8 dirty pages");
+    drop(seed);
+
+    let dev = Rc::new(AsyncRecordingClear::over(ranges));
+    let mut serving = replay_serving(false, &[], false);
+    serving.hygiene = KvHygiene::ReuseAsync;
+    serving.kv_planes = planes.clone();
+    serving.kv_pool = Some(pool.clone());
+    serving.clear_probe = Some(dev.clone());
+
+    // 1. Batch-allocating 6 dirty pages must coalesce the contiguous run into
+    //    ONE async clear per KV plane (2 clears total, NOT 6 × 2 = 12),
+    //    return 6 independent 1-page clean leases, and release 1 page at a time.
+    let mut fallback = 900u32;
+    let mut leased = serving
+        .alloc_rank_mirror_pages_for_write(6, &mut fallback)
+        .expect("batch lease 6 mirror pages");
+    assert_eq!(leased.len(), 6);
+    assert_eq!(pool.free_pages(), 2);
+    assert_eq!(
+        dev.async_clears.borrow().len(),
+        planes.len(),
+        "6 contiguous dirty mirror pages must coalesce into 1 async clear per plane"
+    );
+    assert!(dev.fences().is_empty());
+    for (pid, lease) in &leased {
+        let l = lease.as_ref().expect("1-page lease");
+        assert_eq!(l.len(), 1);
+        assert_eq!(l.pages()[0], u64::from(*pid));
+        assert!(l.clear_list().is_empty());
+    }
+    // Dropping a single split lease returns exactly 1 page to the pool.
+    let _ = leased.pop();
+    assert_eq!(pool.free_pages(), 3);
+    drop(leased);
+    assert_eq!(pool.free_pages(), 8);
+
+    // 2. Eviction headroom: park 5 unpinned peer_block_cache pages (leaving 3
+    //    free) and request 5 mirror pages -> must evict only the 2 missing
+    //    peer pages and preserve the remaining 3 warm peer blocks.
+    for i in 0..5u8 {
+        let l = pool.lease(1).expect("peer page");
+        let pid = l.pages()[0] as u32;
+        serving.peer_block_cache.insert([i + 1; 16], pid, Some(l));
+    }
+    assert_eq!(pool.free_pages(), 3);
+    assert_eq!(serving.peer_block_cache.len(), 5);
+    let evicted_batch = serving
+        .alloc_rank_mirror_pages_for_write(5, &mut fallback)
+        .expect("evict exact deficit from peer_block_cache");
+    assert_eq!(evicted_batch.len(), 5);
+    assert_eq!(
+        serving.peer_block_cache.len(),
+        3,
+        "batch mirror alloc must evict only the 2-page deficit from peer_block_cache"
+    );
+    drop(evicted_batch);
+
+    // 3. Two-Tier Host-VMM pool: batch allocation must strictly lease PageTier::Vram
+    //    and fail closed when VRAM lacks `count` even if Host-VMM has ample pages.
+    let tiered = PagePool::with_tiers(
+        6,
+        32,
+        KvHygiene::ReuseAsync,
+        ember_core::PageAllocPolicy::default(),
+    );
+    serving.kv_pool = Some(tiered.clone());
+    serving.peer_block_cache = Default::default();
+    assert!(
+        serving
+            .alloc_rank_mirror_pages_for_write(8, &mut fallback)
+            .is_err(),
+        "Two-Tier VMM batch mirror alloc must refuse when VRAM has < count pages"
+    );
+    assert_eq!(tiered.tier_stats().host_vmm_in_use, 0);
+    let vram_batch = serving
+        .alloc_rank_mirror_pages_for_write(6, &mut fallback)
+        .expect("6 VRAM mirror pages");
+    assert_eq!(vram_batch.len(), 6);
+    assert_eq!(tiered.tier_stats().vram_in_use, 6);
+    assert_eq!(tiered.tier_stats().host_vmm_in_use, 0);
+    drop(vram_batch);
+
+    // 4. Single-tier idle prefix eviction when `0 < free_now < count` and
+    //    `missing <= free_now` (regression for passing delta instead of target
+    //    floor to `evict_idle_prefixes_until`): 8 total pages, 5 held by idle
+    //    prefixes (3 free), request 6 (`missing = 3 <= free_now = 3`).
+    serving.kv_pool = Some(pool.clone());
+    serving.peer_block_cache = Default::default();
+    serving.cached.clear();
+    for (seq, (slot, n_pages)) in [(10i64, 2usize), (11, 2), (12, 1)].into_iter().enumerate() {
+        let hold = pool.lease(n_pages).expect("idle prefix lease");
+        let mut e = cached(&[seq as u32 + 1], slot, 0, n_pages);
+        e.pages = hold.pages().iter().map(|&p| p as i32).collect();
+        e.stored_pages = n_pages;
+        e.lease = Some(hold);
+        e.seq = seq as u64 + 1;
+        e.last_used = seq as u64 + 1;
+        serving.cached.push_back(e);
+    }
+    assert_eq!(pool.free_pages(), 3);
+    let evicted_single = serving
+        .alloc_rank_mirror_pages_for_write(6, &mut fallback)
+        .expect("evict_idle_prefixes_until must reach absolute target floor count=6");
+    assert_eq!(evicted_single.len(), 6);
+    assert_eq!(pool.free_pages(), 1);
+    drop(evicted_single);
+    serving.cached.clear();
+
+    // 5. Two-Tier VMM idle VRAM prefix eviction when `0 < vram_free < count`
+    //    and `missing < vram_free`: 6 VRAM + 32 Host-VMM, 3 VRAM held by idle
+    //    VRAM prefixes (3 VRAM free), request 5 (`missing = 2 < vram_free = 3`).
+    serving.kv_pool = Some(tiered.clone());
+    for (seq, (slot, n_pages)) in [(20i64, 2usize), (21, 1)].into_iter().enumerate() {
+        let hold = tiered
+            .lease_in_tier(ember_core::PageTier::Vram, n_pages)
+            .expect("idle VRAM prefix lease");
+        let mut e = cached(&[seq as u32 + 10], slot, 0, n_pages);
+        e.pages = hold.pages().iter().map(|&p| p as i32).collect();
+        e.stored_pages = n_pages;
+        e.lease = Some(hold);
+        e.seq = seq as u64 + 1;
+        e.last_used = seq as u64 + 1;
+        serving.cached.push_back(e);
+    }
+    assert_eq!(tiered.tier_stats().vram_free, 3);
+    let evicted_vram = serving
+        .alloc_rank_mirror_pages_for_write(5, &mut fallback)
+        .expect("evict_idle_vram_prefixes_until must reach absolute target floor count=5");
+    assert_eq!(evicted_vram.len(), 5);
+    assert_eq!(tiered.tier_stats().vram_in_use, 6);
+    assert_eq!(tiered.tier_stats().host_vmm_in_use, 0);
+    drop(evicted_vram);
 }

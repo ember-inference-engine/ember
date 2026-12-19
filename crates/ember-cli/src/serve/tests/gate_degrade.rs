@@ -1,3 +1,24 @@
+//! GATE DEGRADE: a planning disagreement between ranks must not kill the world.
+//!
+//! Mask-on speculation can have every rank holding the same live lanes and the
+//! same dense inputs while one rank intends a different exact plan. That used
+//! to abort the raw launch gate (`rank 2 arrived at wave 47 entry 3252
+//! packed-speculative2x8… while the barrier already holds … speculative8x1`).
+//! The world now unanimously runs the one all-dense decision, counts exactly
+//! one degradation and keeps serving.
+//!
+//! Each cell drives four real [`Serving::decode_step_ready`] ranks over one
+//! [`crate::rank_group::RankWorld`], at 2/4/8/16/32 live lanes and at the first
+//! boundary, mid-request (one committed speculative round) and a join (the
+//! production fallback board). Rank 2's installed exact decision is replaced
+//! with a dense intent over the same lanes. A control arm runs dense on
+//! every rank, with dense starting positions derived independently from
+//! each lane's committed token prefix (never `demote_dense_wave`).
+//!
+//! Every cell asserts the degraded run's exact non-empty tokens and dense step
+//! positions equal the control's, the launched graphs are the dense cover, the
+//! sidecars are gone, rank 0's `ember_gate_degraded_total` moved exactly once,
+//! and the next step plan and decode still run (counter unchanged).
 use super::world_boundary::staged_successor_for;
 use super::*;
 use crate::mtp_serve::{RoundKind, ROUND_COST_MIN_SAMPLES};
@@ -463,6 +484,8 @@ struct SplitRun {
 fn run_split_rank(world: Arc<crate::rank_group::RankWorld>, rank: usize) -> SplitRun {
     let log: LaunchLog = Arc::new(Mutex::new(Vec::new()));
     with_hooks(rank_hooks(&world, rank, &log), || {
+        // The production package (`1a828e72`, exported `--mtp-only`): the
+        // speculative catalog only, no `decode`/`decodeN` graph.
         let catalog = catalog_of(&[
             "speculative2x1".to_string(),
             "packed-speculative1x8-drafts7-tokens8".to_string(),
@@ -520,6 +543,14 @@ fn run_split_rank(world: Arc<crate::rank_group::RankWorld>, rank: usize) -> Spli
     })
 }
 
+/// #998 c53032 (`requests.jsonl:683`, `server.log` 6303-6311): on a package
+/// with no dense decode graphs, four ranks split on whether a lone lane's
+/// round was pipelined. The agreement degrades, which on a dense package
+/// demotes the lane to the dense step. Here there is no dense step: the
+/// demoted lane reached the width-one cover with no sidecar and finished with
+/// the stranded-lane error, which the client saw as `internal_error` after
+/// 300 tokens. The degrade must step the lane on the width-one cover with its
+/// sidecar, and the request must keep going.
 #[test]
 fn a_pipelining_split_on_a_package_without_dense_graphs_keeps_the_lane() {
     let world =
@@ -595,6 +626,8 @@ fn run_join_sample_rank(
     ready.wait();
     // The front announces (or not) between the two barriers.
     ready.wait();
+    // The pre-boundary sample is rank-local: rank 2 read the front's live
+    // counter after the announcement, its peers before it (#998 c53032).
     serving.admission_join_active = rank == 2;
     let mut held = std::collections::VecDeque::new();
     let mut joining = Vec::new();
@@ -633,6 +666,14 @@ fn run_join_sample_rank(
     }
 }
 
+/// #998 cause (a): `spec_pipeline_refusal` refused `JoinPending` from
+/// `admission_join_active`, a sample each rank took of the front's counter
+/// before the boundary. One rank that sampled an announcement its peers had
+/// not yet seen refused the pipelined round alone, and the vote split.
+///
+/// Four ranks cross a real continuous boundary with rank 2's sample skewed.
+/// With a join announced (and waiting: the lane holds the only slot) every
+/// rank refuses `JoinPending`; with none, no rank does, rank 2 included.
 #[test]
 fn a_join_sampled_on_one_rank_does_not_split_the_pipelining_vote() {
     const RANKS: usize = 4;

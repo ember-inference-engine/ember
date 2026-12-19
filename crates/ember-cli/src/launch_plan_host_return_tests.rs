@@ -31,7 +31,7 @@ fn host_reports(
         // A deferred return has staged no ladder yet: it publishes no rung
         // until the all-Ready plan's post-pass stages it.
         prefill.next = None;
-        prefill.ahead = [None; 3];
+        prefill.ahead = [None; super::PREFILL_AHEAD_RUNGS];
         prefill.launched = launched;
         prefill.host_origin = origins[rank];
         prefill.host_restore = phases[rank];
@@ -81,6 +81,8 @@ fn every_ready_rank_gets_one_stage_decision() {
     assert!(work.restage.is_empty(), "{work:?}");
 }
 
+/// A failed ticket is a world miss even when every other rank uploaded the
+/// same bytes. The plan demotes the lane before any rung launches.
 #[test]
 fn one_failed_ticket_restages_the_whole_lane() {
     let reports = host_reports(
@@ -113,6 +115,8 @@ fn a_different_origin_restages_without_a_launch() {
     assert!(work.stage_restore.is_empty(), "{work:?}");
 }
 
+/// A prefix span disagreement is the same world miss even when every rank's
+/// ticket is ready.
 #[test]
 fn a_different_span_restages_without_a_launch() {
     let mut reports = host_reports(11, 64, [HostRestorePhase::Ready; 4], [origin(6); 4], 0);

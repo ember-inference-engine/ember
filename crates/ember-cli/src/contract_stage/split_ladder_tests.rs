@@ -99,6 +99,11 @@ fn a_resumed_session_ladder_starts_its_suffix_at_the_cached_span() {
     );
 }
 
+/// A cache-able split request has one snapshot row. The plan must leave the
+/// split checkpoint as the last snapshot: a planned trailing close writes
+/// the same row at the prompt's end, so a store would advertise a span the
+/// row does not hold (docs/54 D2(b), docs/68 H5). The plan is also checked
+/// against the suffix prefill, not only against the decodes.
 #[test]
 fn a_cacheable_split_ladder_keeps_only_the_split_snapshot() {
     let (names, windows) = default_ladder_split(&package(), 300, 4, 256).unwrap();

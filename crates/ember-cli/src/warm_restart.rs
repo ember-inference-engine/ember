@@ -1,6 +1,8 @@
 //! A cache-preserving restart: park resident idle sessions on SIGINT, restore
 //! them on the next boot of the same package and binary.
 //!
+//! This is the first slice of `docs/361`/`docs/360` §2. It stores one record per
+//! resident idle session in a single file under the operator's cache directory:
 //!
 //! ```text
 //! header (256 B)  magic, version, content id + kind, package domain,
@@ -18,6 +20,11 @@
 //! back cold. A single record whose digest does not match refuses the store
 //! too: a partial restore is never attempted.
 //!
+//! The record digest is **xxh3-128**, not SHA-256: the park runs inside the
+//! SIGINT watchdog's 10 s bound, and a hash over the 5.4 GB store must not be
+//! the stop path's long pole (`docs/361` §5.1 chose the same family for the
+//! payload). The identity digests (package domain, binary, layout) stay
+//! SHA-256 because they are computed once.
 //!
 //! The module is pure host code. The device is behind [`ParkIo`], so the record
 //! round trip, the identity refusals and the size bound run on the CPU. The
@@ -68,8 +75,19 @@ const FRAME_OVERHEAD: u64 = 8 + DIGEST_BYTES as u64;
 /// [`store_row_bytes`].
 pub(crate) const STATE_ROW_BYTES: u64 = 0x2e7200;
 
+/// Default store bound: 6 GiB. The ticket's 36 x 164.5k fleet is
+/// 36 x (1,286 pages x 113,920 B + 3,043,840 B) = 5,383,618,560 B, so the
+/// default leaves ~16 % headroom without asking the operator for a number.
 pub(crate) const DEFAULT_LIMIT_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 
+/// The park stops starting I/O this long before the SIGINT watchdog fires.
+/// The margin pays for the last chunk in flight, one record's `sync_data` and
+/// the final `sync_all`/rename. It is sized for this slice's record
+/// (5,383,618,560 B / 36 = 149,544,960 B payload, 150,203,617 B framed): at the
+/// 607 MB/s device measured on this cell that is 0.25 s, and at the target NVMe
+/// (docs/148, 4.3 GB/s) it is 0.035 s. A record larger than the margin covers
+/// on the running device is still bounded by the watchdog, which never renames
+/// the temp (docs section 2).
 pub(crate) const PARK_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How many bytes one `write(2)` may cover before the next deadline check.

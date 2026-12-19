@@ -6,23 +6,26 @@ use std::borrow::Cow;
 /// Remove finished (`is_done(item)`) items from `items` in place and return
 /// them, preserving relative order in both vectors.
 ///
-/// On the steady-state decode path where no lane finished this round, avoids
-/// moving every `Live` struct into a freshly allocated survivor vector.
+/// Keep the live allocation across retirements so the next join can reuse its
+/// space. No item before the first retirement needs to move.
 fn partition_done_in_place_by<T>(items: &mut Vec<T>, is_done: impl Fn(&T) -> bool) -> Vec<T> {
-    if !items.iter().any(&is_done) {
+    let Some(first) = items.iter().position(&is_done) else {
         return Vec::new();
+    };
+    let count = 1 + items[first + 1..]
+        .iter()
+        .filter(|item| is_done(item))
+        .count();
+    if count == items.len() {
+        return std::mem::take(items);
     }
-    let done_count = items.iter().filter(|item| is_done(item)).count();
-    let mut done = Vec::with_capacity(done_count);
-    let mut keep = Vec::with_capacity(items.len().saturating_sub(done_count));
-    for item in std::mem::take(items) {
-        if is_done(&item) {
-            done.push(item);
-        } else {
-            keep.push(item);
-        }
+    let mut done = Vec::with_capacity(count);
+    if count == 1 {
+        // The usual retirement: compact the surviving suffix with one memmove.
+        done.push(items.remove(first));
+    } else {
+        done.extend(items.extract_if(first.., |item| is_done(item)));
     }
-    *items = keep;
     done
 }
 
@@ -38,8 +41,10 @@ impl Serving {
     /// per-lane forecast bounds each ceiling, and a lane outside the mask is not
     /// submitted. This method applies the price guard: the packed plan's
     /// expected tokens per measured microsecond must beat the step it would
-    /// replace. That step is `speculative{B}x1`: width one runs no draft
-    /// but still absorbs the MTP feedback, so every
+    /// replace. That step is the reference's `speculative{B}x1`
+    /// (`helios/src/scheduler/policy.rs:280-289`: with MTP on, a decode lane is
+    /// always `Speculative`; `ignition/recipes/qwen38/speculative_model.py:179-181`:
+    /// width one runs no draft but still absorbs the MTP feedback), so every
     /// sidecar stays current and the next boundary can pack again. Main's
     /// `decodeN` skips that absorb, which is why `demote_dense_wave` must drop
     /// the sidecars for the rest of the request.
@@ -50,7 +55,7 @@ impl Serving {
     /// [`WIDE_COHORT_PLAN_MIN_LANES`] when the wide family raised the cap)
     /// this predicate is not used for serving: the leader prices the
     /// complete [`CohortPlan`] and carries it in `StepPlan::wide_round`.
-    /// Below that floor it is the measured-window rule, run by the leader
+    /// Below that floor it is the #823 measured-window rule, run by the leader
     /// at one [`std::time::Instant`] frozen for the legacy decision and
     /// carried as the original full-live [`LegacyRound`] in
     /// `StepPlan::legacy_round`; no follower executes it. A tie keeps the
@@ -251,7 +256,7 @@ impl Serving {
         if plan.groups.iter().any(|g| g.kind == CohortKind::Dense) {
             self.settle_owed_publications(live)?;
         }
-        // Record which cover ran: an unpriced plan is the
+        // Name the cover a receipt counts: an unpriced plan is the
         // sidecar-preserving cover; a priced whole-wave dense group on a
         // package with no dense graph becomes the width-one cover.
         if !plan.priced {
@@ -630,7 +635,7 @@ impl Serving {
         (active, width_one, groups)
     }
 
-    /// Whether this boot reads the repeat-logits snapshot after a commit.
+    /// Whether this boot reads the repeat receipt's snapshot after a commit.
     /// A CPU replay has no session and gathers nothing.
     pub(in crate::serve) fn gathers_repeat_logits(&self) -> bool {
         self.s.session.as_ref().is_some_and(|session| {
@@ -641,7 +646,7 @@ impl Serving {
         })
     }
 
-    /// Emit one committed single-lane round's repeat-logits trace.
+    /// Emit one committed single-lane round's repeat receipt.
     ///
     /// Grouped and staged use the same rule: `generated == text.len()` proves
     /// no emitted token was withheld anywhere in the lane's history, so the
@@ -670,7 +675,7 @@ impl Serving {
         };
         crate::logits_gather::trace_repeat_round(
             &mut self.s,
-            &lane.chunk.id,
+            lane.public_id(),
             graph,
             path,
             sequence,
@@ -699,6 +704,40 @@ impl Serving {
         exact: Option<&RoundPlan>,
         stage_next: bool,
     ) -> Result<bool> {
+        self.decode_spec_group_with(group, trace_step, width_one, exact, stage_next, false)
+    }
+
+    pub(crate) fn decode_spec_group_with(
+        &mut self,
+        group: &mut [Live],
+        trace_step: i64,
+        width_one: bool,
+        exact: Option<&RoundPlan>,
+        stage_next: bool,
+        bypass_dp_ep_midpoint: bool,
+    ) -> Result<bool> {
+        self.decode_spec_group_with_hetero(
+            group,
+            trace_step,
+            width_one,
+            exact,
+            stage_next,
+            bypass_dp_ep_midpoint,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_spec_group_with_hetero(
+        &mut self,
+        group: &mut [Live],
+        trace_step: i64,
+        width_one: bool,
+        exact: Option<&RoundPlan>,
+        stage_next: bool,
+        bypass_dp_ep_midpoint: bool,
+        hetero_phase2: Option<&super::split_stage::HeteroSplitPhase2Context>,
+    ) -> Result<bool> {
         // A grouped round that is the whole one-lane round could not enter
         // the pipeline, so it stages its frame at this boundary. Name that
         // before `stage_spec_wave`'s cut; the post-cut token below is for the
@@ -721,29 +760,55 @@ impl Serving {
         if group.iter().any(|lane| lane.mtp.is_none()) {
             anyhow::bail!("a dense lane entered a speculative group");
         }
+        // DP-EP elects the final verifier before this rank stages anything.
+        // Resolve its signed proposal even on owners without a local mask.
+        // Validate before moving sidecars so a bad pair cannot consume them.
+        let dp_ep = self.is_dp_ep_world();
+        let mut elected_split = None;
+        if let Some(plan) = exact.filter(|p| dp_ep && p.named.name.starts_with("packed-verify")) {
+            let proposal = self.dp_ep_paired_proposal(&plan.named.name)?;
+            let catalog = self
+                .mtp_catalog
+                .as_ref()
+                .context("missing DP-EP MTP catalog")?;
+            let verifiers = if let Some(ctx) = hetero_phase2 {
+                if self.mtp_policy.adaptive && !self.deterministic && self.mtp_confidence {
+                    let cands: Vec<crate::mtp_serve::NamedSpecGraph> = catalog
+                        .split_verifiers_for(proposal, plan.submitted.len(), ctx.verify_budget)
+                        .into_iter()
+                        .filter(|v| v.device_prefix)
+                        .cloned()
+                        .collect();
+                    (!cands.is_empty()).then_some(cands)
+                } else {
+                    None
+                }
+            } else if bypass_dp_ep_midpoint {
+                None
+            } else {
+                self.dp_ep_split_midpoint_verifiers(catalog, proposal, plan.named.graph.packed)
+            };
+            elected_split = Some((
+                proposal.clone(),
+                verifiers,
+                Cow::Borrowed(plan),
+                catalog.execution_rows_for(proposal),
+            ));
+        }
         // The record row is the physical request slot the launch wrote through
         // `row_slot_ids`; a compact submission position is not a row when the
         // wave has a hole.
-        const INLINE_GROUP: usize = 32;
-        let mut slots_stack = [0usize; INLINE_GROUP];
-        let slots_heap: Vec<usize>;
-        let slots: &[usize] = if group.len() <= INLINE_GROUP {
-            for (dst, lane) in slots_stack.iter_mut().zip(group.iter()) {
-                *dst = usize::try_from(lane.slot)
-                    .with_context(|| format!("speculative lane has negative slot {}", lane.slot))?;
-            }
-            &slots_stack[..group.len()]
-        } else {
-            slots_heap = group
-                .iter()
-                .map(|lane| {
-                    usize::try_from(lane.slot).with_context(|| {
-                        format!("speculative lane has negative slot {}", lane.slot)
-                    })
-                })
-                .collect::<Result<_>>()?;
-            &slots_heap
-        };
+        const INLINE_GROUP: usize = 512;
+        let mut slots_buf: super::wide_successor::InlineStackVec<usize, INLINE_GROUP> =
+            super::wide_successor::InlineStackVec::new();
+        for lane in group.iter() {
+            slots_buf.push(
+                usize::try_from(lane.slot)
+                    .with_context(|| format!("speculative lane has negative slot {}", lane.slot))?,
+                group.len(),
+            );
+        }
+        let slots: &[usize] = slots_buf.as_slice();
         let policy = self.mtp_policy;
         let want_feedback = self.needs_spec_feedback() || exact.is_none();
         // When neither the window successor (`stage_next`), the planner ledger,
@@ -752,14 +817,7 @@ impl Serving {
         // take ownership of each `ServingLane` directly instead of cloning its
         // `AcceptanceProfile`s and dropping the old copy at write-back.
         let preserve_stop_presence = stage_next || crate::planner_ledger::enabled();
-        let take_lanes = !preserve_stop_presence
-            && !group.iter().any(|live| {
-                live.sink.owes_publication()
-                    || live
-                        .mtp
-                        .as_ref()
-                        .is_some_and(|sidecar| want_feedback && sidecar.forecast.rounds() == 0)
-            });
+        let take_lanes = can_take_spec_lanes(group, preserve_stop_presence, want_feedback);
         let mut lanes: Vec<crate::mtp_serve::ServingLane> = if take_lanes {
             group
                 .iter_mut()
@@ -788,30 +846,20 @@ impl Serving {
         // `force_width_one` at write-back so the next boundary can pack it.
         // Also record `lag_tokens` when taking ownership so an error rollback
         // restores the pre-round sidecar bit-for-bit.
-        let mut pinned_stack = [false; INLINE_GROUP];
-        let pinned_heap: Vec<bool>;
-        let pinned: &[bool] = if lanes.len() <= INLINE_GROUP {
-            for (dst, lane) in pinned_stack.iter_mut().zip(lanes.iter()) {
-                *dst = lane.force_width_one;
+        let mut pinned_buf: super::wide_successor::InlineStackVec<bool, INLINE_GROUP> =
+            super::wide_successor::InlineStackVec::new();
+        for lane in &lanes {
+            pinned_buf.push(lane.force_width_one, lanes.len());
+        }
+        let pinned: &[bool] = pinned_buf.as_slice();
+        let mut lags_buf: super::wide_successor::InlineStackVec<Option<usize>, INLINE_GROUP> =
+            super::wide_successor::InlineStackVec::new();
+        if take_lanes {
+            for lane in &lanes {
+                lags_buf.push(lane.limits.lag_tokens, lanes.len());
             }
-            &pinned_stack[..lanes.len()]
-        } else {
-            pinned_heap = lanes.iter().map(|lane| lane.force_width_one).collect();
-            &pinned_heap
-        };
-        let mut lags_stack = [None::<usize>; INLINE_GROUP];
-        let lags_heap: Vec<Option<usize>>;
-        let saved_lags: &[Option<usize>] = if !take_lanes {
-            &[]
-        } else if lanes.len() <= INLINE_GROUP {
-            for (dst, lane) in lags_stack.iter_mut().zip(lanes.iter()) {
-                *dst = lane.limits.lag_tokens;
-            }
-            &lags_stack[..lanes.len()]
-        } else {
-            lags_heap = lanes.iter().map(|lane| lane.limits.lag_tokens).collect();
-            &lags_heap
-        };
+        }
+        let saved_lags: &[Option<usize>] = lags_buf.as_slice();
         if width_one {
             for lane in &mut lanes {
                 lane.force_width_one = true;
@@ -828,6 +876,10 @@ impl Serving {
         // reads the rank's table. Clone it lazily only for the local grouped
         // path or a one-lane suppression retry.
         let mut costs: Option<crate::mtp_serve::RoundCosts> = None;
+        // Every device wait below (the fused stage's, and a split verifier's
+        // two) is reported here, so the round's host share is exact on a boot
+        // whose only switch is `EMBER_TRACE_HOST`.
+        crate::serve::host_trace::begin_round();
         let round_began = std::time::Instant::now();
         let timed = self.step_log.is_some();
         let fence_before = fence_totals();
@@ -838,6 +890,7 @@ impl Serving {
         let mut launch_batch = 0usize;
         let mut launch_width = 1usize;
         let mut launch_packed = 0usize;
+        let mut launch_family = ShapeFamily::Fused;
         let mut launch_device_prefix = false;
         let mut launch_probe = false;
         let mut launch_lengths: Cow<'_, [Option<usize>]> = Cow::Borrowed(&[]);
@@ -855,20 +908,27 @@ impl Serving {
         let mut exact_plan = exact;
         let mut prepare_next = stage_next;
         let (mut read_table, mut read_pending) = self.wave_ahead.take_read_bufs();
+        let masked = group.iter().any(Live::needs_packed_mask);
         let (commits, timings) = loop {
-            let split_seed = if self.mtp_split_enabled && !width_one {
+            let split_seed = if dp_ep {
+                elected_split.take()
+            } else if self.mtp_split_enabled && (!width_one || masked) {
                 let catalog = self
                     .mtp_catalog
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("a speculative group has no MTP catalog"))?;
                 match exact_plan {
-                    Some(plan) => {
-                        self.split_round_graphs(catalog, plan)
-                            .map(|(proposal, verifiers)| {
-                                let execution_rows = catalog.execution_rows_for(&proposal);
-                                (proposal, verifiers, Cow::Borrowed(plan), execution_rows)
-                            })
-                    }
+                    Some(plan) => self.masked_round_graphs(catalog, plan, masked).map(
+                        |(proposal, verifiers)| {
+                            let execution_rows = catalog.execution_rows_for(&proposal);
+                            (
+                                proposal,
+                                Some(verifiers),
+                                Cow::Borrowed(plan),
+                                execution_rows,
+                            )
+                        },
+                    ),
                     None => catalog
                         .plan_with_costs(
                             &lanes,
@@ -877,16 +937,31 @@ impl Serving {
                         )
                         .ok()
                         .and_then(|plan| {
-                            self.split_round_graphs(catalog, &plan)
-                                .map(|(proposal, verifiers)| {
+                            self.masked_round_graphs(catalog, &plan, masked).map(
+                                |(proposal, verifiers)| {
                                     let execution_rows = catalog.execution_rows_for(&proposal);
-                                    (proposal, verifiers, Cow::Owned(plan), execution_rows)
-                                })
+                                    (proposal, Some(verifiers), Cow::Owned(plan), execution_rows)
+                                },
+                            )
                         }),
                 }
             } else {
                 None
             };
+            let width_one_masked_ok = masked
+                && dp_ep
+                && width_one
+                && exact_plan.is_some_and(|p| p.named.graph.width == 1)
+                && self.packed_masks.as_ref().is_some_and(|pm| {
+                    pm.width_one_attested()
+                        && exact_plan.is_some_and(|p| {
+                            p.submitted.iter().all(|&idx| {
+                                let live = &group[idx];
+                                !live.needs_packed_mask()
+                                    || pm.is_width_one_armed(live.slot, lanes[idx].lane.generation)
+                            })
+                        })
+                });
             let result = if let Some((proposal, verifiers, seed_plan, execution_rows)) = split_seed
             {
                 crate::mtp_batch::run_wave_with_split_reuse(
@@ -898,13 +973,16 @@ impl Serving {
                     |seed_plan, wave_lanes, table_buf, pending_buf| {
                         let (layout, frame, executed_plan) = self.stage_split_spec_wave(
                             &proposal,
-                            &verifiers,
+                            verifiers.as_deref(),
                             seed_plan,
                             wave_lanes,
+                            slots,
                             group,
                             trace_step,
                             execution_rows,
+                            prepare_next,
                             want_feedback,
+                            hetero_phase2,
                             table_buf,
                             pending_buf,
                         )?;
@@ -913,6 +991,7 @@ impl Serving {
                     },
                 )
                 .map(|(commits, timings, executed_plan)| {
+                    launch_family = ShapeFamily::of_graph(&executed_plan.named.name);
                     graph_name = Cow::Owned(executed_plan.named.name);
                     launch_drafts = executed_plan.named.graph.drafts;
                     launch_batch = executed_plan.named.graph.batch;
@@ -924,6 +1003,10 @@ impl Serving {
                     launch_submitted = Cow::Owned(executed_plan.submitted);
                     (commits, timings)
                 })
+            } else if masked && !width_one_masked_ok {
+                Err(anyhow::anyhow!(
+                    "no signed split verifier covers the DSML request group"
+                ))
             } else {
                 match exact_plan {
                     Some(plan) => {
@@ -939,6 +1022,7 @@ impl Serving {
                         launch_batch = plan.named.graph.batch;
                         launch_width = plan.named.graph.width;
                         launch_packed = plan.named.graph.packed;
+                        launch_family = ShapeFamily::of_graph(&plan.named.name);
                         launch_device_prefix = plan.named.device_prefix;
                         launch_probe = plan.probe;
                         launch_lengths = Cow::Borrowed(plan.lengths.as_slice());
@@ -953,6 +1037,7 @@ impl Serving {
                                 let staged = self.stage_spec_wave(
                                     plan,
                                     wave_lanes,
+                                    slots,
                                     group,
                                     trace_step,
                                     execution_rows,
@@ -1008,6 +1093,7 @@ impl Serving {
                                             let staged = self.stage_spec_wave(
                                                 plan,
                                                 wave_lanes,
+                                                slots,
                                                 group,
                                                 trace_step,
                                                 execution_rows,
@@ -1023,6 +1109,8 @@ impl Serving {
                                     .map(
                                         |(commits, mut timings)| {
                                             timings.plan_us = plan_us;
+                                            launch_family =
+                                                ShapeFamily::of_graph(&local_plan.named.name);
                                             graph_name = Cow::Owned(local_plan.named.name);
                                             launch_drafts = local_plan.named.graph.drafts;
                                             launch_batch = local_plan.named.graph.batch;
@@ -1065,7 +1153,7 @@ impl Serving {
             self.acct_carve(RoundSpan::Commit, timings.commit_us.saturating_mul(1_000));
             if !retried {
                 if let Some(refused) = crate::mtp_batch::suppressed_retry(&commits) {
-                    if exact_plan.is_some() {
+                    if dp_ep || exact_plan.is_some() {
                         self.wave_ahead.restore_read_bufs(read_table, read_pending);
                         // A world-planned round was suppressed on the device.
                         // Re-planning a width-one recovery here would stage a
@@ -1218,7 +1306,7 @@ impl Serving {
         let survival_matrix = have_survival.then(|| self.wave_ahead.take_survival_matrix());
         let feedback_us = feedback_clock.map(micros);
         let extra_read_us = t_extra_read.map_or(0u64, |t| t.elapsed().as_micros() as u64);
-        // The repeat-logits snapshot is collected here and emitted after the
+        // The repeat-logits receipt is collected here and emitted after the
         // round's cost sample: its host readback must not be priced into the
         // width controller the diagnostic is meant to observe. The snapshot
         // is read before the next launch, so deferring it inside this
@@ -1227,7 +1315,7 @@ impl Serving {
             self.repeat_logits_candidate(&graph_name, group.len(), &launch_submitted);
         // Per-round totals, never cumulative text lengths: `published_tokens`
         // is the lane's whole context and made `tok_per_s` grow with the
-        // answer.
+        // answer (`docs/191` §5.1 trace defect).
         let mut emitted = 0usize;
         let mut committed = 0usize;
         let mut offered = 0usize;
@@ -1250,17 +1338,10 @@ impl Serving {
         // the stack (up to 64 lanes) instead of linearly scanning
         // `launch_submitted` inside the per-lane commit loop.
         let n_commits = commits.len();
-        let mut sub_inline = [None::<usize>; 64];
-        let mut sub_heap = if n_commits > sub_inline.len() {
-            vec![None::<usize>; n_commits]
-        } else {
-            Vec::new()
-        };
-        let row_to_submission: &mut [Option<usize>] = if n_commits <= sub_inline.len() {
-            &mut sub_inline[..n_commits]
-        } else {
-            sub_heap.as_mut_slice()
-        };
+        let mut sub_buf: super::wide_successor::InlineStackVec<Option<usize>, 512> =
+            super::wide_successor::InlineStackVec::new();
+        sub_buf.fill_exact(n_commits, None);
+        let row_to_submission: &mut [Option<usize>] = sub_buf.as_mut_slice();
         for (sub_row, &row_idx) in launch_submitted.iter().enumerate() {
             if let Some(slot) = row_to_submission.get_mut(row_idx) {
                 if slot.is_none() {
@@ -1406,6 +1487,12 @@ impl Serving {
                         ),
                     );
                     let span = self.acct(RoundSpan::Publish);
+                    let out_before = group[row].out.len();
+                    let prov_slot = slots
+                        .get(row)
+                        .copied()
+                        .unwrap_or_else(|| usize::try_from(group[row].slot).unwrap_or(0));
+                    let prov_gen = u64::try_from(cohort_generation(&group[row])).unwrap_or(0);
                     let applied = self.apply_mtp_commit(
                         &mut group[row],
                         outcome,
@@ -1414,6 +1501,34 @@ impl Serving {
                         true,
                     );
                     self.acct(span);
+                    if applied.is_ok() && group[row].out.len() > out_before {
+                        let out_after = group[row].out.len();
+                        let mode = if self.last_split_round.is_some() {
+                            crate::dogfood::ProvenanceMode::WideSplit
+                        } else {
+                            crate::dogfood::ProvenanceMode::WideFused
+                        };
+                        let sa_offers = self.mtp_split_depth.sa_tail.pending_lane_offers(
+                            submission_row,
+                            prov_slot,
+                            prov_gen,
+                        );
+                        if let Some(native) = group[row].native.as_mut() {
+                            let mask_active = native.mask_active();
+                            if let Some(prov) = native.provenance.as_mut() {
+                                prov.record_mtp(crate::dogfood::MtpStepProvenance {
+                                    mode,
+                                    start_offset: out_before,
+                                    published_len: out_after - out_before,
+                                    published_usage: &outcome.publish.published_usage,
+                                    offered: outcome.publish.offered,
+                                    accepted: outcome.publish.accepted,
+                                    sa_offers,
+                                    mask_active,
+                                });
+                            }
+                        }
+                    }
                     if let Err(error) = applied {
                         if take_lanes {
                             for (offset, mut rem_lane) in lanes_iter.enumerate() {
@@ -1454,13 +1569,27 @@ impl Serving {
                             group[row].slot
                         );
                     }
-                    group[row].failure = Some(anyhow::Error::new(refusal.clone()));
-                    group[row].stopped = true;
-                    group[row].done = true;
-                    // Drop the sidecar: the request is finished, so a later
-                    // request reusing this physical slot must build a fresh
-                    // lane from its own admission, never this one.
-                    group[row].mtp = None;
+                    let submission_row = row_to_submission[row];
+                    let prov_slot = slots
+                        .get(row)
+                        .copied()
+                        .unwrap_or_else(|| usize::try_from(group[row].slot).unwrap_or(0));
+                    let cohort_len = group.len();
+                    let proposal = self
+                        .last_split_round
+                        .as_ref()
+                        .map(|t| t.proposal_name.clone());
+                    self.isolate_wide_spec_lane_refusal(
+                        &mut group[row],
+                        Some(lane),
+                        &graph_name,
+                        proposal.as_deref(),
+                        cohort_len,
+                        launch_width,
+                        submission_row,
+                        prov_slot,
+                        refusal,
+                    );
                 }
             }
         }
@@ -1489,6 +1618,27 @@ impl Serving {
         // per-lane commits and the sink: the whole round the policy compares
         // with a dense step.
         let round_micros = u64::try_from(round_began.elapsed().as_micros()).unwrap_or(u64::MAX);
+        // The host line the ladder prefers, on every speculative arm: the
+        // whole round is `round_micros`, the device's share is the waits the
+        // stage seams reported, and the caller's measured phases keep their
+        // names. Publication is deferred to the successor's boundary, so the
+        // commit tail here is the per-lane commit only (`publication_us` 0).
+        if crate::serve::host_trace::armed() {
+            crate::serve::host_trace::record_wall(
+                crate::serve::host_trace::RoundSample {
+                    rank: self.rank,
+                    lanes: launch_submitted.len(),
+                    stage_us: self.spec_stage_us.saturating_sub(self.spec_build_us),
+                    build_us: self.spec_build_us,
+                    gate_us: self.spec_launch_us.saturating_add(self.spec_gate_us),
+                    sync_us: crate::serve::host_trace::sync_totals(),
+                    read_us: self.spec_read_us.saturating_add(extra_read_us),
+                    commit_us: timings.commit_us.saturating_add(tail_us),
+                    ..crate::serve::host_trace::RoundSample::default()
+                },
+                round_micros,
+            );
+        }
         let kind = crate::mtp_serve::RoundKind::from_builds(
             self.graph_builds.saturating_sub(builds_before),
         );
@@ -1550,6 +1700,7 @@ impl Serving {
                 launch_packed,
                 emitted,
                 launch_probe,
+                launch_family,
             );
         }
         // The launch's device window was read at its completion wait; the
@@ -1686,6 +1837,132 @@ impl Serving {
         Ok(!retried)
     }
 
+    /// Isolate one Wide speculative lane refusal (`LaneCommit::Refused`):
+    /// re-attach `sidecar` if it was moved out (`take_lanes`) so any owed
+    /// deferred publication settles while `live.mtp` is intact (preventing
+    /// `publish_mtp_round`'s sidecar invariant violation on deferred
+    /// `chat_group` or `continuous_usage_stats` + non-default `eos` lanes),
+    /// capture a replayable `wide_round_fault` dogfood bundle when `--capture`
+    /// is active and store its basename on `live.failure_bundle`, emit a
+    /// 1-line `[  warn  ] WideSpec` diagnostic, then mark only `live` failed
+    /// and drop its sidecar.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::serve) fn isolate_wide_spec_lane_refusal(
+        &mut self,
+        live: &mut Live,
+        sidecar: Option<crate::mtp_serve::ServingLane>,
+        graph: &str,
+        proposal: Option<&str>,
+        cohort_len: usize,
+        width: usize,
+        submission_row: Option<usize>,
+        sa_slot: usize,
+        refusal: &crate::mtp_batch::WaveRefusal,
+    ) {
+        if let Some(sidecar) = sidecar {
+            live.mtp = Some(sidecar);
+        }
+        let (generation, consumed, generated) = live.mtp.as_ref().map_or(
+            (
+                live.resume.generation,
+                live.ids.len().saturating_add(live.out.len()),
+                live.generated,
+            ),
+            |sc| (sc.lane.generation, sc.lane.consumed, sc.lane.generated),
+        );
+        if live.sink.owes_publication() {
+            if let Err(pub_err) = self.settle_owed_publication(live) {
+                serve_err!(
+                    "[  warn  ] WideSpec. rank={} id={} slot={} owed publication settle \
+                     failed while isolating round refusal: {pub_err:#}",
+                    self.rank,
+                    live.public_id(),
+                    live.slot,
+                );
+            }
+        }
+        let sa_offers = self.mtp_split_depth.sa_tail.pending_lane_offers(
+            submission_row,
+            sa_slot,
+            u64::try_from(generation).unwrap_or(0),
+        );
+        let bundle = self.capture_native_failure_with_provenance(
+            &live.req,
+            &live.out,
+            &live.chunk.model,
+            u64::from(live.budget),
+            "wide_round_fault",
+            live.public_id(),
+            live.session.as_deref(),
+            "error",
+            live.native.as_ref().and_then(|n| n.provenance.as_deref()),
+        );
+        if live.failure_bundle.is_none() {
+            live.failure_bundle = bundle.clone();
+        }
+        serve_err!(
+            "[  warn  ] {}",
+            crate::serve::transfer::format_wide_spec_refusal(
+                &crate::serve::transfer::WideSpecRefusalDiag {
+                    rank: self.rank,
+                    request_id: live.public_id(),
+                    graph,
+                    proposal,
+                    slot: live.slot,
+                    generation,
+                    cohort_len,
+                    width,
+                    consumed,
+                    generated,
+                    prompt_len: live.ids.len(),
+                    out_len: live.out.len(),
+                    mask_active: live
+                        .native
+                        .as_ref()
+                        .and_then(|n| n.mask_active())
+                        .unwrap_or(false),
+                    grammar: live.grammar.is_some(),
+                    sa_offers,
+                    sampling: &live.sampling,
+                    bundle: bundle.as_deref(),
+                    refusal,
+                },
+            )
+        );
+        if live.failure.is_none() {
+            live.failure = Some(anyhow::Error::new(refusal.clone()));
+        }
+        live.stopped = true;
+        live.done = true;
+        // Drop the sidecar: the request is finished, so a later request reusing
+        // this physical slot must build a fresh lane from its own admission,
+        // never this one.
+        live.mtp = None;
+    }
+
+    /// Convenience wrapper for single-lane pipelined Wide speculative refusals
+    /// (`serve/mtp.rs`), keeping `mtp.rs` compact while sharing the exact
+    /// owed-publication settlement, forensic log, and bundle capture path.
+    pub(in crate::serve) fn isolate_pipelined_spec_refusal(
+        &mut self,
+        live: &mut Live,
+        inflight: &StagedSpecRound,
+        refusal: &crate::mtp_batch::WaveRefusal,
+    ) {
+        let sa_slot = usize::try_from(live.slot).unwrap_or(0);
+        self.isolate_wide_spec_lane_refusal(
+            live,
+            None,
+            &inflight.graph,
+            inflight.split.as_ref().map(|s| s.proposal.name.as_str()),
+            1,
+            inflight.plan.named.graph.width,
+            Some(0),
+            sa_slot,
+            refusal,
+        );
+    }
+
     /// The submission sequence one wave must stage.
     ///
     /// A recorded round's `sequence` must be greater than the lane's last
@@ -1697,6 +1974,37 @@ impl Serving {
     pub(crate) fn wave_sequence(&self, lanes: &[crate::mtp_serve::ServingLane]) -> i64 {
         spec_wave_sequence(self.submission, lanes)
     }
+}
+
+/// Whether `decode_spec_group` can take direct ownership of each lane's
+/// `ServingLane` (`live.mtp.take()`) instead of cloning its metadata and
+/// `AcceptanceProfile`s into a temporary `Vec<ServingLane>` every wave.
+///
+/// Deferred streaming publication (`hand_off_publications` -> `publish_mtp_round`
+/// -> `stream_delta`) only consults `live.mtp` (via `Live::usage_generated`) when
+/// a lane is part of a multi-choice `chat_group`, belongs to a `/v1/completions`
+/// group (`live.completion.is_some()`), or reports `continuous_usage_stats` under
+/// a non-default EOS policy. Ordinary steady-state streaming lanes
+/// (`live.sink.owes_publication() == true`) never read `live.mtp` during the
+/// device launch, so taking ownership directly avoids cloning every lane's
+/// sidecar on every round.
+pub(crate) fn can_take_spec_lanes(
+    group: &[Live],
+    preserve_stop_presence: bool,
+    want_feedback: bool,
+) -> bool {
+    !preserve_stop_presence
+        && !group.iter().any(|live| {
+            (live.sink.owes_publication()
+                && (live.chat_group.is_some()
+                    || live.completion.is_some()
+                    || (live.continuous_usage_stats
+                        && live.eos != ember_core::mtp::EosPolicy::default())))
+                || live
+                    .mtp
+                    .as_ref()
+                    .is_some_and(|sidecar| want_feedback && sidecar.forecast.rounds() == 0)
+        })
 }
 
 #[cfg(test)]
@@ -1725,6 +2033,17 @@ mod spec_wave_partition_tests {
         let done = partition_done_in_place_by(&mut live, |lane| lane.1);
         assert_eq!(done.iter().map(|l| l.0).collect::<Vec<_>>(), vec![1, 3]);
         assert_eq!(live.iter().map(|l| l.0).collect::<Vec<_>>(), vec![0, 2]);
+        assert_eq!(live.as_ptr(), ptr_before);
+        assert_eq!(live.capacity(), cap_before);
+
+        // A single retirement compacts only the suffix in that allocation.
+        live[0].1 = true;
+        let done = partition_done_in_place_by(&mut live, |lane| lane.1);
+        assert_eq!(done, [(0, true)]);
+        assert_eq!(live, [(2, false)]);
+        assert_eq!(live.as_ptr(), ptr_before);
+        assert_eq!(live.capacity(), cap_before);
+        live.push((4, false));
 
         // All done: drains cleanly into `done`.
         for lane in &mut live {
@@ -1732,6 +2051,309 @@ mod spec_wave_partition_tests {
         }
         let done = partition_done_in_place_by(&mut live, |lane| lane.1);
         assert!(live.is_empty());
-        assert_eq!(done.iter().map(|l| l.0).collect::<Vec<_>>(), vec![0, 2]);
+        assert_eq!(done, [(2, true), (4, true)]);
+    }
+
+    #[test]
+    fn can_take_spec_lanes_allows_steady_deferred_streaming_and_publishes_without_sidecar() {
+        use std::sync::{Arc, Mutex};
+
+        let tokenizer = ember_core::Tokenizer::from_json(
+            r#"{"model":{"type":"BPE","vocab":{"hello":1," world":2}}}"#.as_bytes(),
+        )
+        .expect("tokenizer");
+        let (conn, _client) = crate::serve::tests::deferred_pair();
+        let mut live = crate::serve::tests::test_live(conn);
+        live.streaming = true;
+        live.out = vec![1, 2];
+        live.generated = 2;
+        let frames: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec = Arc::clone(&frames);
+        live.sink
+            .set_writer(crate::serve::stream::StreamOut::spawn_with(
+                64,
+                move |frame: &[u8]| {
+                    rec.lock().expect("lock").push(frame.to_vec());
+                    Ok(())
+                },
+            ));
+        let mut sidecar = crate::serve::tests::mtp_seam_lane(1, 8, 1, 16, 1024).0;
+        sidecar.forecast.observe_confidence(&[0.9, 0.8], 3, 1);
+        assert!(sidecar.forecast.rounds() > 0);
+        live.mtp = Some(sidecar);
+        live.sink.owe_publication();
+
+        // Steady-state streaming lane with owed publication can take ownership.
+        assert!(can_take_spec_lanes(
+            std::slice::from_ref(&live),
+            false,
+            true
+        ));
+        // Even with continuous_usage_stats under default EOS, stream_delta reads `out.len()`.
+        live.continuous_usage_stats = true;
+        assert!(can_take_spec_lanes(
+            std::slice::from_ref(&live),
+            false,
+            true
+        ));
+        // Non-default EOS + continuous_usage_stats consults `live.usage_generated()`, so keep sidecar.
+        live.eos = ember_core::mtp::EosPolicy::new(true, 0);
+        assert!(!can_take_spec_lanes(
+            std::slice::from_ref(&live),
+            false,
+            true
+        ));
+        // Restore default EOS; `/v1/completions` (`live.completion.is_some()`) unconditionally
+        // calls `live.usage_generated()` in `stream_completion_delta`, so it must keep the sidecar.
+        live.eos = ember_core::mtp::EosPolicy::default();
+        let completion_group = std::rc::Rc::new(std::cell::RefCell::new(
+            crate::serve::completion::CompletionGroupState {
+                id: "cmpl-test".to_string(),
+                created: 0,
+                model: "test".to_string(),
+                streaming: true,
+                include_usage: true,
+                include_timings: false,
+                continuous_usage_stats: true,
+                echo: false,
+                started: std::time::Instant::now(),
+                first_token: None,
+                last_token: None,
+                prefill_us: 0,
+                prefill_measured: false,
+                itl_ms: Vec::new(),
+                total: 1,
+                finished: 0,
+                cancelled: false,
+                choices: vec![None],
+                prompt_tokens: vec![2],
+                cached_tokens: vec![0],
+                generated: vec![0],
+            },
+        ));
+        live.completion = Some(crate::serve::completion::CompletionLane {
+            group: completion_group,
+            index: 0,
+            prompt_index: 0,
+            first_choice: true,
+            prompt_text: String::new(),
+            store_prefix: false,
+            echo_sent: true,
+        });
+        assert!(!can_take_spec_lanes(
+            std::slice::from_ref(&live),
+            false,
+            true
+        ));
+        live.completion = None;
+        // Verify `preserve_stop_presence` gate stays intact.
+        assert!(!can_take_spec_lanes(
+            std::slice::from_ref(&live),
+            true,
+            true
+        ));
+
+        // Prove deferred `publish_mtp_round` succeeds while `live.mtp` is temporarily taken.
+        let taken = live.mtp.take().expect("take sidecar");
+        let mut metrics = crate::serve::Metrics::default();
+        let _ = live.sink.take_owed();
+        crate::serve::publish_mtp_round(&mut live, &tokenizer, &mut metrics)
+            .expect("publish deferred delta while sidecar is taken");
+        live.mtp = Some(taken);
+        // Dropping `live` closes and joins the `StreamOutKind::Thread` writer,
+        // guaranteeing all published frames are drained into `frames`.
+        drop(live);
+
+        let body: String = frames
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|f| String::from_utf8_lossy(f))
+            .collect();
+        assert!(
+            body.contains("data: "),
+            "expected SSE delta frame from deferred publish, got {body:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "CPU release microbenchmark: run with --release -- --ignored --nocapture"]
+    fn bench_spec_wave_take_lanes_vs_clone_moving_c128_to_c1024() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for batch in [128usize, 512, 1024] {
+            let mut template = crate::serve::tests::mtp_seam_lane(1, 8, 1, 16, 1024).0;
+            template.seed_forecast(&crate::mtp_serve::MULTI_LANE_AGENT_TEXT_PRIOR, 4);
+            template
+                .forecast
+                .observe_confidence(&[0.9, 0.85, 0.8, 0.75], 5, 4);
+            template.survival.observe_round(4, 3, true, 8, None);
+
+            let mut sidecars_clone: Vec<Option<crate::mtp_serve::ServingLane>> =
+                (0..batch).map(|_| Some(template.clone())).collect();
+            let mut sidecars_take: Vec<Option<crate::mtp_serve::ServingLane>> =
+                (0..batch).map(|_| Some(template.clone())).collect();
+
+            let iters = if batch >= 1024 { 200 } else { 500 };
+
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let mut moved: Vec<crate::mtp_serve::ServingLane> = sidecars_clone
+                    .iter_mut()
+                    .map(|opt| opt.as_mut().unwrap().clone_moving_for_wave(false))
+                    .collect();
+                black_box(&mut moved);
+                for (opt, lane) in sidecars_clone.iter_mut().zip(moved) {
+                    *opt = Some(lane);
+                }
+            }
+            let clone_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                let mut taken: Vec<crate::mtp_serve::ServingLane> = sidecars_take
+                    .iter_mut()
+                    .map(|opt| opt.take().unwrap())
+                    .collect();
+                black_box(&mut taken);
+                for (opt, lane) in sidecars_take.iter_mut().zip(taken) {
+                    *opt = Some(lane);
+                }
+            }
+            let take_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            eprintln!(
+                "[bench_spec_wave_take_lanes] C={batch:>4}: clone_moving={clone_us:>7.2} us/wave | take_lanes={take_us:>7.2} us/wave | speedup={:.2}x",
+                clone_us / take_us.max(1e-9)
+            );
+        }
+    }
+
+    /// Regression: Wide `LaneCommit::Refused` must re-attach a `take_lanes`
+    /// sidecar and settle any owed deferred publication BEFORE dropping
+    /// `live.mtp = None` (preventing `publish_mtp_round`'s debug assert panic
+    /// and wrong `usage_generated()` on `continuous_usage_stats` + non-default
+    /// `eos` lanes), capture a `wide_round_fault` failure bundle, and preserve
+    /// `failure_bundle` into `request-log.jsonl` via `answer_failed_lane`.
+    #[test]
+    fn isolate_wide_spec_lane_refusal_settles_owed_pub_with_sidecar_and_propagates_bundle() {
+        let mut serving = crate::serve::tests::replay_dsv41_serving(&[], false);
+        serving.rank = 1;
+
+        let unique = format!(
+            "ember-wide-refusal-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let cap_dir = dir.join("capture");
+        let log_path = dir.join("request-log.jsonl");
+        serving.capture = Some(std::sync::Arc::new(
+            crate::dogfood::RequestCapture::failures_only(&cap_dir)
+                .expect("failures_only capture dir"),
+        ));
+        serving.metrics.request_log = Some(std::sync::Arc::new(
+            crate::dogfood::RequestLog::for_test(
+                &log_path,
+                crate::dogfood::REQUEST_LOG_ROTATE_BYTES,
+                "test-wide-refusal",
+            )
+            .expect("open request log"),
+        ));
+
+        let (conn, mut client) = crate::serve::tests::pair();
+        let mut live = crate::serve::tests::test_live(conn);
+        live.slot = 3;
+        live.streaming = true;
+        live.include_usage = true;
+        live.continuous_usage_stats = true;
+        live.eos = EosPolicy::new(true, 0);
+        live.session = Some("dsh-wide-refusal/r1".to_string());
+        live.req = std::sync::Arc::new(serde_json::json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true,
+        }));
+        live.ids = std::sync::Arc::new(vec![10, 11, 12, 13]);
+        live.out = vec![20, 21];
+        live.generated = 2;
+        assert!(ensure_lane_stream(&mut live).expect("start SSE stream"));
+        // Simulate a deferred publication owed from the prior committed round
+        // while `take_lanes` temporarily moved `live.mtp` out (`live.mtp == None`).
+        live.sink.owe_publication();
+        let mut sidecar = crate::serve::tests::mtp_test_sidecar();
+        sidecar.lane.generation = 7;
+        sidecar.lane.consumed = 6;
+        sidecar.lane.generated = 3;
+        sidecar.lane.usage = 3;
+        assert!(live.mtp.is_none());
+
+        let refusal = crate::mtp_batch::WaveRefusal::Round {
+            lane: 0,
+            at: crate::mtp_batch::PhysicalSlot { frame: 0, slot: 3 },
+            fault: ember_core::mtp::RoundFault::Device { code: 1 },
+        };
+        serving.isolate_wide_spec_lane_refusal(
+            &mut live,
+            Some(sidecar),
+            "packed-verify-4x16",
+            Some("packed-proposal-4x16"),
+            4,
+            16,
+            Some(0),
+            3,
+            &refusal,
+        );
+
+        assert!(
+            !live.sink.owes_publication(),
+            "owed publication must settle while sidecar is still attached"
+        );
+        assert!(live.done && live.stopped);
+        assert!(live.mtp.is_none(), "sidecar must be dropped after teardown");
+        assert_eq!(
+            live.failure_bundle.as_deref(),
+            Some("failure-000001.json.gz")
+        );
+        assert!(
+            cap_dir.join("failure-000001.json.gz").exists(),
+            "wide_round_fault bundle must be written"
+        );
+        // The owed SSE delta published with `continuous_usage_stats` + `ignore_eos`
+        // must have used `sidecar.lane.usage == 3` rather than `live.generated == 2`.
+        assert_eq!(live.stream_usage_sent, 3);
+
+        let err = live.failure.take().expect("typed WaveRefusal recorded");
+        serving.answer_failed_lane(&mut live, &err);
+        drop(live);
+
+        let mut wire = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut client, &mut wire);
+        let wire_text = String::from_utf8_lossy(&wire);
+        assert!(
+            wire_text.contains("\"completion_tokens\":3"),
+            "deferred SSE delta must carry sidecar usage count 3: {wire_text}"
+        );
+        assert!(
+            wire_text.contains("error"),
+            "terminal SSE error frame must be emitted: {wire_text}"
+        );
+        assert!(
+            !cap_dir.join("failure-000002.json.gz").exists(),
+            "answer_failed_lane must not duplicate the failure bundle"
+        );
+        let log_body = std::fs::read_to_string(&log_path).expect("read request-log.jsonl");
+        let row: serde_json::Value =
+            serde_json::from_str(log_body.trim()).expect("valid JSONL row");
+        assert_eq!(
+            row["failure_bundle"].as_str(),
+            Some("failure-000001.json.gz"),
+            "request-log.jsonl must preserve live.failure_bundle: {log_body}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

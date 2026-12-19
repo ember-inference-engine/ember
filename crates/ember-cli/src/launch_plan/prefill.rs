@@ -51,6 +51,7 @@ struct PrefillCandidate {
 
 /// Choose the prefill turns every rank launches this step.
 ///
+/// The policy is the track G slice-1 rule (`#456` comment 18379, §3.3/§3.5):
 ///
 /// * every decoding lane is covered before a turn is priced; the turns may
 ///   spend only the decode stall the target inter-token time leaves
@@ -168,6 +169,14 @@ fn plan_work(
         {
             return Err(PrefillFailure::PromptLen { slot });
         }
+        // A deferred host return is one world identity plus one readiness
+        // state. The identity is the span and the rank-neutral publication
+        // origin, exactly the pair the wave admission vote compares; a rank
+        // that restored a different image can never be paired with its peers.
+        // A failed ticket votes the lane down to the miss every rank can run.
+        // No rank may promote or consume a restore while any peer is still
+        // uploading (`Pending`): the plan keeps the lane in `waiting`. Only
+        // every-rank `Ready` authorises the post-plan promotion.
         if views
             .iter()
             .any(|view| view.host_restore != HostRestorePhase::None)
@@ -192,6 +201,9 @@ fn plan_work(
                 .iter()
                 .any(|view| view.host_restore == HostRestorePhase::Pending)
             {
+                // A rank that finished early reports `Ready`; it still owns an
+                // unpublished ticket and must wait for the slowest peer's
+                // plan. Neither a turn nor `ready` may name it.
                 waiting.push(slot);
                 continue;
             }
@@ -256,6 +268,9 @@ fn plan_work(
             ));
             continue;
         };
+        let rung_cost_us = leader
+            .prefill_costs
+            .price_us(window.tokens(), window.cost_us);
         candidates.push(PrefillCandidate {
             slot,
             class,
@@ -267,7 +282,7 @@ fn plan_work(
                 start: window.start,
                 end: window.end,
                 tokens: window.tokens(),
-                cost_us: window.cost_us,
+                cost_us: rung_cost_us,
                 class,
             },
             ahead: leader_view.ahead,
@@ -319,12 +334,22 @@ fn plan_work(
             drained: true,
         }));
     }
-    let stall_us = prefill_stall_us(cover_step_us(cover, decoding_rows));
     // Every fourth boundary gives a waiting giant one launch. It is charged
     // first, so the giant advances even when the hit queue is never empty; a
     // hit then waits at most that one boundary. The giant's turn may exceed
     // the stall budget on its own; the first turn is never skipped.
+    // Giants are background work and must not inflate the wide-fleet stall
+    // budget above the base decode-time clamp.
     let runnable_joiners = candidates.len();
+    let non_giant_joiners = candidates
+        .iter()
+        .filter(|candidate| candidate.class != LaneClass::Giant)
+        .count();
+    let stall_us = prefill_stall_us_for_fleet(
+        cover_step_us(cover, decoding_rows),
+        decoding_rows,
+        non_giant_joiners,
+    );
     let mut ordered = candidates;
     let mut selected: Vec<PrefillCandidate> = Vec::new();
     let mut spent_us = 0u64;
@@ -363,16 +388,19 @@ fn plan_work(
             continue;
         }
         for window in candidate.ahead.iter().map_while(|window| *window) {
-            if spent_us.saturating_add(window.cost_us) > stall_us {
+            let cost_us = leader
+                .prefill_costs
+                .price_us(window.tokens(), window.cost_us);
+            if spent_us.saturating_add(cost_us) > stall_us {
                 break;
             }
-            spent_us = spent_us.saturating_add(window.cost_us);
+            spent_us = spent_us.saturating_add(cost_us);
             turns.push(PrefillTurn {
                 slot: candidate.slot,
                 start: window.start,
                 end: window.end,
                 tokens: window.tokens(),
-                cost_us: window.cost_us,
+                cost_us,
                 class: candidate.class,
             });
         }
@@ -401,43 +429,77 @@ fn plan_work(
 fn plan_prefetch(
     reports: &[StepReport],
     leader: &StepReport,
-    lanes: &[i64],
+    lanes: &SharedSlice<i64>,
 ) -> Option<PrefetchPlan> {
-    let graph = leader.prefetch_graph.as_deref()?;
-    if !reports
-        .iter()
-        .all(|report| report.prefetch_allowed && report.prefetch_graph.as_deref() == Some(graph))
-    {
+    let graph = leader.prefetch_graph.as_ref()?;
+    if !reports.iter().all(|report| {
+        report.prefetch_allowed && report.prefetch_graph.as_deref() == Some(graph.as_ref())
+    }) {
         return None;
     }
-    let slots: Vec<i64> = lanes
-        .iter()
-        .copied()
-        .filter(|slot| {
-            reports.iter().all(|report| {
-                report.lanes.get(slot).is_some_and(|lane| {
-                    lane.live && lane.prefetch && !lane.retire && !lane.pool_exhausted
-                })
+    let mut all_match = true;
+    let mut partial: Vec<i64> = Vec::new();
+    for (idx, &slot) in lanes.iter().enumerate() {
+        let ok = reports.iter().all(|report| {
+            report.lanes.get(&slot).is_some_and(|lane| {
+                lane.live && lane.prefetch && !lane.retire && !lane.pool_exhausted
             })
+        });
+        if ok {
+            if !all_match {
+                partial.push(slot);
+            }
+        } else if all_match {
+            all_match = false;
+            partial.reserve(lanes.len().saturating_sub(1));
+            partial.extend_from_slice(&lanes[..idx]);
+        }
+    }
+    if all_match {
+        (!lanes.is_empty()).then(|| PrefetchPlan {
+            graph: std::sync::Arc::clone(graph),
+            slots: lanes.clone(),
         })
-        .collect();
-    (!slots.is_empty()).then(|| PrefetchPlan {
-        graph: graph.to_string(),
-        slots,
-    })
+    } else {
+        (!partial.is_empty()).then(|| PrefetchPlan {
+            graph: std::sync::Arc::clone(graph),
+            slots: SharedSlice::from(partial),
+        })
+    }
 }
 
-fn plan_cover(leader: &StepReport, lanes: &[i64]) -> Result<Vec<CoverGroup>, CoverFailure> {
+fn plan_cover(leader: &StepReport, lanes: &[i64]) -> Result<SharedSlice<CoverGroup>, CoverFailure> {
     if leader.cover.is_empty() {
-        return Ok(Vec::new());
+        return Ok(SharedSlice::empty());
     }
     // Fast path for steady single-group waves: `lanes` is strictly ascending
     // (duplicate-free and verified present in `leader.lanes`), so byte-equality
     // with the sole group proves uniqueness, membership, and width bounds in
-    // one slice compare without touching `SlotSet`.
+    // one slice compare without touching `SlotSet` or cloning.
     if let [group] = leader.cover.as_slice() {
         if !lanes.is_empty() && group.width >= lanes.len() && group.slots.as_slice() == lanes {
-            return Ok(vec![group.clone()]);
+            return Ok(leader.cover.clone());
+        }
+    } else if !lanes.is_empty() {
+        // Multi-group steady fast path: if every group is non-empty, valid-width,
+        // and the concatenation of group slots equals `lanes` verbatim, every
+        // invariant holds with zero allocations.
+        let mut cursor = 0usize;
+        let mut exact = true;
+        for group in &leader.cover {
+            let n = group.slots.len();
+            if n == 0
+                || group.width < n
+                || cursor + n > lanes.len()
+                || group.slots.as_slice() != &lanes[cursor..cursor + n]
+            {
+                exact = false;
+                break;
+            }
+            cursor += n;
+        }
+        if exact && cursor == lanes.len() {
+            return Ok(leader.cover.clone());
         }
     }
     let mut seen = SlotSet::default();
@@ -480,12 +542,12 @@ fn plan_cover(leader: &StepReport, lanes: &[i64]) -> Result<Vec<CoverGroup>, Cov
         }
         if !slots.is_empty() {
             cover.push(CoverGroup {
-                slots,
+                slots: SharedSlice::from(slots),
                 width: group.width,
             });
         }
     }
     // A joining lane is in the plan's lane set but not in this step's decode
     // cover; the cover names the decoding rows, not every live lane.
-    Ok(cover)
+    Ok(SharedSlice::from(cover))
 }

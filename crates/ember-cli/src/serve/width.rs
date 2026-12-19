@@ -132,27 +132,27 @@ pub(crate) fn dense_graph_groups(model: &ember_core::ModelContract, lanes: usize
 
 /// Stack-backed buffer for declared numeric decode widths (almost every
 /// package has <= 16 decode graphs), avoiding per-step `Vec` allocations.
-enum DecodeWidthsBuf {
+pub(crate) enum DecodeWidthsBuf {
     Stack { data: [usize; 16], len: usize },
     Heap(Vec<usize>),
 }
 
 impl DecodeWidthsBuf {
-    fn as_slice(&self) -> &[usize] {
+    pub(crate) fn as_slice(&self) -> &[usize] {
         match self {
             Self::Stack { data, len } => &data[..*len],
             Self::Heap(vec) => vec.as_slice(),
         }
     }
 
-    fn as_mut_slice(&mut self) -> &mut [usize] {
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [usize] {
         match self {
             Self::Stack { data, len } => &mut data[..*len],
             Self::Heap(vec) => vec.as_mut_slice(),
         }
     }
 
-    fn push(&mut self, value: usize) {
+    pub(crate) fn push(&mut self, value: usize) {
         match self {
             Self::Stack { data, len } if *len < data.len() => {
                 data[*len] = value;
@@ -168,8 +168,18 @@ impl DecodeWidthsBuf {
         }
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.as_slice().is_empty()
+    }
+
+    pub(crate) fn clone_buf(&self) -> Self {
+        match self {
+            Self::Stack { data, len } => Self::Stack {
+                data: *data,
+                len: *len,
+            },
+            Self::Heap(vec) => Self::Heap(vec.clone()),
+        }
     }
 
     fn sort_desc_dedup(&mut self) {
@@ -192,7 +202,7 @@ impl DecodeWidthsBuf {
         }
     }
 
-    fn retain_usable(&mut self, excluded: &DecodeExclusions) {
+    pub(crate) fn retain_usable(&mut self, excluded: &DecodeExclusions) {
         match self {
             Self::Stack { data, len } => {
                 let mut write = 0usize;
@@ -208,12 +218,12 @@ impl DecodeWidthsBuf {
         }
     }
 
-    fn reverse(&mut self) {
+    pub(crate) fn reverse(&mut self) {
         self.as_mut_slice().reverse();
     }
 }
 
-fn collect_decode_widths_desc(model: &ember_core::ModelContract) -> DecodeWidthsBuf {
+pub(crate) fn collect_decode_widths_desc(model: &ember_core::ModelContract) -> DecodeWidthsBuf {
     let mut buf = DecodeWidthsBuf::Stack {
         data: [0; 16],
         len: 0,
@@ -232,8 +242,97 @@ fn collect_decode_widths_desc(model: &ember_core::ModelContract) -> DecodeWidths
     buf
 }
 
-/// Partition a batch using only non-excluded capture widths. The greedy
-/// ladder composes an excluded width from smaller available widths.
+/// Zero-allocation stack-first decomposition of `lanes` using a pre-collected
+/// descending slice of usable numeric decode widths.
+pub(crate) fn dense_graph_groups_from_usable_desc(
+    usable_desc: &[usize],
+    lanes: usize,
+) -> DecodeWidthsBuf {
+    let mut groups = DecodeWidthsBuf::Stack {
+        data: [0; 16],
+        len: 0,
+    };
+    if lanes == 0 {
+        return groups;
+    }
+    if usable_desc.is_empty() {
+        groups.push(lanes);
+        return groups;
+    }
+    let mut remaining = lanes;
+    while remaining > 0 {
+        match usable_desc
+            .iter()
+            .copied()
+            .find(|width| *width <= remaining)
+        {
+            Some(width) => {
+                groups.push(width);
+                remaining -= width;
+            }
+            None => {
+                groups.push(remaining);
+                break;
+            }
+        }
+    }
+    groups
+}
+
+/// Stack-first counterpart of [`decode_graph_groups_with`] avoiding heap
+/// allocation for all standard ladders (`<= 16` launch groups).
+pub(crate) fn decode_graph_groups_buf(
+    model: &ember_core::ModelContract,
+    lanes: usize,
+    wave: DecodeWave,
+    excluded: &DecodeExclusions,
+) -> DecodeWidthsBuf {
+    let mut out = DecodeWidthsBuf::Stack {
+        data: [0; 16],
+        len: 0,
+    };
+    if lanes == 0 {
+        return out;
+    }
+    if wave.cover() {
+        let plan = cover_plan_with(
+            model,
+            lanes,
+            excluded,
+            &crate::decode_cover::CoverCosts::new(),
+        );
+        for launch in plan.as_slice() {
+            out.push(launch.width);
+        }
+        return out;
+    }
+    if wave.padded() {
+        let min_width = model
+            .graphs
+            .iter()
+            .filter_map(|g| {
+                g.name
+                    .strip_prefix("decode")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .filter(|n| *n >= lanes)
+            })
+            .min();
+        out.push(min_width.unwrap_or(lanes));
+        return out;
+    }
+    let mut widths = collect_decode_widths_desc(model);
+    if widths.is_empty() {
+        out.push(lanes);
+        return out;
+    }
+    widths.retain_usable(excluded);
+    dense_graph_groups_from_usable_desc(widths.as_slice(), lanes)
+}
+
+/// `dense_graph_groups` with captured widths removed by
+/// [`DecodeExclusions`]. Filtering the width set is exactly the ticket's
+/// "excluded `W` runs as the next smaller widths": the greedy ladder then
+/// composes `W` from the remaining widths.
 pub(crate) fn dense_graph_groups_with(
     model: &ember_core::ModelContract,
     lanes: usize,
@@ -384,7 +483,7 @@ pub(crate) fn cover_launches_with(
 
 /// How many decode launches the configured policy stages for `lanes` rows.
 ///
-/// The dense lookahead's "one graph per step" fact is about the
+/// The dense lookahead's "one graph per step" fact (docs/315 §3.1) is about the
 /// launches the boot actually runs, so it must be read from the policy, not from
 /// the exact-width ladder. A `cover` boot prices 31 live rows as one padded
 /// `decode32` launch (24,100 µs) against a `16+8+4+2+1` decomposition (52,560
@@ -424,6 +523,14 @@ pub(crate) fn planned_decode_launches(
 /// configured scheduler with the full package ladder (no exclusion).
 /// Test-facing shorthand for [`decode_graph_groups_with`]; the serving path
 /// always passes the configured exclusions.
+///
+/// `padded` is the official Flare policy: one launch per scheduler step, the
+/// smallest captured width that covers the live cohort, and the captured
+/// buffer capacity's trailing rows staged as padding
+/// (`/tmp/flare-18b16e17/helios/src/scheduler/policy.rs:1164-1184` iterates the
+/// chosen cohort in ascending slot order; `policy.rs:1203-1205` records the
+/// candidate's captured batch as `batch_capacity`). Every other mode keeps the
+/// exact-width ladder.
 #[cfg(test)]
 pub(crate) fn decode_graph_groups(
     model: &ember_core::ModelContract,
@@ -505,9 +612,8 @@ pub(crate) fn padded_launch_graph_name<'a>(
         let width = plan.as_slice().first()?.width;
         return decode_graph_name_for(model, width);
     }
-    let width = decode_graph_groups_with(model, lanes, wave, excluded)
-        .first()
-        .copied()?;
+    let groups = decode_graph_groups_buf(model, lanes, wave, excluded);
+    let width = groups.as_slice().first().copied()?;
     decode_graph_name_for(model, width)
 }
 
@@ -789,7 +895,7 @@ pub(crate) fn run_dense_schedule<B: DenseScheduleBackend>(
 pub(crate) struct DenseStepRunner<'a> {
     pub(crate) serving: &'a mut Serving,
     pub(crate) live: &'a mut Vec<Live>,
-    pub(crate) graph: String,
+    pub(crate) graph: std::sync::Arc<str>,
     pub(crate) trace_step: i64,
     pub(crate) completion_event: bool,
     pub(crate) done: Vec<Live>,
@@ -882,7 +988,7 @@ pub(crate) struct DenseLookaheadFacts {
     pub(crate) hosts_pending_input: bool,
     /// A continuous join is pending or prefilling in this world. The join's
     /// prefill stages the same row/state inputs a prefetched decode step reads
-    /// on the device, so the two must never overlap.
+    /// on the device, so the two must never overlap (docs/324 §7).
     pub(crate) join_active: bool,
 }
 
@@ -891,7 +997,7 @@ pub(crate) struct DenseLookaheadFacts {
 ///
 /// A lone lane is a legitimate prefetch: the successor's row fits the other
 /// completion frame and its input token is the device pending page, so the
-/// one-lane case has no companion-lane requirement. The
+/// one-lane case has no companion-lane requirement (docs/315 §2.1). The
 /// remaining requirements are the package facts the prefetch actually needs: a
 /// device pending-token view whose graph kind consumes the pending page, a
 /// double-buffered completion table and no lane state that is predicted
@@ -904,6 +1010,17 @@ pub(crate) fn dense_lookahead_verdict(facts: &DenseLookaheadFacts) -> Option<&'s
     if facts.join_active {
         return Some("a continuous join is pending or prefilling");
     }
+    // History: a boot-level `mtp` fact used to refuse here. It predates the
+    // arm policy — the era when `--mtp` meant every step ran the speculative
+    // runner. Under `mtp_serve::DenseFallbackPolicy` (`reason=multi-lane` /
+    // `measured-dense`) an `--mtp` boot's dense wave is dense-prefilled lanes
+    // with `lane.mtp == None` on the same `decodeN` graphs, so the boot flag
+    // is not a fact the prefetch reads; the refusal killed the successor
+    // prefetch on every step of an `--mtp` boot (david/ember#603: 0/42216
+    // `(prefetch)` step lines, C8-C32 -22.9..-31.8% steps). The per-lane
+    // `mtp_lane` refusal below still refuses a lane with a sidecar, and
+    // `decode_step_ready` drains any armed successor before a speculative
+    // wave can launch over it.
     if !facts.has_session {
         return Some("no CUDA session");
     }
@@ -948,6 +1065,18 @@ pub(crate) fn dense_lookahead_verdict(facts: &DenseLookaheadFacts) -> Option<&'s
 
 /// Whether the boundary may fence the armed successor before the join
 /// rendezvous.
+///
+/// `join_active` is a rank-local sample: the wave loop reads this rank's
+/// `joining` vector and the front's live `WorldAdmission::pending_joins()`
+/// counter before the blocking boundary call, so the front's announcement can
+/// land on one rank first. The fence it gates discards the armed successor,
+/// and a launch discarded while a live lane reads it leaves the device pending
+/// page naming the discarded step's token; the sibling seam
+/// (`prefill_joiner_turns`) refuses exactly that and keeps the join waiting one
+/// step instead. The live set is the plan's, so a boundary with a lane keeps
+/// the launch on every rank; only an empty live set may drop it, and a rank
+/// with no lane cannot launch the synchronous entry that would shift the
+/// world's gate (the #508 vote-barrier abort).
 pub(crate) fn boundary_fences_join(join_active: bool, inflight: bool, lives: usize) -> bool {
     join_active && inflight && lives == 0
 }
@@ -956,12 +1085,16 @@ pub(crate) fn boundary_fences_join(join_active: bool, inflight: bool, lives: usi
 ///
 /// A dense lane publishes at most one token per step, so `steps` is the
 /// position. A speculative lane advances `steps` once per round and commits up
-/// to the catalogue width per round, so its committed position is `generated`
-/// (never the round count); a restored lane's first round has
-/// neither yet.
+/// to the catalogue width per round, so its committed position is the maximum
+/// of `steps`, `generated`, and `sidecar.lane.consumed - ids.len()` (never
+/// just the round count, `docs/442` §4.3, and never regressed when Phase-2c
+/// `restore*` resets the post-restore device `generated` counter to `0` while
+/// preserving cumulative `consumed`).
 pub(crate) fn lane_committed(lane: &Live) -> usize {
-    if lane.mtp.is_some() {
-        (lane.steps as usize).max(lane.generated)
+    if let Some(sidecar) = lane.mtp.as_ref() {
+        (lane.steps as usize)
+            .max(lane.generated)
+            .max(sidecar.lane.consumed.saturating_sub(lane.ids.len()))
     } else {
         lane.steps as usize
     }

@@ -17,7 +17,7 @@ pub(crate) fn plan_step(reports: &[StepReport]) -> StepPlan {
     let mut restore_refused = BTreeSet::new();
     let mut checkpoints_refused = BTreeSet::new();
     let mut any_prefill = false;
-    let mut prefetch_graph = leader.prefetch_graph.as_deref();
+    let mut prefetch_graph = leader.prefetch_graph.as_ref();
     let mut backing_pages: Option<u64> = None;
     let mut free_pages = Some(usize::MAX);
     let mask_limit = leader.mask_limit;
@@ -35,7 +35,8 @@ pub(crate) fn plan_step(reports: &[StepReport]) -> StepPlan {
         }
         any_prefill |= !report.prefill.is_empty();
         if let Some(graph) = prefetch_graph {
-            if !report.prefetch_allowed || report.prefetch_graph.as_deref() != Some(graph) {
+            if !report.prefetch_allowed || report.prefetch_graph.as_deref() != Some(graph.as_ref())
+            {
                 prefetch_graph = None;
             }
         }
@@ -83,7 +84,7 @@ pub(crate) fn plan_step(reports: &[StepReport]) -> StepPlan {
     let admission = plan_admission_by(reports, |report| &report.admission);
     let has_admission = !admission.restore.is_empty();
 
-    let mut lanes = Vec::with_capacity(leader.lanes.len());
+    let mut lanes_vec: Vec<i64> = Vec::new();
     let mut retire: BTreeMap<i64, RetireReason> = BTreeMap::new();
     let mut prefixes = SlotMap::with_capacity(leader.lanes.len());
     let mut arms = if leader
@@ -96,13 +97,23 @@ pub(crate) fn plan_step(reports: &[StepReport]) -> StepPlan {
     } else {
         SlotMap::default()
     };
-    let mut prefetch_slots = if prefetch_graph.is_some() {
-        Vec::with_capacity(leader.lanes.len())
-    } else {
-        Vec::new()
-    };
+    let mut prefetch_slots_vec: Vec<i64> = Vec::new();
+    let mut all_kept_prefetch = true;
     let mut finishing = false;
     let mut uniform_done = false;
+
+    // Steady single-group waves carry the exact ordered slot slice in
+    // `leader.cover[0].slots`. Reuse that `SharedSlice<i64>` directly for
+    // `StepPlan::lanes` and `PrefetchPlan::slots` (zero heap allocations) when
+    // every lane survives and matches in order.
+    let reusable_slots: Option<&SharedSlice<i64>> = match leader.cover.as_slice() {
+        [group] if !group.slots.is_empty() && group.slots.len() == leader.lanes.len() => {
+            Some(&group.slots)
+        }
+        _ => None,
+    };
+    let mut reusing_slots = reusable_slots.is_some();
+    let mut kept_count = 0usize;
 
     // Fast path: every rank reports the same lane keys (the steady decode
     // case). Walk every rank's contiguous sorted `SlotMap` slice by direct
@@ -156,11 +167,10 @@ pub(crate) fn plan_step(reports: &[StepReport]) -> StepPlan {
             if !uniform {
                 break;
             }
-            if !restore_refused.is_empty() && restore_refused.contains(&slot) {
+            let retired_here = if !restore_refused.is_empty() && restore_refused.contains(&slot) {
                 note_retire(slot, RetireReason::RestoreRefused, &mut retire);
-                continue;
-            }
-            if any_lost {
+                true
+            } else if any_lost {
                 note_retire(
                     slot,
                     if all_lost {
@@ -170,13 +180,11 @@ pub(crate) fn plan_step(reports: &[StepReport]) -> StepPlan {
                     },
                     &mut retire,
                 );
-                continue;
-            }
-            if any_pool_exhausted {
+                true
+            } else if any_pool_exhausted {
                 note_retire(slot, RetireReason::PoolExhausted, &mut retire);
-                continue;
-            }
-            if any_retire {
+                true
+            } else if any_retire {
                 note_retire(
                     slot,
                     if first_cut_span != 0 && same_cut_span {
@@ -186,9 +194,8 @@ pub(crate) fn plan_step(reports: &[StepReport]) -> StepPlan {
                     },
                     &mut retire,
                 );
-                continue;
-            }
-            if any_prefill {
+                true
+            } else if any_prefill {
                 let mut held = false;
                 let mut prefilling = 0usize;
                 for report in reports {
@@ -199,10 +206,42 @@ pub(crate) fn plan_step(reports: &[StepReport]) -> StepPlan {
                 }
                 if !held && prefilling != 0 && prefilling != reports.len() {
                     retire.entry(slot).or_insert(RetireReason::Lost);
-                    continue;
+                    true
+                } else {
+                    false
                 }
+            } else {
+                false
+            };
+            if retired_here {
+                if reusing_slots {
+                    reusing_slots = false;
+                    if let Some(src) = reusable_slots {
+                        lanes_vec.reserve(leader_entries.len().saturating_sub(1));
+                        lanes_vec.extend_from_slice(&src[..kept_count]);
+                    }
+                }
+                continue;
             }
-            lanes.push(slot);
+            if reusing_slots {
+                if reusable_slots.is_some_and(|src| src.get(kept_count) == Some(&slot)) {
+                    kept_count += 1;
+                } else {
+                    reusing_slots = false;
+                    lanes_vec.reserve(leader_entries.len());
+                    if let Some(src) = reusable_slots {
+                        lanes_vec.extend_from_slice(&src[..kept_count]);
+                    }
+                    lanes_vec.push(slot);
+                    kept_count += 1;
+                }
+            } else {
+                if lanes_vec.capacity() == 0 {
+                    lanes_vec.reserve(leader_entries.len());
+                }
+                lanes_vec.push(slot);
+                kept_count += 1;
+            }
             let prefix = if has_admission {
                 let key = LaneKey::new(leader.generation, slot as usize);
                 match admission.restore(key) {
@@ -218,8 +257,25 @@ pub(crate) fn plan_step(reports: &[StepReport]) -> StepPlan {
                     arms.insert(slot, arm);
                 }
             }
-            if prefetch_graph.is_some() && all_prefetch {
-                prefetch_slots.push(slot);
+            if prefetch_graph.is_some() {
+                if all_prefetch {
+                    if !all_kept_prefetch {
+                        prefetch_slots_vec.push(slot);
+                    }
+                } else if all_kept_prefetch {
+                    all_kept_prefetch = false;
+                    let prev_kept = kept_count - 1;
+                    if prev_kept > 0 {
+                        prefetch_slots_vec.reserve(leader_entries.len().saturating_sub(1));
+                        if reusing_slots {
+                            if let Some(src) = reusable_slots {
+                                prefetch_slots_vec.extend_from_slice(&src[..prev_kept]);
+                            }
+                        } else {
+                            prefetch_slots_vec.extend_from_slice(&lanes_vec[..prev_kept]);
+                        }
+                    }
+                }
             }
         }
         if uniform {
@@ -228,28 +284,50 @@ pub(crate) fn plan_step(reports: &[StepReport]) -> StepPlan {
             }
             uniform_done = true;
         } else {
-            lanes.clear();
+            lanes_vec.clear();
+            reusing_slots = false;
+            kept_count = 0;
             retire.clear();
             prefixes.clear();
             arms.clear();
-            prefetch_slots.clear();
+            prefetch_slots_vec.clear();
+            all_kept_prefetch = true;
             finishing = false;
         }
     }
 
-    let (world_idle, prefetch) = if uniform_done {
+    let (lanes, world_idle, prefetch) = if uniform_done {
+        let lanes = if reusing_slots {
+            if let Some(src) = reusable_slots.filter(|src| kept_count == src.len()) {
+                src.clone()
+            } else if let Some(src) = reusable_slots {
+                SharedSlice::from(&src[..kept_count])
+            } else {
+                SharedSlice::empty()
+            }
+        } else {
+            SharedSlice::from(lanes_vec)
+        };
         let prefetch = prefetch_graph.and_then(|graph| {
-            (!prefetch_slots.is_empty()).then(|| PrefetchPlan {
-                graph: graph.to_string(),
-                slots: prefetch_slots,
-            })
+            if all_kept_prefetch {
+                (!lanes.is_empty()).then(|| PrefetchPlan {
+                    graph: std::sync::Arc::clone(graph),
+                    slots: lanes.clone(),
+                })
+            } else {
+                (!prefetch_slots_vec.is_empty()).then(|| PrefetchPlan {
+                    graph: std::sync::Arc::clone(graph),
+                    slots: SharedSlice::from(prefetch_slots_vec),
+                })
+            }
         });
-        (leader.lanes.is_empty(), prefetch)
+        (lanes, leader.lanes.is_empty(), prefetch)
     } else {
         let mut every_slot = BTreeSet::new();
         for report in reports {
             every_slot.extend(report.lanes.keys().copied());
         }
+        lanes_vec.reserve(every_slot.len());
         for slot in every_slot {
             if !restore_refused.is_empty() && restore_refused.contains(&slot) {
                 note_retire(slot, RetireReason::RestoreRefused, &mut retire);
@@ -312,15 +390,15 @@ pub(crate) fn plan_step(reports: &[StepReport]) -> StepPlan {
                 );
                 continue;
             }
-            lanes.push(slot);
+            lanes_vec.push(slot);
         }
         for &slot in &restore_refused {
             note_retire(slot, RetireReason::RestoreRefused, &mut retire);
         }
-        lanes.sort_unstable();
+        lanes_vec.sort_unstable();
         if any_prefill {
             let mut partial = Vec::new();
-            lanes.retain(|slot| {
+            lanes_vec.retain(|slot| {
                 let mut held = false;
                 let mut prefilling = 0usize;
                 for report in reports {
@@ -341,7 +419,7 @@ pub(crate) fn plan_step(reports: &[StepReport]) -> StepPlan {
             }
         }
         let world_idle = reports.iter().all(|report| report.lanes.is_empty());
-        for &slot in &lanes {
+        for &slot in &lanes_vec {
             let mut min_prefix = usize::MAX;
             let mut first_arm: Option<SpecArm> = None;
             let mut same_arm = true;
@@ -380,8 +458,9 @@ pub(crate) fn plan_step(reports: &[StepReport]) -> StepPlan {
             }
         }
         finishing = reports.iter().any(|r| r.lanes.values().any(|l| l.finished));
+        let lanes = SharedSlice::from(lanes_vec);
         let prefetch = plan_prefetch(reports, leader, &lanes);
-        (world_idle, prefetch)
+        (lanes, world_idle, prefetch)
     };
     // The cover is built after the lane/retire decision: a row the world
     // retired at this boundary is not in `lanes`, so its group loses that row
@@ -417,6 +496,13 @@ pub(crate) fn plan_step(reports: &[StepReport]) -> StepPlan {
     if let Some(rank) = prefill_priced_mismatch {
         failure.get_or_insert(StepFailure::ReportMode { rank });
     }
+    // If every rank retains more than the widest carried range even after
+    // all retirements, no join outcome can make this decode eligible. Use the
+    // control board and its dense cover without another rendezvous. Otherwise
+    // a changing boundary needs #850's actual-set vote; a steady one already
+    // has it. A lane that finished before this plan leaves the decode set at
+    // the post-plan sweep as a retirement does, so no leader decision can
+    // cover its boundary (#998: `WideState { rank: 0 }`, a world abort).
     let fallback_round = mask_limit != 0
         && !fallback_mode
         && (prefill_priced || !retire.is_empty() || finishing || any_prefill)

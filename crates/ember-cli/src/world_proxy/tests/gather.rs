@@ -258,6 +258,8 @@ pub(super) fn ollama_streaming_routes_stay_on_the_buffered_path() {
                 headers: Vec::new(),
                 body: STREAMING.as_bytes().to_vec(),
                 stream: true,
+                body_affinity_hash: None,
+                body_content_prefixes: None,
             },
             head_at: Instant::now(),
             _lane: crate::serve::drain::Lane::untracked(),
@@ -517,6 +519,8 @@ pub(super) fn a_rank_that_stops_reading_turns_a_lane_write_into_a_typed_error() 
         headers: Vec::new(),
         body: vec![b'x'; 32 << 20],
         stream: false,
+        body_affinity_hash: None,
+        body_content_prefixes: None,
     };
     let (written, result) = std::sync::mpsc::channel();
     let writer = std::thread::spawn(move || {
@@ -561,6 +565,8 @@ pub(super) fn a_one_lane_wave_is_tagged_for_the_admission_plan() {
         headers: Vec::new(),
         body: b"{}".to_vec(),
         stream: false,
+        body_affinity_hash: None,
+        body_content_prefixes: None,
     };
     let streams =
         send_wave_requests_with_timeout(port, &[request()], 42, Duration::from_secs(2))
@@ -672,6 +678,9 @@ pub(super) const KEEPALIVE_STREAM_RANK3: &str = concat!(
     "data: [DONE]\n\n",
 );
 
+/// An SSE comment is not framing: #394's `: keep-alive` frames make every
+/// ranked body undecodable today, so the comparator must drop them before
+/// comparing and must still refuse `id:`/`retry:`/event-only blocks.
 #[test]
 pub(super) fn sse_comments_are_dropped_before_comparison() {
     let a = keepalive_body(2, "chatcmpl-ember-aa", 1_700_000_001, 12);
@@ -1544,6 +1553,10 @@ fn held_streaming_rank(digest: &'static str, release: Arc<AnswerGate>) -> u16 {
     port
 }
 
+/// A lane that finishes must commit its own `[DONE]`, not wait for a slower
+/// sibling's stream: the C4 median turn's client−server decode gap is the
+/// front joining every lane before it publishes any commit block
+/// (david/ember#603, AGENT C4 ANATOMY d1).
 ///
 /// Lane 0's stream ends at once; lane 1's `[DONE]` is held by the fake rank
 /// until this test releases it. The assertion is taken while lane 1 is
@@ -1835,7 +1848,7 @@ pub(super) fn the_public_wire_records_prompt_reply_tools_stop_and_no_auth_header
     let client = TcpStream::connect(address).expect("connect client");
     let (server, _) = listener.accept().expect("accept client");
     let request_body = serde_json::json!({
-        "model": "model-alias",
+        "model": "cell-alias",
         "messages": [{"role": "user", "content": "list the files"}],
         "tools": [{"type": "function", "function": {"name": "bash"}}],
         "stop": ["STOP"],
@@ -1850,10 +1863,12 @@ pub(super) fn the_public_wire_records_prompt_reply_tools_stop_and_no_auth_header
             path: "/v1/chat/completions".into(),
             headers: vec![
                 ("Authorization".into(), "Bearer top-secret".into()),
-                ("X-Session-Id".into(), "client-9/session-4".into()),
+                ("X-Agent-Replay-Session".into(), "cell-9/session-4".into()),
             ],
             body: request_body.as_bytes().to_vec(),
             stream: true,
+            body_affinity_hash: None,
+            body_content_prefixes: None,
         },
         head_at: Instant::now(),
         _lane: crate::serve::drain::Lane::untracked(),
@@ -1877,7 +1892,7 @@ pub(super) fn the_public_wire_records_prompt_reply_tools_stop_and_no_auth_header
         .as_str()
         .unwrap()
         .starts_with("chatcmpl-ember-"));
-    assert_eq!(body_event["data"]["session"], "client-9/session-4");
+    assert_eq!(body_event["data"]["session"], "cell-9/session-4");
     assert!(body_event["data"]["body"]
         .as_str()
         .unwrap()
@@ -1939,6 +1954,8 @@ pub(super) fn a_stream_without_its_commit_records_the_partial_prefix_as_incomple
             headers: Vec::new(),
             body: br#"{"messages":[{"role":"user","content":"go"}],"stream":true}"#.to_vec(),
             stream: true,
+            body_affinity_hash: None,
+            body_content_prefixes: None,
         },
         head_at: Instant::now(),
         _lane: crate::serve::drain::Lane::untracked(),
@@ -2115,6 +2132,8 @@ fn capture_continuous_wave(
                     br#"{"stream":false}"#.to_vec()
                 },
                 stream: *stream,
+                body_affinity_hash: None,
+                body_content_prefixes: None,
             },
             head_at: Instant::now(),
             _lane: crate::serve::drain::Lane::untracked(),

@@ -1,3 +1,4 @@
+//! The `completion` routes tests; split out of `completion.rs` unchanged.
 use super::super::protocol::status_line;
 use super::*;
 
@@ -9,9 +10,14 @@ fn messages_plan_and_reply_are_anthropic_shaped() {
         "system": "be brief",
         "messages": [{"role": "user", "content": "hello"}]
     });
-    let plan = messages_plan(&body).expect("valid messages request");
+    let (_, plan) = messages_plan(&body).expect("valid messages request");
     let reply =
         messages_reply(&plan, "m", &tokenizer, &[4], &[1, 2], 0, false).expect("reply decodes");
+    // Exhaustive by design: a lane's reply plan must not grow another owner
+    // of the prompt that admission just normalized.
+    let MessagesPlan { id, stop_sequences } = plan;
+    assert_eq!(reply["id"], id);
+    assert!(stop_sequences.is_empty());
     assert_eq!(reply["type"], "message");
     assert_eq!(reply["role"], "assistant");
     assert_eq!(reply["content"][0]["type"], "text");
@@ -38,13 +44,12 @@ fn structured_output_is_routed_on_chat_messages_and_ollama_only() {
     for path in ["/v1/completions", "/v1/responses", "/api/show"] {
         assert!(!structured_output_route(path), "{path}");
     }
-    let plan = messages_plan(&serde_json::json!({
+    let (body, _) = messages_plan(&serde_json::json!({
         "model": "m", "max_tokens": 4,
         "messages": [{"role": "user", "content": "hello"}],
         "output_config": {"format": {"type": "json_object"}}
     }))
     .expect("a Messages request with output_config");
-    let body = protocols::messages_chat_body(&plan.request);
     assert_eq!(
         body["response_format"],
         serde_json::json!({"type": "json_object"})
@@ -149,7 +154,7 @@ fn completions_route_refusals_answer_the_openai_envelope_over_http() {
 #[test]
 fn messages_stop_sequence_is_named_in_the_reply() {
     let tokenizer = wire_tokenizer();
-    let plan = messages_plan(&serde_json::json!({
+    let (_, plan) = messages_plan(&serde_json::json!({
         "model": "m", "max_tokens": 8,
         "messages": [{"role": "user", "content": "hello"}],
         "stop_sequences": ["STOP"]
@@ -254,7 +259,7 @@ fn health_ok_body_keeps_status_and_reports_the_warm() {
         serde_json::from_str(&health_ok_body_with(warming, GraphsReady::complete()))
             .expect("the route writes JSON");
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../../fixtures/api/responses/health.json"
+        "../../../../../../fixtures/api-compat/responses/health.json"
     ))
     .expect("the API-compat health fixture is JSON");
     // The fixture is the reference's body; the `graphs_*` fields are ember's
@@ -389,7 +394,7 @@ fn api_compat_chat_stream_matches_the_builder() {
 
     let reply = read_reply(client);
     let body = reply.split_once("\r\n\r\n").expect("HTTP headers").1;
-    let expected = include_str!("../../../../../../fixtures/api/streams/chat.sse");
+    let expected = include_str!("../../../../../../fixtures/api-compat/streams/chat.sse");
     assert_eq!(data_frames(body), data_frames(expected));
     assert_eq!(body.matches("data: [DONE]").count(), 1);
     assert_eq!(expected.matches("data: [DONE]").count(), 1);
@@ -408,7 +413,7 @@ fn an_oversized_body_is_a_413_not_a_malformed_400() {
     let reply = read_reply(client);
     assert!(status_line(&reply).starts_with("HTTP/1.1 413"), "{reply}");
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../../fixtures/api/errors/request.too-large.json"
+        "../../../../../../fixtures/api-compat/errors/request.too-large.json"
     ))
     .expect("413 fixture");
     assert_eq!(json_body(&reply), fixture["body"]);
@@ -455,7 +460,23 @@ fn disconnected_stream_lane() -> Live {
     live.streaming = true;
     assert!(begin_lane_stream(&mut live).expect("attach stream writer"));
     let writer = live.sink.writer().expect("the stream writer");
-    writer.write_all(b"data: {}\n\n").expect("enqueue frame");
+    // On Linux, `StreamMux` polls the newly attached socket with `POLLRDHUP`
+    // and can observe the peer FIN from `close_client`, mark `failed`, and
+    // retire the writer before this write runs — in which case enqueue returns
+    // `BrokenPipe` (see `MuxQueue::try_push_and_refill`). Otherwise the probe
+    // frame is queued: on Linux `StreamMux` observes the peer close / write
+    // error, sets `failed`, and retires; on non-Linux or fallback
+    // `StreamOutKind::Thread` (which has no idle peer-FIN poller), retirement
+    // depends on the worker's write of that queued frame failing on the
+    // half-closed socket, setting `failed`, and exiting — asserted by
+    // `wait_until_retired()` and `writer.failed()` below.
+    if let Err(err) = writer.write_all(b"data: {}\n\n") {
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::BrokenPipe,
+            "expected Ok(()) or BrokenPipe when probing a disconnected writer, got: {err}"
+        );
+    }
     writer.wait_until_retired();
     assert!(writer.failed(), "the writer saw the disconnect");
     live
@@ -492,7 +513,7 @@ fn native_stream_disconnect_is_a_client_gone_cancellation() {
         ChoiceFrame::Open,
     );
     let mut live = disconnected_stream_lane();
-    live.req = request;
+    live.req = request.into();
     live.out = ids;
     live.native = Some(NativeStream::new(config, "resp"));
     let err = stream_delta(&mut live, &tokenizer, true)
@@ -587,6 +608,63 @@ fn the_engram_gather_series_count_time_rows_and_major_faults() {
     assert_eq!(json["ember_engram_gather_seconds_count"], 2);
     assert_eq!(json["ember_engram_gather_rows_total"], 192);
     assert_eq!(json["ember_engram_gather_major_faults_total"], 7);
+}
+
+/// In a multi-rank world (`/metrics` routed to rank 0), rank 0 aggregates
+/// every local rank's Engram gather counters through `RankWorld`'s registry so
+/// gathers, rows, latencies, and major page faults from ranks 1..W are visible
+/// without double-counting rank 0.
+#[test]
+fn multi_rank_engram_gather_metrics_aggregate_all_local_ranks() {
+    let world = crate::rank_group::RankWorld::with_gate_timeout(
+        vec![0, 1, 2, 3],
+        std::time::Duration::from_secs(5),
+    )
+    .expect("four-rank world");
+
+    // Empty registry (e.g. `--engram skip`) renders no gather series.
+    let skipped = Metrics {
+        engram_gather: None,
+        engram_gather_registry: Some(std::sync::Arc::clone(world.engram_gather_registry())),
+        ..Metrics::default()
+    };
+    assert!(!metrics_body(&skipped).contains("ember_engram_gather_"));
+
+    let rank_counters: Vec<_> = (0..4)
+        .map(|_| std::sync::Arc::new(crate::engram_delivery::EngramGatherCounters::default()))
+        .collect();
+    for counters in &rank_counters {
+        world.register_engram_gather(std::sync::Arc::clone(counters));
+    }
+    let rank0_metrics = Metrics {
+        engram_gather: Some(std::sync::Arc::clone(&rank_counters[0])),
+        engram_gather_registry: Some(std::sync::Arc::clone(world.engram_gather_registry())),
+        ..Metrics::default()
+    };
+
+    rank_counters[0].observe(20_000, 48, 0);
+    rank_counters[1].observe(40_000, 96, 2);
+    rank_counters[2].observe(3_000_000, 144, 5);
+    rank_counters[3].observe(8_000_000, 192, 9);
+
+    let body = metrics_body(&rank0_metrics);
+    for line in [
+        "ember_engram_gather_seconds_bucket{le=\"0.000025\"} 1",
+        "ember_engram_gather_seconds_bucket{le=\"0.00005\"} 2",
+        "ember_engram_gather_seconds_bucket{le=\"0.0025\"} 2",
+        "ember_engram_gather_seconds_bucket{le=\"0.01\"} 4",
+        "ember_engram_gather_seconds_bucket{le=\"+Inf\"} 4",
+        "ember_engram_gather_seconds_count 4",
+        "ember_engram_gather_seconds_max 0.008",
+        "ember_engram_gather_rows_total 480",
+        "ember_engram_gather_major_faults_total 16",
+    ] {
+        assert!(body.contains(&format!("\n{line}\n")), "{line}:\n{body}");
+    }
+    let json = metrics_json(&rank0_metrics, None);
+    assert_eq!(json["ember_engram_gather_seconds_count"], 4);
+    assert_eq!(json["ember_engram_gather_rows_total"], 480);
+    assert_eq!(json["ember_engram_gather_major_faults_total"], 16);
 }
 
 #[test]

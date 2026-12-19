@@ -9,11 +9,18 @@
 //! stored sparsely, one ascending tap list per band. Only the window and the
 //! final features are f32, as the staged bytes require.
 //!
+//! The b12x `harness/gemma4/audio/host_mel.cpp` processor arrays are recorded
+//! external evidence for this arithmetic (`docs/receipts/audio-mel/`), not a
+//! source for it.
 
+use std::mem::MaybeUninit;
+use std::ptr;
 use std::sync::LazyLock;
 
 use crate::contract::AudioCapacity;
 use crate::{Error, Result};
+
+mod simd;
 
 const FRAME_LENGTH: usize = 320;
 const HOP: usize = 160;
@@ -57,59 +64,7 @@ impl AudioActivity {
     /// speech that is present.
     #[must_use]
     pub fn measure(samples: &[f32]) -> Self {
-        if samples.is_empty() {
-            return Self {
-                dc_offset: 0.0,
-                ac_rms: 0.0,
-                ac_peak: 0.0,
-            };
-        }
-        // Four-way unrolled accumulation breaks the scalar `f64` add dependency
-        // chain over 480,000 samples while staying well inside `f32` precision.
-        let mut s = [0.0f64; 4];
-        let chunks = samples.chunks_exact(4);
-        let rem = chunks.remainder();
-        for c in chunks {
-            s[0] += f64::from(c[0]);
-            s[1] += f64::from(c[1]);
-            s[2] += f64::from(c[2]);
-            s[3] += f64::from(c[3]);
-        }
-        let mut sum = (s[0] + s[1]) + (s[2] + s[3]);
-        for &v in rem {
-            sum += f64::from(v);
-        }
-        let mean = sum / samples.len() as f64;
-        let mut sq = [0.0f64; 4];
-        let mut pk = [0.0f64; 4];
-        let chunks = samples.chunks_exact(4);
-        let rem = chunks.remainder();
-        for c in chunks {
-            let a0 = f64::from(c[0]) - mean;
-            let a1 = f64::from(c[1]) - mean;
-            let a2 = f64::from(c[2]) - mean;
-            let a3 = f64::from(c[3]) - mean;
-            sq[0] += a0 * a0;
-            sq[1] += a1 * a1;
-            sq[2] += a2 * a2;
-            sq[3] += a3 * a3;
-            pk[0] = pk[0].max(a0.abs());
-            pk[1] = pk[1].max(a1.abs());
-            pk[2] = pk[2].max(a2.abs());
-            pk[3] = pk[3].max(a3.abs());
-        }
-        let mut sum_sq = (sq[0] + sq[1]) + (sq[2] + sq[3]);
-        let mut peak = pk[0].max(pk[1]).max(pk[2].max(pk[3]));
-        for &v in rem {
-            let ac = f64::from(v) - mean;
-            sum_sq += ac * ac;
-            peak = peak.max(ac.abs());
-        }
-        Self {
-            dc_offset: mean as f32,
-            ac_rms: (sum_sq / samples.len() as f64).sqrt() as f32,
-            ac_peak: peak as f32,
-        }
+        simd::activity_measure(samples)
     }
 
     /// Whether this clip has less AC energy than `rms_floor`. A floor of `0.0`
@@ -262,31 +217,60 @@ pub fn preprocess_samples_with_floor(
     if samples_in.is_empty() {
         return Err(invalid("audio segment is empty"));
     }
-    if samples_in.iter().any(|v| !v.is_finite()) {
+    let n = samples_in.len().min(max_samples);
+    let Some(sum) = simd::check_finite_and_sum_f32(&samples_in[..n]) else {
+        return Err(invalid("audio samples must be finite floats"));
+    };
+    if samples_in.len() > n && !simd::all_finite_f32(&samples_in[n..]) {
         return Err(invalid("audio samples must be finite floats"));
     }
-    preprocess_finite_samples(samples_in, max_samples, frames, bins, capacity, rms_floor)
+    let activity = simd::activity_measure_from_sum(&samples_in[..n], sum);
+    preprocess_checked(
+        WaveSource::F32(&samples_in[..n]),
+        activity,
+        frames,
+        bins,
+        capacity,
+        rms_floor,
+    )
 }
 
-fn preprocess_finite_samples(
-    samples_in: &[f32],
-    max_samples: usize,
+#[derive(Clone, Copy)]
+enum WaveSource<'a> {
+    F32(&'a [f32]),
+    /// Little-endian PCM16 mono slice (`bytes.len() == count * 2`), decoded
+    /// directly into L1D-hot stack windows inside worker bands with zero
+    /// intermediate `Vec<f32>` heap allocation.
+    Pcm16Le(&'a [u8], usize),
+}
+
+impl WaveSource<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        match *self {
+            Self::F32(s) => s.len(),
+            Self::Pcm16Le(_, n) => n,
+        }
+    }
+}
+
+fn preprocess_checked(
+    wave: WaveSource<'_>,
+    activity: AudioActivity,
     frames: usize,
     bins: usize,
     capacity: &AudioCapacity,
     rms_floor: f32,
 ) -> Result<AudioInputs> {
-    let n = samples_in.len().min(max_samples);
-    let activity = AudioActivity::measure(&samples_in[..n]);
     if activity.is_no_speech(rms_floor) {
         return Err(Error::NoSpeech(activity.no_speech(rms_floor)));
     }
+    let n = wave.len();
     let padded = n
         .checked_add(PAD_MULTIPLE - 1)
         .ok_or_else(|| invalid("audio sample count overflow"))?
         / PAD_MULTIPLE
         * PAD_MULTIPLE;
-    let wave = &samples_in[..n];
 
     let front = FrontEnd::shared();
     let actual = frame_count(padded);
@@ -295,15 +279,87 @@ fn preprocess_finite_samples(
             "audio produced {actual} mel frames, exceeding the declared {frames}"
         )));
     }
-    let mut features = vec![0.0f32; frames * bins];
-    let mut feature_mask = vec![0i32; frames];
-    let run_frames = |start_frame: usize, mask_band: &mut [i32], feat_band: &mut [f32]| {
+    let total_feats = frames * bins;
+    let mut features: Vec<f32> = Vec::with_capacity(total_feats);
+    let mut feature_mask: Vec<i32> = Vec::with_capacity(frames);
+    let avail = simd::audio_host_parallelism().clamp(1, 8);
+
+    let run_frames = |start_frame: usize,
+                      mask_band: &mut [MaybeUninit<i32>],
+                      feat_band: &mut [MaybeUninit<f32>]| {
+        const WIN4_LEN: usize = 3 * HOP + FRAME_LENGTH;
         let mut mag = [0.0f64; FREQ_BINS];
-        let mut re4 = [[0.0f64; 4]; FFT];
-        let mut im4 = [[0.0f64; 4]; FFT];
-        let mut mag4 = [[0.0f64; 4]; FREQ_BINS];
+        let mut re4 = simd::AlignedFftBuf::<FFT>::zeroed();
+        let mut im4 = simd::AlignedFftBuf::<FFT>::zeroed();
+        let mut mag4 = simd::AlignedFftBuf::<FREQ_BINS>::zeroed();
+        let mut pcm_win4 = [MaybeUninit::<f32>::uninit(); WIN4_LEN];
+        let mut pcm_win1 = [MaybeUninit::<f32>::uninit(); FRAME_LENGTH];
+
+        let run_single =
+            |frame: usize,
+             mask_slot: &mut MaybeUninit<i32>,
+             row: &mut [MaybeUninit<f32>],
+             mag: &mut [f64; FREQ_BINS],
+             pcm_win1: &mut [MaybeUninit<f32>; FRAME_LENGTH]| {
+                let valid = frame * HOP + FRAME_LENGTH / 2 < n;
+                mask_slot.write(i32::from(valid));
+                if !valid {
+                    // SAFETY: `row` has `bins` writable `MaybeUninit<f32>` elements.
+                    unsafe {
+                        ptr::write_bytes(row.as_mut_ptr(), 0, bins);
+                    }
+                    return;
+                }
+                match wave {
+                    WaveSource::F32(s) => front.magnitudes(s, frame, mag),
+                    WaveSource::Pcm16Le(bytes, len) => {
+                        // SAFETY: All `FRAME_LENGTH` slots of `pcm_win1` are zeroed first,
+                        // then the in-bounds sample sub-range is decoded into place.
+                        unsafe {
+                            ptr::write_bytes(pcm_win1.as_mut_ptr(), 0, FRAME_LENGTH);
+                        }
+                        let first = (frame * HOP) as isize - (FRAME_LENGTH / 2) as isize;
+                        let end = first + FRAME_LENGTH as isize;
+                        if first < len as isize && end > 0 {
+                            let src_lo = first.max(0) as usize;
+                            let src_hi = end.min(len as isize) as usize;
+                            let dst_lo = (src_lo as isize - first) as usize;
+                            let copy_len = src_hi - src_lo;
+                            simd::decode_pcm16_slice(
+                                &bytes[src_lo * 2..src_hi * 2],
+                                &mut pcm_win1[dst_lo..dst_lo + copy_len],
+                            );
+                        }
+                        // SAFETY: Every slot of `pcm_win1` was zero-initialized or decoded above.
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(
+                                pcm_win1.as_ptr().cast::<f32>(),
+                                FRAME_LENGTH,
+                            )
+                        };
+                        // Frame index `1` maps `first = 1 * HOP - FRAME_LENGTH / 2 = 0`.
+                        front.magnitudes(slice, 1, mag);
+                    }
+                }
+                front.apply_mel_bands_uninit(mag, row);
+            };
+
         let count = mask_band.len();
         let mut offset = 0usize;
+
+        // Frame 0 always has `first = -160 < 0`, so handle it singly first so
+        // frame 1..=4 immediately land on the 4-frame AVX2 fast path.
+        if start_frame == 0 && count > 0 {
+            run_single(
+                0,
+                &mut mask_band[0],
+                &mut feat_band[..bins],
+                &mut mag,
+                &mut pcm_win1,
+            );
+            offset = 1;
+        }
+
         while offset + 4 <= count {
             let f0 = start_frame + offset;
             let f3 = f0 + 3;
@@ -311,80 +367,126 @@ fn preprocess_finite_samples(
             let last_end =
                 (f3 * HOP) as isize - (FRAME_LENGTH / 2) as isize + FRAME_LENGTH as isize;
             let valid3 = f3 * HOP + FRAME_LENGTH / 2 < n;
-            if valid3 && first0 >= 0 && (last_end as usize) <= wave.len() {
-                mask_band[offset..offset + 4].fill(1);
-                front.magnitudes_x4(wave, f0, &mut re4, &mut im4, &mut mag4);
-                let out_slice = &mut feat_band[offset * bins..(offset + 4) * bins];
-                let (row0, rem) = out_slice.split_at_mut(bins);
-                let (row1, rem) = rem.split_at_mut(bins);
-                let (row2, row3) = rem.split_at_mut(bins);
-                for (b, &(g_start, first_bin, len)) in front.band_meta.iter().enumerate() {
-                    let gains = &front.band_gains[g_start as usize..(g_start + len) as usize];
-                    let mags = &mag4[first_bin as usize..(first_bin + len) as usize];
-                    let mut energy = [0.0f64; 4];
-                    for (m, &gv) in mags.iter().zip(gains) {
-                        for lane in 0..4 {
-                            energy[lane] += m[lane] * gv;
-                        }
-                    }
-                    row0[b] = (energy[0] + MEL_FLOOR).ln() as f32;
-                    row1[b] = (energy[1] + MEL_FLOOR).ln() as f32;
-                    row2[b] = (energy[2] + MEL_FLOOR).ln() as f32;
-                    row3[b] = (energy[3] + MEL_FLOOR).ln() as f32;
+            if valid3 && first0 >= 0 && (last_end as usize) <= n {
+                for m in &mut mask_band[offset..offset + 4] {
+                    m.write(1);
                 }
+                match wave {
+                    WaveSource::F32(s) => {
+                        front.magnitudes_x4(s, f0, &mut re4, &mut im4, &mut mag4);
+                    }
+                    WaveSource::Pcm16Le(bytes, _) => {
+                        let start0 = first0 as usize;
+                        simd::decode_pcm16_slice(
+                            &bytes[start0 * 2..(start0 + WIN4_LEN) * 2],
+                            &mut pcm_win4,
+                        );
+                        // SAFETY: `decode_pcm16_slice` initialized all `WIN4_LEN` slots.
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(pcm_win4.as_ptr().cast::<f32>(), WIN4_LEN)
+                        };
+                        // Frame `1` maps `start0 = 1 * HOP - FRAME_LENGTH / 2 = 0`.
+                        front.magnitudes_x4(slice, 1, &mut re4, &mut im4, &mut mag4);
+                    }
+                }
+                simd::apply_mel_bands_x4_uninit(
+                    &mag4,
+                    &front.band_gains,
+                    &front.band_meta,
+                    &mut feat_band[offset * bins..(offset + 4) * bins],
+                );
                 offset += 4;
                 continue;
             }
             for step in 0..4 {
                 let idx = offset + step;
-                let frame = start_frame + idx;
-                let valid = frame * HOP + FRAME_LENGTH / 2 < n;
-                mask_band[idx] = i32::from(valid);
-                if valid {
-                    front.magnitudes(wave, frame, &mut mag);
-                    front.apply_mel_bands(&mag, &mut feat_band[idx * bins..(idx + 1) * bins]);
-                }
+                run_single(
+                    start_frame + idx,
+                    &mut mask_band[idx],
+                    &mut feat_band[idx * bins..(idx + 1) * bins],
+                    &mut mag,
+                    &mut pcm_win1,
+                );
             }
             offset += 4;
         }
         while offset < count {
-            let frame = start_frame + offset;
-            let valid = frame * HOP + FRAME_LENGTH / 2 < n;
-            mask_band[offset] = i32::from(valid);
-            if valid {
-                front.magnitudes(wave, frame, &mut mag);
-                front.apply_mel_bands(&mag, &mut feat_band[offset * bins..(offset + 1) * bins]);
-            }
+            run_single(
+                start_frame + offset,
+                &mut mask_band[offset],
+                &mut feat_band[offset * bins..(offset + 1) * bins],
+                &mut mag,
+                &mut pcm_win1,
+            );
             offset += 1;
         }
     };
-    let threads = if actual < 64 {
+
+    let feat_uninit = &mut features.spare_capacity_mut()[..total_feats];
+    let mask_uninit = &mut feature_mask.spare_capacity_mut()[..frames];
+
+    let threads = if actual < 48 {
         1
     } else {
-        let avail = std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(1)
-            .clamp(1, 8);
-        (actual / 48).clamp(1, avail).min(actual)
+        (actual / 24).clamp(1, avail).min(actual)
     };
     if threads <= 1 {
         run_frames(
             0,
-            &mut feature_mask[..actual],
-            &mut features[..actual * bins],
+            &mut mask_uninit[..actual],
+            &mut feat_uninit[..actual * bins],
         );
     } else {
-        let per = actual.div_ceil(threads);
-        std::thread::scope(|scope| {
-            for (band_idx, (mask_band, feat_band)) in feature_mask[..actual]
-                .chunks_mut(per)
-                .zip(features[..actual * bins].chunks_mut(per * bins))
-                .enumerate()
-            {
-                let start_frame = band_idx * per;
-                scope.spawn(move || run_frames(start_frame, mask_band, feat_band));
+        // Align interior bands on `(1 + 4*k)` boundaries and oversubscribe into
+        // finer work-stealing bands (`~3*threads`) to eliminate straggler tail.
+        let interior = actual.saturating_sub(1);
+        let groups4 = interior / 4;
+        let target_bands = (threads * 3).min(groups4 / 4).max(threads);
+        let groups_per_band = groups4.div_ceil(target_bands).max(1);
+        let band_count = groups4.div_ceil(groups_per_band).max(1);
+        let mask_ptr = simd::SyncMutPtr::new(mask_uninit.as_mut_ptr());
+        let feat_ptr = simd::SyncMutPtr::new(feat_uninit.as_mut_ptr());
+        simd::run_audio_bands_parallel(band_count, threads, |band_idx| {
+            let start_frame = if band_idx == 0 {
+                0
+            } else {
+                1 + band_idx * groups_per_band * 4
+            };
+            let end_frame = if band_idx + 1 == band_count {
+                actual
+            } else {
+                (1 + (band_idx + 1) * groups_per_band * 4).min(actual)
+            };
+            if start_frame >= end_frame {
+                return;
             }
+            let len = end_frame - start_frame;
+            // SAFETY: `[start_frame..end_frame]` partitions `0..actual` into
+            // strictly disjoint ranges across `0..band_count`.
+            let (m_band, f_band) = unsafe {
+                (
+                    mask_ptr.slice_mut(start_frame, len),
+                    feat_ptr.slice_mut(start_frame * bins, len * bins),
+                )
+            };
+            run_frames(start_frame, m_band, f_band);
         });
+    }
+
+    if actual < frames {
+        // SAFETY: `mask_uninit[actual..frames]` is valid writable uninit memory.
+        unsafe {
+            ptr::write_bytes(mask_uninit.as_mut_ptr().add(actual), 0, frames - actual);
+        }
+        simd::zero_uninit_f32(&mut feat_uninit[actual * bins..total_feats], avail);
+    }
+
+    // SAFETY: Every element of `features[..total_feats]` and
+    // `feature_mask[..frames]` has been initialized above (either by
+    // `run_frames` over `0..actual` or by zero-filling `actual..frames`).
+    unsafe {
+        features.set_len(total_feats);
+        feature_mask.set_len(frames);
     }
 
     let from_mask = token_count(&feature_mask[..actual]);
@@ -517,18 +619,20 @@ pub fn preprocess_wav_with_floor(
             "audio has {count} samples, exceeding the {upload_limit}-sample upload limit"
         )));
     }
-    const INV_I16_SCALE: f32 = 1.0 / 32768.0;
     let take = count.min(max_samples);
-    let mut samples = Vec::with_capacity(take);
-    samples.extend(
-        data.as_chunks::<2>()
-            .0
-            .iter()
-            .take(take)
-            .map(|b| f32::from(i16::from_le_bytes(*b)) * INV_I16_SCALE),
-    );
-    // PCM16 samples multiplied by `1 / 32768` are finite by construction.
-    preprocess_finite_samples(&samples, max_samples, frames, bins, capacity, rms_floor)
+    let pcm_bytes = &data[..take * 2];
+    // PCM16 samples multiplied by `1 / 32768` are finite by construction;
+    // measure activity and stream FFT windows directly from `pcm_bytes` without
+    // allocating a temporary `Vec<f32>`.
+    let activity = simd::activity_measure_pcm16(pcm_bytes, take);
+    preprocess_checked(
+        WaveSource::Pcm16Le(pcm_bytes, take),
+        activity,
+        frames,
+        bins,
+        capacity,
+        rms_floor,
+    )
 }
 
 /// The number of mel frames a padded sample count produces: one per hop
@@ -686,6 +790,7 @@ impl FrontEnd {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     fn apply_mel_bands(&self, mag: &[f64; FREQ_BINS], feat_row: &mut [f32]) {
         for (out, &(g_start, first_bin, len)) in feat_row.iter_mut().zip(&self.band_meta) {
@@ -699,12 +804,50 @@ impl FrontEnd {
         }
     }
 
+    #[inline]
+    fn apply_mel_bands_uninit(&self, mag: &[f64; FREQ_BINS], feat_row: &mut [MaybeUninit<f32>]) {
+        for (out, &(g_start, first_bin, len)) in feat_row.iter_mut().zip(&self.band_meta) {
+            let gains = &self.band_gains[g_start as usize..(g_start + len) as usize];
+            let mags = &mag[first_bin as usize..(first_bin + len) as usize];
+            let mut energy = 0.0f64;
+            for (&mv, &gv) in mags.iter().zip(gains) {
+                energy += mv * gv;
+            }
+            out.write((energy + MEL_FLOOR).ln() as f32);
+        }
+    }
+
     /// Compute the 257 non-negative magnitudes for four consecutive interior
-    /// frames simultaneously using a 4-lane SoA radix-2 FFT (fused real-input
-    /// stages 1-2, 4-wide stages 3-8, and half-spectrum fused final stage 9).
+    /// frames simultaneously using a 4-lane SoA radix-2 FFT (dispatched to the
+    /// L1D-tiled AVX2 kernel when supported, or portable scalar fallback).
     /// Each lane executes the exact same IEEE-754 operations in the exact same
-    /// order as [`Self::magnitudes`] (0.0 ULP bit-exact).
+    /// order as [`Self::magnitudes`] (`0.0 ULP` bit-exact).
+    #[inline]
     fn magnitudes_x4(
+        &self,
+        wave: &[f32],
+        frame0: usize,
+        re: &mut simd::AlignedFftBuf<FFT>,
+        im: &mut simd::AlignedFftBuf<FFT>,
+        mag: &mut simd::AlignedFftBuf<FREQ_BINS>,
+    ) {
+        if simd::try_magnitudes_x4(
+            wave,
+            frame0,
+            &self.window,
+            &self.stage_wr,
+            &self.stage_wi,
+            re,
+            im,
+            mag,
+        ) {
+            return;
+        }
+        self.magnitudes_x4_scalar(wave, frame0, &mut re.0, &mut im.0, &mut mag.0);
+    }
+
+    /// Portable scalar fallback for 4-frame SoA radix-2 FFT (`0.0 ULP` bit-exact).
+    fn magnitudes_x4_scalar(
         &self,
         wave: &[f32],
         frame0: usize,
@@ -1409,14 +1552,14 @@ mod tests {
         };
 
         // Check `magnitudes_x4` across interior 4-frame groups.
-        let mut re4 = [[0.0f64; 4]; FFT];
-        let mut im4 = [[0.0f64; 4]; FFT];
-        let mut mag4 = [[0.0f64; 4]; FREQ_BINS];
+        let mut re4 = simd::AlignedFftBuf::<FFT>::zeroed();
+        let mut im4 = simd::AlignedFftBuf::<FFT>::zeroed();
+        let mut mag4 = simd::AlignedFftBuf::<FREQ_BINS>::zeroed();
         for frame0 in [1usize, 5, 17, 60] {
             front.magnitudes_x4(&wave, frame0, &mut re4, &mut im4, &mut mag4);
             for lane in 0..4 {
                 let (ref_mag, _) = ref_frame(frame0 + lane);
-                for (bin, (got_bins, &want_bin)) in mag4.iter().zip(&ref_mag).enumerate() {
+                for (bin, (got_bins, &want_bin)) in mag4.0.iter().zip(&ref_mag).enumerate() {
                     assert_eq!(
                         got_bins[lane].to_bits(),
                         want_bin.to_bits(),
@@ -1467,6 +1610,105 @@ mod tests {
             assert!((got_act.dc_offset - mean as f32).abs() <= 1e-6);
             assert!((got_act.ac_rms - (sum_sq / len as f64).sqrt() as f32).abs() <= 1e-6);
             assert!((got_act.ac_peak - peak as f32).abs() <= 1e-6);
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU release A/B benchmark for Gemma 4 audio preprocessing across 1s..30s"]
+    fn bench_audio_hot_paths() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn hash_audio(inp: &AudioInputs) -> u64 {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            let mix = |h: &mut u64, v: u64| {
+                *h ^= v;
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            };
+            mix(&mut h, u64::from(inp.num_frames));
+            mix(&mut h, u64::from(inp.num_tokens));
+            for &m in &inp.feature_mask {
+                mix(&mut h, m as u64);
+            }
+            for &f in &inp.features {
+                mix(&mut h, u64::from(f.to_bits()));
+            }
+            h
+        }
+
+        let cap30 = capacity(480_000);
+        let make_speech_i16 = |n: usize| -> Vec<i16> {
+            let mut state = 0x51a7_3c29u32;
+            (0..n)
+                .map(|i| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let noise = (((state >> 16) as i32) - 32_768) as f32 / 65_536.0;
+                    let t = i as f32 / 16_000.0;
+                    let env = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * 3.0 * t).cos();
+                    let s = (0.30 * env * (2.0 * std::f32::consts::PI * 220.0 * t).sin()
+                        + 0.15 * (2.0 * std::f32::consts::PI * 880.0 * t).sin()
+                        + 0.08 * noise)
+                        .clamp(-0.99, 0.99);
+                    (s * 32_767.0) as i16
+                })
+                .collect()
+        };
+        let make_speech_f32 = |n: usize| -> Vec<f32> {
+            make_speech_i16(n)
+                .into_iter()
+                .map(|s| f32::from(s) * (1.0 / 32_768.0))
+                .collect()
+        };
+
+        let wav1 = wav(&make_speech_i16(16_000), 16_000, 1);
+        let wav5 = wav(&make_speech_i16(80_000), 16_000, 1);
+        let wav15 = wav(&make_speech_i16(240_000), 16_000, 1);
+        let wav30 = wav(&make_speech_i16(480_000), 16_000, 1);
+        let pcm5 = make_speech_f32(80_000);
+        let pcm30 = make_speech_f32(480_000);
+        let wav30_dc = wav(&vec![1200i16; 480_000], 16_000, 1);
+
+        let mut total_chk = 0u64;
+        for (label, bytes, iters) in [
+            ("wav_1s ", &wav1, 120usize),
+            ("wav_5s ", &wav5, 80),
+            ("wav_15s", &wav15, 48),
+            ("wav_30s", &wav30, 32),
+        ] {
+            let warm = preprocess_wav(black_box(bytes), &cap30).unwrap();
+            let chk = hash_audio(&warm);
+            total_chk ^= chk.rotate_left(7);
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let out = preprocess_wav(black_box(bytes), &cap30).unwrap();
+                black_box(&out);
+            }
+            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            println!("AUDIO_BENCH {label}: {us:8.1} us | chk={chk:016x}");
+        }
+        for (label, pcm, iters) in [("pcm_5s ", &pcm5, 80usize), ("pcm_30s", &pcm30, 32)] {
+            let warm = preprocess_samples(black_box(pcm), 16_000, &cap30).unwrap();
+            let chk = hash_audio(&warm);
+            total_chk ^= chk.rotate_left(13);
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let out = preprocess_samples(black_box(pcm), 16_000, &cap30).unwrap();
+                black_box(&out);
+            }
+            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            println!("AUDIO_BENCH {label}: {us:8.1} us | chk={chk:016x}");
+        }
+        {
+            let err = preprocess_wav(black_box(&wav30_dc), &cap30).unwrap_err();
+            assert!(matches!(err, Error::NoSpeech(_)));
+            let iters = 160usize;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let r = preprocess_wav(black_box(&wav30_dc), &cap30);
+                let _ = black_box(r);
+            }
+            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            println!("AUDIO_BENCH wav_30s_dc_reject: {us:8.1} us | chk={total_chk:016x}");
         }
     }
 }

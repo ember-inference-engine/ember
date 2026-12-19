@@ -1,4 +1,15 @@
+//! Host staging buffers and the upload pipeline, moved out of `imp.rs` unchanged.
 use super::*;
+    enum PinnedBacking {
+        /// Allocation owned by `cuMemFreeHost`.
+        CudaHostAlloc(*mut std::ffi::c_void),
+        /// 2 MiB-aligned Linux anonymous `mmap` registered via
+        /// `cuMemHostRegister_v2` and released via `cuMemHostUnregister` +
+        /// `munmap`.
+        #[cfg(target_os = "linux")]
+        MmapRegistered { ptr: *mut u8, map_len: usize },
+    }
+
     /// A page-locked host staging buffer.
     ///
     /// `cuMemcpyHtoDAsync` from pageable memory is staged by the driver, so it does
@@ -9,28 +20,40 @@ use super::*;
     /// The buffer is owned and only meaningfully borrowed by [`UploadPipeline`],
     /// which is single-threaded: keep one pipeline on one thread.
     pub struct Pinned {
-        /// The allocation `cuMemFreeHost` owns. `ptr` may be an aligned
-        /// interior address.
-        base: *mut std::ffi::c_void,
+        /// Backing allocation released by `Drop`. `ptr` may be an aligned
+        /// interior address for `CudaHostAlloc`.
+        backing: PinnedBacking,
         ptr: *mut u8,
         len: usize,
         /// The device alias of `ptr`, when the allocation was created with
-        /// `CU_MEMHOSTALLOC_DEVICEMAP`. `None` for an ordinary pinned buffer.
+        /// `CU_MEMHOSTALLOC_DEVICEMAP` or registered with
+        /// `CU_MEMHOSTREGISTER_DEVICEMAP`. `None` for an ordinary pinned buffer.
         device: Option<u64>,
+        /// True when allocated with `CU_MEMHOSTALLOC_WRITECOMBINED`.
+        write_combined: bool,
     }
 
-    // SAFETY: `Pinned` uniquely owns a CUDA host allocation. Moving it to
-    // another thread only moves the two raw addresses and the length; the
-    // allocation is process-wide, is freed exactly once by `Drop` on whichever
-    // thread drops it, and no thread can reach the bytes except through this
-    // owner or an explicit `&Pinned` borrow. `UploadPipeline`'s single-thread
-    // rule is about ordering its streams, not about this pointer's validity.
+    // SAFETY: `Pinned` uniquely owns a CUDA host allocation (or a registered
+    // Linux anonymous mapping). Moving it to another thread only moves the
+    // raw pointers and lengths; the allocation is process-wide (`PORTABLE`), is
+    // freed exactly once by `Drop` on whichever thread drops it, and no thread
+    // can reach the bytes except through this owner or an explicit `&Pinned`
+    // borrow. `UploadPipeline`'s single-thread rule is about ordering its
+    // streams, not about this pointer's validity.
     unsafe impl Send for Pinned {}
 
     /// `O_DIRECT` requires the buffer address to be block-aligned. CUDA does
     /// not document `cuMemHostAlloc`'s alignment, so ask for page-aligned
     /// staging explicitly; the extra page is freed with the allocation.
     const PINNED_ALIGN: usize = 4096;
+
+    const CU_MEMHOSTALLOC_PORTABLE: u32 = 0x01;
+    const CU_MEMHOSTALLOC_DEVICEMAP: u32 = 0x02;
+    const CU_MEMHOSTALLOC_WRITECOMBINED: u32 = 0x04;
+    #[cfg(target_os = "linux")]
+    const CU_MEMHOSTREGISTER_PORTABLE: u32 = 0x01;
+    #[cfg(target_os = "linux")]
+    const CU_MEMHOSTREGISTER_DEVICEMAP: u32 = 0x02;
 
     impl Pinned {
         fn allocate(len: usize, flags: u32) -> anyhow::Result<Self> {
@@ -53,42 +76,197 @@ use super::*;
             // `base + request`, which is the allocated extent.
             let ptr = ((base as usize + PINNED_ALIGN - 1) & !(PINNED_ALIGN - 1)) as *mut u8;
             Ok(Pinned {
-                base,
+                backing: PinnedBacking::CudaHostAlloc(base),
                 ptr,
                 len,
                 device: None,
+                write_combined: (flags & CU_MEMHOSTALLOC_WRITECOMBINED) != 0,
             })
         }
 
-        pub fn new(len: usize) -> anyhow::Result<Self> {
-            const CU_MEMHOSTALLOC_PORTABLE: u32 = 1;
-            Self::allocate(len, CU_MEMHOSTALLOC_PORTABLE)
-        }
-
-        /// `cuMemHostAlloc` with `PORTABLE | DEVICEMAP`: the device can address
-        /// the buffer at [`Pinned::device_ptr`], as the SM mailbox copy needs.
-        pub fn new_mapped(len: usize) -> anyhow::Result<Self> {
-            const CU_MEMHOSTALLOC_PORTABLE: u32 = 1;
-            const CU_MEMHOSTALLOC_DEVICEMAP: u32 = 2;
-            let mut pinned =
-                Self::allocate(len, CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP)?;
+        fn allocate_mapped(len: usize, flags: u32) -> anyhow::Result<Self> {
+            let mut pinned = Self::allocate(len, flags)?;
+            let base = match pinned.backing {
+                PinnedBacking::CudaHostAlloc(base) => base,
+                #[cfg(target_os = "linux")]
+                PinnedBacking::MmapRegistered { ptr, .. } => ptr.cast(),
+            };
             let mut alias: sys::CUdeviceptr = 0;
-            // SAFETY: `pinned.base` is the non-null allocation just made with
+            // SAFETY: `base` is the non-null allocation just made with
             // `CU_MEMHOSTALLOC_DEVICEMAP`; `alias` is a live local the driver
             // writes one `CUdeviceptr` into. The query does not consume or
-            // move the allocation.
+            // move the allocation, and is mandatory for `WRITECOMBINED` buffers
+            // where the device alias may differ from the host VA.
             unsafe {
                 check(
                     "cuMemHostGetDevicePointer",
-                    sys::cuMemHostGetDevicePointer_v2(&mut alias, pinned.base, 0),
+                    sys::cuMemHostGetDevicePointer_v2(&mut alias, base, 0),
                 )?;
             }
             // The driver resolves the allocation from its base; carry the
             // alignment offset onto the device alias so `device_ptr` matches
             // `as_ptr`'s interior address.
-            pinned.device =
-                Some(alias as u64 + (pinned.ptr as usize - pinned.base as usize) as u64);
+            pinned.device = Some(alias as u64 + (pinned.ptr as usize - base as usize) as u64);
             Ok(pinned)
+        }
+
+        pub(crate) fn from_prepared_mapped(slab: PreparedHostSlab) -> anyhow::Result<Self> {
+            let len = slab.len();
+            #[cfg(target_os = "linux")]
+            {
+                let reg_ptr = slab.as_ptr() as *mut std::ffi::c_void;
+                let reg_len = slab.map_len();
+                let flags = CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP;
+                // SAFETY: `[reg_ptr, reg_ptr + reg_len)` is the live page-aligned
+                // anonymous mapping uniquely owned by `slab`; `flags` selects
+                // `PORTABLE | DEVICEMAP` per the CUDA driver ABI.
+                let registered = unsafe {
+                    check(
+                        "cuMemHostRegister",
+                        sys::cuMemHostRegister_v2(reg_ptr, reg_len, flags),
+                    )
+                };
+                if registered.is_err() {
+                    // Release the anonymous mapping before falling back to
+                    // `cuMemHostAlloc` so host RAM is never double-booked.
+                    drop(slab);
+                    return Self::allocate_mapped(
+                        len,
+                        CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP,
+                    );
+                }
+                let mut alias: sys::CUdeviceptr = 0;
+                // SAFETY: `reg_ptr` was just registered with
+                // `CU_MEMHOSTREGISTER_DEVICEMAP`; `alias` is a live local the
+                // driver writes one `CUdeviceptr` into.
+                let query = unsafe {
+                    check(
+                        "cuMemHostGetDevicePointer",
+                        sys::cuMemHostGetDevicePointer_v2(&mut alias, reg_ptr, 0),
+                    )
+                };
+                if let Err(err) = query {
+                    // SAFETY: `reg_ptr` was registered immediately above and has
+                    // not been unregistered yet; unregister before `slab` drops
+                    // and calls `munmap`.
+                    unsafe {
+                        let _ = sys::cuMemHostUnregister(reg_ptr);
+                    }
+                    drop(slab);
+                    return Err(err);
+                }
+                let (ptr, len, map_len) = slab.into_raw_parts();
+                Ok(Pinned {
+                    backing: PinnedBacking::MmapRegistered { ptr, map_len },
+                    ptr,
+                    len,
+                    device: Some(alias as u64),
+                    write_combined: false,
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                drop(slab);
+                Self::allocate_mapped(len, CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP)
+            }
+        }
+
+        pub(crate) fn from_prepared_portable(slab: PreparedHostSlab) -> anyhow::Result<Self> {
+            let len = slab.len();
+            #[cfg(target_os = "linux")]
+            {
+                let reg_ptr = slab.as_ptr() as *mut std::ffi::c_void;
+                let reg_len = slab.map_len();
+                // SAFETY: `[reg_ptr, reg_ptr + reg_len)` is the live page-aligned
+                // anonymous mapping uniquely owned by `slab`; `PORTABLE` registers
+                // it for async DMA across contexts without requesting a device
+                // alias (`DEVICEMAP`).
+                let registered = unsafe {
+                    check(
+                        "cuMemHostRegister",
+                        sys::cuMemHostRegister_v2(reg_ptr, reg_len, CU_MEMHOSTREGISTER_PORTABLE),
+                    )
+                };
+                if registered.is_err() {
+                    // Release the anonymous mapping before falling back to
+                    // `cuMemHostAlloc` so host RAM is never double-booked.
+                    drop(slab);
+                    return Self::allocate(len, CU_MEMHOSTALLOC_PORTABLE);
+                }
+                let (ptr, len, map_len) = slab.into_raw_parts();
+                Ok(Pinned {
+                    backing: PinnedBacking::MmapRegistered { ptr, map_len },
+                    ptr,
+                    len,
+                    device: None,
+                    write_combined: false,
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                drop(slab);
+                Self::allocate(len, CU_MEMHOSTALLOC_PORTABLE)
+            }
+        }
+
+        /// Page-locked host staging memory (`CU_MEMHOSTALLOC_PORTABLE`). On
+        /// Linux, allocations at or above [`LARGE_MAPPED_PIN_THRESHOLD`] (e.g.
+        /// 64 MiB [`UploadPipeline`] slots) use a 2 MiB-aligned anonymous
+        /// `mmap` + `MADV_HUGEPAGE` + best-effort `MADV_COLLAPSE` registered
+        /// via `cuMemHostRegister_v2(PORTABLE)` (with automatic
+        /// `cuMemHostAlloc` fallback) so large DMA slots pin 512x fewer OS and
+        /// IOMMU pages than 4 KiB `cuMemHostAlloc`.
+        pub fn new(len: usize) -> anyhow::Result<Self> {
+            #[cfg(target_os = "linux")]
+            if len >= LARGE_MAPPED_PIN_THRESHOLD {
+                if let Ok(slab) = PreparedHostSlab::allocate_thp(len) {
+                    return Self::from_prepared_portable(slab);
+                }
+            }
+            Self::allocate(len, CU_MEMHOSTALLOC_PORTABLE)
+        }
+
+        /// `cuMemHostAlloc` with `PORTABLE | WRITECOMBINED`: for host-write-only
+        /// staging buffers read by the GPU over PCIe. CPU reads from WC memory
+        /// are uncached and slow; callers must emit a store fence (`_mm_sfence`)
+        /// before signaling device visibility on x86_64.
+        pub fn new_writecombined(len: usize) -> anyhow::Result<Self> {
+            Self::allocate(len, CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_WRITECOMBINED)
+        }
+
+        /// Mapped pinned host memory (`PORTABLE | DEVICEMAP`): the device can
+        /// address the buffer at [`Pinned::device_ptr`]. On Linux, allocations
+        /// at or above [`LARGE_MAPPED_PIN_THRESHOLD`] use 2 MiB-aligned
+        /// anonymous `mmap` + `MADV_HUGEPAGE` + `cuMemHostRegister_v2` (with
+        /// automatic `cuMemHostAlloc` fallback) so multi-gigabyte host tiers
+        /// map 512x fewer pages than 4 KiB `cuMemHostAlloc`.
+        pub fn new_mapped(len: usize) -> anyhow::Result<Self> {
+            #[cfg(target_os = "linux")]
+            if len >= LARGE_MAPPED_PIN_THRESHOLD {
+                if let Ok(slab) = PreparedHostSlab::allocate_thp(len) {
+                    return Self::from_prepared_mapped(slab);
+                }
+            }
+            Self::allocate_mapped(len, CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP)
+        }
+
+        /// `cuMemHostAlloc` with `PORTABLE | DEVICEMAP | WRITECOMBINED`:
+        /// write-combined pinned memory mapped into the device address space.
+        /// Queries `cuMemHostGetDevicePointer_v2` at allocation so
+        /// [`Pinned::device_ptr`] holds the exact device alias even when it
+        /// differs from the host VA under UVA.
+        pub fn new_mapped_writecombined(len: usize) -> anyhow::Result<Self> {
+            Self::allocate_mapped(
+                len,
+                CU_MEMHOSTALLOC_PORTABLE
+                    | CU_MEMHOSTALLOC_DEVICEMAP
+                    | CU_MEMHOSTALLOC_WRITECOMBINED,
+            )
+        }
+
+        /// Whether this allocation was requested with `CU_MEMHOSTALLOC_WRITECOMBINED`.
+        pub fn is_writecombined(&self) -> bool {
+            self.write_combined
         }
 
         /// The device alias of this mapped staging buffer.
@@ -159,13 +337,29 @@ use super::*;
             if mapped {
                 MAPPED_PINNED_FREE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
-            // SAFETY: `base` is exactly the pointer `cuMemHostAlloc` returned
-            // for this value and `Drop` runs once, so it is freed once. The
-            // driver owns the allocation until this call; no slice or device
-            // copy created from it may outlive `self` (the type is `Send` but
-            // not `Copy`, and every borrow is tied to `&self`).
-            unsafe {
-                let _ = sys::cuMemFreeHost(self.base);
+            match self.backing {
+                PinnedBacking::CudaHostAlloc(base) => {
+                    // SAFETY: `base` is exactly the pointer `cuMemHostAlloc` returned
+                    // for this value and `Drop` runs once, so it is freed once. The
+                    // driver owns the allocation until this call; no slice or device
+                    // copy created from it may outlive `self` (the type is `Send` but
+                    // not `Copy`, and every borrow is tied to `&self`).
+                    unsafe {
+                        let _ = sys::cuMemFreeHost(base);
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                PinnedBacking::MmapRegistered { ptr, map_len } => {
+                    // SAFETY: `[ptr, ptr + map_len)` was registered with
+                    // `cuMemHostRegister_v2` in `from_prepared_mapped` or
+                    // `from_prepared_portable` and uniquely owned by `self`;
+                    // `Drop` unregisters it before unmapping the anonymous
+                    // Linux VMA once.
+                    unsafe {
+                        let _ = sys::cuMemHostUnregister(ptr.cast());
+                        let _ = libc::munmap(ptr.cast(), map_len);
+                    }
+                }
             }
             if mapped {
                 MAPPED_PINNED_FREE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -226,6 +420,10 @@ use super::*;
         stream: u64,
         buf: Pinned,
         event: u64,
+        /// True when an async H2D copy was queued on `stream` while `Cuda` had
+        /// a `LaunchGate`, meaning `copy_order.pending` may still list `stream`
+        /// until `finish()` calls `cuda.retire_copy_stream(stream)`.
+        used_with_gate: bool,
     }
 
     /// N-slot upload: read the next payload piece while up to N-1 copies run.
@@ -244,12 +442,37 @@ use super::*;
         pub fn new(cuda: &Cuda, chunk: usize) -> anyhow::Result<Self> {
             validate_upload_chunk(chunk)?;
             let n = upload_slot_count();
-            let mut slots = Vec::with_capacity(n);
+            let mut slots: Vec<Slot> = Vec::with_capacity(n);
             for _ in 0..n {
+                let stream = cuda.stream_create()?;
+                let buf = match Pinned::new(chunk) {
+                    Ok(buf) => buf,
+                    Err(err) => {
+                        let _ = cuda.stream_destroy(stream);
+                        for slot in slots.drain(..) {
+                            let _ = cuda.event_destroy(slot.event);
+                            let _ = cuda.stream_destroy(slot.stream);
+                        }
+                        return Err(err);
+                    }
+                };
+                let event = match cuda.event_create_disable_timing() {
+                    Ok(event) => event,
+                    Err(err) => {
+                        drop(buf);
+                        let _ = cuda.stream_destroy(stream);
+                        for slot in slots.drain(..) {
+                            let _ = cuda.event_destroy(slot.event);
+                            let _ = cuda.stream_destroy(slot.stream);
+                        }
+                        return Err(err);
+                    }
+                };
                 slots.push(Slot {
-                    stream: cuda.stream_create()?,
-                    buf: Pinned::new(chunk)?,
-                    event: cuda.event_create_disable_timing()?,
+                    stream,
+                    buf,
+                    event,
+                    used_with_gate: false,
                 });
             }
             Ok(UploadPipeline {
@@ -282,6 +505,9 @@ use super::*;
                 }
                 let n = (len - done).min(self.chunk);
                 let stream = self.slots[slot].stream;
+                if cuda.launch_gate.is_some() {
+                    self.slots[slot].used_with_gate = true;
+                }
                 {
                     let piece = &mut self.slots[slot].buf.as_mut_slice()[..n];
                     pkg.read_payload_direct_into(payload + done as u64, piece)?;
@@ -353,8 +579,35 @@ use super::*;
                 );
             }
             let stream = self.slots[slot].stream;
+            if cuda.launch_gate.is_some() {
+                self.slots[slot].used_with_gate = true;
+            }
             let src = &self.slots[slot].buf.as_mut_slice()[src_offset..end];
             cuda.copy_htod_async(stream, dst, src)
+        }
+
+        /// Queue a slice of `(destination, source_offset, len)` H2D copies from
+        /// an already-staged slot in call order, coalescing eligible disjoint
+        /// runs through [`Cuda::copy_htod_batch_async`] (`cuMemcpyBatchAsync_v2`)
+        /// with automatic scalar fallback.
+        pub fn copy_staged_batch(
+            &mut self,
+            cuda: &Cuda,
+            slot: usize,
+            copies: &[(u64, usize, usize)],
+        ) -> anyhow::Result<()> {
+            if slot >= self.slots.len() {
+                anyhow::bail!("staging slot {slot} out of range");
+            }
+            if copies.is_empty() {
+                return Ok(());
+            }
+            let stream = self.slots[slot].stream;
+            if cuda.launch_gate.is_some() {
+                self.slots[slot].used_with_gate = true;
+            }
+            let src = self.slots[slot].buf.as_slice();
+            cuda.copy_htod_batch_async(stream, src, copies)
         }
 
         /// Record the slot's event and mark it pending.
@@ -374,7 +627,83 @@ use super::*;
                     cuda.event_sync(self.slots[slot].event)?;
                     self.pending[slot] = false;
                 }
+                if self.slots[slot].used_with_gate {
+                    cuda.retire_copy_stream(self.slots[slot].stream)?;
+                    self.slots[slot].used_with_gate = false;
+                }
             }
             Ok(())
+        }
+    }
+
+    impl Drop for UploadPipeline {
+        fn drop(&mut self) {
+            for (slot, pending) in self.slots.drain(..).zip(self.pending.drain(..)) {
+                if pending {
+                    // SAFETY: `slot.event` was created by `cuEventCreate` in
+                    // `UploadPipeline::new`, is uniquely owned by this slot,
+                    // and has not been destroyed yet. Wait for the recorded
+                    // H2D copy before freeing `slot.buf` or destroying the
+                    // handles.
+                    let synced = unsafe {
+                        check(
+                            "cuEventSynchronize",
+                            sys::cuEventSynchronize(slot.event as sys::CUevent),
+                        )
+                    };
+                    if synced.is_err() {
+                        // Never free a pinned staging buffer whose in-flight
+                        // DMA could not be proven complete (#563).
+                        std::mem::forget(slot.buf);
+                        continue;
+                    }
+                }
+                // SAFETY: `slot.event` was created by `cuEventCreate` in
+                // `UploadPipeline::new`, any recorded copy has completed, and
+                // `Drop` drains `self.slots` once.
+                let _ = unsafe { sys::cuEventDestroy_v2(slot.event as sys::CUevent) };
+                // Only destroy `slot.stream` when it is not still registered in
+                // `Cuda::copy_order.pending` (normal callers run `finish(cuda)`
+                // which retires every gated stream; non-gated streams are never
+                // registered).
+                if !slot.used_with_gate {
+                    // SAFETY: `slot.stream` was created by `cuStreamCreate` in
+                    // `UploadPipeline::new`, its pending copy has completed,
+                    // `copy_order` holds no reference to it, and `Drop` drains
+                    // `self.slots` once.
+                    let _ = unsafe { sys::cuStreamDestroy_v2(slot.stream as sys::CUstream) };
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod wc_flag_tests {
+        use super::{
+            CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE, CU_MEMHOSTALLOC_WRITECOMBINED,
+        };
+
+        #[test]
+        fn host_alloc_flag_bits_match_cuda_driver_abi() {
+            assert_eq!(CU_MEMHOSTALLOC_PORTABLE, 0x01);
+            assert_eq!(CU_MEMHOSTALLOC_DEVICEMAP, 0x02);
+            assert_eq!(CU_MEMHOSTALLOC_WRITECOMBINED, 0x04);
+            assert_eq!(
+                CU_MEMHOSTALLOC_PORTABLE
+                    | CU_MEMHOSTALLOC_DEVICEMAP
+                    | CU_MEMHOSTALLOC_WRITECOMBINED,
+                0x07
+            );
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(
+                    super::CU_MEMHOSTREGISTER_PORTABLE,
+                    super::sys::CU_MEMHOSTREGISTER_PORTABLE
+                );
+                assert_eq!(
+                    super::CU_MEMHOSTREGISTER_DEVICEMAP,
+                    super::sys::CU_MEMHOSTREGISTER_DEVICEMAP
+                );
+            }
         }
     }

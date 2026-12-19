@@ -16,7 +16,12 @@ impl Serving {
     }
 
     /// Rebuild the PX1 key a record advertised, using the current boot's
-    /// package facts and the record's own tokens/render/image identity.
+    /// unsalted base namespace and package facts plus the record's own
+    /// tokens/render/image identity.
+    ///
+    /// Request-salted entries (`cache_salt`) are skipped during
+    /// [`Self::park_warm_restart`] and rejected by `domain_digest` comparison
+    /// here so per-tenant salted KV never crosses the warm-restart disk store.
     pub(crate) fn parked_key(
         &self,
         record: &crate::warm_restart::SessionRecord,
@@ -191,8 +196,9 @@ impl Serving {
                 // replacement releases the previous owner, and the new entry
                 // must name the alias before the clear decides what is still
                 // owned. Clearing first can zero the row this restore wrote.
-                let alias = self.snapshot_alias(slot);
-                claim_prefix_snapshot(&mut self.cached, slot, alias);
+                if let Some(alias) = self.snapshot_alias(slot) {
+                    claim_prefix_snapshot(&mut self.cached, slot, Some(alias));
+                }
             }
             self.park_policy_victims(&mut victims);
             self.clear_released_entries_caused(victims, "capacity");
@@ -468,21 +474,7 @@ impl Serving {
                 {
                     return None;
                 }
-                if entry.in_use
-                    || entry.poisoned
-                    || entry.shared_readers > 0
-                    || entry.row_reuse_inflight
-                {
-                    return None;
-                }
-                // The park is only worth its bytes for a checkpoint this boot
-                // could restore, and a speculation-capable boot restores only a
-                // row the speculative arm staged (`prefix_eligible`). A
-                // dense-staged entry would come back as a checkpoint the same
-                // boot must refuse, so it is left out rather than parked and
-                // then discarded (`admit_parked` stamps the arm this boot
-                // parks).
-                if entry.arm != expected_arm {
+                if !entry_parkable_for_warm_restart(entry, expected_arm) {
                     return None;
                 }
                 let page_ids = if entry.pages.is_empty() {
@@ -615,5 +607,97 @@ impl Serving {
                 config.dir.display()
             ),
         }
+    }
+}
+
+/// Whether `entry` is eligible for SIGINT warm-restart disk parking.
+///
+/// Excludes active/pinned/poisoned entries, entries staged on a different
+/// execution arm (`docs/442 §4.3`), and request-salted (`cache_salt`) entries
+/// so tenant-isolated KV never persists to the unsalted warm-restart store.
+pub(super) fn entry_parkable_for_warm_restart(
+    entry: &CachedPrefix,
+    expected_arm: StateArm,
+) -> bool {
+    !entry.in_use
+        && !entry.poisoned
+        && entry.shared_readers == 0
+        && !entry.row_reuse_inflight
+        && entry.key.cache_salt().is_none()
+        && entry.arm == expected_arm
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prefix_cache::{CacheSalt, RenderIdentity};
+    use crate::serve::tests::{replay_serving, test_boot};
+
+    #[test]
+    fn warm_restart_skips_salted_entries_on_park_and_rejects_salted_domain_on_restore() {
+        let mut serving = replay_serving(false, &[], false);
+        let boot = test_boot(0x5A, 16);
+        serving.prefix_boot = Some(boot.clone());
+        let render = RenderIdentity {
+            style: 0,
+            thinking: false,
+        };
+        let tokens: Vec<u32> = (0..32).collect();
+        let salt = CacheSalt::from_raw("tenant-secret").expect("salt");
+
+        let make = |key: PackageIdentity| CachedPrefix {
+            key,
+            slot: 1,
+            page_base: 0,
+            pages: vec![0, 1],
+            lease: None,
+            stored_pages: 2,
+            page_count: 2,
+            snapshot_pages: 0..0,
+            in_use: false,
+            shared_readers: 0,
+            row_reuse_inflight: false,
+            poisoned: false,
+            host_origin: None,
+            seq: 1,
+            last_used: 1,
+            last_active_ms: 0,
+            arm: StateArm::Speculative,
+            chain: None,
+            link: None,
+            writer: Some((0, 1)),
+        };
+
+        let unsalted = make(boot.key_with_salt(tokens.clone(), render, None));
+        let salted = make(boot.key_with_salt(tokens.clone(), render, Some(salt)));
+
+        assert!(entry_parkable_for_warm_restart(
+            &unsalted,
+            StateArm::Speculative
+        ));
+        assert!(
+            !entry_parkable_for_warm_restart(&salted, StateArm::Speculative),
+            "salted entries must be skipped during warm-restart parking"
+        );
+
+        let record = crate::warm_restart::SessionRecord {
+            tokens,
+            page_tokens: 16,
+            render_style: 0,
+            thinking: false,
+            images: Vec::new(),
+            page_count: 2,
+            last_used: 1,
+            domain_digest: salted.key.domain_digest(),
+            plane_widths: vec![64],
+            planes: vec![vec![0u8; 128]],
+            row: vec![0u8; 32],
+        };
+        let rebuilt = serving.parked_key(&record).expect("unsalted parked key");
+        assert_ne!(
+            rebuilt.domain_digest(),
+            record.domain_digest,
+            "admit_parked fails closed on salted domain_digest"
+        );
     }
 }

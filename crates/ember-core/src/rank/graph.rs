@@ -16,7 +16,7 @@
 //!    returned byte-identical to the signed bytes: every allocation is mapped
 //!    at its recorded VA in the one process and peer memory is read at the
 //!    owner's VA, so no argument word needs resolving. See
-//!     and.
+//!    `docs/375-own-rank-graphs.md` and `docs/own-defaults-2026-11-12.md`.
 //!
 //! Structural validation is the contract:
 //!
@@ -44,7 +44,9 @@ use std::collections::{HashMap, HashSet};
 
 use thiserror::Error;
 
-use crate::graph::{Edge, Graph, Record};
+use crate::graph::{
+    Bind, CompactGraph, CompactGraphVisitor, CompactRecord, Edge, Graph, Memset, Record,
+};
 use crate::manifest::{Device, Directory, GraphRow};
 use crate::mtp::SpecGraph;
 use crate::payload2::{RankGraphBinding, RankSpeculationBinding};
@@ -268,6 +270,36 @@ pub struct LoweredGraph {
     /// `(nodes, edges, binds, meta)` as decoded from the blob.
     pub record_counts: (usize, usize, usize, usize),
     /// The read-only whole-argument audit.
+    pub own_audit: OwnArgumentAudit,
+}
+
+/// A single-pass parsed, validated, and audited rank graph backed by a flat
+/// [`CompactGraph`] arena (zero per-node or per-argument heap allocations).
+#[derive(Debug, Clone)]
+pub struct LoweredCompactGraph {
+    pub rank: RankId,
+    pub name: String,
+    pub graph: CompactGraph,
+    /// `(nodes, edges, binds, meta)` as decoded from the blob.
+    pub record_counts: (usize, usize, usize, usize),
+    /// The read-only whole-argument audit.
+    pub own_audit: OwnArgumentAudit,
+}
+
+/// Selected kernel nodes and full structural/argument-audit results from a
+/// single-pass streaming inspection of a signed rank graph blob.
+///
+/// Matches [`LowerPlan::lower_with_workers`] on every structural check (record
+/// census, catalog bounds, bind/memset extents, speculative ladder) and on
+/// [`OwnArgumentAudit`], while materializing [`Node`] payloads only for catalog
+/// indices marked `true` in `selected_catalog`.
+#[derive(Debug, Clone)]
+pub struct SelectedRankGraph {
+    pub rank: RankId,
+    pub name: String,
+    /// `(node_index, node)` pairs in exact `Graph::nodes()` stream order.
+    pub selected_nodes: Vec<(usize, crate::Node)>,
+    /// The read-only whole-argument audit over every node in the graph.
     pub own_audit: OwnArgumentAudit,
 }
 
@@ -521,6 +553,51 @@ fn reconcile_record_types(graph: &mut Graph, non_edge: u64, edge: u64) -> bool {
     false
 }
 
+/// Compact-arena counterpart to [`reconcile_record_types`], preserving exact
+/// single-candidate-then-all conversion rules and stream-order `edges()`.
+fn reconcile_compact_record_types(graph: &mut CompactGraph, non_edge: u64, edge: u64) -> bool {
+    let (n, e, b, m) = graph.counts();
+    let cur_non_edge = (n + b + m) as u64;
+    let cur_edge = e as u64;
+    if cur_non_edge == non_edge && cur_edge == edge {
+        return true;
+    }
+    if graph.live_meta_count() == 0 {
+        return false;
+    }
+    let candidates: Vec<(usize, Edge)> = graph
+        .records
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &record)| match record {
+            CompactRecord::Meta(meta_idx) => {
+                ambiguous_edge(graph.meta_bytes(meta_idx)).map(|parsed| (index, parsed))
+            }
+            _ => None,
+        })
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+    // Single-conversion match: moving one Meta to Edge shifts counts by (-1, +1).
+    if cur_non_edge.checked_sub(1) == Some(non_edge) && cur_edge.checked_add(1) == Some(edge) {
+        let (index, parsed_edge) = candidates.into_iter().next().expect("non-empty candidates");
+        graph.reclassify_meta_as_edge(index, parsed_edge);
+        graph.rebuild_edge_order();
+        return true;
+    }
+    // All-candidates conversion: moving K Metas shifts counts by (-K, +K).
+    let k = candidates.len() as u64;
+    if cur_non_edge.checked_sub(k) == Some(non_edge) && cur_edge.checked_add(k) == Some(edge) {
+        for (index, parsed_edge) in candidates {
+            graph.reclassify_meta_as_edge(index, parsed_edge);
+        }
+        graph.rebuild_edge_order();
+        return true;
+    }
+    false
+}
+
 /// Precomputed per-rank validation and VA-audit tables reused across a batch of
 /// [`RankGraph`]s.
 ///
@@ -594,6 +671,119 @@ impl<'a> LowerPlan<'a> {
         })
     }
 
+    /// Single-pass fused parse, structural validation, and whole-argument audit
+    /// into a flat-arena [`CompactGraph`], eliminating per-argument heap
+    /// allocations and six redundant full-graph record walks while preserving
+    /// exact error precedence and bit-identical [`OwnArgumentAudit`] (within
+    /// [`CompactGraph`]'s `u32::MAX` slab-count and 4 GiB arg/slot bounds).
+    pub fn lower_compact(&self, graph: &RankGraph) -> Result<LoweredCompactGraph, RankGraphError> {
+        if graph.rank != self.rank {
+            return Err(RankGraphError::RankMismatch {
+                rank: self.rank,
+                graph: graph.name.clone(),
+                graph_rank: graph.rank,
+                context_rank: self.rank,
+            });
+        }
+        struct FusedLowerVisitor<'g, 'p> {
+            graph: &'g RankGraph,
+            directory: &'p Directory,
+            device_extents: &'p HashMap<&'p str, u64>,
+            mapped_intervals: &'p VaIntervals,
+            reservation_intervals: &'p VaIntervals,
+            first_catalog_err: Option<RankGraphError>,
+            first_bind_err: Option<RankGraphError>,
+            audit: OwnArgumentAudit,
+        }
+        impl CompactGraphVisitor for FusedLowerVisitor<'_, '_> {
+            #[inline]
+            fn on_node(&mut self, node_index: usize, catalog: u64) {
+                if self.first_catalog_err.is_none() {
+                    if let Err(err) =
+                        validate_node_catalog(self.graph, node_index, catalog, self.directory)
+                    {
+                        self.first_catalog_err = Some(err);
+                    }
+                }
+            }
+
+            #[inline]
+            fn on_node_arg_u64(&mut self, node_index: usize, arg_index: usize, value: u64) {
+                audit_u64_arg(
+                    value,
+                    node_index,
+                    arg_index,
+                    self.mapped_intervals,
+                    self.reservation_intervals,
+                    &mut self.audit,
+                );
+            }
+
+            fn on_bind(&mut self, record_index: usize, bind: &Bind) {
+                if self.first_bind_err.is_none() {
+                    if let Err(err) =
+                        validate_bind_fields(self.graph, self.device_extents, record_index, bind)
+                    {
+                        self.first_bind_err = Some(err);
+                    }
+                }
+            }
+
+            fn on_memset(&mut self, record_index: usize, memset: &Memset) {
+                if self.first_bind_err.is_none() {
+                    if let Err(err) = validate_memset_fields(
+                        self.graph,
+                        self.device_extents,
+                        record_index,
+                        memset,
+                    ) {
+                        self.first_bind_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        let mut visitor = FusedLowerVisitor {
+            graph,
+            directory: self.directory,
+            device_extents: &self.device_extents,
+            mapped_intervals: &self.mapped_intervals,
+            reservation_intervals: &self.reservation_intervals,
+            first_catalog_err: None,
+            first_bind_err: None,
+            audit: OwnArgumentAudit::default(),
+        };
+        let mut parsed =
+            CompactGraph::parse_with_visitor(&graph.bytes, &mut visitor).map_err(|error| {
+                RankGraphError::GraphParse {
+                    rank: graph.rank,
+                    graph: graph.name.clone(),
+                    detail: error.to_string(),
+                }
+            })?;
+        reconcile_compact_record_types(
+            &mut parsed,
+            graph.row.non_edge_records,
+            graph.row.edge_records,
+        );
+        let counts = parsed.counts();
+        validate_record_counts_raw(graph, counts.0 + counts.2 + counts.3, counts.1)?;
+        if let Some(err) = visitor.first_catalog_err {
+            return Err(err);
+        }
+        if let Some(err) = visitor.first_bind_err {
+            return Err(err);
+        }
+        validate_speculative_graph(graph)?;
+        Ok(LoweredCompactGraph {
+            rank: graph.rank,
+            name: graph.name.clone(),
+            record_counts: counts,
+            graph: parsed,
+            own_audit: visitor.audit,
+        })
+    }
+
     /// Lower a batch of graphs in parallel across available cores while
     /// preserving exact input order and per-graph error isolation.
     pub fn lower_batch(&self, graphs: &[RankGraph]) -> Vec<Result<LoweredGraph, RankGraphError>> {
@@ -651,6 +841,270 @@ impl<'a> LowerPlan<'a> {
                                 rank: g.rank,
                                 graph: g.name.clone(),
                                 detail: "graph lower worker panicked".into(),
+                            })
+                        })
+                        .collect()
+                });
+                buckets[worker_idx] = Some(chunk_res);
+            }
+            buckets.into_iter().flatten().flatten().collect()
+        })
+    }
+
+    /// Stream-validate one rank graph, compute its exact [`OwnArgumentAudit`],
+    /// and materialize only kernel nodes whose catalog index is marked `true`
+    /// in `selected_catalog`.
+    pub fn extract_selected_nodes(
+        &self,
+        graph: &RankGraph,
+        selected_catalog: &[bool],
+    ) -> Result<SelectedRankGraph, RankGraphError> {
+        if graph.rank != self.rank {
+            return Err(RankGraphError::RankMismatch {
+                rank: self.rank,
+                graph: graph.name.clone(),
+                graph_rank: graph.rank,
+                context_rank: self.rank,
+            });
+        }
+        let blob = &graph.bytes;
+        let mut nodes = 0usize;
+        let mut edges = 0usize;
+        let mut binds = 0usize;
+        let mut metas = 0usize;
+        let mut has_meta_record = false;
+        let mut record_index = 0usize;
+        let mut first_catalog_err: Option<RankGraphError> = None;
+        let mut first_bind_err: Option<RankGraphError> = None;
+        let mut audit = OwnArgumentAudit::default();
+        let mut selected_nodes: Vec<(usize, crate::Node)> = Vec::new();
+
+        let parse_err = |e: crate::Error| RankGraphError::GraphParse {
+            rank: graph.rank,
+            graph: graph.name.clone(),
+            detail: e.to_string(),
+        };
+
+        let mut off = 0usize;
+        while off + 4 <= blob.len() {
+            let n = u32::from_le_bytes(blob[off..off + 4].try_into().unwrap()) as usize;
+            if n == 0 || off + 4 + n > blob.len() {
+                return Err(parse_err(crate::Error::Graph(format!(
+                    "bad record length {n} at byte {off} (remaining {})",
+                    blob.len() - off
+                ))));
+            }
+            let end = off + 4 + n;
+            let body = &blob[off + 4..end];
+            let mut handled = false;
+
+            // Fast path 1: canonical Edge `{ 1: from, 2: to, 3: 8-byte tag }`.
+            if body.first() == Some(&0x08) {
+                let mut p = 1usize;
+                if crate::pb::read_varint(body, &mut p).is_ok() && body.get(p) == Some(&0x10) {
+                    p += 1;
+                    if crate::pb::read_varint(body, &mut p).is_ok()
+                        && body.len() == p + 10
+                        && body[p] == 0x1a
+                        && body[p + 1] == 0x08
+                    {
+                        edges += 1;
+                        record_index += 1;
+                        handled = true;
+                    }
+                }
+            }
+
+            // Fast path 2: canonical non-selected Node wrapper `{ 1: NodeMsg }`.
+            if !handled && body.first() == Some(&0x0a) {
+                let mut p = 1usize;
+                if let Ok(node_len) = crate::pb::read_varint(body, &mut p) {
+                    if usize::try_from(node_len)
+                        .ok()
+                        .is_some_and(|len| p + len == body.len())
+                        && scan_unselected_rank_node(
+                            &body[p..],
+                            graph,
+                            nodes,
+                            self.directory,
+                            selected_catalog,
+                            &self.mapped_intervals,
+                            &self.reservation_intervals,
+                            &mut first_catalog_err,
+                            &mut audit,
+                        )
+                        .map_err(&parse_err)?
+                    {
+                        nodes += 1;
+                        record_index += 1;
+                        handled = true;
+                    }
+                }
+            }
+
+            if !handled {
+                let rec_graph = Graph::parse(&blob[off..end]).map_err(&parse_err)?;
+                for rec in rec_graph.records {
+                    match rec {
+                        Record::Node(node) => {
+                            if first_catalog_err.is_none() {
+                                if let Err(err) = validate_node_catalog(
+                                    graph,
+                                    nodes,
+                                    node.catalog,
+                                    self.directory,
+                                ) {
+                                    first_catalog_err = Some(err);
+                                }
+                            }
+                            audit_parsed_node(
+                                &node,
+                                nodes,
+                                &self.mapped_intervals,
+                                &self.reservation_intervals,
+                                &mut audit,
+                            );
+                            if usize::try_from(node.catalog)
+                                .ok()
+                                .and_then(|idx| selected_catalog.get(idx).copied())
+                                .unwrap_or(false)
+                            {
+                                selected_nodes.push((nodes, node));
+                            }
+                            nodes += 1;
+                        }
+                        Record::Edge(_) => edges += 1,
+                        Record::Bind(_) => {
+                            if first_bind_err.is_none() {
+                                if let Err(err) = validate_bind_or_memset_record(
+                                    graph,
+                                    &self.device_extents,
+                                    record_index,
+                                    &rec,
+                                ) {
+                                    first_bind_err = Some(err);
+                                }
+                            }
+                            binds += 1;
+                        }
+                        Record::Memset(_) => {
+                            if first_bind_err.is_none() {
+                                if let Err(err) = validate_bind_or_memset_record(
+                                    graph,
+                                    &self.device_extents,
+                                    record_index,
+                                    &rec,
+                                ) {
+                                    first_bind_err = Some(err);
+                                }
+                            }
+                            metas += 1;
+                        }
+                        Record::EventWait(_) => metas += 1,
+                        Record::Meta(_) => {
+                            has_meta_record = true;
+                            metas += 1;
+                        }
+                    }
+                    record_index += 1;
+                }
+            }
+            off = end;
+        }
+        if off != blob.len() {
+            return Err(parse_err(crate::Error::Graph(format!(
+                "{} trailing bytes after last record",
+                blob.len() - off
+            ))));
+        }
+
+        let non_edge = nodes + binds + metas;
+        if (graph.row.non_edge_records != non_edge as u64 || graph.row.edge_records != edges as u64)
+            && has_meta_record
+        {
+            // Fall back to full lowering so ambiguous default-endpoint `Meta`
+            // records undergo `reconcile_record_types` identically.
+            let lowered = self.lower_with_workers(graph, 1)?;
+            let fallback_selected = lowered
+                .graph
+                .nodes()
+                .enumerate()
+                .filter(|(_, node)| {
+                    usize::try_from(node.catalog)
+                        .ok()
+                        .and_then(|idx| selected_catalog.get(idx).copied())
+                        .unwrap_or(false)
+                })
+                .map(|(idx, node)| (idx, node.clone()))
+                .collect();
+            return Ok(SelectedRankGraph {
+                rank: lowered.rank,
+                name: lowered.name,
+                selected_nodes: fallback_selected,
+                own_audit: lowered.own_audit,
+            });
+        }
+        validate_record_counts_raw(graph, non_edge, edges)?;
+        if let Some(err) = first_catalog_err {
+            return Err(err);
+        }
+        if let Some(err) = first_bind_err {
+            return Err(err);
+        }
+        validate_speculative_graph(graph)?;
+        Ok(SelectedRankGraph {
+            rank: graph.rank,
+            name: graph.name.clone(),
+            selected_nodes,
+            own_audit: audit,
+        })
+    }
+
+    /// Parallel batch version of [`Self::extract_selected_nodes`], preserving
+    /// exact input order and per-graph error isolation.
+    pub fn extract_selected_nodes_batch(
+        &self,
+        graphs: &[RankGraph],
+        selected_catalog: &[bool],
+        max_workers: usize,
+    ) -> Vec<Result<SelectedRankGraph, RankGraphError>> {
+        if graphs.is_empty() {
+            return Vec::new();
+        }
+        let workers = max_workers.max(1).min(graphs.len());
+        if workers <= 1 {
+            return graphs
+                .iter()
+                .map(|g| self.extract_selected_nodes(g, selected_catalog))
+                .collect();
+        }
+        let chunk = graphs.len().div_ceil(workers);
+        let chunk_count = graphs.len().div_ceil(chunk);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(chunk_count);
+            let mut buckets: Vec<Option<Vec<Result<SelectedRankGraph, RankGraphError>>>> =
+                (0..chunk_count).map(|_| None).collect();
+            for (worker_idx, slice) in graphs.chunks(chunk).enumerate() {
+                let run_chunk = move || -> Vec<Result<SelectedRankGraph, RankGraphError>> {
+                    slice
+                        .iter()
+                        .map(|g| self.extract_selected_nodes(g, selected_catalog))
+                        .collect()
+                };
+                match std::thread::Builder::new().spawn_scoped(scope, run_chunk) {
+                    Ok(handle) => handles.push((worker_idx, slice, handle)),
+                    Err(_) => buckets[worker_idx] = Some(run_chunk()),
+                }
+            }
+            for (worker_idx, slice, handle) in handles {
+                let chunk_res = handle.join().unwrap_or_else(|_| {
+                    slice
+                        .iter()
+                        .map(|g| {
+                            Err(RankGraphError::GraphParse {
+                                rank: g.rank,
+                                graph: g.name.clone(),
+                                detail: "graph extract worker panicked".into(),
                             })
                         })
                         .collect()
@@ -786,10 +1240,183 @@ fn build_audit_intervals(context: &LowerContext<'_>) -> (VaIntervals, VaInterval
     )
 }
 
+fn audit_u64_arg(
+    value: u64,
+    node_index: usize,
+    arg_index: usize,
+    mapped_intervals: &VaIntervals,
+    reservation_intervals: &VaIntervals,
+    audit: &mut OwnArgumentAudit,
+) {
+    audit.eight_byte_arguments += 1;
+    if mapped_intervals.contains(value) {
+        audit.mapped += 1;
+    } else if reservation_intervals.contains(value) {
+        audit.unmapped.push(OwnUnmappedArgument {
+            node: node_index,
+            arg: arg_index,
+            value,
+        });
+    } else {
+        audit.outside_reservations += 1;
+    }
+}
+
+fn audit_parsed_node(
+    node: &crate::Node,
+    node_index: usize,
+    mapped_intervals: &VaIntervals,
+    reservation_intervals: &VaIntervals,
+    audit: &mut OwnArgumentAudit,
+) {
+    for (arg_index, arg) in node.args.iter().enumerate() {
+        if arg.len() != 8 {
+            continue;
+        }
+        let value = u64::from_le_bytes(arg.as_slice().try_into().expect("8 bytes"));
+        audit_u64_arg(
+            value,
+            node_index,
+            arg_index,
+            mapped_intervals,
+            reservation_intervals,
+            audit,
+        );
+    }
+}
+
+fn scan_dims_wire(bytes: &[u8]) -> crate::Result<()> {
+    let mut i = 0usize;
+    let mut k = 0usize;
+    while i < bytes.len() && k < 3 {
+        let _ = crate::pb::read_varint(bytes, &mut i)?;
+        k += 1;
+    }
+    Ok(())
+}
+
+fn scan_node_arg_u64(buf: &[u8]) -> crate::Result<Option<u64>> {
+    if buf.len() >= 2 && buf[0] == 0x0a {
+        let b1 = buf[1];
+        if b1 < 0x80 && 2 + usize::from(b1) == buf.len() {
+            return Ok((b1 == 8).then(|| u64::from_le_bytes(buf[2..10].try_into().unwrap())));
+        }
+    }
+    let mut f1: Option<crate::pb::Val<'_>> = None;
+    for field in crate::pb::iter_fields(buf) {
+        let field = field?;
+        if f1.is_none() && field.num == 1 {
+            f1 = Some(field.value);
+        }
+    }
+    Ok(match f1 {
+        Some(crate::pb::Val::Bytes(b)) if b.len() == 8 => {
+            Some(u64::from_le_bytes(b.try_into().unwrap()))
+        }
+        Some(crate::pb::Val::Varint(v)) => Some(v),
+        _ => None,
+    })
+}
+
+/// Zero-allocation streaming scan of a canonical non-selected `NodeMsg`.
+/// Returns `Ok(false)` (leaving `audit` and `first_catalog_err` untouched) if
+/// the node's catalog is marked `true` in `selected_catalog` or if field 5
+/// precedes field 1, so the caller delegates that single record to
+/// `Graph::parse`.
+#[allow(clippy::too_many_arguments)]
+fn scan_unselected_rank_node(
+    buf: &[u8],
+    graph: &RankGraph,
+    node_index: usize,
+    directory: &Directory,
+    selected_catalog: &[bool],
+    mapped_intervals: &VaIntervals,
+    reservation_intervals: &VaIntervals,
+    first_catalog_err: &mut Option<RankGraphError>,
+    audit: &mut OwnArgumentAudit,
+) -> crate::Result<bool> {
+    let mut seen_catalog = false;
+    let mut catalog = 0u64;
+    let mut seen_grid = false;
+    let mut grid: &[u8] = &[];
+    let mut seen_block = false;
+    let mut block: &[u8] = &[];
+    let mut arg_index = 0usize;
+    for field in crate::pb::iter_fields(buf) {
+        let field = field?;
+        match field.num {
+            1 if !seen_catalog => {
+                seen_catalog = true;
+                catalog = field.as_u64().unwrap_or(0);
+                if usize::try_from(catalog)
+                    .ok()
+                    .and_then(|idx| selected_catalog.get(idx).copied())
+                    .unwrap_or(false)
+                {
+                    return Ok(false);
+                }
+            }
+            2 if !seen_grid => {
+                seen_grid = true;
+                if let Some(b) = field.as_bytes() {
+                    grid = b;
+                }
+            }
+            3 if !seen_block => {
+                seen_block = true;
+                if let Some(b) = field.as_bytes() {
+                    block = b;
+                }
+            }
+            5 => {
+                if let crate::pb::Val::Bytes(b) = field.value {
+                    if !seen_catalog {
+                        return Ok(false);
+                    }
+                    if let Some(value) = scan_node_arg_u64(b)? {
+                        audit_u64_arg(
+                            value,
+                            node_index,
+                            arg_index,
+                            mapped_intervals,
+                            reservation_intervals,
+                            audit,
+                        );
+                    }
+                    arg_index += 1;
+                }
+            }
+            6 => {
+                if let crate::pb::Val::Bytes(b) = field.value {
+                    for sf in crate::pb::iter_fields(b) {
+                        let _ = sf?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !seen_catalog && selected_catalog.first().copied().unwrap_or(false) {
+        return Ok(false);
+    }
+    if !grid.is_empty() {
+        scan_dims_wire(grid)?;
+    }
+    if !block.is_empty() {
+        scan_dims_wire(block)?;
+    }
+    if first_catalog_err.is_none() {
+        if let Err(err) = validate_node_catalog(graph, node_index, catalog, directory) {
+            *first_catalog_err = Some(err);
+        }
+    }
+    Ok(true)
+}
+
 /// Count the eight-byte arguments of `graph` that look like addresses, and
 /// report those no mapped allocation covers.
 ///
-/// This is the read-only safety net the approval asked for: one
+/// This is the read-only safety net the #375 approval asked for: one
 /// whole-argument pass, no by-value scanning, no rewrite. An argument is
 /// address-like when it lies inside this rank's or rank 0's declared VA
 /// reservation; it is mapped when it lies inside this rank's allocations, rank
@@ -806,24 +1433,13 @@ fn audit_own_arguments(
         let Record::Node(node) = record else {
             continue;
         };
-        for (arg_index, arg) in node.args.iter().enumerate() {
-            if arg.len() != 8 {
-                continue;
-            }
-            audit.eight_byte_arguments += 1;
-            let value = u64::from_le_bytes(arg.as_slice().try_into().expect("8 bytes"));
-            if mapped_intervals.contains(value) {
-                audit.mapped += 1;
-            } else if reservation_intervals.contains(value) {
-                audit.unmapped.push(OwnUnmappedArgument {
-                    node: node_index,
-                    arg: arg_index,
-                    value,
-                });
-            } else {
-                audit.outside_reservations += 1;
-            }
-        }
+        audit_parsed_node(
+            node,
+            node_index,
+            mapped_intervals,
+            reservation_intervals,
+            &mut audit,
+        );
         node_index += 1;
     }
     audit
@@ -972,7 +1588,8 @@ pub fn validate_graph_set(
                     ),
                 });
             }
-            let (_, spec) = SpecGraph::from_any_name(&graph.name).ok_or_else(|| {
+            let logical = crate::strip_logical_decode_graph_prefix(&graph.name);
+            let (_, spec) = SpecGraph::from_any_name(logical).ok_or_else(|| {
                 RankGraphError::SpeculativeName {
                     rank,
                     graph: graph.name.clone(),
@@ -1012,7 +1629,8 @@ fn validate_speculative_graph(graph: &RankGraph) -> Result<(), RankGraphError> {
     if !is_speculative(graph) {
         return Ok(());
     }
-    if SpecGraph::from_any_name(&graph.name).is_none() {
+    let logical = crate::strip_logical_decode_graph_prefix(&graph.name);
+    if SpecGraph::from_any_name(logical).is_none() {
         return Err(RankGraphError::SpeculativeName {
             rank: graph.rank,
             graph: graph.name.clone(),
@@ -1023,7 +1641,8 @@ fn validate_speculative_graph(graph: &RankGraph) -> Result<(), RankGraphError> {
 }
 
 fn is_speculative(graph: &RankGraph) -> bool {
-    crate::mtp::is_any_speculative_name(&graph.name)
+    let logical = crate::strip_logical_decode_graph_prefix(&graph.name);
+    crate::mtp::is_any_speculative_name(logical)
         || graph
             .binding
             .as_ref()
@@ -1032,7 +1651,14 @@ fn is_speculative(graph: &RankGraph) -> bool {
 
 fn validate_record_counts(graph: &RankGraph, parsed: &Graph) -> Result<(), RankGraphError> {
     let (nodes, edges, binds, metas) = parsed.counts();
-    let non_edge = nodes + binds + metas;
+    validate_record_counts_raw(graph, nodes + binds + metas, edges)
+}
+
+fn validate_record_counts_raw(
+    graph: &RankGraph,
+    non_edge: usize,
+    edges: usize,
+) -> Result<(), RankGraphError> {
     if graph.row.non_edge_records != non_edge as u64 || graph.row.edge_records != edges as u64 {
         return Err(RankGraphError::RecordCount {
             rank: graph.rank,
@@ -1058,36 +1684,46 @@ fn validate_record_counts(graph: &RankGraph, parsed: &Graph) -> Result<(), RankG
     Ok(())
 }
 
+fn validate_node_catalog(
+    graph: &RankGraph,
+    node: usize,
+    catalog: u64,
+    directory: &Directory,
+) -> Result<(), RankGraphError> {
+    let index = usize::try_from(catalog).map_err(|_| RankGraphError::CatalogIndex {
+        rank: graph.rank,
+        graph: graph.name.clone(),
+        node,
+        index: catalog,
+        entries: directory.catalog.len(),
+    })?;
+    let Some(entry) = directory.catalog.get(index) else {
+        return Err(RankGraphError::CatalogIndex {
+            rank: graph.rank,
+            graph: graph.name.clone(),
+            node,
+            index: catalog,
+            entries: directory.catalog.len(),
+        });
+    };
+    if entry.function.is_empty() {
+        return Err(RankGraphError::CatalogEntry {
+            rank: graph.rank,
+            graph: graph.name.clone(),
+            node,
+            index,
+        });
+    }
+    Ok(())
+}
+
 fn validate_catalog(
     graph: &RankGraph,
     parsed: &Graph,
     directory: &Directory,
 ) -> Result<(), RankGraphError> {
     for (node, record) in parsed.nodes().enumerate() {
-        let index = usize::try_from(record.catalog).map_err(|_| RankGraphError::CatalogIndex {
-            rank: graph.rank,
-            graph: graph.name.clone(),
-            node,
-            index: record.catalog,
-            entries: directory.catalog.len(),
-        })?;
-        let Some(entry) = directory.catalog.get(index) else {
-            return Err(RankGraphError::CatalogIndex {
-                rank: graph.rank,
-                graph: graph.name.clone(),
-                node,
-                index: record.catalog,
-                entries: directory.catalog.len(),
-            });
-        };
-        if entry.function.is_empty() {
-            return Err(RankGraphError::CatalogEntry {
-                rank: graph.rank,
-                graph: graph.name.clone(),
-                node,
-                index,
-            });
-        }
+        validate_node_catalog(graph, node, record.catalog, directory)?;
     }
     Ok(())
 }
@@ -1131,6 +1767,85 @@ fn validate_binds_and_memsets_with_extents(
     Ok(())
 }
 
+fn validate_bind_fields(
+    graph: &RankGraph,
+    map: &HashMap<&str, u64>,
+    record_index: usize,
+    bind: &Bind,
+) -> Result<(), RankGraphError> {
+    validate_bind_side(
+        graph,
+        map,
+        record_index,
+        "source",
+        &bind.src,
+        bind.src_offset,
+        bind.size,
+    )?;
+    validate_bind_side(
+        graph,
+        map,
+        record_index,
+        "destination",
+        &bind.dst,
+        bind.dst_offset,
+        bind.size,
+    )
+}
+
+fn validate_memset_fields(
+    graph: &RankGraph,
+    map: &HashMap<&str, u64>,
+    record_index: usize,
+    memset: &Memset,
+) -> Result<(), RankGraphError> {
+    let extent = map.get(memset.dst.as_str()).copied().ok_or_else(|| {
+        RankGraphError::MemsetUnknownAllocation {
+            rank: graph.rank,
+            graph: graph.name.clone(),
+            record: record_index,
+            name: memset.dst.clone(),
+        }
+    })?;
+    // The official extent: `(height-1)*pitch + width*element_size`
+    // (`helios/src/runtime_package/format.rs:581-603`). A record
+    // whose dimensions describe no write cannot be lowered.
+    let bytes = memset.bytes();
+    if bytes == 0 {
+        return Err(RankGraphError::MemsetInvalidDimensions {
+            rank: graph.rank,
+            graph: graph.name.clone(),
+            record: record_index,
+            name: memset.dst.clone(),
+        });
+    }
+    let end =
+        memset
+            .dst_offset
+            .checked_add(bytes)
+            .ok_or_else(|| RankGraphError::MemsetOutOfRange {
+                rank: graph.rank,
+                graph: graph.name.clone(),
+                record: record_index,
+                name: memset.dst.clone(),
+                offset: memset.dst_offset,
+                bytes,
+                extent,
+            })?;
+    if end > extent {
+        return Err(RankGraphError::MemsetOutOfRange {
+            rank: graph.rank,
+            graph: graph.name.clone(),
+            record: record_index,
+            name: memset.dst.clone(),
+            offset: memset.dst_offset,
+            bytes,
+            extent,
+        });
+    }
+    Ok(())
+}
+
 fn validate_bind_or_memset_record(
     graph: &RankGraph,
     map: &HashMap<&str, u64>,
@@ -1138,70 +1853,8 @@ fn validate_bind_or_memset_record(
     record: &Record,
 ) -> Result<(), RankGraphError> {
     match record {
-        Record::Bind(bind) => {
-            validate_bind_side(
-                graph,
-                map,
-                record_index,
-                "source",
-                &bind.src,
-                bind.src_offset,
-                bind.size,
-            )?;
-            validate_bind_side(
-                graph,
-                map,
-                record_index,
-                "destination",
-                &bind.dst,
-                bind.dst_offset,
-                bind.size,
-            )?;
-        }
-        Record::Memset(memset) => {
-            let extent = map.get(memset.dst.as_str()).copied().ok_or_else(|| {
-                RankGraphError::MemsetUnknownAllocation {
-                    rank: graph.rank,
-                    graph: graph.name.clone(),
-                    record: record_index,
-                    name: memset.dst.clone(),
-                }
-            })?;
-            // The official extent: `(height-1)*pitch + width*element_size`
-            // (`helios/src/runtime_package/format.rs:581-603`). A record
-            // whose dimensions describe no write cannot be lowered.
-            let bytes = memset.bytes();
-            if bytes == 0 {
-                return Err(RankGraphError::MemsetInvalidDimensions {
-                    rank: graph.rank,
-                    graph: graph.name.clone(),
-                    record: record_index,
-                    name: memset.dst.clone(),
-                });
-            }
-            let end = memset.dst_offset.checked_add(bytes).ok_or_else(|| {
-                RankGraphError::MemsetOutOfRange {
-                    rank: graph.rank,
-                    graph: graph.name.clone(),
-                    record: record_index,
-                    name: memset.dst.clone(),
-                    offset: memset.dst_offset,
-                    bytes,
-                    extent,
-                }
-            })?;
-            if end > extent {
-                return Err(RankGraphError::MemsetOutOfRange {
-                    rank: graph.rank,
-                    graph: graph.name.clone(),
-                    record: record_index,
-                    name: memset.dst.clone(),
-                    offset: memset.dst_offset,
-                    bytes,
-                    extent,
-                });
-            }
-        }
+        Record::Bind(bind) => validate_bind_fields(graph, map, record_index, bind)?,
+        Record::Memset(memset) => validate_memset_fields(graph, map, record_index, memset)?,
         // An event wait names an external event, not an allocation, so
         // there is no bind or memset destination to validate.
         Record::Node(_) | Record::Edge(_) | Record::EventWait(_) | Record::Meta(_) => {}
@@ -1610,7 +2263,7 @@ mod tests {
     /// A collective's peer pointer is the owner's recorded VA. In the
     /// one-process world the owner maps that allocation there, so the argument
     /// is left byte-for-byte. Rebasing it would be wrong: `peer-N` is a
-    /// rank-local name: rank 0's `peer-15` and rank 1's
+    /// rank-local name (docs/DumpScanner: rank 0's `peer-15` and rank 1's
     /// `peer-15` name different owners).
     #[test]
     fn own_leaves_a_collective_peer_pointer_at_the_owners_va() {
@@ -2020,6 +2673,118 @@ mod tests {
     }
 
     #[test]
+    fn narrow_dual_mode_speculative_names_validate_with_strip_prefix() {
+        let make = |name: &str, batch: u64, width: u64, packed: u64, drafts: u64| RankGraph {
+            rank: 1,
+            name: name.into(),
+            row: GraphRow {
+                name: name.into(),
+                kind: 0,
+                flags: None,
+                file: String::new(),
+                non_edge_records: 0,
+                edge_records: 0,
+                kernel_ids: Vec::new(),
+            },
+            binding: Some(RankGraphBinding {
+                name: name.into(),
+                resource_id: 1,
+                node_count: 0,
+                edge_count: 0,
+                kind: "speculative".into(),
+                sampling_mode: "general".into(),
+                batch_capacity: batch,
+                token_capacity: width,
+                packed_token_capacity: packed,
+                draft_tokens: Some(drafts),
+                verify_tokens: Some(width),
+                speculation_enabled: Some(true),
+                draft_source: 1,
+            }),
+            bytes: Vec::new(),
+        };
+        let graphs = vec![
+            make("narrow-speculative1x1", 1, 1, 1, 0),
+            make("narrow-packed-speculative1x8-drafts7-tokens8", 1, 8, 8, 7),
+            make("narrow-packed-proposal1x8-drafts7", 1, 8, 1, 7),
+            make("narrow-packed-verify1x8-drafts7-tokens8", 1, 8, 8, 7),
+        ];
+        let speculation = RankSpeculationBinding {
+            widths: vec![1, 8],
+            fixed_width: None,
+            token_capacity: 8,
+            proposal_source: String::new(),
+            graphs: graphs.iter().map(|g| g.name.clone()).collect(),
+        };
+        validate_graph_set(1, &graphs, None, Some(&speculation))
+            .expect("narrow speculative graphs validate across complete and split spellings");
+
+        let bad = make("narrow-speculative1x999", 1, 999, 999, 998);
+        let err = validate_graph_set(1, &[bad], None, None)
+            .expect_err("malformed narrow speculative name must still be refused");
+        assert!(
+            matches!(err, RankGraphError::SpeculativeName { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn cp_sharded_kv_decode_speculative_names_validate_with_strip_prefix() {
+        let make = |name: &str, batch: u64, width: u64, packed: u64, drafts: u64| RankGraph {
+            rank: 0,
+            name: name.into(),
+            row: GraphRow {
+                name: name.into(),
+                kind: 0,
+                flags: None,
+                file: String::new(),
+                non_edge_records: 0,
+                edge_records: 0,
+                kernel_ids: Vec::new(),
+            },
+            binding: Some(RankGraphBinding {
+                name: name.into(),
+                resource_id: 1,
+                node_count: 0,
+                edge_count: 0,
+                kind: "speculative".into(),
+                sampling_mode: "general".into(),
+                batch_capacity: batch,
+                token_capacity: width,
+                packed_token_capacity: packed,
+                draft_tokens: Some(drafts),
+                verify_tokens: Some(width),
+                speculation_enabled: Some(true),
+                draft_source: 1,
+            }),
+            bytes: Vec::new(),
+        };
+        let graphs = vec![
+            make("cp4_speculative1x1", 1, 1, 1, 0),
+            make("cp4_packed-proposal1x6-drafts5", 1, 6, 1, 5),
+            make("cp4_packed-verify1x16-drafts5-tokens6", 1, 16, 6, 5),
+            make("cp4_packed-verify1x16-drafts5-tokens16", 1, 16, 16, 5),
+        ];
+        let speculation = RankSpeculationBinding {
+            widths: vec![1, 6, 16],
+            fixed_width: None,
+            token_capacity: 16,
+            proposal_source: String::new(),
+            graphs: graphs.iter().map(|g| g.name.clone()).collect(),
+        };
+        validate_graph_set(0, &graphs, None, Some(&speculation))
+            .expect("cp4 sharded-KV speculative graphs must validate without SpeculativeName");
+
+        let bad = make("cp4_speculative1x999", 1, 999, 999, 998);
+        let err = validate_graph_set(0, &[bad], None, None)
+            .expect_err("malformed cp4 speculative name must still be refused");
+        assert!(
+            matches!(err, RankGraphError::SpeculativeName { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn a_graph_set_or_ladder_mismatch_is_refused() {
         let graph = RankGraph {
             rank: 1,
@@ -2231,5 +2996,416 @@ mod tests {
         assert_eq!(got2.graph.records, expected2.graph.records);
         assert_eq!(got2.own_audit, expected2.own_audit);
         assert!(matches!(batch[3], Err(RankGraphError::GraphParse { .. })));
+    }
+
+    #[test]
+    fn extract_selected_nodes_matches_lower_batch_on_real_fixture_and_error_precedence() {
+        let fixture_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/graph-28-decode1.bin"
+        );
+        let blob = std::fs::read(fixture_path).expect("read graph-28-decode1.bin");
+        let parsed = Graph::parse(&blob).expect("parse fixture");
+        let (n_nodes, n_edges, n_binds, n_metas) = parsed.counts();
+        let max_cat = parsed
+            .nodes()
+            .map(|n| n.catalog as usize)
+            .max()
+            .unwrap_or(0);
+
+        let mut devs = vec![device(
+            "weights",
+            0x8_0000_0000,
+            0x1000_0000,
+            Memory::Device,
+        )];
+        let mut seen_devs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        seen_devs.insert("weights".into());
+        let mut next_va = 0x9_0000_0000u64;
+        for rec in &parsed.records {
+            let names: [&str; 2] = match rec {
+                Record::Bind(b) => [b.src.as_str(), b.dst.as_str()],
+                Record::Memset(m) => [m.dst.as_str(), ""],
+                _ => continue,
+            };
+            for name in names {
+                if !name.is_empty() && seen_devs.insert(name.to_string()) {
+                    devs.push(device(name, next_va, 1u64 << 32, Memory::Device));
+                    next_va += 1u64 << 33;
+                }
+            }
+        }
+        let mut target = directory(devs);
+        target.reservations.push(Reservation {
+            base: 0x8_0000_0000,
+            size: 0x4000_0000,
+        });
+        target.catalog = (0..=max_cat)
+            .map(|i| CatalogRow {
+                module: "m0".into(),
+                function: format!("kernel_{i}"),
+                kinds: Vec::new(),
+                attrs: Vec::new(),
+            })
+            .collect();
+        let rank0 = directory(vec![device(
+            "weights",
+            0x7_0000_0000,
+            0x1000,
+            Memory::Device,
+        )]);
+        let schedule = empty_schedule(1);
+        let rg = RankGraph {
+            rank: 1,
+            name: "decode1".into(),
+            row: GraphRow {
+                name: "decode1".into(),
+                kind: 0,
+                flags: None,
+                file: "decode1.bin".into(),
+                non_edge_records: (n_nodes + n_binds + n_metas) as u64,
+                edge_records: n_edges as u64,
+                kernel_ids: Vec::new(),
+            },
+            binding: None,
+            bytes: blob.clone(),
+        };
+
+        let mut selected = vec![false; target.catalog.len()];
+        let first_cat = parsed.nodes().next().unwrap().catalog as usize;
+        let last_cat = parsed.nodes().last().unwrap().catalog as usize;
+        selected[first_cat] = true;
+        selected[last_cat] = true;
+
+        let context = LowerContext::new(1, &target, &rank0, &schedule, &[]);
+        let plan = LowerPlan::new(&context).expect("plan");
+
+        let lowered = plan.lower(&rg).expect("lower fixture");
+        let extracted = plan
+            .extract_selected_nodes_batch(&[rg.clone(), rg.clone()], &selected, 2)
+            .into_iter()
+            .map(|r| r.expect("extract fixture"))
+            .collect::<Vec<_>>();
+        let expected_selected: Vec<(usize, crate::Node)> = lowered
+            .graph
+            .nodes()
+            .enumerate()
+            .filter(|(_, n)| selected.get(n.catalog as usize).copied().unwrap_or(false))
+            .map(|(i, n)| (i, n.clone()))
+            .collect();
+        for got in &extracted {
+            assert_eq!(got.own_audit, lowered.own_audit);
+            assert_eq!(got.selected_nodes, expected_selected);
+        }
+
+        // Catalog out-of-range error must match `lower` exactly.
+        let mut short_dir = target.clone();
+        short_dir.catalog.truncate(1);
+        let short_ctx = LowerContext::new(1, &short_dir, &rank0, &schedule, &[]);
+        let short_plan = LowerPlan::new(&short_ctx).expect("short plan");
+        let lower_err = short_plan.lower(&rg).unwrap_err();
+        let extract_err = short_plan.extract_selected_nodes(&rg, &[true]).unwrap_err();
+        assert_eq!(extract_err, lower_err);
+
+        // Record-count error must match `lower` exactly (and take precedence over catalog error).
+        let mut bad_count = rg.clone();
+        bad_count.row.edge_records += 1;
+        assert_eq!(
+            short_plan
+                .extract_selected_nodes(&bad_count, &[true])
+                .unwrap_err(),
+            short_plan.lower(&bad_count).unwrap_err()
+        );
+    }
+
+    #[test]
+    fn lower_compact_matches_lower_bit_for_bit_across_clean_ambiguous_and_error_precedence() {
+        // 1. Real signed fixture parity.
+        let fixture_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/graph-28-decode1.bin"
+        );
+        let blob = std::fs::read(fixture_path).expect("read graph-28-decode1.bin");
+        let parsed = Graph::parse(&blob).expect("parse fixture");
+        let (n_nodes, n_edges, n_binds, n_metas) = parsed.counts();
+        let max_cat = parsed
+            .nodes()
+            .map(|n| n.catalog as usize)
+            .max()
+            .unwrap_or(0);
+
+        let mut devs = vec![device(
+            "weights",
+            0x8_0000_0000,
+            0x1000_0000,
+            Memory::Device,
+        )];
+        let mut seen_devs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        seen_devs.insert("weights".into());
+        let mut next_va = 0x9_0000_0000u64;
+        for rec in &parsed.records {
+            let names: [&str; 2] = match rec {
+                Record::Bind(b) => [b.src.as_str(), b.dst.as_str()],
+                Record::Memset(m) => [m.dst.as_str(), ""],
+                _ => continue,
+            };
+            for name in names {
+                if !name.is_empty() && seen_devs.insert(name.to_string()) {
+                    devs.push(device(name, next_va, 1u64 << 32, Memory::Device));
+                    next_va += 1u64 << 33;
+                }
+            }
+        }
+        let mut target = directory(devs);
+        target.reservations.push(Reservation {
+            base: 0x8_0000_0000,
+            size: 0x4000_0000,
+        });
+        target.catalog = (0..=max_cat)
+            .map(|i| CatalogRow {
+                module: "m0".into(),
+                function: format!("kernel_{i}"),
+                kinds: Vec::new(),
+                attrs: Vec::new(),
+            })
+            .collect();
+        let rank0 = directory(vec![device(
+            "weights",
+            0x7_0000_0000,
+            0x1000,
+            Memory::Device,
+        )]);
+        let schedule = empty_schedule(1);
+        let rg = RankGraph {
+            rank: 1,
+            name: "decode1".into(),
+            row: GraphRow {
+                name: "decode1".into(),
+                kind: 0,
+                flags: None,
+                file: "decode1.bin".into(),
+                non_edge_records: (n_nodes + n_binds + n_metas) as u64,
+                edge_records: n_edges as u64,
+                kernel_ids: Vec::new(),
+            },
+            binding: None,
+            bytes: blob,
+        };
+        let context = LowerContext::new(1, &target, &rank0, &schedule, &[]);
+        let plan = LowerPlan::new(&context).expect("plan");
+
+        let full = plan.lower(&rg).expect("lower fixture");
+        let compact = plan.lower_compact(&rg).expect("lower_compact fixture");
+        assert_eq!(compact.rank, full.rank);
+        assert_eq!(compact.name, full.name);
+        assert_eq!(compact.record_counts, full.record_counts);
+        assert_eq!(compact.own_audit, full.own_audit);
+        assert_eq!(compact.graph.to_graph().records, full.graph.records);
+        assert_eq!(compact.graph.into_graph().records, full.graph.records);
+
+        // 2. Ambiguous Meta -> Edge reconciliation (single and multi-candidate,
+        //    including an ambiguous Meta preceding a canonical Edge).
+        let mut ambig_edge_a = Vec::new();
+        crate::pb::put_u64(&mut ambig_edge_a, 2, 1);
+        crate::pb::put_bytes(&mut ambig_edge_a, 3, &[0x11; 8]);
+        let mut ambig_edge_b = Vec::new();
+        crate::pb::put_u64(&mut ambig_edge_b, 1, 2);
+        crate::pb::put_u64(&mut ambig_edge_b, 2, 3);
+
+        let ambig_graph = build_graph(vec![
+            node(vec![
+                u64_arg(0x8_0000_0010), // mapped
+                u64_arg(0x8_2000_0010), // unmapped in reservation
+                u64_arg(42),            // outside reservation
+                vec![1, 2, 3, 4],       // 4-byte scalar
+            ]),
+            Record::Meta(ambig_edge_a),
+            Record::Edge(crate::Edge {
+                from: 1,
+                to: 2,
+                tag: [0x22; 8],
+            }),
+            Record::Meta(ambig_edge_b),
+        ]);
+        // Single-candidate reconciliation: 1 of 2 Metas -> Edge.
+        let mut rg_single = rank_graph("init1", &ambig_graph);
+        rg_single.row.non_edge_records = 2; // 1 node + 1 remaining meta
+        rg_single.row.edge_records = 2; // 1 canonical edge + 1 reclassified meta
+        let full_single = plan.lower(&rg_single).expect("lower single ambig");
+        let compact_single = plan
+            .lower_compact(&rg_single)
+            .expect("lower_compact single ambig");
+        assert_eq!(compact_single.record_counts, full_single.record_counts);
+        assert_eq!(compact_single.own_audit, full_single.own_audit);
+        let expected_single_edges: Vec<crate::Edge> = full_single
+            .graph
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Edge(e) => Some(e.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            compact_single.graph.edges(),
+            expected_single_edges.as_slice()
+        );
+        assert_eq!(
+            compact_single.graph.into_graph().records,
+            full_single.graph.records
+        );
+
+        // Multi-candidate reconciliation: both Metas -> Edge.
+        let mut rg_multi = rank_graph("init1", &ambig_graph);
+        rg_multi.row.non_edge_records = 1; // 1 node
+        rg_multi.row.edge_records = 3; // 1 canonical edge + 2 reclassified metas
+        let full_multi = plan.lower(&rg_multi).expect("lower multi ambig");
+        let compact_multi = plan
+            .lower_compact(&rg_multi)
+            .expect("lower_compact multi ambig");
+        assert_eq!(compact_multi.record_counts, full_multi.record_counts);
+        assert_eq!(compact_multi.own_audit, full_multi.own_audit);
+        let expected_multi_edges: Vec<crate::Edge> = full_multi
+            .graph
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Edge(e) => Some(e.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(compact_multi.graph.edges(), expected_multi_edges.as_slice());
+        assert_eq!(
+            compact_multi.graph.into_graph().records,
+            full_multi.graph.records
+        );
+
+        // 3. Error precedence matrix: every layer matches `plan.lower` error-for-error.
+        let mut bad_memset_inner = Vec::new();
+        let mut dst_ep = Vec::new();
+        crate::pb::put_bytes(&mut dst_ep, 1, b"missing_memset_dev");
+        crate::pb::put_bytes(&mut bad_memset_inner, 1, &dst_ep);
+        crate::pb::put_u64(&mut bad_memset_inner, 4, 4);
+        crate::pb::put_u64(&mut bad_memset_inner, 5, 4);
+        crate::pb::put_u64(&mut bad_memset_inner, 6, 1);
+        let mut bad_memset_raw = Vec::new();
+        crate::pb::put_bytes(&mut bad_memset_raw, 2, &bad_memset_inner);
+
+        let multi_fault_graph = build_graph(vec![
+            Record::Node(Node {
+                catalog: 99_999, // catalog out of range
+                grid: [1, 1, 1],
+                block: [1, 1, 1],
+                shared: 0,
+                args: Vec::new(),
+                slots: Vec::new(),
+            }),
+            Record::Bind(crate::Bind {
+                src: "missing_bind_dev".into(),
+                src_offset: 0,
+                dst: "weights".into(),
+                dst_offset: 0,
+                size: 16,
+            }),
+            Record::Memset(crate::Memset {
+                dst: "missing_memset_dev".into(),
+                dst_offset: 0,
+                pitch: 0,
+                value: 0,
+                element_size: 4,
+                width: 4,
+                height: 1,
+                raw: bad_memset_raw,
+            }),
+        ]);
+        // (a) RankMismatch beats corrupt bytes.
+        let mut err_rank = rank_graph("speculative-bad", &multi_fault_graph);
+        err_rank.rank = 3;
+        err_rank.bytes = vec![0xFF, 0xFF, 0xFF, 0xFF];
+        assert_eq!(
+            plan.lower_compact(&err_rank).unwrap_err(),
+            plan.lower(&err_rank).unwrap_err()
+        );
+
+        // (b) GraphParse beats count/catalog/bind/speculative.
+        let mut err_parse = rank_graph("speculative-bad", &multi_fault_graph);
+        err_parse.bytes = vec![0xFF, 0xFF, 0xFF, 0xFF];
+        err_parse.row.edge_records = 77;
+        assert_eq!(
+            plan.lower_compact(&err_parse).unwrap_err(),
+            plan.lower(&err_parse).unwrap_err()
+        );
+
+        // (c) RecordCount beats catalog/bind/speculative.
+        let mut err_count = rank_graph("speculative-bad", &multi_fault_graph);
+        err_count.row.edge_records = 5;
+        assert_eq!(
+            plan.lower_compact(&err_count).unwrap_err(),
+            plan.lower(&err_count).unwrap_err()
+        );
+
+        // (d) BindingCount beats catalog/bind/speculative.
+        let mut err_binding = rank_graph("speculative-bad", &multi_fault_graph);
+        err_binding.binding = Some(RankGraphBinding {
+            name: "speculative-bad".into(),
+            resource_id: 1,
+            node_count: 99,
+            edge_count: 0,
+            kind: "speculative".into(),
+            sampling_mode: String::new(),
+            batch_capacity: 1,
+            token_capacity: 1,
+            packed_token_capacity: 1,
+            draft_tokens: None,
+            verify_tokens: None,
+            speculation_enabled: None,
+            draft_source: 0,
+        });
+        assert_eq!(
+            plan.lower_compact(&err_binding).unwrap_err(),
+            plan.lower(&err_binding).unwrap_err()
+        );
+
+        // (e) CatalogIndex beats bind/memset/speculative.
+        let err_cat = rank_graph("speculative-bad", &multi_fault_graph);
+        assert_eq!(
+            plan.lower_compact(&err_cat).unwrap_err(),
+            plan.lower(&err_cat).unwrap_err()
+        );
+
+        // (f) Bind error beats memset and speculative.
+        let bind_then_memset = build_graph(vec![
+            node(vec![u64_arg(0x8_0000_0000)]),
+            Record::Bind(crate::Bind {
+                src: "missing_bind_dev".into(),
+                src_offset: 0,
+                dst: "weights".into(),
+                dst_offset: 0,
+                size: 16,
+            }),
+            Record::Memset(crate::Memset {
+                dst: "missing_memset_dev".into(),
+                dst_offset: 0,
+                pitch: 0,
+                value: 0,
+                element_size: 4,
+                width: 4,
+                height: 1,
+                raw: vec![0x12, 0x00],
+            }),
+        ]);
+        let err_bind = rank_graph("speculative-bad", &bind_then_memset);
+        assert_eq!(
+            plan.lower_compact(&err_bind).unwrap_err(),
+            plan.lower(&err_bind).unwrap_err()
+        );
+
+        // (g) SpeculativeName when records/catalog/binds are all valid.
+        let clean = build_graph(vec![node(vec![u64_arg(0x8_0000_0000)])]);
+        let err_spec = rank_graph("speculative-bad", &clean);
+        assert_eq!(
+            plan.lower_compact(&err_spec).unwrap_err(),
+            plan.lower(&err_spec).unwrap_err()
+        );
     }
 }

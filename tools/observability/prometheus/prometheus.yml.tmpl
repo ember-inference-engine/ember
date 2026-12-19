@@ -1,0 +1,12 @@
+global:
+  scrape_interval: 2s
+  evaluation_interval: 2s
+
+scrape_configs:
+  - job_name: ember
+    metrics_path: /metrics
+    scrape_timeout: 1800ms
+    static_configs:
+      - targets: ["__EMBER_TARGET__"]
+        labels:
+          service: ember

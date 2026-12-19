@@ -14,6 +14,15 @@ pub(crate) const UNTAGGED_WAVE: u64 = u64::MAX;
 /// Whether a cohort at `generation` may enter a rank world's ordered launch
 /// stream.
 ///
+/// A multi-rank world has one ordered stream of tagged cohorts: the world front
+/// stamps every wave it forms (`X-Ember-Wave-Id`) and every rank enters that
+/// wave's launches in the same order. A cohort that reached one rank's own port
+/// without a tag carries [`UNTAGGED_WAVE`]; its launch identities can never pair
+/// with a tagged wave's, so its gate entry parks until the deadline, poisons the
+/// gate for every rank and stops the world. Replay 6 died exactly there: two
+/// ranks left wave 30 and voted an untagged cohort at generation `u64::MAX`,
+/// entry 5203, while their peers were still in the wave at entry 5202
+/// (`docs/464-untagged-cohort-and-the-gate.md`).
 ///
 /// A one-rank world is the exception: its gate has no peer to pair with, so
 /// `degree == 1` releases on arrival and an untagged cohort is just a direct
@@ -171,6 +180,14 @@ impl WaveTag {
 }
 
 /// How many lane requests of one world wave this rank's front has handled.
+///
+/// The world front writes every lane of a wave to every rank before it reads
+/// any response (`world_proxy::send_wave`), but the writes are separate
+/// connections and the rank's poll front takes them as they become readable.
+/// The admission hold is a *batching* window, not a lane-delivery deadline: a
+/// rank that treated `oldest + hold` as proof a lane was lost aborted the
+/// world on a handoff spread of a few milliseconds (`wave 41 delivered 23 of
+/// 27 lanes`, #360 §4).
 ///
 /// The front records every lane it disposes of, whether or not the request
 /// reaches the admission channel. A handoff is counted under the same lock as
@@ -526,7 +543,7 @@ pub(crate) enum BatchFailure {
 /// partition). Every rank consumed the same plan and fails the same step
 /// before any launch of it, so the wave ends on every rank at the same point
 /// and the next wave plans from fresh reports. Ending the world for it turned
-/// one unplannable boundary into a fleet restart. A
+/// one unplannable boundary into a fleet restart (#998, wide partition). A
 /// report-mode disagreement is a desync and still aborts.
 ///
 /// A completion-header read fault on a planner-backed MTP restore is not a
@@ -727,7 +744,7 @@ pub(crate) struct WaveCandidate {
     /// deferred row served by `handle`) logs `session: null`.
     pub(crate) session: Option<String>,
     pub(crate) conn: NetConn,
-    pub(crate) req: serde_json::Value,
+    pub(crate) req: std::sync::Arc<serde_json::Value>,
     /// The wire shape this lane answers with (and the PX3 route its admission
     /// names).
     pub(crate) reply: LaneReply,
@@ -793,6 +810,20 @@ impl std::fmt::Display for PageLeaseBusy {
 }
 
 impl std::error::Error for PageLeaseBusy {}
+
+/// Every declared vision feature slot on this rank is currently leased by an
+/// active image prefill. Answered `503 feature_slot_capacity` when a wave
+/// cannot defer the admission.
+#[derive(Debug)]
+pub(crate) struct FeatureSlotCapacity;
+
+impl std::fmt::Display for FeatureSlotCapacity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no vision feature slot is available; retry after active image requests finish")
+    }
+}
+
+impl std::error::Error for FeatureSlotCapacity {}
 
 /// Why a lane has no token to decode: the sampler's fail-closed return left the
 /// staged `-1` sentinel in `request_pending_token` (or, for a graph that
@@ -891,7 +922,7 @@ impl std::error::Error for SamplingNoPublication {}
 /// until it either launches or abandons it. Tying the release to `Drop` means
 /// every path that can return early — a full channel, an aborted wave, a
 /// malformed request pulled mid-wave — gives its slot back without a manual
-/// release that a later `?` or `return` can forget.
+/// release that a later `?` or `return` can forget (docs/76 §5, BLOCKER-A1).
 #[derive(Debug)]
 pub(crate) struct PendingPermit {
     pub(crate) counter: &'static std::sync::atomic::AtomicUsize,
@@ -926,7 +957,7 @@ impl Drop for PendingPermit {
     }
 }
 
-/// Admission-queue overflow counter. Process-wide because a
+/// Admission-queue overflow counter (docs/57 A0, docs/62). Process-wide because a
 /// process serves one package; the front (or its rejection worker, on the
 /// dropped-frame fallback) increments it before the owning thread has seen the
 /// request.
@@ -991,7 +1022,7 @@ pub(crate) fn trace_continuous_cohort(
     if admitted == 0 {
         return waited;
     }
-    if std::env::var("EMBER_TRACE_BATCH").is_ok() {
+    if crate::serve_log::trace_batch_enabled() {
         serve_out!(
             "[ batch ] cohort lanes {} admitted {} queued {} waited_us {}",
             lanes,
@@ -1198,8 +1229,19 @@ pub(crate) enum QueuedWave {
 /// tagged lanes out of lane order, or only part of the group, and every rank
 /// must launch the same set in the same order. `None` means no tagged job is
 /// queued, the only state in which ordinary admission may run.
+#[cfg(test)]
 pub(crate) fn take_queued_wave(queue: &mut crate::admission::Queue<Job>) -> Option<QueuedWave> {
-    let (arrived, tag) = queue.oldest_matching(|job| job.wave)?;
+    take_queued_wave_skipping(queue, false)
+}
+
+fn take_queued_wave_skipping(
+    queue: &mut crate::admission::Queue<Job>,
+    skip_dp_ep_joins: bool,
+) -> Option<QueuedWave> {
+    let (arrived, tag) = queue.oldest_matching(|job| {
+        job.wave
+            .filter(|_| !skip_dp_ep_joins || !crate::serve::dp_ep_wave::job_is_dp_ep_join(job))
+    })?;
     let Some(mut group) = queue.take_group(tag.id, tag.lanes, |job| job.wave.map(|wave| wave.id))
     else {
         return Some(QueuedWave::Short {
@@ -1228,12 +1270,23 @@ pub(crate) fn take_queued_wave(queue: &mut crate::admission::Queue<Job>) -> Opti
 /// set exactly as it does for any wave.
 ///
 /// `None` (no initial announced) keeps the pre-change oldest-wave order.
+#[cfg(test)]
 pub(crate) fn take_queued_wave_preferred(
     queue: &mut crate::admission::Queue<Job>,
     preferred: Option<(u64, usize)>,
 ) -> Option<QueuedWave> {
+    take_queued_wave_for(queue, preferred, false)
+}
+
+/// Same as [`take_queued_wave_preferred`], skipping queued DP-EP mid-wave
+/// join jobs only when `skip_dp_ep_joins` is true (i.e. inside a DP-EP world).
+pub(crate) fn take_queued_wave_for(
+    queue: &mut crate::admission::Queue<Job>,
+    preferred: Option<(u64, usize)>,
+    skip_dp_ep_joins: bool,
+) -> Option<QueuedWave> {
     let Some((id, lanes)) = preferred else {
-        return take_queued_wave(queue);
+        return take_queued_wave_skipping(queue, skip_dp_ep_joins);
     };
     let tag = WaveTag { id, lane: 0, lanes };
     let arrived = queue

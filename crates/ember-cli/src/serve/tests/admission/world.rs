@@ -4,7 +4,7 @@ use super::*;
 /// Four ranks retire one lane with `RetireReason::Client`: the rank that
 /// observed the hang-up writes nothing, so every peer must write nothing
 /// too. A peer's truncated success tail is a lane divergence the world
-/// front compares and aborts on.
+/// front compares and aborts on (`#464`, replay 6's hang-up class).
 #[test]
 fn four_ranks_publish_the_same_bytes_for_a_client_retirement() {
     const RANKS: usize = 4;
@@ -74,7 +74,7 @@ fn four_ranks_publish_the_same_bytes_for_rank_local_admission_diagnostics() {
         let mut lane = test_live(conn);
         lane.slot = 0;
         lane.streaming = false;
-        lane.ids = prompt.clone();
+        lane.ids = prompt.clone().into();
         lane.out = answer.clone();
         lane.generated = answer.len();
         lane.stopped = true;
@@ -89,7 +89,8 @@ fn four_ranks_publish_the_same_bytes_for_rank_local_admission_diagnostics() {
         lane.req = serde_json::json!({
             "messages": [{"role": "user", "content": "hi"}],
             "max_tokens": 8
-        });
+        })
+        .into();
         let mut first_error = None;
         assert!(
             serving.finish_lane(lane, &mut first_error).is_none(),
@@ -149,10 +150,10 @@ fn a_client_gone_done_lane_waits_for_the_next_plan() {
     );
 }
 
-/// eviction is identical on every rank. The victim is a
+/// Review point 3: eviction is identical on every rank. The victim is a
 /// pure function of the cache's `(last_used, seq, slot)` order and the free
 /// target; the capacity is the world minimum (B1a) and every store,
-/// restore and checkpoint is a plan decision, so four rank servings
+/// restore and checkpoint is a plan decision (#400), so four rank servings
 /// with equal caches evict the same entry at the same boundary.
 #[test]
 fn four_ranks_evict_the_same_idle_prefix_at_the_same_boundary() {
@@ -209,7 +210,7 @@ fn four_ranks_evict_the_same_idle_prefix_at_the_same_boundary() {
 /// renumbers the entries it still holds by the parked clock, so the first
 /// idle eviction is the parked-oldest entry, as it was before the restart.
 /// This pins the rank logic; `restore_warm_restart` feeds it each record's
-/// parked `last_used` and boot `seq`.
+/// parked `last_used` and boot `seq` (the device arm is #552).
 #[test]
 fn a_warm_boot_restores_the_parked_eviction_order() {
     let mut cache = std::collections::VecDeque::new();
@@ -277,7 +278,7 @@ fn a_warm_boot_restores_the_parked_eviction_order() {
     );
 }
 
-/// growth runs before the step plan while `self.cached` is
+/// Review note 1: growth runs before the step plan while `self.cached` is
 /// still live, so its idle-prefix eviction is real. The lane's next page is
 /// funded by an idle entry's returned lease, not by a cache that a moved-out
 /// `cached` made invisible.
@@ -291,7 +292,7 @@ fn pool_growth_evicts_an_idle_prefix_at_the_plan_boundary() {
     let mut lane = test_live(conn);
     lane.slot = 0;
     lane.pending = 0;
-    lane.ids = vec![1; 16];
+    lane.ids = vec![1; 16].into();
     lane.steps = 16; // the 33rd token crosses into page 2
     let lease = pool.lease(2).expect("two admission pages");
     lane.pages = lease.pages().iter().map(|page| *page as i32).collect();
@@ -332,7 +333,7 @@ fn a_replay_eight_lane_evicts_an_idle_session_before_it_ends_at_length() {
     let mut lane = test_live(conn);
     lane.slot = 0;
     lane.pending = 0;
-    lane.ids = vec![1; 453_000];
+    lane.ids = vec![1; 453_000].into();
     lane.steps = 248; // the next token crosses into page 3,542
     lane.pages = lease.pages().iter().map(|page| *page as i32).collect();
     lane.pool_lease = Some(lease);
@@ -385,7 +386,7 @@ fn a_replay_eight_lane_with_no_idle_session_is_reported_for_world_retirement() {
     let mut lane = test_live(conn);
     lane.slot = 0;
     lane.pending = 0;
-    lane.ids = vec![1; 453_000];
+    lane.ids = vec![1; 453_000].into();
     lane.steps = 248;
     lane.pages = lease.pages().iter().map(|page| *page as i32).collect();
     lane.pool_lease = Some(lease);
@@ -402,7 +403,7 @@ fn a_replay_eight_lane_with_no_idle_session_is_reported_for_world_retirement() {
     drop(hold);
 }
 
-/// a lane whose sampler left the settle sentinel publishes
+/// Review note 2: a lane whose sampler left the settle sentinel publishes
 /// no next token, so growth must neither evict for it nor spend the page the
 /// decoding lane needs. Without the skip it would take the free page and
 /// starve its sibling into a world-wide end.
@@ -432,7 +433,7 @@ fn pool_growth_skips_a_lane_that_settles_before_the_step() {
         let mut lane = test_live(conn);
         lane.slot = slot;
         lane.pending = pending;
-        lane.ids = vec![1; 16];
+        lane.ids = vec![1; 16].into();
         // 16 prompt tokens + 15 committed steps = 31; the next token is 32
         // and crosses into page 2.
         lane.steps = 15;
@@ -466,7 +467,7 @@ fn pool_growth_skips_lanes_the_plan_will_retire() {
         let mut lane = test_live(conn);
         lane.slot = slot;
         lane.pending = 0;
-        lane.ids = vec![1; 16];
+        lane.ids = vec![1; 16].into();
         lane.steps = 15; // the 32nd token crosses into page 2
         let lease = pool.lease(1).expect("one admission page");
         lane.pages = lease.pages().iter().map(|page| *page as i32).collect();

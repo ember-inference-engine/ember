@@ -2,6 +2,8 @@
 //! prefill, plus its readback; moved out of `serve.rs` unchanged (wave 1).
 use super::*;
 
+pub(super) mod pipeline;
+
 /// Direct all-ones `admission_grammar_mask` write without allocating an
 /// intermediate `Vec<u32>` (`u32::MAX.to_le_bytes()` is `[0xFF; 4]`).
 #[inline]
@@ -22,6 +24,93 @@ pub(super) fn disabled_admission_mask_write(
         synchronous: false,
         stream: None,
     }
+}
+
+/// Minimum active rank prefill lanes (including the lane being admitted)
+/// required to lift non-terminal `EncoderOnly` prefill chunks above
+/// `--admission-prefill-chunk` while decode lanes are active.
+///
+/// Mirrors Flare's `WIDE_ENCODER_BACKLOG_UNCAP_LANES = 2`: a lone sporadic
+/// joiner stays capped at `--admission-prefill-chunk` (2,048) to protect
+/// low-concurrency decode ITL, and cold-ramp non-pioneers (`active_decode == 0`)
+/// stay capped at `--admission-prefill-chunk` so `#2137` shared-head pioneers
+/// (admitted with `cap = None`) retain exclusive `prefill4096` priority to
+/// publish the shared head first. Once decode is active and a sustained
+/// prefill backlog (`>= 2` active prefill lanes on this rank) forms,
+/// non-terminal `EncoderOnly` chunks widen to `--prefill-chunk` (4,096) while
+/// closing `terminal_prefill*` chunks stay capped at
+/// `--admission-prefill-chunk` so `#2179` `HeteroSplit` overlap stays intact.
+const JOIN_ENCODER_BACKLOG_UNCAP_LANES: u64 = 2;
+
+/// Resolve the optional `(slot, pages)` page-table row upload for a dense batch
+/// prefill launch.
+///
+/// DSV4.1 / ABI-6 maintenance graphs (`init*`, `restore*`, `snapshot*`) do not
+/// bind `page_tables` in their input contracts, yet the device maintenance
+/// kernel reads/writes `Tables[slot, endpoint / page_tokens]` whenever
+/// `consumed % page_tokens != 0` (`#2552`). Skip emission whenever the launch's
+/// staged `writes` already carry a `"page_tables"` write or the pending window
+/// has already been uploaded.
+fn dense_launch_page_table_arg<'a>(
+    state: &PrefillState,
+    slot: i64,
+    pages: &'a [i32],
+    writes: &[&ember_core::frame::FrameWrite],
+) -> Result<Option<(usize, &'a [i32])>> {
+    if writes.iter().any(|w| w.buffer == "page_tables") {
+        return Ok(None);
+    }
+    state.pending_page_table(slot, pages)
+}
+
+/// Whether `prefill_prebuild_first` must leave `state.first_rung = None`.
+///
+/// Launches backed by [`crate::contract_stage::DeferredLocalLaunches`]
+/// (`init*`/`restore*`/`resume*`) hold zero entries in `state.frame.writes`
+/// and execute directly through the zero-materialization
+/// `enqueue_local_stage_writes_opt_page_table` / `LocalStateBurstArena` path
+/// with `AdmissionResident` elision. Skipping `prefill_prebuild_first` keeps
+/// `first_rung == None` (preserving `LocalStateBurstArena` eligibility and
+/// avoiding `FrameWrite` materialization or stale deferred sequence words).
+#[inline]
+fn should_skip_prefill_prebuild_first(state: &PrefillState) -> bool {
+    state.next != 0
+        || state.first_rung.is_some()
+        || state.reports.is_empty()
+        || state.local_launches.get(0).is_some()
+}
+
+/// Replace an existing `(buffer, offset, len)` write in-place (preserving
+/// pairwise-disjoint VA ranges for ascending-VA coalescing) or append it when
+/// absent.
+fn upsert_local_write(
+    writes: &mut Vec<ember_core::stage_contract::LocalStageWrite>,
+    replacement: ember_core::stage_contract::LocalStageWrite,
+) {
+    let len = replacement.len();
+    if let Some(existing) = writes.iter_mut().find(|w| {
+        w.buffer.as_ref() == replacement.buffer.as_ref()
+            && w.offset == replacement.offset
+            && w.len() == len
+    }) {
+        *existing = replacement;
+    } else {
+        writes.push(replacement);
+    }
+}
+
+/// Outcome of one dense prefill rung step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DenseRungOutcome {
+    /// Non-sampling, non-state-transfer rung deferred into `PendingDenseRung`
+    /// under depth-2 event-fenced pipelining; caller advances immediately to
+    /// `k + 1` with zero `cuStreamSynchronize`.
+    Deferred,
+    /// Rung drained synchronously; continue to the next rung if any remain.
+    Continue,
+    /// Rung drained synchronously and ended the ladder early (or completed the
+    /// final rung).
+    Stop,
 }
 
 impl Serving {
@@ -50,7 +139,35 @@ impl Serving {
         {
             return Ok(());
         }
+        self.drain_staged_prefill_ladder(live)
+    }
+
+    /// Drain an already-staged dense or MTP prefill ladder to completion,
+    /// routing whole-ladder runs through depth-2 event-fenced pipelining on
+    /// non-deterministic device boots (`drain_mtp_whole_ladder` /
+    /// `drain_dense_whole_ladder`) and falling back cleanly to `prefill_step`
+    /// on CPU replays, `--deterministic`, or lockstep refused restores.
+    pub(super) fn drain_staged_prefill_ladder(&mut self, live: &mut Live) -> Result<()> {
         while live.prefill.is_some() || live.mtp_prefill.is_some() {
+            if self.s.session.is_some() && !self.deterministic {
+                if live
+                    .mtp_prefill
+                    .as_ref()
+                    .is_some_and(|state| state.whole_ladder)
+                {
+                    self.drain_mtp_whole_ladder(live)?;
+                    continue;
+                }
+                if live
+                    .prefill
+                    .as_ref()
+                    .is_some_and(|state| state.whole_ladder)
+                    && !live.restore_refused()
+                {
+                    self.drain_dense_whole_ladder(live)?;
+                    continue;
+                }
+            }
             self.prefill_step(live)?;
         }
         Ok(())
@@ -92,17 +209,122 @@ impl Serving {
         Ok(staged)
     }
 
+    /// Stage one lane's prefill ladder for a multi-lane initial wave drained
+    /// through [`Self::run_initial_wave_prefill_cohorts`].
+    ///
+    /// Clears `state.whole_ladder` before arming the first Engram-consuming
+    /// rung so every lane prefetches into the concurrent
+    /// `PrearmedEngram::Gathered` pool (which `execute_packed_prefill_cohort_with_next`
+    /// stitches via `launch_with_engram_prearmed_concat`) rather than colliding
+    /// on the 2-frame `Staged` FIFO.
+    pub(super) fn prefill_begin_for_packed_cohort(
+        &mut self,
+        live: &mut Live,
+        cohort: usize,
+    ) -> Result<bool> {
+        self.note_plan_progress();
+        #[cfg(test)]
+        if self.scripted_decode {
+            return Ok(false);
+        }
+        if live.prefill.is_some() || live.mtp_prefill.is_some() {
+            if let Some(state) = live.prefill.as_mut() {
+                state.whole_ladder = false;
+            }
+            if let Some(state) = live.mtp_prefill.as_mut() {
+                state.whole_ladder = false;
+            }
+            return Ok(true);
+        }
+        let staged = self.prefill_stage_ladder(live, cohort)?;
+        if staged {
+            let Live {
+                ids,
+                prefill,
+                mtp_prefill,
+                ..
+            } = live;
+            if let Some(state) = prefill.as_mut() {
+                state.whole_ladder = false;
+                self.prefetch_first_engram_rung(ids, &state.reports, false, &mut state.prearmed)?;
+            } else if let Some(state) = mtp_prefill.as_mut() {
+                state.whole_ladder = false;
+                self.prefetch_first_engram_rung(ids, &state.reports, false, &mut state.prearmed)?;
+            }
+        }
+        Ok(staged)
+    }
+
+    /// Resolve the `(terminal_cap, encoder_cap)` pair for a continuous join.
+    ///
+    /// - Keeps `terminal_cap` at `cap` (`--admission-prefill-chunk`, 2,048) so
+    ///   closing `terminal_prefill*` launches always preserve `#2179`
+    ///   `HeteroSplit` decode overlap even if peer DP-EP ranks are decoding.
+    /// - On non-TP4 boots (`!self.world || self.is_dp_ep_world()`) whose
+    ///   package declares wide `TERMINAL_PREFILL` graphs and whose boot
+    ///   `--prefill-chunk` exceeds `cap`, lifts non-terminal `EncoderOnly`
+    ///   chunks to `--prefill-chunk` (4,096) when decode is already active and
+    ///   a prefill backlog (`active_prefill_lanes >= 2`) is queued on this
+    ///   rank.
+    /// - Leaves cold-ramp non-pioneers (`active_decode_lanes == 0`, preserving
+    ///   exclusive `prefill4096` priority for `#2137` uncapped pioneers), TP4
+    ///   lockstep worlds, non-terminal packages, `--prefill-chunk <= cap`, and
+    ///   lone sporadic joiners behind active decode completely unchanged.
+    pub(super) fn effective_join_prefill_caps(
+        &mut self,
+        cap: Option<usize>,
+    ) -> (Option<usize>, Option<usize>) {
+        let Some(join_cap) = cap else {
+            return (None, None);
+        };
+        let boot_chunk = usize::try_from(self.prefill_chunk).unwrap_or(usize::MAX);
+        if boot_chunk <= join_cap || (self.world && !self.is_dp_ep_world()) {
+            return (Some(join_cap), None);
+        }
+        self.ensure_contract_cache_ready();
+        if !self.dense_resident.contract_cache().has_terminals() {
+            return (Some(join_cap), None);
+        }
+        let active_decode = self
+            .metrics
+            .active_decode_lanes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let active_prefill = self
+            .metrics
+            .active_prefill_lanes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let widen_encoder = active_decode > 0 && active_prefill >= JOIN_ENCODER_BACKLOG_UNCAP_LANES;
+        (Some(join_cap), widen_encoder.then_some(boot_chunk))
+    }
+
     /// Stage the prefill ladder under an explicit chunk cap.
+    ///
+    /// A lane admitted from a continuous join boundary runs its whole ladder
+    /// inside [`crate::contract_stage::with_prefill_chunk_caps`], so every
+    /// builder it reaches (`plan_ladder`, `default_ladder*`,
+    /// `default_ladder_publisher`, `batch_prefill_ladder`, and
+    /// `contract_stage::ladder`/`fit_prefill_windows`) sees
+    /// `--admission-prefill-chunk` for terminal chunks (preserving `#2179`
+    /// `HeteroSplit` overlap), while allowing non-terminal `EncoderOnly`
+    /// chunks to widen to `--prefill-chunk` when decode is active and a
+    /// prefill backlog (`>= 2` prefill lanes on this rank) is queued. The cap
+    /// applies only to that lane: a cold prompt and the initial wave keep the
+    /// boot chunk. The #333 final-chunk guard runs inside the same scoped
+    /// `chunk_ladder`/`fit_prefill_windows` path, so a joiner never samples
+    /// from `prefill256` even when the boot chunk would allow it.
     pub(super) fn prefill_begin_with_cap(
         &mut self,
         live: &mut Live,
         cap: Option<usize>,
         cohort: usize,
     ) -> Result<bool> {
-        let staged = match cap {
-            Some(cap) => crate::contract_stage::with_prefill_chunk_cap(Some(cap), || {
-                self.prefill_stage_ladder(live, cohort)
-            })?,
+        let (terminal_cap, encoder_cap) = self.effective_join_prefill_caps(cap);
+        let staged = match terminal_cap {
+            Some(term_cap) => {
+                crate::contract_stage::with_prefill_chunk_caps(Some(term_cap), encoder_cap, || {
+                    self.prefill_stage_ladder(live, cohort)
+                })?
+            }
             None => self.prefill_stage_ladder(live, cohort)?,
         };
         if staged {
@@ -152,7 +374,7 @@ impl Serving {
         let Some(mut state) = live.prefill.take() else {
             return Ok(());
         };
-        if state.next != 0 || state.first_rung.is_some() || state.reports.is_empty() {
+        if should_skip_prefill_prebuild_first(&state) {
             live.prefill = Some(state);
             return Ok(());
         }
@@ -203,18 +425,13 @@ impl Serving {
             .staging
             .launch_index
             .get_or_insert_with(|| state.frame.launch_index());
-        let mut writes = Vec::with_capacity(launch_index.indices(0).len() + extra_writes.len());
-        let skip_staging = std::env::var_os("EMBER_SKIP_STAGING").is_some();
-        unskipped_into(
-            launch_index
-                .indices(0)
-                .iter()
-                .map(|&i| &state.frame.writes[i])
-                .chain(extra_writes.iter()),
-            &self.s.dir,
-            skip_staging,
-            &mut writes,
-        );
+        let writes: Vec<&ember_core::frame::FrameWrite> = launch_index
+            .indices(0)
+            .iter()
+            .map(|&i| &state.frame.writes[i])
+            .chain(extra_writes.iter())
+            .collect();
+        let writes_have_page_tables = writes.iter().any(|w| w.buffer == "page_tables");
         let mut immediate = Vec::with_capacity(writes.len());
         let mut deferred = Vec::new();
         for w in writes {
@@ -222,7 +439,7 @@ impl Serving {
             // now: the state command block and grammar rows are shared, the
             // reserved frame/sequence words (and every single-instance scalar)
             // select this launch's completion row, and a stale selector makes
-            // the launch publish into another frame. Everything else is
+            // the launch publish into another frame (#570). Everything else is
             // lane-scoped and safe to copy off the boundary.
             if prebuild_defers(&self.s.plan, w) {
                 deferred.push(w.clone());
@@ -254,7 +471,7 @@ impl Serving {
                         }
                         // On `Err`, `staged_owner` drops with `is_enqueued()`
                         // still true and automatically leaks all submitted
-                        // pageable bytes; `prefill_upload.unsynced`
+                        // pageable bytes (#563); `prefill_upload.unsynced`
                         // remains armed for the pinned path.
                         synced
                     }
@@ -290,6 +507,9 @@ impl Serving {
                 return Err(error);
             }
         }
+        if writes_have_page_tables {
+            state.page_table_window_len = 0;
+        }
         state.first_rung = Some(PrefillRung { deferred });
         live.prefill = Some(state);
         Ok(())
@@ -301,6 +521,15 @@ impl Serving {
         // lane its own read-ahead; a lane that takes the MTP path, is gone, or
         // has no handle falls back to the synchronous range stage.
         //
+        // A per-lane `decode1` wave has no read-ahead at all: its prefill must
+        // reproduce the serial single-request launch byte for byte, and the
+        // serial path stages no Engram rows. Staging them here changes the
+        // layer-1 state (the first band after `state_row + 0x10800`) and every
+        // later band, which is the per-lane prefill divergence this probe
+        // found. The batched family stages nothing by default for the same
+        // reason (docs/181); only an explicit
+        // The pre-#434 host read-ahead no longer exists: every arm delivers
+        // through the mailbox (full) or stages nothing (skip).
         if live.gone {
             // The plan, not this rank, decides whether a gone lane still
             // launches. A lane the current plan names keeps running exactly
@@ -314,10 +543,19 @@ impl Serving {
                 .is_some_and(|plan| plan.launches_lane(live.slot));
             if !planned {
                 live.done = true;
-                note_offline_completion(&mut self.metrics, &live.chunk.id, 0);
+                note_offline_completion(&mut self.metrics, live.public_id(), 0);
                 return Ok(false);
             }
         }
+        // The plan carries the world's prefix start, and it is the value the
+        // ladder stages for a lane the plan priced. Only the wave-start plan is
+        // submitted before its prefills, and `planned_prefill_slots` names the
+        // slots it priced, so only those may be constrained here: a join's slot
+        // may still be named by the previous request's plan (the slot was
+        // reused) and that plan's turn list never named this lane. A join's
+        // rung is checked against `work.prefill` in `prefill_joiner_turns`, and
+        // its prefix is the admission decision the plan applies (the join
+        // restore of `docs/458-plan-work-and-hit-lane.md`).
         let mut resume = live.resume;
         if let Some(planned) = self
             .current_plan
@@ -346,14 +584,25 @@ impl Serving {
         // cannot execute is routed here, before any rung is staged: the dense
         // ladder stages the client's own sampling block, and no speculative
         // prefill or round is attempted on a request the verifier would fail
-        // closed. The support fact is separate from
+        // closed (docs/spec-reject.md). The support fact is separate from
         // `mtp_eligible` because an ineligible lane historically kept the
         // publisher ladder selection, which includes the speculative tail; a
         // filtered lane must not reach that tail.
         let sampling_supported = self.mtp_sampling_supported(&live.sampling);
         let mtp_eligible = self.mtp_lane_eligible(live, sampling_supported);
         live.prefill_cohort = cohort;
-        let (mut arm, mut arm_reason) = if mtp_eligible {
+        let (mut arm, mut arm_reason) = if live.needs_packed_mask() {
+            // The prefix lookup already excluded dense-staged checkpoints.
+            // Do not take a dense/spec calibration probe for a pinned arm.
+            anyhow::ensure!(
+                mtp_eligible && live.checkpoint_arm != Some(StateArm::Dense),
+                "packed DSML verification requires a speculative prefill and checkpoint"
+            );
+            (
+                crate::mtp_serve::SpecArm::Speculative,
+                crate::mtp_serve::ArmReason::PackedGrammar,
+            )
+        } else if mtp_eligible {
             self.mtp_speculation_arm(cohort, live.slot)
         } else {
             (
@@ -368,7 +617,7 @@ impl Serving {
         // arm can be speculative, but a dense checkpoint is still the fact
         // that forbids it. A package with no dense graphs has no dense arm to
         // fall back to: the hit settles to a fresh destination row below
-        //
+        // (docs/design/mtp-only-packages.md).
         if mtp_eligible
             && self.dense_decode
             && live.checkpoint_arm == Some(StateArm::Dense)
@@ -390,6 +639,10 @@ impl Serving {
         ) {
             live.resume.snapshot_slot = resume.snapshot_slot;
         }
+        // Both arms are traced: a speculative admission returns into its
+        // ladder below, and before this line it left no `[mtp] arm` record at
+        // all — the #609 post-merge receipt (comment 27049) had to read the
+        // C16 lane's arm off its step lines.
         if self.mtp && crate::serve_log::trace_arms_enabled() {
             serve_out!(
                 "[mtp] arm slot={} cohort={} arm={} reason={}",
@@ -418,64 +671,108 @@ impl Serving {
         let allow_mtp = !mtp_eligible && sampling_supported && live.logprobs.is_none();
         // The batched path has a step plan (step 0 is submitted before this
         // call), so its prefill-split checkpoint is the planned ladder's. A
-        // single-request path in a world has no plan: it stages no snapshot,
-        // so no rank-local row becomes a gated launch.
-        let allow_checkpoint = self.current_plan.is_some() || !self.world;
-        let (names, windows) = self.plan_ladder(
-            live.ids.len(),
-            budget,
-            &resume,
-            &[],
-            None,
-            allow_mtp,
-            allow_checkpoint,
-            live.session_boundary,
-            live.exact_end_ok,
-            // A lane never carries a request-level cache bypass: such a row is
-            // deferred to the single path at admission.
-            false,
-            // The batch decode path stages each step from `decode_batch`; the
-            // planned decode launches are cut below before the first one runs,
-            // so do not build them for a budget that can be the whole window.
-            false,
-        )?;
-        // This lane's decode steps are not staged from its prefill ladder: the
-        // batch decode path stages each step from `decode_batch`. Cut the plan at
-        // the first decode launch so a 512-token budget does not build 511
-        // launches that this loop never runs. With prefix reuse off no reader can
-        // consume a snapshot row either, so its launch and frame are dropped.
-        // Launch order and count up to the first decode are unchanged, which is
-        // the shape every rank's gate sees.
-        let (names, windows) = batch_prefill_ladder(names, windows, self.prefix_cache);
-        let placement = crate::contract_stage::Placement {
-            slot: live.slot,
-            state_slot: live.state_slot,
-            execution_rows: 1,
-            page_base: live.resume.page_base,
-            pages: live.pages.clone(),
-            backed_pages: self.backed_pages(),
-            feature_slot: -1,
-            audio_feature_slot: -1,
-            eos_count: None,
+        // DP-EP wave runs `snapshot*` rank-locally ungated without `current_plan`,
+        // so it also permits checkpoints. A TP single-request path in a world
+        // has no plan: it stages no snapshot, so no rank-local row becomes a
+        // gated launch.
+        let allow_checkpoint =
+            (self.current_plan.is_some() || !self.world || self.is_dp_ep_world())
+                && live.images.is_empty();
+        // Validate `page_tables[live.slot]` bounds on the host before staging
+        // so DSV4.1 / ABI-6 `init*`/`restore*` rungs (whose contracts do not
+        // bind `page_tables`) fuse the row upload into launch 0 identically to
+        // `stage_mtp_lane` (`#2552` parity for dense batch ladders).
+        if let Some(s) = self.s.session.as_ref() {
+            let _ =
+                crate::session::page_table_row_target(s, live.slot.max(0) as usize, &live.pages)?;
+        }
+        let dual =
+            self.try_stage_dual_checkpoint_dense_lane(live, resume, budget, allow_checkpoint)?;
+        let staged = if let Some(dual) = dual {
+            dual
+        } else {
+            let (names, windows) = self.plan_ladder_cached(
+                live.ids.len(),
+                budget,
+                &resume,
+                &live.images,
+                None,
+                allow_mtp,
+                allow_checkpoint,
+                live.session_boundary,
+                live.exact_end_ok,
+                live.cold_reply_head || live.cold_shared_head,
+                // Ordinary client controls still defer to the single path. The
+                // internal DP-EP self-test lane carries its bypass here and through
+                // every later narrow restage.
+                live.cache_bypass(),
+                // The batch decode path stages each step from `decode_batch`; the
+                // planned decode launches are cut below before the first one runs,
+                // so do not build them for a budget that can be the whole window.
+                false,
+            )?;
+            // This lane's decode steps are not staged from its prefill ladder: the
+            // batch decode path stages each step from `decode_batch`. Cut the plan at
+            // the first decode launch so a 512-token budget does not build 511
+            // launches that this loop never runs. With prefix reuse off (or on an
+            // image lane, which never stores a text prefix) no reader can consume a
+            // snapshot row either, so its launch and frame are dropped.
+            // Launch order and count up to the first decode are unchanged, which is
+            // the shape every rank's gate sees.
+            let (names, windows) =
+                batch_prefill_ladder(names, windows, self.prefix_cache && live.images.is_empty());
+            let feature_slot = if live.images.is_empty() {
+                -1
+            } else {
+                let slot = live.vision_feature_slot();
+                anyhow::ensure!(
+                    slot >= 0,
+                    "an image batch lane was admitted without a leased vision feature slot"
+                );
+                slot
+            };
+            let mut staged_resume = resume;
+            let virtual_transfers = self.stage_overflow_transfers(&mut staged_resume)?;
+            let placement = crate::contract_stage::Placement {
+                slot: live.slot,
+                state_slot: live.state_slot,
+                execution_rows: 1,
+                page_base: live.resume.page_base,
+                pages: &live.pages,
+                backed_pages: self.backed_pages(),
+                feature_slot,
+                audio_feature_slot: -1,
+                eos_count: None,
+            };
+            let refs: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+            let elide_neutral_hist = !self.deterministic;
+            let (contracts, plan, _, cache) = self.contract_stage_parts();
+            cache.ensure_ready(contracts, plan);
+            let sentinel_staged = cache.pending_token_capacity().is_some();
+            let (frame, local_launches, reports) =
+                crate::contract_stage::ladder_compiled_serving_deferred(
+                    cache,
+                    contracts,
+                    plan,
+                    &refs,
+                    &live.ids,
+                    Some(staged_resume),
+                    budget,
+                    &live.sampling,
+                    &live.images,
+                    &windows,
+                    placement,
+                    elide_neutral_hist,
+                )?;
+            (
+                frame,
+                local_launches,
+                reports,
+                sentinel_staged,
+                virtual_transfers,
+            )
         };
-        let refs: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
-        let sentinel_staged = self
-            .load_plan()
-            .buffers
-            .iter()
-            .any(|b| b.name == "request_pending_token");
-        let (frame, reports) = crate::contract_stage::ladder(
-            &self.contracts,
-            self.load_plan(),
-            &refs,
-            &live.ids,
-            Some(resume),
-            budget,
-            &live.sampling,
-            &[],
-            &windows,
-            placement,
-        )?;
+        let (frame, local_launches, reports, sentinel_staged, virtual_transfers) = staged;
         // The fitted report list is authoritative: `fit_prefill_windows` can
         // split a window the named graph cannot hold, so it may contain more
         // launches than `names`. `prefill_step` therefore budgets the walk by
@@ -493,14 +790,20 @@ impl Serving {
         );
         live.prefill = Some(Box::new(PrefillState {
             frame,
+            local_launches,
             reports,
             next: 0,
             first_rung: None,
             sentinel_staged,
             cohort,
             prearmed: None,
-            whole_ladder: true,
+            // A DP-EP rung may be interrupted even with one local lane: a peer
+            // can elect a collective on which this rank is zero-live. Keep
+            // Engram lookahead host-deferred until this lane actually launches.
+            whole_ladder: !self.is_dp_ep_world(),
             staging: Default::default(),
+            page_table_window_len: live.pages.len(),
+            virtual_transfers,
         }));
         Ok(true)
     }
@@ -529,31 +832,53 @@ impl Serving {
         kind: u64,
         refusal: StateTransferRefusal,
     ) -> Result<BatchTransferAction> {
-        if kind == crate::contract_stage::kind::RESTORE && live.resume.prefix_len > 0 {
+        let will_replan =
+            transfer_refusal_action(kind, self.kv_pool.is_none()) == TransferRefusal::Refill;
+        let logged_restore =
+            kind == crate::contract_stage::kind::RESTORE && live.resume.prefix_len > 0;
+        if logged_restore {
             self.metrics.prefix_refused_restores += 1;
+            self.note_wide_restore_refusal(live, &report.graph, will_replan, &refusal);
+            self.release_dual_checkpoint(live);
             self.invalidate_prefix_entry(
                 live.resume.prefix_slot,
                 "refused restore completion record",
             );
         }
         // A refused split snapshot may have rewritten a reuse hit's own row
-        // before the package rejected it. The request continues (or ends) with
-        // no committed checkpoint, so the entry must not stay advertised at
-        // the old span.
-        if kind == crate::contract_stage::kind::SNAPSHOT && live.resume.prefix_len > 0 {
-            self.invalidate_reused_row(
-                live.resume.prefix_slot,
-                live.resume.snapshot_slot,
-                "a split snapshot writing its reused row was refused",
-            );
+        // before the package rejected it. Clear the boundary unconditionally,
+        // release any in-flight dual-checkpoint reservation fail-closed (so a
+        // refused primary snapshot can never later publish via a surviving
+        // secondary boundary), count the refused snapshot in telemetry, and
+        // invalidate any reused row so no unwritten checkpoint is published.
+        if kind == crate::contract_stage::kind::SNAPSHOT {
+            live.cache_boundary = 0;
+            self.release_dual_checkpoint(live);
+            self.metrics.prefix_refused_snapshots =
+                self.metrics.prefix_refused_snapshots.saturating_add(1);
+            let total = self.metrics.prefix_refused_snapshots;
+            self.note_prefix_refusal(format!(
+                "[  warn  ] Prefix.  lane {} refused a snapshot checkpoint: {refusal} \
+                 (ember_prefix_refused_snapshots_total={total})",
+                live.slot
+            ));
+            if live.resume.prefix_len > 0 {
+                self.invalidate_reused_row(
+                    live.resume.prefix_slot,
+                    live.resume.snapshot_slot,
+                    "a split snapshot writing its reused row was refused",
+                );
+            }
         }
-        if transfer_refusal_action(kind, self.kv_pool.is_none()) == TransferRefusal::Refill {
-            serve_err!(
-                "[  warn  ] Prefix.  lane {} refused a restore hit: {refusal}; re-planning \
-                 the lane as a full prefill (ember_prefix_refused_restores_total={})",
-                live.slot,
-                self.metrics.prefix_refused_restores
-            );
+        if will_replan {
+            if !logged_restore {
+                serve_err!(
+                    "[  warn  ] Prefix.  lane {} refused a restore hit: {refusal}; re-planning \
+                     the lane as a full prefill (ember_prefix_refused_restores_total={})",
+                    live.slot,
+                    self.metrics.prefix_refused_restores
+                );
+            }
             live.hit_refused = true;
             // Keep `prefix_slot`: `prefix_len = 0` is the miss signal, and the
             // finalizer/abandon paths still need the admitted slot to release
@@ -597,7 +922,7 @@ impl Serving {
             // A speculative ladder reports the same span the dense one does:
             // its first rung's start to the rung that empties it, scheduling
             // gaps included. Every `--mtp` turn used to report `prefill_us 0`
-            //, so a receipt could not separate the speculative
+            // (`docs/559`), so a receipt could not separate the speculative
             // prefill from its queue.
             let began = match live.per_request.prefill_started {
                 Some(began) => began,
@@ -609,8 +934,33 @@ impl Serving {
                     now
                 }
             };
+            let mtp_rung = live.mtp_prefill.as_ref().and_then(|state| {
+                state.reports.get(state.next).map(|report| {
+                    (
+                        state.next,
+                        report.prompt_end.saturating_sub(report.prompt_start),
+                    )
+                })
+            });
+            let rung_began =
+                (self.s.session.is_some() && !self.deterministic && mtp_rung.is_some())
+                    .then(std::time::Instant::now);
             let step = self.mtp_prefill_step(live);
+            if step.is_ok() {
+                if let (Some(began), Some((next_before, tokens))) = (rung_began, mtp_rung) {
+                    let advanced = match live.mtp_prefill.as_ref() {
+                        Some(state) => state.next > next_before,
+                        None => !live.restore_refused(),
+                    };
+                    if advanced {
+                        let wall_us =
+                            u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        self.prefill_rung_costs.observe(tokens, wall_us);
+                    }
+                }
+            }
             if step.is_ok() && live.mtp_prefill.is_none() {
+                live.release_vision_resources();
                 live.per_request.prefill_measured = true;
                 let finished = std::time::Instant::now();
                 #[cfg(test)]
@@ -651,6 +1001,11 @@ impl Serving {
         // plan retires the lane, and leaving the ladder here would skip rungs
         // its peers still launch (the launch gate then parks them). Record the
         // local failure and keep the ladder lockstep.
+        let tokens = state.reports.get(k).map_or(0, |report| {
+            report.prompt_end.saturating_sub(report.prompt_start)
+        });
+        let rung_began =
+            (self.s.session.is_some() && !self.deterministic).then(std::time::Instant::now);
         let mut launched = false;
         let stop = match self.prefill_launch(live, &mut state, k, &mut launched) {
             Ok(stop) => stop,
@@ -665,9 +1020,16 @@ impl Serving {
             }
             Err(e) => return Err(e),
         };
+        if launched {
+            if let Some(began) = rung_began {
+                let wall_us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+                self.prefill_rung_costs.observe(tokens, wall_us);
+            }
+        }
         if !stop && state.next < state.reports.len() {
             live.prefill = Some(state);
         } else {
+            live.release_vision_resources();
             live.per_request.prefill_measured = true;
             live.per_request.prefill_us =
                 u64::try_from(prefill_began.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -710,7 +1072,29 @@ impl Serving {
                 ));
             }
         }
+        let (v_restore, v_snapshot) = state.virtual_transfers.resolve_for_graph(
+            &self.contracts.model.graphs,
+            &report.graph,
+            report.boundary,
+        );
+        if let Some((vsrc, xfer)) = v_restore {
+            self.enqueue_virtual_overflow_restore(vsrc, xfer)?;
+        }
+        // Under DP-EP, route every replay rung (`init*`, `restore*`,
+        // `snapshot*`, `resume*`, `prefill*`, `terminal_prefill*`) through the
+        // real `Serving::launch` seam so rank-local maintenance rungs exercise
+        // the ungated path and EP-collective rungs enter the real `LaunchGate`.
+        if self.is_dp_ep_world() {
+            self.launch(0, &report.graph)?;
+        }
+        if let Some((vdst, xfer)) = v_snapshot {
+            self.enqueue_virtual_overflow_snapshot(vdst, xfer)?;
+        }
         *launched = true;
+        self.metrics
+            .phase
+            .live_tokens()
+            .record_prefill(report.prompt_end.saturating_sub(report.prompt_start) as u64);
         crate::serve::sim4::sleep_prefill();
         crate::serve::sim4::note_prefill(live.slot, &report.graph);
         // The production method records the staged boundary before it reads the
@@ -756,7 +1140,7 @@ impl Serving {
             });
         #[cfg(test)]
         let row = crate::serve::sim4::maybe_refused_row(kind, row);
-        let refusal = state_transfer_refusal(kind, &live.resume, &row, facts);
+        let refusal = state_transfer_refusal_no_retry(kind, &live.resume, &row, facts);
         match self.apply_state_transfer_decision(live, state.cohort, report, kind, refusal)? {
             TransferDecision::Stop => Ok(true),
             // A replay has no device to stage or launch. Its scripted
@@ -772,6 +1156,251 @@ impl Serving {
         }
     }
 
+    /// Drain a whole-ladder staged dense prefill in `prepare_live` using
+    /// depth-2 event-fenced pipelining across consecutive non-sampling chunks,
+    /// preserving identical refusal, publication, and timing semantics to
+    /// looping [`Self::prefill_step`].
+    fn drain_dense_whole_ladder(&mut self, live: &mut Live) -> Result<()> {
+        let Some(mut state) = live.prefill.take() else {
+            return Ok(());
+        };
+        if state.next >= state.reports.len() {
+            return Ok(());
+        }
+        let prefill_began = match live.per_request.prefill_started {
+            Some(began) => began,
+            None => {
+                let now = std::time::Instant::now();
+                live.per_request.prefill_started = Some(now);
+                now
+            }
+        };
+        let mut pending: Option<pipeline::PendingDenseRung> = None;
+        let mut stop = false;
+        while state.next < state.reports.len() {
+            let k = state.next;
+            state.next += 1;
+            self.prefill_launches = self.prefill_launches.saturating_add(1);
+            let tokens = state.reports.get(k).map_or(0, |report| {
+                report.prompt_end.saturating_sub(report.prompt_start)
+            });
+            let rung_began =
+                (self.s.session.is_some() && !self.deterministic).then(std::time::Instant::now);
+            let mut launched = false;
+            let mode = pipeline::SliceTurnPlan::whole_ladder(state.whole_ladder);
+            let outcome = match self.prefill_launch_step(
+                live,
+                &mut state,
+                k,
+                &mut launched,
+                &mut pending,
+                rung_began,
+                mode,
+            ) {
+                Ok(outcome) => outcome,
+                Err(e) if launched && live.restore_refused() && !self.context_dead => {
+                    debug_assert!(pending.is_none());
+                    if live.failure.is_none() {
+                        live.failure = Some(e);
+                    }
+                    if state.next < state.reports.len() {
+                        live.prefill = Some(state);
+                    }
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
+            match outcome {
+                DenseRungOutcome::Deferred => continue,
+                DenseRungOutcome::Continue => {
+                    if launched {
+                        if let Some(began) = rung_began {
+                            let wall_us =
+                                u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            self.prefill_rung_costs.observe(tokens, wall_us);
+                        }
+                    }
+                    if live.restore_refused() && state.next < state.reports.len() {
+                        // A refused restore switched to lockstep suffix
+                        // execution; hand remaining rungs back to `prefill_step`.
+                        live.prefill = Some(state);
+                        return Ok(());
+                    }
+                }
+                DenseRungOutcome::Stop => {
+                    if launched {
+                        if let Some(began) = rung_began {
+                            let wall_us =
+                                u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            self.prefill_rung_costs.observe(tokens, wall_us);
+                        }
+                    }
+                    stop = true;
+                    break;
+                }
+            }
+        }
+        debug_assert!(
+            pending.is_none(),
+            "final dense prefill rung must drain synchronously"
+        );
+        if !stop && state.next < state.reports.len() {
+            live.prefill = Some(state);
+        } else {
+            live.release_vision_resources();
+            live.per_request.prefill_measured = true;
+            live.per_request.prefill_us =
+                u64::try_from(prefill_began.elapsed().as_micros()).unwrap_or(u64::MAX);
+        }
+        Ok(())
+    }
+
+    /// Execute a contiguous multi-turn boundary slice (`turns.len() >= 2`, all
+    /// naming `live.slot`) of a staged dense prefill ladder using depth-2
+    /// event-fenced pipelining across interior turns and draining synchronously
+    /// on the slice's terminal turn before yielding back to decode.
+    ///
+    /// Keeps `state.whole_ladder == false` throughout so the terminal turn arms
+    /// the next boundary's Engram lookahead as `Deferred` and preserves every
+    /// chunk-stepped join invariant.
+    pub(super) fn drain_dense_prefill_slice(
+        &mut self,
+        live: &mut Live,
+        turns: &[crate::launch_plan::PrefillTurn],
+        runnable_joiners: usize,
+        cross_rank: bool,
+        advanced: &mut Vec<i64>,
+    ) -> Result<()> {
+        let mut pending: Option<pipeline::PendingDenseRung> = None;
+        for (turn_idx, turn) in turns.iter().enumerate() {
+            let staged = live
+                .prefill
+                .as_ref()
+                .and_then(|state| state.reports.get(state.next))
+                .map(|r| (r.prompt_start, r.prompt_end));
+            if staged != Some((turn.start, turn.end)) {
+                debug_assert!(
+                    pending.is_none(),
+                    "interior turn only pipelines when the next planned turn matches reports[k + 1]"
+                );
+                if advanced.contains(&turn.slot) && (staged.is_none() || !cross_rank) {
+                    continue;
+                }
+                anyhow::bail!(
+                    "launch plan: slot {} plans prefill window [{}, {}) but this rank staged \
+                     {staged:?}",
+                    turn.slot,
+                    turn.start,
+                    turn.end
+                );
+            }
+            #[cfg(test)]
+            self.prefill_turns.push(turn.slot);
+            if live.per_request.join_runnable == 0 {
+                live.per_request.join_runnable = runnable_joiners;
+            }
+            let Some(mut state) = live.prefill.take() else {
+                continue;
+            };
+            state.whole_ladder = false;
+            let prefill_began = match live.per_request.prefill_started {
+                Some(began) => began,
+                None => {
+                    let now = std::time::Instant::now();
+                    live.per_request.prefill_started = Some(now);
+                    now
+                }
+            };
+            let k = state.next;
+            state.next += 1;
+            self.prefill_launches = self.prefill_launches.saturating_add(1);
+            let tokens = state.reports.get(k).map_or(0, |report| {
+                report.prompt_end.saturating_sub(report.prompt_start)
+            });
+            let rung_began =
+                (self.s.session.is_some() && !self.deterministic).then(std::time::Instant::now);
+            let next_matches = turns.get(turn_idx + 1).is_some_and(|next_turn| {
+                state.reports.get(k + 1).is_some_and(|r| {
+                    (r.prompt_start, r.prompt_end) == (next_turn.start, next_turn.end)
+                })
+            });
+            let mode = if live.restore_refused() {
+                pipeline::SliceTurnPlan::serial(false)
+            } else {
+                pipeline::plan_slice_turn(turn_idx, turns.len(), next_matches)
+            };
+            let mut launched = false;
+            let outcome = match self.prefill_launch_step(
+                live,
+                &mut state,
+                k,
+                &mut launched,
+                &mut pending,
+                rung_began,
+                mode,
+            ) {
+                Ok(outcome) => outcome,
+                Err(e) if launched && live.restore_refused() && !self.context_dead => {
+                    debug_assert!(pending.is_none());
+                    if live.failure.is_none() {
+                        live.failure = Some(e);
+                    }
+                    if state.next < state.reports.len() {
+                        live.prefill = Some(state);
+                    }
+                    advanced.push(turn.slot);
+                    continue;
+                }
+                Err(e) => {
+                    if let Some(prev) = pending.take() {
+                        let mut empty = mtp::wave_upload::PageableUploadOwner::empty();
+                        self.abort_pending_dense_rung(prev, &mut state, &mut empty, false);
+                    }
+                    return Err(e);
+                }
+            };
+            advanced.push(turn.slot);
+            match outcome {
+                DenseRungOutcome::Deferred => {
+                    live.prefill = Some(state);
+                }
+                DenseRungOutcome::Continue => {
+                    if launched {
+                        if let Some(began) = rung_began {
+                            let wall_us =
+                                u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            self.prefill_rung_costs.observe(tokens, wall_us);
+                        }
+                    }
+                    if state.next < state.reports.len() {
+                        live.prefill = Some(state);
+                    } else {
+                        live.per_request.prefill_measured = true;
+                        live.per_request.prefill_us =
+                            u64::try_from(prefill_began.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    }
+                }
+                DenseRungOutcome::Stop => {
+                    if launched {
+                        if let Some(began) = rung_began {
+                            let wall_us =
+                                u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            self.prefill_rung_costs.observe(tokens, wall_us);
+                        }
+                    }
+                    live.per_request.prefill_measured = true;
+                    live.per_request.prefill_us =
+                        u64::try_from(prefill_began.elapsed().as_micros()).unwrap_or(u64::MAX);
+                }
+            }
+        }
+        debug_assert!(
+            pending.is_none(),
+            "terminal dense slice turn must drain synchronously"
+        );
+        Ok(())
+    }
+
     /// One stored prefill launch. `Ok(true)` means the lane's prefill ladder is
     /// finished (or ended early); the state is not retained.
     pub(super) fn prefill_launch(
@@ -781,9 +1410,31 @@ impl Serving {
         k: usize,
         launched: &mut bool,
     ) -> Result<bool> {
-        // The ladder's tail syncs the stream, so the whole rung completes on
-        // the host between two decode rounds; the round trace charges it to
-        // the gap, not to the next round's span.
+        let mut no_pending = None;
+        let mode = pipeline::SliceTurnPlan::serial(state.whole_ladder);
+        let outcome =
+            self.prefill_launch_step(live, state, k, launched, &mut no_pending, None, mode)?;
+        debug_assert!(no_pending.is_none());
+        Ok(matches!(outcome, DenseRungOutcome::Stop))
+    }
+
+    /// Shared dense prefill rung step for single-step joiners, contiguous
+    /// multi-turn boundary slices, and whole-ladder depth-2 pipelining.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_launch_step(
+        &mut self,
+        live: &mut Live,
+        state: &mut PrefillState,
+        k: usize,
+        launched: &mut bool,
+        pending: &mut Option<pipeline::PendingDenseRung>,
+        rung_began: Option<std::time::Instant>,
+        mode: pipeline::SliceTurnPlan,
+    ) -> Result<DenseRungOutcome> {
+        // The ladder's tail syncs the stream (or defers to `end_event` under
+        // depth-2 pipelining), so the whole rung completes on the host between
+        // two decode rounds; the round trace charges it to the gap, not to the
+        // next round's span.
         let launch_began = std::time::Instant::now();
         // One rung of a long prefill ladder: 164k prompt tokens is ~40
         // launches and tens of seconds. The peers' plan board must see each
@@ -792,9 +1443,14 @@ impl Serving {
         self.note_plan_progress();
         #[cfg(test)]
         if self.scripted.is_some() {
+            debug_assert!(pending.is_none());
             // A CPU replay has no package or device to launch. Every other
             // part of the ladder decision below is the production one.
-            return self.prefill_launch_replay(live, state, k, launched);
+            return Ok(if self.prefill_launch_replay(live, state, k, launched)? {
+                DenseRungOutcome::Stop
+            } else {
+                DenseRungOutcome::Continue
+            });
         }
         // A prefill rung is device work between two speculative rounds; the
         // next round inherits no device-idle window across it.
@@ -804,6 +1460,26 @@ impl Serving {
             .reports
             .get(k)
             .map_or_else(|| "?".to_string(), |r| r.graph.clone());
+        let report_boundary = state.reports.get(k).and_then(|r| r.boundary);
+        let (virtual_restore, virtual_snapshot) = state.virtual_transfers.resolve_for_graph(
+            &self.contracts.model.graphs,
+            &graph,
+            report_boundary,
+        );
+        if let Some((vsrc, xfer)) = virtual_restore {
+            if let Err(error) = self.enqueue_virtual_overflow_restore(vsrc, xfer) {
+                if let Some(prev) = pending.take() {
+                    let mut empty = mtp::wave_upload::PageableUploadOwner::empty();
+                    self.abort_pending_dense_rung(prev, state, &mut empty, false);
+                }
+                return Err(error);
+            }
+        }
+        let (prompt_start, prompt_end) = state
+            .reports
+            .get(k)
+            .map_or((0, 0), |report| (report.prompt_start, report.prompt_end));
+        let tokens_span = prompt_end.saturating_sub(prompt_start);
         let words = self.grammar.as_ref().map_or(0, |boot| boot.mask_words);
         let admission = graph.starts_with("init") || graph.starts_with("restore");
         let sampling_launch = is_sampling_launch(&self.contracts, &graph);
@@ -820,14 +1496,54 @@ impl Serving {
             );
             None
         };
-        let mut extra_writes: Vec<ember_core::FrameWrite> = Vec::with_capacity(3);
         if prebuilt.is_none() && words > 0 {
-            if let Some(lane) = live.grammar.as_mut() {
+            if let Some(lane) = live.grammar.as_ref() {
                 if lane.complete {
+                    if let Some(prev) = pending.take() {
+                        let mut empty = mtp::wave_upload::PageableUploadOwner::empty();
+                        self.abort_pending_dense_rung(prev, state, &mut empty, false);
+                    }
                     live.stopped = true;
                     live.done = true;
-                    return Ok(true);
+                    return Ok(DenseRungOutcome::Stop);
                 }
+            }
+        }
+        let state_override = matches!(
+            graph.as_str(),
+            g if g.starts_with("init")
+                || g.starts_with("restore")
+                || g.starts_with("snapshot")
+        )
+        .then(|| state_word_override(&self.s, &graph))
+        .flatten();
+        let is_deferred_direct = prebuilt.is_none()
+            && !admission
+            && state.reports[k].bytes > 0
+            && live.images.is_empty()
+            && live.media.is_empty()
+            && !live.had_images
+            && prompt_end > prompt_start
+            && prompt_end <= live.ids.len()
+            && self.contracts.model.graphs.iter().any(|g| {
+                g.name == graph
+                    && matches!(
+                        g.kind,
+                        crate::contract_stage::kind::PREFILL
+                            | crate::contract_stage::kind::TERMINAL_PREFILL
+                    )
+            })
+            && state
+                .staging
+                .launch_index
+                .get_or_insert_with(|| state.frame.launch_index())
+                .indices(k)
+                .is_empty();
+        let is_local_rung = prebuilt.is_none() && state.local_launches.get(k).is_some();
+        let mut extra_writes: Vec<ember_core::FrameWrite> = Vec::new();
+        if !is_local_rung && !is_deferred_direct && prebuilt.is_none() && words > 0 {
+            extra_writes.reserve(3);
+            if let Some(lane) = live.grammar.as_ref() {
                 if admission {
                     extra_writes.push(crate::grammar_serve::admission_mask_write(
                         k,
@@ -862,70 +1578,231 @@ impl Serving {
         let profile_prefill = super::profile_prefill_enabled();
         let pref_stage = profile_prefill.then(std::time::Instant::now);
         // A prebuilt rung has already copied its lane-scoped writes; only the
-        // shared `state_*` commands wait for this launch. A rung that was not
-        // prebuilt collects and copies the whole block here, exactly as before.
+        // shared `state_*` commands wait for this launch. A deferred direct
+        // rung streams straight into `prefill_upload` (with inline grammar
+        // mask override when applicable) without allocating `FrameWrite`s at
+        // admission. Every other rung collects and copies its `state.frame`
+        // block here, exactly as before.
         let mut writes: Vec<&ember_core::frame::FrameWrite> = Vec::new();
-        let copy_writes: &[&ember_core::frame::FrameWrite] = match prebuilt.as_ref() {
-            Some(prebuilt) => {
-                writes.reserve(prebuilt.deferred.len());
-                writes.extend(prebuilt.deferred.iter());
-                &writes
+        let mut deferred_fallback: Option<ember_core::Frame> = None;
+        let mut deferred_direct_packed = false;
+        let mut local_combined_grammar: Option<Vec<ember_core::stage_contract::LocalStageWrite>> =
+            None;
+        if is_local_rung {
+            if words > 0 && (admission || sampling_launch) {
+                let base = state
+                    .local_launches
+                    .get(k)
+                    .expect("is_local_rung guarantees local_launches entry");
+                let mut combined = Vec::with_capacity(base.len() + 3);
+                combined.extend_from_slice(base);
+                let mask_opt = live.grammar.as_ref().map(|lane| lane.launch_mask());
+                if admission {
+                    upsert_local_write(
+                        &mut combined,
+                        crate::contract_stage::deferred_local::local_admission_mask_write(
+                            0, words, mask_opt,
+                        ),
+                    );
+                    upsert_local_write(
+                        &mut combined,
+                        crate::contract_stage::deferred_local::local_admission_enabled_write(
+                            0,
+                            mask_opt.is_some(),
+                        ),
+                    );
+                }
+                if sampling_launch {
+                    upsert_local_write(
+                        &mut combined,
+                        crate::contract_stage::deferred_local::local_sampling_mask_write(
+                            live.slot as usize,
+                            words,
+                            mask_opt,
+                        ),
+                    );
+                }
+                local_combined_grammar = Some(combined);
             }
-            None => {
-                let launch_index = state
-                    .staging
-                    .launch_index
-                    .get_or_insert_with(|| state.frame.launch_index());
-                let skip_staging = std::env::var_os("EMBER_SKIP_STAGING").is_some();
-                unskipped_into(
-                    launch_index
-                        .indices(k)
-                        .iter()
-                        .map(|&i| &state.frame.writes[i])
-                        .chain(extra_writes.iter()),
-                    &self.s.dir,
-                    skip_staging,
-                    &mut writes,
-                );
-                &writes
+        } else if is_deferred_direct {
+            let lane_ref = crate::contract_stage::PrefillBatchLaneRef {
+                slot: live.slot,
+                state_slot: live.state_slot,
+                generation: live.resume.generation,
+                tokens: &live.ids[prompt_start..prompt_end],
+                consumed: prompt_start as i64,
+                pages: &live.pages,
+                sampling: &live.sampling,
+                budget,
+                eos_count: self.eos.len(),
+                sample: state.reports[k].sample,
+            };
+            let mut gram_row = [(
+                0usize,
+                ember_core::stage_contract::DirectGrammarRow::Disabled,
+            )];
+            let grammar_override = (words > 0 && sampling_launch).then(|| {
+                let entry = match live.grammar.as_ref() {
+                    Some(lane) => {
+                        ember_core::stage_contract::DirectGrammarRow::Mask(lane.launch_mask())
+                    }
+                    None => ember_core::stage_contract::DirectGrammarRow::Disabled,
+                };
+                gram_row[0] = (live.slot as usize, entry);
+                ember_core::stage_contract::DirectGrammarOverride {
+                    words,
+                    rows: &gram_row[..],
+                    report_bytes:
+                        ember_core::stage_contract::DirectGrammarReportBytes::IncludeIfContractBound,
+                }
+            });
+            let allow_direct = state.page_table_window_len == 0 && state_override.is_none();
+            match self.stage_single_prefill_into_upload_with_grammar(
+                &graph,
+                &lane_ref,
+                &live.ids,
+                state.reports[k].sequence,
+                1,
+                grammar_override,
+                allow_direct,
+            ) {
+                Ok((None, _)) => {
+                    deferred_direct_packed = true;
+                }
+                Ok((Some(frame), _)) => {
+                    deferred_fallback = Some(frame);
+                }
+                Err(error) => {
+                    if let Some(prev) = pending.take() {
+                        let mut empty = mtp::wave_upload::PageableUploadOwner::empty();
+                        self.abort_pending_dense_rung(prev, state, &mut empty, false);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        let copy_writes: &[&ember_core::frame::FrameWrite] =
+            if is_local_rung || deferred_direct_packed {
+                &[]
+            } else if let Some(ref frame) = deferred_fallback {
+            writes.clear();
+            writes.extend(frame.writes.iter());
+            &writes
+        } else {
+            match prebuilt.as_ref() {
+                Some(prebuilt) => {
+                    writes.reserve(prebuilt.deferred.len());
+                    writes.extend(prebuilt.deferred.iter());
+                    &writes
+                }
+                None => {
+                    let launch_index = state
+                        .staging
+                        .launch_index
+                        .get_or_insert_with(|| state.frame.launch_index());
+                    writes.clear();
+                    writes.extend(
+                        launch_index
+                            .indices(k)
+                            .iter()
+                            .map(|&i| &state.frame.writes[i])
+                            .chain(extra_writes.iter()),
+                    );
+                    &writes
+                }
             }
         };
-        let frame_us = if prebuilt.is_some() {
+        let frame_us = if prebuilt.is_some() || deferred_direct_packed {
             0
         } else {
             pref_stage.map_or(0, |start| start.elapsed().as_micros() as u64)
         };
         let pref_copy = profile_prefill.then(std::time::Instant::now);
-        // A dense lane's state command is a launch-level override, not a
-        // contract input: the contract stages the hybrid dialect, and this
-        // run stages the package's actual reset/snapshot/restore command
-        // against the lane's own physical slot. A hybrid package is a no-op.
-        // Passing row 0 here would reset lane 0's state from every lane.
-        //
-        // Pack the rung's writes and any state override into the persistent
-        // locked `prefill_upload` arena as coalesced stream-ordered HtoD
-        // copies with no pre-launch stream sync: `self.stream` FIFO-orders
-        // these copies ahead of the graph launch, and `run_prefill_tail`'s
-        // drain proves the arena consumed before the next rung resets it
-        // (`mtp.rs` and `reply_continue.rs` already use this path).
-        let state_override = matches!(
-            graph.as_str(),
-            g if g.starts_with("init")
-                || g.starts_with("restore")
-                || g.starts_with("snapshot")
-        )
-        .then(|| state_word_override(&self.s, &graph))
-        .flatten();
-        let enqueued_any = !copy_writes.is_empty() || state_override.is_some();
-        let mut staged_owner =
-            match self.enqueue_prefill_writes(copy_writes, state_override, "batch staging") {
-                Ok(owner) => owner,
-                Err((mut owner, error)) => {
-                    self.settle_abandoned_prefill_upload(&mut owner, enqueued_any);
+        let active_local: Option<&[ember_core::stage_contract::LocalStageWrite]> = if is_local_rung
+        {
+            Some(local_combined_grammar.as_deref().unwrap_or_else(|| {
+                state
+                    .local_launches
+                    .get(k)
+                    .expect("is_local_rung guarantees local_launches entry")
+            }))
+        } else {
+            None
+        };
+        let page_table = if deferred_direct_packed {
+            None
+        } else if let Some(local_writes) = active_local {
+            let pt_res = if local_writes
+                .iter()
+                .any(|w| w.buffer.as_ref() == "page_tables")
+            {
+                Ok(None)
+            } else {
+                state.pending_page_table(live.slot, &live.pages)
+            };
+            match pt_res {
+                Ok(row) => row,
+                Err(error) => {
+                    if let Some(prev) = pending.take() {
+                        let mut empty = mtp::wave_upload::PageableUploadOwner::empty();
+                        self.abort_pending_dense_rung(prev, state, &mut empty, false);
+                    }
                     return Err(error);
                 }
-            };
+            }
+        } else {
+            match dense_launch_page_table_arg(state, live.slot, &live.pages, copy_writes) {
+                Ok(row) => row,
+                Err(error) => {
+                    if let Some(prev) = pending.take() {
+                        let mut empty = mtp::wave_upload::PageableUploadOwner::empty();
+                        self.abort_pending_dense_rung(prev, state, &mut empty, false);
+                    }
+                    return Err(error);
+                }
+            }
+        };
+        let (enqueued_any, upload_res) = if deferred_direct_packed {
+            self.enqueue_staged_prefill_or_direct(None, "batch direct staging")
+        } else if let Some(local_writes) = active_local {
+            let enq = !local_writes.is_empty() || page_table.is_some() || state_override.is_some();
+            let res = self.enqueue_local_stage_writes_opt_page_table(
+                local_writes,
+                page_table,
+                state_override,
+                "batch staging",
+            );
+            (enq, res)
+        } else {
+            let enq = !copy_writes.is_empty() || page_table.is_some() || state_override.is_some();
+            let res = self.enqueue_prefill_writes_with_page_table(
+                copy_writes,
+                page_table,
+                state_override,
+                "batch staging",
+            );
+            (enq, res)
+        };
+        let mut staged_owner = match upload_res {
+            Ok(owner) => owner,
+            Err((mut owner, error)) => {
+                if let Some(prev) = pending.take() {
+                    self.abort_pending_dense_rung(prev, state, &mut owner, enqueued_any);
+                } else {
+                    self.settle_abandoned_prefill_upload(&mut owner, enqueued_any);
+                }
+                return Err(error);
+            }
+        };
+        state.page_table_window_len = 0;
         let copy_us = pref_copy.map_or(0, |start| start.elapsed().as_micros() as u64);
+        if graph.starts_with("init") || graph.starts_with("restore") {
+            self.wave_resident
+                .invalidate_sampling_grammar_mask_slot(&self.s.staging, live.slot);
+        }
+        let accept_admission = !live.restore_refused();
+        let next_deferred_engram = self.next_deferred_engram_rung(&state.reports, k);
+        let mut prelaunched_lookahead = false;
         let launch_step: Result<_> = (|| {
             if sampling_launch {
                 let left = (budget as usize).saturating_sub(live.out.len());
@@ -943,22 +1820,16 @@ impl Serving {
                     &lanes,
                 )?;
             }
-            // The single path selects the package's lane prefill attention for
-            // a text-only prefill (`lane_prefill` in `run_contract`). A batched
-            // lane stages one prompt per launch just like the single path, so
-            // it must make the same selection: keeping the default prefill
-            // kernel here while a solo request takes the lane kernel changes
-            // row 0's logits by a bf16 ulp, which is enough to flip a genuine
-            // near-tie later in a long greedy decode (FIX-EMBER-BATCH-PREFILL-LANE).
-            let lane = lane_prefill_selected(self.lane_attn_available, true, &graph);
+            let text_only = live.images.is_empty();
+            let lane = lane_prefill_selected(self.lane_attn_available, text_only, &graph);
             let pref_build = profile_prefill.then(std::time::Instant::now);
             let exec = self.ensure_built(&graph, lane, None, None)?;
             let build_us = pref_build.map_or(0, |t| t.elapsed().as_micros() as u64);
+            let peer_exec = self.s.cuda.is_peer_copy_graph(exec);
             self.submission += 1;
             if self.trace_batch {
                 serve_out!("[ batch ] prefill {k}/{} {graph}", state.reports.len());
             }
-            let pref_exec = profile_prefill.then(std::time::Instant::now);
             let (engram_tokens, engram_live) = if self.engram_full() && self.engram_consumes(&graph)
             {
                 let tokens = self.engram_rows_for(&graph)?;
@@ -974,22 +1845,35 @@ impl Serving {
                 .reports
                 .get(k)
                 .map_or(self.submission, |report| report.sequence);
-            // A lookahead armed this rung's frame during the previous chunk. It
-            // must name the same graph and sequence; a miss is a staging bug and
-            // would otherwise launch a graph against another rung's rows. A rung
-            // that stages no Engram rows (init, restore, snapshot) leaves the arm
-            // for the first consuming rung it was staged for.
             let prearmed = Self::take_prearmed_engram(
                 &mut state.prearmed,
                 self.engram_full() && self.engram_consumes(&graph),
                 &graph,
                 sequence,
             );
-            // The always-on device/wall account arms the event pair for this rung;
-            // `EMBER_PROFILE_PREFILL` reuses it and reads `pref_exec` for its own
-            // phase clock. `Serving::launch` records `begin` once the rank gate
-            // releases and `end` behind the graph. A pair that cannot be created
-            // leaves the rung unobserved, not failed.
+            prelaunched_lookahead = match self.try_prelaunch_deferred_engram_lookahead(
+                &live.ids,
+                next_deferred_engram.as_ref(),
+                pipeline::PrelaunchEngramDecisionInput {
+                    peer_exec,
+                    no_pending_rung: pending.is_none(),
+                    arm_staged_engram: mode.arm_staged_engram,
+                    accept_admission,
+                    current_consumes_engram: engram_tokens > 0,
+                    current_has_prearmed: prearmed.is_some(),
+                    state_prearmed_empty: state.prearmed.is_none(),
+                    has_next_engram_rung: next_deferred_engram.is_some(),
+                },
+                &mut state.prearmed,
+            ) {
+                Ok(armed) => armed,
+                Err(error) => {
+                    drop(prearmed);
+                    drop(state.prearmed.take());
+                    return Err(error);
+                }
+            };
+            let pref_exec = profile_prefill.then(std::time::Instant::now);
             let perf_started = std::time::Instant::now();
             let pref_events = if self.s.session.is_some() {
                 self.arm_spec_launch_events()
@@ -1002,12 +1886,27 @@ impl Serving {
             };
             self.timeline_launch.set(None);
             let ticket = ticket?;
-            Ok((build_us, pref_exec, perf_started, pref_events, ticket))
+            Ok((
+                build_us,
+                peer_exec,
+                pref_exec,
+                perf_started,
+                pref_events,
+                ticket,
+            ))
         })();
-        let (build_us, pref_exec, perf_started, pref_events, _ticket) = match launch_step {
+        let (build_us, peer_exec, pref_exec, perf_started, pref_events, ticket) = match launch_step
+        {
             Ok(parts) => parts,
             Err(error) => {
-                self.settle_abandoned_prefill_upload(&mut staged_owner, enqueued_any);
+                if prelaunched_lookahead {
+                    drop(state.prearmed.take());
+                }
+                if let Some(prev) = pending.take() {
+                    self.abort_pending_dense_rung(prev, state, &mut staged_owner, enqueued_any);
+                } else {
+                    self.settle_abandoned_prefill_upload(&mut staged_owner, enqueued_any);
+                }
                 return Err(error);
             }
         };
@@ -1015,17 +1914,7 @@ impl Serving {
             .as_ref()
             .map_or(0, |_| self.timeline_gate_ns.get() / 1_000);
         let pref_events = pref_events.filter(|_| self.timeline_events_ok.get());
-        if pref_events.is_none() {
-            // A missing or partially recorded pair is not a graph window; the
-            // next launch must not measure its wait across it.
-            self.retired_timeline_end = None;
-        }
-        // Only a launch that armed its own ticket may finish one. A rung with
-        // no ticket (init, restore, snapshot) must leave the FIFO head for the
-        // consuming rung that owns it: admission has already armed window 0,
-        // and this rung's tail must not pop that frame. The same rule keeps
-        // such a rung from arming its successor.
-        let current_armed = _ticket.is_some();
+        let current_armed = ticket.is_some();
         // From here on the rung is on the device: a later failure in its tail
         // is not a skipped launch. `prefill_step` uses this to keep a refused
         // lane's ladder lockstep instead of leaving rungs its peers run.
@@ -1034,48 +1923,144 @@ impl Serving {
             live.cache_boundary = live.cache_boundary.max(boundary);
         }
         let launch_us = pref_exec.map_or(0, |t| t.elapsed().as_micros() as u64);
-        // The two calls below are fallible and run with the launch above
-        // still in flight. If either fails, the wave is abandoned and its
-        // rows/pages are released while the graph may still be writing
-        // them; a later wave reuses the same plan buffers. Drain the
-        // stream before returning so an abandoned prefill cannot race the
-        // next admission's staging.
-        // Build the next rung's executable now, while this launch executes.
-        // Graph instantiation is host work; leaving it until the next
-        // iteration puts it on the critical path behind this launch (a cold
-        // prefill bucket costs 0.2-0.3 s on this package). Both the build and
-        // the stream sync are fallible with the launch in flight, so the tail
-        // drains and finishes the Engram ticket before any error returns.
-        let next_rung = state.reports.get(k + 1).map(|next| {
-            (
-                next.graph.clone(),
-                next.sequence,
-                next.prompt_start,
-                next.prompt_end,
+        let record = Some((state.reports[k].frame, live.slot));
+
+        // Depth-2 retirement: while rung `k` executes on GPU, wait on rung
+        // `k - 1`'s `end_event`, release `prefill_upload_alt`, pop `k - 1`'s
+        // Engram ticket (freeing its Engram frame before `prefetch(k + 1)`),
+        // emit `k - 1`'s telemetry, and run its non-sampling publication tail.
+        if let Some(prev) = pending.take() {
+            match self.retire_pending_dense_rung(live, state, prev) {
+                Ok(false) => {}
+                Ok(true) => {
+                    // Unlikely early stop on a non-sampling rung (e.g. client
+                    // stream gone): cleanly drain launched rung `k` before
+                    // returning `Stop`.
+                    self.settle_inflight_dense_rung(record, pref_events, &mut staged_owner, ticket);
+                    return Ok(DenseRungOutcome::Stop);
+                }
+                Err(error) => {
+                    self.settle_inflight_dense_rung(record, pref_events, &mut staged_owner, ticket);
+                    return Err(error);
+                }
+            }
+        }
+        if pref_events.is_none() {
+            // Cleared strictly after `prev` retired so `prev` still measures
+            // against its predecessor end event.
+            self.retired_timeline_end = None;
+        }
+
+        let next_rung = state
+            .reports
+            .get(k + 1)
+            .map(|next| pipeline::NextEngramRung {
+                graph: next.graph.clone(),
+                sequence: next.sequence,
+                start: next.prompt_start,
+                end: next.prompt_end,
+            });
+        let prepare_next = (|| -> Result<()> {
+            if let Some(next) = next_rung.as_ref() {
+                let next_lane = lane_prefill_selected(
+                    self.lane_attn_available,
+                    live.images.is_empty(),
+                    &next.graph,
+                );
+                self.ensure_built(&next.graph, next_lane, None, None)?;
+            }
+            self.arm_post_launch_engram_lookahead(
+                &live.ids,
+                next_rung.as_ref(),
+                next_deferred_engram.as_ref(),
+                prelaunched_lookahead,
+                current_armed,
+                accept_admission,
+                mode.arm_staged_engram,
+                peer_exec,
+                &mut state.prearmed,
             )
+        })();
+        if let Err(error) = prepare_next {
+            self.settle_inflight_dense_rung(record, pref_events, &mut staged_owner, ticket);
+            drop(state.prearmed.take());
+            return Err(error);
+        }
+
+        let next_engram_unarmed = next_rung.as_ref().is_some_and(|next| {
+            self.engram_full()
+                && self.engram_consumes(&next.graph)
+                && !matches!(state.prearmed, Some(PrearmedEngram::Staged { .. }))
         });
+        let (next_needs_logprob_stage, is_state_transfer) = {
+            let graph_index = self.dp_ep_graph_index();
+            let next_logprob = next_rung.as_ref().is_some_and(|next| {
+                live.logprobs.is_some() && graph_index.is_sampling_launch(&next.graph)
+            });
+            (next_logprob, graph_index.is_state_transfer(&graph))
+        };
+        let eligibility = pipeline::PrefillPipelineEligibility {
+            deterministic: self.deterministic,
+            has_session: self.s.session.is_some(),
+            whole_ladder: mode.allow_pipeline,
+            state_write_enabled: super::state_write_enabled(),
+            has_next_rung: next_rung.is_some(),
+            is_sampling: sampling_launch || launch_samples(&state.reports, k),
+            is_state_transfer,
+            has_events: pref_events.is_some(),
+            alt_upload_unsynced: self.prefill_upload_alt.is_unsynced(),
+            next_engram_unarmed,
+            shutdown_requested: super::shutdown::requested(),
+            next_blocks_overlap: live.restore_refused() || next_needs_logprob_stage,
+        };
+        if pipeline::can_pipeline_prefill_rung(&eligibility) {
+            let (begin_event, end_event) =
+                pref_events.expect("pipeline eligibility requires recorded events");
+            std::mem::swap(&mut self.prefill_upload, &mut self.prefill_upload_alt);
+            *pending = Some(pipeline::PendingDenseRung {
+                k,
+                graph,
+                prompt_start,
+                prompt_end,
+                tokens: tokens_span,
+                record,
+                launch_began,
+                perf_started,
+                pref_stage,
+                rung_began,
+                frame_us,
+                copy_us,
+                build_us,
+                launch_us,
+                gate_us,
+                begin_event,
+                end_event,
+                engram_guard: ticket,
+                staged_owner,
+            });
+            return Ok(DenseRungOutcome::Deferred);
+        }
+
+        // Synchronous drain path. For state-transfer rungs (`init`, `restore`,
+        // `snapshot`, `resume`), enqueue the 64-byte `CompletionHeader` D2H on
+        // `self.stream` before the single stream sync so post-sync validation
+        // reads from pinned memory without a legacy stream-0 synchronous copy.
         let mut sync_start = None;
         let mut engram_start = None;
         let mut drained_ok = false;
-        let record = Some((state.reports[k].frame, live.slot));
+        let transfer_header_frame = (eligibility.is_state_transfer && self.s.session.is_some())
+            .then(|| state.reports.get(k).map(|r| r.frame))
+            .flatten();
         let tail_result = run_prefill_tail(
             self,
             |s| {
-                let Some((graph, sequence, start, end)) = next_rung.as_ref() else {
-                    return Ok(());
-                };
-                let next_lane = lane_prefill_selected(s.lane_attn_available, true, graph);
-                s.ensure_built(graph, next_lane, None, None)?;
-                if current_armed {
-                    s.prefetch_prefill_lookahead(
-                        &live.ids,
-                        graph,
-                        *sequence,
-                        *start,
-                        *end,
-                        state.whole_ladder,
-                        &mut state.prearmed,
-                    )?;
+                if let Some((vdst, xfer)) = virtual_snapshot {
+                    s.enqueue_virtual_overflow_snapshot(vdst, xfer)?;
+                }
+                if let Some(frame) = transfer_header_frame {
+                    let _ = s
+                        .wave_ahead
+                        .enqueue_transfer_header(&s.s, s.stream, frame, live.slot);
                 }
                 Ok(())
             },
@@ -1085,9 +2070,13 @@ impl Serving {
                     "prefill drain",
                     super::stall::RoundShape::prefill(record),
                 );
+                s.wave_ahead.transfer_header_passed(synced.is_ok());
                 if synced.is_ok() {
-                    s.prefill_upload.synced();
+                    s.prefill_upload_synced();
+                    s.wave_resident.commit_admission_synced();
                     drained_ok = true;
+                } else {
+                    s.wave_resident.invalidate();
                 }
                 synced
             },
@@ -1102,10 +2091,17 @@ impl Serving {
         if drained_ok {
             staged_owner.mark_drained();
         }
+        drop(ticket);
         // If `drained_ok` is false, dropping `staged_owner` with `is_enqueued()`
-        // still true automatically leaks all submitted pageable bytes
-        // while `prefill_upload.unsynced` stays armed for the pinned path.
+        // still true automatically leaks submitted pageable bytes (#563) while
+        // `prefill_upload.unsynced` stays armed for the pinned path.
         tail_result?;
+        if let Some(report) = state.reports.get(k) {
+            self.metrics
+                .phase
+                .live_tokens()
+                .record_prefill(report.prompt_end.saturating_sub(report.prompt_start) as u64);
+        }
         self.note_gap_prefill(
             live.slot,
             crate::serve::round_trace::micros(launch_began, std::time::Instant::now()),
@@ -1131,21 +2127,6 @@ impl Serving {
         }
         // The rung completed: publish it as progress for the boundary.
         self.note_plan_progress();
-        // A state transfer publishes this lane's request row. The official
-        // runtime refuses a row whose generation, submission sequence, consumed
-        // endpoint or generated count is not the request's
-        //; this ladder never read the row,
-        // so a refused or stale restore let the lane decode from state that was
-        // never transferred. Read the row from the frame this
-        // launch staged, for this lane's physical slot.
-        let graph = state
-            .reports
-            .get(k)
-            .map_or_else(String::new, |report| report.graph.clone());
-        let (prompt_start, prompt_end) = state
-            .reports
-            .get(k)
-            .map_or((0, 0), |report| (report.prompt_start, report.prompt_end));
         if let Some(report) = state.reports.get(k) {
             if let Some((kind, facts)) = state_transfer_facts(
                 &self.contracts.model.graphs,
@@ -1153,17 +2134,34 @@ impl Serving {
                 &live.resume,
                 live.generated,
             ) {
-                let read =
-                    || crate::session::read_record_header_at(&self.s, report.frame, live.slot);
-                let header = settle_state_transfer_row(kind, &live.resume, facts, read(), read)?;
-                let refusal = state_transfer_refusal(kind, &live.resume, &header, facts);
-                // A local boot (or a one-device world) keeps the rank-local
-                // re-plan; a cross-rank world decides every cache event
-                // world-wide in `apply_state_transfer_decision`.
+                let allow_recovery = std::cell::Cell::new(self.stream != 0);
+                let first = crate::session::readback::read_record_header_on_stream_or_ahead(
+                    &self.s,
+                    report.frame,
+                    live.slot,
+                    self.rank,
+                    self.stream,
+                    &allow_recovery,
+                    self.wave_ahead.take_transfer_header(),
+                );
+                let reread = || {
+                    crate::session::readback::read_record_header_on_stream_or_ahead(
+                        &self.s,
+                        report.frame,
+                        live.slot,
+                        self.rank,
+                        self.stream,
+                        &allow_recovery,
+                        None,
+                    )
+                };
+                let header =
+                    settle_state_transfer_row_no_retry(kind, &live.resume, facts, first, reread)?;
+                let refusal = state_transfer_refusal_no_retry(kind, &live.resume, &header, facts);
                 if self.apply_state_transfer_decision(live, state.cohort, report, kind, refusal)?
                     == TransferDecision::Stop
                 {
-                    return Ok(true);
+                    return Ok(DenseRungOutcome::Stop);
                 }
             }
         }
@@ -1194,7 +2192,191 @@ impl Serving {
         if sampling_launch {
             self.dump_logits()?;
         }
-        self.prefill_publish(live, state, k, &graph, sampling_launch)
+        let stop = self.prefill_publish(live, state, k, &graph, sampling_launch)?;
+        Ok(if stop {
+            DenseRungOutcome::Stop
+        } else {
+            DenseRungOutcome::Continue
+        })
+    }
+
+    /// Retire a deferred dense prefill rung after its successor has launched on
+    /// `self.stream`: synchronize on `prev.end_event`, release
+    /// `prefill_upload_alt` and `prev.staged_owner`, pop `prev`'s Engram
+    /// ticket, emit exact rung-order telemetry, and run `prefill_publish`.
+    fn retire_pending_dense_rung(
+        &mut self,
+        live: &mut Live,
+        state: &PrefillState,
+        mut prev: pipeline::PendingDenseRung,
+    ) -> Result<bool> {
+        let sync_start = prev.pref_stage.map(|_| std::time::Instant::now());
+        let waited = self.wait_event_watched(
+            "prefill pipeline drain",
+            &prev.end_event,
+            super::stall::RoundShape::prefill(prev.record),
+        );
+        if let Err(error) = waited {
+            // Leave `prefill_upload_alt` unsynced and `prev.staged_owner`
+            // enqueued (#563) so Drop leaks unproven buffers rather than
+            // freeing host memory under DMA.
+            self.wave_resident.invalidate();
+            self.retired_timeline_end = None;
+            if prev.engram_guard.is_some() {
+                let _ = self.finish_engram_delivery();
+            }
+            drop(prev.engram_guard);
+            return Err(error);
+        }
+        self.prefill_upload_alt_synced_one();
+        prev.staged_owner.mark_drained();
+        let sync_us = sync_start.map_or(0, |t| t.elapsed().as_micros() as u64);
+        let engram_start = prev
+            .pref_stage
+            .filter(|_| prev.engram_guard.is_some())
+            .map(|_| std::time::Instant::now());
+        let finished = if prev.engram_guard.is_some() {
+            self.finish_engram_delivery()
+        } else {
+            Ok(())
+        };
+        drop(prev.engram_guard);
+        if let Err(error) = finished {
+            self.retired_timeline_end = None;
+            return Err(error);
+        }
+        let engram_us = engram_start.map_or(0, |t| t.elapsed().as_micros() as u64);
+        let now = std::time::Instant::now();
+        self.metrics
+            .phase
+            .live_tokens()
+            .record_prefill(prev.prompt_end.saturating_sub(prev.prompt_start) as u64);
+        self.note_gap_prefill(
+            live.slot,
+            crate::serve::round_trace::micros(prev.launch_began, now),
+        );
+        if let Some(began) = prev.rung_began {
+            let wall_us = u64::try_from(now.duration_since(began).as_micros()).unwrap_or(u64::MAX);
+            self.prefill_rung_costs.observe(prev.tokens, wall_us);
+        }
+        let gpu_us = prev
+            .end_event
+            .elapsed_since(&prev.begin_event)
+            .map_or(-1, |ns| (ns / 1_000) as i64);
+        if let Some((device_us, wait_us)) =
+            self.read_device_window(&prev.begin_event, &prev.end_event)
+        {
+            let wall_us = u64::try_from(now.duration_since(prev.perf_started).as_micros())
+                .unwrap_or(u64::MAX);
+            self.record_round_perf(1, Shape::Prefill, wall_us, device_us, wait_us);
+        }
+        if let Some(old_end) = self.retired_timeline_end.replace(prev.end_event) {
+            self.retire_event(old_end);
+        }
+        self.retire_event(prev.begin_event);
+        self.note_plan_progress();
+        let exec_us = prev.launch_us + sync_us;
+        if let Some(start) = prev.pref_stage {
+            serve_out!(
+                "[ prefill ] lane={} graph={} stage_us={} frame_us={} \
+                     copy_us={} build_us={} exec_us={} engram_us={} \
+                     gate_us={} gpu_us={} prompt_start={} \
+                     prompt_end={}",
+                live.slot,
+                prev.graph,
+                start.elapsed().as_micros(),
+                prev.frame_us,
+                prev.copy_us,
+                prev.build_us,
+                exec_us,
+                engram_us,
+                prev.gate_us,
+                gpu_us,
+                prev.prompt_start,
+                prev.prompt_end,
+            );
+        }
+        if let Some(log) = self.step_log.as_mut() {
+            log.record_prefill(&crate::profile::PrefillRec {
+                graph: &prev.graph,
+                prompt_start: prev.prompt_start,
+                prompt_end: prev.prompt_end,
+                total_us: prev
+                    .pref_stage
+                    .map_or(0, |start| start.elapsed().as_micros() as u64),
+                frame_us: prev.frame_us,
+                copy_us: prev.copy_us,
+                build_us: prev.build_us,
+                exec_us,
+                engram_us,
+            });
+        }
+        self.prefill_publish_with_end(live, state, prev.k, &prev.graph, false, false)
+    }
+
+    /// Recover from a pre-launch failure on dense rung `k` while rung `k - 1`
+    /// is in flight in `prev`.
+    fn abort_pending_dense_rung(
+        &mut self,
+        mut prev: pipeline::PendingDenseRung,
+        state: &mut PrefillState,
+        current_staged_owner: &mut mtp::wave_upload::PageableUploadOwner,
+        enqueued_current: bool,
+    ) {
+        let _ = enqueued_current;
+        let drained = !super::shutdown::requested()
+            && self
+                .sync_stream_watched(
+                    "prefill pipeline error drain",
+                    super::stall::RoundShape::prefill(None),
+                )
+                .is_ok();
+        if drained {
+            self.prefill_upload.synced();
+            self.prefill_upload_alt.synced();
+            prev.staged_owner.mark_drained();
+            current_staged_owner.mark_drained();
+            self.retire_event(prev.begin_event);
+            self.retire_event(prev.end_event);
+        }
+        self.wave_resident.invalidate();
+        self.retired_timeline_end = None;
+        if prev.engram_guard.is_some() {
+            let _ = self.finish_engram_delivery();
+        }
+        drop(prev.engram_guard);
+        drop(state.prearmed.take());
+    }
+
+    /// Settle a just-launched dense rung `k` after a post-launch error.
+    fn settle_inflight_dense_rung(
+        &mut self,
+        record: Option<(usize, i64)>,
+        pref_events: Option<(DenseEvent, DenseEvent)>,
+        staged_owner: &mut mtp::wave_upload::PageableUploadOwner,
+        ticket: Option<crate::engram_delivery::EngramTicketGuard>,
+    ) {
+        let drained = !super::shutdown::requested()
+            && self
+                .sync_stream_watched(
+                    "prefill pipeline error drain",
+                    super::stall::RoundShape::prefill(record),
+                )
+                .is_ok();
+        if drained {
+            self.prefill_upload.synced();
+            staged_owner.mark_drained();
+            if let Some((begin, end)) = pref_events {
+                self.retire_event(begin);
+                self.retire_event(end);
+            }
+        }
+        self.wave_resident.invalidate();
+        self.retired_timeline_end = None;
+        if ticket.is_some() {
+            let _ = self.finish_engram_delivery();
+        }
+        drop(ticket);
     }
 
     /// Publish one stored prefill launch's sample and advance the lane.
@@ -1214,8 +2396,21 @@ impl Serving {
         graph: &str,
         sampling_launch: bool,
     ) -> Result<bool> {
+        self.prefill_publish_with_end(live, state, k, graph, sampling_launch, true)
+    }
+
+    fn prefill_publish_with_end(
+        &mut self,
+        live: &mut Live,
+        state: &PrefillState,
+        k: usize,
+        graph: &str,
+        sampling_launch: bool,
+        check_end: bool,
+    ) -> Result<bool> {
         let budget = live.budget;
         let before = live.out.len();
+        let gen_before = live.generated;
         let mut stopped_here = false;
         let suppressed_terminal;
         let mut publication_last: Option<i64> = None;
@@ -1406,6 +2601,20 @@ impl Serving {
             stopped_here,
             live.eos,
         );
+        self.metrics
+            .phase
+            .live_tokens()
+            .record_decode(live.generated.saturating_sub(gen_before) as u64);
+        if !live.per_request.live_cached_credited
+            && !live.restore_refused()
+            && (live.done || live.stopped || (check_end && state.next >= state.reports.len()))
+        {
+            live.per_request.live_cached_credited = true;
+            self.metrics
+                .phase
+                .live_tokens()
+                .record_cached_prompt(live.reported_cached_tokens() as u64);
+        }
         // The dense single path settles a no-publication sample before its
         // next launch; the batched prefill must do the same. Otherwise the
         // `-1` sentinel is carried into `decode_dense_step` and staged into
@@ -1457,7 +2666,20 @@ impl Serving {
             let rows = live.logprobs.is_some().then_some(&mut live.logprob_entries);
             live.holdback.finish_into(&mut live.out, rows);
         }
-        live.timing.note(live.out.len(), std::time::Instant::now());
+        if live.out.len() > before {
+            if let Some(native) = live.native.as_mut() {
+                let mask_active = native.mask_active();
+                if let Some(prov) = native.provenance.as_mut() {
+                    prov.record_non_spec(
+                        crate::dogfood::ProvenanceMode::Prefill,
+                        before,
+                        live.out.len() - before,
+                        mask_active,
+                    );
+                }
+            }
+        }
+        live.note_token_output(std::time::Instant::now());
         if let Err(e) = stream_delta(live, &self.tokenizer, live.done || live.stopped) {
             if !cancel_gone_lane(live, &e, &mut self.metrics) {
                 return Err(e);
@@ -1468,7 +2690,7 @@ impl Serving {
             // lane now, keeping the decode wave free of this row.
             return Ok(true);
         }
-        Ok(state.next >= state.reports.len())
+        Ok(check_end && state.next >= state.reports.len())
     }
 
     /// One sampling launch's completion-row publication.
@@ -1528,12 +2750,13 @@ impl Serving {
 
     /// Drain or conservatively detach an abandoned asynchronous prefill upload
     /// when a fallible step fails between staging enqueue and the rung's tail
-    /// stream sync.
-    fn settle_abandoned_prefill_upload(
+    /// stream sync (#563).
+    pub(super) fn settle_abandoned_prefill_upload(
         &mut self,
         staged_owner: &mut mtp::wave_upload::PageableUploadOwner,
         enqueued: bool,
     ) {
+        self.wave_resident.invalidate();
         if !enqueued && !self.prefill_upload.is_unsynced() && !staged_owner.is_enqueued() {
             return;
         }
@@ -1551,5 +2774,444 @@ impl Serving {
         // When `drained` is false, `prefill_upload.unsynced` remains armed and
         // `staged_owner` retains `is_enqueued() == true` so its `Drop` leaks
         // all submitted pageable bytes rather than freeing memory under DMA.
+    }
+}
+
+#[cfg(test)]
+mod join_prefill_cap_tests {
+    use super::*;
+    use crate::serve::dp_ep_wave::dp_ep_audit_tests::dp4_world;
+    use std::sync::atomic::Ordering;
+
+    fn make_dp4_terminal_serving() -> Serving {
+        let cfg = crate::serve::sim4::sim::SimConfig::default();
+        let world = dp4_world();
+        let mut serving = crate::serve::sim4::sim::sim_serving(&cfg, 0, &world);
+        serving.contracts.model = crate::contract_stage::terminal_39dbfb93_contract();
+        serving.prefill_chunk = 4096;
+        serving.admission_prefill_chunk = 2048;
+        serving
+    }
+
+    #[test]
+    fn effective_join_prefill_caps_adapts_by_regime_and_guards_non_dp_ep_and_non_terminal() {
+        let mut serving = make_dp4_terminal_serving();
+
+        // 1. Uncapped pioneer/boot call passes straight through.
+        assert_eq!(serving.effective_join_prefill_caps(None), (None, None));
+
+        // 2. Cold ramp (active_decode == 0): non-pioneer joins stay capped at
+        // 2048 even with multiple prefill lanes so uncapped `#2137` pioneers
+        // (`cap = None`) retain exclusive `prefill4096` priority.
+        serving
+            .metrics
+            .active_decode_lanes
+            .store(0, Ordering::Relaxed);
+        serving
+            .metrics
+            .active_prefill_lanes
+            .store(4, Ordering::Relaxed);
+        assert_eq!(
+            serving.effective_join_prefill_caps(Some(2048)),
+            (Some(2048), None)
+        );
+
+        // 3. Active decode + lone sporadic joiner stays capped at 2048 (protects low-C ITL).
+        serving
+            .metrics
+            .active_decode_lanes
+            .store(8, Ordering::Relaxed);
+        serving
+            .metrics
+            .active_prefill_lanes
+            .store(1, Ordering::Relaxed);
+        assert_eq!(
+            serving.effective_join_prefill_caps(Some(2048)),
+            (Some(2048), None)
+        );
+
+        // 4. Active decode + continuous churn backlog (>= 2 prefill lanes):
+        // lift encoder chunks to 4096 while preserving terminal cap = 2048 for HeteroSplit.
+        serving
+            .metrics
+            .active_prefill_lanes
+            .store(JOIN_ENCODER_BACKLOG_UNCAP_LANES, Ordering::Relaxed);
+        assert_eq!(
+            serving.effective_join_prefill_caps(Some(2048)),
+            (Some(2048), Some(4096))
+        );
+
+        // 5. Boot chunk <= admission cap: no widening.
+        serving.prefill_chunk = 2048;
+        assert_eq!(
+            serving.effective_join_prefill_caps(Some(2048)),
+            (Some(2048), None)
+        );
+        serving.prefill_chunk = 4096;
+
+        // 6. Non-terminal package: no widening even during active-decode backlog.
+        let cfg = crate::serve::sim4::sim::SimConfig::default();
+        let dp_world = dp4_world();
+        let mut non_term = crate::serve::sim4::sim::sim_serving(&cfg, 0, &dp_world);
+        non_term.prefill_chunk = 4096;
+        non_term.admission_prefill_chunk = 1024;
+        non_term
+            .metrics
+            .active_decode_lanes
+            .store(8, Ordering::Relaxed);
+        non_term
+            .metrics
+            .active_prefill_lanes
+            .store(4, Ordering::Relaxed);
+        assert_eq!(
+            non_term.effective_join_prefill_caps(Some(1024)),
+            (Some(1024), None)
+        );
+
+        // 7. TP4 lockstep world (self.world && !is_dp_ep_world): never widens on
+        // rank-local counters so all ranks build identical ladders.
+        let tp4_world = crate::rank_group::RankWorld::with_gate_timeout(
+            vec![0, 1, 2, 3],
+            std::time::Duration::from_secs(5),
+        )
+        .expect("TP4 world");
+        let mut tp4 = crate::serve::sim4::sim::sim_serving(&cfg, 0, &tp4_world);
+        tp4.contracts.model = crate::contract_stage::terminal_39dbfb93_contract();
+        tp4.prefill_chunk = 4096;
+        tp4.admission_prefill_chunk = 2048;
+        tp4.metrics.active_decode_lanes.store(8, Ordering::Relaxed);
+        tp4.metrics.active_prefill_lanes.store(4, Ordering::Relaxed);
+        assert_eq!(
+            tp4.effective_join_prefill_caps(Some(2048)),
+            (Some(2048), None)
+        );
+    }
+
+    #[test]
+    fn prefill_begin_with_cap_stages_prefill4096_encoder_and_capped_terminal_under_churn_backlog() {
+        let mut serving = make_dp4_terminal_serving();
+        // Enable dense ladder staging without requiring an MTP sidecar.
+        serving.mtp_catalog = None;
+
+        let stage_prompt = |serving: &mut Serving, active_decode: u64, active_prefill: u64| {
+            serving
+                .metrics
+                .active_decode_lanes
+                .store(active_decode, Ordering::Relaxed);
+            serving
+                .metrics
+                .active_prefill_lanes
+                .store(active_prefill, Ordering::Relaxed);
+            let (conn, _client) = crate::serve::tests::deferred_pair();
+            let mut live = crate::serve::tests::test_live(conn);
+            live.lane_uid = 100 + active_prefill;
+            live.slot = 0;
+            live.state_slot = serving.live_state_slot(0);
+            live.ids = Arc::new((0..5000u32).collect());
+            live.budget = 16;
+            live.pages = (0..100).collect();
+            let staged = serving
+                .prefill_begin_with_cap(&mut live, Some(2048), 1)
+                .expect("prefill_begin_with_cap must stage cleanly");
+            assert!(staged, "5000-token join must stage a prefill ladder");
+            live.prefill
+                .expect("dense join must populate live.prefill")
+                .reports
+        };
+
+        // Lone joiner under active decode (active_prefill == 1): stays capped
+        // at <= 2048 tokens across every prefill chunk (low-C ITL guard).
+        let lone_reports = stage_prompt(&mut serving, 8, 1);
+        let lone_chunks: Vec<(&str, usize, bool)> = lone_reports
+            .iter()
+            .filter(|r| r.prompt_end > r.prompt_start)
+            .map(|r| (r.graph.as_str(), r.prompt_end - r.prompt_start, r.sample))
+            .collect();
+        assert!(
+            !lone_chunks.is_empty(),
+            "lone joiner must stage at least one prefill chunk: {lone_reports:?}"
+        );
+        assert!(
+            lone_chunks.iter().all(|&(_, len, _)| len <= 2048),
+            "lone joiner must keep all chunks <= 2048: {lone_chunks:?}"
+        );
+        assert!(
+            lone_chunks.iter().all(|&(g, _, _)| g != "prefill4096"),
+            "lone joiner must not widen to prefill4096: {lone_chunks:?}"
+        );
+
+        // Churn backlog under active decode (active_prefill >= 2): widens
+        // non-terminal EncoderOnly chunk to `prefill4096` while keeping the
+        // closing terminal chunk capped at <= 2048 for HeteroSplit overlap.
+        let backlog_reports = stage_prompt(&mut serving, 8, JOIN_ENCODER_BACKLOG_UNCAP_LANES);
+        let backlog_chunks: Vec<(&str, usize, bool)> = backlog_reports
+            .iter()
+            .filter(|r| r.prompt_end > r.prompt_start)
+            .map(|r| (r.graph.as_str(), r.prompt_end - r.prompt_start, r.sample))
+            .collect();
+        assert!(
+            backlog_chunks
+                .iter()
+                .any(|&(g, len, sample)| g == "prefill4096" && len == 4096 && !sample),
+            "churn backlog join must stage a 4096-token EncoderOnly prefill4096 chunk: {backlog_chunks:?}"
+        );
+        let &(term_graph, term_len, term_sample) = backlog_chunks
+            .last()
+            .expect("backlog join must have a closing terminal chunk");
+        assert!(
+            term_sample && term_len <= 2048 && term_graph.starts_with("terminal_prefill"),
+            "closing terminal chunk must stay <= 2048 for HeteroSplit: {backlog_chunks:?}"
+        );
+    }
+
+    #[test]
+    fn pipelined_non_final_prefill_publish_defers_live_cached_credit_until_final_rung() {
+        let mut serving = make_dp4_terminal_serving();
+        serving.mtp_catalog = None;
+        let (conn, _client) = crate::serve::tests::deferred_pair();
+        let mut live = crate::serve::tests::test_live(conn);
+        live.slot = 0;
+        live.state_slot = serving.live_state_slot(0);
+        live.ids = Arc::new((0..5000u32).collect());
+        live.budget = 16;
+        live.pages = (0..100).collect();
+        assert!(
+            serving
+                .prefill_begin_with_cap(&mut live, Some(2048), 1)
+                .expect("prefill_begin_with_cap succeeds"),
+            "5000-token join must stage a multi-rung prefill ladder"
+        );
+        live.resume.prefix_len = 1024;
+        let mut state = live.prefill.take().expect("staged PrefillState");
+        assert!(
+            state.reports.len() >= 2,
+            "expected multi-rung ladder, got {}",
+            state.reports.len()
+        );
+        // Simulate depth-2 pipelining having already advanced `state.next` past
+        // the launched final rung while retiring a non-final rung (`k = 0`)
+        // with `check_end = false`.
+        state.next = state.reports.len();
+        let first_graph = state.reports[0].graph.clone();
+        let last_k = state.reports.len() - 1;
+        let last_graph = state.reports[last_k].graph.clone();
+
+        let done_early = serving
+            .prefill_publish_with_end(&mut live, &state, 0, &first_graph, false, false)
+            .expect("non-final pipelined publish succeeds");
+        assert!(!done_early);
+        assert!(
+            !live.per_request.live_cached_credited,
+            "check_end=false must not credit cached tokens before final rung completes"
+        );
+        assert_eq!(
+            serving
+                .metrics
+                .phase
+                .live_tokens()
+                .snapshot()
+                .cached_prompt_tokens,
+            0
+        );
+
+        let done_final = serving
+            .prefill_publish_with_end(&mut live, &state, last_k, &last_graph, false, true)
+            .expect("final rung publish succeeds");
+        assert!(done_final);
+        assert!(live.per_request.live_cached_credited);
+        assert_eq!(
+            serving
+                .metrics
+                .phase
+                .live_tokens()
+                .snapshot()
+                .cached_prompt_tokens,
+            1024
+        );
+    }
+
+    #[test]
+    fn dense_prefill_stage_arms_pending_page_table_and_skips_when_contract_binds_page_tables() {
+        let mut serving = make_dp4_terminal_serving();
+        serving.mtp_catalog = None;
+        let (conn, _client) = crate::serve::tests::deferred_pair();
+        let mut live = crate::serve::tests::test_live(conn);
+        live.slot = 3;
+        live.state_slot = serving.live_state_slot(3);
+        live.ids = Arc::new((0..5_000u32).collect());
+        live.budget = 16;
+        live.pages = (10..110).collect();
+        assert!(serving
+            .prefill_begin_with_cap(&mut live, Some(2048), 1)
+            .expect("prefill_begin_with_cap succeeds"));
+        let mut state = live.prefill.take().expect("staged dense PrefillState");
+        assert_eq!(
+            state.page_table_window_len, 100,
+            "dense prefill staging must arm page_table_window_len to live.pages.len()"
+        );
+
+        // Appending decode pages later must still borrow only the staged prefix.
+        let staged_pages = live.pages.clone();
+        live.pages.push(999);
+        let non_pt_write = ember_core::frame::FrameWrite {
+            launch: 0,
+            buffer: "state_source_slots".to_string(),
+            alloc: None,
+            addr: 0x1000,
+            offset: 0,
+            len: 8,
+            data: Some(vec![0u8; 8]),
+            synchronous: false,
+            stream: None,
+        };
+        let pt_write = ember_core::frame::FrameWrite {
+            launch: 0,
+            buffer: "page_tables".to_string(),
+            alloc: None,
+            addr: 0x2000,
+            offset: 0,
+            len: 20,
+            data: Some(vec![0u8; 20]),
+            synchronous: false,
+            stream: None,
+        };
+
+        // DSV4.1 / ABI-6 `restore1` / `init1` does not bind `page_tables`:
+        // `dense_launch_page_table_arg` must emit `(slot=3, &staged_pages)`.
+        let arg = dense_launch_page_table_arg(&state, live.slot, &live.pages, &[&non_pt_write])
+            .expect("pending_page_table succeeds");
+        assert_eq!(arg, Some((3, staged_pages.as_slice())));
+
+        // When a graph contract already binds `page_tables`, skip duplicate upload.
+        let skipped = dense_launch_page_table_arg(
+            &state,
+            live.slot,
+            &live.pages,
+            &[&non_pt_write, &pt_write],
+        )
+        .expect("skip succeeds");
+        assert_eq!(skipped, None);
+
+        // Lease shorter than staged window fails closed.
+        assert!(
+            dense_launch_page_table_arg(&state, live.slot, &live.pages[..2], &[&non_pt_write])
+                .is_err()
+        );
+
+        // Once launch 0 clears `page_table_window_len`, later rungs emit `None`.
+        state.page_table_window_len = 0;
+        assert_eq!(
+            dense_launch_page_table_arg(&state, live.slot, &live.pages, &[&non_pt_write]).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn prefill_prebuild_first_skips_deferred_local_launch_zero_and_upserts_grammar_in_place() {
+        let mut state = PrefillState {
+            frame: ember_core::Frame::default(),
+            local_launches: crate::contract_stage::DeferredLocalLaunches::default(),
+            reports: vec![crate::contract_stage::Report {
+                graph: "init1".to_string(),
+                bytes: 64,
+                skipped: Vec::new(),
+                sample: false,
+                pending_input: false,
+                prompt_start: 0,
+                prompt_end: 0,
+                frame: 0,
+                sequence: 1,
+                boundary: None,
+            }],
+            next: 0,
+            first_rung: None,
+            sentinel_staged: false,
+            cohort: 1,
+            prearmed: None,
+            whole_ladder: false,
+            staging: Default::default(),
+            virtual_transfers: crate::serve::snapshot_overflow::VirtualTransferPlan::default(),
+            page_table_window_len: 0,
+        };
+        // Eager launch 0 (no `local_launches` entry) remains eligible for `prefill_prebuild_first`.
+        assert!(
+            !should_skip_prefill_prebuild_first(&state),
+            "eager launch 0 without DeferredLocalLaunches should remain prebuild-eligible"
+        );
+
+        // Once launch 0 is backed by `DeferredLocalLaunches`, `prefill_prebuild_first`
+        // must skip it so launch 0 stays zero-materialization and `LocalStateBurstArena`-eligible
+        // with `first_rung == None` (no dropped writes and no stale deferred sequence words).
+        state.local_launches.push(
+            0,
+            vec![
+                ember_core::stage_contract::LocalStageWrite {
+                    buffer: std::sync::Arc::from("admission_grammar_mask"),
+                    offset: 0,
+                    alloc: None,
+                    addr: 0,
+                    payload: ember_core::stage_contract::LocalWritePayload::Uniform {
+                        byte: 0xFF,
+                        len: 16,
+                    },
+                },
+                ember_core::stage_contract::LocalStageWrite {
+                    buffer: std::sync::Arc::from("admission_grammar_enabled"),
+                    offset: 0,
+                    alloc: None,
+                    addr: 0,
+                    payload: ember_core::stage_contract::LocalWritePayload::inline(
+                        &0i32.to_le_bytes(),
+                    ),
+                },
+            ],
+        );
+        assert!(
+            should_skip_prefill_prebuild_first(&state),
+            "DeferredLocalLaunches-backed launch 0 must skip prefill_prebuild_first"
+        );
+        assert!(state.first_rung.is_none());
+
+        // `upsert_local_write` replaces matching `(buffer, offset, len)` entries in-place
+        // without creating overlapping VA spans, and appends absent targets cleanly.
+        let mut combined = state.local_launches.get(0).unwrap().to_vec();
+        let mask_words = [0x1234_5678u32, 0x9ABC_DEF0, 0x0, 0xFFFF_FFFF];
+        upsert_local_write(
+            &mut combined,
+            crate::contract_stage::deferred_local::local_admission_mask_write(
+                0,
+                4,
+                Some(&mask_words),
+            ),
+        );
+        upsert_local_write(
+            &mut combined,
+            crate::contract_stage::deferred_local::local_admission_enabled_write(0, true),
+        );
+        upsert_local_write(
+            &mut combined,
+            crate::contract_stage::deferred_local::local_sampling_mask_write(
+                2,
+                4,
+                Some(&mask_words),
+            ),
+        );
+        assert_eq!(
+            combined.len(),
+            3,
+            "admission writes must replace in-place while sampling mask appends"
+        );
+        assert_eq!(combined[0].buffer.as_ref(), "admission_grammar_mask");
+        assert!(matches!(
+            combined[0].payload,
+            ember_core::stage_contract::LocalWritePayload::Bytes(_)
+        ));
+        assert_eq!(combined[1].buffer.as_ref(), "admission_grammar_enabled");
+        assert_eq!(
+            combined[1].payload,
+            ember_core::stage_contract::LocalWritePayload::inline(&1i32.to_le_bytes())
+        );
+        assert_eq!(combined[2].buffer.as_ref(), "sampling_grammar_mask");
+        assert_eq!(combined[2].offset, 32);
     }
 }

@@ -47,7 +47,7 @@ fn pre_admit_join_boundary_costs() {
         admission.set_live(0, 1);
         assert!(admission.announce_join(2, 1, &[false]));
         let started = Instant::now();
-        let lane = join_boundary(&mut serving, &admission, 0, &body);
+        let (lane, _client) = join_boundary(&mut serving, &admission, 0, &body);
         before.push(started.elapsed());
         assert_eq!(lane.ids.len(), ids.len());
 
@@ -131,7 +131,7 @@ fn pre_admit_join_boundary_costs() {
 /// orders the rung that starts at that span, so only the suffix is
 /// prefilled. The plan and the executed turn are identical on all ranks.
 ///
-/// This is the acceptance case of slice 2: the hit fast lane is
+/// This is the acceptance case of slice 2 (`#456`): the hit fast lane is
 /// reachable from a real continuous join, not only from the pure planner.
 #[test]
 fn four_ranks_admit_a_join_with_its_cached_prefix_and_plan_the_suffix() {
@@ -185,7 +185,8 @@ fn four_ranks_admit_a_join_with_its_cached_prefix_and_plan_the_suffix() {
                         // no boundary can run before the cohort exists.
                         ready.wait();
                         ready.wait();
-                        let mut lane = join_boundary(&mut serving, &admission, rank, &body);
+                        let (mut lane, _client) =
+                            join_boundary(&mut serving, &admission, rank, &body);
                         assert_eq!(
                             lane.resume.prefix_len, span,
                             "rank {rank} reports the cached prefix at admission"
@@ -339,7 +340,7 @@ fn four_ranks_admit_a_miss_join_from_token_zero() {
                     // the join between the two barriers.
                     ready.wait();
                     ready.wait();
-                    let mut lane = join_boundary(&mut serving, &admission, rank, &body);
+                    let (mut lane, _client) = join_boundary(&mut serving, &admission, rank, &body);
                     assert_eq!(
                         lane.resume.prefix_len, 0,
                         "rank {rank}: an empty cache admits the miss"
@@ -448,7 +449,7 @@ fn a_join_one_rank_cannot_restore_is_demoted_and_restaged_on_every_rank() {
                     // the join between the two barriers.
                     ready.wait();
                     ready.wait();
-                    let mut lane = join_boundary(&mut serving, &admission, rank, &body);
+                    let (mut lane, _client) = join_boundary(&mut serving, &admission, rank, &body);
                     assert_eq!(
                         lane.resume.prefix_len,
                         if rank == MISSED { 0 } else { span },
@@ -579,8 +580,8 @@ fn a_join_one_rank_cannot_restore_is_demoted_and_restaged_on_every_rank() {
 
 /// A re-stage deferred by the in-flight dense step is not a boundary's
 /// demotion: the counter moves when the demotion actually runs, exactly
-/// once for the join. Counting the plan at both boundaries was the
-/// earlier check's double count, and a lane retired `Lost` never runs a prefill.
+/// once for the join. Counting the plan at both boundaries was the #475
+/// review's double count, and a lane retired `Lost` never runs a prefill.
 #[test]
 fn a_deferred_restage_counts_one_world_miss() {
     use crate::continuous::WorldAdmission;
@@ -605,7 +606,7 @@ fn a_deferred_restage_counts_one_world_miss() {
         admission.announce_join(2, 1, &[false]),
         "the front announces the join"
     );
-    let mut lane = join_boundary(&mut serving, &admission, 0, &body);
+    let (mut lane, _client) = join_boundary(&mut serving, &admission, 0, &body);
     assert_eq!(lane.resume.prefix_len, span, "the join reserved the hit");
     lane.prefill = Some(Box::new(pending_prefill_ladder(span, span + 512)));
     let mut joining = vec![lane];
@@ -753,7 +754,7 @@ fn a_joining_lane_whose_restore_was_refused_is_retired_on_every_rank() {
 /// serving path that read `ready` as the only readiness signal failed the
 /// boundary on the cleared lane on every rank ("finished its prefill on
 /// this rank but the world has not agreed it is ready"), which aborts the
-/// wave and then the world.: a refused snapshot costs that
+/// wave and then the world. docs/405 §1.6: a refused snapshot costs that
 /// turn's checkpoint, not its answer.
 #[test]
 fn a_refused_checkpoint_on_a_completed_join_waits_for_the_next_plan() {

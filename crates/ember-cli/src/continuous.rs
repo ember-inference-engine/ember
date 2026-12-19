@@ -1,3 +1,4 @@
+//! Mid-wave admission for a multi-rank world (`docs/324-continuous-admission.md`).
 //!
 //! The world front used to admit one wave at a time: a request that arrived
 //! while a cohort decoded waited for the whole cohort. This module carries the
@@ -65,7 +66,17 @@ pub(crate) fn admit_parks() -> u64 {
 /// How a boot admits work (`--admission`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum AdmissionMode {
+    /// One wave at a time, the pre-change behaviour. A request that arrives
+    /// while a cohort decodes waits for the cohort to finish. This is the
+    /// explicit control arm and the default for a one-device or
+    /// `--rank`/`--peer` boot, which has no world front (docs/481, docs/491).
     Wave,
+    /// A new cohort joins a running wave at the next decode boundary. The
+    /// default for a multi-rank `--gpus` world: replay 6 measured 5.37 lanes
+    /// per cohort against a wide idle machine, and the continuous front is
+    /// what closes the handoff gap (docs/481). A boot with no world front
+    /// refuses an explicit request for it; the one-device world front
+    /// (`--gpus <device>`, named explicitly) can carry it.
     #[default]
     Continuous,
 }
@@ -136,15 +147,42 @@ pub fn prefill_launch_cost_us(tokens: usize) -> u64 {
     )
 }
 
-fn busy_join_limit(resident: usize, eligible: usize) -> usize {
+/// Wide-fleet threshold above which continuous admission scales with fleet
+/// turnover so `C > 64` waves replenish finished lanes instead of stalling at
+/// one joiner per decode boundary. At `resident + eligible <= 64`, admission
+/// stays identical to the narrow-wave rule.
+const WIDE_FLEET_MIN_LANES: usize = 64;
+/// Minimum per-boundary joiner floor once a fleet exceeds `WIDE_FLEET_MIN_LANES`
+/// (matches a 32-lane packed prefill cohort and outpaces C256-C512 turnover).
+const WIDE_FLEET_JOIN_FLOOR: usize = 32;
+/// Fleet-proportional divisor for wide-wave admission (`ceil(fleet / 16)`).
+const WIDE_FLEET_JOIN_DIVISOR: usize = 16;
+
+/// #1179's unconditional stall quota delayed refills even at sixteen requests.
+/// Fill back to that occupancy in one boundary; once enough rows are resident,
+/// limit the serial host admissions to one narrow-rung allowance on `<= 64`
+/// fleets, and scale to wide-fleet turnover above 64 lanes. The decode cover
+/// isn't planned yet: price the resident width (including unfinished prefills)
+/// at the planner's uncovered-width seed. This bounds admission work; only the
+/// subsequent step plan authorizes any launches.
+fn busy_join_limit_with_cost(resident: usize, eligible: usize, turn_cost_us: u64) -> usize {
     let refill = refill::WIDTH.saturating_sub(resident);
     if eligible <= refill.max(1) {
         return eligible;
     }
     let decode_us = crate::decode_cover::seed_step_us(resident);
     let stall_us = crate::launch_plan::prefill_stall_us(decode_us);
-    let turns = usize::try_from(stall_us / prefill_launch_cost_us(0)).unwrap_or(usize::MAX);
-    eligible.min(refill.max(turns.max(1)))
+    let unit = turn_cost_us.max(1);
+    let turns = usize::try_from(stall_us / unit).unwrap_or(usize::MAX);
+    let fleet = resident.saturating_add(eligible);
+    let floor = if fleet > WIDE_FLEET_MIN_LANES {
+        fleet
+            .div_ceil(WIDE_FLEET_JOIN_DIVISOR)
+            .max(WIDE_FLEET_JOIN_FLOOR)
+    } else {
+        1
+    };
+    eligible.min(refill.max(turns.max(floor)))
 }
 
 /// One lane's stable identity across the front and every rank.
@@ -208,6 +246,11 @@ pub struct Decision {
     pub width_deferred: usize,
     /// Membership epoch after the decision. Every rank sees the same value.
     pub epoch: u64,
+    /// Whether the front had an announced join cohort the world has not
+    /// settled when this decision was made. Taken once under the coordinator
+    /// lock after every rank arrived, so every rank reads the same value; a
+    /// rank's own pre-boundary sample of [`WorldAdmission::pending_joins`] is
+    /// not (#998). A stale decision carries `false`.
     pub joins_pending: bool,
     /// Set when the caller asked for a generation the world has already
     /// consumed. The rank must refuse `refused` (if it holds those lanes) and
@@ -271,6 +314,14 @@ struct Cohort {
     /// A lane that was admitted, refused or canceled. It never participates
     /// again.
     settled: Vec<bool>,
+    /// Number of lanes with `settled[lane] == true`.
+    settled_count: usize,
+    /// Number of lanes with `canceled[lane] || settled[lane]`.
+    settled_or_canceled: usize,
+    /// Number of lanes with `reserved[lane] == true`.
+    reserved_count: usize,
+    /// Lower bound on the smallest lane index where `is_ready_lane(lane)` is true.
+    first_ready: usize,
     /// When the front announced this cohort; the dead-front deadline starts
     /// here.
     announced_at: Instant,
@@ -283,8 +334,18 @@ struct Cohort {
 impl Cohort {
     fn new(wave: u64, lanes: usize, canceled: &[bool]) -> Self {
         let mut canceled_mask = vec![false; lanes];
-        for (slot, flag) in canceled_mask.iter_mut().zip(canceled.iter()) {
-            *slot = *flag;
+        let mut canceled_count = 0usize;
+        let mut first_ready = lanes;
+        for (lane, (slot, &flag)) in canceled_mask.iter_mut().zip(canceled.iter()).enumerate() {
+            *slot = flag;
+            if flag {
+                canceled_count += 1;
+            } else if first_ready == lanes {
+                first_ready = lane;
+            }
+        }
+        if canceled.len() < lanes && first_ready == lanes {
+            first_ready = canceled.len();
         }
         Self {
             wave,
@@ -292,6 +353,10 @@ impl Cohort {
             canceled: canceled_mask,
             reserved: vec![false; lanes],
             settled: vec![false; lanes],
+            settled_count: 0,
+            settled_or_canceled: canceled_count,
+            reserved_count: 0,
+            first_ready,
             announced_at: Instant::now(),
             delivered: false,
         }
@@ -308,59 +373,143 @@ impl Cohort {
         !self.canceled[lane] && !self.settled[lane] && !self.reserved[lane]
     }
 
+    #[inline]
+    fn advance_first_ready(&mut self) {
+        while self.first_ready < self.lanes && !self.is_ready_lane(self.first_ready) {
+            self.first_ready += 1;
+        }
+    }
+
     /// Every lane this cohort can still hand out, in lane order.
     fn ready_keys(&self) -> Vec<LaneKey> {
-        (0..self.lanes)
+        (self.first_ready..self.lanes)
             .filter(|lane| self.is_ready_lane(*lane))
             .map(|lane| self.key(lane))
             .collect()
     }
 
     /// Whether every lane is canceled, admitted or refused.
+    #[inline]
     fn settled(&self) -> bool {
-        (0..self.lanes).all(|lane| self.canceled[lane] || self.settled[lane])
+        self.settled_or_canceled == self.lanes
+    }
+
+    /// Whether any lane has already been reserved or settled.
+    #[inline]
+    fn is_partial(&self) -> bool {
+        self.settled_count > 0 || self.reserved_count > 0
     }
 
     /// Whether this cohort is still wholly unadopted: no lane was canceled,
     /// handed to a rank, or settled. Only such a cohort can be re-run whole
     /// as the next initial wave; a partially adopted one has already consumed
     /// a rank's stream or slots and keeps the failed wave's failure.
+    #[inline]
     fn wholly_unadopted(&self) -> bool {
-        (0..self.lanes)
-            .all(|lane| !self.canceled[lane] && !self.reserved[lane] && !self.settled[lane])
+        self.settled_or_canceled == 0 && self.reserved_count == 0
     }
 
     /// Reserve up to `limit` lanes in lane order. The coordinator hands these
     /// out; none is settled until `confirm`.
     fn reserve(&mut self, limit: usize) -> Vec<LaneKey> {
         let mut out = Vec::with_capacity(limit);
-        for lane in 0..self.lanes {
+        for lane in self.first_ready..self.lanes {
             if out.len() >= limit {
                 break;
             }
             if self.is_ready_lane(lane) {
                 self.reserved[lane] = true;
+                self.reserved_count += 1;
                 out.push(self.key(lane));
             }
         }
+        self.advance_first_ready();
         out
+    }
+
+    /// Sync `reserved_count` and `first_ready` after `refill::complete` flips
+    /// `self.reserved[lane]` from `false` to `true`.
+    fn note_external_reserve(&mut self, lane: usize) {
+        debug_assert!(lane < self.lanes && self.reserved[lane]);
+        self.reserved_count += 1;
+        if lane == self.first_ready {
+            self.advance_first_ready();
+        }
+    }
+
+    fn mark_canceled(&mut self, lane: usize) -> bool {
+        if lane >= self.lanes || self.canceled[lane] {
+            return false;
+        }
+        self.canceled[lane] = true;
+        if !self.settled[lane] {
+            self.settled_or_canceled += 1;
+        }
+        if lane == self.first_ready {
+            self.advance_first_ready();
+        }
+        true
     }
 
     fn settle(&mut self, key: LaneKey, admitted: bool) {
         if key.wave != self.wave || key.lane >= self.lanes {
             return;
         }
-        self.reserved[key.lane] = false;
-        if admitted {
-            self.settled[key.lane] = true;
+        let lane = key.lane;
+        if self.reserved[lane] {
+            self.reserved[lane] = false;
+            self.reserved_count -= 1;
+        }
+        if admitted && !self.settled[lane] {
+            if !self.canceled[lane] {
+                self.settled_or_canceled += 1;
+            }
+            self.settled[lane] = true;
+            self.settled_count += 1;
+        }
+        if self.is_ready_lane(lane) {
+            self.first_ready = self.first_ready.min(lane);
+        } else if lane == self.first_ready {
+            self.advance_first_ready();
         }
     }
 
     /// Release a reservation without settling (a retry).
     fn release(&mut self, key: LaneKey) {
         if key.wave == self.wave && key.lane < self.lanes {
-            self.reserved[key.lane] = false;
+            let lane = key.lane;
+            if self.reserved[lane] {
+                self.reserved[lane] = false;
+                self.reserved_count -= 1;
+            }
+            if self.is_ready_lane(lane) {
+                self.first_ready = self.first_ready.min(lane);
+            }
         }
+    }
+}
+
+/// Sorted, deduplicated local lane keys held by one rank for the active
+/// boundary round. Reuses a single contiguous `Vec<LaneKey>` across rounds
+/// instead of allocating `BTreeSet` tree nodes under the coordinator mutex.
+#[derive(Debug, Default, Clone)]
+struct LocalLaneSet(Vec<LaneKey>);
+
+impl LocalLaneSet {
+    #[inline]
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, key: &LaneKey) -> bool {
+        self.0.binary_search(key).is_ok()
+    }
+
+    #[inline]
+    fn replace_from_sorted_slice(&mut self, sorted_unique: &[LaneKey]) {
+        self.0.clear();
+        self.0.extend_from_slice(sorted_unique);
     }
 }
 
@@ -376,7 +525,7 @@ struct Round {
     step: u64,
     peers: JoinPeers,
     free: Vec<usize>,
-    local: Vec<BTreeSet<LaneKey>>,
+    local: Vec<LocalLaneSet>,
     arrived: usize,
     /// When the last rank arrived, before `decide` ran. The account's
     /// `admit_wait` ends here; a rank that arrived earlier reads the same
@@ -475,6 +624,9 @@ struct QuietStep {
     /// rank has, so a late rank still finds it after an early peer has moved
     /// on (the plan board bounds that skew to one step).
     consumed: QuietConsumed,
+    /// The world facts every rank returns for `step`. They are the previous
+    /// boundary's values: consumption admits nothing and the epoch cannot
+    /// move, so the ticket itself is the whole decision.
     peers: JoinPeers,
     epoch: u64,
 }
@@ -499,6 +651,10 @@ struct State {
     /// join cohorts it could not adopt ([`WorldAdmission::promote_pending_joins`]).
     /// Only the front may start.
     initial: VecDeque<Cohort>,
+    /// The collector waits for one explicitly announced initial at a time.
+    /// Keep its identity even if dispatch forgets the wave before the collector
+    /// wakes. Promoting a join must not replace the collector's announcement.
+    front_initial: Option<u64>,
     /// Every wave the front classified as an initial wave, normal or promoted.
     /// It survives `enter_wave` so the front can re-read a promoted cohort's
     /// kind after the ranks failed its original wave; only
@@ -512,6 +668,12 @@ struct State {
     /// this to answer those lanes even when a rank dropped its job before the
     /// stale call reached it. Cleared with the wave's cancellations.
     refused: std::collections::BTreeMap<LaneKey, String>,
+    /// Whether each rank has a media/non-chat row parked in its wave's
+    /// `deferred` queue. A park is a world fact: the front writes every lane
+    /// to every rank, so the same row is parked everywhere. While every rank
+    /// reports one, the boundary withholds new join admissions so the running
+    /// cohort drains and the single path can own the state row and page
+    /// window it needs (FLIPCHECK risk 5, docs/481 §3).
     deferred: Vec<bool>,
     epoch: u64,
     round: Option<Round>,
@@ -574,6 +736,87 @@ impl State {
     }
 }
 
+/// Lock-free quiet-step fast path supports worlds up to 15 ranks (bits 0..15).
+/// Wider worlds fall back transparently to the mutex-coordinated [`QuietStep`].
+const MAX_QUIET_FAST_DEGREE: usize = 15;
+const QUIET_FAST_ACTIVE: u64 = 1u64 << 15;
+const QUIET_MASK_BITS: u64 = QUIET_FAST_ACTIVE - 1;
+const QUIET_STEP_SHIFT: u32 = 16;
+/// Maximum step representable in the 48-bit step field (`2^48 - 2`, leaving
+/// headroom to advance to `step + 1` in the same bit width).
+const MAX_QUIET_FAST_STEP: u64 = (1u64 << (64 - QUIET_STEP_SHIFT)) - 2;
+
+#[inline]
+const fn encode_quiet_fast(step: u64, mask: u64) -> u64 {
+    (step << QUIET_STEP_SHIFT) | QUIET_FAST_ACTIVE | (mask & QUIET_MASK_BITS)
+}
+
+/// Wraps a value on its own 64-byte cache line so hot shared atomics do not
+/// false-share across TP rank threads.
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T> CachePadded<T> {
+    const fn new(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+/// Immutable-while-active metadata for [`WorldAdmission::quiet_fast`].
+/// Placed on its own 64-byte cache line so quiet-streak reads remain Shared
+/// in every rank's L1 cache while `quiet_fast` bounces across cores.
+#[repr(align(64))]
+struct QuietFastMeta {
+    epoch: AtomicU64,
+    decoding: AtomicBool,
+}
+
+/// Per-rank atomic mirrors and wait telemetry packed into one dedicated
+/// 64-byte cache line per rank (58 bytes of fields padded to 64 bytes),
+/// eliminating cross-rank false sharing on every decode boundary.
+#[repr(align(64))]
+struct RankSlot {
+    /// Last released `[boundary_wait, boundary_wake, confirm_wait, confirm_wake]`
+    /// split in nanoseconds.
+    split_ns: [AtomicU64; 4],
+    /// Last successful [`WorldAdmission::boundary`]'s wait in microseconds.
+    boundary_wait_us: AtomicU64,
+    /// Last successful [`WorldAdmission::confirm`]'s wait in microseconds.
+    confirm_wake_us: AtomicU64,
+    /// Published live lane count mirror.
+    live: AtomicUsize,
+    /// Published parked single-path row mirror.
+    deferred: AtomicBool,
+    /// Published terminal wave-withdrawal mirror.
+    finished: AtomicBool,
+}
+
+impl RankSlot {
+    fn new() -> Self {
+        Self {
+            split_ns: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+            boundary_wait_us: AtomicU64::new(0),
+            confirm_wake_us: AtomicU64::new(0),
+            live: AtomicUsize::new(0),
+            deferred: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+        }
+    }
+}
+
 /// The process-wide mid-wave membership coordinator.
 ///
 /// One instance is owned by `RankWorld`; every rank thread and the world front
@@ -590,31 +833,36 @@ pub struct WorldAdmission {
     /// boundary/confirmation/leave waiters for a count they do not read would
     /// turn every rank's live-count republish into a scheduling event.
     live_cv: Condvar,
+    /// Lock-free quiet-step word for `degree <= 15`: `0` when sealed (mutex
+    /// owns `State::quiet`), or `(step << 16) | QUIET_FAST_ACTIVE | consumed_mask`
+    /// while active. Only a holder of `self.state` transitions `0 <-> non-zero`.
+    quiet_fast: CachePadded<AtomicU64>,
+    /// `epoch` and `peers.decoding` for the active `quiet_fast` streak,
+    /// written under `self.state` while `quiet_fast == 0`.
+    quiet_meta: QuietFastMeta,
+    /// Lock-free empty-confirmation watermark: `0` when aborted, when a real
+    /// `ConfirmRound` is active, or before any confirmation step; otherwise
+    /// `last_confirm_step + 1`.
+    confirm_fast: CachePadded<AtomicU64>,
+    /// Atomic mirror of `State::epoch`, incremented monotonically in `apply_confirm`.
+    epoch_mirror: CachePadded<AtomicU64>,
     /// Atomic mirrors of `State` predicates updated under `self.state` so
     /// steady-state per-step queries and unchanged publishes avoid mutex traffic.
     pending_joins_count: AtomicUsize,
     drain_waiting_flag: AtomicBool,
     initial_empty: AtomicBool,
-    live_mirror: Vec<AtomicUsize>,
-    deferred_mirror: Vec<AtomicBool>,
-    finished_mirror: Vec<AtomicBool>,
-    /// Each rank's last released `[boundary, confirm]` split in ns:
-    /// `[boundary_wait, boundary_wake, confirm_wait, confirm_wake]`.
-    split_ns: Vec<[AtomicU64; 4]>,
-    /// The last successful [`Self::boundary`]'s wait, per rank, in
-    /// microseconds: entry to the last rank's arrival (the account's
-    /// `admit_wait`). One relaxed store per call, read by the step profile and
-    /// the simulator bench; nothing branches on it.
-    boundary_wait_us: Vec<AtomicU64>,
-    /// The last successful [`Self::confirm`]'s wait, per rank, in
-    /// microseconds: entry to the last rank's outcome (`admit_wake`).
-    confirm_wake_us: Vec<AtomicU64>,
-    /// The spin before a protocol wait parks on `cv` (`EMBER_ADMIT_SPIN_US`,
-    /// none by default).
+    /// Online measured short-turn admission cost (µs) published by rank 0 from
+    /// real device prefill/state observations. Zero means unmeasured (falls
+    /// back to `prefill_launch_cost_us(0)`). Read once inside `decide()` under
+    /// `self.state` so every rank receives the identical `Decision`.
+    join_turn_cost_us: AtomicU64,
+    /// Cache-line-isolated per-rank mirrors and wait telemetry.
+    rank_slots: Vec<RankSlot>,
+    /// The spin before a protocol wait parks on `cv` (200 µs via `SpinBudget::admit`).
     spin: SpinBudget,
     /// Advanced by `notify_locked` while a waiter spins, so the spinner sees
     /// every wake it would have taken from `cv` without holding the mutex.
-    wake_seq: AtomicU64,
+    wake_seq: CachePadded<AtomicU64>,
     /// Test-only baseline switch: `false` disables the no-join word and the
     /// empty-confirmation fast path so the simulator can price the
     /// pre-change round. Production always reads `true`.
@@ -663,6 +911,7 @@ impl WorldAdmission {
                 live: vec![0; degree],
                 finished: vec![false; degree],
                 initial: VecDeque::new(),
+                front_initial: None,
                 initial_kinds: std::collections::BTreeMap::new(),
                 joins: VecDeque::new(),
                 canceled: BTreeSet::new(),
@@ -683,26 +932,20 @@ impl WorldAdmission {
             }),
             cv: Condvar::new(),
             live_cv: Condvar::new(),
+            quiet_fast: CachePadded::new(AtomicU64::new(0)),
+            quiet_meta: QuietFastMeta {
+                epoch: AtomicU64::new(0),
+                decoding: AtomicBool::new(false),
+            },
+            confirm_fast: CachePadded::new(AtomicU64::new(0)),
+            epoch_mirror: CachePadded::new(AtomicU64::new(0)),
             pending_joins_count: AtomicUsize::new(0),
             drain_waiting_flag: AtomicBool::new(false),
             initial_empty: AtomicBool::new(true),
-            live_mirror: (0..degree).map(|_| AtomicUsize::new(0)).collect(),
-            deferred_mirror: (0..degree).map(|_| AtomicBool::new(false)).collect(),
-            finished_mirror: (0..degree).map(|_| AtomicBool::new(false)).collect(),
-            split_ns: (0..degree)
-                .map(|_| {
-                    [
-                        AtomicU64::new(0),
-                        AtomicU64::new(0),
-                        AtomicU64::new(0),
-                        AtomicU64::new(0),
-                    ]
-                })
-                .collect(),
-            boundary_wait_us: (0..degree).map(|_| AtomicU64::new(0)).collect(),
-            confirm_wake_us: (0..degree).map(|_| AtomicU64::new(0)).collect(),
+            join_turn_cost_us: AtomicU64::new(0),
+            rank_slots: (0..degree).map(|_| RankSlot::new()).collect(),
             spin: SpinBudget::admit(),
-            wake_seq: AtomicU64::new(0),
+            wake_seq: CachePadded::new(AtomicU64::new(0)),
             #[cfg(test)]
             fast_admission: AtomicBool::new(true),
             #[cfg(test)]
@@ -712,8 +955,7 @@ impl WorldAdmission {
         }
     }
 
-    /// This world with an explicit admission spin instead of the process's
-    /// `EMBER_ADMIT_SPIN_US`.
+    /// This world with an explicit admission spin instead of `SpinBudget::admit()`.
     #[cfg(test)]
     #[must_use]
     fn with_spin(mut self, spin: SpinBudget) -> Self {
@@ -726,6 +968,22 @@ impl WorldAdmission {
     #[allow(dead_code)] // read by the front trace and the protocol tests
     pub fn degree(&self) -> usize {
         self.degree
+    }
+
+    /// Publish the leader's online measured short-turn admission cost (µs).
+    /// Passing `0` clears the measurement and restores the static fallback.
+    pub fn observe_join_turn_cost_us(&self, cost_us: u64) {
+        self.join_turn_cost_us.store(cost_us, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn join_turn_cost_us(&self) -> u64 {
+        let measured = self.join_turn_cost_us.load(Ordering::Relaxed);
+        if measured > 0 {
+            measured
+        } else {
+            prefill_launch_cost_us(0)
+        }
     }
 
     /// Whether the no-join word and the empty-confirmation fast path are on.
@@ -746,22 +1004,26 @@ impl WorldAdmission {
     #[cfg(test)]
     pub(crate) fn set_fast_admission(&self, enabled: bool) {
         self.fast_admission.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            let mut state = self.lock();
+            self.sync_and_seal_quiet_fast(&mut state);
+        }
     }
 
     /// The last successful boundary's `admit_wait`, in microseconds.
     #[cfg(test)]
     pub(crate) fn last_boundary_wait_us(&self, rank: usize) -> u64 {
-        self.boundary_wait_us
+        self.rank_slots
             .get(rank)
-            .map_or(0, |slot| slot.load(Ordering::Relaxed))
+            .map_or(0, |slot| slot.boundary_wait_us.load(Ordering::Relaxed))
     }
 
     /// The last successful confirmation's `admit_wake`, in microseconds.
     #[cfg(test)]
     pub(crate) fn last_confirm_wake_us(&self, rank: usize) -> u64 {
-        self.confirm_wake_us
+        self.rank_slots
             .get(rank)
-            .map_or(0, |slot| slot.load(Ordering::Relaxed))
+            .map_or(0, |slot| slot.confirm_wake_us.load(Ordering::Relaxed))
     }
 
     /// Test-only: how many boundaries took the world-agreed word.
@@ -771,8 +1033,8 @@ impl WorldAdmission {
     }
 
     fn store_boundary_wait(&self, rank: usize, micros: u64) {
-        if let Some(slot) = self.boundary_wait_us.get(rank) {
-            slot.store(micros, Ordering::Relaxed);
+        if let Some(slot) = self.rank_slots.get(rank) {
+            slot.boundary_wait_us.store(micros, Ordering::Relaxed);
         }
     }
 
@@ -786,8 +1048,8 @@ impl WorldAdmission {
     }
 
     fn store_confirm_wake(&self, rank: usize, micros: u64) {
-        if let Some(slot) = self.confirm_wake_us.get(rank) {
-            slot.store(micros, Ordering::Relaxed);
+        if let Some(slot) = self.rank_slots.get(rank) {
+            slot.confirm_wake_us.store(micros, Ordering::Relaxed);
         }
     }
 
@@ -797,13 +1059,13 @@ impl WorldAdmission {
         let now = Instant::now();
         let decided = state.decided_at[which].unwrap_or(now);
         let ns = |span: Duration| u64::try_from(span.as_nanos()).unwrap_or(u64::MAX);
-        if let Some(split) = self.split_ns.get(rank) {
+        if let Some(slot) = self.rank_slots.get(rank) {
             let base = which * 2;
-            split[base].store(
+            slot.split_ns[base].store(
                 ns(decided.saturating_duration_since(entered)),
                 Ordering::Release,
             );
-            split[base + 1].store(
+            slot.split_ns[base + 1].store(
                 ns(now.saturating_duration_since(decided)),
                 Ordering::Release,
             );
@@ -814,17 +1076,17 @@ impl WorldAdmission {
     /// the world's decision, decision -> this rank's wake)`, in nanoseconds.
     #[must_use]
     pub fn last_wait_ns(&self, rank: usize) -> [(u64, u64); 2] {
-        let Some(split) = self.split_ns.get(rank) else {
+        let Some(slot) = self.rank_slots.get(rank) else {
             return [(0, 0); 2];
         };
         [
             (
-                split[0].load(Ordering::Acquire),
-                split[1].load(Ordering::Acquire),
+                slot.split_ns[0].load(Ordering::Acquire),
+                slot.split_ns[1].load(Ordering::Acquire),
             ),
             (
-                split[2].load(Ordering::Acquire),
-                split[3].load(Ordering::Acquire),
+                slot.split_ns[2].load(Ordering::Acquire),
+                slot.split_ns[3].load(Ordering::Acquire),
             ),
         ]
     }
@@ -847,18 +1109,217 @@ impl WorldAdmission {
         }
     }
 
-    fn abort_locked(state: &mut State, reason: impl Into<String>) -> WorldError {
+    /// Synchronize `confirm_fast` with `(state.aborted, state.confirm, state.last_confirm_step)`.
+    /// Caller holds `self.state`.
+    fn sync_confirm_fast_locked(&self, state: &State) {
+        let encoded = if state.aborted.is_none() && state.confirm.is_none() {
+            state
+                .last_confirm_step
+                .and_then(|last| last.checked_add(1))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.confirm_fast.store(encoded, Ordering::Release);
+    }
+
+    /// Atomically seal `quiet_fast` (if active) and materialize its exact
+    /// in-flight [`QuietStep`], `last_step`, `last_confirm_step`, and cleared
+    /// prior rounds back into `state`. Caller holds `self.state`.
+    fn sync_and_seal_quiet_fast(&self, state: &mut State) {
+        // Only a holder of `self.state` transitions `quiet_fast` from 0 to
+        // non-zero, so a relaxed 0 observation stays 0 for the whole hold.
+        if self.quiet_fast.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let raw = self.quiet_fast.swap(0, Ordering::AcqRel);
+        if raw == 0 {
+            return;
+        }
+        let step = raw >> QUIET_STEP_SHIFT;
+        let bits = raw & QUIET_MASK_BITS;
+        let epoch = self.quiet_meta.epoch.load(Ordering::Relaxed);
+        let peers = JoinPeers {
+            decoding: self.quiet_meta.decoding.load(Ordering::Relaxed),
+        };
+        let all = (1u64 << self.degree) - 1;
+        let completed = if bits != 0 { step } else { step - 1 };
+        let consumed_any_quiet = bits != 0 || state.last_step.is_none_or(|last| completed > last);
+        if consumed_any_quiet {
+            state.last_step = Some(completed);
+            state.last_confirm_step = Some(completed);
+            if state
+                .round
+                .as_ref()
+                .is_some_and(|round| round.step < completed)
+            {
+                state.round = None;
+            }
+            if state
+                .confirm
+                .as_ref()
+                .is_some_and(|confirm| confirm.step < completed)
+            {
+                state.confirm = None;
+            }
+        }
+        debug_assert!(state.quiet.is_none());
+        state.quiet = Some(QuietStep {
+            step,
+            consumed: QuietConsumed::Mask { bits, all },
+            peers,
+            epoch,
+        });
+        self.sync_confirm_fast_locked(state);
+    }
+
+    /// Delegate `state.quiet` to the lock-free `quiet_fast` word when all
+    /// prior rounds are drained, no waiters are inside the slow path, and
+    /// `quiet_steady` holds. Caller holds `self.state`.
+    fn maybe_publish_quiet_fast(&self, state: &mut State) {
+        if !self.fast_admission()
+            || self.degree > MAX_QUIET_FAST_DEGREE
+            || self.quiet_fast.load(Ordering::Relaxed) != 0
+            || state.cv_waiters != 0
+            || state.cv_spinners != 0
+            || !Self::quiet_steady(state, self.degree)
+        {
+            return;
+        }
+        let Some(quiet) = state.quiet.as_ref() else {
+            return;
+        };
+        if quiet.step == 0 || quiet.step > MAX_QUIET_FAST_STEP {
+            return;
+        }
+        let round_ready = state.round.as_ref().is_none_or(|round| {
+            round.step < quiet.step && round.decision.is_some() && round.readers >= self.degree
+        });
+        let confirm_ready = state.confirm.as_ref().is_none_or(|confirm| {
+            confirm.step < quiet.step && confirm.outcome.is_some() && confirm.readers >= self.degree
+        });
+        if !round_ready || !confirm_ready {
+            return;
+        }
+        let QuietConsumed::Mask { bits, .. } = quiet.consumed else {
+            return;
+        };
+        let quiet = state.quiet.take().expect("quiet checked");
+        self.quiet_meta.epoch.store(quiet.epoch, Ordering::Relaxed);
+        self.quiet_meta
+            .decoding
+            .store(quiet.peers.decoding, Ordering::Relaxed);
+        self.quiet_fast
+            .store(encode_quiet_fast(quiet.step, bits), Ordering::Release);
+    }
+
+    /// Lock-free quiet-boundary consumption for steady-state decode steps.
+    /// Returns `None` whenever the word is sealed, names another step, or
+    /// would need slow-path error/overflow handling.
+    fn try_consume_quiet_fast(&self, rank: usize, step: u64) -> Option<Decision> {
+        if !self.fast_admission()
+            || self.degree > MAX_QUIET_FAST_DEGREE
+            || step > MAX_QUIET_FAST_STEP
+        {
+            return None;
+        }
+        let bit = 1u64 << rank;
+        let all = (1u64 << self.degree) - 1;
+        let mut cur = self.quiet_fast.load(Ordering::Acquire);
+        loop {
+            if cur == 0 || (cur >> QUIET_STEP_SHIFT) != step || (cur & bit) != 0 {
+                return None;
+            }
+            let new_mask = (cur & QUIET_MASK_BITS) | bit;
+            let next = if new_mask == all {
+                let next_step = step + 1;
+                if next_step > MAX_QUIET_FAST_STEP {
+                    return None;
+                }
+                encode_quiet_fast(next_step, 0)
+            } else {
+                encode_quiet_fast(step, new_mask)
+            };
+            // `cur` was loaded with Acquire (synchronizing-with the Release
+            // publish of `quiet_meta`). While our rank bit is 0 in `cur`,
+            // neither a real boundary nor `enter_wave` can complete without
+            // this rank, so if our CAS succeeds `quiet_meta` could not change.
+            let epoch = self.quiet_meta.epoch.load(Ordering::Relaxed);
+            let decoding = self.quiet_meta.decoding.load(Ordering::Relaxed);
+            match self.quiet_fast.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    #[cfg(test)]
+                    self.quiet_steps.fetch_add(1, Ordering::Relaxed);
+                    self.store_boundary_wait(rank, 0);
+                    return Some(Decision {
+                        peers: JoinPeers { decoding },
+                        admit: Vec::new(),
+                        width_deferred: 0,
+                        epoch,
+                        joins_pending: false,
+                        stale: None,
+                        quiet: true,
+                    });
+                }
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    /// Lock-free empty confirmation for quiet steps and empty-delta boundaries.
+    fn try_confirm_empty_fast(&self, rank: usize, step: u64) -> Option<Confirmation> {
+        if !self.fast_admission() {
+            return None;
+        }
+        let raw = self.quiet_fast.load(Ordering::Acquire);
+        if raw != 0 {
+            let q_step = raw >> QUIET_STEP_SHIFT;
+            let last_confirm = if (raw & QUIET_MASK_BITS) != 0 {
+                q_step
+            } else {
+                q_step - 1
+            };
+            if step <= last_confirm {
+                let epoch = self.quiet_meta.epoch.load(Ordering::Relaxed);
+                self.store_confirm_wake(rank, 0);
+                return Some(Confirmation {
+                    epoch,
+                    ..Confirmation::default()
+                });
+            }
+            return None;
+        }
+        let encoded = self.confirm_fast.load(Ordering::Acquire);
+        if encoded != 0 && step < encoded {
+            let epoch = self.epoch_mirror.load(Ordering::Acquire);
+            self.store_confirm_wake(rank, 0);
+            return Some(Confirmation {
+                epoch,
+                ..Confirmation::default()
+            });
+        }
+        None
+    }
+
+    fn abort_locked(&self, state: &mut State, reason: impl Into<String>) -> WorldError {
         let reason = reason.into();
         let error = WorldError(reason.clone());
         if state.aborted.is_none() {
             state.aborted = Some(reason);
         }
+        self.sync_and_seal_quiet_fast(state);
+        self.confirm_fast.store(0, Ordering::Release);
         error
     }
 
     fn poison(&self, reason: impl Into<String>) -> WorldError {
         let mut state = self.lock();
-        let error = Self::abort_locked(&mut state, reason);
+        let error = self.abort_locked(&mut state, reason);
         self.notify_locked(&state);
         error
     }
@@ -895,7 +1356,7 @@ impl WorldAdmission {
                 self.timeout
             )));
         }
-        // Opt-in spin before the park (`EMBER_ADMIT_SPIN_US`). The spinner
+        // Bounded spin before the park (`SpinBudget::admit`). The spinner
         // registers under the mutex, so every `notify_locked` from here on
         // advances `wake_seq`; one that lands before the re-lock is seen
         // there, and a later one needs the mutex this thread then holds into
@@ -968,7 +1429,9 @@ impl WorldAdmission {
         if state.aborted.is_none() {
             state.aborted = Some(reason.into());
         }
+        self.sync_and_seal_quiet_fast(&mut state);
         state.quiet = None;
+        self.confirm_fast.store(0, Ordering::Release);
         self.notify_locked(&state);
     }
 
@@ -982,7 +1445,7 @@ impl WorldAdmission {
     #[must_use]
     #[allow(dead_code)] // read by the front trace and the protocol tests
     pub fn epoch(&self) -> u64 {
-        self.lock().epoch
+        self.epoch_mirror.load(Ordering::Acquire)
     }
 
     /// How many announced join cohorts are not fully settled. A rank must not
@@ -1063,6 +1526,7 @@ impl WorldAdmission {
         {
             return false;
         }
+        self.sync_and_seal_quiet_fast(&mut state);
         Self::clear_unconsumed_quiet(&mut state);
         state.joins.push_back(Cohort::new(wave, lanes, canceled));
         self.pending_joins_count
@@ -1076,6 +1540,15 @@ impl WorldAdmission {
     /// one announced while the world is settling, or after a running rank has
     /// withdrawn its last lane and left, becomes the next initial wave.
     ///
+    /// A running world that has not advertised a live lane yet is waited on,
+    /// not classified Initial: the cohort the front just wrote is at the ranks
+    /// but has not reached a boundary, and calling the next one the next
+    /// initial wave would park it behind the predecessor's whole response —
+    /// the one-whole-request stagger `docs/614` removes. `finish_wave`
+    /// withdraws the rank's live count atomically with its pending-join check,
+    /// so the wait ends as a join when a lane lands and as an initial wave when
+    /// every rank leaves. Waiting for an outstanding initial wave to start is
+    /// what serialises two initial dispatches.
     pub fn announce_cohort(
         &self,
         wave: u64,
@@ -1090,14 +1563,14 @@ impl WorldAdmission {
             }
             // Any announced cohort is a membership arrival: it retires a word
             // no rank has read yet, so every rank takes the next boundary.
+            self.sync_and_seal_quiet_fast(&mut state);
             Self::clear_unconsumed_quiet(&mut state);
             if state.initial.iter().any(|cohort| cohort.wave == wave)
                 || state.joins.iter().any(|cohort| cohort.wave == wave)
             {
-                return Err(Self::abort_locked(
-                    &mut state,
-                    format!("wave {wave} was announced twice"),
-                ));
+                return Err(
+                    self.abort_locked(&mut state, format!("wave {wave} was announced twice"))
+                );
             }
             if !state.initial.is_empty() {
                 // The previous initial wave has not started on every rank yet.
@@ -1121,10 +1594,7 @@ impl WorldAdmission {
                 // `finish_wave` returned true cannot publish a lane or adopt a
                 // join, so `all_live` can never become true again in this wave.
                 if state.any_finished() {
-                    state.initial_kinds.insert(wave, CohortKind::Initial);
-                    state.initial.push_back(Cohort::new(wave, lanes, canceled));
-                    self.initial_empty.store(false, Ordering::Release);
-                    self.notify_locked(&state);
+                    self.queue_front_initial(&mut state, wave, lanes, canceled);
                     return Ok(CohortKind::Initial);
                 }
                 state = self.wait_on(
@@ -1135,10 +1605,7 @@ impl WorldAdmission {
                 )?;
                 continue;
             }
-            state.initial_kinds.insert(wave, CohortKind::Initial);
-            state.initial.push_back(Cohort::new(wave, lanes, canceled));
-            self.initial_empty.store(false, Ordering::Release);
-            self.notify_locked(&state);
+            self.queue_front_initial(&mut state, wave, lanes, canceled);
             return Ok(CohortKind::Initial);
         }
     }
@@ -1223,22 +1690,28 @@ impl WorldAdmission {
             return Err(error);
         }
         if !state.initial.is_empty() {
-            return Err(Self::abort_locked(
+            return Err(self.abort_locked(
                 &mut state,
                 format!("a second initial wave was announced before wave {wave} started"),
             ));
         }
         if state.joins.iter().any(|cohort| cohort.wave == wave) {
-            return Err(Self::abort_locked(
+            return Err(self.abort_locked(
                 &mut state,
                 format!("wave {wave} was announced both as an initial wave and as a join"),
             ));
         }
+        self.sync_and_seal_quiet_fast(&mut state);
+        self.queue_front_initial(&mut state, wave, lanes, canceled);
+        Ok(())
+    }
+
+    fn queue_front_initial(&self, state: &mut State, wave: u64, lanes: usize, canceled: &[bool]) {
+        state.front_initial = Some(wave);
         state.initial_kinds.insert(wave, CohortKind::Initial);
         state.initial.push_back(Cohort::new(wave, lanes, canceled));
         self.initial_empty.store(false, Ordering::Release);
-        self.notify_locked(&state);
-        Ok(())
+        self.notify_locked(state);
     }
 
     /// Wait until every rank has entered the same initial wave. The front uses
@@ -1251,7 +1724,11 @@ impl WorldAdmission {
             if let Some(error) = self.aborted(&state) {
                 return Err(error);
             }
-            if state.all_same_start(wave) || state.running_wave() == Some(wave) {
+            // Only the last entrant removes this announcement. Unlike Running,
+            // that acknowledgement survives every rank leaving a short wave.
+            if state.front_initial == Some(wave)
+                && !state.initial.iter().any(|cohort| cohort.wave == wave)
+            {
                 return Ok(());
             }
             state = self.wait(state, deadline, "the initial wave to start")?;
@@ -1280,7 +1757,7 @@ impl WorldAdmission {
             Phase::Running(current) if current == wave => return Ok(()),
             Phase::Starting(current) if current == wave => {}
             Phase::Running(current) => {
-                return Err(Self::abort_locked(
+                return Err(self.abort_locked(
                     &mut state,
                     format!(
                         "rank {rank} entered wave {wave} while wave {current} was still running"
@@ -1310,7 +1787,7 @@ impl WorldAdmission {
                     "rank {rank} entered wave {wave} while a peer entered wave {other}; the \
                      front dispatched two initial waves"
                 );
-                return Err(Self::abort_locked(&mut state, reason));
+                return Err(self.abort_locked(&mut state, reason));
             }
             if state.all_same_start(wave) {
                 match state.initial.front() {
@@ -1320,7 +1797,7 @@ impl WorldAdmission {
                              as the initial wave",
                             initial.wave
                         );
-                        return Err(Self::abort_locked(&mut state, reason));
+                        return Err(self.abort_locked(&mut state, reason));
                     }
                     Some(_) => {
                         // Only the front of the queue may start: a later
@@ -1335,7 +1812,7 @@ impl WorldAdmission {
                         // than run two rank loops with different ownership.
                         let reason =
                             format!("rank {rank} started wave {wave} with no initial announcement");
-                        return Err(Self::abort_locked(&mut state, reason));
+                        return Err(self.abort_locked(&mut state, reason));
                     }
                 }
                 // This is the only point where every rank has left its previous
@@ -1346,11 +1823,13 @@ impl WorldAdmission {
                 // `boundary(0)` was read as a step mismatch ("rank N called
                 // boundary step 0 while the world was at step 319"). Every rank
                 // is Starting(wave) here, so no rank is reading the old round.
+                self.sync_and_seal_quiet_fast(&mut state);
                 state.round = None;
                 state.confirm = None;
                 state.quiet = None;
                 state.last_step = None;
                 state.last_confirm_step = None;
+                self.sync_confirm_fast_locked(&state);
                 for phase in &mut state.phases {
                     *phase = Phase::Running(wave);
                 }
@@ -1358,11 +1837,9 @@ impl WorldAdmission {
                 // withdrawn from it yet.
                 state.deferred.fill(false);
                 state.finished.fill(false);
-                for slot in &self.deferred_mirror {
-                    slot.store(false, Ordering::Release);
-                }
-                for slot in &self.finished_mirror {
-                    slot.store(false, Ordering::Release);
+                for slot in &self.rank_slots {
+                    slot.deferred.store(false, Ordering::Release);
+                    slot.finished.store(false, Ordering::Release);
                 }
                 self.drain_waiting_flag.store(false, Ordering::Release);
                 self.notify_locked(&state);
@@ -1380,14 +1857,9 @@ impl WorldAdmission {
     /// becoming a serialised initial wave.
     pub fn set_live(&self, rank: usize, lanes: usize) {
         if lanes > 0
-            && self
-                .live_mirror
-                .get(rank)
-                .is_some_and(|slot| slot.load(Ordering::Acquire) == lanes)
-            && self
-                .finished_mirror
-                .get(rank)
-                .is_some_and(|slot| !slot.load(Ordering::Acquire))
+            && self.rank_slots.get(rank).is_some_and(|slot| {
+                slot.live.load(Ordering::Acquire) == lanes && !slot.finished.load(Ordering::Acquire)
+            })
         {
             return;
         }
@@ -1403,6 +1875,7 @@ impl WorldAdmission {
             // no rank has read yet; a word already consumed stays, because
             // every rank will read the same value and no join can move on it.
             if lanes == 0 {
+                self.sync_and_seal_quiet_fast(&mut state);
                 Self::clear_unconsumed_quiet(&mut state);
             }
             // A rank that publishes a lane is not finished: `finish_wave` may
@@ -1411,14 +1884,16 @@ impl WorldAdmission {
             if lanes > 0 {
                 if let Some(finished) = state.finished.get_mut(rank) {
                     *finished = false;
-                    self.finished_mirror[rank].store(false, Ordering::Release);
+                    self.rank_slots[rank]
+                        .finished
+                        .store(false, Ordering::Release);
                 }
             }
             let crossed_zero = match state.live.get_mut(rank) {
                 Some(slot) if *slot != lanes => {
                     let crossed = (*slot == 0) != (lanes == 0);
                     *slot = lanes;
-                    self.live_mirror[rank].store(lanes, Ordering::Release);
+                    self.rank_slots[rank].live.store(lanes, Ordering::Release);
                     crossed
                 }
                 _ => false,
@@ -1433,6 +1908,15 @@ impl WorldAdmission {
     /// Publish whether this rank has a media/non-chat row parked in the
     /// wave's `deferred` queue.
     ///
+    /// A parked row cannot join a decode step: the single path owns its own
+    /// state row, page window and feature slot, and no lane may hold those
+    /// when it runs. A continuous wave can be kept alive forever by joins, so
+    /// the parked row would otherwise wait out the whole arrival stream
+    /// (FLIPCHECK risk 5). The world therefore treats a park as a fact it acts
+    /// on: while every rank reports one, [`Self::drain_waiting`] is true, the
+    /// boundary withholds new join admissions, and the current cohort is
+    /// finite. The parked rows run at the first boundary whose published step
+    /// plan reports the world drained, and joins resume once they have run.
     ///
     /// The front writes every lane to every rank, so all ranks park the same
     /// row at the same boundary. The flag is cleared when the rank leaves or
@@ -1440,9 +1924,9 @@ impl WorldAdmission {
     pub fn set_deferred(&self, rank: usize, parked: bool) {
         if !parked
             && self
-                .deferred_mirror
+                .rank_slots
                 .get(rank)
-                .is_some_and(|slot| !slot.load(Ordering::Acquire))
+                .is_some_and(|slot| !slot.deferred.load(Ordering::Acquire))
         {
             return;
         }
@@ -1452,11 +1936,14 @@ impl WorldAdmission {
                 // The single path needs the running cohort to drain; no further
                 // join may be adopted. A word nobody has read yet must not hide
                 // the boundary that withholds them.
+                self.sync_and_seal_quiet_fast(&mut state);
                 Self::clear_unconsumed_quiet(&mut state);
             }
             if let Some(slot) = state.deferred.get_mut(rank) {
                 *slot = parked;
-                self.deferred_mirror[rank].store(parked, Ordering::Release);
+                self.rank_slots[rank]
+                    .deferred
+                    .store(parked, Ordering::Release);
                 let all_deferred =
                     !state.deferred.is_empty() && state.deferred.iter().all(|flag| *flag);
                 let was_waiting = self.drain_waiting_flag.swap(all_deferred, Ordering::AcqRel);
@@ -1520,16 +2007,19 @@ impl WorldAdmission {
         // A withdrawal is a membership arrival: the wave may end here, so a
         // word no rank has read yet must not let a peer skip the boundary
         // that agrees the idle world.
+        self.sync_and_seal_quiet_fast(&mut state);
         Self::clear_unconsumed_quiet(&mut state);
         if let Some(slot) = state.live.get_mut(rank) {
             *slot = 0;
-            self.live_mirror[rank].store(0, Ordering::Release);
+            self.rank_slots[rank].live.store(0, Ordering::Release);
         }
         let finished = state.aborted.is_none() && state.joins.is_empty();
         if finished {
             if let Some(slot) = state.finished.get_mut(rank) {
                 *slot = true;
-                self.finished_mirror[rank].store(true, Ordering::Release);
+                self.rank_slots[rank]
+                    .finished
+                    .store(true, Ordering::Release);
             }
         }
         // A front waiting at the exit seam must see the withdrawal: with this
@@ -1574,6 +2064,7 @@ impl WorldAdmission {
         let mut state = self.lock();
         // A promoted cohort is the next initial wave, a membership change
         // every rank starts whole; no quiet word may skip that decision.
+        self.sync_and_seal_quiet_fast(&mut state);
         Self::clear_unconsumed_quiet(&mut state);
         let cohorts = std::mem::take(&mut state.joins);
         self.pending_joins_count.store(0, Ordering::Release);
@@ -1623,13 +2114,15 @@ impl WorldAdmission {
                 // Already idle: leaving twice is harmless, but a different
                 // wave is a protocol fault.
                 if matches!(state.phases.get(rank), Some(Phase::Running(other)) if *other != wave) {
-                    return Err(Self::abort_locked(
+                    return Err(self.abort_locked(
                         &mut state,
                         format!("rank {rank} left wave {wave} while running another wave"),
                     ));
                 }
                 state.deferred[rank] = false;
-                self.deferred_mirror[rank].store(false, Ordering::Release);
+                self.rank_slots[rank]
+                    .deferred
+                    .store(false, Ordering::Release);
                 if self.drain_waiting_flag.swap(false, Ordering::AcqRel)
                     && state.live_cv_waiters > 0
                 {
@@ -1638,18 +2131,21 @@ impl WorldAdmission {
                 return Ok(());
             }
             if state.joins.is_empty() {
+                self.sync_and_seal_quiet_fast(&mut state);
                 state.phases[rank] = Phase::Idle;
                 state.live[rank] = 0;
                 state.deferred[rank] = false;
-                self.live_mirror[rank].store(0, Ordering::Release);
-                self.deferred_mirror[rank].store(false, Ordering::Release);
+                self.rank_slots[rank].live.store(0, Ordering::Release);
+                self.rank_slots[rank]
+                    .deferred
+                    .store(false, Ordering::Release);
                 self.drain_waiting_flag.store(false, Ordering::Release);
                 self.notify_locked(&state);
                 return Ok(());
             }
             let now = Instant::now();
             if now >= deadline {
-                let error = Self::abort_locked(
+                let error = self.abort_locked(
                     &mut state,
                     format!(
                         "rank {rank} cannot leave wave {wave}: a join cohort is still pending                          and this rank has no boundary loop to adopt it"
@@ -1668,7 +2164,7 @@ impl WorldAdmission {
             next.cv_waiters -= 1;
             state = next;
             if timed.timed_out() && !state.joins.is_empty() {
-                let error = Self::abort_locked(
+                let error = self.abort_locked(
                     &mut state,
                     format!(
                         "rank {rank} cannot leave wave {wave}: a join cohort is still pending                          and this rank has no boundary loop to adopt it"
@@ -1689,12 +2185,13 @@ impl WorldAdmission {
     /// departure barrier was consumed fails the world closed rather than
     /// taking a boundary a peer skipped.
     fn consume_quiet(
+        &self,
         state: &mut State,
-        degree: usize,
         rank: usize,
         step: u64,
         fast_admission: bool,
     ) -> Result<Option<Decision>> {
+        let degree = self.degree;
         let Some(quiet) = state.quiet.as_ref() else {
             return Ok(None);
         };
@@ -1704,14 +2201,14 @@ impl WorldAdmission {
                  skipped the world-agreed no-join word",
                 quiet.step
             );
-            return Err(Self::abort_locked(state, reason));
+            return Err(self.abort_locked(state, reason));
         }
         if quiet.step > step {
             return Ok(None);
         }
         if quiet.consumed.get(rank) {
             let reason = format!("rank {rank} consumed the quiet boundary step {step} twice");
-            return Err(Self::abort_locked(state, reason));
+            return Err(self.abort_locked(state, reason));
         }
         // The word replaces this step's boundary, not the previous round's
         // departure barrier. Every rank must have read the previous decision
@@ -1723,7 +2220,7 @@ impl WorldAdmission {
                      consume quiet step {step}",
                     round.step
                 );
-                return Err(Self::abort_locked(state, reason));
+                return Err(self.abort_locked(state, reason));
             }
         }
         if let Some(confirm) = state.confirm.as_ref() {
@@ -1733,7 +2230,7 @@ impl WorldAdmission {
                      consume quiet step {step}",
                     confirm.step
                 );
-                return Err(Self::abort_locked(state, reason));
+                return Err(self.abort_locked(state, reason));
             }
         }
         let (peers, epoch, retired) = {
@@ -1758,6 +2255,7 @@ impl WorldAdmission {
         {
             state.confirm = None;
         }
+        self.sync_confirm_fast_locked(state);
         // The last consumer extends the word one step. Every rank has consumed
         // this step before the plan board releases any of them to the next, so
         // the extension is complete before a rank can read it; an arrival
@@ -1849,6 +2347,7 @@ impl WorldAdmission {
     /// The boundary decision for one rank. Every rank calls this exactly once
     /// per decode boundary, in the same order, with its own free-slot count and
     /// the tagged lanes it holds locally.
+    #[allow(dead_code)] // lower-level BTreeSet entry point used by protocol tests
     pub fn boundary(
         &self,
         rank: usize,
@@ -1863,10 +2362,82 @@ impl WorldAdmission {
                 self.degree
             )));
         }
+        if let Some(decision) = self.try_consume_quiet_fast(rank, step) {
+            return Ok(decision);
+        }
+        self.boundary_slow(
+            rank,
+            step,
+            free,
+            |dst| {
+                dst.0.clear();
+                if !local.is_empty() {
+                    dst.0.extend(local.iter().copied());
+                }
+            },
+            peers,
+        )
+    }
+
+    /// Like [`Self::boundary`], but evaluates `build_local` only when the
+    /// lock-free quiet-step fast path does not satisfy `step`. Avoids scanning
+    /// held/prepared queues and allocating a `BTreeSet` on steady quiet decode
+    /// steps, and collects + sorts local keys off the coordinator mutex on
+    /// non-quiet boundaries.
+    pub fn boundary_with_local<F, I>(
+        &self,
+        rank: usize,
+        step: u64,
+        free: usize,
+        build_local: F,
+        peers: JoinPeers,
+    ) -> Result<Decision>
+    where
+        F: FnOnce() -> I,
+        I: IntoIterator<Item = LaneKey>,
+    {
+        if rank >= self.degree {
+            return Err(WorldError(format!(
+                "rank {rank} is outside the {}-rank world",
+                self.degree
+            )));
+        }
+        if let Some(decision) = self.try_consume_quiet_fast(rank, step) {
+            return Ok(decision);
+        }
+        let mut sorted: Vec<LaneKey> = build_local().into_iter().collect();
+        if sorted.len() > 1 {
+            sorted.sort_unstable();
+            sorted.dedup();
+        }
+        self.boundary_slow(
+            rank,
+            step,
+            free,
+            |dst| {
+                if sorted.is_empty() {
+                    dst.clear();
+                } else {
+                    dst.replace_from_sorted_slice(&sorted);
+                }
+            },
+            peers,
+        )
+    }
+
+    fn boundary_slow(
+        &self,
+        rank: usize,
+        step: u64,
+        free: usize,
+        fill_local: impl FnOnce(&mut LocalLaneSet),
+        peers: JoinPeers,
+    ) -> Result<Decision> {
         let entered = Instant::now();
         let deadline = entered + self.timeout;
         let mut state = self.lock();
         loop {
+            self.sync_and_seal_quiet_fast(&mut state);
             if let Some(error) = self.aborted(&state) {
                 self.store_boundary_wait(rank, Self::since_us(entered));
                 return Err(error);
@@ -1876,6 +2447,7 @@ impl WorldAdmission {
             // decision. The word is already frozen, so wait for that departure
             // instead of clearing the round under a peer or splitting it.
             loop {
+                self.sync_and_seal_quiet_fast(&mut state);
                 // A rank that already read this word may reach a later step
                 // before every peer has read it: the peers still own the word
                 // for the skipped step. Wait for them instead of starting a
@@ -1900,13 +2472,14 @@ impl WorldAdmission {
                 }
                 state = self.wait(state, deadline, "peers to consume the previous boundary")?;
             }
-            match Self::consume_quiet(&mut state, self.degree, rank, step, self.fast_admission()) {
+            match self.consume_quiet(&mut state, rank, step, self.fast_admission()) {
                 Ok(Some(decision)) => {
                     // Consuming retires or advances the shared word and may
                     // clear the previous round; wake any peer waiting for that
                     // departure before it reads the word itself.
                     #[cfg(test)]
                     self.quiet_steps.fetch_add(1, Ordering::Relaxed);
+                    self.maybe_publish_quiet_fast(&mut state);
                     self.notify_locked(&state);
                     self.store_boundary_wait(rank, Self::since_us(entered));
                     return Ok(decision);
@@ -1980,7 +2553,7 @@ impl WorldAdmission {
                         "rank {rank} called boundary step {step} while the world was at step \
                          {current}; a rank skipped a boundary"
                     );
-                    return Err(Self::abort_locked(&mut state, reason));
+                    return Err(self.abort_locked(&mut state, reason));
                 }
                 None => {
                     if let Some(last) = state.last_step {
@@ -1998,7 +2571,7 @@ impl WorldAdmission {
                                 "rank {rank} called boundary step {step} after step {last}; a \
                                  rank skipped a boundary"
                             );
-                            return Err(Self::abort_locked(&mut state, reason));
+                            return Err(self.abort_locked(&mut state, reason));
                         }
                     }
                     state.last_step = Some(step);
@@ -2006,7 +2579,7 @@ impl WorldAdmission {
                         step,
                         peers: JoinPeers::default(),
                         free: vec![usize::MAX; self.degree],
-                        local: vec![BTreeSet::new(); self.degree],
+                        local: vec![LocalLaneSet::default(); self.degree],
                         arrived: 0,
                         arrived_at: None,
                         seen: vec![false; self.degree],
@@ -2026,12 +2599,12 @@ impl WorldAdmission {
             if round.seen[rank] {
                 let reason =
                     format!("rank {rank} called boundary step {step} twice before consuming it");
-                return Err(Self::abort_locked(&mut state, reason));
+                return Err(self.abort_locked(&mut state, reason));
             }
             round.seen[rank] = true;
             round.peers.decoding |= peers.decoding;
             round.free[rank] = free;
-            round.local[rank] = local.clone();
+            fill_local(&mut round.local[rank]);
             round.arrived += 1;
         }
         if state
@@ -2043,14 +2616,22 @@ impl WorldAdmission {
             if let Some(round) = state.round.as_mut() {
                 round.arrived_at = Some(arrived_at);
             }
-            let mut decision = match Self::decide(&mut state, self.announce_deadline) {
+            let mut decision = match self.decide(&mut state, self.announce_deadline) {
                 Ok(decision) => decision,
                 Err(error) => {
                     self.notify_locked(&state);
                     return Err(error);
                 }
             };
+            let before_refill = decision.admit.len();
             refill::complete(&mut state, &mut decision);
+            if decision.admit.len() > before_refill {
+                for key in &decision.admit[before_refill..] {
+                    if let Some(cohort) = state.joins.iter_mut().find(|c| c.wave == key.wave) {
+                        cohort.note_external_reserve(key.lane);
+                    }
+                }
+            }
             // An empty delta carries no cross-rank confirmation input: the
             // confirmation is the unchanged epoch. Advance the confirmation
             // generation here, under the same lock every rank reads, so the
@@ -2065,6 +2646,7 @@ impl WorldAdmission {
                 {
                     state.confirm = None;
                 }
+                self.sync_confirm_fast_locked(&state);
             }
             if self.fast_admission() && Self::quiet_eligible(&state, &decision, self.degree) {
                 Self::write_quiet(
@@ -2103,10 +2685,16 @@ impl WorldAdmission {
                     .and_then(|round| round.arrived_at)
                     .unwrap_or_else(Instant::now);
                 self.store_boundary_wait(rank, Self::between_us(entered, arrived));
-                if let Some(round) = state.round.as_mut() {
+                let last_reader = if let Some(round) = state.round.as_mut() {
                     round.readers += 1;
-                }
+                    round.readers >= self.degree
+                } else {
+                    false
+                };
                 self.note_release(&state, 0, rank, entered);
+                if last_reader {
+                    self.maybe_publish_quiet_fast(&mut state);
+                }
                 self.notify_locked(&state);
                 return Ok(decision);
             }
@@ -2117,16 +2705,19 @@ impl WorldAdmission {
     /// Compute the membership delta shared by every rank. Called with the state
     /// lock held after all ranks arrived for one step.
     ///
-    /// The first time every rank reports the head cohort's ready lanes, the
-    /// cohort is marked delivered and the dead-front deadline stops applying.
-    /// A cohort that is never delivered aborts the world here instead of
-    /// leaving a rank in an empty-boundary loop forever.
-    fn decide(state: &mut State, announce_deadline: Duration) -> Result<Decision> {
+    /// The first time every rank reports an announced cohort's ready lanes,
+    /// that cohort is marked delivered and the dead-front deadline stops
+    /// applying to it (admission still follows strict FIFO from the head
+    /// cohort). A cohort that is never delivered aborts the world here instead
+    /// of leaving a rank in an empty-boundary loop forever.
+    fn decide(&self, state: &mut State, announce_deadline: Duration) -> Result<Decision> {
         let peers = state
             .round
             .as_ref()
             .map(|round| round.peers)
             .unwrap_or_default();
+        // One read under the lock, after every rank arrived: the world's
+        // answer to "is a join waiting" for this boundary (#998).
         let joins_pending = !state.joins.is_empty();
         if !joins_pending || state.round.is_none() {
             return Ok(Decision {
@@ -2158,47 +2749,70 @@ impl WorldAdmission {
         // same boundary runs their ladders whole.
         let resident = state.live.iter().copied().max().unwrap_or(0);
         let drained = resident == 0;
-        let mut front_ready = 0;
-        let front_delivered = if drained {
+        // When a busy wide wave (`resident >= refill::WIDTH`) is decoding and
+        // the head cohort is fresh (not a partially adopted multi-lane burst),
+        // HTTP arrivals dispatched with `gather_cap == 0` queue as consecutive
+        // 1-lane cohorts. Admitting across the contiguous all-rank-delivered
+        // FIFO prefix up to `busy_join_limit` avoids serializing C32/C64
+        // refills to one request per decode round while keeping strict FIFO
+        // order, partial-cohort ownership and the busy-width cap intact.
+        let front_is_partial = state.joins.front().is_some_and(Cohort::is_partial);
+        let multi_cohort_busy =
+            !drained && peers.decoding && resident >= refill::WIDTH && !front_is_partial;
+        // Record delivery for every announced cohort whose ready lanes have
+        // reached every rank, not only the head. A cohort queued behind
+        // earlier cohorts while the world is busy (`resident > 0`) can wait
+        // longer than `announce_deadline` before reaching index 0; leaving its
+        // `delivered` bit false until it became the head caused
+        // `expire_undelivered` to falsely abort a healthy world whose front
+        // had already delivered every lane. Already-delivered cohorts behind
+        // the head are skipped in O(1) while busy (`!drained && !multi_cohort_busy`),
+        // and admission still admits strictly from the contiguous FIFO prefix
+        // verified present in `round.local` on this boundary (`ready_prefix_cohorts`).
+        let mut front_ready = 0usize;
+        let mut ready_prefix_cohorts = 0usize;
+        let mut ready_prefix_lanes = 0usize;
+        let front_delivered = {
             let round = state.round.as_ref().expect("round checked");
-            let mut delivered_count = 0usize;
-            for cohort in &state.joins {
-                let delivered = (0..cohort.lanes)
-                    .filter(|&lane| cohort.is_ready_lane(lane))
-                    .all(|lane| {
-                        let key = cohort.key(lane);
-                        round.local.iter().all(|local| local.contains(&key))
-                    });
-                if !delivered {
-                    break;
+            let mut prefix_open = true;
+            for (index, cohort) in state.joins.iter_mut().enumerate() {
+                if index > 0
+                    && cohort.delivered
+                    && !((drained || multi_cohort_busy) && prefix_open && ready_prefix_lanes < free)
+                {
+                    continue;
                 }
-                delivered_count += 1;
-            }
-            for cohort in state.joins.iter_mut().take(delivered_count) {
-                cohort.delivered = true;
-            }
-            delivered_count > 0
-        } else {
-            let delivered = {
-                let round = state.round.as_ref().expect("round checked");
-                state.joins.front().is_some_and(|front| {
-                    (0..front.lanes)
-                        .filter(|&lane| front.is_ready_lane(lane))
-                        .all(|lane| {
-                            front_ready += 1;
-                            let key = front.key(lane);
-                            round.local.iter().all(|local| local.contains(&key))
-                        })
-                })
-            };
-            if delivered {
-                if let Some(front) = state.joins.front_mut() {
-                    front.delivered = true;
+                let mut cohort_ready = 0usize;
+                let mut present = true;
+                for lane in cohort.first_ready..cohort.lanes {
+                    if !cohort.is_ready_lane(lane) {
+                        continue;
+                    }
+                    cohort_ready += 1;
+                    let key = cohort.key(lane);
+                    if !round.local.iter().all(|local| local.contains(&key)) {
+                        present = false;
+                        break;
+                    }
+                }
+                if present {
+                    cohort.delivered = true;
+                }
+                if index == 0 {
+                    front_ready = cohort_ready;
+                }
+                if prefix_open {
+                    if present {
+                        ready_prefix_cohorts += 1;
+                        ready_prefix_lanes = ready_prefix_lanes.saturating_add(cohort_ready);
+                    } else {
+                        prefix_open = false;
+                    }
                 }
             }
-            delivered
+            ready_prefix_cohorts > 0
         };
-        if let Some(error) = Self::expire_undelivered(state, announce_deadline) {
+        if let Some(error) = self.expire_undelivered(state, announce_deadline) {
             return Err(error);
         }
         if free == 0 || !front_delivered {
@@ -2215,13 +2829,35 @@ impl WorldAdmission {
         let mut width_deferred = 0;
         let admit = if drained {
             let mut admit = Vec::new();
-            for cohort in state.joins.iter_mut() {
-                if !cohort.delivered {
-                    // FIFO: a later cohort is never adopted past an earlier
-                    // one whose lanes have not reached every rank.
+            // FIFO: a later cohort is never adopted past an earlier one whose
+            // lanes have not reached every rank on this boundary.
+            for cohort in state.joins.iter_mut().take(ready_prefix_cohorts) {
+                let remaining = free.saturating_sub(admit.len());
+                if remaining == 0 {
                     break;
                 }
-                let remaining = free.saturating_sub(admit.len());
+                admit.extend(cohort.reserve(remaining));
+            }
+            admit
+        } else if multi_cohort_busy {
+            let eligible = free.min(ready_prefix_lanes);
+            let limit = busy_join_limit_with_cost(resident, eligible, self.join_turn_cost_us());
+            // C64 qualification arm: reserve at most one more delivered FIFO
+            // lane. Reservation stages the host request; the normal per-step
+            // planner still decides which prefill work the device can run.
+            let limit = if limit < eligible
+                && ready_prefix_cohorts > 1
+                && resident > WIDE_FLEET_MIN_LANES / 2
+                && resident.saturating_add(eligible) <= WIDE_FLEET_MIN_LANES
+            {
+                limit + 1
+            } else {
+                limit
+            };
+            width_deferred = eligible - limit;
+            let mut admit = Vec::with_capacity(limit);
+            for cohort in state.joins.iter_mut().take(ready_prefix_cohorts) {
+                let remaining = limit.saturating_sub(admit.len());
                 if remaining == 0 {
                     break;
                 }
@@ -2242,7 +2878,7 @@ impl WorldAdmission {
             };
             let eligible = free.min(front_ready);
             let limit = if peers.decoding {
-                busy_join_limit(resident, eligible)
+                busy_join_limit_with_cost(resident, eligible, self.join_turn_cost_us())
             } else {
                 eligible
             };
@@ -2285,7 +2921,7 @@ impl WorldAdmission {
         let mut keys = Vec::new();
         for cohort in state.joins.iter_mut() {
             for key in cohort.ready_keys() {
-                cohort.canceled[key.lane] = true;
+                cohort.mark_canceled(key.lane);
                 keys.push(key);
             }
         }
@@ -2317,8 +2953,16 @@ impl WorldAdmission {
 
     /// Fail the world closed when an announced join never reaches the ranks.
     /// Callers notify the condition variable on the returned error path.
-    fn expire_undelivered(state: &mut State, grace: Duration) -> Option<WorldError> {
-        let now = Instant::now();
+    fn expire_undelivered(&self, state: &mut State, grace: Duration) -> Option<WorldError> {
+        self.expire_undelivered_at(state, grace, Instant::now())
+    }
+
+    fn expire_undelivered_at(
+        &self,
+        state: &mut State,
+        grace: Duration,
+        now: Instant,
+    ) -> Option<WorldError> {
         let expired = state
             .joins
             .iter()
@@ -2326,7 +2970,7 @@ impl WorldAdmission {
                 !cohort.delivered && now.saturating_duration_since(cohort.announced_at) > grace
             })
             .map(|cohort| cohort.wave)?;
-        Some(Self::abort_locked(
+        Some(self.abort_locked(
             state,
             format!(
                 "wave {expired} was announced but its lanes did not reach every rank within \
@@ -2352,9 +2996,15 @@ impl WorldAdmission {
                 self.degree
             )));
         }
+        if results.is_empty() {
+            if let Some(confirmation) = self.try_confirm_empty_fast(rank, step) {
+                return Ok(confirmation);
+            }
+        }
         let entered = Instant::now();
         let deadline = entered + self.timeout;
         let mut state = self.lock();
+        self.sync_and_seal_quiet_fast(&mut state);
         // A boundary whose delta was empty has nothing to confirm: every rank
         // reports an empty list, so the lane-set check has no input and the
         // world's membership is unchanged. The boundary already advanced the
@@ -2384,11 +3034,12 @@ impl WorldAdmission {
             }
         }
         loop {
+            self.sync_and_seal_quiet_fast(&mut state);
             if let Some(error) = self.aborted(&state) {
                 self.store_confirm_wake(rank, Self::since_us(entered));
                 return Err(error);
             }
-            if let Some(error) = Self::expire_undelivered(&mut state, self.announce_deadline) {
+            if let Some(error) = self.expire_undelivered(&mut state, self.announce_deadline) {
                 self.notify_locked(&state);
                 return Err(error);
             }
@@ -2402,8 +3053,23 @@ impl WorldAdmission {
                         round.outcome.is_some() && round.readers >= self.degree
                     });
                     if drained {
-                        state.confirm = None;
-                        continue;
+                        // Reuse the completed confirmation round's buffers in place rather
+                        // than dropping and reallocating `results`/`seen`.
+                        if let Some(round) = state.confirm.as_mut() {
+                            round.step = step;
+                            for slot in &mut round.results {
+                                *slot = None;
+                            }
+                            round.arrived = 0;
+                            round.seen.fill(false);
+                            round.outcome_at = None;
+                            round.outcome = None;
+                            round.readers = 0;
+                        }
+                        state.last_confirm_step = Some(step);
+                        self.sync_confirm_fast_locked(&state);
+                        self.notify_locked(&state);
+                        break;
                     }
                     state = self.wait(state, deadline, "every rank to consume the confirmation")?;
                 }
@@ -2412,7 +3078,7 @@ impl WorldAdmission {
                         "rank {rank} confirmed step {step} while the world was confirming step \
                          {current}"
                     );
-                    return Err(Self::abort_locked(&mut state, reason));
+                    return Err(self.abort_locked(&mut state, reason));
                 }
                 None => {
                     if let Some(last) = state.last_confirm_step {
@@ -2420,14 +3086,14 @@ impl WorldAdmission {
                             let reason = format!(
                                 "rank {rank} confirmed step {step} after step {last} was consumed"
                             );
-                            return Err(Self::abort_locked(&mut state, reason));
+                            return Err(self.abort_locked(&mut state, reason));
                         }
                         if step > last.saturating_add(1) {
                             let reason = format!(
                                 "rank {rank} confirmed step {step} after step {last}; a rank \
                                  skipped a confirmation"
                             );
-                            return Err(Self::abort_locked(&mut state, reason));
+                            return Err(self.abort_locked(&mut state, reason));
                         }
                     }
                     state.last_confirm_step = Some(step);
@@ -2440,6 +3106,7 @@ impl WorldAdmission {
                         outcome: None,
                         readers: 0,
                     });
+                    self.sync_confirm_fast_locked(&state);
                     self.notify_locked(&state);
                     break;
                 }
@@ -2454,7 +3121,7 @@ impl WorldAdmission {
                 .expect("a confirm round for this step");
             if round.seen[rank] {
                 let reason = format!("rank {rank} confirmed step {step} twice before consuming it");
-                return Err(Self::abort_locked(&mut state, reason));
+                return Err(self.abort_locked(&mut state, reason));
             }
             round.seen[rank] = true;
             round.results[rank] = Some(results.to_vec());
@@ -2465,8 +3132,9 @@ impl WorldAdmission {
             .as_ref()
             .is_some_and(|round| round.arrived >= self.degree)
         {
-            match Self::apply_confirm(&mut state) {
+            match self.apply_confirm(&mut state) {
                 Ok(outcome) => {
+                    self.epoch_mirror.store(state.epoch, Ordering::Release);
                     self.pending_joins_count
                         .store(state.joins.len(), Ordering::Release);
                     let resolved = Instant::now();
@@ -2500,10 +3168,16 @@ impl WorldAdmission {
                     .and_then(|round| round.outcome_at)
                     .unwrap_or_else(Instant::now);
                 self.store_confirm_wake(rank, Self::between_us(entered, resolved));
-                if let Some(round) = state.confirm.as_mut() {
+                let last_reader = if let Some(round) = state.confirm.as_mut() {
                     round.readers += 1;
-                }
+                    round.readers >= self.degree
+                } else {
+                    false
+                };
                 self.note_release(&state, 1, rank, entered);
+                if last_reader {
+                    self.maybe_publish_quiet_fast(&mut state);
+                }
                 self.notify_locked(&state);
                 return Ok(outcome);
             }
@@ -2527,17 +3201,19 @@ impl WorldAdmission {
     /// Every rank must still report the same *lane set*. A different delta is a
     /// boundary fault, not a capacity difference, and still fails the world
     /// closed rather than launching two lane shapes.
-    fn apply_confirm(state: &mut State) -> Result<Confirmation> {
-        let Some(round) = state.confirm.as_ref() else {
+    fn apply_confirm(&self, state: &mut State) -> Result<Confirmation> {
+        let Some(round) = state.confirm.as_mut() else {
             return Ok(Confirmation {
                 epoch: state.epoch,
                 ..Confirmation::default()
             });
         };
+        // Move each rank's report Vec out of `round.results` without cloning elements;
+        // `round.results` retains its length-`degree` outer Vec of `None` slots for reuse.
         let reports: Vec<Vec<(LaneKey, Outcome)>> = round
             .results
-            .iter()
-            .map(|results| results.clone().unwrap_or_default())
+            .iter_mut()
+            .map(|results| results.take().unwrap_or_default())
             .collect();
         let first = &reports[0];
         for (rank, report) in reports.iter().enumerate().skip(1) {
@@ -2552,13 +3228,14 @@ impl WorldAdmission {
                     report.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
                     first.iter().map(|(key, _)| *key).collect::<Vec<_>>()
                 );
-                return Err(Self::abort_locked(state, reason));
+                return Err(self.abort_locked(state, reason));
             }
         }
         let mut outcome = Confirmation {
             epoch: state.epoch,
             ..Confirmation::default()
         };
+        let mut cached_wave: Option<(u64, usize)> = None;
         for (index, (key, _)) in first.iter().enumerate() {
             let mut admitted = true;
             let mut refused = true;
@@ -2572,13 +3249,27 @@ impl WorldAdmission {
                     }
                 }
             }
-            let Some(cohort) = state
-                .joins
-                .iter_mut()
-                .find(|cohort| cohort.wave == key.wave)
-            else {
+            let cohort_idx = match cached_wave {
+                Some((w, idx))
+                    if w == key.wave && state.joins.get(idx).is_some_and(|c| c.wave == w) =>
+                {
+                    Some(idx)
+                }
+                _ => {
+                    let found = state
+                        .joins
+                        .iter()
+                        .position(|cohort| cohort.wave == key.wave);
+                    if let Some(idx) = found {
+                        cached_wave = Some((key.wave, idx));
+                    }
+                    found
+                }
+            };
+            let Some(cohort_idx) = cohort_idx else {
                 continue;
             };
+            let cohort = &mut state.joins[cohort_idx];
             if admitted {
                 cohort.settle(*key, true);
                 state.epoch += 1;
@@ -2606,8 +3297,7 @@ impl WorldAdmission {
                 && !cohort.settled[key.lane]
                 && !cohort.canceled[key.lane]
             {
-                cohort.canceled[key.lane] = true;
-                true
+                cohort.mark_canceled(key.lane)
             } else {
                 false
             }
@@ -2658,3 +3348,265 @@ impl WorldAdmission {
 #[cfg(test)]
 #[rustfmt::skip]
 mod tests;
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+
+    #[test]
+    fn cohort_counters_and_first_ready_cursor_randomized_differential_parity() {
+        // Frozen verbatim pre-change Cohort reference from commit cbe00433.
+        struct LegacyCohort {
+            wave: u64,
+            lanes: usize,
+            canceled: Vec<bool>,
+            reserved: Vec<bool>,
+            settled: Vec<bool>,
+        }
+        impl LegacyCohort {
+            fn new(wave: u64, lanes: usize, canceled: &[bool]) -> Self {
+                let mut mask = vec![false; lanes];
+                for (slot, flag) in mask.iter_mut().zip(canceled.iter()) {
+                    *slot = *flag;
+                }
+                Self {
+                    wave,
+                    lanes,
+                    canceled: mask,
+                    reserved: vec![false; lanes],
+                    settled: vec![false; lanes],
+                }
+            }
+            fn is_ready(&self, lane: usize) -> bool {
+                !self.canceled[lane] && !self.settled[lane] && !self.reserved[lane]
+            }
+            fn ready_keys(&self) -> Vec<LaneKey> {
+                (0..self.lanes)
+                    .filter(|&l| self.is_ready(l))
+                    .map(|l| LaneKey::new(self.wave, l))
+                    .collect()
+            }
+            fn settled(&self) -> bool {
+                (0..self.lanes).all(|l| self.canceled[l] || self.settled[l])
+            }
+            fn is_partial(&self) -> bool {
+                self.settled.iter().any(|&s| s) || self.reserved.iter().any(|&r| r)
+            }
+            fn wholly_unadopted(&self) -> bool {
+                (0..self.lanes).all(|l| !self.canceled[l] && !self.reserved[l] && !self.settled[l])
+            }
+            fn reserve(&mut self, limit: usize) -> Vec<LaneKey> {
+                let mut out = Vec::with_capacity(limit);
+                for l in 0..self.lanes {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    if self.is_ready(l) {
+                        self.reserved[l] = true;
+                        out.push(LaneKey::new(self.wave, l));
+                    }
+                }
+                out
+            }
+        }
+
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+        }
+
+        let mut rng = SplitMix64(0x1357_9bdf_2468_ace0);
+        for trial in 0..200usize {
+            let lanes = (rng.next() % 40) as usize;
+            let init_len = (rng.next() % 45) as usize;
+            let init_canceled: Vec<bool> = (0..init_len)
+                .map(|_| rng.next().is_multiple_of(5))
+                .collect();
+            let mut got = Cohort::new(7, lanes, &init_canceled);
+            let mut want = LegacyCohort::new(7, lanes, &init_canceled);
+            for step in 0..80usize {
+                assert_eq!(got.settled(), want.settled(), "settled t={trial} s={step}");
+                assert_eq!(
+                    got.is_partial(),
+                    want.is_partial(),
+                    "partial t={trial} s={step}"
+                );
+                assert_eq!(
+                    got.wholly_unadopted(),
+                    want.wholly_unadopted(),
+                    "unadopted t={trial} s={step}"
+                );
+                assert_eq!(
+                    got.ready_keys(),
+                    want.ready_keys(),
+                    "ready_keys t={trial} s={step}"
+                );
+                if lanes == 0 {
+                    break;
+                }
+                let lane = (rng.next() as usize) % lanes;
+                let key = LaneKey::new(7, lane);
+                match rng.next() % 5 {
+                    0 => {
+                        let lim = (rng.next() % 8) as usize;
+                        assert_eq!(got.reserve(lim), want.reserve(lim));
+                    }
+                    1 => {
+                        let admitted = !rng.next().is_multiple_of(3);
+                        got.settle(key, admitted);
+                        want.reserved[lane] = false;
+                        if admitted {
+                            want.settled[lane] = true;
+                        }
+                    }
+                    2 => {
+                        got.release(key);
+                        want.reserved[lane] = false;
+                    }
+                    3 => {
+                        if !want.reserved[lane] && !want.settled[lane] && !want.canceled[lane] {
+                            assert!(got.mark_canceled(lane));
+                            want.canceled[lane] = true;
+                        }
+                    }
+                    _ => {
+                        // Simulate refill::complete external reserve on a ready lane.
+                        if want.is_ready(lane) {
+                            got.reserved[lane] = true;
+                            got.note_external_reserve(lane);
+                            want.reserved[lane] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn boundary_with_local_matches_boundary_and_skips_closure_on_quiet_steps() {
+        let world = WorldAdmission::with_timeout(1, Duration::from_secs(5));
+        world.announce_initial(1, 4, &[]).unwrap();
+        world.enter_wave(0, 1).unwrap();
+        world.set_live(0, 4);
+        let peers = JoinPeers { decoding: true };
+
+        // Step 0 seeds quiet word for step 1+.
+        let d0 = world
+            .boundary_with_local(0, 0, 0, std::iter::empty, peers)
+            .unwrap();
+        assert!(!d0.quiet);
+
+        // Quiet step 1 must NOT invoke the closure.
+        let mut called = false;
+        let d1 = world
+            .boundary_with_local(
+                0,
+                1,
+                0,
+                || {
+                    called = true;
+                    std::iter::empty()
+                },
+                peers,
+            )
+            .unwrap();
+        assert!(d1.quiet);
+        assert!(!called, "quiet fast path must skip build_local closure");
+
+        // Announce a 3-lane join; non-quiet boundary deduplicates unsorted input.
+        assert!(world.announce_join(2, 3, &[]));
+        let unsorted = [
+            LaneKey::new(2, 2),
+            LaneKey::new(2, 0),
+            LaneKey::new(2, 1),
+            LaneKey::new(2, 0),
+        ];
+        let d2 = world
+            .boundary_with_local(0, 2, 4, || unsorted.iter().copied(), peers)
+            .unwrap();
+        assert!(!d2.quiet);
+        assert_eq!(
+            d2.admit,
+            vec![LaneKey::new(2, 0), LaneKey::new(2, 1), LaneKey::new(2, 2)]
+        );
+        let results: Vec<_> = d2.admit.iter().map(|&k| (k, Outcome::Admitted)).collect();
+        let c2 = world.confirm(0, 2, &results).unwrap();
+        assert_eq!(c2.admitted, d2.admit);
+    }
+
+    /// Host-specific, non-gating CPU microbenchmark for `WorldAdmission` quiet-step
+    /// boundary overhead and wide `C256` join-burst `Cohort` / `Round` / `ConfirmRound`
+    /// churn.
+    #[test]
+    #[ignore = "host-specific non-gating CPU A/B benchmark; run with --release --ignored --nocapture --test-threads=1"]
+    fn bench_continuous_cohort_and_boundary_ab() {
+        // 1. Quiet steady steps while holding 256 tagged keys (mirrors serve/continuous.rs:477-495).
+        let world_q = WorldAdmission::with_timeout(1, Duration::from_secs(5));
+        world_q.announce_initial(1, 256, &[]).unwrap();
+        world_q.enter_wave(0, 1).unwrap();
+        world_q.set_live(0, 256);
+        let empty = BTreeSet::new();
+        let peers = JoinPeers { decoding: true };
+        // Step 0 seeds the quiet word for step 1+.
+        let d0 = world_q.boundary(0, 0, 0, &empty, peers).unwrap();
+        assert!(d0.admit.is_empty());
+        let held_keys: Vec<LaneKey> = (0..256).map(|lane| LaneKey::new(99, lane)).collect();
+
+        let t0 = Instant::now();
+        let mut crc_q = 0xcbf2_9ce4_8422_2325u64;
+        for step in 1..=20_000u64 {
+            let d = world_q
+                .boundary_with_local(0, step, 0, || held_keys.iter().copied(), peers)
+                .unwrap();
+            crc_q = crc_q.wrapping_mul(0x1000_0000_01b3)
+                ^ ((d.epoch << 2) | u64::from(d.quiet) | ((d.admit.len() as u64) << 8));
+        }
+        let quiet_ms = t0.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "BENCH quiet_boundary_held256: {quiet_ms:.3} ms (20000 steps, crc=0x{crc_q:016x})"
+        );
+
+        // 2. Wide C256 join bursts: 300 waves x 256 lanes admitted in 32-lane steps.
+        let world_b = WorldAdmission::with_timeout(1, Duration::from_secs(5));
+        world_b.announce_initial(1, 64, &[]).unwrap();
+        world_b.enter_wave(0, 1).unwrap();
+        world_b.set_live(0, 64);
+
+        let t1 = Instant::now();
+        let mut crc_b = 0xcbf2_9ce4_8422_2325u64;
+        let mut step = 0u64;
+        let mut results_buf: Vec<(LaneKey, Outcome)> = Vec::with_capacity(64);
+        for wave in 2..302u64 {
+            assert!(world_b.announce_join(wave, 256, &[]));
+            let mut held_wave: Vec<LaneKey> =
+                (0..256).map(|lane| LaneKey::new(wave, lane)).collect();
+            while world_b.pending_joins() > 0 {
+                let d = world_b
+                    .boundary_with_local(0, step, 32, || held_wave.iter().copied(), peers)
+                    .unwrap();
+                results_buf.clear();
+                for &k in &d.admit {
+                    results_buf.push((k, Outcome::Admitted));
+                }
+                let c = world_b.confirm(0, step, &results_buf).unwrap();
+                let admitted_count = c.admitted.len();
+                if admitted_count > 0 {
+                    held_wave.drain(..admitted_count);
+                }
+                crc_b = crc_b.wrapping_mul(0x1000_0000_01b3)
+                    ^ ((c.epoch << 8) ^ (admitted_count as u64) ^ (d.width_deferred as u64));
+                step += 1;
+            }
+        }
+        let burst_ms = t1.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "BENCH join_burst_c256_300waves: {burst_ms:.3} ms ({step} steps, crc=0x{crc_b:016x})"
+        );
+    }
+}

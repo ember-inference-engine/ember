@@ -19,6 +19,7 @@ fn spawn_front(
     let pending: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
     let malformed = Arc::new(AtomicU64::new(0));
     let config = FrontConfig {
+        world: None,
         lane_witness: Default::default(),
         drain: &crate::serve::drain::GLOBAL,
         limit,
@@ -32,6 +33,8 @@ fn spawn_front(
         metrics_snapshot: Arc::new(MetricsSnapshot::default()),
         cors_origins: Vec::new(),
         self_test: None,
+        dp_ep_pre_prep: None,
+        discovery: None,
     };
     std::thread::spawn(move || {
         // These fixtures hold incomplete bodies until the test releases them.
@@ -98,6 +101,7 @@ fn a_wave_lane_is_counted_after_its_handoff_and_keeps_its_tag() {
     static WAVE_FRONT_PENDING: AtomicUsize = AtomicUsize::new(0);
     let delivery = Arc::new(super::super::WaveDelivery::default());
     let config = FrontConfig {
+        world: None,
         lane_witness: Default::default(),
         drain: &crate::serve::drain::GLOBAL,
         limit: Arc::new(Limit::bounded(8).expect("limit")),
@@ -111,6 +115,8 @@ fn a_wave_lane_is_counted_after_its_handoff_and_keeps_its_tag() {
         metrics_snapshot: Arc::new(MetricsSnapshot::default()),
         cors_origins: Vec::new(),
         self_test: None,
+        dp_ep_pre_prep: None,
+        discovery: None,
     };
     std::thread::spawn(move || {
         run_front(listener, tx, config, Instant::now()).expect("front runs");
@@ -169,6 +175,7 @@ fn a_partial_tagged_body_announces_its_wave_before_the_handoff() {
     static PARTIAL_FRONT_PENDING: AtomicUsize = AtomicUsize::new(0);
     let delivery = Arc::new(super::super::WaveDelivery::default());
     let config = FrontConfig {
+        world: None,
         lane_witness: Default::default(),
         drain: &crate::serve::drain::GLOBAL,
         limit: Arc::new(Limit::bounded(8).expect("limit")),
@@ -182,6 +189,8 @@ fn a_partial_tagged_body_announces_its_wave_before_the_handoff() {
         metrics_snapshot: Arc::new(MetricsSnapshot::default()),
         cors_origins: Vec::new(),
         self_test: None,
+        dp_ep_pre_prep: None,
+        discovery: None,
     };
     std::thread::spawn(move || {
         TEST_READ_AGE.set(Some(|_| Duration::ZERO));
@@ -1022,13 +1031,16 @@ fn eof_mid_body_keeps_the_short_body() {
 fn an_oversized_body_is_refused_from_the_header() {
     let mut reader = RequestReader::new();
     let raw = format!(
-        "POST /x HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+        "POST /x HTTP/1.1\r\nX-Ember-Wave-Id: 7\r\nX-Ember-Wave-Lane: 0\r\n\
+         X-Ember-Wave-Lanes: 1\r\nContent-Length: {}\r\n\r\n",
         MAX_REQUEST_BODY_BYTES + 1
     );
     let error = reader.feed(raw.as_bytes()).expect_err("refused");
     let malformed = error.downcast_ref::<MalformedRead>().expect("typed");
     assert!(malformed.too_large);
     assert_eq!(malformed.path, "/x");
+    // A rejected head must still attribute the dropped lane to its wave.
+    assert_eq!(reader.wave_tag().unwrap().id, 7);
 }
 
 #[test]
@@ -1045,6 +1057,9 @@ fn eight_last_byte_releases_enqueue_once_each() {
         client.write_all(head).expect("prefix");
         let _ = last;
     }
+    // One releaser writes all eight last bytes, the same mechanism the R9
+    // gate driver uses. The test asserts the handoff multiset, not a wall
+    // clock: the front must produce exactly one job per lane.
     for (client, body) in clients.iter_mut().zip(&bodies) {
         let raw = request(body);
         client
@@ -1288,6 +1303,28 @@ fn the_read_deadline_closes_a_slowloris_and_releases_its_permit() {
     ));
     // shutdown(Both) precedes dropping the slot; wait only for the stable end state.
     wait_until(|| limit.active() == 0);
+}
+
+#[test]
+fn first_read_body_prefix_goes_to_the_body_not_the_header_buffer() {
+    let mut reader = RequestReader::new();
+    let len = READ_CHUNK + 17;
+    let head = format!("POST /x HTTP/1.1\r\nContent-Length: {len}\r\n\r\n");
+    let mut first = head.as_bytes().to_vec();
+    first.resize(READ_CHUNK, b'a');
+    assert_eq!(reader.feed(&first).unwrap(), Progress::NeedMore);
+    let prefix_len = READ_CHUNK - head.len();
+    assert_eq!(reader.body.len(), prefix_len);
+    assert!(reader.buf.capacity() < prefix_len);
+
+    let mut rest = vec![b'b'; len - prefix_len];
+    rest.extend_from_slice(b"GET /next HTTP/1.1\r\n\r\n");
+    let Progress::Complete(Some((_, _, body, _))) = reader.feed(&rest).unwrap() else {
+        panic!("complete body");
+    };
+    assert_eq!(&body[..prefix_len], &first[head.len()..]);
+    assert_eq!(&body[prefix_len..], &rest[..len - prefix_len]);
+    assert_eq!(reader.next_buffered().unwrap().unwrap().1, "/next");
 }
 
 #[test]
@@ -1570,6 +1607,7 @@ fn spawn_probe_front(
 fn probe_config(snapshot: Arc<MetricsSnapshot>, cors_origins: Vec<String>) -> FrontConfig {
     let pending: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
     FrontConfig {
+        world: None,
         lane_witness: Default::default(),
         drain: &crate::serve::drain::GLOBAL,
         limit: Arc::new(Limit::bounded(16).expect("limit")),
@@ -1583,6 +1621,8 @@ fn probe_config(snapshot: Arc<MetricsSnapshot>, cors_origins: Vec<String>) -> Fr
         metrics_snapshot: snapshot,
         cors_origins,
         self_test: None,
+        dp_ep_pre_prep: None,
+        discovery: None,
     }
 }
 
@@ -1605,7 +1645,7 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-/// The public front's drain contract over real sockets:
+/// The public front's drain contract over real sockets (david/ember#998):
 /// `/health` carries the state fields, the admin route needs a configured
 /// bearer token, and once draining a new request gets `503
 /// server_draining` with `Retry-After` without reaching dispatch, while
@@ -1969,7 +2009,7 @@ fn probe_head(addr: std::net::SocketAddr, request: &str) -> (String, Vec<u8>) {
 /// test's read timeout. The front must answer from the snapshot the
 /// dispatch thread published, take no queue slot, and expose the same
 /// Prometheus text, JSON and HEAD shapes the rank route does. This is the
-/// four-rank CPU check FLIPCHECK risk 12 asks for.
+/// four-rank CPU check FLIPCHECK risk 12 (`docs/479` §3.12) asks for.
 #[test]
 fn four_rank_fronts_answer_metrics_while_a_wave_lane_holds_dispatch() {
     const RANKS: usize = 4;
@@ -2094,7 +2134,7 @@ fn four_rank_fronts_answer_metrics_while_a_wave_lane_holds_dispatch() {
 /// wave: the front answers `/internal/lane` from the shared table, the same
 /// shape the dispatch route serves. Without this route the world front's
 /// per-lane witness read would queue behind the wave and every lane would
-/// still wait for the cohort.
+/// still wait for the cohort (david/ember#603).
 #[test]
 fn the_front_serves_a_lane_record_while_a_wave_holds_dispatch() {
     let table = super::super::LaneWitnessTable::default();
@@ -2276,16 +2316,18 @@ fn front_shutdown_refusal_carries_the_configured_cors_grant() {
     }
 }
 
-/// The four front-thread series move with sockets, not with the dispatch
-/// thread: another test's live connection changes `ember_connections_active`
-/// between the eager render and the scrape, and the same is true of the
-/// rejection/timeout counters. The deferred snapshot freezes the dispatch
-/// data; compare these series by presence, not by their live value.
-const LIVE_FRONT_SERIES: [&str; 4] = [
+/// The front-thread and queue-depth series move with sockets and permits, not
+/// with the dispatch thread: another test's live connection changes
+/// `ember_connections_active` or `ember_admission_queue_depth` between the
+/// eager render and the scrape, and the same is true of the rejection/timeout
+/// counters. The deferred snapshot freezes the dispatch data; compare these
+/// series by presence, not by their live value.
+const LIVE_FRONT_SERIES: [&str; 5] = [
     "ember_connections_active",
     "ember_connection_rejections_total",
     "ember_connection_rejections_dropped_total",
     "ember_http_timeouts_total",
+    "ember_admission_queue_depth",
 ];
 
 fn zero_live_front_text(body: &str) -> String {
@@ -2408,6 +2450,45 @@ fn deferred_metrics_snapshot_matches_eager_render_and_isolates_later_mutations()
 }
 
 #[test]
+fn metrics_scrape_reflects_live_pending_queue_depth_without_republish() {
+    let snapshot = Arc::new(MetricsSnapshot::default());
+    let mut serving = crate::serve::tests::replay_dsv41_serving(&[], false);
+    serving.metrics_snapshot = Some(Arc::clone(&snapshot));
+    serving.publish_metrics_snapshot();
+
+    let config = probe_config(Arc::clone(&snapshot), Vec::new());
+    let inactive = crate::engram_resident::EngramResidentCounters::default();
+
+    // Simulate another rank or the front thread holding 3 pending permits when
+    // the first scrape runs, then releasing them without another wave publishing.
+    config.pending.store(3, Ordering::SeqCst);
+    let text_busy =
+        metrics_response_with("GET", "/metrics", "", &config, inactive).expect("busy text");
+    assert!(
+        text_busy.contains("\nember_admission_queue_depth 3\n"),
+        "expected live pending=3 in prometheus scrape: {text_busy}"
+    );
+    let json_busy = metrics_response_with("GET", "/metrics?format=json", "", &config, inactive)
+        .expect("busy json");
+    let busy_doc: serde_json::Value =
+        serde_json::from_str(json_busy.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(busy_doc["ember_admission_queue_depth"], 3);
+
+    config.pending.store(0, Ordering::SeqCst);
+    let text_idle =
+        metrics_response_with("GET", "/metrics", "", &config, inactive).expect("idle text");
+    assert!(
+        text_idle.contains("\nember_admission_queue_depth 0\n"),
+        "expected live pending=0 after drain without republish: {text_idle}"
+    );
+    let json_idle = metrics_response_with("GET", "/metrics?format=json", "", &config, inactive)
+        .expect("idle json");
+    let idle_doc: serde_json::Value =
+        serde_json::from_str(json_idle.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(idle_doc["ember_admission_queue_depth"], 0);
+}
+
+#[test]
 fn lane_witness_direct_json_matches_serde_dom() {
     static LANE_TEST_PENDING: AtomicUsize = AtomicUsize::new(0);
     let witness = super::super::LaneWitnessTable::default();
@@ -2432,6 +2513,7 @@ fn lane_witness_direct_json_matches_serde_dom() {
         },
     );
     let config = FrontConfig {
+        world: None,
         lane_witness: witness,
         drain: &crate::serve::drain::GLOBAL,
         limit: Arc::new(Limit::unbounded_diagnostics()),
@@ -2445,6 +2527,8 @@ fn lane_witness_direct_json_matches_serde_dom() {
         metrics_snapshot: Arc::new(MetricsSnapshot::default()),
         cors_origins: Vec::new(),
         self_test: None,
+        dp_ep_pre_prep: None,
+        discovery: None,
     };
     let rec = config.lane_witness.lookup("s1").unwrap();
     let got_single = lane_witness_response("GET", "/internal/lane?stamp=s1", "", &config).unwrap();
@@ -2483,4 +2567,576 @@ fn lane_witness_direct_json_matches_serde_dom() {
     let mut escaped = String::new();
     push_json_str(&mut escaped, "a\"b\\c\nd");
     assert_eq!(escaped, serde_json::to_string("a\"b\\c\nd").unwrap());
+}
+
+#[test]
+fn local_witness_registry_raii_lifecycle_and_streaming_digest_parity() {
+    let table = super::super::LaneWitnessTable::default();
+    let stamps_owned: Vec<String> = (0..64).map(|i| format!("1.stamp{i:03}")).collect();
+    for (i, stamp) in stamps_owned.iter().enumerate() {
+        table.record(
+            stamp.clone(),
+            super::super::LaneWitnessRecord {
+                digest: format!("{i:064x}"),
+                tokens: 16 + i,
+                usage: 16 + i,
+                exact: true,
+                ambiguous: false,
+            },
+        );
+    }
+    let stamps: Vec<&str> = stamps_owned.iter().map(String::as_str).collect();
+    let (got_digest, got_exact) = super::super::cohort_witness_digest(&table, &stamps).unwrap();
+    assert!(got_exact);
+
+    // Reference legacy Vec<u8> + ember_core::crypto::sha256 framing.
+    let mut ref_bytes = Vec::new();
+    ref_bytes.extend_from_slice(b"ember-cohort-witness-v1");
+    ref_bytes.extend_from_slice(&(stamps.len() as u64).to_le_bytes());
+    for stamp in &stamps {
+        let rec = table.lookup(stamp).unwrap();
+        ref_bytes.extend_from_slice(&(stamp.len() as u64).to_le_bytes());
+        ref_bytes.extend_from_slice(stamp.as_bytes());
+        ref_bytes.extend_from_slice(&(rec.digest.len() as u64).to_le_bytes());
+        ref_bytes.extend_from_slice(rec.digest.as_bytes());
+        ref_bytes.extend_from_slice(&(rec.tokens as u64).to_le_bytes());
+        ref_bytes.extend_from_slice(&(rec.usage as u64).to_le_bytes());
+        ref_bytes.push(u8::from(rec.exact));
+    }
+    let want_digest = hex::encode(ember_core::crypto::sha256(&ref_bytes));
+    assert_eq!(got_digest, want_digest);
+
+    // Ambiguous stamp (recorded twice) returns None.
+    table.record(
+        stamps_owned[0].clone(),
+        super::super::LaneWitnessRecord {
+            digest: "ff".repeat(32),
+            tokens: 1,
+            usage: 1,
+            exact: true,
+            ambiguous: false,
+        },
+    );
+    assert!(super::super::cohort_witness_digest(&table, &stamps).is_none());
+
+    // RAII guard lifecycle, mixed local+remote fallback, and ptr_eq restart safety.
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let p1 = l1.local_addr().unwrap().port();
+    let p2 = l2.local_addr().unwrap().port();
+    let t1 = super::super::LaneWitnessTable::default();
+    let t1_replacement = super::super::LaneWitnessTable::default();
+    let g1 = LocalWitnessGuard::register(p1, t1.clone());
+    assert!(local_lane_witness_tables(&[p1]).is_some());
+    assert!(
+        local_lane_witness_tables(&[p1, p2]).is_none(),
+        "mixed local + unregistered port must fall back to HTTP"
+    );
+    // Replacing p1 then dropping the old guard must NOT remove the replacement.
+    let g1_new = LocalWitnessGuard::register(p1, t1_replacement.clone());
+    drop(g1);
+    let active = local_lane_witness_tables(&[p1]).expect("replacement stays registered");
+    assert!(active[0].ptr_eq(&t1_replacement));
+    drop(g1_new);
+    assert!(local_lane_witness_tables(&[p1]).is_none());
+    drop((l1, l2));
+}
+
+fn test_discovery_snapshot(
+    api_keys: Option<Arc<super::super::api_keys::ApiKeys>>,
+) -> Arc<DiscoverySnapshot> {
+    let model_id = "deepseek-ai/DeepSeek-V4.1-Flash-1214".to_string();
+    let card = serde_json::json!({
+        "id": model_id,
+        "object": "model",
+        "created": 1_700_000_000u64,
+        "owned_by": "ember",
+    });
+    let list = serde_json::json!({
+        "object": "list",
+        "data": [&card],
+    });
+    let ollama = super::super::OllamaDiscovery {
+        model_id: model_id.clone(),
+        context_length: 65_536,
+        vocab_size: 129_280,
+        vision: false,
+        audio: false,
+        tools: true,
+        thinking: false,
+        identity: model_id.as_bytes().to_vec(),
+    };
+    Arc::new(DiscoverySnapshot {
+        model_id,
+        models_list_json: list.to_string(),
+        model_card_json: card.to_string(),
+        ollama,
+        api_keys,
+        payload2: None,
+        tokenize: None,
+    })
+}
+
+/// Regression for `david/ember#2008` c132116: discovery routes (`/v1/models`,
+/// `/models`, `/anthropic/v1/models`, `/v1/models/{id}`, `/api/tags`,
+/// `POST /api/show`) must answer directly from the poll front while the
+/// dispatch channel is never drained (simulating a continuous DP-EP epoch),
+/// preserving auth, 404, 405, HEAD, and CORS parity.
+#[test]
+fn discovery_routes_answer_on_front_while_dispatch_is_blocked() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    // Channel capacity 1, pre-filled and never drained: any hand-off would block.
+    let (tx, _rx_never_drained) = std::sync::mpsc::sync_channel::<Job>(1);
+    let keys = Arc::new(super::super::api_keys::ApiKeys::from_plain("secret-key"));
+    let mut config = probe_config(Arc::default(), vec!["http://ui.example".to_string()]);
+    config.discovery = Some(test_discovery_snapshot(Some(keys)));
+    std::thread::spawn(move || {
+        let _ = run_front(listener, tx, config, Instant::now());
+    });
+
+    // Unauthenticated requests get 401 immediately without touching dispatch.
+    let (head, body) = exchange(addr, "GET /v1/models HTTP/1.1\r\nHost: test\r\n\r\n");
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    assert!(body.contains("\"unauthorized\""), "{body}");
+
+    let (head, body) = exchange(addr, "GET /api/tags HTTP/1.1\r\nHost: test\r\n\r\n");
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    assert!(body.contains("authentication_error"), "{body}");
+
+    // Authenticated discovery routes all answer 200 immediately.
+    for path in ["/v1/models", "/models", "/anthropic/v1/models"] {
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: test\r\nOrigin: http://ui.example\r\n\
+             Authorization: Bearer secret-key\r\n\r\n"
+        );
+        let (head, body) = exchange(addr, &req);
+        assert!(head.starts_with("HTTP/1.1 200"), "{path}: {head}");
+        assert!(
+            head.contains("Access-Control-Allow-Origin: http://ui.example"),
+            "{path}: {head}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&body).expect("valid json");
+        assert_eq!(json["object"], "list");
+        assert_eq!(json["data"][0]["id"], "deepseek-ai/DeepSeek-V4.1-Flash-1214");
+    }
+
+    // HEAD /v1/models suppresses body while keeping exact Content-Length.
+    let (head, body) = exchange(
+        addr,
+        "HEAD /v1/models HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer secret-key\r\n\r\n",
+    );
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(body.is_empty(), "HEAD must have empty body: {body}");
+
+    // GET /v1/models/{id} exact match (percent-encoded slash) and unknown 404.
+    let (head, body) = exchange(
+        addr,
+        "GET /v1/models/deepseek-ai%2FDeepSeek-V4.1-Flash-1214 HTTP/1.1\r\n\
+         Host: test\r\nAuthorization: Bearer secret-key\r\n\r\n",
+    );
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(body.contains("DeepSeek-V4.1-Flash-1214"), "{body}");
+
+    let (head, body) = exchange(
+        addr,
+        "GET /v1/models/no-such-model HTTP/1.1\r\n\
+         Host: test\r\nAuthorization: Bearer secret-key\r\n\r\n",
+    );
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    assert!(body.contains("no-such-model"), "{body}");
+
+    // GET /api/tags and POST /api/show authenticate via Bearer token (Ollama protocol).
+    let (head, body) = exchange(
+        addr,
+        "GET /api/tags HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer secret-key\r\n\r\n",
+    );
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(body.contains("DeepSeek-V4.1-Flash-1214"), "{body}");
+
+    let show_body = r#"{"model":"deepseek-ai/DeepSeek-V4.1-Flash-1214"}"#;
+    let show_req = format!(
+        "POST /api/show HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\n\
+         Authorization: Bearer secret-key\r\nContent-Length: {}\r\n\r\n{show_body}",
+        show_body.len()
+    );
+    let (head, body) = exchange(addr, &show_req);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(body.contains("\"capabilities\""), "{body}");
+
+    // Disallowed method returns 405 with Allow header, and CORS preflight returns 204.
+    let (head, _) = exchange(
+        addr,
+        "POST /v1/models HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert!(head.starts_with("HTTP/1.1 405"), "{head}");
+    assert!(head.contains("Allow: GET, HEAD"), "{head}");
+
+    let (head, _) = exchange(
+        addr,
+        "OPTIONS /v1/models HTTP/1.1\r\nHost: test\r\nOrigin: http://ui.example\r\n\r\n",
+    );
+    assert!(head.starts_with("HTTP/1.1 204"), "{head}");
+    assert!(
+        head.contains("Access-Control-Allow-Origin: http://ui.example"),
+        "{head}"
+    );
+}
+
+#[test]
+fn discovery_front_respects_public_drain_gate() {
+    static DRAIN_PENDING: AtomicUsize = AtomicUsize::new(0);
+    let drain: &'static super::super::drain::Drain = Box::leak(Box::new(
+        super::super::drain::Drain::new(&DRAIN_PENDING),
+    ));
+    let mut config = probe_config(Arc::default(), Vec::new());
+    config.drain = drain;
+    config.discovery = Some(test_discovery_snapshot(None));
+
+    // Before drain: answered directly on front.
+    assert!(
+        probe_response("GET", "/v1/models", &[], "", &config)
+            .is_some_and(|r| r.starts_with("HTTP/1.1 200"))
+    );
+    // During public drain: returns None so `hand_off` -> `refuse_draining` issues 503.
+    drain.begin();
+    assert!(probe_response("GET", "/v1/models", &[], "", &config).is_none());
+}
+
+#[test]
+fn tokenize_and_detokenize_answer_on_front_while_dispatch_is_blocked() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    // Channel capacity 1, never drained: any hand-off would block/hang.
+    let (tx, _rx_never_drained) = std::sync::mpsc::sync_channel::<Job>(1);
+    let keys = Arc::new(super::super::api_keys::ApiKeys::from_plain("secret-key"));
+    let serving = crate::serve::tests::replay_serving(false, &[], false);
+    let mut snap = DiscoverySnapshot::from_serving(&serving);
+    snap.api_keys = Some(keys);
+
+    let mut config = probe_config(Arc::default(), vec!["http://ui.example".to_string()]);
+    config.discovery = Some(Arc::new(snap));
+    std::thread::spawn(move || {
+        let _ = run_front(listener, tx, config, Instant::now());
+    });
+
+    // Unauthenticated POST /tokenize gets 401 immediately without touching dispatch.
+    let body = r#"{"prompt":"Hello world"}"#;
+    let unauth = format!(
+        "POST /tokenize HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let (head, resp) = exchange(addr, &unauth);
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    assert!(resp.contains("\"unauthorized\""), "{resp}");
+
+    // GET /tokenize returns 405 Method Not Allowed with Allow: POST.
+    let (head, _) = exchange(
+        addr,
+        "GET /tokenize HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer secret-key\r\n\r\n",
+    );
+    assert!(head.starts_with("HTTP/1.1 405"), "{head}");
+    assert!(head.contains("Allow: POST"), "{head}");
+
+    // CORS preflight OPTIONS /v1/tokenize answers 204 immediately.
+    let (head, _) = exchange(
+        addr,
+        "OPTIONS /v1/tokenize HTTP/1.1\r\nHost: test\r\nOrigin: http://ui.example\r\n\r\n",
+    );
+    assert!(head.starts_with("HTTP/1.1 204"), "{head}");
+    assert!(
+        head.contains("Access-Control-Allow-Origin: http://ui.example"),
+        "{head}"
+    );
+
+    // Authenticated POST /tokenize and /v1/tokenize succeed off the poll front.
+    let mut tokens_json = serde_json::Value::Null;
+    for path in ["/tokenize", "/v1/tokenize"] {
+        let req_body = r#"{"prompt":"Hello world","return_token_strs":true}"#;
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: test\r\nOrigin: http://ui.example\r\n\
+             Content-Type: application/json\r\nAuthorization: Bearer secret-key\r\n\
+             Content-Length: {}\r\n\r\n{req_body}",
+            req_body.len()
+        );
+        let (head, resp) = exchange(addr, &req);
+        assert!(head.starts_with("HTTP/1.1 200"), "{path}: {head}");
+        assert!(
+            head.contains("Access-Control-Allow-Origin: http://ui.example"),
+            "{path}: {head}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&resp).expect("valid json");
+        assert!(parsed["count"].as_u64().unwrap() > 0);
+        assert_eq!(
+            parsed["token_strs"].as_array().unwrap().len(),
+            parsed["tokens"].as_array().unwrap().len()
+        );
+        tokens_json = parsed["tokens"].clone();
+    }
+
+    // Authenticated POST /detokenize and /v1/detokenize round-trip identically.
+    for path in ["/detokenize", "/v1/detokenize"] {
+        let detok_body = serde_json::json!({
+            "tokens": tokens_json,
+            "skip_special_tokens": true,
+        })
+        .to_string();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\n\
+             Authorization: Bearer secret-key\r\nContent-Length: {}\r\n\r\n{detok_body}",
+            detok_body.len()
+        );
+        let (head, resp) = exchange(addr, &req);
+        assert!(head.starts_with("HTTP/1.1 200"), "{path}: {head}");
+        let parsed: serde_json::Value = serde_json::from_str(&resp).expect("valid json");
+        assert_eq!(parsed["prompt"].as_str(), Some("Hello world"));
+    }
+
+    // Public drain gate causes classify_front_tokenize to yield back to hand_off -> 503.
+    static TOK_DRAIN_PENDING: AtomicUsize = AtomicUsize::new(0);
+    let drain: &'static super::super::drain::Drain = Box::leak(Box::new(
+        super::super::drain::Drain::new(&TOK_DRAIN_PENDING),
+    ));
+    let mut drain_cfg = probe_config(Arc::default(), Vec::new());
+    drain_cfg.drain = drain;
+    drain_cfg.discovery = Some(Arc::new(DiscoverySnapshot::from_serving(&serving)));
+    assert!(matches!(
+        classify_front_tokenize("POST", "/tokenize", "", &drain_cfg),
+        FrontTokenizeAction::Offload { .. }
+    ));
+    drain.begin();
+    assert!(matches!(
+        classify_front_tokenize("POST", "/tokenize", "", &drain_cfg),
+        FrontTokenizeAction::NotTokenize
+    ));
+}
+
+#[test]
+fn simd_find_header_end_and_crlf_match_scalar_oracle() {
+    fn scalar_header_end(bytes: &[u8]) -> Option<usize> {
+        bytes.windows(4).position(|w| w == b"\r\n\r\n")
+    }
+    fn scalar_crlf(bytes: &[u8]) -> Option<usize> {
+        bytes.windows(2).position(|w| w == b"\r\n")
+    }
+    let long_head = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nX-Pad: {}\r\nContent-Length: 4\r\n\r\nbody",
+        "a".repeat(8192)
+    );
+    let cases: &[&[u8]] = &[
+        b"",
+        b"\r",
+        b"\r\n",
+        b"\r\n\r",
+        b"\r\n\r\n",
+        b"a\r\rb\r\nc\r\r\n\r\nd",
+        b"\r\r\r\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nX-A: 1\r\n\r\n",
+        b"no-cr-at-all-across-sixty-four-bytes-012345678901234567890123456789",
+        long_head.as_bytes(),
+    ];
+    for &case in cases {
+        assert_eq!(find_header_end(case), scalar_header_end(case));
+        assert_eq!(find_crlf(case), scalar_crlf(case));
+    }
+}
+
+#[test]
+fn front_epoll_handles_concurrent_burst_reuse_and_wall_clock_expiry() {
+    // 1. Burst > 256 connections across multiple waves to exercise epoll
+    //    registration/deregistration, slot freelist reuse, and >256 compaction.
+    let total = 264usize;
+    let limit = Arc::new(Limit::bounded(total + 32).unwrap());
+    let (addr, rx, _pending, _malformed) =
+        spawn_front(Arc::clone(&limit), Duration::from_secs(30), total + 32, total + 32);
+
+    let mut clients = Vec::with_capacity(total);
+    for _ in 0..total {
+        clients.push(connect(addr));
+    }
+    for (i, client) in clients.iter_mut().enumerate() {
+        let body = format!("{{\"id\":{i}}}");
+        client
+            .write_all(request(&body).as_bytes())
+            .expect("write request");
+    }
+    let mut seen = std::collections::HashSet::with_capacity(total);
+    for _ in 0..total {
+        let job = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("all 300 burst requests arrive");
+        let (_, _, body, _) = job.request.expect("request payload");
+        seen.insert(String::from_utf8(body).unwrap());
+    }
+    assert_eq!(seen.len(), total);
+    drop(clients);
+    wait_until(|| limit.active() == 0);
+
+    // 2. Real wall-clock expiry when an earlier slot finishes first, verifying
+    //    the conservative `earliest_deadline` lower bound refreshes accurately
+    //    for the remaining slower slot.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let addr2 = listener.local_addr().expect("addr");
+    let (tx2, rx2) = std::sync::mpsc::sync_channel(8);
+    let limit2 = Arc::new(Limit::bounded(8).unwrap());
+    let cfg2 = FrontConfig {
+        limit: Arc::clone(&limit2),
+        read_timeout: Duration::from_millis(80),
+        ..probe_config(Arc::default(), Vec::new())
+    };
+    let before_timeouts = metrics().http_timeouts;
+    std::thread::spawn(move || {
+        run_front(listener, tx2, cfg2, Instant::now()).expect("front2");
+    });
+
+    let mut fast = connect(addr2);
+    let mut slow = connect(addr2);
+    fast.write_all(request("{\"fast\":1}").as_bytes())
+        .expect("fast write");
+    slow.write_all(b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 99\r\n\r\n")
+        .expect("slow partial write");
+
+    let job = rx2
+        .recv_timeout(Duration::from_secs(2))
+        .expect("fast request completes");
+    assert!(job.request.is_some());
+    drop(fast);
+
+    let mut slow_reply = Vec::new();
+    slow.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    slow.read_to_end(&mut slow_reply)
+        .expect("slow client sees EOF on wall-clock timeout");
+    assert!(slow_reply.is_empty());
+    wait_until(|| metrics().http_timeouts > before_timeouts && limit2.active() == 0);
+}
+
+#[test]
+#[ignore = "timed release microbenchmark: run with --release --ignored --nocapture"]
+fn bench_front_simd_header_and_epoll_wakeup_ab() {
+    use std::hint::black_box;
+
+    fn scalar_header_end(bytes: &[u8]) -> Option<usize> {
+        if bytes.len() < 4 {
+            return None;
+        }
+        let mut i = 0;
+        while i + 4 <= bytes.len() {
+            let rel = bytes[i..bytes.len() - 3].iter().position(|&b| b == b'\r')?;
+            let pos = i + rel;
+            if &bytes[pos..pos + 4] == b"\r\n\r\n" {
+                return Some(pos);
+            }
+            i = pos + 1;
+        }
+        None
+    }
+
+    let head_4k = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Trace: {}\r\nContent-Length: 1024\r\n\r\n",
+        "x".repeat(4096)
+    );
+    let bytes = head_4k.as_bytes();
+    let iters = 100_000usize;
+    let t0 = Instant::now();
+    let mut s0 = 0usize;
+    for _ in 0..iters {
+        s0 += scalar_header_end(black_box(bytes)).unwrap_or(0);
+    }
+    let scalar_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+
+    let t1 = Instant::now();
+    let mut s1 = 0usize;
+    for _ in 0..iters {
+        s1 += find_header_end(black_box(bytes)).unwrap_or(0);
+    }
+    let simd_ns = t1.elapsed().as_nanos() as f64 / iters as f64;
+    assert_eq!(s0, s1);
+    println!(
+        "BENCH_FRONT_HEADER_END 4KiB: scalar={scalar_ns:.1}ns simd={simd_ns:.1}ns speedup={:.1}x",
+        scalar_ns / simd_ns.max(1e-6)
+    );
+
+    // Real kernel + userspace wakeup A/B: 1 active socket among 256 open slots
+    // (models a rank front handling incremental chunks during C256 bursts).
+    #[cfg(target_os = "linux")]
+    {
+        let n_slots = 256usize;
+        let wake_iters = 5_000usize;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        listener.set_nonblocking(true).unwrap();
+        let listener_fd = listener.as_raw_fd();
+        let limit = Arc::new(Limit::bounded(n_slots + 8).unwrap());
+        let malformed = Arc::new(AtomicU64::new(0));
+
+        let mut clients = Vec::with_capacity(n_slots);
+        let mut poll_reactor = FrontReactor::Poll {
+            fds: Vec::new(),
+            slot_at: Vec::new(),
+        };
+        let mut epoll_reactor = FrontReactor::new(listener_fd);
+        let mut slots = FrontSlots::new();
+        let now = Instant::now();
+        for _ in 0..n_slots {
+            let (server, client) = socket_pair();
+            server.set_nonblocking(true).unwrap();
+            client.set_nodelay(true).unwrap();
+            let permit = limit.try_acquire().unwrap();
+            CONNECTIONS_ACTIVE.fetch_add(1, Ordering::AcqRel);
+            let slot = FrontSlot {
+                stream: Some(server),
+                reader: RequestReader::new(),
+                deadline: now + Duration::from_secs(60),
+                accepted_at: now,
+                malformed: Arc::clone(&malformed),
+                wave: None,
+                wave_checked: false,
+                _permit: permit,
+            };
+            assert!(slots.insert(slot, &mut epoll_reactor));
+            clients.push(client);
+        }
+
+        let mut ready = Vec::new();
+        let mut byte = [0u8; 1];
+        // Pre-fill 1 readable byte on slot 0 and keep it readable across pure
+        // wait+timeout ticks (no TCP round-trip jitter in the hot measurement).
+        clients[0].write_all(b"x").unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+
+        let tp = Instant::now();
+        let mut sum_p = 0usize;
+        for _ in 0..wake_iters {
+            let _t = poll_timeout(&slots.slots, Instant::now());
+            let _ = poll_reactor
+                .wait(listener_fd, &slots.slots, slots.live, 0, &mut ready)
+                .unwrap();
+            sum_p += ready.len();
+        }
+        let poll_ns = tp.elapsed().as_nanos() as f64 / wake_iters as f64;
+
+        let te = Instant::now();
+        let mut sum_e = 0usize;
+        for _ in 0..wake_iters {
+            let _t = slots.timeout_ms(Instant::now());
+            let _ = epoll_reactor
+                .wait(listener_fd, &slots.slots, slots.live, 0, &mut ready)
+                .unwrap();
+            sum_e += ready.len();
+        }
+        let epoll_ns = te.elapsed().as_nanos() as f64 / wake_iters as f64;
+        assert_eq!(sum_p, wake_iters);
+        assert_eq!(sum_e, wake_iters);
+        let _ = slots.slots[0]
+            .as_mut()
+            .unwrap()
+            .stream
+            .as_mut()
+            .unwrap()
+            .read(&mut byte);
+        println!(
+            "BENCH_FRONT_WAKEUP_256: poll={poll_ns:.1}ns epoll={epoll_ns:.1}ns speedup={:.2}x",
+            poll_ns / epoll_ns.max(1e-6)
+        );
+    }
 }

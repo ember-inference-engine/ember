@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/packages")
+        .join("../../fixtures")
         .join(name)
 }
 
@@ -95,13 +95,12 @@ fn run_with_timeout(command: &mut Command, limit: Duration) -> (ExitStatus, Stri
     (status, stdout, stderr)
 }
 
-fn boot(package: &Path, root: &Path) -> (ExitStatus, String, String) {
+fn inspect(fixture: &Path, root: &Path) -> (ExitStatus, String, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ember"));
     command
-        .arg("serve")
-        .arg(package)
-        .arg("--publisher").arg(fixture("publisher-abi5-fixture.json"))
-        .args(["--rank", "0", "--port", "0"])
+        .arg("inspect")
+        .arg(fixture)
+        .arg("--json")
         .env("TMPDIR", root);
     run_with_timeout(&mut command, Duration::from_secs(60))
 }
@@ -151,10 +150,10 @@ fn a_stale_dir_from_a_dead_pid_is_removed_at_start() {
     std::fs::create_dir_all(&stale).expect("create the stale dir");
     std::fs::write(stale.join("payload.bin"), b"stale").expect("write the stale payload");
 
-    let (status, stdout, stderr) = boot(&fixture("abi5-ple-spec-tp2.safetensors"), root.path());
+    let (status, stdout, stderr) = inspect(&fixture("abi5-ple-spec-tp2.safetensors"), root.path());
     assert!(
-        stdout.contains("Admit.") || stderr.contains("Admit."),
-        "serve did not admit the package ({status}):\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        status.success(),
+        "inspect failed ({status}):\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(
         !stale.exists(),
@@ -173,19 +172,18 @@ fn a_stale_dir_named_with_the_sweeping_pid_is_removed_at_start() {
         printf '%s\\n' \"$$\" >\"$TMPDIR/probe-pid\"\n\
         mkdir \"$TMPDIR/ember-payload2-$$-0\"\n\
         printf stale >\"$TMPDIR/ember-payload2-$$-0/payload.bin\"\n\
-        exec \"$EMBER_BIN\" serve \"$PACKAGE\" --publisher \"$PUBLISHER\" --rank 0 --port 0\n";
+        exec \"$EMBER_BIN\" inspect \"$PACKAGE\" --json\n";
     let mut command = Command::new("sh");
     command
         .arg("-c")
         .arg(script)
         .env("TMPDIR", root.path())
         .env("EMBER_BIN", env!("CARGO_BIN_EXE_ember"))
-        .env("PUBLISHER", fixture("publisher-abi5-fixture.json"))
         .env("PACKAGE", fixture("abi5-ple-spec-tp2.safetensors"));
     let (status, stdout, stderr) = run_with_timeout(&mut command, Duration::from_secs(60));
     assert!(
-        stdout.contains("Admit.") || stderr.contains("Admit."),
-        "serve did not admit the package ({status}):\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        status.success(),
+        "inspect failed ({status}):\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     let pid: u32 = std::fs::read_to_string(root.path().join("probe-pid"))
         .expect("the probe recorded the sweeping pid")
@@ -201,7 +199,7 @@ fn a_stale_dir_named_with_the_sweeping_pid_is_removed_at_start() {
     let left = payload_dirs(root.path());
     assert!(
         left.is_empty(),
-        "serve left payload dirs behind: {left:?}\n\
+        "inspect left payload dirs behind: {left:?}\n\
          stdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
@@ -229,10 +227,10 @@ fn a_live_pid_dir_is_kept() {
     std::fs::write(live.join("payload.bin"), b"live").expect("write the live payload");
     assert!(live.exists(), "the fixture setup must create the directory");
 
-    let (status, stdout, stderr) = boot(&fixture("abi5-ple-spec-tp2.safetensors"), root.path());
+    let (status, stdout, stderr) = inspect(&fixture("abi5-ple-spec-tp2.safetensors"), root.path());
     assert!(
-        stdout.contains("Admit.") || stderr.contains("Admit."),
-        "serve did not admit the package ({status}):\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        status.success(),
+        "inspect failed ({status}):\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(
         live.exists(),

@@ -125,16 +125,16 @@ pub struct TemplateStyle {
 /// The turn-marker family, read from the template text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChatFormat {
-    /// `<|im_start|>role... <|im_end|>` (Qwen and the reference package).
+    /// `<|im_start|>role ... <|im_end|>` (Qwen and the reference package).
     #[default]
     ImStart,
-    /// `<start_of_turn>role... <end_of_turn>`, with `<bos>` in front (Gemma 3).
+    /// `<start_of_turn>role ... <end_of_turn>`, with `<bos>` in front (Gemma 3).
     Gemma,
     /// `<s>[INST] user [/INST] assistant</s>`, the Mistral template (Ministral and
     /// the v3 family). Rendering Qwen's markers at a Mistral model makes it echo
     /// them: `<|im_end|>` appeared in the answer before this existed.
     Mistral,
-    /// `<|turn>role\n... <turn|>`, with `<bos>` in front and thinking announced by
+    /// `<|turn>role\n ... <turn|>`, with `<bos>` in front and thinking announced by
     /// `<|think|>` (Gemma 4's canonical template). A Gemma 4 package that ships no
     /// template is still a Gemma 4: sending it Qwen's markers makes it answer
     /// `</think>` and nothing else, which is what it did before this existed.
@@ -382,7 +382,7 @@ pub fn render(messages: &[Message], opts: &RenderOptions) -> Result<String> {
 ///
 /// ```text
 /// <bos>[<start_of_turn>system\n{system}\n\n]<start_of_turn>user\n{content}<end_of_turn>\n
-///      <start_of_turn>model\n{content}<end_of_turn>\n...{<start_of_turn>model\n}
+///      <start_of_turn>model\n{content}<end_of_turn>\n ...{<start_of_turn>model\n}
 /// ```
 ///
 /// A system turn is folded into the first user turn and never emitted as its
@@ -945,7 +945,7 @@ mod tests {
         ));
     }
 
-    /// The two template families disagree, and the renderer must follow the
+    /// The two shipped templates disagree, and the renderer must follow the
     /// package's own declaration rather than one family's default: reading the
     /// reference style onto a Qwen3.5 template is what turned the publisher's
     /// 17-token prompt into a 57-token one.

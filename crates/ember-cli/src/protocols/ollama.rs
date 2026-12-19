@@ -36,6 +36,8 @@ impl OllamaShowRequest {
 
 /// The served identity and advertised metadata for Ollama discovery.
 ///
+/// `model_id` is the checkpoint identifier. This runtime has no served alias
+/// configuration (`docs/78`), so the advertised `id` is always that identifier.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OllamaDiscovery {
     pub model_id: String,
@@ -202,6 +204,10 @@ impl OllamaGeneration {
                 &["keep_alive", "logprobs", "top_logprobs"],
             ),
         };
+        // `ember_test` is the serving contract's request-level test object
+        // (`serve/test_requests.rs`, docs/49): the serving handler carries it
+        // from the original body onto this route's canonical body, so the wire
+        // parser admits it and the one boot gate decides.
         for key in object.keys() {
             if !["model", "stream", "options", "format", "ember_test"].contains(&key.as_str())
                 && !route_fields.contains(&key.as_str())
@@ -346,24 +352,14 @@ pub fn write_ollama_generate_chunk_into(
     created_at: &str,
     response: &str,
 ) {
-    #[derive(serde::Serialize)]
-    struct OllamaGenerateChunk<'a> {
-        model: &'a str,
-        created_at: &'a str,
-        response: &'a str,
-        done: bool,
-    }
-    serde_json::to_writer(
-        &mut *out,
-        &OllamaGenerateChunk {
-            model,
-            created_at,
-            response,
-            done: false,
-        },
-    )
-    .expect("an Ollama generate chunk serialises into a byte buffer");
-    out.push(b'\n');
+    out.reserve(48 + model.len() + created_at.len() + response.len());
+    out.extend_from_slice(b"{\"model\":");
+    super::write_json_str(out, model);
+    out.extend_from_slice(b",\"created_at\":");
+    super::write_json_str(out, created_at);
+    out.extend_from_slice(b",\"response\":");
+    super::write_json_str(out, response);
+    out.extend_from_slice(b",\"done\":false}\n");
 }
 
 /// Render one nonterminal `POST /api/chat` NDJSON line (including trailing
@@ -375,32 +371,14 @@ pub fn write_ollama_chat_chunk_into(
     created_at: &str,
     content: &str,
 ) {
-    #[derive(serde::Serialize)]
-    struct OllamaMessage<'a> {
-        role: &'static str,
-        content: &'a str,
-    }
-    #[derive(serde::Serialize)]
-    struct OllamaChatChunk<'a> {
-        model: &'a str,
-        created_at: &'a str,
-        message: OllamaMessage<'a>,
-        done: bool,
-    }
-    serde_json::to_writer(
-        &mut *out,
-        &OllamaChatChunk {
-            model,
-            created_at,
-            message: OllamaMessage {
-                role: "assistant",
-                content,
-            },
-            done: false,
-        },
-    )
-    .expect("an Ollama chat chunk serialises into a byte buffer");
-    out.push(b'\n');
+    out.reserve(76 + model.len() + created_at.len() + content.len());
+    out.extend_from_slice(b"{\"model\":");
+    super::write_json_str(out, model);
+    out.extend_from_slice(b",\"created_at\":");
+    super::write_json_str(out, created_at);
+    out.extend_from_slice(b",\"message\":{\"role\":\"assistant\",\"content\":");
+    super::write_json_str(out, content);
+    out.extend_from_slice(b"},\"done\":false}\n");
 }
 
 /// The terminal `POST /api/generate` NDJSON line.
@@ -425,6 +403,134 @@ pub fn ollama_chat_done(
     let mut body = ollama_done_body(model, created_at, done_reason, timing);
     body.insert("message".to_string(), ollama_message(""));
     Value::Object(body)
+}
+
+fn write_ollama_done_prefix_into(
+    out: &mut Vec<u8>,
+    model: &str,
+    created_at: &str,
+    done_reason: &str,
+    timing: &OllamaTiming,
+) {
+    out.extend_from_slice(b"{\"model\":");
+    super::write_json_str(out, model);
+    out.extend_from_slice(b",\"created_at\":");
+    super::write_json_str(out, created_at);
+    out.extend_from_slice(b",\"done\":true,\"done_reason\":");
+    super::write_json_str(out, done_reason);
+    out.extend_from_slice(b",\"total_duration\":");
+    super::write_u64_ascii(out, timing.total_duration_ns);
+    out.extend_from_slice(b",\"load_duration\":");
+    super::write_u64_ascii(out, timing.load_duration_ns);
+    out.extend_from_slice(b",\"prompt_eval_count\":");
+    super::write_u64_ascii(out, timing.prompt_eval_count);
+    out.extend_from_slice(b",\"prompt_eval_cached_count\":");
+    super::write_u64_ascii(out, timing.prompt_eval_cached_count);
+    out.extend_from_slice(b",\"prompt_eval_duration\":");
+    super::write_u64_ascii(out, timing.prompt_eval_duration_ns);
+    out.extend_from_slice(b",\"eval_count\":");
+    super::write_u64_ascii(out, timing.eval_count);
+    out.extend_from_slice(b",\"eval_duration\":");
+    super::write_u64_ascii(out, timing.eval_duration_ns);
+}
+
+fn push_ollama_done_prefix_str(
+    out: &mut String,
+    model: &str,
+    created_at: &str,
+    done_reason: &str,
+    timing: &OllamaTiming,
+) {
+    out.push_str("{\"model\":");
+    super::push_json_str(out, model);
+    out.push_str(",\"created_at\":");
+    super::push_json_str(out, created_at);
+    out.push_str(",\"done\":true,\"done_reason\":");
+    super::push_json_str(out, done_reason);
+    out.push_str(",\"total_duration\":");
+    super::push_u64_str(out, timing.total_duration_ns);
+    out.push_str(",\"load_duration\":");
+    super::push_u64_str(out, timing.load_duration_ns);
+    out.push_str(",\"prompt_eval_count\":");
+    super::push_u64_str(out, timing.prompt_eval_count);
+    out.push_str(",\"prompt_eval_cached_count\":");
+    super::push_u64_str(out, timing.prompt_eval_cached_count);
+    out.push_str(",\"prompt_eval_duration\":");
+    super::push_u64_str(out, timing.prompt_eval_duration_ns);
+    out.push_str(",\"eval_count\":");
+    super::push_u64_str(out, timing.eval_count);
+    out.push_str(",\"eval_duration\":");
+    super::push_u64_str(out, timing.eval_duration_ns);
+}
+
+/// Render the buffered `POST /api/generate` JSON body directly into a `String`,
+/// matching `ollama_generate_response(...).to_string()` byte-for-byte without
+/// allocating an intermediate `serde_json::Map` DOM tree.
+pub fn ollama_generate_response_json(
+    model: &str,
+    created_at: &str,
+    response: &str,
+    done_reason: &str,
+    timing: &OllamaTiming,
+) -> String {
+    let mut out = String::with_capacity(
+        280 + model.len() + created_at.len() + done_reason.len() + response.len(),
+    );
+    push_ollama_done_prefix_str(&mut out, model, created_at, done_reason, timing);
+    out.push_str(",\"response\":");
+    super::push_json_str(&mut out, response);
+    out.push('}');
+    out
+}
+
+/// Render the buffered `POST /api/chat` JSON body directly into a `String`,
+/// matching `ollama_chat_response(...).to_string()` byte-for-byte without
+/// allocating an intermediate `serde_json::Map` DOM tree.
+pub fn ollama_chat_response_json(
+    model: &str,
+    created_at: &str,
+    content: &str,
+    done_reason: &str,
+    timing: &OllamaTiming,
+) -> String {
+    let mut out = String::with_capacity(
+        312 + model.len() + created_at.len() + done_reason.len() + content.len(),
+    );
+    push_ollama_done_prefix_str(&mut out, model, created_at, done_reason, timing);
+    out.push_str(",\"message\":{\"role\":\"assistant\",\"content\":");
+    super::push_json_str(&mut out, content);
+    out.push_str("}}");
+    out
+}
+
+/// Render the terminal `POST /api/generate` NDJSON line (including trailing
+/// `\n`) directly into `out`, matching `ollama_generate_done(...)` byte-for-byte
+/// without allocating intermediate `serde_json::Map` / `Value` objects.
+pub fn write_ollama_generate_done_into(
+    out: &mut Vec<u8>,
+    model: &str,
+    created_at: &str,
+    done_reason: &str,
+    timing: &OllamaTiming,
+) {
+    out.reserve(296 + model.len() + created_at.len() + done_reason.len());
+    write_ollama_done_prefix_into(out, model, created_at, done_reason, timing);
+    out.extend_from_slice(b",\"response\":\"\"}\n");
+}
+
+/// Render the terminal `POST /api/chat` NDJSON line (including trailing `\n`)
+/// directly into `out`, matching `ollama_chat_done(...)` byte-for-byte without
+/// allocating intermediate `serde_json::Map` / `Value` objects.
+pub fn write_ollama_chat_done_into(
+    out: &mut Vec<u8>,
+    model: &str,
+    created_at: &str,
+    done_reason: &str,
+    timing: &OllamaTiming,
+) {
+    out.reserve(328 + model.len() + created_at.len() + done_reason.len());
+    write_ollama_done_prefix_into(out, model, created_at, done_reason, timing);
+    out.extend_from_slice(b",\"message\":{\"role\":\"assistant\",\"content\":\"\"}}\n");
 }
 
 /// One Ollama error line: JSON-escaped, terminated with `\n`.
@@ -749,6 +855,11 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 
 /// The sampling record `/v1/models` publishes under `flare`.
 ///
+/// `ranges` is `Some` only when the package declares a
+/// `DefaultSamplingParameters` record. Ember's generation-config/CLI fallback
+/// keeps a client value instead of pinning it, so publishing an all-null range
+/// block there would claim a pinning rule the server does not apply
+/// (review 416 N3).
 pub struct SamplingCard {
     /// The eight scalar defaults; never carries the ranges.
     pub defaults: Value,

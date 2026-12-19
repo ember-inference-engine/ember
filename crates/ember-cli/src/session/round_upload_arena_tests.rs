@@ -16,8 +16,10 @@ fn the_round_upload_arena_reuses_its_pinned_bytes() {
     assert_eq!(second, 8);
     assert_eq!(arena.get(first, 8), b"abcdefgh");
     assert_eq!(arena.get(second, 4), b"ijkl");
+    assert_eq!(arena.staged_bytes(), b"abcdefghijkl");
 
     arena.begin_round(80).expect("grow for a wider round");
+    assert!(arena.staged_bytes().is_empty());
     let wide = arena.put(&[7u8; 80]).expect("wide write");
     assert_eq!(wide, 0);
     assert_eq!(arena.get(wide, 80), &[7u8; 80]);

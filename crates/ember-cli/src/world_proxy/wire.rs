@@ -87,33 +87,50 @@ pub(super) fn handle_parsed(
             return Ok(());
         }
     }
-    if request.path == "/metrics"
-        || request.path.starts_with("/metrics?")
+    let metrics = request.path == "/metrics" || request.path.starts_with("/metrics?");
+    let route_base = request.path.split('?').next().unwrap_or(&request.path);
+    let tokenize_route = matches!(
+        crate::serve::canonical_route(route_base),
+        "/tokenize" | "/detokenize"
+    );
+    if metrics
+        || tokenize_route
         || request.path == "/v1/ember/digest"
         || request.path.starts_with("/v1/ember/digest?")
     {
-        // Per-rank counters are not comparable; the world's metrics and
-        // digest are served from rank 0, which sees every lane. (A later
-        // aggregate would name all ranks.) Rank 0's poll front answers
-        // `/metrics` from its last published snapshot; the digest is a
-        // dispatch answer and may wait for the wave.
-        match inner_request(ports[0], &request) {
-            Ok(response) => {
-                client.write_all(&response.raw)?;
+        // TP ranks see every lane, so their existing rank-0 document is the
+        // world document. DP-EP ranks own disjoint conversations: their
+        // cached snapshots must be merged, while the digest and pure-CPU
+        // `/tokenize` + `/detokenize` routes forward directly to rank 0 so 4
+        // ranks never duplicate CPU tokenization or block behind waves.
+        let response = if metrics
+            && ports.len() > 1
+            && world.parallelism().is_dp_ep()
+            && matches!(request.method.as_str(), "GET" | "HEAD")
+            && !super::metrics::has_unsupported_explicit_format(&request)
+        {
+            super::metrics::forward(&request, ports)
+        } else {
+            inner_request(ports[0], &request).map(|response| response.raw)
+        };
+        match response {
+            Ok(raw) => {
+                client.write_all(&raw)?;
                 client.flush()?;
+            }
+            Err(e) if metrics && request.method == "HEAD" => {
+                let body = rank_world_error_body("rank_world_aborted", &e);
+                write_json_head(client, 502, &body);
             }
             Err(e) => write_json_error(client, 502, "rank_world_aborted", &e),
         }
         return Ok(());
     }
-    let mut request = match buffer_unrelayed_stream(&request) {
-        Ok(Some(request)) => request,
-        Ok(None) => request,
-        Err(e) => {
-            write_json_error(client, 400, "bad_request", &e);
-            return Ok(());
-        }
-    };
+    let mut request = request;
+    if let Err(e) = prepare_rank_request(&mut request, world, None) {
+        write_json_error(client, 400, "bad_request", &e);
+        return Ok(());
+    }
     // A direct generation still reaches every rank, so its single lane gets
     // the same front identity a wave lane does; otherwise rank-local ids would
     // make identical answers disagree. The minted id is also the key a rank's
@@ -300,13 +317,19 @@ pub(super) fn handle_parsed(
     let health = (request.path.split('?').next() == Some("/health"))
         .then(|| {
             let bodies: Vec<&[u8]> = responses.iter().map(Response::body).collect();
-            health::world_reply(
+            let raw = health::world_reply(
                 &request.method,
                 first,
                 &bodies,
                 world.drain(),
                 world.self_test().map(|state| state.as_ref()),
-            )
+            )?;
+            if request.method == "GET" && world.parallelism().is_dp_ep() {
+                if let Some(enriched) = super::dp_ep::enrich_health_reply(&raw, world) {
+                    return Some(enriched);
+                }
+            }
+            Some(raw)
         })
         .flatten();
     client.write_all(health.as_deref().unwrap_or(&first.raw))?;
@@ -346,6 +369,19 @@ fn answer_abort(
     write_abort_json_error(client, kind, message);
 }
 
+/// Cached body-level routing metadata extracted during the single-pass accept
+/// JSON scan (`content_prefixes` plus raw JSON `"cache_salt"`).
+///
+/// Carrying `body_cache_salt` alongside `content_prefixes` eliminates repeated
+/// full-body JSON scans in `explicit_session_header_hash` while staying exact
+/// if `X-Ember-Cache-Salt` or `X-Session-Id` headers are added/inspected later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CachedBodyPrefixes {
+    pub(super) content_prefixes: crate::dp_ep_router::ContentPrefixes,
+    pub(super) has_prompt_cache_key: bool,
+    pub(super) body_cache_salt: Option<crate::prefix_cache::CacheSalt>,
+}
+
 pub(super) struct Request {
     pub(super) method: String,
     pub(super) path: String,
@@ -354,10 +390,20 @@ pub(super) struct Request {
     /// The body asked for a streamed answer (`"stream": true`). Parsed once so
     /// the dispatcher can relay SSE frames instead of waiting for a whole body.
     pub(super) stream: bool,
+    /// Cached DP-EP prefix-affinity hash computed during the single-pass accept
+    /// JSON scan (`Some(hash)`), or `None` for synthetically constructed
+    /// requests that have not been scanned yet.
+    pub(super) body_affinity_hash: Option<Option<u64>>,
+    /// Cached progressive message-prefix fingerprints and body-level
+    /// `"cache_salt"` extracted during the same single-pass accept JSON scan
+    /// (`None` for unscanned synthetic requests).
+    pub(super) body_content_prefixes: Option<CachedBodyPrefixes>,
 }
 
 impl Request {
     pub(super) fn is_generation(&self) -> bool {
+        // One predicate with the rank dispatch's untagged-cohort refusal and the
+        // request path's active gauge (`docs/464`).
         crate::serve::generation_route(&self.method, &self.path)
     }
 
@@ -440,7 +486,7 @@ impl StreamCommit {
     pub(super) fn could_close(self, pending: &[u8]) -> bool {
         match self {
             Self::Done => SSE_DONE.starts_with(pending),
-            Self::MessageStop => match pending.iter().position(|byte| *byte == b'\n') {
+            Self::MessageStop => match memchr::memchr(b'\n', pending) {
                 // The event line is complete: only `message_stop` is held, and
                 // a complete block without its blank line is still held.
                 Some(end) => &pending[..end] == b"event: message_stop",
@@ -448,7 +494,7 @@ impl StreamCommit {
             },
             Self::Responses => {
                 let line = event_line(pending);
-                if pending.contains(&b'\n') {
+                if memchr::memchr(b'\n', pending).is_some() {
                     self.begins_hold(line)
                 } else {
                     RESPONSES_TERMINALS
@@ -462,10 +508,10 @@ impl StreamCommit {
 }
 
 fn event_line(block: &[u8]) -> &[u8] {
-    let line = block
-        .split(|byte| *byte == b'\n')
-        .next()
-        .unwrap_or_default();
+    let line = match memchr::memchr(b'\n', block) {
+        Some(end) => &block[..end],
+        None => block,
+    };
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
@@ -496,24 +542,41 @@ pub(super) struct ClientHead {
 /// The request's `body` and `stream` are not populated yet: the caller
 /// announces the head to the gather here, then reads the body with
 /// [`read_client_body`]. A body that never completes never joins a wave.
-pub(super) fn read_client_head(stream: &mut TcpStream) -> anyhow::Result<ClientHead> {
-    let mut buf = Vec::new();
+pub(super) fn read_client_head(stream: &mut impl Read) -> anyhow::Result<ClientHead> {
+    let mut fragmented = Vec::new();
     let mut chunk = [0u8; 8192];
-    let mut scan_from = 0usize;
-    let header_end = loop {
-        if let Some(rel) = find_header_end(&buf[scan_from..]) {
-            break scan_from + rel;
-        }
-        if buf.len() >= MAX_HEADER {
-            anyhow::bail!("header block exceeds {MAX_HEADER} B");
-        }
-        scan_from = buf.len().saturating_sub(3);
+    loop {
         let n = stream.read(&mut chunk)?;
         if n == 0 {
             anyhow::bail!("connection closed before the header block ended");
         }
-        buf.extend_from_slice(&chunk[..n]);
-    };
+        let first = fragmented.is_empty();
+        let scan_from = fragmented.len().saturating_sub(3);
+        // Most heads fit in the first read. Parse that stack slice directly,
+        // including any body prefix, rather than first copying it to the heap.
+        let bytes = if first {
+            &chunk[..n]
+        } else {
+            fragmented.extend_from_slice(&chunk[..n]);
+            fragmented.as_slice()
+        };
+        if let Some(rel) = find_header_end(&bytes[scan_from..]) {
+            return parse_client_head(bytes, scan_from + rel);
+        }
+        if bytes.len() >= MAX_HEADER {
+            anyhow::bail!("header block exceeds {MAX_HEADER} B");
+        }
+        if first {
+            fragmented.extend_from_slice(&chunk[..n]);
+        }
+    }
+}
+
+// Limit both the head reader's first reservation and the body reader's
+// lookahead when a peer promises more bytes than it has sent.
+pub(super) const BODY_READ_STEP: usize = 1 << 20;
+
+pub(super) fn parse_client_head(buf: &[u8], header_end: usize) -> anyhow::Result<ClientHead> {
     // The head is complete: this is the arrival instant the gather uses.
     let head_at = Instant::now();
     let head = String::from_utf8_lossy(&buf[..header_end]);
@@ -559,7 +622,15 @@ pub(super) fn read_client_head(stream: &mut TcpStream) -> anyhow::Result<ClientH
         None => 0,
     };
     drop(head);
-    let body = buf[header_end + 4..].to_vec();
+    let prefix = &buf[header_end + 4..];
+    let received = prefix.len().min(length);
+    let mut body = Vec::new();
+    if received != 0 && length <= MAX_BODY {
+        // Read directly into the same allocation on the next body read. A
+        // header alone reserves nothing, even for a large declared length.
+        body.reserve_exact(length.min(received + BODY_READ_STEP));
+        body.extend_from_slice(&prefix[..received]);
+    }
     Ok(ClientHead {
         request: Request {
             method,
@@ -567,6 +638,8 @@ pub(super) fn read_client_head(stream: &mut TcpStream) -> anyhow::Result<ClientH
             headers,
             body: Vec::new(),
             stream: false,
+            body_affinity_hash: None,
+            body_content_prefixes: None,
         },
         body,
         length,
@@ -606,11 +679,11 @@ pub(super) fn read_failure_status(error: &anyhow::Error) -> (u16, &'static str) 
 
 /// Read the declared body and finish the request, returning it with its head
 /// arrival instant.
+#[cfg(any(test, not(target_os = "linux")))]
 pub(super) fn read_client_body(
     stream: &mut TcpStream,
     head: ClientHead,
 ) -> anyhow::Result<(Request, Instant)> {
-    const READ_STEP: usize = 1 << 20;
     let ClientHead {
         mut request,
         mut body,
@@ -625,7 +698,7 @@ pub(super) fn read_client_body(
     // memory bounded if a peer declares a large `Content-Length` and closes.
     let mut have = body.len();
     while have < length {
-        let target = length.min(have.saturating_add(READ_STEP));
+        let target = length.min(have.saturating_add(BODY_READ_STEP));
         if body.len() < target {
             body.resize(target, 0);
         }
@@ -636,193 +709,25 @@ pub(super) fn read_client_body(
         have += n;
     }
     body.truncate(length);
-    request.stream = json_body_requests_stream(&body);
+    let header_salt = super::dp_ep::request_header_cache_salt(&request);
+    let (summary, body_cache_salt) =
+        super::json_scan::scan_request_json_with_header_and_body_salt(&body, header_salt);
+    request.stream = summary.stream;
+    request.body_affinity_hash = Some(summary.affinity_hash);
+    request.body_content_prefixes = Some(CachedBodyPrefixes {
+        content_prefixes: summary.content_prefixes,
+        has_prompt_cache_key: summary.has_prompt_cache_key,
+        body_cache_salt,
+    });
     request.body = body;
     Ok((request, head_at))
 }
 
 /// Checks whether `body` is syntactically valid JSON whose top-level `"stream"`
 /// field is `true`, without allocating a DOM for `"messages"` or other fields.
+#[cfg(test)]
 fn json_body_requests_stream(body: &[u8]) -> bool {
-    // RFC 8259 mandates UTF-8, and the only JSON escapes that can spell any
-    // ASCII letter in `"stream"` are `\uXXXX`. When valid UTF-8 contains
-    // neither literal `"stream"` nor `\u`, the top-level `"stream"` key cannot
-    // exist and the probe is provably false regardless of the rest of the body.
-    let Ok(text) = std::str::from_utf8(body) else {
-        return false;
-    };
-    if !text.contains("stream") && !text.contains("\\u") {
-        return false;
-    }
-    struct StreamProbe(bool);
-
-    enum TopKey {
-        Stream,
-        Other,
-    }
-
-    impl<'de> serde::Deserialize<'de> for TopKey {
-        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct KeyVisitor;
-            impl<'de> serde::de::Visitor<'de> for KeyVisitor {
-                type Value = TopKey;
-
-                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str("a JSON object key")
-                }
-
-                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                    Ok(if v == "stream" {
-                        TopKey::Stream
-                    } else {
-                        TopKey::Other
-                    })
-                }
-            }
-            deserializer.deserialize_str(KeyVisitor)
-        }
-    }
-
-    struct StreamBool(Option<bool>);
-
-    impl<'de> serde::Deserialize<'de> for StreamBool {
-        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct ValueVisitor;
-            impl<'de> serde::de::Visitor<'de> for ValueVisitor {
-                type Value = StreamBool;
-
-                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str("any JSON value")
-                }
-
-                fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
-                    Ok(StreamBool(Some(v)))
-                }
-
-                fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                    Ok(StreamBool(None))
-                }
-
-                fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                    Ok(StreamBool(None))
-                }
-
-                fn visit_i128<E>(self, _: i128) -> Result<Self::Value, E> {
-                    Ok(StreamBool(None))
-                }
-
-                fn visit_u128<E>(self, _: u128) -> Result<Self::Value, E> {
-                    Ok(StreamBool(None))
-                }
-
-                fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                    Ok(StreamBool(None))
-                }
-
-                fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                    Ok(StreamBool(None))
-                }
-
-                fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                    Ok(StreamBool(None))
-                }
-
-                fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                    self,
-                    mut seq: A,
-                ) -> Result<Self::Value, A::Error> {
-                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                    Ok(StreamBool(None))
-                }
-
-                fn visit_map<A: serde::de::MapAccess<'de>>(
-                    self,
-                    mut map: A,
-                ) -> Result<Self::Value, A::Error> {
-                    while map
-                        .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-                        .is_some()
-                    {}
-                    Ok(StreamBool(None))
-                }
-            }
-            deserializer.deserialize_any(ValueVisitor)
-        }
-    }
-
-    impl<'de> serde::Deserialize<'de> for StreamProbe {
-        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct TopVisitor;
-            impl<'de> serde::de::Visitor<'de> for TopVisitor {
-                type Value = StreamProbe;
-
-                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str("a JSON value")
-                }
-
-                fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                    Ok(StreamProbe(false))
-                }
-
-                fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                    Ok(StreamProbe(false))
-                }
-
-                fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                    Ok(StreamProbe(false))
-                }
-
-                fn visit_i128<E>(self, _: i128) -> Result<Self::Value, E> {
-                    Ok(StreamProbe(false))
-                }
-
-                fn visit_u128<E>(self, _: u128) -> Result<Self::Value, E> {
-                    Ok(StreamProbe(false))
-                }
-
-                fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                    Ok(StreamProbe(false))
-                }
-
-                fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                    Ok(StreamProbe(false))
-                }
-
-                fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                    Ok(StreamProbe(false))
-                }
-
-                fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                    self,
-                    mut seq: A,
-                ) -> Result<Self::Value, A::Error> {
-                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                    Ok(StreamProbe(false))
-                }
-
-                fn visit_map<A: serde::de::MapAccess<'de>>(
-                    self,
-                    mut map: A,
-                ) -> Result<Self::Value, A::Error> {
-                    let mut stream = None;
-                    while let Some(key) = map.next_key::<TopKey>()? {
-                        match key {
-                            TopKey::Stream => {
-                                stream = map.next_value::<StreamBool>()?.0;
-                            }
-                            TopKey::Other => {
-                                map.next_value::<serde::de::IgnoredAny>()?;
-                            }
-                        }
-                    }
-                    Ok(StreamProbe(stream == Some(true)))
-                }
-            }
-            deserializer.deserialize_any(TopVisitor)
-        }
-    }
-
-    serde_json::from_slice::<StreamProbe>(body).is_ok_and(|probe| probe.0)
+    super::json_scan::scan_request_json(body).stream
 }
 
 /// Read one whole request. The world front's accept loop uses the split
@@ -844,24 +749,14 @@ fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 pub(super) fn find_header_end(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let limit = buf.len() - 3;
     let mut i = 0;
-    while i + 4 <= buf.len() {
-        let search_len = buf.len() - 3 - i;
-        // SAFETY: `buf.as_ptr().add(i)` is valid for reads of `search_len`
-        // bytes because `i + 4 <= buf.len()` implies `i + search_len <= buf.len()`.
-        let found = unsafe {
-            libc::memchr(
-                buf.as_ptr().add(i).cast::<libc::c_void>(),
-                i32::from(b'\r'),
-                search_len,
-            )
-        };
-        if found.is_null() {
-            return None;
-        }
-        // SAFETY: `memchr` returned a non-null pointer within
-        // `buf.as_ptr().add(i)..buf.as_ptr().add(i + search_len)`.
-        let pos = unsafe { found.cast::<u8>().offset_from(buf.as_ptr()) as usize };
+    while i < limit {
+        let rel = memchr::memchr(b'\r', &buf[i..limit])?;
+        let pos = i + rel;
         if &buf[pos..pos + 4] == b"\r\n\r\n" {
             return Some(pos);
         }
@@ -877,6 +772,8 @@ pub(super) fn clone_request(request: &Request) -> Request {
         headers: request.headers.clone(),
         body: request.body.clone(),
         stream: request.stream,
+        body_affinity_hash: request.body_affinity_hash,
+        body_content_prefixes: request.body_content_prefixes,
     }
 }
 
@@ -887,23 +784,32 @@ pub(super) fn force_buffered(request: &Request) -> Result<Request, String> {
     if !request.is_generation() || request.body.is_empty() {
         return Ok(clone_request(request));
     }
-    let mut value: serde_json::Value = match serde_json::from_slice(&request.body) {
-        Ok(value) => value,
-        Err(_) => return Ok(clone_request(request)),
-    };
-    let Some(object) = value.as_object_mut() else {
-        return Ok(clone_request(request));
-    };
-    let stream = object
-        .get("stream")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if !stream {
+    if request.body_affinity_hash.is_some() && !request.stream {
         return Ok(clone_request(request));
     }
-    object.insert("stream".into(), serde_json::Value::Bool(false));
-    object.remove("stream_options");
-    let body = serde_json::to_vec(&*object).map_err(|e| e.to_string())?;
+    let body = match super::json_scan::rewrite_force_buffered(&request.body) {
+        super::json_scan::ForceBufferedScan::NotStreaming => return Ok(clone_request(request)),
+        super::json_scan::ForceBufferedScan::Rewritten(rewritten) => rewritten,
+        super::json_scan::ForceBufferedScan::Fallback => {
+            let mut value: serde_json::Value = match serde_json::from_slice(&request.body) {
+                Ok(value) => value,
+                Err(_) => return Ok(clone_request(request)),
+            };
+            let Some(object) = value.as_object_mut() else {
+                return Ok(clone_request(request));
+            };
+            let stream = object
+                .get("stream")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !stream {
+                return Ok(clone_request(request));
+            }
+            object.insert("stream".into(), serde_json::Value::Bool(false));
+            object.remove("stream_options");
+            serde_json::to_vec(&*object).map_err(|e| e.to_string())?
+        }
+    };
     serve_err!("[  NOTE  ] World.  streaming request buffered until every rank commits");
     Ok(Request {
         method: request.method.clone(),
@@ -911,7 +817,71 @@ pub(super) fn force_buffered(request: &Request) -> Result<Request, String> {
         headers: request.headers.clone(),
         body,
         stream: false,
+        body_affinity_hash: request.body_affinity_hash,
+        body_content_prefixes: request.body_content_prefixes,
     })
+}
+
+impl Request {
+    /// The rank decoder uses the first Content-Encoding field (RFC 9110 §8.4).
+    pub(super) fn content_coding(&self) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+            .map(|(_, value)| value.trim())
+            .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("identity"))
+    }
+}
+
+/// Decide whether to relay from decoded JSON, not from gzip/zstd bytes.
+/// Decode at dispatch: queued requests stay compact and ranks need not
+/// independently inflate the same body.
+pub(super) fn prepare_rank_request(
+    request: &mut Request,
+    world: &RankWorld,
+    mut capture: Option<&mut super::client_capture::IncomingCapture>,
+) -> Result<(), String> {
+    if let Some(coding) = request.content_coding() {
+        // Auth, route-specific error precedence and typed decode refusals
+        // still belong to the rank. Forward refused bytes unmodified.
+        if !request.is_generation() || !super::client_capture::authenticated(world, request) {
+            return Ok(());
+        }
+        let Ok(body) = crate::http_body::decode_compressed(&request.body, coding, MAX_BODY) else {
+            return Ok(());
+        };
+        let header_salt = super::dp_ep::request_header_cache_salt(request);
+        let (summary, body_cache_salt) =
+            super::json_scan::scan_request_json_with_header_and_body_salt(&body, header_salt);
+        request.stream = summary.stream;
+        request.body_affinity_hash = Some(summary.affinity_hash);
+        request.body_content_prefixes = Some(CachedBodyPrefixes {
+            content_prefixes: summary.content_prefixes,
+            has_prompt_cache_key: summary.has_prompt_cache_key,
+            body_cache_salt,
+        });
+        let wire = std::mem::replace(&mut request.body, body);
+        if let Some(capture) = &mut capture {
+            capture.rewritten = Some(super::client_capture::PublicBody {
+                headers: request.headers.clone(),
+                bytes: wire,
+                stream: request.stream,
+            });
+        }
+        // The rank writer always supplies the effective Content-Length.
+        request.headers.retain(|(name, _)| {
+            !name.eq_ignore_ascii_case("content-encoding")
+                && !name.eq_ignore_ascii_case("content-length")
+        });
+    }
+    if let Some(replacement) = buffer_unrelayed_stream(request)? {
+        if let Some(capture) = capture {
+            capture.note_rewrite(request, replacement);
+        } else {
+            *request = replacement;
+        }
+    }
+    Ok(())
 }
 
 /// Buffer a `stream: true` generation the front does not relay as SSE (the
@@ -934,6 +904,11 @@ pub(super) struct Response {
 }
 
 impl Response {
+    /// The complete response head, including the separator consumed by `parse_response`.
+    pub(super) fn head(&self) -> &[u8] {
+        &self.raw[..self.body_range.start]
+    }
+
     /// Zero-copy slice of the response body within `raw` (already bounded by
     /// `Content-Length` when present).
     #[inline]
@@ -1050,13 +1025,8 @@ pub(super) fn fanout_requests(ports: &[u16], request: &Request) -> Vec<Result<Re
             out[rank] = Some(Err(e.to_string()));
             continue;
         }
-        let head = match build_request_head(port, request, &[], None) {
-            Ok(head) => head,
-            Err(e) => {
-                out[rank] = Some(Err(format!("write to rank port {port}: {e}")));
-                continue;
-            }
-        };
+        let mut head = Vec::new();
+        build_request_head_into(&mut head, port, request, None);
         let mut slot = Slot {
             rank,
             port,
@@ -1241,7 +1211,7 @@ pub(super) fn inner_request(port: u16, request: &Request) -> Result<Response, St
     stream
         .set_write_timeout(Some(LANE_WRITE_TIMEOUT))
         .map_err(|e| e.to_string())?;
-    write_request(&mut stream, port, request)
+    write_rank_request(&mut stream, port, request, None, &mut Vec::new())
         .map_err(|e| format!("write to rank port {port}: {e}"))?;
     let mut raw = Vec::with_capacity(4096);
     stream
@@ -1282,18 +1252,35 @@ fn write_all_vectored(stream: &mut TcpStream, mut a: &[u8], mut b: &[u8]) -> std
     Ok(())
 }
 
-fn build_request_head(
+/// Rank-side wave tag plus the optional continuous-join and stamp headers.
+pub(super) struct WaveHeaders<'a> {
+    pub(super) tag: crate::serve::WaveTag,
+    pub(super) join_epoch: Option<u64>,
+    pub(super) stamp_override: Option<&'a str>,
+}
+
+fn append_number_header(head: &mut Vec<u8>, name: &str, value: u64) {
+    head.extend_from_slice(name.as_bytes());
+    head.extend_from_slice(b": ");
+    crate::serve::write_u64_ascii(head, value);
+    head.extend_from_slice(b"\r\n");
+}
+
+pub(super) fn build_request_head_into(
+    head: &mut Vec<u8>,
     port: u16,
     request: &Request,
-    extra_headers: &[(&str, &str)],
-    stamp_override: Option<&str>,
-) -> std::io::Result<Vec<u8>> {
-    let mut head = Vec::with_capacity(256 + request.headers.len().saturating_mul(48));
-    write!(
-        &mut head,
-        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n",
-        request.method, request.path
-    )?;
+    wave: Option<WaveHeaders<'_>>,
+) {
+    head.clear();
+    head.reserve(256 + request.headers.len().saturating_mul(48));
+    head.extend_from_slice(request.method.as_bytes());
+    head.push(b' ');
+    head.extend_from_slice(request.path.as_bytes());
+    head.extend_from_slice(b" HTTP/1.1\r\nHost: 127.0.0.1:");
+    crate::serve::write_u64_ascii(head, u64::from(port));
+    head.extend_from_slice(b"\r\nConnection: close\r\n");
+    let stamp_override = wave.as_ref().and_then(|w| w.stamp_override);
     for (name, value) in &request.headers {
         if name.eq_ignore_ascii_case("host")
             || name.eq_ignore_ascii_case("connection")
@@ -1314,39 +1301,29 @@ fn build_request_head(
         head.extend_from_slice(stamp.as_bytes());
         head.extend_from_slice(b"\r\n");
     }
-    for (name, value) in extra_headers {
-        head.extend_from_slice(name.as_bytes());
-        head.extend_from_slice(b": ");
-        head.extend_from_slice(value.as_bytes());
-        head.extend_from_slice(b"\r\n");
+    if let Some(wave) = wave {
+        append_number_header(head, WAVE_ID_HEADER, wave.tag.id);
+        append_number_header(head, WAVE_LANE_HEADER, wave.tag.lane as u64);
+        append_number_header(head, WAVE_LANES_HEADER, wave.tag.lanes as u64);
+        if let Some(epoch) = wave.join_epoch {
+            append_number_header(head, crate::serve::dp_ep_wave::DP_EP_JOIN_HEADER, epoch);
+        }
     }
-    write!(&mut head, "Content-Length: {}\r\n\r\n", request.body.len())?;
-    Ok(head)
+    append_number_header(head, "Content-Length", request.body.len() as u64);
+    head.extend_from_slice(b"\r\n");
 }
 
-/// Write one request's head and body to a rank with optional extra headers and
-/// an optional canonical stamp override (replacing any client stamp header)
-/// without cloning `request.body`.
-pub(super) fn write_request_with_headers(
+/// Write one request's head and body to a rank reusing a caller-owned header
+/// scratch buffer so multi-lane wave writes avoid per-lane header allocations.
+pub(super) fn write_rank_request(
     stream: &mut TcpStream,
     port: u16,
     request: &Request,
-    extra_headers: &[(&str, &str)],
-    stamp_override: Option<&str>,
+    wave: Option<WaveHeaders<'_>>,
+    head_buf: &mut Vec<u8>,
 ) -> std::io::Result<()> {
-    let head = build_request_head(port, request, extra_headers, stamp_override)?;
-    write_all_vectored(stream, &head, &request.body)
-}
-
-/// Write one request's head and body to a rank. The client's own `Host`,
-/// connection and length headers are replaced; everything else (including a
-/// wave tag) is forwarded verbatim.
-pub(super) fn write_request(
-    stream: &mut TcpStream,
-    port: u16,
-    request: &Request,
-) -> std::io::Result<()> {
-    write_request_with_headers(stream, port, request, &[], None)
+    build_request_head_into(head_buf, port, request, wave);
+    write_all_vectored(stream, head_buf, &request.body)
 }
 
 /// Issue one read-only internal GET to every rank concurrently in rank order.
@@ -1357,6 +1334,8 @@ pub(super) fn fanout_get(ports: &[u16], path: &str) -> Vec<Result<Response, Stri
         headers: Vec::new(),
         body: Vec::new(),
         stream: false,
+        body_affinity_hash: None,
+        body_content_prefixes: None,
     };
     fanout_requests(ports, &request)
 }
@@ -1438,7 +1417,15 @@ pub(super) fn write_abort_json_error<W: Write + ?Sized>(stream: &mut W, kind: &s
 
 /// One `503 rank_world_wave_failed` answer.
 ///
+/// A wave whose ranks recorded a pre-launch failure is retryable: the failed
+/// wave published nothing, the world is not aborted, and the next wave is a
+/// fresh round. The answer therefore carries `Retry-After: 1`, like the
+/// rank-side `503 launch_gate_wave_failed` / `503 plan_boundary_timeout` it
+/// replaces on the world front (docs/35).
 pub(super) fn write_wave_failed_error<W: Write + ?Sized>(stream: &mut W, message: &str) {
+    // SIGINT wins over a retryable wave failure: the server is stopping, and
+    // the existing drain contract answers `503 server_shutdown` with no
+    // `Retry-After` (docs/35, docs/94).
     if crate::serve::shutdown::requested() {
         write_json_error(
             stream,
@@ -1503,6 +1490,22 @@ fn write_json_body_retry<W: Write + ?Sized>(
     body: &str,
     retry_after: Option<u64>,
 ) {
+    write_json_response(stream, code, body, retry_after, false);
+}
+
+/// The HEAD form of a JSON error: the content length describes the error body
+/// a GET would return, but no body bytes are written.
+fn write_json_head<W: Write + ?Sized>(stream: &mut W, code: u16, body: &str) {
+    write_json_response(stream, code, body, None, true);
+}
+
+fn write_json_response<W: Write + ?Sized>(
+    stream: &mut W,
+    code: u16,
+    body: &str,
+    retry_after: Option<u64>,
+    head_only: bool,
+) {
     let status = match code {
         400 => "400 Bad Request",
         413 => "413 Payload Too Large",
@@ -1511,22 +1514,103 @@ fn write_json_body_retry<W: Write + ?Sized>(
         503 => "503 Service Unavailable",
         _ => "500 Internal Server Error",
     };
+    // The rank front's `429` carries `Retry-After: 1`; the world front's
+    // queue-full answer is the same contract (docs/35). A world abort's 503
+    // passes its own `1`; a shutdown 503 passes none.
     let retry_after = retry_after
         .map(|secs| format!("Retry-After: {secs}\r\n"))
         .or_else(|| (code == 429).then(|| "Retry-After: 1\r\n".to_string()))
         .unwrap_or_default();
     let response = format!(
         "HTTP/1.1 {status}\r\n{retry_after}Content-Type: application/json\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+         Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        if head_only { "" } else { body }
     );
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
 }
 
 #[cfg(test)]
+/// Reserves an ephemeral loopback TCP port (`127.0.0.1:0`) via `bind(2)`
+/// without calling `listen(2)`. While this guard stays alive, Linux blocks any
+/// concurrent test from binding the same port (`EADDRINUSE`) and immediately
+/// refuses incoming connections (`ECONNREFUSED`), eliminating ephemeral-port
+/// theft flakes under parallel `cargo test`.
+pub(super) struct ClosedPortGuard {
+    _fd: std::os::fd::OwnedFd,
+    port: u16,
+}
+
+#[cfg(test)]
+impl ClosedPortGuard {
+    pub(super) fn bind() -> Self {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        // SAFETY: creating an IPv4 TCP socket with `SOCK_CLOEXEC` has no
+        // preconditions and returns either a valid owned fd or `-1`.
+        let raw_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(
+            raw_fd >= 0,
+            "ClosedPortGuard socket failed: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: `raw_fd` was just returned by `socket(2)` and is owned here.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+        let addr = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: 0,
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_be_bytes([127, 0, 0, 1]).to_be(),
+            },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: `raw_fd` is a valid open socket and `addr` is an initialized
+        // `sockaddr_in` of size `size_of::<libc::sockaddr_in>()`.
+        let rc = unsafe {
+            libc::bind(
+                raw_fd,
+                (&addr as *const libc::sockaddr_in).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "ClosedPortGuard bind failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let mut bound = addr;
+        let mut bound_len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        // SAFETY: `bound` is writable for `bound_len` bytes and `raw_fd` is bound.
+        let rc = unsafe {
+            libc::getsockname(
+                raw_fd,
+                (&mut bound as *mut libc::sockaddr_in).cast::<libc::sockaddr>(),
+                &mut bound_len,
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "ClosedPortGuard getsockname failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let port = u16::from_be(bound.sin_port);
+        assert_ne!(port, 0, "ClosedPortGuard must receive a non-zero ephemeral port");
+        Self { _fd: fd, port }
+    }
+
+    pub(super) fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::json_body_requests_stream;
+    use super::{build_request_head_into, json_body_requests_stream, Request, WaveHeaders};
 
     fn value_requests_stream(body: &[u8]) -> bool {
         serde_json::from_slice::<serde_json::Value>(body)
@@ -1568,6 +1652,11 @@ mod tests {
             (br#"{"stream":true,"trailing":1"#, false),
             (br#"{"stream":true} trailing"#, false),
             (b"{\"stream\":true,\"bad\":\"\xff\"}", false),
+            (b"{\"messages\":[{\"content\":\"bad\xff\"}],\"stream\":true}", false),
+            (b"{\"stream\":true,\"messages\":[{\"bad\xff\":\"ok\"}]}", false),
+            (br#"{"messages":[{"content":"\uD83D\uDE00"}],"\u0073tream":true}"#, true),
+            (br#"{"stream":true,"str\u0065am":null}"#, false),
+            (br#"{"stream_options":{"include_usage":true},"content":"upstream"}"#, false),
             (b"{\"messages\":[{\"role\":\"user\",\"content\":\"plain ascii\"}]}", false),
             (b"{\"\\u0073tream\":true}", true),
         ];
@@ -1588,6 +1677,86 @@ mod tests {
                 String::from_utf8_lossy(body)
             );
         }
+    }
+
+    #[test]
+    fn rank_request_head_preserves_wave_wire_order_and_stamp() {
+        let request = Request {
+            method: "POST".into(),
+            path: "/gen".into(),
+            headers: [
+                ("hOST", "client"),
+                ("Connection", "keep-alive"),
+                ("Content-Length", "0"),
+                ("TRANSFER-ENCODING", "chunked"),
+                ("x-client", "one"),
+                ("x-ember-request-stamp", "old"),
+                ("x-client", "two"),
+            ]
+            .map(|(k, v)| (k.into(), v.into()))
+            .into(),
+            body: vec![0; 12],
+            stream: true,
+            body_affinity_hash: None,
+            body_content_prefixes: None,
+        };
+        let mut head = Vec::new();
+        let prefix = "POST /gen HTTP/1.1\r\nHost: 127.0.0.1:65535\r\nConnection: close\r\n";
+        let length = "Content-Length: 12\r\n\r\n";
+        let tag = crate::serve::WaveTag {
+            id: u64::MAX,
+            lane: 0,
+            lanes: 128,
+        };
+        let tags = "X-Ember-Wave-Id: 18446744073709551615\r\nX-Ember-Wave-Lane: 0\r\nX-Ember-Wave-Lanes: 128\r\n";
+        let kept = "x-client: one\r\nx-ember-request-stamp: old\r\nx-client: two\r\n";
+        for (wave, expected) in [
+            (None, format!("{prefix}{kept}{length}")),
+            (
+                Some(WaveHeaders {
+                    tag,
+                    join_epoch: None,
+                    stamp_override: None,
+                }),
+                format!("{prefix}{kept}{tags}{length}"),
+            ),
+            (
+                Some(WaveHeaders {
+                    tag,
+                    join_epoch: Some(0),
+                    stamp_override: Some("new"),
+                }),
+                format!("{prefix}x-client: one\r\nx-client: two\r\nX-Ember-Request-Stamp: new\r\n{tags}X-Ember-Dp-Ep-Join: 0\r\n{length}"),
+            ),
+        ] {
+            build_request_head_into(&mut head, u16::MAX, &request, wave);
+            assert_eq!(head, expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn client_head_keeps_exact_body_prefix_across_split_terminators() {
+        use std::io::Read as _;
+
+        let head = b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 5\r\n\r\n";
+        let wire = [head.as_slice(), b"abc"].concat();
+        // A single read, then each possible split within the delimiter.
+        for split in [wire.len(), head.len() - 1, head.len() - 2, head.len() - 3] {
+            let (first, second) = wire.split_at(split);
+            let parsed = super::read_client_head(&mut first.chain(second)).unwrap();
+            assert_eq!(parsed.request.path, "/v1/chat/completions");
+            assert_eq!(parsed.length, 5);
+            assert_eq!(parsed.body, b"abc");
+            assert!(parsed.body.capacity() >= parsed.length);
+        }
+
+        // Do not read or reserve a missing body at the head-announcement seam.
+        let mut head_only = head.as_slice().chain(b"later".as_slice());
+        let parsed = super::read_client_head(&mut head_only).unwrap();
+        assert_eq!(parsed.body.capacity(), 0);
+        let mut later = Vec::new();
+        head_only.read_to_end(&mut later).unwrap();
+        assert_eq!(later, b"later");
     }
 
     #[test]
@@ -1796,6 +1965,8 @@ mod tests {
             headers: vec![("Content-Type".into(), "application/json".into())],
             body: payload,
             stream: false,
+            body_affinity_hash: None,
+            body_content_prefixes: None,
         };
         let responses = forward_all(&ports, &req).expect("four-rank fanout succeeds");
         for h in handles {
@@ -1808,9 +1979,8 @@ mod tests {
 
         // 2. One closed port among four fails only its own slot while its three
         //    healthy siblings still complete and return Ok in rank order.
-        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed_port = closed.local_addr().unwrap().port();
-        drop(closed);
+        let closed = super::ClosedPortGuard::bind();
+        let closed_port = closed.port();
         let mut mixed_ports = Vec::new();
         let mut mixed_handles = Vec::new();
         for rank in 0..4usize {
@@ -1841,5 +2011,94 @@ mod tests {
         assert_eq!(results[1].as_ref().unwrap().body(), br#"{"ok":1}"#);
         assert!(results[2].is_err(), "closed rank 2 port must report Err");
         assert_eq!(results[3].as_ref().unwrap().body(), br#"{"ok":3}"#);
+        drop(closed);
+    }
+
+    #[test]
+    fn closed_port_guard_reserves_port_and_refuses_connections() {
+        use std::io::ErrorKind;
+        use std::net::{TcpListener, TcpStream};
+
+        let guard = super::ClosedPortGuard::bind();
+        let port = guard.port();
+        assert_eq!(
+            TcpListener::bind(("127.0.0.1", port))
+                .expect_err("bound-unlistening guard must prevent ephemeral port reuse")
+                .kind(),
+            ErrorKind::AddrInUse
+        );
+        assert_eq!(
+            TcpStream::connect(("127.0.0.1", port))
+                .expect_err("bound-unlistening guard must refuse incoming TCP connects")
+                .kind(),
+            ErrorKind::ConnectionRefused
+        );
+    }
+
+    #[test]
+    fn tokenize_routes_forward_only_to_rank0() {
+        use super::{handle_parsed, RankWorld};
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let rank0_hits = Arc::new(AtomicUsize::new(0));
+        let rank1_hits = Arc::new(AtomicUsize::new(0));
+        let l0 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p0 = l0.local_addr().unwrap().port();
+        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p1 = l1.local_addr().unwrap().port();
+        l1.set_nonblocking(true).unwrap();
+
+        let h0_hits = Arc::clone(&rank0_hits);
+        let h0 = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut s, _) = l0.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                h0_hits.fetch_add(1, Ordering::SeqCst);
+                let body = r#"{"count":1,"tokens":[42],"max_model_len":4096}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+
+        let world = RankWorld::with_gate_timeout(vec![0, 1], Duration::from_secs(5)).unwrap();
+        for path in ["/tokenize", "/v1/tokenize", "/detokenize", "/v1/detokenize"] {
+            let pair_l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let pair_addr = pair_l.local_addr().unwrap();
+            let mut client_end = TcpStream::connect(pair_addr).unwrap();
+            let (mut server_end, _) = pair_l.accept().unwrap();
+            let req = Request {
+                method: "POST".into(),
+                path: path.into(),
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: br#"{"prompt":"hi"}"#.to_vec(),
+                stream: false,
+                body_affinity_hash: None,
+                body_content_prefixes: None,
+            };
+            handle_parsed(&mut server_end, req, &[p0, p1], &world).unwrap();
+            drop(server_end);
+            let mut out = String::new();
+            client_end.read_to_string(&mut out).unwrap();
+            assert!(out.starts_with("HTTP/1.1 200 OK"), "{path}: {out}");
+        }
+        h0.join().unwrap();
+        if l1.accept().is_ok() {
+            rank1_hits.fetch_add(1, Ordering::SeqCst);
+        }
+        assert_eq!(rank0_hits.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            rank1_hits.load(Ordering::SeqCst),
+            0,
+            "peer ranks must never be contacted for /tokenize or /detokenize"
+        );
     }
 }

@@ -1,3 +1,5 @@
+//! Bounded admission fill and hold (`docs/61-admission-fill-hold.md`,
+//! `docs/62-admission-gate-preconditions.md`).
 //!
 //! The dispatch loop used to take one blocking `recv` and a non-blocking
 //! `try_iter` snapshot, so a barrier-released burst formed its first wave from
@@ -18,7 +20,7 @@ use std::time::{Duration, Instant};
 /// The window's meaning belongs to its consumer: the rank admission queue
 /// takes a ready job immediately in `Adaptive` and applies the window only
 /// while another wave is in flight, while the world front follows head
-/// arrivals (`--wave-settle-mode`). `Fixed` is always the pre-adaptive arm:
+/// arrivals. `Fixed` is the pre-adaptive test control arm:
 /// wait up to `settle`, bounded by `hold` on the rank queue and measured from
 /// the first arrival on the wave front.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
@@ -199,6 +201,25 @@ impl<T> Queue<T> {
     /// drain.
     pub fn pop_front(&mut self) -> Option<(Instant, T)> {
         self.pending.pop_front()
+    }
+
+    /// Remove and return every queued item satisfying `pred` in FIFO order,
+    /// leaving all non-matching items in place.
+    pub fn take_matching(&mut self, mut pred: impl FnMut(&T) -> bool) -> Vec<(Instant, T)> {
+        if !self.pending.iter().any(|(_, item)| pred(item)) {
+            return Vec::new();
+        }
+        let mut taken = Vec::new();
+        let mut rest = VecDeque::with_capacity(self.pending.len());
+        for (at, item) in self.pending.drain(..) {
+            if pred(&item) {
+                taken.push((at, item));
+            } else {
+                rest.push_back((at, item));
+            }
+        }
+        self.pending = rest;
+        taken
     }
 
     /// Decide the next action. `now` is the caller's clock; `busy` reports
@@ -597,6 +618,9 @@ mod tests {
         }
     }
 
+    /// Ported from the duplicate PR47 policy suite: pin the launch instant, not
+    /// only the wave shape. A full wave launches as soon as the fourth arrival is
+    /// queued; the second fills from the backlog.
     #[test]
     fn fill_launches_at_max_batch_without_waiting() {
         let arrivals = [0, 10, 20, 30, 40, 50, 60, 70];
@@ -665,6 +689,8 @@ mod tests {
         assert_eq!(waves(&arrivals, 4, 2_000, 10_000, 0), expected);
     }
 
+    /// Arrivals queued while a decode wave ran already have an expired hold; the
+    /// next decision launches at once and does not wait another settle (Q2).
     #[test]
     fn an_expired_hold_launches_immediately_after_a_decode_wave() {
         let policy = Policy::fixed(2_000, 10_000);

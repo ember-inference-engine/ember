@@ -1,4 +1,4 @@
-//! The stop deadlines under the blockers that used to hold them: a full
+//! The stop deadlines under the blockers that used to hold them (#998): a full
 //! stderr pipe, a rank stuck in a 27-lane wide round, and a temp-payload
 //! cleanup that does not return. Each case is a child process on a real
 //! four-rank world and its launch gate, stopped by real signals.
@@ -121,6 +121,72 @@ fn run(stop: &str, block: &str, signals: &[libc::c_int]) -> Outcome {
         };
         wait_line(&lines_rx, &mut seen, armed, guard);
         child.signal(second);
+    } else if stop == "abort" {
+        if block == "config-refusal" {
+            wait_line(&lines_rx, &mut seen, "JOINED", guard);
+            // Advance well past ABORT_BOUND (20 s > 13 s) to prove a
+            // ConfigRefusal abort never arms Kind::Abort even after a follow-up
+            // world.abort from the front or a sibling rank.
+            advance_clock(&mut child, super::ABORT_BOUND + Duration::from_secs(7));
+        } else {
+            wait_line(&lines_rx, &mut seen, "ARMED Abort ", guard);
+            if block == "sigint" {
+                child.signal(libc::SIGINT);
+                wait_line(&lines_rx, &mut seen, "ARMED Stop ", guard);
+                expire_clock(&mut child, &lines_rx, &mut seen, Kind::Stop, super::BOUND);
+            } else if block == "late-sigint" {
+                // Advance 5 s so Abort expires at t=13 s while a new SIGINT
+                // Stop would expire later at t=15 s: Abort must still fire at
+                // 13 s rather than extending post-abort lifetime.
+                let elapsed = Duration::from_secs(5);
+                let remaining = super::ABORT_BOUND - elapsed;
+                // Wait for the deadline thread to consume the initial Abort
+                // wakeup before advancing the clock, then wait for it to
+                // observe the 5 s advance before sending SIGINT so Stop cannot
+                // race ahead and arm at t=0 s (at=10 s < 13 s).
+                wait_line(
+                    &lines_rx,
+                    &mut seen,
+                    &format!(
+                        "WAIT Abort {}ns; wake {}ns",
+                        super::ABORT_BOUND.as_nanos(),
+                        super::ABORT_BOUND.as_nanos()
+                    ),
+                    guard,
+                );
+                advance_clock(&mut child, elapsed);
+                wait_line(
+                    &lines_rx,
+                    &mut seen,
+                    &format!(
+                        "WAIT Abort {}ns; wake {}ns",
+                        remaining.as_nanos(),
+                        remaining.as_nanos()
+                    ),
+                    guard,
+                );
+                child.signal(libc::SIGINT);
+                wait_line(&lines_rx, &mut seen, "ARMED Stop ", guard);
+                expire_clock(&mut child, &lines_rx, &mut seen, Kind::Abort, remaining);
+            } else if block == "cleanup" {
+                wait_line(&lines_rx, &mut seen, "CLEANUP BLOCKED", guard);
+                expire_clock(
+                    &mut child,
+                    &lines_rx,
+                    &mut seen,
+                    Kind::Abort,
+                    super::ABORT_BOUND,
+                );
+            } else if block != "none" {
+                expire_clock(
+                    &mut child,
+                    &lines_rx,
+                    &mut seen,
+                    Kind::Abort,
+                    super::ABORT_BOUND,
+                );
+            }
+        }
     } else if stop == "drain" {
         wait_line(&lines_rx, &mut seen, "ARMED Drain ", guard);
         if block == "stderr" {
@@ -202,6 +268,7 @@ const DRAIN_FAIL: &str =
     "[  FAIL  ] Drain.  --drain-timeout 2 s + stop bound 10 s exceeded; forcing exit 130";
 const FLUSH_FAIL: &str =
     "[  FAIL  ] Shutdown.  profiler exit did not return within its flush bound; forcing exit 0";
+const ABORT_FAIL: &str = "[  FAIL  ] World abort.  abort teardown exceeded 13 s; forcing exit 1";
 
 /// Each of the three deadlines holds when its path blocks: SIGINT's 10 s
 /// bound, the drain's `--drain-timeout` + 10 s, and the profiler flush bound,
@@ -344,6 +411,89 @@ fn a_second_signal_exits_at_once() {
     }
 }
 
+/// A non-shutdown world abort exits 1 via production `finish_serve_exit` ->
+/// `_exit(1)` (bypassing hung `atexit` / driver DSO finalizers) with
+/// `[  FAIL  ] World abort.` as its exact last stderr line; a wedged rank,
+/// full stderr pipe, or blocked temp-payload cleanup still exits 1 at
+/// `ABORT_BOUND` (13 s); earliest-deadline precedence holds across early and
+/// late SIGINT; and a boot `ConfigRefusal` in a `--gpus` world never arms
+/// `Kind::Abort` and keeps its exit-2 contract even past `ABORT_BOUND`.
+#[test]
+fn world_abort_exits_one_bounded_and_bypasses_atexit_while_sigint_supersedes() {
+    let abort_bound = super::ABORT_BOUND;
+    let outcomes = run_all(&[
+        ("abort", "none", Vec::new()),
+        ("abort", "rank", Vec::new()),
+        ("abort", "cleanup", Vec::new()),
+        ("abort", "stderr", Vec::new()),
+        ("abort", "sigint", Vec::new()),
+        ("abort", "late-sigint", Vec::new()),
+        ("abort", "config-refusal", Vec::new()),
+    ]);
+    for outcome in &outcomes {
+        match outcome.name.as_str() {
+            "abort/none" => {
+                outcome.assert_exit(1);
+                outcome.assert_stdout("JOINED");
+                assert!(
+                    !outcome
+                        .stdout
+                        .iter()
+                        .any(|line| line.contains("ATEXIT BLOCKED")),
+                    "world abort must exit via _exit(1), not glibc exit(1) atexit handlers\n{}",
+                    outcome.evidence()
+                );
+                let last_line = outcome.stderr.lines().last().unwrap_or_default();
+                assert_eq!(
+                    last_line,
+                    "[  FAIL  ] World abort.  wave=none rank=1 exit=1 reason=rank 1: cuStreamCreate: out of memory",
+                    "{}",
+                    outcome.evidence()
+                );
+            }
+            "abort/rank" => {
+                outcome.assert_exit(1);
+                outcome.assert_expired(super::Kind::Abort, abort_bound);
+                outcome.assert_stderr(ABORT_FAIL);
+            }
+            "abort/cleanup" => {
+                outcome.assert_stdout("JOINED");
+                outcome.assert_exit(1);
+                outcome.assert_expired(super::Kind::Abort, abort_bound);
+                outcome.assert_stderr(ABORT_FAIL);
+            }
+            "abort/stderr" => {
+                outcome.assert_stdout("STDERR_FULL");
+                outcome.assert_exit(1);
+                outcome.assert_expired(super::Kind::Abort, abort_bound);
+            }
+            "abort/sigint" => {
+                outcome.assert_exit(super::EXIT_CODE);
+                outcome.assert_expired(super::Kind::Stop, super::BOUND);
+                outcome.assert_stderr(STOP_FAIL);
+            }
+            "abort/late-sigint" => {
+                outcome.assert_exit(1);
+                outcome.assert_expired(super::Kind::Abort, abort_bound);
+                outcome.assert_stderr(ABORT_FAIL);
+            }
+            "abort/config-refusal" => {
+                outcome.assert_exit(2);
+                outcome.assert_stdout("CONFIG_REFUSAL_EXIT_2");
+                assert!(
+                    !outcome
+                        .stdout
+                        .iter()
+                        .any(|line| line.contains("ARMED Abort ") || line.contains("EXPIRED ")),
+                    "ConfigRefusal must never arm or expire Kind::Abort\n{}",
+                    outcome.evidence()
+                );
+            }
+            other => panic!("unexpected case {other}"),
+        }
+    }
+}
+
 /// Fill the existing pipe through an independent nonblocking open; stderr
 /// itself must remain blocking. A one-byte EAGAIN proves that not even a
 /// short stop line fits, without guessing from a writer's lack of progress.
@@ -400,8 +550,9 @@ fn stop_deadline_world_child() {
     if stop == "drain" {
         drain::GLOBAL.configure(DRAIN);
     }
-    if stop == "flush" {
-        /// The shape of a profiler flush that never finishes.
+    if stop == "flush" || (stop == "abort" && block != "config-refusal") {
+        /// The shape of a profiler flush or libcuda DSO finalizer that never
+        /// finishes during glibc `exit`.
         extern "C" fn never_returns() {
             say("ATEXIT BLOCKED");
             loop {
@@ -409,14 +560,15 @@ fn stop_deadline_world_child() {
             }
         }
         // SAFETY: `atexit` only stores the `'static` function pointer; it runs
-        // during the normal exit `exit_clean` takes on the flush path.
+        // during the normal exit `exit_clean` takes on the flush path, and is
+        // bypassed by `_exit(1)` on the world-abort path.
         let rc = unsafe { libc::atexit(never_returns) };
         assert_eq!(rc, 0, "registering the atexit handler");
     }
     if block == "cleanup" {
         super::CLEANUP_BLOCKS.store(true, Ordering::Release);
     }
-    let world = crate::rank_group::install(vec![0, 1, 2, 3], Duration::from_secs(600))
+    let world = crate::rank_group::install(vec![0, 1, 2, 3], Duration::from_secs(600), false)
         .expect("a four-rank world");
     super::install().expect("the signal handlers");
     // The round's lanes are admitted and never finish: a drain waits for them
@@ -431,7 +583,9 @@ fn stop_deadline_world_child() {
             let gate = world.gate();
             let round_tx = round_tx.clone();
             let stderr_full = Arc::clone(&stderr_full);
-            let stuck = rank == 0 && block == "rank";
+            let stuck = rank == 0
+                && (block == "rank"
+                    || (stop == "abort" && (block == "sigint" || block == "late-sigint")));
             let watchdog = rank == 0 && block.starts_with("watchdog");
             std::thread::spawn(move || {
                 for step in 1u64.. {
@@ -482,12 +636,25 @@ fn stop_deadline_world_child() {
         fill_stderr();
     }
     say("READY");
+    if stop == "abort" {
+        if block == "config-refusal" {
+            let _ = crate::serve::boot::run_rank_body(0, &world, || {
+                Err(crate::serve::config_refusal("port already in use"))
+            });
+            // Follow-up front/sibling abort must still stay suppressed.
+            world.abort(0, "world front failed: rank 0 stopped");
+        } else {
+            world.abort(1, "cuStreamCreate: out of memory");
+        }
+    }
     if block.starts_with("watchdog") {
         stderr_full.wait();
     }
     for rank in ranks {
         rank.join().expect("a rank thread");
     }
+    let config_refusal_t0 = (stop == "abort" && block == "config-refusal")
+        .then(|| super::test_clock::now_ns().expect("frozen child clock"));
     if stop == "flush" {
         if block.contains("stderr") {
             fill_stderr();
@@ -495,6 +662,69 @@ fn stop_deadline_world_child() {
         say("FLUSH");
     } else {
         say("JOINED");
+    }
+    if stop == "abort" {
+        let abort = world
+            .abort_reason()
+            .map(|reason| (world.abort_wave(), reason));
+        if block == "config-refusal" {
+            // Wait until the parent has advanced logical time well past
+            // ABORT_BOUND, proving no forced `_exit(1)` fired.
+            let target = config_refusal_t0
+                .expect("config-refusal start time captured before JOINED")
+                .saturating_add(
+                    u64::try_from((super::ABORT_BOUND + Duration::from_secs(7)).as_nanos())
+                        .expect("bound fits u64"),
+                );
+            while super::test_clock::now_ns().unwrap_or(0) < target {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            super::deadline::wake_for_test();
+            std::thread::sleep(Duration::from_millis(10));
+            assert!(
+                !world.is_runtime_aborted() && !super::stop_or_world_aborted(),
+                "ConfigRefusal must keep runtime-abort state false"
+            );
+            let pin_witness = Arc::new(());
+            drop(
+                crate::serve::snapshot_overflow::HostPinGuard::witnessed_for_test(Arc::clone(
+                    &pin_witness,
+                )),
+            );
+            assert_eq!(
+                Arc::strong_count(&pin_witness),
+                1,
+                "ConfigRefusal must let HostPinGuard free registered slabs normally"
+            );
+            let err = crate::finish_serve_exit(
+                Err(crate::serve::config_refusal("port already in use")),
+                abort,
+            )
+            .expect_err("ConfigRefusal must be returned, not _exit(1)'d");
+            assert!(
+                err.downcast_ref::<crate::serve::ConfigRefusal>().is_some(),
+                "expected ConfigRefusal, got {err:#}"
+            );
+            say("CONFIG_REFUSAL_EXIT_2");
+            std::process::exit(2);
+        }
+        assert!(
+            world.is_runtime_aborted() && super::stop_or_world_aborted(),
+            "runtime world abort must set stop_or_world_aborted for HostPinGuard and Serving::drop"
+        );
+        let pin_witness = Arc::new(());
+        drop(
+            crate::serve::snapshot_overflow::HostPinGuard::witnessed_for_test(Arc::clone(
+                &pin_witness,
+            )),
+        );
+        assert_eq!(
+            Arc::strong_count(&pin_witness),
+            2,
+            "runtime world abort must make HostPinGuard leak registered slabs without cuMemHostUnregister"
+        );
+        let _ = crate::finish_serve_exit(Ok(()), abort);
+        unreachable!("finish_serve_exit takes _exit(1) when shutdown is installed");
     }
     super::exit_clean();
 }

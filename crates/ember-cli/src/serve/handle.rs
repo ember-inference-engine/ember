@@ -40,6 +40,7 @@ impl Serving {
         // fingerprint. Clearing here also covers towers and deferred rows run
         // from inside a wave.
         self.launch_fingerprint = None;
+        self.launch_gate_graph = None;
         // This path answers deferred rows, towers and untagged single rows. A
         // row admitted as a wave or join lane never reaches it: the cohort is
         // offered by `handle_batch_inner`, a mid-wave `admit_one` lane by its
@@ -75,7 +76,7 @@ impl Serving {
         let Some(capture) = self.capture.as_ref() else {
             return;
         };
-        capture.capture(crate::request_capture::CaptureRequest {
+        capture.capture(crate::dogfood::CaptureRequest {
             method,
             path,
             body,
@@ -151,7 +152,7 @@ impl Serving {
         }
         // A known path with a method it does not serve is `405 Method Not
         // Allowed`, as axum's router answers before auth and before a handler
-        //. The body is empty and `Allow` names
+        // (`helios/src/server.rs:417-423`). The body is empty and `Allow` names
         // the methods the route does define.
         if let Some(allow) = allowed_methods(&path) {
             if !method_allowed(allow, &method) {
@@ -208,7 +209,7 @@ impl Serving {
         // disconnect; a server at rest must report zero.
         let generation = generation_route(&method, &path);
         let _active = generation.then(|| ActiveRequests::enter(&serving.metrics));
-        // Opt-in request profile (`EMBER_PROFILE`): inert unless the env
+        // Opt-in request profile (`EMBER_PROFILE`, docs/60): inert unless the env
         // var is set; the contract path below records into it and emits one JSON
         // line per request on stderr.
         let mut prof = crate::profile::Profile::detect();
@@ -218,6 +219,9 @@ impl Serving {
         // `/metrics` and the two witness routes), so a supervisor can probe
         // without a secret.
         let open_page = open_route(&path);
+        // The newly wired routes use Flare's auth envelope (`authentication_error`
+        // for OpenAI/Responses/Messages, and OpenAI's shape even under `/api/*`);
+        // the existing OpenAI routes keep their exact docs/35 body.
         let protocol_route = matches!(
             path.as_str(),
             "/v1/responses"
@@ -340,6 +344,8 @@ impl Serving {
             && method == "POST"
             && path != "/v1/messages/count_tokens"
             && path != "/v1/files"
+            && path != "/tokenize"
+            && path != "/detokenize"
         {
             let protocol = WireProtocol::from_path(&path);
             if protocol == WireProtocol::Chat {
@@ -367,7 +373,7 @@ impl Serving {
         // `Content-Encoding` is decoded before the route sees the body. The
         // official table and its three refusals are in
         // `helios/src/server/http.rs:70-107`; the decoded bound is the same
-        // 32 MiB encoded bound.
+        // 32 MiB encoded bound (`helios/src/server.rs:427`).
         let decodes_body = method == "POST"
             && matches!(
                 path.as_str(),
@@ -376,6 +382,8 @@ impl Serving {
                     | "/v1/responses"
                     | "/v1/messages"
                     | "/v1/messages/count_tokens"
+                    | "/tokenize"
+                    | "/detokenize"
                     | "/api/chat"
                     | "/api/generate"
             );
@@ -589,7 +597,7 @@ impl Serving {
                 let hygiene = serving.hygiene_counters();
                 let perf = serving.perf_summary();
                 if json {
-                    let body = metrics_json_serving_with_summaries(
+                    let body = metrics_json_string_serving_with_summaries(
                         &serving.metrics,
                         serving.kv_pool.as_ref(),
                         prefix.as_ref(),
@@ -597,8 +605,7 @@ impl Serving {
                         crate::engram_resident::counters(),
                         serving.planner_summary.as_ref(),
                         Some(&perf),
-                    )
-                    .to_string();
+                    );
                     conn.reply("200 OK", &body);
                 } else {
                     let body = metrics_body_serving_with_summaries(
@@ -617,7 +624,7 @@ impl Serving {
                 // Counts only: every number comes from the in-memory digest
                 // (bounded minutes, sessions and class alphabet). No log file
                 // is read and no prompt or completion text is carried.
-                let body = digest_json(&serving.metrics).to_string();
+                let body = digest_json_string(&serving.metrics);
                 conn.reply("200 OK", &body);
             }
             ("GET", "/api/tags") | ("POST", "/api/show") => {
@@ -643,6 +650,22 @@ impl Serving {
                     record_error(conn, &mut serving.metrics);
                     conn.reply(status_line(status), &body.to_string());
                 }
+            }
+            ("POST", "/tokenize") => {
+                let ctx = super::tokenize::TokenizeContext::from_serving(serving);
+                let (status, reply_body) = super::tokenize::handle_tokenize_body(&ctx, &body);
+                if status >= 400 {
+                    record_error(conn, &mut serving.metrics);
+                }
+                conn.reply(status_line(status), &reply_body);
+            }
+            ("POST", "/detokenize") => {
+                let ctx = super::tokenize::TokenizeContext::from_serving(serving);
+                let (status, reply_body) = super::tokenize::handle_detokenize_body(&ctx, &body);
+                if status >= 400 {
+                    record_error(conn, &mut serving.metrics);
+                }
+                conn.reply(status_line(status), &reply_body);
             }
             ("POST", "/v1/messages/count_tokens") => {
                 // Token counting is a pure tokenizer operation: no staging, no
@@ -710,13 +733,31 @@ impl Serving {
                     );
                     return Ok(());
                 }
-                let mut canonical = protocols::messages_chat_body(&request);
+                let mut canonical = protocols::messages_chat_body(request);
                 // The count route answers through the same canonical body and
                 // gate as generation: a dropped object would accept a control
                 // this boot must refuse.
                 TestControls::carry(&req, &mut canonical);
+                carry_cache_salt(&req, &mut canonical);
+                drop(req);
                 match chat_input(serving, &tokenizer, &canonical, "/v1/messages") {
                     Ok(input) => {
+                        if let Err(refusal) =
+                            ember_core::grammar_schema::validate_raw_request_schema_bounds(
+                                &canonical, raw_body,
+                            )
+                        {
+                            let error = anyhow::Error::new(
+                                crate::grammar_serve::GrammarRefusal::unsupported_schema(&refusal),
+                            );
+                            reject_generation_input(
+                                conn,
+                                &mut serving.metrics,
+                                WireProtocol::Messages,
+                                &error,
+                            );
+                            return Ok(());
+                        }
                         let body = protocols::count_tokens_response(input.ids.len() as u64);
                         conn.reply("200 OK", &body.to_string());
                     }
@@ -783,32 +824,166 @@ impl Serving {
                 } else {
                     &body[..]
                 };
-                let mut req: serde_json::Value = match serde_json::from_slice(raw_body) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if responses_route || completions_route || messages_route || ollama_route {
-                            reply_protocol_error(
-                                conn,
-                                &mut serving.metrics,
-                                protocol,
-                                400,
-                                "400 Bad Request",
-                                &format!("invalid JSON request: {e}"),
-                                None,
-                            );
-                        } else {
+                let chat_only_route =
+                    !responses_route && !completions_route && !messages_route && !ollama_route;
+                let keep_payload = serving.keep_batch_payload();
+                let mut preadmitted_chat: Option<(
+                    ChatInput,
+                    std::time::Instant,
+                    super::raw_body_cache::ElidedBodyFields,
+                )> = None;
+                let mut preadmitted_req: Option<serde_json::Value> = None;
+                let mut preadmitted_responses: Option<ResponsesPlan> = None;
+                let mut preadmitted_messages: Option<MessagesPlan> = None;
+                if chat_only_route {
+                    // Measure raw wall time here without advancing the test
+                    // `sample_clock`: the synthetic clock is stamped once per
+                    // admitted/rejected chat request (never on `Fallback` or
+                    // `StreamResume`), matching the full-parse path tick-for-tick.
+                    let t_raw = std::time::Instant::now();
+                    match super::raw_body_cache::admit_chat_raw_bytes(
+                        serving,
+                        &tokenizer,
+                        &headers,
+                        raw_body,
+                        &path,
+                        keep_payload,
+                        true,
+                    ) {
+                        super::raw_body_cache::RawAdmit::Admitted { req, input, elided } => {
+                            #[cfg(test)]
+                            let t_raw = sample_clock::stamp(t_raw);
+                            preadmitted_req = Some(req);
+                            preadmitted_chat = Some((input, t_raw, elided));
+                        }
+                        super::raw_body_cache::RawAdmit::StreamResume => {
                             reject_request(
                                 conn,
                                 &mut serving.metrics,
                                 "400 Bad Request",
-                                &format!("invalid JSON request: {e}"),
-                                "invalid_json",
+                                STREAM_RESUME_UNSUPPORTED,
+                                "stream_resume_unsupported",
                             );
+                            return Ok(());
                         }
-                        return Ok(());
+                        super::raw_body_cache::RawAdmit::Rejected(error) => {
+                            #[cfg(test)]
+                            let t_raw = sample_clock::stamp(t_raw);
+                            prof.add("tokenize_template", t_raw.elapsed().as_micros() as u64);
+                            crate::serve_log::log_request_rejected(format_args!("{error:#}"));
+                            reject_generation_input(conn, &mut serving.metrics, protocol, &error);
+                            return Ok(());
+                        }
+                        super::raw_body_cache::RawAdmit::Fallback => {}
                     }
+                } else if responses_route {
+                    let t_raw = std::time::Instant::now();
+                    match super::raw_body_cache::admit_responses_raw_bytes(
+                        serving,
+                        &tokenizer,
+                        &headers,
+                        raw_body,
+                        &stamp,
+                        keep_payload,
+                        true,
+                    ) {
+                        super::raw_body_cache::RawResponsesAdmit::Admitted {
+                            req,
+                            input,
+                            plan,
+                            elided,
+                        } => {
+                            #[cfg(test)]
+                            let t_raw = sample_clock::stamp(t_raw);
+                            preadmitted_req = Some(req);
+                            preadmitted_chat = Some((input, t_raw, elided));
+                            preadmitted_responses = Some(plan);
+                        }
+                        super::raw_body_cache::RawResponsesAdmit::Rejected(error) => {
+                            #[cfg(test)]
+                            let t_raw = sample_clock::stamp(t_raw);
+                            prof.add("tokenize_template", t_raw.elapsed().as_micros() as u64);
+                            reply_protocol_error(
+                                conn,
+                                &mut serving.metrics,
+                                WireProtocol::Responses,
+                                error.status,
+                                status_line(error.status),
+                                &error.message,
+                                error.code,
+                            );
+                            return Ok(());
+                        }
+                        super::raw_body_cache::RawResponsesAdmit::Fallback => {}
+                    }
+                } else if messages_route {
+                    let t_raw = std::time::Instant::now();
+                    match super::raw_body_cache::admit_messages_raw_bytes(
+                        serving,
+                        &tokenizer,
+                        &headers,
+                        raw_body,
+                        &stamp,
+                        deepseek_surface,
+                        serving.files.is_empty(),
+                        keep_payload,
+                    ) {
+                        super::raw_body_cache::RawMessagesAdmit::Admitted {
+                            req,
+                            input,
+                            plan,
+                            elided,
+                        } => {
+                            #[cfg(test)]
+                            let t_raw = sample_clock::stamp(t_raw);
+                            preadmitted_req = Some(req);
+                            preadmitted_chat = Some((input, t_raw, elided));
+                            preadmitted_messages = Some(plan);
+                        }
+                        super::raw_body_cache::RawMessagesAdmit::Rejected(error) => {
+                            #[cfg(test)]
+                            let t_raw = sample_clock::stamp(t_raw);
+                            prof.add("tokenize_template", t_raw.elapsed().as_micros() as u64);
+                            crate::serve_log::log_request_rejected(format_args!("{error:#}"));
+                            reject_generation_input(conn, &mut serving.metrics, protocol, &error);
+                            return Ok(());
+                        }
+                        super::raw_body_cache::RawMessagesAdmit::Fallback => {}
+                    }
+                }
+                let mut req: serde_json::Value = match preadmitted_req {
+                    Some(v) => v,
+                    None => match parse_batch_json(raw_body) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if responses_route
+                                || completions_route
+                                || messages_route
+                                || ollama_route
+                            {
+                                reply_protocol_error(
+                                    conn,
+                                    &mut serving.metrics,
+                                    protocol,
+                                    400,
+                                    "400 Bad Request",
+                                    &format!("invalid JSON request: {e}"),
+                                    None,
+                                );
+                            } else {
+                                reject_request(
+                                    conn,
+                                    &mut serving.metrics,
+                                    "400 Bad Request",
+                                    &format!("invalid JSON request: {e}"),
+                                    "invalid_json",
+                                );
+                            }
+                            return Ok(());
+                        }
+                    },
                 };
-                if messages_route {
+                if messages_route && preadmitted_messages.is_none() {
                     // A `document` block that names a Files API upload becomes
                     // a text block before the Messages parser and tokenizer see
                     // it; a stale id or a PDF is the Anthropic-shaped 400.
@@ -887,9 +1062,14 @@ impl Serving {
                         }
                     }
                 }
-                let messages_plan = if messages_route {
+                let messages_plan = if let Some(plan) = preadmitted_messages {
+                    Some(plan)
+                } else if messages_route {
                     match messages_plan_stamped(&req, &stamp, deepseek_surface) {
-                        Ok(plan) => Some(plan),
+                        Ok((canonical, plan)) => {
+                            req = canonical;
+                            Some(plan)
+                        }
                         Err(error) => {
                             reply_protocol_error(
                                 conn,
@@ -941,22 +1121,15 @@ impl Serving {
                 } else {
                     None
                 };
-                // The request-level test switches travel with the canonical
-                // body, not with any one protocol's control list: without the
-                // carry `/v1/messages` would drop `ember_test` before the one
-                // parser and boot gate (`chat_input`) saw it.
-                let test_object = req.get(TEST_REQUEST_FIELD).cloned();
-                let mut req = if let Some(plan) = ollama_plan.as_ref() {
-                    plan.body.clone()
-                } else if let Some(plan) = messages_plan.as_ref() {
-                    protocols::messages_chat_body(&plan.request)
-                } else if let Some(plan) = completion_plan.as_ref() {
-                    plan.body.clone()
-                } else {
-                    req
-                };
-                if let Some(test) = test_object {
-                    req[TEST_REQUEST_FIELD] = test;
+                if let Some(body) = ollama_plan
+                    .as_ref()
+                    .map(|plan| &plan.body)
+                    .or_else(|| completion_plan.as_ref().map(|plan| &plan.body))
+                {
+                    let mut canonical = body.clone();
+                    TestControls::carry(&req, &mut canonical);
+                    carry_cache_salt(&req, &mut canonical);
+                    req = canonical;
                 }
                 // No SSE `id:` is emitted, so a `Last-Event-ID` cannot name
                 // anything this server could replay. Refuse before any
@@ -989,29 +1162,84 @@ impl Serving {
                     // echo request, but it has more than one prompt to count.
                     if plan.zero_budget() && plan.prompts.len() > 1 {
                         let plan = completion_plan.take().expect("checked above");
-                        return serving.run_completion_zero_group(conn, plan, enqueued_at);
+                        return serving.run_completion_zero_group(
+                            conn,
+                            plan,
+                            &headers,
+                            enqueued_at,
+                        );
                     }
                     // Every other multi-choice request runs real lanes. A
                     // one-prompt, n == 1 request keeps the single staging path
                     // and its pre-existing response shape.
                     if plan.multi_choice_generation() {
                         let plan = completion_plan.take().expect("checked above");
-                        return serving.run_completion_group(conn, plan);
+                        return serving.run_completion_group(conn, plan, &headers);
                     }
                 }
                 let input_path = ollama_plan
                     .as_ref()
                     .map_or(path.as_str(), |plan| plan.chat_input_path());
-                let t_input = std::time::Instant::now();
-                #[cfg(test)]
-                let t_input = sample_clock::stamp(t_input);
+                let t_input = match preadmitted_chat.as_ref() {
+                    Some((_, t_raw, _)) => *t_raw,
+                    None => {
+                        let t = std::time::Instant::now();
+                        #[cfg(test)]
+                        let t = sample_clock::stamp(t);
+                        t
+                    }
+                };
                 // Keep the normalized chat body: rendering, native parser replay
                 // and request accounting all consume the same admitted controls.
-                let (input, responses_plan) = if responses_route {
-                    match responses_input(serving, &tokenizer, &req, &stamp) {
-                        Ok((body, input, plan)) => {
-                            req = body;
-                            (input, Some(plan))
+                // When `raw_body_cache` elided `"messages"`/`"tools"` from the
+                // shell (`keep_payload == false`), `elided_body` records what was
+                // stripped so downstream logging never silently reads `[]`.
+                let elided_body = preadmitted_chat
+                    .as_ref()
+                    .map(|(_, _, elided)| *elided)
+                    .unwrap_or_default();
+                let (mut input, responses_plan) = if let Some((input, _, _)) = preadmitted_chat {
+                    (input, preadmitted_responses)
+                } else if responses_route {
+                    match responses_input_with_raw(serving, &tokenizer, &req, &stamp, !keep_payload)
+                    {
+                        Ok(parsed) => {
+                            if let Err(refusal) =
+                                ember_core::grammar_schema::validate_raw_request_schema_bounds(
+                                    &parsed.chat,
+                                    raw_body,
+                                )
+                            {
+                                prof.add("tokenize_template", t_input.elapsed().as_micros() as u64);
+                                let error = anyhow::Error::new(
+                                    crate::grammar_serve::GrammarRefusal::unsupported_schema(
+                                        &refusal,
+                                    ),
+                                );
+                                crate::serve_log::log_request_rejected(format_args!("{error:#}"));
+                                reject_generation_input(
+                                    conn,
+                                    &mut serving.metrics,
+                                    WireProtocol::Responses,
+                                    &error,
+                                );
+                                return Ok(());
+                            }
+                            if let Some(hint) = parsed.hint.as_ref() {
+                                super::raw_body_cache::record_responses_raw_body_from_full(
+                                    &serving.raw_body_cache,
+                                    raw_body,
+                                    &req,
+                                    &parsed.chat,
+                                    hint,
+                                    parsed.cached_tools,
+                                    &parsed.input,
+                                    parsed.fast_ok,
+                                    keep_payload,
+                                );
+                            }
+                            req = parsed.chat;
+                            (parsed.input, Some(parsed.plan))
                         }
                         Err(error) => {
                             prof.add("tokenize_template", t_input.elapsed().as_micros() as u64);
@@ -1027,9 +1255,145 @@ impl Serving {
                             return Ok(());
                         }
                     }
+                } else if chat_only_route {
+                    match chat_input_with_raw(
+                        serving,
+                        &tokenizer,
+                        &req,
+                        input_path,
+                        None,
+                        !keep_payload,
+                    ) {
+                        Ok(super::raw_body_cache::ChatInputRawOutcome::Admitted(input, hint)) => {
+                            if let Err(refusal) =
+                                ember_core::grammar_schema::validate_raw_request_schema_bounds(
+                                    &req, raw_body,
+                                )
+                            {
+                                prof.add("tokenize_template", t_input.elapsed().as_micros() as u64);
+                                let error = anyhow::Error::new(
+                                    crate::grammar_serve::GrammarRefusal::unsupported_schema(
+                                        &refusal,
+                                    ),
+                                );
+                                crate::serve_log::log_request_rejected(format_args!("{error:#}"));
+                                reject_generation_input(
+                                    conn,
+                                    &mut serving.metrics,
+                                    protocol,
+                                    &error,
+                                );
+                                return Ok(());
+                            }
+                            if let Some(hint) = hint.as_ref() {
+                                super::raw_body_cache::record_chat_raw_body_from_full(
+                                    &serving.raw_body_cache,
+                                    raw_body,
+                                    &req,
+                                    hint,
+                                    &input,
+                                    keep_payload,
+                                );
+                            }
+                            (input, None)
+                        }
+                        Ok(super::raw_body_cache::ChatInputRawOutcome::Fallback) => {
+                            unreachable!("full path never returns Fallback")
+                        }
+                        Err(error) => {
+                            prof.add("tokenize_template", t_input.elapsed().as_micros() as u64);
+                            crate::serve_log::log_request_rejected(format_args!("{error:#}"));
+                            reject_generation_input(conn, &mut serving.metrics, protocol, &error);
+                            return Ok(());
+                        }
+                    }
+                } else if messages_route {
+                    let files_empty = serving.files.is_empty();
+                    match chat_input_with_raw(
+                        serving,
+                        &tokenizer,
+                        &req,
+                        input_path,
+                        None,
+                        !keep_payload && files_empty,
+                    ) {
+                        Ok(super::raw_body_cache::ChatInputRawOutcome::Admitted(input, hint)) => {
+                            if let Err(refusal) =
+                                ember_core::grammar_schema::validate_raw_request_schema_bounds(
+                                    &req, raw_body,
+                                )
+                            {
+                                prof.add("tokenize_template", t_input.elapsed().as_micros() as u64);
+                                let error = anyhow::Error::new(
+                                    crate::grammar_serve::GrammarRefusal::unsupported_schema(
+                                        &refusal,
+                                    ),
+                                );
+                                crate::serve_log::log_request_rejected(format_args!("{error:#}"));
+                                reject_generation_input(
+                                    conn,
+                                    &mut serving.metrics,
+                                    protocol,
+                                    &error,
+                                );
+                                return Ok(());
+                            }
+                            if let Some(hint) = hint.as_ref() {
+                                super::raw_body_cache::record_messages_raw_body_from_full(
+                                    &serving.raw_body_cache,
+                                    raw_body,
+                                    &req,
+                                    hint,
+                                    &input,
+                                    deepseek_surface,
+                                    files_empty,
+                                    keep_payload,
+                                );
+                            }
+                            (input, None)
+                        }
+                        Ok(super::raw_body_cache::ChatInputRawOutcome::Fallback) => {
+                            unreachable!("full messages path never returns Fallback")
+                        }
+                        Err(error) => {
+                            prof.add("tokenize_template", t_input.elapsed().as_micros() as u64);
+                            crate::serve_log::log_request_rejected(format_args!("{error:#}"));
+                            reject_generation_input(conn, &mut serving.metrics, protocol, &error);
+                            return Ok(());
+                        }
+                    }
                 } else {
                     match chat_input(serving, &tokenizer, &req, input_path) {
-                        Ok(input) => (input, None),
+                        Ok(input) => {
+                            if !completions_route {
+                                if let Err(refusal) =
+                                    ember_core::grammar_schema::validate_raw_request_schema_bounds(
+                                        &req, raw_body,
+                                    )
+                                {
+                                    prof.add(
+                                        "tokenize_template",
+                                        t_input.elapsed().as_micros() as u64,
+                                    );
+                                    let error = anyhow::Error::new(
+                                        crate::grammar_serve::GrammarRefusal::unsupported_schema(
+                                            &refusal,
+                                        ),
+                                    );
+                                    crate::serve_log::log_request_rejected(format_args!(
+                                        "{error:#}"
+                                    ));
+                                    reject_generation_input(
+                                        conn,
+                                        &mut serving.metrics,
+                                        protocol,
+                                        &error,
+                                    );
+                                    return Ok(());
+                                }
+                            }
+                            (input, None)
+                        }
                         Err(error) => {
                             prof.add("tokenize_template", t_input.elapsed().as_micros() as u64);
                             crate::serve_log::log_request_rejected(format_args!("{error:#}"));
@@ -1039,6 +1403,12 @@ impl Serving {
                     }
                 };
                 prof.add("tokenize_template", t_input.elapsed().as_micros() as u64);
+                apply_header_cache_salt(&mut input, &headers);
+                apply_header_timings(&mut input, &headers);
+                if chat_only_route && input.n > 1 {
+                    let chat_n = input.n;
+                    return serving.run_chat_group(conn, req, input, &stamp, chat_n);
+                }
                 let ChatInput {
                     ids,
                     budget,
@@ -1051,6 +1421,9 @@ impl Serving {
                     native,
                     reasoning_expected,
                     session_boundary,
+                    own_session_boundary,
+                    replay_anchor,
+                    structural_shared_boundary: _,
                     exact_end_ok,
                     shared_head,
                     images,
@@ -1058,9 +1431,13 @@ impl Serving {
                     media,
                     streaming,
                     include_usage,
+                    include_timings,
                     continuous_usage_stats,
                     test,
+                    cache_salt,
+                    n: _,
                 } = input;
+                let elided_tools_declared = elided_body.tools_declared;
                 // `/v1/completions` validated its legacy integer control before
                 // the canonical chat body was built; that body deliberately has
                 // no logprob key, so the validated plan is injected here.
@@ -1070,21 +1447,40 @@ impl Serving {
                     .or(chat_logprobs);
                 let ollama_mode = ollama_plan.is_some();
                 let ollama_started = ollama_mode.then_some(t_input);
+                let envelope_id = messages_plan
+                    .as_ref()
+                    .map(|plan| plan.id.as_str())
+                    .or_else(|| responses_plan.as_ref().map(|plan| plan.id.as_str()));
                 // `max_tokens: 0` is tokenization plus echo, never a decode. It
                 // still answers the completion shape, including `n` choices and a
                 // stream ending in `[DONE]`, but no page or device work happens.
                 if let Some(plan) = completion_plan.as_ref() {
                     if plan.zero_budget() {
+                        let zero_timings = include_timings.then(|| {
+                            RequestTimings::from_parts(
+                                &RequestTiming {
+                                    enqueued_at,
+                                    ..RequestTiming::default()
+                                },
+                                &LaneTiming::default(),
+                                t_input,
+                                std::time::Instant::now(),
+                                ids.len() as u64,
+                                0,
+                                0,
+                            )
+                        });
                         if streaming {
                             if conn.begin_sse().is_err() {
                                 note_offline_completion(&mut serving.metrics, &plan.id, 0);
                                 return Ok(());
                             }
-                            if write_zero_completion_stream(
+                            if write_zero_completion_stream_with_timings(
                                 conn,
                                 plan,
                                 &serving.model_id,
                                 ids.len() as u64,
+                                zero_timings.as_ref(),
                             )
                             .is_err()
                             {
@@ -1100,8 +1496,11 @@ impl Serving {
                                 conn.token.as_ref(),
                             );
                         } else {
-                            let body =
+                            let mut body =
                                 completion_zero_reply(plan, &serving.model_id, ids.len() as u64);
+                            if let Some(ref timings) = zero_timings {
+                                attach_request_timings(&mut body, timings);
+                            }
                             record_answer(
                                 &mut serving.metrics,
                                 ids.len(),
@@ -1114,8 +1513,8 @@ impl Serving {
                         }
                         // A zero-budget answer is still an answered request:
                         // one line and one histogram set, with a zero prefill
-                        // and decode span (no token was published).
-                        let record = request_record(
+                        // and decode span (no page or device prefill ran).
+                        let mut record = request_record(
                             serving.rank,
                             &plan.id,
                             ids.len(),
@@ -1147,13 +1546,14 @@ impl Serving {
                                     &req,
                                     plan.request.max_tokens,
                                 ),
-                                reply_continue_hit: false,
+                                ..crate::serve_log::RequestExtras::answered(&serving.model_id)
                             },
                             serving
                                 .self_test
                                 .as_ref()
                                 .is_some_and(|state| state.window_active()),
                         );
+                        record.prefill = 0;
                         finish_request(&mut serving.metrics, &record);
                         return Ok(());
                     }
@@ -1207,7 +1607,7 @@ impl Serving {
                     // this boot's cache. Both are request errors, checked before an
                     // SSE header so the client gets a status line. Template-replay
                     // servers (`--contract` off) keep their page-bound behaviour and
-                    // are not claimed to enforce the declared window.
+                    // are not claimed to enforce the declared window (docs/64).
                     if let Some(e) = context_refusal(
                         ids.len(),
                         budget,
@@ -1250,6 +1650,19 @@ impl Serving {
                 }
                 let cached = serving.cache.map(|(_, c, _, _)| c).unwrap_or(0);
                 let t = std::time::Instant::now();
+                // Bind before writing any stream bytes: a cut during the
+                // protocol's start frames can already expose the envelope ID.
+                let chunk = if let Some(plan) = completion_plan.as_ref() {
+                    ChunkMeta {
+                        id: plan.id.clone(),
+                        model: serving.model_id.clone(),
+                        created: plan.created,
+                    }
+                } else {
+                    ChunkMeta::stamped(&serving.model_id, &stamp)
+                };
+                let public_id = envelope_id.unwrap_or(&chunk.id);
+                conn.bind_direct(public_id);
                 if serving.contract {
                     // Lease the request's whole page window before an SSE header or
                     // any device work. A pool refusal is a pre-decode 503 naming the
@@ -1297,7 +1710,7 @@ impl Serving {
                     // A media row is `refused(image_identity)` by the policy and
                     // can never restore or store; it still gets a fresh ticket so
                     // its completed prefill is counted truthfully.
-                    let admission = match serving.prefix_admit_single(
+                    let admission = match serving.prefix_admit_single_with_salt(
                         PrefixRoute::from_wire(path.split('?').next().unwrap_or(&path)),
                         &ids,
                         budget.max(1) as u32,
@@ -1309,16 +1722,18 @@ impl Serving {
                         // ladder (`mtp_request_eligible`), so a dense
                         // checkpoint is its own arm under the cohort mask.
                         logprobs.is_some(),
+                        serving.masks_native_request(native.as_deref()),
                         PrefixOwnership::Single,
                         // A single request has no wave admission plan. Under a
                         // world every rank would otherwise restore whatever its
                         // own cache holds and start a different ladder. Force
                         // the miss path: a fresh page window and a full
                         // prefill, identical on every rank, until the request
-                        // is planned.
+                        // is planned (`docs/400` §8).
                         !serving.world,
                         test,
                         &sampling,
+                        cache_salt,
                     ) {
                         Ok(admission) => admission,
                         Err(PrefixNoRow) => {
@@ -1333,12 +1748,22 @@ impl Serving {
                         }
                     };
                     let mut resume = admission.resume;
-                    let exact_end_ok = serving.keeps_exact_end(
-                        exact_end_ok,
-                        shared_head,
+                    let checkpoint = serving.resolve_admission_checkpoint(
+                        &ids,
+                        budget.max(1) as u32,
                         session_boundary,
+                        own_session_boundary,
+                        replay_anchor,
+                        shared_head,
+                        exact_end_ok,
+                        (resume.prefix_len > 0).then_some(resume.prefix_slot),
                         resume.prefix_len,
+                        test.bypasses_cache() || !images.is_empty() || audio.is_some(),
                     );
+                    let session_boundary = checkpoint.session_boundary;
+                    let cold_shared_head = checkpoint.cold_shared_head;
+                    let exact_end_ok = checkpoint.exact_end_ok;
+                    let shared_head = checkpoint.cold_shared_head;
                     let prefix_ticket = admission.ticket;
                     let prefix_view = admission.view;
                     let checkpoint_arm = admission.checkpoint_arm;
@@ -1358,13 +1783,7 @@ impl Serving {
                         let full =
                             page_count_for(serving.page_tokens, ids.len(), budget.max(1) as u32)
                                 .saturating_sub(restored);
-                        if serving
-                            .kv_pool
-                            .as_ref()
-                            .is_some_and(|pool| pool.free_pages() < full)
-                        {
-                            serving.evict_idle_prefixes_until(full);
-                        }
+                        serving.ensure_live_kv_headroom(full);
                     }
                     let mut pool_admission = match serving.kv_pool.as_ref() {
                         Some(pool) => match kv_pool_lease_full_request_for(
@@ -1423,7 +1842,7 @@ impl Serving {
                     // (`non_batchable_inline`), and mid-wave towers are deferred
                     // until `lives` has drained, so no lane is staged beside this
                     // request. If the ordering changes, `lives` must be threaded
-                    // into `handle_request`. A pooled request needs
+                    // into `handle_request` (docs/76 P6). A pooled request needs
                     // no range check: the allocator already proved the ids disjoint.
                     if serving.kv_pool.is_none() {
                         if let Err(e) = serving.lease_admission(
@@ -1486,7 +1905,7 @@ impl Serving {
                     // the next is served speculatively so its own rounds
                     // measure the speculative arm, and later requests take the
                     // measured decision (re-sampling the losing arm every
-                    // `EMBER_MTP_PROBE_REQUESTS` requests by serving that
+                    // `DEFAULT_PROBE_INTERVAL` requests by serving that
                     // whole request on it).
                     // `ember_test.mtp: false` removes the request from the arm
                     // decision entirely: it runs the dense ladder the boot
@@ -1505,7 +1924,25 @@ impl Serving {
                         test,
                         &sampling,
                     );
-                    let (mtp_arm, mtp_arm_reason) = if mtp_eligible {
+                    let mask =
+                        serving
+                            .packed_masks
+                            .as_ref()
+                            .and(native.as_ref())
+                            .and_then(|config| {
+                                mtp::packed_mask::MaskLane::new(
+                                    config,
+                                    reasoning_expected,
+                                    &serving.eos,
+                                    &token_stops,
+                                )
+                            });
+                    let (mtp_arm, mtp_arm_reason) = if mtp_eligible && mask.is_some() {
+                        (
+                            crate::mtp_serve::SpecArm::Speculative,
+                            crate::mtp_serve::ArmReason::PackedGrammar,
+                        )
+                    } else if mtp_eligible {
                         serving.mtp_speculation_arm(1, 0)
                     } else {
                         (
@@ -1518,7 +1955,7 @@ impl Serving {
                     // A package with no dense decode graphs has no ladder for
                     // the request this path would route dense; admission
                     // already refused every other such request.
-                    if serving.speculative_only() && !mtp_served {
+                    if (serving.speculative_only() || mask.is_some()) && !mtp_served {
                         if feature_slot >= 0 {
                             let _ = serving.feature_slots.release(feature_slot);
                         }
@@ -1528,7 +1965,11 @@ impl Serving {
                             resume.snapshot_slot,
                         );
                         return Err(anyhow::Error::new(crate::serve::SamplingRefusal::new(
-                            super::speculative_only::SINGLE_PATH_REFUSAL,
+                            if mask.is_some() {
+                                "packed DSML verification cannot run the requested dense-only sampling controls"
+                            } else {
+                                super::speculative_only::SINGLE_PATH_REFUSAL
+                            },
                         )));
                     }
                     // The hit's destination row is settled here because the
@@ -1587,6 +2028,7 @@ impl Serving {
                             &mut prof,
                             session_boundary,
                             exact_end_ok,
+                            cold_shared_head,
                             test,
                         ) {
                             Ok(staged) => staged_contract = Some(staged),
@@ -1616,7 +2058,7 @@ impl Serving {
                             resume.prefix_slot,
                             resume.snapshot_slot,
                         );
-                        note_offline_completion(&mut serving.metrics, "", 0);
+                        note_offline_completion(&mut serving.metrics, public_id, 0);
                         return Ok(());
                     }
                     let mut responses_stream = responses_plan
@@ -1635,7 +2077,7 @@ impl Serving {
                                         resume.prefix_slot,
                                         resume.snapshot_slot,
                                     );
-                                    note_offline_completion(&mut serving.metrics, "", 0);
+                                    note_offline_completion(&mut serving.metrics, public_id, 0);
                                     return Ok(());
                                 }
                             }
@@ -1672,7 +2114,7 @@ impl Serving {
                                         resume.prefix_slot,
                                         resume.snapshot_slot,
                                     );
-                                    note_offline_completion(&mut serving.metrics, "", 0);
+                                    note_offline_completion(&mut serving.metrics, public_id, 0);
                                     return Ok(());
                                 }
                             }
@@ -1682,26 +2124,13 @@ impl Serving {
                     let mut reasoning_sent = 0usize;
                     let mut stream_usage_sent = 0u64;
                     let mut timing = LaneTiming::default();
-                    let chunk = if let Some(plan) = completion_plan.as_ref() {
-                        ChunkMeta {
-                            id: plan.id.clone(),
-                            model: serving.model_id.clone(),
-                            created: plan.created,
-                        }
-                    } else {
-                        ChunkMeta::stamped(&serving.model_id, &stamp)
-                    };
-                    conn.bind_direct(&chunk.id);
                     // The single-request path owns the same incremental native
                     // parser as a batch lane. Without this, `handle()` would
                     // publish the raw `<tool_call>` bytes as content and then
                     // repeat the call in one terminal blob.
                     let native_present = native.is_some();
-                    let native_config = native.clone();
                     let native_saw_tool = std::cell::Cell::new(false);
                     let mut single_native_saw_tool = false;
-                    let mut native_stream =
-                        native.map(|config| NativeStream::new(config, chunk.id.as_str()));
                     let mut role_sent = false;
                     let mut offline_tokens = 0usize;
                     let responses_streamed = responses_stream.is_some();
@@ -1721,6 +2150,12 @@ impl Serving {
                     } else {
                         stop_strings(&req)
                     };
+                    let native_config = native
+                        .as_ref()
+                        .filter(|_| mtp_served && !stops.is_empty())
+                        .cloned();
+                    let mut native_stream =
+                        native.map(|config| NativeStream::new(config, chunk.id.as_str()));
                     // A streamed echo is the prompt text before the generated
                     // suffix, exactly as the buffered reply concatenates them.
                     if streaming
@@ -1787,6 +2222,11 @@ impl Serving {
                     let mut responses_sent = 0usize;
                     let mut messages_sent = 0usize;
                     let mut publication = PublicationState::default();
+                    // One frame buffer for this request's single-request
+                    // publication: each token's SSE frame is serialized in
+                    // place and handed to the writer, so only the first frame
+                    // allocates and a warmed publication adds nothing.
+                    let mut single_frame = Vec::new();
                     let mut protocol_publication = PublicationState::default();
                     // Byte offset of the next completions entry in the generated
                     // text. Chat uses the entry list directly; this running value
@@ -1868,6 +2308,7 @@ impl Serving {
                         if logprobs.is_none() {
                             let mut publish = SingleRequestNonLogprobSink {
                                 stream: conn,
+                                frame: &mut single_frame,
                                 tokenizer: &tokenizer,
                                 chunk: &chunk,
                                 stops: &stops,
@@ -1971,25 +2412,25 @@ impl Serving {
                             Vec::new()
                         };
                         if let Some(plan) = completion_plan.as_ref() {
-                            let value = if entries_for_delta.is_empty() {
+                            let wire = if entries_for_delta.is_empty() {
                                 None
                             } else if let Some(request) = plan.logprobs.as_ref() {
-                                let (value, used) = crate::logprobs_serve::legacy_logprobs_value(
+                                let (wire, used) = crate::logprobs_serve::legacy_logprobs_wire(
                                     &entries_for_delta,
                                     legacy_offset,
                                     request.response_options(),
-                                    &|id| tokenizer.token_bytes(id),
+                                    |id| tokenizer.token_bytes_slice(id),
                                 )?;
                                 legacy_offset += used;
-                                Some(value)
+                                Some(wire)
                             } else {
                                 None
                             };
-                            if delta.is_empty() && value.is_none() {
+                            if delta.is_empty() && wire.is_none() {
                                 return Ok(());
                             }
-                            let value = match (logprobs.as_ref(), value) {
-                                (Some(_), Some(value)) => Some(value),
+                            let wire = match (logprobs.as_ref(), wire) {
+                                (Some(_), Some(wire)) => Some(wire),
                                 (Some(_), None) if !delta.is_empty() && limit > content_start => {
                                     return Err(LogprobHttpError::invalid_output(
                                         "an answer-content SSE delta has no matching published \
@@ -2004,7 +2445,7 @@ impl Serving {
                                 &chunk,
                                 0,
                                 delta,
-                                value.as_ref(),
+                                wire.as_ref(),
                                 plan.request.include_usage,
                                 (plan.request.include_usage && plan.request.continuous_usage_stats)
                                     .then(|| {
@@ -2118,8 +2559,7 @@ impl Serving {
                                 super::host_stop::HostStopMode::Protocol,
                             )
                         } else if let Some(plan) = messages_plan.as_ref() {
-                            let mut msg_stops =
-                                without_empty_stops(plan.request.stop_sequences.clone());
+                            let mut msg_stops = without_empty_stops(plan.stop_sequences.clone());
                             if msg_stops.is_empty() {
                                 msg_stops = responses_stop_strings(&req);
                             }
@@ -2128,7 +2568,7 @@ impl Serving {
                                 reasoning_expected,
                                 super::host_stop::HostStopMode::Protocol,
                             )
-                        } else if let Some(config) = native_config.clone() {
+                        } else if let Some(config) = native_config {
                             super::host_stop::HostStopScanner::for_single(
                                 stops.clone(),
                                 reasoning_expected,
@@ -2143,7 +2583,7 @@ impl Serving {
                         };
                         serving
                             .run_mtp(
-                                &chunk.id,
+                                public_id,
                                 crate::serve::mtp::MtpMedia {
                                     images: &images,
                                     feature_slot,
@@ -2156,7 +2596,9 @@ impl Serving {
                                 pooled_pages,
                                 session_boundary,
                                 exact_end_ok,
+                                shared_head,
                                 host_stop_scan,
+                                mask,
                                 test,
                                 |ids: &[u32]| sink(ids, &[]),
                                 &mut prof,
@@ -2181,7 +2623,7 @@ impl Serving {
                             )
                     } else {
                         serving.run_contract(
-                            &chunk.id,
+                            public_id,
                             &ids,
                             budget,
                             eos,
@@ -2200,6 +2642,7 @@ impl Serving {
                             messages_cached.as_deref(),
                             session_boundary,
                             exact_end_ok,
+                            shared_head,
                             test,
                             &mut prof,
                         )
@@ -2242,7 +2685,7 @@ impl Serving {
                             if e.downcast_ref::<ClientGone>().is_some() {
                                 note_offline_completion(
                                     &mut serving.metrics,
-                                    &chunk.id,
+                                    public_id,
                                     offline_tokens,
                                 );
                                 return Ok(());
@@ -2257,7 +2700,7 @@ impl Serving {
                                 &[],
                                 budget.max(0) as u64,
                                 &e,
-                                &chunk.id,
+                                public_id,
                                 crate::serve_log::session_header(&headers),
                             );
                             if streaming && !gone {
@@ -2290,7 +2733,7 @@ impl Serving {
                     // the same eligible checkpoint, but no answer to publish.
                     let page_count =
                         page_count_for(serving.page_tokens, ids.len(), budget.max(1) as u32);
-                    serving.publish_request_prefix(
+                    serving.publish_request_prefix_with_salt(
                         prefix_ticket,
                         &resume,
                         &ids,
@@ -2306,6 +2749,13 @@ impl Serving {
                         hit_refused,
                         test,
                         cache_owner,
+                        cache_salt,
+                    );
+                    serving.note_trailing_anchor_committed(
+                        resume.snapshot_slot,
+                        &ids,
+                        checkpoint.probed_trailing_anchor,
+                        checkpoint.suppressed_trailing_anchor,
                     );
                     // The store took the prefix pages; the answer tail's pages
                     // are not read again, so return them before the tail.
@@ -2321,7 +2771,7 @@ impl Serving {
                         ..
                     }) = answer
                     else {
-                        note_offline_completion(&mut serving.metrics, &chunk.id, offline_tokens);
+                        note_offline_completion(&mut serving.metrics, public_id, offline_tokens);
                         return Ok(());
                     };
                     // Finalise the transform: MTP flushes a held stop prefix and
@@ -2345,7 +2795,7 @@ impl Serving {
                             if e.downcast_ref::<ClientGone>().is_some() {
                                 note_offline_completion(
                                     &mut serving.metrics,
-                                    &chunk.id,
+                                    public_id,
                                     offline_tokens,
                                 );
                                 return Ok(());
@@ -2355,7 +2805,7 @@ impl Serving {
                                 &out,
                                 budget.max(0) as u64,
                                 &e,
-                                &chunk.id,
+                                public_id,
                                 crate::serve_log::session_header(&headers),
                             );
                             if !gone {
@@ -2498,7 +2948,25 @@ impl Serving {
                         None
                     };
                     let mut responses_result = if let Some(plan) = responses_plan.as_ref() {
-                        match finish_responses_turn(
+                        let native_config =
+                            native_stream.as_ref().map(|s| s.parser.shared_config());
+                        let mut single_cursors = if streaming {
+                            native_stream
+                                .as_mut()
+                                .and_then(NativeStream::take_single_cursors)
+                        } else {
+                            None
+                        };
+                        let streamed =
+                            single_cursors
+                                .as_deref()
+                                .map(|cursors| super::chat::StreamedFinish {
+                                    publication: &cursors.publication,
+                                    native: native_stream.as_mut(),
+                                    reasoning_expected,
+                                    cached_stops: Some(cursors.stops.as_slice()),
+                                });
+                        let res = finish_responses_turn(
                             serving,
                             &tokenizer,
                             plan,
@@ -2511,9 +2979,15 @@ impl Serving {
                             stopped_by_id,
                             reasoning_expected,
                             tool,
-                            native_present,
+                            native_config,
+                            streamed,
                             responses_stream.as_mut(),
-                        ) {
+                            true,
+                        );
+                        if let Some(native) = native_stream.as_mut() {
+                            native.restore_single_cursors(single_cursors.take());
+                        }
+                        match res {
                             Ok(done) => Some(done),
                             Err(e) => {
                                 serving.capture_native_terminal(
@@ -2521,7 +2995,7 @@ impl Serving {
                                     &out,
                                     budget.max(0) as u64,
                                     &e,
-                                    &chunk.id,
+                                    public_id,
                                     crate::serve_log::session_header(&headers),
                                 );
                                 if streaming && !gone {
@@ -2537,45 +3011,100 @@ impl Serving {
                     };
                     let mut native_anomaly = None;
                     let mut deferred_prompt_token_ids = false;
+                    let mut deferred_logprobs_json: Option<Vec<u8>> = None;
+                    let mut raw_body: Option<String> = None;
+                    let mut messages_tail_bytes: Option<Vec<u8>> = None;
+                    let mut finish_override: Option<String> = None;
+                    let mut chat_tool_calls_override: Option<u32> = None;
+                    let mut chat_frame_markers_override: Option<u32> = None;
+                    let mut reasoning_override: Option<u64> = None;
+                    let mut chat_omit_unused_ember = false;
+                    let mut chat_stream_tail: Option<super::wire::TypedStreamTail> = None;
+                    let mut chat_timings: Option<RequestTimings> = None;
                     let mut resp = match responses_result.as_mut() {
                         Some(done) => {
                             native_anomaly = done.anomaly;
+                            raw_body = done.raw_body.take();
+                            finish_override = Some(done.finish.clone());
+                            chat_tool_calls_override = done.tool_calls_override;
+                            chat_frame_markers_override = done.frame_markers_override;
+                            reasoning_override = done.reasoning_tokens_override;
                             std::mem::take(&mut done.body)
                         }
                         None => {
                             if let Some(reply) = ollama_result.as_ref() {
-                                match reply.plan.route {
-                                    protocols::OllamaGenerationRoute::Generate => {
-                                        protocols::ollama_generate_response(
-                                            &reply.plan.model,
-                                            &reply.plan.created_at,
-                                            &reply.answer,
-                                            reply.done_reason,
-                                            &reply.timing,
-                                        )
-                                    }
-                                    protocols::OllamaGenerationRoute::Chat => {
-                                        protocols::ollama_chat_response(
-                                            &reply.plan.model,
-                                            &reply.plan.created_at,
-                                            &reply.answer,
-                                            reply.done_reason,
-                                            &reply.timing,
-                                        )
-                                    }
+                                finish_override = Some(reply.done_reason.to_string());
+                                chat_tool_calls_override = Some(0);
+                                chat_frame_markers_override = Some(0);
+                                reasoning_override = Some(0);
+                                if !streaming {
+                                    raw_body = Some(match reply.plan.route {
+                                        protocols::OllamaGenerationRoute::Generate => {
+                                            protocols::ollama_generate_response_json(
+                                                &reply.plan.model,
+                                                &reply.plan.created_at,
+                                                &reply.answer,
+                                                reply.done_reason,
+                                                &reply.timing,
+                                            )
+                                        }
+                                        protocols::OllamaGenerationRoute::Chat => {
+                                            protocols::ollama_chat_response_json(
+                                                &reply.plan.model,
+                                                &reply.plan.created_at,
+                                                &reply.answer,
+                                                reply.done_reason,
+                                                &reply.timing,
+                                            )
+                                        }
+                                    });
                                 }
+                                serde_json::Value::Null
                             } else if let Some(plan) = messages_plan.as_ref() {
-                                messages_reply(
-                                    plan,
-                                    &serving.model_id,
+                                let (answer, stop_reason, stop_sequence) = messages_answer(
                                     &tokenizer,
-                                    &ids,
+                                    &plan.stop_sequences,
                                     &out,
-                                    resume.prefix_len,
                                     stopped_by_id,
-                                )?
+                                )?;
+                                finish_override = Some(stop_reason.to_string());
+                                chat_tool_calls_override = Some(0);
+                                chat_frame_markers_override = Some(0);
+                                reasoning_override = Some(0);
+                                if streaming {
+                                    if let Some(state) = messages_stream.as_mut() {
+                                        let mut bytes = Vec::with_capacity(512);
+                                        state.write_finish_into(
+                                            stop_reason,
+                                            stop_sequence.as_deref(),
+                                            ids.len() as u64,
+                                            out.len() as u64,
+                                            resume.prefix_len as u64,
+                                            &mut bytes,
+                                        );
+                                        messages_tail_bytes = Some(bytes);
+                                    }
+                                } else {
+                                    let mut bytes = Vec::with_capacity(256 + answer.len());
+                                    protocols::write_messages_response_into(
+                                        &mut bytes,
+                                        &plan.id,
+                                        &serving.model_id,
+                                        &answer,
+                                        stop_reason,
+                                        stop_sequence.as_deref(),
+                                        ids.len() as u64,
+                                        out.len() as u64,
+                                        resume.prefix_len as u64,
+                                    );
+                                    raw_body = Some(
+                                        String::from_utf8(bytes)
+                                            .expect("direct Messages JSON wire is valid UTF-8"),
+                                    );
+                                }
+                                serde_json::Value::Null
                             } else if let Some(plan) = completion_plan.as_ref() {
-                                completion_reply_with_logprobs(
+                                let reply = super::completion::completion_reply_wire_with_logprobs(
                                     plan,
                                     &serving.model_id,
                                     &tokenizer,
@@ -2586,60 +3115,160 @@ impl Serving {
                                     generated,
                                     &logprob_entries,
                                     &forced_steps,
-                                )?
+                                    streaming,
+                                )?;
+                                deferred_logprobs_json = reply.deferred_logprobs_json;
+                                reply.body
                             } else {
-                                match chat_reply_wire(
-                                    serving,
-                                    &tokenizer,
-                                    &req,
-                                    &chunk.id,
-                                    &stamp,
-                                    &ids,
-                                    &out,
-                                    &resume,
-                                    stopped_by_id,
-                                    eos,
-                                    generated,
-                                    logprobs.as_ref(),
-                                    &logprob_entries,
-                                    elapsed,
-                                    &media,
-                                ) {
-                                    Ok(reply) => {
-                                        native_anomaly = reply.anomaly;
-                                        deferred_prompt_token_ids = reply.deferred_prompt_token_ids;
-                                        reply.body
+                                let native_config =
+                                    native_stream.as_ref().map(|s| s.parser.shared_config());
+                                let stream_tail = (streaming && role_sent && !tool).then_some(
+                                    super::chat::StreamTailMode {
+                                        include_usage,
+                                        tool_streamed: native_saw_tool.get(),
+                                    },
+                                );
+                                let mut single_cursors = if streaming {
+                                    native_stream
+                                        .as_mut()
+                                        .and_then(NativeStream::take_single_cursors)
+                                } else {
+                                    None
+                                };
+                                let streamed = single_cursors.as_deref().map(|cursors| {
+                                    super::chat::StreamedFinish {
+                                        publication: &cursors.publication,
+                                        native: native_stream.as_mut(),
+                                        reasoning_expected,
+                                        cached_stops: Some(cursors.stops.as_slice()),
                                     }
-                                    Err(e) => {
-                                        // The required/selected tool contract is
-                                        // enforced by the reply builder at finish
-                                        // time, after content deltas were already
-                                        // published. Answer it on this socket with
-                                        // the same one typed terminal frame a batch
-                                        // lane uses, and never a success tail. The
-                                        // checkpoint is already published.
-                                        serving.capture_native_terminal(
-                                            &req,
-                                            &out,
-                                            budget.max(0) as u64,
-                                            &e,
-                                            &chunk.id,
-                                            crate::serve_log::session_header(&headers),
-                                        );
-                                        return finish_single_request_chat_stream(
-                                            conn,
-                                            &mut serving.metrics,
-                                            &mut serving.context_dead,
-                                            Err(e),
-                                            streaming,
-                                            gone,
-                                            &chunk,
-                                            role_sent,
-                                            include_usage,
-                                            continuous_usage_stats,
-                                            native_saw_tool.get(),
-                                        )
-                                        .map(|_| ());
+                                });
+                                if let Some(tail_mode) = stream_tail {
+                                    let tail_res = super::wire::chat_reply_stream_tail_typed(
+                                        serving,
+                                        &tokenizer,
+                                        &req,
+                                        &chunk.id,
+                                        &stamp,
+                                        &ids,
+                                        &out,
+                                        &resume,
+                                        stopped_by_id,
+                                        eos,
+                                        generated,
+                                        logprobs.as_ref(),
+                                        &logprob_entries,
+                                        elapsed,
+                                        &media,
+                                        native_config,
+                                        reasoning_expected,
+                                        streamed,
+                                        tail_mode,
+                                    );
+                                    if let Some(native) = native_stream.as_mut() {
+                                        native.restore_single_cursors(single_cursors.take());
+                                    }
+                                    match tail_res {
+                                        Ok(tail) => {
+                                            native_anomaly = tail.anomaly;
+                                            chat_tool_calls_override = Some(tail.tool_calls_count);
+                                            chat_frame_markers_override = Some(tail.frame_markers);
+                                            reasoning_override = Some(tail.usage.reasoning_tokens);
+                                            chat_omit_unused_ember = !tail_mode.include_usage;
+                                            chat_stream_tail = Some(tail);
+                                            serde_json::Value::Null
+                                        }
+                                        Err(e) => {
+                                            serving.capture_native_terminal(
+                                                &req,
+                                                &out,
+                                                budget.max(0) as u64,
+                                                &e,
+                                                public_id,
+                                                crate::serve_log::session_header(&headers),
+                                            );
+                                            return finish_single_request_chat_stream(
+                                                conn,
+                                                &mut serving.metrics,
+                                                &mut serving.context_dead,
+                                                Err(e),
+                                                streaming,
+                                                gone,
+                                                &chunk,
+                                                role_sent,
+                                                include_usage,
+                                                continuous_usage_stats,
+                                                native_saw_tool.get(),
+                                            )
+                                            .map(|_| ());
+                                        }
+                                    }
+                                } else {
+                                    let reply_res = super::chat::chat_reply_wire_streamed(
+                                        serving,
+                                        &tokenizer,
+                                        &req,
+                                        &chunk.id,
+                                        &stamp,
+                                        &ids,
+                                        &out,
+                                        &resume,
+                                        stopped_by_id,
+                                        eos,
+                                        generated,
+                                        logprobs.as_ref(),
+                                        &logprob_entries,
+                                        elapsed,
+                                        &media,
+                                        native_config,
+                                        reasoning_expected,
+                                        streamed,
+                                        None,
+                                    );
+                                    if let Some(native) = native_stream.as_mut() {
+                                        native.restore_single_cursors(single_cursors.take());
+                                    }
+                                    match reply_res {
+                                        Ok(reply) => {
+                                            native_anomaly = reply.anomaly;
+                                            deferred_prompt_token_ids =
+                                                reply.deferred_prompt_token_ids;
+                                            deferred_logprobs_json = reply.deferred_logprobs_json;
+                                            chat_tool_calls_override = Some(reply.tool_calls_count);
+                                            chat_frame_markers_override = Some(reply.frame_markers);
+                                            reply.body
+                                        }
+                                        Err(e) => {
+                                            // The required/selected tool contract is
+                                            // enforced by the reply builder at finish
+                                            // time, after content deltas were already
+                                            // published. Answer it on this socket with
+                                            // the same one typed terminal frame a batch
+                                            // lane uses, and never a success tail. The
+                                            // checkpoint is already published.
+                                            serving.capture_native_terminal(
+                                                &req,
+                                                &out,
+                                                budget.max(0) as u64,
+                                                &e,
+                                                public_id,
+                                                crate::serve_log::session_header(&headers),
+                                            );
+                                            return finish_single_request_chat_stream(
+                                                conn,
+                                                &mut serving.metrics,
+                                                &mut serving.context_dead,
+                                                Err(e),
+                                                streaming,
+                                                gone,
+                                                &chunk,
+                                                role_sent,
+                                                include_usage,
+                                                continuous_usage_stats,
+                                                native_saw_tool.get(),
+                                            )
+                                            .map(|_| ());
+                                        }
                                     }
                                 }
                             }
@@ -2647,14 +3276,21 @@ impl Serving {
                     };
                     // The lifecycle ticket was settled from the prefill above;
                     // the reply tail only reports it.
-                    trace_completion(&chunk.id, &out);
+                    trace_completion(public_id, &out);
                     // The acceptance client reads this typed decision from the
                     // chat reply (buffered body or the streaming usage chunk).
                     // Ollama bodies keep their documented field set, so the
                     // extension is not added to them.
-                    if ollama_plan.is_none() && responses_plan.is_none() {
+                    if ollama_plan.is_none() && responses_plan.is_none() && !chat_omit_unused_ember
+                    {
                         if let Some(view) = prefix_view {
-                            attach_prefix_decision(&mut resp, view);
+                            if let Some(ref mut tail) = chat_stream_tail {
+                                if let Some(ref mut ember) = tail.ember {
+                                    ember.prefix = Some(view);
+                                }
+                            } else {
+                                attach_prefix_decision(&mut resp, view);
+                            }
                         }
                     }
                     record_answer(
@@ -2695,11 +3331,44 @@ impl Serving {
                     if !mtp_served && out.len() > 1 {
                         per_request.note_width(1);
                     }
+                    if include_timings
+                        && ollama_plan.is_none()
+                        && responses_plan.is_none()
+                        && messages_plan.is_none()
+                    {
+                        if let Some(ref tail) = chat_stream_tail {
+                            chat_timings = Some(RequestTimings::from_parts(
+                                &per_request,
+                                &timing,
+                                t_input,
+                                std::time::Instant::now(),
+                                ids.len() as u64,
+                                resume.prefix_len as u64,
+                                tail.usage.completion_tokens,
+                            ));
+                        } else if resp.is_object() {
+                            let completion_tokens = resp["usage"]["completion_tokens"]
+                                .as_u64()
+                                .unwrap_or(out.len() as u64);
+                            let timings = RequestTimings::from_parts(
+                                &per_request,
+                                &timing,
+                                t_input,
+                                std::time::Instant::now(),
+                                ids.len() as u64,
+                                resume.prefix_len as u64,
+                                completion_tokens,
+                            );
+                            attach_request_timings(&mut resp, &timings);
+                        }
+                    }
                     // A passthrough tool-call mistake is a normal 200 whose
                     // request-log class and replay bundle name the case.
                     let anomaly_class = native_anomaly.map(native_anomaly_class);
-                    let tool_calls = crate::serve_log::reply_tool_calls(&resp);
-                    let frame_markers = reply_frame_markers(&resp);
+                    let tool_calls = chat_tool_calls_override
+                        .unwrap_or_else(|| crate::serve_log::reply_tool_calls(&resp));
+                    let frame_markers =
+                        chat_frame_markers_override.unwrap_or_else(|| reply_frame_markers(&resp));
                     let mut failure_bundle = None;
                     let mut frame_outcome = None;
                     if let Some(class) = anomaly_class {
@@ -2710,7 +3379,7 @@ impl Serving {
                             &serving.model_id,
                             budget.max(0) as u64,
                             class,
-                            &chunk.id,
+                            public_id,
                             crate::serve_log::session_header(&headers),
                             outcome,
                         );
@@ -2718,19 +3387,41 @@ impl Serving {
                     }
                     let record = request_record(
                         serving.rank,
-                        &chunk.id,
+                        public_id,
                         ids.len(),
                         resume.prefix_len,
                         out.len(),
                         &timing,
                         t_input,
                         &per_request,
-                        reply_finish(&resp),
+                        finish_override
+                            .as_deref()
+                            .or_else(|| chat_stream_tail.as_ref().map(|t| t.finish_reason.as_ref()))
+                            .unwrap_or_else(|| reply_finish(&resp)),
                         {
+                            let (prefix_source, prefix_miss_reason) =
+                                super::publication::resolve_prefix_attribution(
+                                    ids.len(),
+                                    resume.prefix_len,
+                                    admitted_origin.is_some(),
+                                    false,
+                                    false,
+                                    prefix_view,
+                                    None,
+                                );
+                            let exec_mode = serving
+                                .rank_world_ref()
+                                .and_then(|w| w.dual_mode())
+                                .map(|dm| match dm.active_mode() {
+                                    crate::dual_mode::ExecutionMode::Narrow => "narrow",
+                                    crate::dual_mode::ExecutionMode::Wide => "wide",
+                                });
                             crate::serve_log::RequestExtras {
                                 model: &serving.model_id,
                                 session: crate::serve_log::session_header(&headers),
-                                reasoning: crate::serve_log::reply_reasoning_tokens(&resp),
+                                reasoning: reasoning_override.unwrap_or_else(|| {
+                                    crate::serve_log::reply_reasoning_tokens(&resp)
+                                }),
                                 lanes_at_admission: 1,
                                 lanes_at_finish: active_lanes(&serving.metrics),
                                 tool_calls,
@@ -2741,17 +3432,28 @@ impl Serving {
                                 failure_bundle: failure_bundle.as_deref(),
                                 frame_outcome,
                                 frame_markers,
-                                shape: crate::serve_log::RequestShape::from_body(
-                                    crate::serve_log::api_name(&path),
-                                    &req,
-                                    None,
-                                ),
+                                shape: {
+                                    let mut shape = crate::serve_log::RequestShape::from_body(
+                                        crate::serve_log::api_name(&path),
+                                        &req,
+                                        None,
+                                    );
+                                    if let Some(count) = elided_tools_declared {
+                                        shape.tools_declared = count;
+                                    }
+                                    shape
+                                },
                                 // A direct boot can restore an exact-end
                                 // checkpoint: count the hit from this path's
                                 // own admission, like the batch record does.
                                 reply_continue_hit: serving.continue_allowed()
                                     && exact_end_ok
                                     && resume.prefix_len > 0,
+                                exec_mode,
+                                prefix_source,
+                                prefix_miss_reason,
+                                peer_best_tokens: None,
+                                peer_best_rank: None,
                             }
                         },
                         serving
@@ -2773,45 +3475,42 @@ impl Serving {
                     // After the summary, so the borrow of `serving.model_id`
                     // the record holds is gone; the id is the same one.
                     serving.record_cache_event(
-                        &chunk.id,
+                        public_id,
                         crate::serve_log::session_header(&headers).map(str::to_owned),
                         cache_admission,
                         cache_owner,
                     );
                     if !streaming {
-                        let wire = serialize_chat_reply_body(
-                            &resp,
-                            deferred_prompt_token_ids.then_some(ids.as_slice()),
-                        );
-                        conn.reply("200 OK", &wire);
+                        if let Some(wire) = raw_body {
+                            conn.reply("200 OK", &wire);
+                        } else {
+                            let wire = super::wire::serialize_chat_reply_body_with_logprobs(
+                                &resp,
+                                deferred_prompt_token_ids.then_some(ids.as_slice()),
+                                deferred_logprobs_json.as_deref(),
+                            );
+                            conn.reply("200 OK", &wire);
+                        }
                     } else if !gone {
-                        if let Some(frames) = responses_result.and_then(|done| done.tail) {
+                        if let Some(bytes) = responses_result
+                            .as_mut()
+                            .and_then(|done| done.tail_bytes.take())
+                        {
+                            let _ = write_sse_bytes(conn, &bytes);
+                        } else if let Some(frames) = responses_result.and_then(|done| done.tail) {
                             for frame in frames {
                                 if write_sse_frame(conn, &frame).is_err() {
                                     break;
                                 }
                             }
-                        } else if let Some(state) = messages_stream.as_mut() {
-                            let plan = messages_plan.as_ref().expect("stream implies plan");
-                            let (_, stop_reason, stop_sequence) =
-                                messages_answer(&tokenizer, &plan.request, &out, stopped_by_id)?;
-                            let usage = protocols::messages_usage(
-                                ids.len() as u64,
-                                out.len() as u64,
-                                resume.prefix_len as u64,
-                            );
-                            for frame in state.finish(stop_reason, stop_sequence.as_deref(), &usage)
-                            {
-                                if write_sse_frame(conn, &frame).is_err() {
-                                    break;
-                                }
-                            }
+                        } else if let Some(bytes) = messages_tail_bytes {
+                            let _ = write_sse_bytes(conn, &bytes);
                         } else if let Some(plan) = completion_plan.as_ref() {
                             let finish = resp["choices"][0]["finish_reason"]
                                 .as_str()
                                 .unwrap_or("length");
                             let usage = resp["usage"].clone();
-                            write_completions_tail(
+                            write_completions_tail_with_timings(
                                 conn,
                                 &chunk,
                                 &[0],
@@ -2819,9 +3518,22 @@ impl Serving {
                                 &usage,
                                 plan.request.include_usage,
                                 plan.request.continuous_usage_stats,
+                                resp.get("timings"),
                             );
                         } else if let Some(reply) = ollama_result.as_ref() {
                             write_ollama_done(conn, reply);
+                        } else if let Some(ref tail) = chat_stream_tail {
+                            super::wire::write_typed_sse_tail_and_done(
+                                conn,
+                                tail,
+                                &media,
+                                &chunk,
+                                role_sent,
+                                include_usage,
+                                continuous_usage_stats,
+                                native_saw_tool.get(),
+                                chat_timings.as_ref(),
+                            );
                         } else {
                             finish_single_request_chat_stream(
                                 conn,
@@ -2850,7 +3562,7 @@ impl Serving {
                 let streaming = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
                 let mut gone = false;
                 if streaming && begin_stream(conn, ollama_mode).is_err() {
-                    note_offline_completion(&mut serving.metrics, "", 0);
+                    note_offline_completion(&mut serving.metrics, public_id, 0);
                     return Ok(());
                 }
                 let mut responses_stream = responses_plan
@@ -2861,7 +3573,7 @@ impl Serving {
                     if streaming && !gone {
                         for frame in state.start() {
                             if write_sse_frame(conn, &frame).is_err() {
-                                note_offline_completion(&mut serving.metrics, "", 0);
+                                note_offline_completion(&mut serving.metrics, public_id, 0);
                                 return Ok(());
                             }
                         }
@@ -2879,7 +3591,7 @@ impl Serving {
                     if streaming && !gone {
                         for frame in state.start() {
                             if write_sse_frame(conn, &frame).is_err() {
-                                note_offline_completion(&mut serving.metrics, "", 0);
+                                note_offline_completion(&mut serving.metrics, public_id, 0);
                                 return Ok(());
                             }
                         }
@@ -2889,16 +3601,6 @@ impl Serving {
                 let stopped_by_id: bool;
                 let generated: usize;
                 let template_logprobs: Vec<TokenLogprob>;
-                let chunk = if let Some(plan) = completion_plan.as_ref() {
-                    ChunkMeta {
-                        id: plan.id.clone(),
-                        model: serving.model_id.clone(),
-                        created: plan.created,
-                    }
-                } else {
-                    ChunkMeta::stamped(&serving.model_id, &stamp)
-                };
-                conn.bind_direct(&chunk.id);
                 let mut role_sent = false;
                 let mut offline_tokens = 0usize;
                 let responses_streamed = responses_stream.is_some();
@@ -3261,7 +3963,7 @@ impl Serving {
                             if e.downcast_ref::<ClientGone>().is_some() {
                                 note_offline_completion(
                                     &mut serving.metrics,
-                                    &chunk.id,
+                                    public_id,
                                     offline_tokens,
                                 );
                                 return Ok(());
@@ -3307,7 +4009,7 @@ impl Serving {
                             if e.downcast_ref::<ClientGone>().is_some() {
                                 note_offline_completion(
                                     &mut serving.metrics,
-                                    &chunk.id,
+                                    public_id,
                                     offline_tokens,
                                 );
                                 return Ok(());
@@ -3317,7 +4019,7 @@ impl Serving {
                                 &o,
                                 budget.max(0) as u64,
                                 &e,
-                                &chunk.id,
+                                public_id,
                                 crate::serve_log::session_header(&headers),
                             );
                             if !gone {
@@ -3473,11 +4175,21 @@ impl Serving {
                         stopped_by_id,
                         reasoning_expected,
                         tool,
-                        false,
+                        None,
+                        None,
                         responses_stream.as_mut(),
+                        true,
                     ) {
                         Ok(done) => Some(done),
                         Err(e) => {
+                            serving.capture_native_terminal(
+                                &req,
+                                &out,
+                                budget.max(0) as u64,
+                                &e,
+                                public_id,
+                                crate::serve_log::session_header(&headers),
+                            );
                             if streaming && !gone {
                                 if ollama_streamed {
                                     write_ollama_failure(conn, &e, serving.context_dead);
@@ -3501,40 +4213,97 @@ impl Serving {
                 };
                 let mut native_anomaly = None;
                 let mut deferred_prompt_token_ids = false;
-                let resp = match responses_result.as_mut() {
-                    Some(done) => std::mem::take(&mut done.body),
+                let mut deferred_logprobs_json: Option<Vec<u8>> = None;
+                let mut raw_body: Option<String> = None;
+                let mut messages_tail_bytes: Option<Vec<u8>> = None;
+                let mut finish_override: Option<String> = None;
+                let mut tool_calls_override: Option<u32> = None;
+                let mut frame_markers_override: Option<u32> = None;
+                let mut reasoning_override: Option<u64> = None;
+                let mut chat_stream_tail: Option<super::wire::TypedStreamTail> = None;
+                let mut chat_timings: Option<RequestTimings> = None;
+                let mut resp = match responses_result.as_mut() {
+                    Some(done) => {
+                        raw_body = done.raw_body.take();
+                        finish_override = Some(done.finish.clone());
+                        tool_calls_override = done.tool_calls_override;
+                        frame_markers_override = done.frame_markers_override;
+                        reasoning_override = done.reasoning_tokens_override;
+                        std::mem::take(&mut done.body)
+                    }
                     None => {
                         if let Some(reply) = ollama_result.as_ref() {
-                            match reply.plan.route {
-                                protocols::OllamaGenerationRoute::Generate => {
-                                    protocols::ollama_generate_response(
-                                        &reply.plan.model,
-                                        &reply.plan.created_at,
-                                        &reply.answer,
-                                        reply.done_reason,
-                                        &reply.timing,
-                                    )
-                                }
-                                protocols::OllamaGenerationRoute::Chat => {
-                                    protocols::ollama_chat_response(
-                                        &reply.plan.model,
-                                        &reply.plan.created_at,
-                                        &reply.answer,
-                                        reply.done_reason,
-                                        &reply.timing,
-                                    )
-                                }
+                            finish_override = Some(reply.done_reason.to_string());
+                            tool_calls_override = Some(0);
+                            frame_markers_override = Some(0);
+                            reasoning_override = Some(0);
+                            if !streaming {
+                                raw_body = Some(match reply.plan.route {
+                                    protocols::OllamaGenerationRoute::Generate => {
+                                        protocols::ollama_generate_response_json(
+                                            &reply.plan.model,
+                                            &reply.plan.created_at,
+                                            &reply.answer,
+                                            reply.done_reason,
+                                            &reply.timing,
+                                        )
+                                    }
+                                    protocols::OllamaGenerationRoute::Chat => {
+                                        protocols::ollama_chat_response_json(
+                                            &reply.plan.model,
+                                            &reply.plan.created_at,
+                                            &reply.answer,
+                                            reply.done_reason,
+                                            &reply.timing,
+                                        )
+                                    }
+                                });
                             }
+                            serde_json::Value::Null
                         } else if let Some(plan) = messages_plan.as_ref() {
-                            messages_reply(
-                                plan,
-                                &serving.model_id,
+                            let (answer, stop_reason, stop_sequence) = messages_answer(
                                 &tokenizer,
-                                &ids,
+                                &plan.stop_sequences,
                                 &out,
-                                if resumed { cached } else { 0 },
                                 stopped_by_id,
-                            )?
+                            )?;
+                            let cached_tokens = if resumed { cached as u64 } else { 0 };
+                            finish_override = Some(stop_reason.to_string());
+                            tool_calls_override = Some(0);
+                            frame_markers_override = Some(0);
+                            reasoning_override = Some(0);
+                            if streaming {
+                                if let Some(state) = messages_stream.as_mut() {
+                                    let mut bytes = Vec::with_capacity(512);
+                                    state.write_finish_into(
+                                        stop_reason,
+                                        stop_sequence.as_deref(),
+                                        ids.len() as u64,
+                                        out.len() as u64,
+                                        cached_tokens,
+                                        &mut bytes,
+                                    );
+                                    messages_tail_bytes = Some(bytes);
+                                }
+                            } else {
+                                let mut bytes = Vec::with_capacity(256 + answer.len());
+                                protocols::write_messages_response_into(
+                                    &mut bytes,
+                                    &plan.id,
+                                    &serving.model_id,
+                                    &answer,
+                                    stop_reason,
+                                    stop_sequence.as_deref(),
+                                    ids.len() as u64,
+                                    out.len() as u64,
+                                    cached_tokens,
+                                );
+                                raw_body = Some(
+                                    String::from_utf8(bytes)
+                                        .expect("direct Messages JSON wire is valid UTF-8"),
+                                );
+                            }
+                            serde_json::Value::Null
                         } else if let Some(plan) = completion_plan.as_ref() {
                             completion_reply(
                                 plan,
@@ -3546,6 +4315,64 @@ impl Serving {
                                 stopped_by_id,
                                 generated,
                             )?
+                        } else if streaming && role_sent && !tool {
+                            match super::wire::chat_reply_stream_tail_typed(
+                                serving,
+                                &tokenizer,
+                                &req,
+                                &chunk.id,
+                                &stamp,
+                                &ids,
+                                &out,
+                                &resume,
+                                stopped_by_id,
+                                eos,
+                                generated,
+                                logprobs.as_ref(),
+                                &template_logprobs,
+                                t.elapsed().as_secs_f64(),
+                                &media,
+                                None,
+                                reasoning_expected,
+                                None,
+                                super::chat::StreamTailMode {
+                                    include_usage,
+                                    tool_streamed: false,
+                                },
+                            ) {
+                                Ok(tail) => {
+                                    native_anomaly = tail.anomaly;
+                                    tool_calls_override = Some(tail.tool_calls_count);
+                                    frame_markers_override = Some(tail.frame_markers);
+                                    reasoning_override = Some(tail.usage.reasoning_tokens);
+                                    chat_stream_tail = Some(tail);
+                                    serde_json::Value::Null
+                                }
+                                Err(e) => {
+                                    serving.capture_native_terminal(
+                                        &req,
+                                        &out,
+                                        budget.max(0) as u64,
+                                        &e,
+                                        public_id,
+                                        crate::serve_log::session_header(&headers),
+                                    );
+                                    return finish_single_request_chat_stream(
+                                        conn,
+                                        &mut serving.metrics,
+                                        &mut serving.context_dead,
+                                        Err(e),
+                                        streaming,
+                                        gone,
+                                        &chunk,
+                                        role_sent,
+                                        include_usage,
+                                        continuous_usage_stats,
+                                        false,
+                                    )
+                                    .map(|_| ());
+                                }
+                            }
                         } else {
                             match chat_reply_wire(
                                 serving,
@@ -3563,13 +4390,24 @@ impl Serving {
                                 &template_logprobs,
                                 t.elapsed().as_secs_f64(),
                                 &media,
+                                None,
+                                reasoning_expected,
                             ) {
                                 Ok(reply) => {
                                     native_anomaly = reply.anomaly;
                                     deferred_prompt_token_ids = reply.deferred_prompt_token_ids;
+                                    deferred_logprobs_json = reply.deferred_logprobs_json;
                                     reply.body
                                 }
                                 Err(e) => {
+                                    serving.capture_native_terminal(
+                                        &req,
+                                        &out,
+                                        budget.max(0) as u64,
+                                        &e,
+                                        public_id,
+                                        crate::serve_log::session_header(&headers),
+                                    );
                                     return finish_single_request_chat_stream(
                                         conn,
                                         &mut serving.metrics,
@@ -3615,11 +4453,44 @@ impl Serving {
                 if out.len() > 1 {
                     per_request.note_width(1);
                 }
+                if include_timings
+                    && ollama_plan.is_none()
+                    && responses_plan.is_none()
+                    && messages_plan.is_none()
+                {
+                    if let Some(ref tail) = chat_stream_tail {
+                        chat_timings = Some(RequestTimings::from_parts(
+                            &per_request,
+                            &timing,
+                            t_input,
+                            std::time::Instant::now(),
+                            ids.len() as u64,
+                            if resumed { cached as u64 } else { 0 },
+                            tail.usage.completion_tokens,
+                        ));
+                    } else if resp.is_object() {
+                        let completion_tokens = resp["usage"]["completion_tokens"]
+                            .as_u64()
+                            .unwrap_or(out.len() as u64);
+                        let timings = RequestTimings::from_parts(
+                            &per_request,
+                            &timing,
+                            t_input,
+                            std::time::Instant::now(),
+                            ids.len() as u64,
+                            if resumed { cached as u64 } else { 0 },
+                            completion_tokens,
+                        );
+                        attach_request_timings(&mut resp, &timings);
+                    }
+                }
                 // A passthrough tool-call mistake is a normal 200 whose
                 // request-log class and replay bundle name the case.
                 let anomaly_class = native_anomaly.map(native_anomaly_class);
-                let tool_calls = crate::serve_log::reply_tool_calls(&resp);
-                let frame_markers = reply_frame_markers(&resp);
+                let tool_calls = tool_calls_override
+                    .unwrap_or_else(|| crate::serve_log::reply_tool_calls(&resp));
+                let frame_markers =
+                    frame_markers_override.unwrap_or_else(|| reply_frame_markers(&resp));
                 let mut failure_bundle = None;
                 let mut frame_outcome = None;
                 if let Some(class) = anomaly_class {
@@ -3630,7 +4501,7 @@ impl Serving {
                         &serving.model_id,
                         budget.max(0) as u64,
                         class,
-                        &chunk.id,
+                        public_id,
                         crate::serve_log::session_header(&headers),
                         outcome,
                     );
@@ -3638,19 +4509,23 @@ impl Serving {
                 }
                 let record = request_record(
                     serving.rank,
-                    &chunk.id,
+                    public_id,
                     ids.len(),
                     if resumed { cached } else { 0 },
                     out.len(),
                     &timing,
                     t_input,
                     &per_request,
-                    reply_finish(&resp),
+                    finish_override
+                        .as_deref()
+                        .or_else(|| chat_stream_tail.as_ref().map(|t| t.finish_reason.as_ref()))
+                        .unwrap_or_else(|| reply_finish(&resp)),
                     {
                         crate::serve_log::RequestExtras {
                             model: &serving.model_id,
                             session: crate::serve_log::session_header(&headers),
-                            reasoning: crate::serve_log::reply_reasoning_tokens(&resp),
+                            reasoning: reasoning_override
+                                .unwrap_or_else(|| crate::serve_log::reply_reasoning_tokens(&resp)),
                             lanes_at_admission: 1,
                             lanes_at_finish: active_lanes(&serving.metrics),
                             tool_calls,
@@ -3661,14 +4536,25 @@ impl Serving {
                             failure_bundle: failure_bundle.as_deref(),
                             frame_outcome,
                             frame_markers,
-                            shape: crate::serve_log::RequestShape::from_body(
-                                crate::serve_log::api_name(&path),
-                                &req,
-                                None,
-                            ),
+                            shape: {
+                                let mut shape = crate::serve_log::RequestShape::from_body(
+                                    crate::serve_log::api_name(&path),
+                                    &req,
+                                    None,
+                                );
+                                if let Some(count) = elided_tools_declared {
+                                    shape.tools_declared = count;
+                                }
+                                shape
+                            },
                             // The template path runs no contract admission, so
                             // it cannot restore an exact-end checkpoint.
                             reply_continue_hit: false,
+                            exec_mode: None,
+                            prefix_source: "none",
+                            prefix_miss_reason: None,
+                            peer_best_tokens: None,
+                            peer_best_rank: None,
                         }
                     },
                     serving
@@ -3683,33 +4569,25 @@ impl Serving {
                 finish_request(&mut serving.metrics, &record);
                 if streaming {
                     if !gone {
-                        if let Some(frames) = responses_result.and_then(|done| done.tail) {
+                        if let Some(bytes) = responses_result
+                            .as_mut()
+                            .and_then(|done| done.tail_bytes.take())
+                        {
+                            let _ = write_sse_bytes(conn, &bytes);
+                        } else if let Some(frames) = responses_result.and_then(|done| done.tail) {
                             for frame in frames {
                                 if write_sse_frame(conn, &frame).is_err() {
                                     break;
                                 }
                             }
-                        } else if let Some(state) = messages_stream.as_mut() {
-                            let plan = messages_plan.as_ref().expect("stream implies plan");
-                            let (_, stop_reason, stop_sequence) =
-                                messages_answer(&tokenizer, &plan.request, &out, stopped_by_id)?;
-                            let usage = protocols::messages_usage(
-                                ids.len() as u64,
-                                out.len() as u64,
-                                if resumed { cached } else { 0 } as u64,
-                            );
-                            for frame in state.finish(stop_reason, stop_sequence.as_deref(), &usage)
-                            {
-                                if write_sse_frame(conn, &frame).is_err() {
-                                    break;
-                                }
-                            }
+                        } else if let Some(bytes) = messages_tail_bytes {
+                            let _ = write_sse_bytes(conn, &bytes);
                         } else if let Some(plan) = completion_plan.as_ref() {
                             let finish = resp["choices"][0]["finish_reason"]
                                 .as_str()
                                 .unwrap_or("length");
                             let usage = resp["usage"].clone();
-                            write_completions_tail(
+                            write_completions_tail_with_timings(
                                 conn,
                                 &chunk,
                                 &[0],
@@ -3717,9 +4595,22 @@ impl Serving {
                                 &usage,
                                 plan.request.include_usage,
                                 plan.request.continuous_usage_stats,
+                                resp.get("timings"),
                             );
                         } else if let Some(reply) = ollama_result.as_ref() {
                             write_ollama_done(conn, reply);
+                        } else if let Some(ref tail) = chat_stream_tail {
+                            super::wire::write_typed_sse_tail_and_done(
+                                conn,
+                                tail,
+                                &media,
+                                &chunk,
+                                role_sent,
+                                include_usage,
+                                continuous_usage_stats,
+                                false,
+                                chat_timings.as_ref(),
+                            );
                         } else {
                             write_sse_tail(
                                 conn,
@@ -3731,7 +4622,7 @@ impl Serving {
                                 false,
                             );
                             // Every chat stream ends with the sentinel, in
-                            // every mode: a client that reads only
+                            // every mode (docs/321): a client that reads only
                             // `[DONE]` as the success terminator must not see a
                             // template-replay boot truncate its turn.
                             reply_done(conn);
@@ -3755,11 +4646,16 @@ impl Serving {
                     out.len(),
                     t.elapsed().as_secs_f32()
                 );
-                let wire = serialize_chat_reply_body(
-                    &resp,
-                    deferred_prompt_token_ids.then_some(ids.as_slice()),
-                );
-                conn.reply("200 OK", &wire);
+                if let Some(wire) = raw_body {
+                    conn.reply("200 OK", &wire);
+                } else {
+                    let wire = super::wire::serialize_chat_reply_body_with_logprobs(
+                        &resp,
+                        deferred_prompt_token_ids.then_some(ids.as_slice()),
+                        deferred_logprobs_json.as_deref(),
+                    );
+                    conn.reply("200 OK", &wire);
+                }
             }
             _ => {
                 reply_error(

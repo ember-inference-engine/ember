@@ -5,7 +5,7 @@ use super::*;
 /// row: init (consumed 0), restore (the admitted prefix), snapshot (the
 /// staged boundary), and a status-3 row is final because an MTP ladder has
 /// no retry seam. Before this fix only the last suffix prefill read a row,
-/// so a refused restore was silently accepted.
+/// so a refused restore was silently accepted (#567 review BLOCKER).
 #[test]
 fn mtp_state_transfer_rows_are_refused_at_every_rung() {
     use crate::contract_stage::kind;
@@ -119,16 +119,24 @@ fn mtp_state_transfer_rows_are_refused_at_every_rung() {
         ),
         "a snapshot at another endpoint is refused"
     );
-    assert_eq!(
-        serving.mtp_state_transfer_row(&resume, &snapshot, kind::SNAPSHOT, &refused, 0),
-        None,
-        "status 3 keeps the dense retry policy (the row may carry a previous launch)"
+    assert!(
+        matches!(
+            serving.mtp_state_transfer_row(&resume, &snapshot, kind::SNAPSHOT, &refused, 0),
+            Some((
+                kind::SNAPSHOT,
+                StateTransferRefusal::Device {
+                    status: 3,
+                    error: 0
+                }
+            ))
+        ),
+        "a package-refused snapshot on an MTP ladder has no retry seam and must be refused"
     );
 
     // The publisher frame's prompt-end snapshot follows the sampling
     // prefill, so its row reports `generated = 1` (the admission token).
     // The expected count is the rung's, not a constant: refusing it ended
-    // every cache-off `--mtp` request.
+    // every cache-off `--mtp` request (#599).
     let prompt_end = mtp_report("snapshot1", 4, Some(96));
     assert!(
         matches!(
@@ -156,6 +164,21 @@ fn mtp_state_transfer_rows_are_refused_at_every_rung() {
     );
 }
 
+/// A cache-off `--mtp` one-lane request installs its lane and publishes its
+/// admission token.
+///
+/// A fresh request that cannot store stages no snapshot: nothing could
+/// restore the row, so the publisher ladder's prompt-end checkpoint is
+/// dropped (`contract_stage::mtp_prefill_ladder`). The lane runs its
+/// admission and its sampling prefill, installs the sidecar and publishes
+/// the first token. The per-rung validation still takes a rung's expected
+/// generated count from the ladder (`state.reports[..k]`), as the dense
+/// loop and `helios/src/scheduler.rs:2381-2397` do; this shape has no
+/// snapshot rung left to validate.
+///
+/// Failing before: the prompt-end snapshot ran after the sampling prefill
+/// and its row was validated against a constant 0, which ended the lane
+/// (`StateTransferRefused`, no token published). It now never stages.
 #[test]
 fn a_cache_off_mtp_lane_reaches_decode_and_publishes_its_admission_token() {
     use crate::contract_stage::kind;
@@ -249,7 +272,7 @@ fn a_cache_off_mtp_lane_reaches_decode_and_publishes_its_admission_token() {
     );
     let (conn, _client) = pair();
     let mut lane = test_live(conn);
-    lane.ids = ids.clone();
+    lane.ids = ids.clone().into();
     lane.resume = resume;
     lane.mtp_prefill = Some(Box::new(state));
     // One rung per production prefill step: the admission and the sampling
@@ -289,7 +312,7 @@ fn a_cache_off_mtp_lane_reaches_decode_and_publishes_its_admission_token() {
 /// cleared, or another live request may own. The script is the row source
 /// the device read stands in for; it holds lane 0's package-refused restore
 /// and this lane's own usable row. The decision must take this lane's row
-/// and refuse the opposite shape.
+/// and refuse the opposite shape (#567 review BLOCKER at `2be69af0`).
 #[test]
 fn an_mtp_state_transfer_row_is_read_at_the_lanes_own_slot() {
     use crate::contract_stage::kind;
@@ -356,6 +379,13 @@ fn an_mtp_state_transfer_row_is_read_at_the_lanes_own_slot() {
     );
 }
 
+/// #1014 off arm (`world aborted: rank 0: wave 81 failed: the init1 MTP
+/// completion row could not be read: record refused: generation 0 is not
+/// positive`): the first copy of a cold ladder's `init1` row still held
+/// zeroed bytes. The read returned that copy's decode error before the
+/// state-transfer settle loop saw it, so the row was never copied again and
+/// the wave failed. The undecodable copy is copied again and the fresh row
+/// is accepted; a row that never decodes fails with the same message.
 #[test]
 fn a_cold_mtp_init_row_whose_first_copy_does_not_decode_is_copied_again() {
     use crate::contract_stage::kind;
@@ -524,6 +554,92 @@ fn a_refused_mtp_restore_row_ends_a_pooled_lane_and_counts() {
     );
 }
 
+/// Regression for `c143955` / `c143994`: a pooled Wide `restore1` refusal
+/// must emit a structured 1-line `[  warn  ]` diagnostic capturing the P2P
+/// source (`source=peer_p2p peer_cid=Some(...)`) BEFORE `invalidate_prefix_entry`
+/// drops the entry and clears `wide_p2p_hydrated_sources`.
+#[test]
+fn pooled_wide_restore_refusal_logs_p2p_source_before_invalidation() {
+    use ember_core::completion::RecordHeader;
+
+    let page = 16usize;
+    let mut serving = join_restore_serving(page);
+    declare_restore_graph(&mut serving);
+    serving.rank = 2;
+    serving.mtp = true;
+    serving.kv_pool = Some(PagePool::new(16));
+    serving.backed = Some(BackedPages {
+        pages: 16,
+        page_bytes: 1024,
+    });
+    let tokens: Vec<u32> = (0..64).collect();
+    let _lease = store_pooled_entry(&mut serving, tokens, 1, 64, 8, StateArm::Dense);
+    let entry_seq = serving.cached.front().expect("cached prefix entry").seq;
+    serving.wide_p2p_hydrated_sources.insert(entry_seq, 777);
+    serving.scripted = Some(ScriptedRun {
+        tokens: Vec::new(),
+        stopped: false,
+        seen_images: 0,
+        seen_audio_tokens: 0,
+        prefill_graphs: Vec::new(),
+        stage_prefill: false,
+        cache_boundary: 0,
+        prefill_rows: vec![(
+            0,
+            1,
+            RecordHeader {
+                generation: 9,
+                sequence: 1,
+                consumed: 64,
+                generated: 0,
+                sampled: -1,
+                status: 3,
+                error: 72,
+                reserved: 0,
+            },
+        )],
+        prefill_publications: Vec::new(),
+        prefill_errors: Vec::new(),
+        prefill_row_reads: Default::default(),
+    });
+
+    let mut state = mtp_staged_ladder(96, 64, 1, 9, 64, 96);
+    state.reports.insert(0, mtp_report("restore1", 1, None));
+    state.last_prefill += 1;
+    state.resume.prefix_slot = 1;
+    let (conn, _client) = pair();
+    let mut lane = test_live(conn);
+    lane.chunk.id = "chatcmpl-p2p-refusal".to_string();
+    lane.slot = 1;
+    lane.state_slot = 9;
+    lane.pages = vec![10, 11, 12, 13, 14];
+    lane.per_request.peer_hydrated = true;
+    lane.resume = state.resume;
+    lane.mtp_prefill = Some(Box::new(state));
+
+    serving
+        .mtp_prefill_step(&mut lane)
+        .expect("refused pooled restore ends lane cleanly");
+    assert!(
+        serving.wide_p2p_hydrated_sources.is_empty(),
+        "invalidation clears wide_p2p_hydrated_sources after logging"
+    );
+    let line = serving
+        .prefix_refusal_log
+        .last()
+        .expect("pooled Wide restore refusal must emit a structured warn line");
+    assert!(
+        line.contains("Wide restore1 refused rank=2 id=chatcmpl-p2p-refusal")
+            && line.contains("slot=1 state_slot=9 prefix_slot=1 gen=9 consumed=64")
+            && line.contains("tail_block=4 tail_rem=0 pages_len=5 tail_page=Some(14)")
+            && line.contains("source=peer_p2p peer_cid=Some(777)")
+            && line.contains("action=end")
+            && line.contains("ember_prefix_refused_restores_total=1")
+            && line.contains("status 3, error 72"),
+        "unexpected Wide restore diagnostic: {line}"
+    );
+}
+
 /// A refused restore on a boot that owns its whole page window re-stages
 /// the fresh publisher ladder: `init` plus the store-boundary snapshot, and
 /// the caller reports the replacement resume.
@@ -577,6 +693,7 @@ fn a_refused_mtp_restore_replans_single_path_as_a_full_prefill() {
             false,
             80,
             false,
+            false,
         )
         .expect("a static-slice restore re-plans");
     assert_eq!(
@@ -597,8 +714,190 @@ fn a_refused_mtp_restore_replans_single_path_as_a_full_prefill() {
         "no restore rung survives the re-plan"
     );
     assert_eq!(serving.metrics.prefix_refused_restores, 1);
+    let log = serving
+        .prefix_refusal_log
+        .last()
+        .expect("single-path MTP restore refusal logs a structured warn line");
+    assert!(
+        log.contains("Wide restore1 refused")
+            && log.contains("action=replan")
+            && log.contains("source=local")
+            && log.contains("ember_prefix_refused_restores_total=1"),
+        "unexpected single-path MTP restore diagnostic: {log}"
+    );
 }
 
+#[test]
+fn run_mtp_budget_one_cold_shared_head_checkpoints_session_boundary() {
+    use crate::contract_stage::kind;
+
+    let mut serving = replay_dsv41_serving(&[42], false);
+    serving.page_tokens = 128;
+    serving.contracts.model.cache.page_tokens = 128;
+    serving.contract = true;
+    serving.prefix_cache = true;
+    serving.session_cache = true;
+    serving.exact_resume = true;
+    serving.exact_continue = true;
+    serving.mtp = true;
+    serving.kv_pool = Some(ember_core::PagePool::new(128));
+    serving.mtp_catalog = Some(
+        crate::serve::sim4::SimWideSpec::rehearsal()
+            .catalogue
+            .with_sampler(crate::mtp_serve::SpecSampler::GatheredLogits),
+    );
+    for (name, kind) in [
+        ("init1", kind::INIT),
+        ("prefill256", kind::PREFILL),
+        ("prefill512", kind::PREFILL),
+        ("prefill1024", kind::PREFILL),
+        ("prefill2048", kind::PREFILL),
+        ("snapshot1", kind::SNAPSHOT),
+        ("restore1", kind::RESTORE),
+        ("resume1", kind::RESUME),
+        ("speculative1x1", kind::SPECULATIVE),
+    ] {
+        if !serving.contracts.model.graphs.iter().any(|g| g.name == name) {
+            serving
+                .contracts
+                .model
+                .graphs
+                .push(ember_core::GraphContract {
+                    pending_token: None,
+                    name: name.to_string(),
+                    kind,
+                    state_rows_per_request: 1,
+                    draft_cursor_lag: None,
+                    inputs: Vec::new(),
+                });
+        }
+    }
+    assert!(serving.continue_allowed());
+
+    let ids: Vec<u32> = (0..2281u32).collect();
+    let pooled: Vec<i32> = (0..24i32).collect();
+    let miss_resume = crate::contract_stage::Resume {
+        prefix_len: 0,
+        prefix_slot: -1,
+        snapshot_slot: 1,
+        generation: 1,
+        page_base: 0,
+    };
+    let mut prof = crate::profile::Profile::default();
+
+    // Cold shared head (`shared_head = true`) with `budget = 1` and
+    // `exact_end_ok = false` MUST checkpoint `session_boundary = 1280` on the
+    // single-request MTP path (`mtp.rs`), placing `snapshot1` BEFORE the
+    // trailing private suffix prefill (`1280..2281`).
+    serving
+        .run_mtp(
+            "mtp-cold-shared-b1",
+            crate::serve::mtp::MtpMedia {
+                images: &[],
+                feature_slot: -1,
+            },
+            &ids,
+            1,
+            EosPolicy::default(),
+            &ember_core::stage::Sampling::default(),
+            miss_resume,
+            &pooled,
+            1280,
+            false,
+            true,
+            None,
+            None,
+            TestControls::default(),
+            |_| Ok(()),
+            &mut prof,
+        )
+        .expect("cold shared-head budget=1 run_mtp");
+    let shared_graphs = serving.scripted.as_ref().unwrap().prefill_graphs.clone();
+    let shared_snap = shared_graphs
+        .iter()
+        .position(|g| g.starts_with("snapshot"))
+        .expect("cold shared-head ladder must stage a snapshot");
+    assert!(
+        shared_graphs[shared_snap + 1..]
+            .iter()
+            .any(|g| g.starts_with("prefill")),
+        "cold shared-head budget=1 must snapshot at session_boundary=1280 before suffix prefill: {shared_graphs:?}"
+    );
+
+    // Non-shared `budget = 1` scout checkpoints exact prompt end `2281`
+    // (snapshot at the end of the prefill ladder, no trailing prefill).
+    serving
+        .run_mtp(
+            "mtp-scout-b1",
+            crate::serve::mtp::MtpMedia {
+                images: &[],
+                feature_slot: -1,
+            },
+            &ids,
+            1,
+            EosPolicy::default(),
+            &ember_core::stage::Sampling::default(),
+            miss_resume,
+            &pooled,
+            1280,
+            false,
+            false,
+            None,
+            None,
+            TestControls::default(),
+            |_| Ok(()),
+            &mut prof,
+        )
+        .expect("non-shared budget=1 run_mtp");
+    let scout_graphs = serving.scripted.as_ref().unwrap().prefill_graphs.clone();
+    assert!(
+        scout_graphs.last().is_some_and(|g| g.starts_with("snapshot")),
+        "non-shared budget=1 scout must snapshot exact prompt end 2281: {scout_graphs:?}"
+    );
+
+    // Once the 1280 shared head is already restored (`prefix_len = 1280`),
+    // a `budget = 1` continuation checkpoints exact prompt end `2281`.
+    let warm_resume = crate::contract_stage::Resume {
+        prefix_len: 1280,
+        prefix_slot: 2,
+        snapshot_slot: 3,
+        generation: 2,
+        page_base: 0,
+    };
+    serving
+        .run_mtp(
+            "mtp-warm-shared-b1",
+            crate::serve::mtp::MtpMedia {
+                images: &[],
+                feature_slot: -1,
+            },
+            &ids,
+            1,
+            EosPolicy::default(),
+            &ember_core::stage::Sampling::default(),
+            warm_resume,
+            &pooled,
+            1280,
+            false,
+            true,
+            None,
+            None,
+            TestControls::default(),
+            |_| Ok(()),
+            &mut prof,
+        )
+        .expect("warm shared-head budget=1 run_mtp");
+    let warm_graphs = serving.scripted.as_ref().unwrap().prefill_graphs.clone();
+    assert!(
+        warm_graphs.last().is_some_and(|g| g.starts_with("snapshot")),
+        "warm shared-head budget=1 continuation must snapshot exact prompt end 2281: {warm_graphs:?}"
+    );
+}
+
+/// A production MTP join admitted against a seeded session cache reports the
+/// staged speculative state to the plan, and the plan names the suffix rung
+/// with `Speculative` on every rank. This is the restored-join arm the
+/// ticket asks for; the round below is the plan-armed speculative launch.
 #[test]
 fn four_ranks_restore_an_mtp_join_and_speculate() {
     use crate::mtp_serve::SpecArm;
@@ -654,7 +953,8 @@ fn four_ranks_restore_an_mtp_join_and_speculate() {
                         admission.set_live(rank, 1);
                         ready.wait();
                         ready.wait();
-                        let mut lane = join_boundary(&mut serving, &admission, rank, &body);
+                        let (mut lane, _client) =
+                            join_boundary(&mut serving, &admission, rank, &body);
                         assert_eq!(
                             lane.resume.prefix_len, span,
                             "rank {rank}: the restored span"
@@ -790,6 +1090,12 @@ fn four_ranks_restore_an_mtp_join_and_speculate() {
     assert_eq!(plan_world.abort_reason(), None);
 }
 
+/// Four ranks restore the same MTP join and slice its publisher ladder at the
+/// joiner's `--admission-prefill-chunk` width. The first plan runs the whole
+/// ladder and the next adopts the lane. The trace is asserted at the same
+/// seam: each rank emits one `[ mtp ] prefill 1 launches` line per rung, and
+/// the last line carries the admission record. This retains FLIPCHECK risk 9's
+/// CPU restore check (david/ember#518) on the sliced path.
 #[test]
 fn four_ranks_slice_a_restored_mtp_join() {
     use std::sync::{Arc, Barrier};
@@ -850,7 +1156,7 @@ fn four_ranks_slice_a_restored_mtp_join() {
                     admission.set_live(rank, 1);
                     ready.wait();
                     ready.wait();
-                    let mut lane = join_boundary(&mut serving, &admission, rank, &body);
+                    let (mut lane, _client) = join_boundary(&mut serving, &admission, rank, &body);
                     assert_eq!(
                         lane.resume.prefix_len, span,
                         "rank {rank}: the restored span"
@@ -980,7 +1286,7 @@ fn four_ranks_slice_a_restored_mtp_join() {
                         "rank {rank}: the last rung publishes the admission record"
                     );
                     // Clone rather than move: a `Drop` on `Serving` (the
-                    // shutdown fence, forbids moving a field out,
+                    // shutdown fence, #563) forbids moving a field out,
                     // and this vector is one small test value.
                     (
                         rank,
@@ -1109,7 +1415,7 @@ fn a_restored_mtp_join_accepts_the_same_tokens_as_a_cold_prefill() {
 /// One rank's cache lacks the restored prefix. The world demotes the lane
 /// to token zero before any MTP rung runs: every rank returns the hit,
 /// drops the staged MTP state, re-admits the miss and plans the first miss
-/// rung from zero. The two-boundary handshake is the same one gave the
+/// rung from zero. The two-boundary handshake is the same one #475 gave the
 /// dense ladder.
 #[test]
 fn a_one_rank_mtp_restore_miss_demotes_on_every_rank() {
@@ -1160,7 +1466,8 @@ fn a_one_rank_mtp_restore_miss_demotes_on_every_rank() {
                         admission.set_live(rank, 1);
                         ready.wait();
                         ready.wait();
-                        let mut lane = join_boundary(&mut serving, &admission, rank, &body);
+                        let (mut lane, _client) =
+                            join_boundary(&mut serving, &admission, rank, &body);
                         let reserved = if rank == MISSED { 0 } else { span };
                         assert_eq!(lane.resume.prefix_len, reserved);
                         let start = reserved;
@@ -1277,7 +1584,7 @@ fn a_demoted_join_drops_the_mtp_sidecar() {
     let mut serving = join_restore_serving(16);
     let mut lane = test_live(pair().0);
     lane.slot = 1;
-    lane.ids = vec![7; 64];
+    lane.ids = vec![7; 64].into();
     lane.resume.prefix_len = 32;
     lane.mtp = Some(mtp_test_sidecar());
     lane.mtp_launches = 2;

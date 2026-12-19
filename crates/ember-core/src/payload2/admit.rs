@@ -47,6 +47,8 @@ impl Payload2 {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.check_publisher(publisher_public_key)?;
         self.check_not_poisoned()?;
+        // A previous `authenticate` in this process already did the full pass.
+        // A warm receipt is not enough here: an explicit audit re-derives.
         if matches!(self.verification_status(), VerificationStatus::Verified)
             && self.fully_verified.load(Ordering::Acquire)
         {
@@ -63,6 +65,19 @@ impl Payload2 {
         self.set_verification(VerificationStatus::Verified);
         Ok(verified)
     }
+
+    /// Explicit install-time seal: run the complete streaming pass, then write
+    /// a receipt marked `sealed` for every stored span.
+    ///
+    /// A first serving boot that sees this receipt skips the cold background
+    /// pass. The seal is only written when the file stamps observed before and
+    /// after the pass are identical, so a package replaced while the pass ran
+    /// cannot acquire a receipt for bytes the pass did not prove.
+    ///
+    /// This is the entry point an installer (or flarepack after its own
+    /// content-id check) calls once per package. It is not a signature: the
+    /// receipt remains a private 0600 file bound to the package id, signer,
+    /// content-id declaration, world and file stamps.
     pub fn authenticate_and_seal(
         &self,
         publisher_public_key: &[u8; 32],
@@ -87,6 +102,22 @@ impl Payload2 {
     }
 
     /// Admit this package for reads under one boot policy.
+    ///
+    /// `Fast` performs the signature and structural checks only, then either
+    /// accepts a matching persistent receipt or runs the byte-level pass. With
+    /// `options.defer` (the serving policy, [`AdmissionOptions::for_serve`]) a
+    /// cold pass starts in the background; with `defer == false`
+    /// ([`AdmissionOptions::readonly`]) it runs synchronously before this
+    /// returns, because a one-shot command has no lifetime to defer it into.
+    /// A v2.1 declaration with a verified table is the synchronous read-only
+    /// proof instead; the full pass remains available through `Paranoid`.
+    /// `Paranoid` runs [`Payload2::authenticate`] before this returns, which is
+    /// today's behavior and the audit mode.
+    ///
+    /// A deferred byte-level pass never gates admission: a mismatch moves the
+    /// package to [`VerificationStatus::Poisoned`], drops its receipt and makes
+    /// every later read fail with [`Error::Admission`]. A synchronous pass
+    /// (`defer == false`) gates admission and returns its error instead.
     pub fn admit(
         self: &Arc<Self>,
         publisher_public_key: &[u8; 32],
@@ -176,7 +207,13 @@ impl Payload2 {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = receipts.clone();
         if warm {
             self.authenticated.store(true, Ordering::Release);
+            // A matching receipt is a complete stored-byte proof for this
+            // boot: no background pass is started. An explicit `authenticate`
+            // still re-derives because the status is `Cached`, not `Verified`.
             self.fully_verified.store(true, Ordering::Release);
+            // A receipt is only written after a full pass compared the
+            // recomputed content digest to the declaration, so a matching
+            // receipt reports that comparison without re-hashing.
             let mut check = self
                 .content_check
                 .lock()
@@ -238,6 +275,13 @@ impl Payload2 {
                     }
                 }
             }
+            // A one-shot read-only command has no lifetime to defer into: run
+            // the complete streaming pass now. When a cache is configured,
+            // record the proof so the next read-only verb (or a serving boot)
+            // reads no stored byte. The receipt is only written when the file
+            // stamps are identical before and after the pass: a package
+            // replaced underneath it must not acquire a receipt for bytes this
+            // pass did not prove.
             let before = self.full_pass_bytes();
             let bodies = self.authenticate(publisher_public_key)?;
             let receipts = match options.receipts.as_deref() {
@@ -342,6 +386,8 @@ impl Payload2 {
             .clone()
     }
 
+    /// True when the full streaming pass completed (or a matching warm receipt
+    /// proved an earlier one).
     pub fn is_fully_verified(&self) -> bool {
         self.fully_verified.load(Ordering::Acquire)
     }
@@ -356,6 +402,9 @@ impl Payload2 {
         self.full_pass_bytes.load(Ordering::Acquire)
     }
 
+    /// The receipt outcome of the last admission. A read-only command reports
+    /// an invalidated receipt even when the full pass it triggered then fails,
+    /// so the operator still sees that the receipt was ignored, never trusted.
     pub fn receipt_status(&self) -> ReceiptStatus {
         self.receipt_status
             .lock()
@@ -430,6 +479,13 @@ impl Payload2 {
         Ok(())
     }
 
+    /// Whether a warm or sealed receipt already proved every stored payload
+    /// descriptor for this boot (`VerificationStatus::Cached`). Foreground
+    /// resource reads still check the file stamp, every signed compressed
+    /// chunk digest, the single zstd frame, and the declared decoded length,
+    /// without synchronously re-hashing the enclosing multi-GiB packed
+    /// payload. Explicit audits (`authenticate`, `--paranoid`) ignore this
+    /// and re-hash every stored byte.
     pub(super) fn trusts_receipt_whole_payload(&self) -> bool {
         self.receipt_cached.load(Ordering::Acquire)
     }
@@ -520,6 +576,12 @@ impl Payload2 {
         }));
         match outcome {
             Ok(Ok(_)) => {
+                // The pass read through handles opened during the pass. If a
+                // file was replaced while it ran, the pass may have hashed the
+                // old inode while a warm receipt would record the new file's
+                // stamp. Require the stamps to be identical to the ones taken
+                // at admission; a receipt may only record bytes this pass
+                // actually proved.
                 let current = match self.stored_spans() {
                     Ok(spans) => spans,
                     Err(error) => {
@@ -544,6 +606,11 @@ impl Payload2 {
                     return;
                 }
                 if let Some(path) = cache {
+                    // A cache write failure must not turn a verified package
+                    // into a refusal; it only costs the next boot a cold
+                    // background pass. Write before the status flips so
+                    // `wait_for_verification` never returns ahead of a warm
+                    // receipt.
                     let _ = self.write_receipts(&path, &current);
                 }
                 self.fully_verified.store(true, Ordering::Release);
@@ -602,57 +669,89 @@ impl Payload2 {
     /// digest half is deferred or paranoid.
     pub(super) fn validate_stored_layout(&self, sources: &mut Sources) -> Result<()> {
         fn check_slice<'a>(
-            checked: &mut HashMap<(StepScope, &'a [u8]), u64>,
+            pkg: &'a Payload2,
+            checked: &mut FastMap<(StepScope, &'a [u8]), u64>,
+            last: &mut Option<(StepScope, &'a [u8], u64)>,
             sources: &mut Sources,
-            locations: &[Location],
             scope: StepScope,
             slice: &'a PayloadSlice,
-            descriptors: &BTreeMap<Vec<u8>, u64>,
+            package_descriptors: bool,
         ) -> Result<()> {
-            let key = (scope, slice.payload_id.as_slice());
+            let id = slice.payload_id.as_slice();
+            if let Some((ls, lid, lsize)) = *last {
+                if ls == scope && lid == id {
+                    return Sources::check_slice_against_checked_descriptor(slice, lsize);
+                }
+            }
+            let key = (scope, id);
             if let Some(&described_size) = checked.get(&key) {
+                *last = Some((scope, id, described_size));
                 return Sources::check_slice_against_checked_descriptor(slice, described_size);
             }
+            let descriptors = if package_descriptors {
+                &pkg.descriptors
+            } else {
+                pkg.descriptors_for_scope(scope)?
+            };
             let described_size =
-                sources.check_descriptor_layout(&slice.payload_id, descriptors, locations)?;
-            sources.check_slice_layout(slice, descriptors, locations)?;
+                sources.check_descriptor_layout(&slice.payload_id, descriptors, &pkg.locations)?;
+            sources.check_slice_layout(slice, descriptors, &pkg.locations)?;
             checked.insert(key, described_size);
+            *last = Some((scope, id, described_size));
             Ok(())
         }
-        let derived = self.derived_targets();
-        let mut checked_descriptors: HashMap<(StepScope, &[u8]), u64> = HashMap::new();
+        let derived: Option<FastSet<&[u8]>> = self.derivations.as_ref().map(|set| {
+            let mut s = fast_set_with_capacity(set.derivations.len());
+            for d in &set.derivations {
+                s.insert(d.target.as_slice());
+            }
+            s
+        });
+        let mut checked: FastMap<(StepScope, &[u8]), u64> = fast_map_with_capacity(32);
+        let mut last_checked: Option<(StepScope, &[u8], u64)> = None;
+        let mut last_body: Option<(StepScope, &Rank)> = None;
         for step in &self.steps {
             match &step.op {
                 MaterializeOp::Slice(source) => {
-                    if derived.contains(source.slice.payload_id.as_slice()) {
+                    if derived
+                        .as_ref()
+                        .is_some_and(|set| set.contains(source.slice.payload_id.as_slice()))
+                    {
                         // A derivation target is not a stored span; its
                         // structural check is the derivation set's.
                         continue;
                     }
-                    let descriptors = self.descriptors_for_scope(step.scope)?;
                     check_slice(
-                        &mut checked_descriptors,
+                        self,
+                        &mut checked,
+                        &mut last_checked,
                         sources,
-                        &self.locations,
                         step.scope,
                         &source.slice,
-                        descriptors,
+                        false,
                     )?;
                 }
                 MaterializeOp::Resource(index) => {
-                    let body = self.body_for_scope(step.scope)?;
+                    let body = match last_body {
+                        Some((ls, b)) if ls == step.scope => b,
+                        _ => {
+                            let b = self.body_for_scope(step.scope)?;
+                            last_body = Some((step.scope, b));
+                            b
+                        }
+                    };
                     let resource = body.resources.get(*index).ok_or_else(|| {
                         Error::Manifest("resource plan index is out of range".into())
                     })?;
                     sources.resource_bounds(resource)?;
-                    let descriptors = self.descriptors_for_scope(step.scope)?;
                     check_slice(
-                        &mut checked_descriptors,
+                        self,
+                        &mut checked,
+                        &mut last_checked,
                         sources,
-                        &self.locations,
                         step.scope,
                         &resource.stored,
-                        descriptors,
+                        false,
                     )?;
                 }
                 MaterializeOp::Asset(_) => {}
@@ -660,12 +759,13 @@ impl Payload2 {
         }
         for plan in &self.asset_plans {
             check_slice(
-                &mut checked_descriptors,
+                self,
+                &mut checked,
+                &mut last_checked,
                 sources,
-                &self.locations,
                 StepScope::Package,
                 &plan.source.slice,
-                &self.descriptors,
+                true,
             )?;
         }
         Ok(())
@@ -732,23 +832,34 @@ impl Payload2 {
         })
     }
 
-    pub(super) fn derived_targets(&self) -> BTreeSet<&[u8]> {
-        self.derivations
-            .as_ref()
-            .map(|set| {
-                set.derivations
-                    .iter()
-                    .map(|derivation| derivation.target.as_slice())
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
+    /// Every stored span a full verification hashes, with the file identity a
+    /// receipt records. The key is the signed descriptor content id; the
+    /// receipt package key adds the signed package id and signer.
     pub(super) fn stored_spans(&self) -> Result<Vec<SpanRef>> {
-        let derived = self.derived_targets();
-        let mut spans: BTreeMap<Vec<u8>, SpanRef> = BTreeMap::new();
-        let mut file_stamps: HashMap<&str, FileStamp> = HashMap::new();
-        let mut add = |id: &[u8], descriptors: &BTreeMap<Vec<u8>, u64>| -> Result<()> {
+        #[allow(clippy::too_many_arguments)]
+        fn add_span<'a>(
+            pkg: &'a Payload2,
+            spans: &mut BTreeMap<[u8; 32], SpanRef>,
+            file_stamps: &mut FastMap<&'a str, FileStamp>,
+            seen_scope_id: &mut FastSet<(StepScope, &'a [u8])>,
+            last_scope_id: &mut Option<(StepScope, &'a [u8])>,
+            scope: StepScope,
+            id: &'a [u8],
+            package_descriptors: bool,
+        ) -> Result<()> {
+            let scope_key = (scope, id);
+            if *last_scope_id == Some(scope_key) {
+                return Ok(());
+            }
+            if seen_scope_id.contains(&scope_key) {
+                *last_scope_id = Some(scope_key);
+                return Ok(());
+            }
+            let descriptors = if package_descriptors {
+                &pkg.descriptors
+            } else {
+                pkg.descriptors_for_scope(scope)?
+            };
             let size = *descriptors.get(id).ok_or_else(|| {
                 Error::Manifest(format!(
                     "payload slice names {} which no descriptor describes",
@@ -761,7 +872,7 @@ impl Payload2 {
                     hex::encode(id)
                 ))
             })?;
-            if let Some(existing) = spans.get(id) {
+            if let Some(existing) = spans.get(&id_array) {
                 if existing.size != size {
                     return Err(Error::Manifest(format!(
                         "payload {} is described with two sizes ({}, {size})",
@@ -769,21 +880,23 @@ impl Payload2 {
                         existing.size
                     )));
                 }
+                seen_scope_id.insert(scope_key);
+                *last_scope_id = Some(scope_key);
                 return Ok(());
             }
-            let location = self.find_location(id).ok_or_else(|| {
+            let location = pkg.find_location(id).ok_or_else(|| {
                 Error::Manifest(format!("payload {} has no location", hex::encode(id)))
             })?;
             let stamp = if let Some(cached) = file_stamps.get(location.file.as_str()) {
                 cached.clone()
             } else {
-                let path = self.source_path(&location.file)?;
+                let path = pkg.source_path(&location.file)?;
                 let stamp = FileStamp::of(&path)?;
                 file_stamps.insert(location.file.as_str(), stamp.clone());
                 stamp
             };
             spans.insert(
-                id.to_vec(),
+                id_array,
                 SpanRef {
                     id: id_array,
                     size,
@@ -792,29 +905,76 @@ impl Payload2 {
                     stamp,
                 },
             );
+            seen_scope_id.insert(scope_key);
+            *last_scope_id = Some(scope_key);
             Ok(())
-        };
+        }
+        let derived: Option<FastSet<&[u8]>> = self.derivations.as_ref().map(|set| {
+            let mut s = fast_set_with_capacity(set.derivations.len());
+            for d in &set.derivations {
+                s.insert(d.target.as_slice());
+            }
+            s
+        });
+        let mut spans: BTreeMap<[u8; 32], SpanRef> = BTreeMap::new();
+        let mut file_stamps: FastMap<&str, FileStamp> = fast_map_with_capacity(8);
+        let mut seen_scope_id: FastSet<(StepScope, &[u8])> = fast_set_with_capacity(32);
+        let mut last_scope_id: Option<(StepScope, &[u8])> = None;
+        let mut last_body: Option<(StepScope, &Rank)> = None;
         for step in &self.steps {
             match &step.op {
                 MaterializeOp::Slice(source) => {
-                    if !derived.contains(source.slice.payload_id.as_slice()) {
-                        let descriptors = self.descriptors_for_scope(step.scope)?;
-                        add(&source.slice.payload_id, descriptors)?;
+                    let id = source.slice.payload_id.as_slice();
+                    if derived.as_ref().is_none_or(|set| !set.contains(id)) {
+                        add_span(
+                            self,
+                            &mut spans,
+                            &mut file_stamps,
+                            &mut seen_scope_id,
+                            &mut last_scope_id,
+                            step.scope,
+                            id,
+                            false,
+                        )?;
                     }
                 }
                 MaterializeOp::Resource(index) => {
-                    let body = self.body_for_scope(step.scope)?;
+                    let body = match last_body {
+                        Some((ls, b)) if ls == step.scope => b,
+                        _ => {
+                            let b = self.body_for_scope(step.scope)?;
+                            last_body = Some((step.scope, b));
+                            b
+                        }
+                    };
                     let resource = body.resources.get(*index).ok_or_else(|| {
                         Error::Manifest("resource plan index is out of range".into())
                     })?;
-                    let descriptors = self.descriptors_for_scope(step.scope)?;
-                    add(&resource.stored.payload_id, descriptors)?;
+                    add_span(
+                        self,
+                        &mut spans,
+                        &mut file_stamps,
+                        &mut seen_scope_id,
+                        &mut last_scope_id,
+                        step.scope,
+                        &resource.stored.payload_id,
+                        false,
+                    )?;
                 }
                 MaterializeOp::Asset(_) => {}
             }
         }
         for plan in &self.asset_plans {
-            add(&plan.source.slice.payload_id, &self.descriptors)?;
+            add_span(
+                self,
+                &mut spans,
+                &mut file_stamps,
+                &mut seen_scope_id,
+                &mut last_scope_id,
+                StepScope::Package,
+                &plan.source.slice.payload_id,
+                true,
+            )?;
         }
         Ok(spans.into_values().collect())
     }
@@ -936,7 +1096,14 @@ impl Payload2 {
         Ok(root.join(file))
     }
 
-    pub(super) fn check_receipts(&self, path: &Path, spans: &[SpanRef]) -> Result<(ReceiptStatus, bool)> {
+    /// Check the persistent receipt cache against this package and its current
+    /// files. A missing entry is cold; a mismatched or stale entry is removed
+    /// and reported as invalid.
+    pub(super) fn check_receipts(
+        &self,
+        path: &Path,
+        spans: &[SpanRef],
+    ) -> Result<(ReceiptStatus, bool)> {
         let mut book = read_receipt_book(path);
         let content_id = self
             .content
@@ -945,6 +1112,10 @@ impl Payload2 {
         let content_version = self.content.as_ref().map(|content| content.version);
         let signer = hex::encode(self.signer);
         let key = receipt_package_key(&self.package_id, &self.signer);
+        // The exact package is the primary key. A package re-signed or re-cut
+        // with the same signed content identity and signer is byte-identical
+        // content, so its receipt proves the same spans; the content id and
+        // every file stamp below still have to match.
         let found = book
             .packages
             .get(&key)
@@ -985,8 +1156,8 @@ impl Payload2 {
                     {
                         Some(format!("span {key} declaration changed"))
                     }
-                    Some(entry) if entry.stamp != span.stamp => Some(format!(
-                        "span {key} file {} changed size, mtime, ctime or inode",
+                    Some(entry) if entry.stamp != span.stamp.receipt_stamp() => Some(format!(
+                        "span {key} file {} changed size, mtime or inode",
                         span.file
                     )),
                     Some(_) => None,
@@ -1001,15 +1172,20 @@ impl Payload2 {
         if receipt.sealed {
             Ok((ReceiptStatus::Sealed, true))
         } else {
-        Ok((ReceiptStatus::Warm, true))
-    }
+            Ok((ReceiptStatus::Warm, true))
+        }
     }
 
     pub(super) fn write_receipts(&self, path: &Path, spans: &[SpanRef]) -> Result<()> {
         self.write_receipts_with(path, spans, false)
     }
 
-    pub(super) fn write_receipts_with(&self, path: &Path, spans: &[SpanRef], sealed: bool) -> Result<()> {
+    pub(super) fn write_receipts_with(
+        &self,
+        path: &Path,
+        spans: &[SpanRef],
+        sealed: bool,
+    ) -> Result<()> {
         let mut book = read_receipt_book(path);
         let key = receipt_package_key(&self.package_id, &self.signer);
         let mut entries = BTreeMap::new();
@@ -1020,7 +1196,7 @@ impl Payload2 {
                     size: span.size,
                     file: span.file.clone(),
                     tensor: span.tensor.clone(),
-                    stamp: span.stamp.clone(),
+                    stamp: span.stamp.receipt_stamp(),
                 },
             );
         }

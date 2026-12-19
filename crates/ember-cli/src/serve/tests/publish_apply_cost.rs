@@ -1,10 +1,17 @@
+//! The four-lane apply clock over the real gb202 contract rows.
+//!
+//! `[ batch ] spec round ... apply_us` is the whole post-launch tail: the four
+//! lanes' `apply_mtp_outcome` (append and publish) plus the round bookkeeping.
+//! The publication part is pinned byte-for-byte in `publish_buffer`; this
+//! ignored harness prints the production tail so a CPU change can be priced
+//! before a GPU boot.
 use super::*;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// `cargo test --release --bin ember -- --ignored --nocapture four_lane_spec_apply_cost`
 #[test]
-#[ignore = "sample harness; run with --release --ignored --nocapture"]
+#[ignore = "receipt harness; run with --release --ignored --nocapture"]
 fn four_lane_spec_apply_cost() {
     let tokenizer = wire_tokenizer();
     let drafts: Vec<u32> = [1u32, 2, 3, 4, 5, 6, 1].to_vec();
@@ -37,12 +44,12 @@ fn four_lane_spec_apply_cost() {
         let mut elapsed = std::time::Duration::ZERO;
         for (live, device, plan, _client, _record) in fixtures.iter_mut() {
             let graph = plan.named.graph;
-            let limits = live.mtp.as_ref().expect("the test package sidecar").limits.clone();
+            let limits = live.mtp.as_ref().expect("the gb202 sidecar").limits.clone();
             let record = device.round(&graph, &limits, &drafts, 7, 1);
             let outcome = live
                 .mtp
                 .as_mut()
-                .expect("the test package sidecar")
+                .expect("the gb202 sidecar")
                 .commit(&graph, graph.width, &record, 1)
                 .expect("the real contract round commits");
             let started = Instant::now();
@@ -63,7 +70,7 @@ fn four_lane_spec_apply_cost() {
     }
     samples.sort_unstable();
     println!(
-        "four-lane apply (test package contracts): n={} p50 {:.1} us, p90 {:.1} us",
+        "four-lane apply (gb202 contracts): n={} p50 {:.1} us, p90 {:.1} us",
         samples.len(),
         samples[samples.len() / 2] as f64 / 1000.0,
         samples[samples.len() * 9 / 10] as f64 / 1000.0

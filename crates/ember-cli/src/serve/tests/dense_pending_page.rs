@@ -70,6 +70,119 @@ fn c32_gated_successor_queues_before_host_wait() {
     );
 }
 
+/// A status-2 row with no published token takes its terminal id from the
+/// snapshot. Two gated lanes with different EOS rules recover their own words,
+/// and the committed IDs are the inputs selected by the successor frame.
+#[test]
+fn a_status_two_multi_eos_row_reads_only_its_missing_terminal() {
+    let (conn0, _c0) = pair();
+    let (conn1, _c1) = pair();
+    let mut first = test_live(conn0);
+    first.slot = 3;
+    first.eos = EosPolicy::new(true, 0);
+    first.pending = 5;
+    first.generated = 0;
+    first.steps = 0;
+    first.budget = 8;
+    let mut second = test_live(conn1);
+    second.slot = 1;
+    second.eos = EosPolicy::new(false, 4);
+    second.pending = 6;
+    second.generated = 0;
+    second.steps = 0;
+    second.budget = 8;
+    let lanes = vec![first, second];
+    let mut serving = replay_serving(false, &[], false);
+    serving.eos = vec![11, 22];
+    let rows = vec![Some((Vec::new(), 2i64)), Some((Vec::new(), 2i64))];
+    let slots = [lanes[0].slot, lanes[1].slot];
+    let device_pending = [-1, 22, -1, 11];
+    assert!(
+        Serving::dense_rows_need_terminal(&rows, &lanes),
+        "both status-2 rows lack their terminal id"
+    );
+    // A row that published its terminal needs no pending page.
+    let published = vec![Some((vec![7u32], 2i64))];
+    assert!(!Serving::dense_rows_need_terminal(&published, &lanes[..1]));
+    let (sampled, terminal) =
+        Serving::dense_sampled_rows(&rows, &slots, &device_pending, &lanes, &serving.eos);
+    assert_eq!(
+        sampled,
+        vec![11, 22],
+        "each row recovers its own snapshot word"
+    );
+    assert_eq!(terminal, vec![true, true]);
+    let (pkg, plan) = crate::contract_spec::measured_gb202();
+    let stage = |live: &[Live], extra| {
+        let inputs: Vec<_> = live
+            .iter()
+            .map(|l| l.dense_input_row(l.steps, extra))
+            .collect();
+        let (frame, report) = crate::contract_stage::decode_batch(
+            &pkg,
+            &plan,
+            "decode2",
+            &inputs,
+            &inputs[0].sampling,
+            8,
+            &[11, 22],
+            2,
+            crate::contract_stage::DecodeStaging::PhysicalSlot,
+            false,
+        )
+        .unwrap();
+        assert!(report.pending_input);
+        assert!(frame
+            .writes
+            .iter()
+            .all(|w| w.buffer != "request_pending_token"));
+        frame
+    };
+    let early = stage(&lanes, 1);
+    let consume = |frame: &ember_core::Frame, page: &[i64]| {
+        frame
+            .writes
+            .iter()
+            .filter(|w| w.buffer == "row_slot_ids")
+            .flat_map(|w| w.data.as_deref().unwrap().as_chunks::<4>().0)
+            .map(|bytes| page[i32::from_le_bytes(*bytes) as usize])
+            .collect::<Vec<_>>()
+    };
+    let consumed = consume(&early, &device_pending);
+    let mut live = lanes;
+    serving
+        .commit_dense_publications(&mut live, &sampled, &terminal, None, &[true, true])
+        .expect("both gated rows commit");
+    assert_eq!(live[0].pending, 11);
+    assert_eq!(live[1].pending, 22);
+    assert_eq!(live[0].generated, 1);
+    assert_eq!(live[1].generated, 1);
+    assert!(
+        !live[0].done && !live[1].done,
+        "both terminals are suppressed"
+    );
+    assert!(live[0].out.is_empty() && live[1].out.is_empty());
+    assert_eq!(consumed, live.iter().map(|l| l.pending).collect::<Vec<_>>());
+    assert_eq!(
+        early.writes,
+        stage(&live, 0).writes,
+        "serial and early inputs differ"
+    );
+    let ordinary = [-1, 68, -1, 67];
+    let early = stage(&live, 1);
+    let rows = [Some((vec![67], 0)), Some((vec![68], 0))];
+    assert!(!Serving::dense_rows_need_terminal(&rows, &live));
+    let (sampled, terminal) = Serving::dense_sampled_rows(&rows, &slots, &[], &live, &serving.eos);
+    serving
+        .commit_dense_publications(&mut live, &sampled, &terminal, None, &[true, true])
+        .unwrap();
+    assert_eq!(
+        consume(&early, &ordinary),
+        live.iter().map(|l| l.pending).collect::<Vec<_>>()
+    );
+    assert_eq!(early.writes, stage(&live, 0).writes);
+}
+
 /// The pending-page snapshot wait is a decode-path driver wait: an injected
 /// stall fires the watchdog's `[  STALL ] Stream.` dump for this site, and the
 /// waiter returns the typed error. The process survives because the capture

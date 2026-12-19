@@ -697,6 +697,7 @@ pub(crate) fn settle_sampled_prefill(
 pub(crate) struct StagedContract {
     pub(crate) frame: ember_core::Frame,
     pub(crate) reports: Vec<crate::contract_stage::Report>,
+    pub(crate) virtual_transfers: crate::serve::snapshot_overflow::VirtualTransferPlan,
 }
 
 /// Re-create the park's eviction order in the entries this boot admitted.
@@ -791,7 +792,7 @@ pub(crate) fn split_answer(
 /// reasoning-token count need the same boundary the chat body publishes.
 ///
 /// The text close is decided by [`ember_core::reasoning::reasoning_close`]:
-/// the first marker that is not a backtick citation or a closed-fence example.
+/// the first marker that is not an exact single-backtick inline citation.
 /// When this tokenizer carries a close marker as an added token, the marker
 /// must also arrive as that added token; a spelling made of ordinary BPE
 /// tokens is text, exactly as the frame parser treats its markers.
@@ -905,26 +906,47 @@ pub(crate) fn split_answer_close_owned(
     ))
 }
 
+/// The id index of the token that completes UTF-8 byte offset `end_byte` in
+/// `tokenizer.decode_visible(ids)`.
+///
+/// Uses [`ember_core::reasoning::VisibleByteOffset`] so valid UTF-8 runs take
+/// the O(1) precomputed length path while an invalid preceding byte sequence
+/// matches `decode_visible`'s lossy `U+FFFD` expansion.
+pub(crate) fn visible_byte_token_end(
+    tokenizer: &ember_core::Tokenizer,
+    ids: &[u32],
+    end_byte: usize,
+) -> Option<usize> {
+    if end_byte == 0 {
+        return None;
+    }
+    let mut cursor = ember_core::reasoning::VisibleByteOffset::default();
+    for (index, &id) in ids.iter().enumerate() {
+        cursor.push_token(tokenizer, id)?;
+        if cursor.confirmed_len() >= end_byte {
+            return Some(index);
+        }
+    }
+    if cursor.finalized_len()? >= end_byte {
+        ids.len().checked_sub(1)
+    } else {
+        None
+    }
+}
+
 /// The id index of the token that completes `close`.
 ///
-/// The marker may be split across token boundaries, so the search runs over the
-/// concatenated token bytes (the same bytes `decode_visible` renders before its
-/// lossy UTF-8 conversion) and credits every token up to the one that completes
-/// it. A close delimiter belongs to the reasoning region: the parser consumes
-/// it in that mode, matching the reference decoder's delimiter precedent.
+/// The marker may be split across token boundaries, so the search tracks
+/// `decode_visible`'s UTF-8 byte offset and credits every token up to the one
+/// that completes it. A close delimiter belongs to the reasoning region: the
+/// parser consumes it in that mode, matching the reference decoder's delimiter
+/// precedent.
 pub(crate) fn close_token_end(
     tokenizer: &ember_core::Tokenizer,
     ids: &[u32],
     close: ember_core::reasoning::ReasoningClose,
 ) -> Option<usize> {
-    let mut at = 0usize;
-    let end = close.end();
-    ids.iter().position(|&id| {
-        if !tokenizer.is_special(id) {
-            at += tokenizer.token_bytes_slice(id).map_or(0, <[u8]>::len);
-        }
-        at >= end
-    })
+    visible_byte_token_end(tokenizer, ids, close.end())
 }
 
 /// Generated tokens the output pipeline published as reasoning.
@@ -1020,24 +1042,38 @@ pub(crate) fn text_span_token_end(
     }
     let mut raw = Vec::with_capacity(ids.len().saturating_mul(4));
     let mut ends = Vec::with_capacity(ids.len());
+    let mut first_special_tool_bound: Option<usize> = None;
     for &id in ids {
-        if !tokenizer.is_special(id) {
-            if let Some(bytes) = tokenizer.token_bytes_slice(id) {
-                raw.extend_from_slice(bytes);
+        if tokenizer.is_special(id) {
+            if first_special_tool_bound.is_none()
+                && tokenizer.token_bytes_slice(id).is_some_and(|bytes| {
+                    NATIVE_TOOL_MARKERS.iter().any(|marker| {
+                        bytes
+                            .windows(marker.len())
+                            .any(|window| window == marker.as_bytes())
+                    })
+                })
+            {
+                first_special_tool_bound = Some(raw.len());
             }
+        } else if let Some(bytes) = tokenizer.token_bytes_slice(id) {
+            raw.extend_from_slice(bytes);
         }
         ends.push(raw.len());
     }
-    // Bound the search by the span's known end, the first tool marker (the
-    // `native_tool_marker` rule), so the same text repeated inside the call's
-    // name or arguments is never mistaken for the reasoning.
-    let bound = NATIVE_TOOL_MARKERS
+    // Bound the search by the earliest native tool marker (whether emitted as
+    // visible text or as a special token), so the same text repeated inside a
+    // tool call's name or arguments is never mistaken for the reasoning.
+    let visible_bound = NATIVE_TOOL_MARKERS
         .iter()
-        .find_map(|marker| {
+        .filter_map(|marker| {
             raw.windows(marker.len())
                 .position(|window| window == marker.as_bytes())
         })
+        .min()
         .unwrap_or(raw.len());
+    let bound =
+        first_special_tool_bound.map_or(visible_bound, |special| visible_bound.min(special));
     // The opener can contain the reasoning text (`<think>hi` contains "hi"
     // inside "think"); the span runs to that bound, so the last match before
     // it is the published content, not a substring of the marker.
@@ -1168,27 +1204,23 @@ pub(crate) fn write_ollama_chunk(
     plan: &protocols::OllamaGeneration,
     delta: &str,
 ) -> std::io::Result<()> {
-    let mut line = Vec::with_capacity(128 + plan.model.len() + plan.created_at.len() + delta.len());
-    match plan.route {
-        protocols::OllamaGenerationRoute::Generate => {
-            protocols::write_ollama_generate_chunk_into(
-                &mut line,
-                &plan.model,
-                &plan.created_at,
-                delta,
-            );
+    protocols::with_wire_buf(|line| {
+        match plan.route {
+            protocols::OllamaGenerationRoute::Generate => {
+                protocols::write_ollama_generate_chunk_into(
+                    line,
+                    &plan.model,
+                    &plan.created_at,
+                    delta,
+                );
+            }
+            protocols::OllamaGenerationRoute::Chat => {
+                protocols::write_ollama_chat_chunk_into(line, &plan.model, &plan.created_at, delta);
+            }
         }
-        protocols::OllamaGenerationRoute::Chat => {
-            protocols::write_ollama_chat_chunk_into(
-                &mut line,
-                &plan.model,
-                &plan.created_at,
-                delta,
-            );
-        }
-    }
-    stream.write_all(&line)?;
-    stream.flush()
+        stream.write_all(line)?;
+        stream.flush()
+    })
 }
 
 /// A chunk write failure is the client-gone cancellation the rest of the
@@ -1205,21 +1237,29 @@ pub(crate) fn stream_ollama_chunk(
 /// The terminal `done` object. A failed write is a client-gone cancellation;
 /// the caller has already recorded the answer, and the writer only logs.
 pub(crate) fn write_ollama_done(stream: &mut dyn std::io::Write, reply: &OllamaReply<'_>) {
-    let value = match reply.plan.route {
-        protocols::OllamaGenerationRoute::Generate => protocols::ollama_generate_done(
-            &reply.plan.model,
-            &reply.plan.created_at,
-            reply.done_reason,
-            &reply.timing,
-        ),
-        protocols::OllamaGenerationRoute::Chat => protocols::ollama_chat_done(
-            &reply.plan.model,
-            &reply.plan.created_at,
-            reply.done_reason,
-            &reply.timing,
-        ),
-    };
-    if let Err(e) = write_ndjson_line(stream, &value.to_string()) {
+    let res = protocols::with_wire_buf(|out| {
+        match reply.plan.route {
+            protocols::OllamaGenerationRoute::Generate => {
+                protocols::write_ollama_generate_done_into(
+                    out,
+                    &reply.plan.model,
+                    &reply.plan.created_at,
+                    reply.done_reason,
+                    &reply.timing,
+                )
+            }
+            protocols::OllamaGenerationRoute::Chat => protocols::write_ollama_chat_done_into(
+                out,
+                &reply.plan.model,
+                &reply.plan.created_at,
+                reply.done_reason,
+                &reply.timing,
+            ),
+        }
+        stream.write_all(out)?;
+        stream.flush()
+    });
+    if let Err(e) = res {
         serve_err!("[  warn  ] client left before the Ollama done chunk: {e}");
     }
 }

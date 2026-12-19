@@ -34,11 +34,38 @@ pub(crate) struct SimConfig {
     pub decode_ms_max: u64,
     /// Launches at or above this width take `decode_ms_max`.
     pub decode_width_max: usize,
-    /// Optional exact decode delays in microseconds, indexed by width minus one.
+    /// Exact per-width decode cost in microseconds, indexed by
+    /// `width - 1`. A front-load cell uses this to stub the device at the
+    /// round times the scoreboard receipts measured; `None` keeps the
+    /// linear `decode_ms_min..decode_ms_max` shape.
     pub decode_us_by_width: Option<Arc<Vec<u64>>>,
-    /// Called once with the world-front port after it binds.
+    /// When set, the replay sends exactly these recorded requests instead
+    /// of the synthetic session schedule. One thread per request, all
+    /// released through one barrier, so the cohort reaches the front
+    /// together.
+    pub recorded: Option<Arc<Vec<RecordedRequest>>>,
+    /// Test-only: called once with the public world-front port after it
+    /// binds. The ignored SPIN POWER proof uses it to run the kit client.
     pub probe_front: Option<fn(u16) -> anyhow::Result<()>>,
-    /// The world front's fixed gather window.
+    /// Bind the public world front to this port instead of an ephemeral
+    /// one. The rehearsal front (tools/gpu-run --rehearse) needs the port
+    /// the run file rendered, so its client can be pointed at it.
+    pub front_port: Option<u16>,
+    /// Publish `graphs_ready: true` before the first `/health`. A real
+    /// boot seeds its catalogue before serving; the rehearsal front has no
+    /// catalogue to seed and must not hold an engine-compare cell in its
+    /// settle wait.
+    pub complete_graphs: bool,
+    pub allow_ignore_eos: bool,
+    /// Install the Qwen tool-capable chat template on every rank. The
+    /// default replay template has no tool block, so a recorded agent
+    /// request that declares tools is refused before the protocol path.
+    pub native_tools: bool,
+    /// The world front's fixed gather window. A front-load cell raises it
+    /// so the 32 recorded bodies that arrive together are gathered on
+    /// their arrival rather than split by body-read time. The collector
+    /// still forms a cohort per route; continuous admission coalesces the
+    /// two route cohorts into one decode width.
     pub gather_ms: u64,
     /// Wait for this many real front enqueues before collecting the first wave.
     pub initial_cohort: usize,
@@ -73,7 +100,8 @@ pub(crate) struct SimConfig {
     /// How many direct, untagged chat rows to send to each of ranks 0 and
     /// 2 while the world is running, at least two per rank (0 = none). A
     /// multi-rank world must refuse them: an untagged cohort's gate entry
-    /// can never pair, and on main it parks the gate until the deadline.
+    /// can never pair, and on main it parks the gate until the deadline
+    /// (issue #464).
     pub untagged_rows: usize,
     /// Repeat each session's first user content on later turns, so a turn
     /// restores the same prompt (the restore arm's cold/restored pair)
@@ -103,7 +131,12 @@ pub(crate) struct SimConfig {
     /// The fuzzer's one rank-local perturbation. `None` for a normal
     /// replay.
     pub perturbation: Option<Perturbation>,
-    /// Boot a one-lane MTP-capable serving and exercise its publisher ladder.
+    /// Install the package-shaped MTP planner in the dedicated C32 rehearsal.
+    pub wide_spec: Option<Arc<super::wide::SimWideSpec>>,
+    /// Boot a one-lane MTP-capable serving without the F1 wide family.
+    /// This installs the measured gb202 catalog and routes a batch lane
+    /// through its real publisher MTP ladder. `false` keeps every existing
+    /// replay byte-identical.
     pub mtp: bool,
     /// Seed every rank's prefix cache from this exact chat body before the
     /// front starts, so the first request is a restore hit. `None` is off.
@@ -123,6 +156,12 @@ pub(crate) struct SimConfig {
     /// `prefill<cap>`, as a terminal export does, so the ladder defers
     /// to one terminal chunk.
     pub terminal_prefill: bool,
+    /// Install the official terminal export's real signed graph records
+    /// (`crate::contract_stage::terminal_39dbfb93_contract`, whose bytes
+    /// the HF package `2f5e650a` also ships) instead of the synthetic
+    /// catalogue, and serve at that package's 8,192-token default prefill
+    /// chunk. `false` keeps every replay byte-identical.
+    pub official_contract: bool,
     /// Run the production boot self-test through the world front before
     /// the first session. `false` keeps every existing replay unchanged.
     pub self_test: bool,
@@ -149,6 +188,26 @@ pub(crate) enum ScriptedReply {
     Empty,
 }
 
+/// One recorded request the front-load cell replays exactly as it was
+/// recorded (path, headers and body).
+#[derive(Clone, Debug)]
+pub(crate) struct RecordedRequest {
+    /// The client lane this request represents. Each lane starts once.
+    pub lane: usize,
+    pub path: String,
+    pub headers: String,
+    pub body: Vec<u8>,
+}
+
+/// One recorded request's whole answer, kept for the exact-stream check.
+#[derive(Clone, Debug)]
+pub(crate) struct LoadAnswer {
+    pub lane: usize,
+    pub status: u16,
+    pub raw: Vec<u8>,
+    pub elapsed_us: u64,
+}
+
 impl Default for SimConfig {
     fn default() -> Self {
         Self {
@@ -166,7 +225,12 @@ impl Default for SimConfig {
             decode_ms_max: 23,
             decode_width_max: 32,
             decode_us_by_width: None,
+            recorded: None,
             probe_front: None,
+            front_port: None,
+            complete_graphs: false,
+            allow_ignore_eos: false,
+            native_tools: false,
             gather_ms: 2,
             initial_cohort: 0,
             first_prompt: 164_000,
@@ -188,6 +252,7 @@ impl Default for SimConfig {
             replay_timeout_secs: 900,
             probe_messages: false,
             perturbation: None,
+            wide_spec: None,
             mtp: false,
             seed_restore_body: None,
             completion_read_fault: None,
@@ -195,6 +260,7 @@ impl Default for SimConfig {
             wave_finished: None,
             allow_test_requests: false,
             terminal_prefill: false,
+            official_contract: false,
             self_test: false,
             self_test_state: None,
             scripted_reply: ScriptedReply::Letters,
@@ -206,8 +272,21 @@ impl Default for SimConfig {
 impl SimConfig {
     /// The synthetic catalogue's widest prefill rung (`sim_contracts`).
     const SYNTHETIC_PREFILL_CHUNK: usize = 4_096;
+    /// The official `39dbfb93` export's package-default prefill chunk
+    /// (serving contract field 5), a property of the package
+    /// `2f5e650a` also ships.
+    const OFFICIAL_PREFILL_CHUNK: usize = 8_192;
+
+    /// The widest prefill chunk this replay's ladders may use: the
+    /// official package's default when its records are installed, else
+    /// the synthetic catalogue's widest rung. Every chunk gate in the
+    /// replay reads this, so the default stays the previous 4,096.
     pub(crate) fn prefill_chunk(&self) -> usize {
-        Self::SYNTHETIC_PREFILL_CHUNK
+        if self.official_contract {
+            Self::OFFICIAL_PREFILL_CHUNK
+        } else {
+            Self::SYNTHETIC_PREFILL_CHUNK
+        }
     }
 
     /// A smaller shape for the CI gate: same 21 sessions and growing
@@ -233,7 +312,7 @@ impl SimConfig {
         }
     }
 
-    /// The 32-lane replay's shape: 32 closed-loop clients start
+    /// The GAP497 C32 cell's shape: 32 closed-loop clients start
     /// together (one 32-lane initial cohort), and a second turn joins the
     /// running wave mid-window. Prompts are the row corpus's small ones
     /// (51/85/220 tokens); the 512-token answers are the cell's own
@@ -467,7 +546,7 @@ pub(crate) fn synthetic_trace(config: &SimConfig) -> Vec<Session> {
     sessions
 }
 
-/// The 32-lane replay as a trace: every client starts at the window's
+/// The GAP497 C32 cell as a trace: every client starts at the window's
 /// open (one 32-lane cohort), and its next request joins the running wave
 /// after a gap, so the window has continuous joins at the cell's widths.
 /// Prompts cycle through the row corpus's sizes; the seed only jitters the
@@ -535,6 +614,137 @@ pub(crate) fn restore_pair_trace(config: &SimConfig) -> Vec<Session> {
         .collect()
 }
 
+/// Read a `fleet-usage.csv` export, pick the busiest 360 s window, and
+/// rebuild each session's measured turns (prompt = input + cache_read,
+/// suffix = prompt - previous prompt - previous output).
+///
+/// Cell and session names are never printed; the trace is an internal
+/// usage log and only its aggregate shape is used.
+pub(crate) fn csv_trace(
+    path: &std::path::Path,
+    window_secs: u64,
+    max_sessions: usize,
+) -> anyhow::Result<Vec<Session>> {
+    #[derive(Clone)]
+    struct Row {
+        key: String,
+        at: f64,
+        prompt: usize,
+        output: u64,
+    }
+    let text = std::fs::read_to_string(path)?;
+    let mut rows = Vec::new();
+    for line in text.lines().skip(1) {
+        let fields: Vec<&str> = line.split(',').collect();
+        if fields.len() < 7 {
+            continue;
+        }
+        let input: usize = fields[3].parse().unwrap_or(0);
+        let cache_read: usize = fields[4].parse().unwrap_or(0);
+        let output: u64 = fields[6].parse().unwrap_or(0);
+        if output == 0 {
+            continue;
+        }
+        let at = parse_utc(fields[2])?;
+        rows.push(Row {
+            key: format!("{}\u{1}{}", fields[0], fields[1]),
+            at,
+            prompt: input + cache_read,
+            output,
+        });
+    }
+    rows.sort_by(|a, b| a.at.total_cmp(&b.at));
+    // The window with the most distinct sessions, then the most prompt
+    // work. Two pointers over the timestamp-sorted rows keep this linear
+    // (the export is ~38k rows); the count map is the active session set.
+    let mut best = (0usize, 0u64, 0usize);
+    let mut counts: std::collections::HashMap<&str, usize> = Default::default();
+    let mut work = 0u64;
+    let mut end_index = 0usize;
+    for index in 0..rows.len() {
+        let window_end = rows[index].at + window_secs as f64;
+        while end_index < rows.len() && rows[end_index].at < window_end {
+            *counts.entry(rows[end_index].key.as_str()).or_default() += 1;
+            work = work.saturating_add(rows[end_index].prompt as u64);
+            end_index += 1;
+        }
+        let score = (counts.len(), work, index);
+        if score > best {
+            best = score;
+        }
+        let key = rows[index].key.as_str();
+        if let Some(count) = counts.get_mut(key) {
+            *count -= 1;
+            work = work.saturating_sub(rows[index].prompt as u64);
+            if *count == 0 {
+                counts.remove(key);
+            }
+        }
+    }
+    let Some(best_row) = rows.get(best.2) else {
+        anyhow::bail!(
+            "the export has no measured turn in a {window_secs} s window (no row with output)"
+        );
+    };
+    let start = best_row.at;
+    let end = start + window_secs as f64;
+    let mut grouped: std::collections::BTreeMap<String, Vec<Row>> = Default::default();
+    for row in &rows {
+        if row.at >= start && row.at < end {
+            grouped
+                .entry(row.key.clone())
+                .or_default()
+                .push(row.clone());
+        }
+    }
+    let mut chosen: Vec<Vec<Row>> = grouped.into_values().collect();
+    chosen.sort_by(|a, b| {
+        let work = |rows: &[Row]| rows.iter().map(|r| r.prompt as u64).sum::<u64>();
+        work(b).cmp(&work(a))
+    });
+    chosen.truncate(max_sessions.max(1));
+    let mut sessions = Vec::with_capacity(chosen.len());
+    for (id, rows) in chosen.into_iter().enumerate() {
+        let mut turns = Vec::new();
+        for row in rows {
+            turns.push(Turn {
+                at: row.at - start,
+                prompt_tokens: row.prompt,
+                output: row.output,
+            });
+        }
+        if !turns.is_empty() {
+            sessions.push(Session { id, turns });
+        }
+    }
+    Ok(sessions)
+}
+
+fn parse_utc(text: &str) -> anyhow::Result<f64> {
+    // `2026-11-12T07:22:40.577Z`
+    let text = text.trim_end_matches('Z');
+    let (date, time) = text
+        .split_once('T')
+        .ok_or_else(|| anyhow::anyhow!("timestamp without T"))?;
+    let mut d = date.split('-');
+    let year: i64 = d.next().unwrap_or("0").parse().unwrap_or(0);
+    let month: i64 = d.next().unwrap_or("0").parse().unwrap_or(0);
+    let day: i64 = d.next().unwrap_or("0").parse().unwrap_or(0);
+    let mut t = time.split(':');
+    let hour: f64 = t.next().unwrap_or("0").parse().unwrap_or(0.0);
+    let minute: f64 = t.next().unwrap_or("0").parse().unwrap_or(0.0);
+    let second: f64 = t.next().unwrap_or("0").parse().unwrap_or(0.0);
+    // Days since the epoch (proleptic Gregorian), enough for ordering.
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Ok(days as f64 * 86_400.0 + hour * 3_600.0 + minute * 60.0 + second)
+}
+
 /// One measured client request.
 #[derive(Clone, Debug)]
 pub(crate) struct Exchange {
@@ -595,6 +805,9 @@ pub(crate) struct SimOutcome {
     /// every rank's last gate entries, the pending plan round and the
     /// front's join counters. `None` for a replay that finished.
     pub stuck: Option<String>,
+    /// The recorded front-load requests' whole answers; empty unless
+    /// [`SimConfig::recorded`] was set.
+    pub load_answers: Vec<LoadAnswer>,
     /// Every rank's replayed prefill launches, `(slot, graph)` in order.
     pub prefills: Vec<Vec<(i64, String)>>,
     /// Whether the configured perturbation fired at all.
@@ -702,29 +915,49 @@ fn sim_contracts(config: &SimConfig) -> crate::contract_stage::PackageContracts 
     contracts.serving_concurrency = config.max_batch as u64;
     contracts.serving_snapshots = config.snapshots as u64;
     contracts.model.cache.page_tokens = config.page_tokens as u64;
-    contracts.model.graphs = vec![
-        graph("init1", 1),
-        graph("restore1", 2),
-        graph("snapshot1", 3),
-        graph("prefill256", 4),
-        graph("prefill1024", 4),
-        graph("prefill4096", 4),
-        graph("decode1", 5),
-        graph("decode2", 5),
-        graph("decode4", 5),
-        graph("decode8", 5),
-        graph("decode16", 5),
-        graph("decode32", 5),
-    ];
-    if config.terminal_prefill {
-        for cap in [256, 1024, 4096] {
-            contracts
-                .model
-                .graphs
-                .push(graph(&format!("terminal_prefill{cap}"), 14));
+    if config.official_contract {
+        // The records the official package really declares, kept verbatim:
+        // the ladder may only name a graph the package ships. Their
+        // `inputs` stay as signed; the replay plan carries none of the
+        // token buffers, so those writes are skipped exactly like a
+        // diagnostic boot with a placeholder payload would skip them, and
+        // the scripted publication, not a device row, answers the launch.
+        contracts.model.graphs = crate::contract_stage::terminal_39dbfb93_contract().graphs;
+    } else {
+        contracts.model.graphs = vec![
+            graph("init1", 1),
+            graph("restore1", 2),
+            graph("snapshot1", 3),
+            graph("prefill256", 4),
+            graph("prefill1024", 4),
+            graph("prefill4096", 4),
+            graph("decode1", 5),
+            graph("decode2", 5),
+            graph("decode4", 5),
+            graph("decode8", 5),
+            graph("decode16", 5),
+            graph("decode32", 5),
+        ];
+        if config.terminal_prefill {
+            for cap in [256, 1024, 4096] {
+                contracts
+                    .model
+                    .graphs
+                    .push(graph(&format!("terminal_prefill{cap}"), 14));
+            }
         }
     }
-    if config.mtp {
+    if config.wide_spec.is_some() {
+        contracts.model.vocabulary = 248_320;
+        // `mtp_prefill_ladder` needs one publisher speculative twin in the
+        // package contract; the wide rehearsal's catalogue is the real
+        // package set, so name the same C32 shape here. The scripted MTP
+        // ladder never stages this graph's device frame.
+        let mut spec = graph("speculative32x1", 8);
+        spec.state_rows_per_request = 8;
+        spec.draft_cursor_lag = Some(0);
+        contracts.model.graphs.push(spec);
+    } else if config.mtp {
         contracts.model.vocabulary = 248_320;
         // The recovery cell's MTP boot installs the measured catalog for
         // routing, while the publisher ladder takes its rung names from
@@ -769,9 +1002,30 @@ pub(crate) fn sim_serving(
         ),
     };
     let mut serving = crate::serve::tests::replay_serving(false, &single_path_tokens, stopped);
+    serving.allow_ignore_eos = config.allow_ignore_eos;
     serving.contracts = sim_contracts(config);
+    if config.complete_graphs {
+        serving.graphs_ready = Arc::new(crate::serve::GraphSeedStatus::complete());
+    }
+    if config.native_tools
+        && config.front_port.is_some()
+        && std::env::var_os("SIM4_REHEARSE_DSV41").is_some()
+    {
+        // Rehearse the original agent request, including both system rows,
+        // rather than rewriting it to satisfy the Qwen test template.
+        crate::serve::agent_conformance::install_recipe_frontend(&mut serving);
+    } else if config.native_tools {
+        // The recorded sessions declare omp's tools; the replay's legacy
+        // template has no tool block. The Qwen fixture is a tool-capable
+        // rendered template whose markers the replay vocabulary already
+        // carries. Its one constraint is a single leading system row,
+        // which the front-load body normaliser satisfies.
+        let chat = crate::serve::tests::native_qwen_frontend();
+        serving.render.style = chat.style;
+        serving.chat = chat;
+    }
     if config.scripted_reply == ScriptedReply::ReasoningOnly {
-        // This template always opens thinking, and the letters never
+        // GLM-5.3's prompt always opens thinking, and the letters never
         // close it: every token streams as `reasoning_content`, even on a
         // request that asks for thinking off.
         let chat = crate::serve::tests::native_glm_frontend();
@@ -787,8 +1041,15 @@ pub(crate) fn sim_serving(
     serving.slot_hi = config.snapshots as i64 + config.max_batch as i64 + 8;
     serving.next_slot = 1;
     serving.snapshot_row_lo = 1;
-    serving.prefix_cache = true;
-    serving.session_cache = true;
+    // The official export's `prefill128` is its one complete rung without a
+    // terminal twin. A page-rounded cache checkpoint leaves a sub-page
+    // suffix, and the real package must prefill that suffix with the
+    // complete `prefill128` rather than a terminal chunk. The official
+    // ladder cell runs uncached so every measured turn is one full ladder
+    // and every prefill segment closes on a `terminal_prefill*` record;
+    // every other replay keeps both caches on, byte-identically.
+    serving.prefix_cache = !config.official_contract;
+    serving.session_cache = !config.official_contract;
     serving.prefix_boot = Some(sim_boot(config));
     serving.backed = Some(crate::serve::BackedPages {
         pages: 1 << 21,
@@ -826,6 +1087,10 @@ pub(crate) fn sim_serving(
     // chunk per launch) and removes only the per-boundary cut.
     serving.admission_prefill_chunk =
         usize::try_from(config.context_tokens).unwrap_or(usize::MAX);
+    if let Some(wide) = config.wide_spec.as_ref() {
+        wide.install(&mut serving);
+        serving.round_trace = crate::serve::round_trace::WorldRoundTrace::from_env();
+    }
     // The synthetic contract has no vision or tool surface, so the boot
     // self-test's optional steps skip exactly as they do on a text-only
     // production package.
@@ -834,7 +1099,7 @@ pub(crate) fn sim_serving(
     // One `Arc` for every rank, as the production boot shares its set.
     serving.api_keys = config.api_keys.clone();
     if config.mtp {
-        // The test catalog is shared with the serving seam; it
+        // The measured gb202 catalog is the serving seam's fixture; it
         // makes every batch lane eligible for the publisher MTP ladder.
         // The synthetic contract still owns the prefill graph names, so
         // the ladder is the production one against the replay catalogue.
@@ -924,6 +1189,8 @@ pub(crate) fn sim_world(config: &SimConfig) -> Arc<crate::rank_group::RankWorld>
     let gate = Duration::from_millis(config.gate_timeout_ms.max(1_000));
     let world = crate::rank_group::RankWorld::with_gate_timeout(vec![0, 1, 2, 3], gate)
         .expect("a four-rank replay world");
+    // Production installs the same boot policy in the public front and ranks.
+    world.install_request_auth(config.api_keys.clone());
     if config.self_test {
         let state = config
             .self_test_state
@@ -949,7 +1216,8 @@ fn decode_delay(
         let speed = config.speed.max(1);
         return Arc::new(move |width| {
             let at = width.saturating_sub(1).min(table.len().saturating_sub(1));
-            Duration::from_micros(table.get(at).copied().unwrap_or(0) / speed)
+            let us = table.get(at).copied().unwrap_or(0);
+            Duration::from_micros(us / speed)
         });
     }
     let base = config.decode_ms_min;
@@ -985,6 +1253,7 @@ fn run_rank(
     let (jobs, work) = std::sync::mpsc::sync_channel::<Job>(config.max_queue.max(1));
     let wave_delivery = Arc::new(crate::serve::WaveDelivery::default());
     let front_config = front::FrontConfig {
+        world: Some(Arc::clone(&world)),
         lane_witness: serving.lane_witness.clone(),
         drain: &crate::serve::drain::GLOBAL,
         limit: Arc::new(
@@ -1005,6 +1274,8 @@ fn run_rank(
         // configured allow-list so its probes grant like dispatch does.
         cors_origins: serving.cors_origins.clone(),
         self_test: world.self_test().cloned(),
+        dp_ep_pre_prep: None,
+        discovery: Some(Arc::new(front::DiscoverySnapshot::from_serving(serving))),
     };
     if std::env::var_os("SIM4_TRACE_RANK").is_some() {
         eprintln!(
@@ -1326,7 +1597,7 @@ fn run_rank(
                 eprintln!("[ sim4 rank ] rank {rank} untagged single done");
             }
         } else {
-            // An untagged cohort cannot pair its gate entry with a tagged peer.
+            // An untagged cohort in a multi-rank world is the #464 shape.
             // On main it votes at the shared gate with `u64::MAX` and no
             // peer can pair; the fixed tree refuses it as a request, not a
             // world abort.
@@ -1577,7 +1848,7 @@ fn http_post(
     probe: Option<&ClientDrop<'_>>,
 ) -> anyhow::Result<Option<(u16, String)>> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
-    // A zero `read_timeout_secs` means no client deadline. The CI deployment
+    // A zero `read_timeout_secs` means no client deadline. The CI fleet
     // shape uses it: a loaded debug host can take a wave past any short
     // wall-clock bound, and the replay watchdog aborts a stuck world.
     // A positive value is the fuzzer's short bound, which must fail a
@@ -1751,7 +2022,7 @@ fn error_code(response: &str) -> Option<String> {
 /// and 2 while the world is running. This is the only producer of
 /// `UNTAGGED_WAVE` gate entries: the world front tags every cohort it
 /// forms, so only a client that reaches a rank's own port produces the
-/// identity.
+/// #464 identity.
 fn inject_untagged(ports: std::sync::mpsc::Receiver<u16>, model_turns: usize) -> Vec<u16> {
     let mut threads = Vec::new();
     for port in ports {
@@ -2153,6 +2424,7 @@ pub(crate) fn poll_health_while_a_rank_builds(
                 crate::continuous::AdmissionMode::Wave
             },
             front_config.max_queue,
+            None,
         )
     });
     wait_for_front(front_port)?;
@@ -2206,6 +2478,7 @@ pub(crate) fn run_replay(
     let world = sim_world(config);
     let stop = Arc::new(AtomicBool::new(false));
     let exchanges = Arc::new(Mutex::new(Vec::new()));
+    let load_answers = Arc::new(Mutex::new(Vec::new()));
     let live_launch_logs: Vec<Arc<Mutex<Vec<super::hooks::LaunchRecord>>>> =
         (0..4).map(|_| Arc::new(Mutex::new(Vec::new()))).collect();
     let drop_launch_lens: Arc<Mutex<Option<Vec<usize>>>> = Arc::new(Mutex::new(None));
@@ -2214,6 +2487,14 @@ pub(crate) fn run_replay(
         Arc::new(Mutex::new(vec![None; 4]));
     let prefill_logs = Arc::new(Mutex::new(vec![Vec::new(); 4]));
     let perturbed = Arc::new(AtomicBool::new(false));
+    if let Some(case) = config
+        .perturbation
+        .filter(|case| case.input == super::RankLocalInput::ClockDeadline)
+    {
+        world
+            .test_step_board()
+            .expire_progress_deadline_at(case.at, Some((case.rank, Arc::clone(&perturbed))));
+    }
     let listeners: Vec<TcpListener> = (0..4)
         .map(|_| TcpListener::bind(("127.0.0.1", 0)))
         .collect::<std::io::Result<_>>()?;
@@ -2294,7 +2575,10 @@ pub(crate) fn run_replay(
     }
     drop(inject);
     wait_for_ranks(&ports, &world)?;
-    let front_port = free_port()?;
+    let front_port = match config.front_port {
+        Some(port) => port,
+        None => free_port()?,
+    };
     let _cohort = (config.initial_cohort > 0 || config.hang_ups > 0)
         .then(|| crate::world_proxy::hold_initial_cohort(front_port, config.initial_cohort));
     let front_world = Arc::clone(&world);
@@ -2321,6 +2605,7 @@ pub(crate) fn run_replay(
                 crate::continuous::AdmissionMode::Wave
             },
             front_config.max_queue,
+            None,
         )
     });
     // The front binds in its own thread. A trace whose first turn is due
@@ -2363,7 +2648,44 @@ pub(crate) fn run_replay(
     // trace's items (the restore arm's 58 pairs on 8 workers).
     let mut drivers = Vec::new();
     let total = sessions.len();
-    if config.client_threads > 0 && config.client_threads < total {
+    if let Some(recorded) = config.recorded.as_ref().map(Arc::clone) {
+        // The recorded front-load cell: every lane is one exact request
+        // body, released together so the world front forms one cohort.
+        let barrier = Arc::new(std::sync::Barrier::new(recorded.len() + 1));
+        for request in recorded.iter().cloned() {
+            let answers = Arc::clone(&load_answers);
+            let barrier = Arc::clone(&barrier);
+            let timeout = config.read_timeout_secs.max(1);
+            drivers.push(std::thread::spawn(move || {
+                barrier.wait();
+                let started = Instant::now();
+                let answer = match http_probe(
+                    front_port,
+                    &request.path,
+                    &request.headers,
+                    &request.body,
+                    timeout,
+                ) {
+                    Ok(answer) => LoadAnswer {
+                        lane: request.lane,
+                        status: answer.status,
+                        raw: answer.raw.into_bytes(),
+                        elapsed_us: u64::try_from(started.elapsed().as_micros())
+                            .unwrap_or(u64::MAX),
+                    },
+                    Err(error) => LoadAnswer {
+                        lane: request.lane,
+                        status: 0,
+                        raw: format!("{error:#}").into_bytes(),
+                        elapsed_us: u64::try_from(started.elapsed().as_micros())
+                            .unwrap_or(u64::MAX),
+                    },
+                };
+                answers.lock().expect("sim4 load answers").push(answer);
+            }));
+        }
+        barrier.wait();
+    } else if config.client_threads > 0 && config.client_threads < total {
         let queue = Arc::new(Mutex::new(
             sessions
                 .iter()
@@ -2431,7 +2753,7 @@ pub(crate) fn run_replay(
         let _ = driver.join();
     }
     // The injector's statuses are part of the outcome. Join it before the
-    // teardown so the assertion cannot race a detached thread.
+    // teardown so the #464 assertion cannot race a detached thread.
     let untagged_statuses = injector
         .map(|thread| thread.join().expect("direct injector"))
         .unwrap_or_default();
@@ -2501,6 +2823,10 @@ pub(crate) fn run_replay(
         launches,
         drop_launch_lens,
         exchanges,
+        load_answers: load_answers
+            .lock()
+            .map(|answers| answers.clone())
+            .unwrap_or_default(),
         prefills,
         untagged: untagged_statuses,
         probes,

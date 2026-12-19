@@ -1,0 +1,62 @@
+{
+  "package": "flarepack qwen3-0.6b-dense (inbox 2026-10-22)",
+  "package_id": "4ab9308599b381f258d9c6121b35bda319b02efec88106d635e6b118da2ce0b4",
+  "key_fingerprint": "850e63b741f73d6c3aeeace45b6c4884de9f60ce71dd23e311d35b93767365a2",
+  "publisher_profile": "david / local-development (this package's own key; the Gemma profile gives 0/4 and InvalidTag)",
+  "declared": {
+    "page_tokens": 64,
+    "vocabulary": 151936,
+    "max_sequence_tokens": 32768,
+    "pages": 80,
+    "prefill_chunk_size": 4096,
+    "concurrency": 8,
+    "graphs": 31,
+    "buffers": 58,
+    "vision": "none"
+  },
+  "acceptance": {
+    "prompt": "The capital of France is",
+    "prompt_ids_raw": [785, 6722, 315, 9625, 374],
+    "expected_first_ids": [12095, 13, 576, 6722, 315, 15344, 374],
+    "measured_first_ids": [12095, 13, 576, 6722, 315, 15344, 374],
+    "answer": " Paris. The capital of Italy is Rome",
+    "note": "raw ids, no chat template; graded token for token against flarepack's fp32 CPU oracle"
+  },
+  "ladder": {
+    "budget": 8,
+    "launches": 11,
+    "total": {"writes": 162, "bytes": 822196},
+    "names": ["init1-no-mtp", "prefill64-no-mtp", "snapshot1-no-mtp", "decode1 x7", "snapshot1-no-mtp"],
+    "per_graph": {
+      "init1-no-mtp": {"writes": 23, "bytes": 627476},
+      "prefill64-no-mtp": {"writes": 13, "bytes": 19496},
+      "snapshot1-no-mtp": {"writes": 21, "bytes": 19824},
+      "decode1": {"writes": 12, "bytes": 19368}
+    },
+    "note": "this package declares only the -no-mtp prefills and state graphs, so the ladder must fall back to them"
+  },
+  "timing": {
+    "gpu": "RTX PRO 6000 (97 GiB), cuda ordinal 0 of the claimed card",
+    "replay_seconds_min_of_3": {
+      "64_tokens_1_new": 0.157,
+      "4096_tokens_1_new": 0.354,
+      "4096_tokens_65_new": 0.591,
+      "8192_tokens_1_new": 0.803,
+      "8192_tokens_65_new": 1.109
+    },
+    "derived": {
+      "prefill_4032_tokens_tok_s": 20470,
+      "prefill_8192_tokens_whole_request_tok_s": 10200,
+      "decode_at_4k_context_tok_s": 270,
+      "decode_at_8k_context_tok_s": 209
+    },
+    "flarepack_reference": {
+      "prefill_8401_tokens_0_85s_tok_s": 9883,
+      "decode_at_8k_tok_s": 224
+    },
+    "method": "the 'Replay.' line times the launch loop after the package is loaded; rates are differences between configurations so load and init cancel"
+  },
+  "observed": {
+    "device_printf": "every snapshot launch of this package prints 'SCPYPAIR src=1 dst=2 expected=5 consumed=0 n=512' from a cubin (not ember code) - state_copy_rows_kernel is the likely owner"
+  }
+}

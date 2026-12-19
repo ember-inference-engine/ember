@@ -1,7 +1,10 @@
 use super::*;
 
+/// Receipt harness for the 4-lane publication: one `stream_delta` frame per
+/// chat lane and a two-frame protocol publication per lane. Run with
+/// `cargo test --release --bin ember -- --ignored --nocapture four_lane_publication_cost`.
 #[test]
-#[ignore = "sample harness; run with --release --ignored --nocapture"]
+#[ignore = "receipt harness; run with --release --ignored --nocapture"]
 fn four_lane_publication_cost() {
     let (tokenizer, _) = replay_tokenizer();
     let piece = tokenizer

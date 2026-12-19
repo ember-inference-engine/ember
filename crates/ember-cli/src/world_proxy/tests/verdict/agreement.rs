@@ -269,7 +269,10 @@ pub(super) fn a_front_record_read_failure_cannot_answer_a_sibling_lane() {
         let release = ReleaseOnDrop(Arc::clone(&lane_one));
         let lane_a = read_client(clients.remove(0));
         drop(release);
-        dispatch.join().unwrap().expect("continuous streaming cohort");
+        dispatch
+            .join()
+            .unwrap()
+            .expect("continuous streaming cohort");
         lane_a
     });
     assert!(
@@ -386,7 +389,7 @@ pub(super) fn every_protocol_reply_agrees_across_rank_clocks_and_ids() {
     assert_eq!(
         flavor_responses(FLAVOR1, "hi")["output"][0]["id"],
         "item_resp-ember-bb_0",
-        "only the generated identifier inside the item differs"
+        "the ticket's differing field is an item-wrapped minted id"
     );
     assert!(bodies_agree(&a, &b));
     assert!(!bodies_agree(&a, &responses("bye").1));
@@ -479,6 +482,8 @@ pub(super) fn every_generation_route_answers_on_a_two_rank_world() {
                     headers: Vec::new(),
                     body: body.into_bytes(),
                     stream,
+                    body_affinity_hash: None,
+                    body_content_prefixes: None,
                 },
                 head_at: Instant::now(),
                 _lane: crate::serve::drain::Lane::untracked(),
@@ -764,6 +769,8 @@ pub(super) fn a_lane_canceled_during_the_read_is_absence_not_a_rank_failure() {
         headers: Vec::new(),
         body: br#"{"messages":[]}"#.to_vec(),
         stream: false,
+        body_affinity_hash: None,
+        body_content_prefixes: None,
     };
     let dispatch = {
         let admission = Arc::clone(&admission);
@@ -1188,4 +1195,491 @@ pub(super) fn bench_four_rank_173k_prompt_token_ids_verdict_cost() {
         resps[0].body().len() / 1024,
         dom_med / fast_med
     );
+}
+
+#[test]
+pub(super) fn avx2_and_swar_verdict_primitives_match_bit_for_bit_across_all_boundaries() {
+    #[cfg(target_arch = "x86_64")]
+    use crate::world_proxy::verdict::{
+        common_prefix_len_avx2, find_json_string_special_avx2, find_lf_or_cr_avx2,
+        scan_compact_uint_prefix_avx2,
+    };
+    use crate::world_proxy::verdict::{
+        common_prefix_len_swar, find_json_string_special_swar, find_lf_or_cr_swar,
+        is_valid_utf8_fast, scan_compact_uint_prefix_swar, try_scan_and_match_compact_uint_array,
+    };
+
+    // 1. `is_valid_utf8_fast` vs `std::str::from_utf8` across pure ASCII, valid
+    //    multi-byte UTF-8, and invalid UTF-8 at every alignment `0..=72`.
+    for len in 0..=160 {
+        let ascii = vec![b'a'; len];
+        assert!(is_valid_utf8_fast(&ascii), "ascii len={len}");
+    }
+    let valid_seqs: [&[u8]; 3] = [
+        "\u{00e9}".as_bytes(),  // 2B
+        "\u{4e2d}".as_bytes(),  // 3B CJK
+        "\u{1f680}".as_bytes(), // 4B emoji
+    ];
+    let invalid_seqs: [&[u8]; 5] = [
+        &[0x80],
+        &[0xC3],
+        &[0xC0, 0xAF],
+        &[0xED, 0xA0, 0x80],
+        &[0xFF],
+    ];
+    for pos in 0..=72 {
+        for seq in valid_seqs {
+            let mut buf = vec![b'x'; 160];
+            buf[pos..pos + seq.len()].copy_from_slice(seq);
+            assert_eq!(
+                is_valid_utf8_fast(&buf),
+                std::str::from_utf8(&buf).is_ok(),
+                "valid utf8 pos={pos}"
+            );
+            assert!(is_valid_utf8_fast(&buf));
+        }
+        for seq in invalid_seqs {
+            let mut buf = vec![b'x'; 160];
+            buf[pos..pos + seq.len()].copy_from_slice(seq);
+            assert_eq!(
+                is_valid_utf8_fast(&buf),
+                std::str::from_utf8(&buf).is_ok(),
+                "invalid utf8 pos={pos}"
+            );
+            assert!(!is_valid_utf8_fast(&buf));
+        }
+    }
+    // Mixed valid CJK followed by large ASCII tail.
+    let mut mixed = "你好世界".as_bytes().to_vec();
+    mixed.extend(std::iter::repeat_n(b'7', 1024));
+    assert!(is_valid_utf8_fast(&mixed));
+    mixed[512] = 0xFE;
+    assert!(!is_valid_utf8_fast(&mixed));
+
+    // 2. `find_json_string_special`, `find_lf_or_cr`, `common_prefix_len` AVX2 vs SWAR.
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // String specials across all 256 byte values and offsets 0..=96,
+        // verifying `saw_non_ascii` ignores non-ASCII bytes AFTER the special.
+        for pos in 0..=96 {
+            for &special in &[0x00u8, 0x0a, 0x1f, b'"', b'\\'] {
+                for &before_na in &[false, true] {
+                    for &after_na in &[false, true] {
+                        let mut buf = vec![b'a'; 128];
+                        buf[pos] = special;
+                        if before_na && pos > 0 {
+                            buf[pos - 1] = 0xC3;
+                        }
+                        if after_na && pos + 1 < buf.len() {
+                            buf[pos + 1] = 0xFF;
+                        }
+                        let swar = find_json_string_special_swar(&buf, 0);
+                        // SAFETY: `is_x86_feature_detected!("avx2")` checked above.
+                        let avx2 = unsafe { find_json_string_special_avx2(&buf, 0) };
+                        assert_eq!(
+                            avx2, swar,
+                            "special=0x{special:02x} pos={pos} before_na={before_na} after_na={after_na}"
+                        );
+                        assert_eq!(avx2, Some((pos, before_na && pos > 0)));
+                    }
+                }
+            }
+        }
+        // Non-special high/boundary bytes must NOT trigger a match.
+        let mut plain = vec![b' '; 128];
+        plain[31] = 0x20;
+        plain[32] = 0x7F;
+        plain[63] = 0x80;
+        plain[64] = 0xFF;
+        assert_eq!(find_json_string_special_swar(&plain, 0), None);
+        // SAFETY: `is_x86_feature_detected!("avx2")` checked above.
+        assert_eq!(unsafe { find_json_string_special_avx2(&plain, 0) }, None);
+
+        // `find_lf_or_cr` across every offset 0..=100.
+        for pos in 0..=100 {
+            for &ch in b"\n\r" {
+                let mut buf = vec![b'z'; 128];
+                buf[pos] = ch;
+                let swar = find_lf_or_cr_swar(&buf, 0);
+                // SAFETY: `is_x86_feature_detected!("avx2")` checked above.
+                let avx2 = unsafe { find_lf_or_cr_avx2(&buf, 0) };
+                assert_eq!(avx2, swar, "lf/cr=0x{ch:02x} pos={pos}");
+                assert_eq!(avx2, Some((pos, ch)));
+            }
+        }
+        let no_nl = vec![b'z'; 128];
+        assert_eq!(find_lf_or_cr_swar(&no_nl, 0), None);
+        // SAFETY: `is_x86_feature_detected!("avx2")` checked above.
+        assert_eq!(unsafe { find_lf_or_cr_avx2(&no_nl, 0) }, None);
+
+        // `common_prefix_len` across lengths 0..=160 and every mismatch position.
+        for len in [0usize, 1, 7, 8, 31, 32, 33, 63, 64, 65, 127, 128, 159] {
+            let a = vec![0x42u8; len];
+            let mut b = a.clone();
+            // SAFETY: `is_x86_feature_detected!("avx2")` checked above.
+            assert_eq!(unsafe { common_prefix_len_avx2(&a, &b) }, len);
+            assert_eq!(common_prefix_len_swar(&a, &b), len);
+            for diff in 0..len {
+                b[diff] ^= 1;
+                let swar = common_prefix_len_swar(&a, &b);
+                // SAFETY: `is_x86_feature_detected!("avx2")` checked above.
+                let avx2 = unsafe { common_prefix_len_avx2(&a, &b) };
+                assert_eq!(avx2, swar, "len={len} diff={diff}");
+                assert_eq!(avx2, diff);
+                b[diff] ^= 1;
+            }
+        }
+    }
+
+    // 3. Compact non-negative integer array validation (AVX2 vs SWAR & fused
+    //    matcher vs exact RFC 8259 / 18-digit rules) across every 32-byte boundary.
+    let valid_18 = "123456789012345678";
+    let invalid_19 = "1234567890123456789";
+    for pad in 0..=36 {
+        let prefix = "1,".repeat(pad);
+
+        // (a) 18-digit element at offset `2*pad`: MUST be accepted by fused matcher.
+        let good = format!("[{prefix}{valid_18},0,42]");
+        assert_eq!(
+            try_scan_and_match_compact_uint_array(good.as_bytes(), 0, good.as_bytes(), 0),
+            Some(good.len()),
+            "18-digit element at pad={pad} must succeed"
+        );
+        // Single-byte mismatch at every byte inside `good` must return `None`.
+        for diff in 0..good.len() {
+            let mut other = good.as_bytes().to_vec();
+            other[diff] = if other[diff] == b'1' { b'2' } else { b'1' };
+            assert_eq!(
+                try_scan_and_match_compact_uint_array(good.as_bytes(), 0, &other, 0),
+                None,
+                "mismatch at diff={diff} pad={pad} must return None"
+            );
+        }
+
+        // (b) 19-digit element at offset `2*pad`: MUST return `None` so it falls back.
+        let over19 = format!("[{prefix}{invalid_19},0,42]");
+        assert_eq!(
+            try_scan_and_match_compact_uint_array(over19.as_bytes(), 0, over19.as_bytes(), 0),
+            None,
+            "19-digit element at pad={pad} must be rejected by fast path"
+        );
+
+        // (c) Leading zero (`01`, `00`) at offset `2*pad`: MUST return `None`.
+        for bad_tok in ["01", "00", "09"] {
+            let bad = format!("[{prefix}{bad_tok},42]");
+            assert_eq!(
+                try_scan_and_match_compact_uint_array(bad.as_bytes(), 0, bad.as_bytes(), 0),
+                None,
+                "leading zero {bad_tok} at pad={pad} must be rejected"
+            );
+        }
+
+        // (d) Adjacent comma (`,,`) and trailing comma (`,]`): MUST return `None`.
+        let adj = format!("[{prefix},42]");
+        let trail = format!("[{prefix}42,]");
+        assert_eq!(
+            try_scan_and_match_compact_uint_array(adj.as_bytes(), 0, adj.as_bytes(), 0),
+            None
+        );
+        assert_eq!(
+            try_scan_and_match_compact_uint_array(trail.as_bytes(), 0, trail.as_bytes(), 0),
+            None
+        );
+
+        // (e) AVX2 prefix scanner must always land on a valid element start <= SWAR/end.
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let inner = &good.as_bytes()[1..];
+            let mut i_swar = 0usize;
+            let mut i_avx2 = 0usize;
+            scan_compact_uint_prefix_swar(inner, &mut i_swar);
+            // SAFETY: `is_x86_feature_detected!("avx2")` checked above.
+            unsafe { scan_compact_uint_prefix_avx2(inner, &mut i_avx2) };
+            assert!(i_avx2 <= inner.len());
+            if i_avx2 > 0 {
+                assert_eq!(inner[i_avx2 - 1], b',', "avx2 must rewind to element start");
+            }
+            if i_swar > 0 {
+                assert_eq!(inner[i_swar - 1], b',', "swar must rewind to element start");
+            }
+        }
+    }
+}
+
+#[test]
+pub(super) fn verdict_fast_path_matches_decode_body_oracle_on_invalid_utf8_multi_span_and_streams()
+{
+    let wrap = |body: &[u8], ct: &str| -> Response {
+        let mut raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(body);
+        parse_response(raw).unwrap()
+    };
+
+    // 1. Invalid UTF-8 inside JSON string when volatile fields differ must stay
+    //    `Undecodable`, matching `decode_body` identically (no upfront `from_utf8`
+    //    bypass leak!).
+    let mut bad_a = br#"{"created":1,"choices":[{"text":"ok "#.to_vec();
+    bad_a.extend_from_slice(&[b'x'; 80]);
+    bad_a.push(0xFF);
+    bad_a.extend_from_slice(br#""}]}"#);
+    let mut bad_b = bad_a.clone();
+    bad_b[11] = b'2'; // differ only in volatile `created`
+    assert_eq!(compare_bodies(&bad_a, &bad_b), BodyAgreement::Undecodable);
+
+    // Invalid UTF-8 inside a rank-local dropped `ember.snapshot_slot` on peer `b`.
+    let good_ember = br#"{"created":1,"ember":{"snapshot_slot":"slot-0","ttft_ms":1.0},"x":1}"#;
+    let mut bad_ember = br#"{"created":2,"ember":{"snapshot_slot":"slot-"#.to_vec();
+    bad_ember.push(0x80);
+    bad_ember.extend_from_slice(br#"","ttft_ms":2.0},"x":1}"#);
+    assert_eq!(
+        compare_bodies(good_ember, &bad_ember),
+        BodyAgreement::Undecodable
+    );
+
+    // 2. Multi-span `ValidSpanCache` across 4 ranks: 4 distinct large (>256 B)
+    //    identical fields + differing `ember` + differing `created` + equal-length
+    //    tail-mismatch short-circuit check.
+    let long_reasoning = "step ".repeat(200);
+    let long_content = "answer ".repeat(200);
+    let prompt_ids: Vec<u32> = (0..500u32).map(|i| (i * 37) % 100_000).collect();
+    let token_ids: Vec<u32> = (0..200u32).map(|i| (i * 13 + 7) % 100_000).collect();
+    let make_multi = |rank: usize, drift_field: Option<&str>| -> Response {
+        let mut prompt_ids_local = prompt_ids.clone();
+        let mut token_ids_local = token_ids.clone();
+        let mut content_local = long_content.clone();
+        match drift_field {
+            Some("content") => content_local.push_str(" DRIFT"),
+            Some("prompt_token_ids") => prompt_ids_local[250] += 1,
+            Some("token_ids") => token_ids_local[100] += 1,
+            _ => {}
+        }
+        let body = serde_json::to_vec(&serde_json::json!({
+            "id": "chatcmpl-ember-same",
+            "object": "chat.completion",
+            "created": 1_700_000_000u64,
+            "model": "deepseek-v4.1",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "reasoning_content": long_reasoning,
+                    "content": content_local,
+                },
+                "finish_reason": "stop",
+                "token_ids": token_ids_local,
+            }],
+            "prompt_token_ids": prompt_ids_local,
+            // Same JSON byte length across ranks (`10.11` .. `10.14`) to exercise
+            // the equal-length tail-probe short-circuit in `compare_bodies_cached`.
+            "ember": {
+                "snapshot_slot": rank,
+                "ttft_ms": format!("10.1{}", rank + 1).parse::<f64>().unwrap(),
+            },
+        }))
+        .unwrap();
+        wrap(&body, "application/json")
+    };
+    let clean: Vec<Response> = (0..4).map(|r| make_multi(r, None)).collect();
+    assert_eq!(clean[0].body().len(), clean[1].body().len());
+    assert!(matches!(
+        compare_lane(&clean[0], clean.iter().enumerate().skip(1), false),
+        LaneComparison::Agree
+    ));
+    for field in ["content", "prompt_token_ids", "token_ids"] {
+        let drifted = make_multi(3, Some(field));
+        match compare_lane(
+            &clean[0],
+            [(1, &clean[1]), (2, &clean[2]), (3, &drifted)],
+            false,
+        ) {
+            LaneComparison::Differs { ranks } => {
+                assert_eq!(ranks.len(), 1, "drift field={field}");
+                assert_eq!(ranks[0].0, 3, "drift field={field}");
+            }
+            other => panic!(
+                "expected Differs on rank 3 for {field}, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+    }
+
+    // 3. 120-chunk SSE stream with valid UTF-8 CJK + differing keepalive counts
+    //    and terminal timings, plus 1-byte drift on chunk 90.
+    let make_sse = |rank: usize, drift_chunk: Option<usize>| -> Response {
+        let mut s = String::new();
+        for i in 0..120usize {
+            if i == 30 && rank % 2 == 1 {
+                s.push_str(": keep-alive\n\n");
+            }
+            let piece = if drift_chunk == Some(i) {
+                "DRIFT"
+            } else if i % 10 == 0 {
+                "你好\\nworld"
+            } else {
+                "token_piece_0123456789abcdef0123456789"
+            };
+            s.push_str(&format!(
+                "data: {{\"id\":\"chatcmpl-ember-same\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{piece}\"}},\"finish_reason\":null}}]}}\n\n"
+            ));
+        }
+        s.push_str(&format!(
+            "data: {{\"id\":\"chatcmpl-ember-same\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"choices\":[],\"ember\":{{\"ttft_ms\":12.{rank}}}}}\n\ndata: [DONE]\n\n"
+        ));
+        wrap(s.as_bytes(), "text/event-stream")
+    };
+    let sse_clean: Vec<Response> = (0..4).map(|r| make_sse(r, None)).collect();
+    assert!(matches!(
+        compare_lane(&sse_clean[0], sse_clean.iter().enumerate().skip(1), true),
+        LaneComparison::Agree
+    ));
+    let sse_drift = make_sse(2, Some(90));
+    match compare_lane(
+        &sse_clean[0],
+        [(1, &sse_clean[1]), (2, &sse_drift), (3, &sse_clean[3])],
+        true,
+    ) {
+        LaneComparison::Differs { ranks } => {
+            assert_eq!(ranks.len(), 1);
+            assert_eq!(ranks[0].0, 2);
+        }
+        other => panic!(
+            "expected SSE Differs on rank 2, got {:?}",
+            std::mem::discriminant(&other)
+        ),
+    }
+}
+
+#[test]
+#[ignore = "timed CPU receipt across 4 TP=4 verdict workloads"]
+pub(super) fn bench_verdict_four_rank_workloads_ab() {
+    let wrap = |body: Vec<u8>, ct: &str| -> Response {
+        let mut raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(&body);
+        parse_response(raw).unwrap()
+    };
+
+    // Workload 1: 173K prompt_token_ids (1,036 KiB/rank x 4 ranks).
+    let ids_173k: Vec<u32> = (0..173_000u32)
+        .map(|i| (i.wrapping_mul(2654435761)) % 128_000)
+        .collect();
+    let w1: Vec<Response> = (0..4)
+        .map(|rank| {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "id": format!("chatcmpl-ember-{rank:04x}"),
+                "object": "chat.completion",
+                "created": 1_700_000_000 + rank as u64,
+                "model": "deepseek-v4.1",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 173_000, "completion_tokens": 2, "total_tokens": 173_002},
+                "ember": {"ttft_ms": 20.1 + rank as f64 * 0.37, "itl_ms": [1.1], "replay_seconds": 0.02},
+                "prompt_token_ids": ids_173k,
+            }))
+            .unwrap();
+            wrap(body, "application/json")
+        })
+        .collect();
+
+    // Workload 2: Large multi-field response (64 KiB reasoning+content + 32K prompt_token_ids + 2K token_ids + equal-len ember tail).
+    let reasoning_32k =
+        "Reasoning step: checking invariants and memory layout across ranks. ".repeat(480);
+    let content_32k =
+        "The final verified implementation passes every differential check cleanly. ".repeat(440);
+    let ids_32k: Vec<u32> = (0..32_768u32)
+        .map(|i| (i.wrapping_mul(1664525).wrapping_add(1013904223)) % 128_000)
+        .collect();
+    let out_2k: Vec<u32> = (0..2_048u32).map(|i| (i * 97 + 11) % 128_000).collect();
+    let w2: Vec<Response> = (0..4)
+        .map(|rank| {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "id": "chatcmpl-ember-same",
+                "object": "chat.completion",
+                "created": 1_700_000_000u64,
+                "model": "deepseek-v4.1",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "reasoning_content": reasoning_32k,
+                        "content": content_32k,
+                    },
+                    "finish_reason": "stop",
+                    "token_ids": out_2k,
+                }],
+                "usage": {"prompt_tokens": 32_768, "completion_tokens": 2_048, "total_tokens": 34_816},
+                "prompt_token_ids": ids_32k,
+                "ember": {"snapshot_slot": rank, "ttft_ms": format!("15.1{}", rank + 1).parse::<f64>().unwrap()},
+            }))
+            .unwrap();
+            wrap(body, "application/json")
+        })
+        .collect();
+
+    // Workload 3: 500-chunk SSE stream (~95 KiB/rank x 4 ranks).
+    let w3: Vec<Response> = (0..4)
+        .map(|rank| {
+            let mut s = String::with_capacity(110_000);
+            for i in 0..500usize {
+                if i == 250 && rank == 1 {
+                    s.push_str(": keep-alive\n\n");
+                }
+                s.push_str(&format!(
+                    "data: {{\"id\":\"chatcmpl-ember-same\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"chunk_{i:04}_payload_text_0123456789abcdef\"}},\"finish_reason\":null}}]}}\n\n"
+                ));
+            }
+            s.push_str(&format!(
+                "data: {{\"id\":\"chatcmpl-ember-same\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"choices\":[],\"ember\":{{\"ttft_ms\":18.{rank}5}}}}\n\ndata: [DONE]\n\n"
+            ));
+            wrap(s.into_bytes(), "text/event-stream")
+        })
+        .collect();
+
+    // Workload 4: 500-line NDJSON stream (~65 KiB/rank x 4 ranks).
+    let w4: Vec<Response> = (0..4)
+        .map(|rank| {
+            let mut s = String::with_capacity(80_000);
+            for i in 0..500usize {
+                s.push_str(&format!(
+                    "{{\"model\":\"deepseek-v4.1\",\"created_at\":\"2026-12-16T00:00:00Z\",\"message\":{{\"role\":\"assistant\",\"content\":\"ndjson_tok_{i:04}_payload_0123456789\"}},\"done\":false}}\n"
+                ));
+            }
+            s.push_str(&format!(
+                "{{\"model\":\"deepseek-v4.1\",\"created_at\":\"2026-12-16T00:00:01Z\",\"message\":{{\"role\":\"assistant\",\"content\":\"\"}},\"done\":true,\"total_duration\":10000{rank}}}\n"
+            ));
+            wrap(s.into_bytes(), "application/x-ndjson")
+        })
+        .collect();
+
+    for (label, resps, streaming) in [
+        ("w1_173k_prompt_ids", &w1, false),
+        ("w2_64k_multi_span", &w2, false),
+        ("w3_500_sse_chunks", &w3, true),
+        ("w4_500_ndjson_lines", &w4, true),
+    ] {
+        assert!(matches!(
+            compare_lane(&resps[0], resps.iter().enumerate().skip(1), streaming),
+            LaneComparison::Agree
+        ));
+        let mut times = Vec::with_capacity(11);
+        for _ in 0..11 {
+            let t0 = Instant::now();
+            let cmp = compare_lane(&resps[0], resps.iter().enumerate().skip(1), streaming);
+            assert!(matches!(cmp, LaneComparison::Agree));
+            times.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "[ verdict bench ] {label} ({} KiB/rank x4): median={:.3} ms (min={:.3} ms)",
+            resps[0].body().len() / 1024,
+            times[5],
+            times[0]
+        );
+    }
 }

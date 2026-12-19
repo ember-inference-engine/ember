@@ -135,7 +135,7 @@ impl Serving {
                     }
                 }
                 DenseStepAction::Prefetch => {
-                    // A split ladder keeps its per-step launch count;
+                    // A split ladder keeps its per-step launch count (#257);
                     // only the successor scheduler step prefetches.
                 }
             }

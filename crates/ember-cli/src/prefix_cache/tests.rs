@@ -1,6 +1,9 @@
 //! The prefix-cache model's unit tests. Moved out of `prefix_cache.rs` unchanged.
 use super::*;
 
+// The reference geometry throughout: 128-token pages (the store's flares
+// and pkg31, docs/37-cache-plane-geometry.md; the 128-token page constant) and a
+// 4-row snapshot ring.
 const PAGE: u32 = 128;
 const RING: (i64, i64) = (2, 5);
 const RENDER: RenderIdentity = RenderIdentity { style: 0, thinking: false };
@@ -121,8 +124,203 @@ fn sim_backed(pages: u64) -> Sim {
     Sim::new(PAGE, Some(pages))
 }
 
+// ---- real-package fixtures: the committed package artifacts ---------
+
+fn fixtures_dir() -> String {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures").to_string()
+}
+
+/// The flarepack `qwen3.5-0.8b` pack's declarations, from the committed
+/// copies of its two contract records. Every number here is read from the
+/// fixture, not written from the docs.
+#[test]
+fn real_package_geometry_matches_the_flarepack_qwen35_layout() {
+    let base = fixtures_dir();
+    let mc = ember_core::parse_model_contract(
+        &std::fs::read(format!("{base}/flarepack-qwen35-contract.bin")).unwrap(),
+    )
+    .expect("the fixture carries a model contract");
+    let sv = ember_core::ServingContract::parse(
+        &std::fs::read(format!("{base}/flarepack-qwen35-index.bin")).unwrap(),
+    )
+    .expect("the fixture carries a serving contract");
+
+    // The declarations the boot reads.
+    assert_eq!(sv.model_id, "Qwen/Qwen3.5-0.8B");
+    assert_eq!(mc.vocabulary, 248_320);
+    assert_eq!(sv.pages, 96, "KV pages the pack prepares");
+    assert_eq!(sv.state_rows, 134);
+    assert_eq!(sv.snapshots, 118, "ring end (slot_hi)");
+    assert_eq!(sv.max_sequence_tokens, 4096);
+
+    // The cache path exists: the pack declares the graphs it needs.
+    let mut kinds: BTreeMap<u64, usize> = BTreeMap::new();
+    for g in &mc.graphs {
+        *kinds.entry(g.kind).or_default() += 1;
+    }
+    for (kind, name) in [(2, "restore"), (3, "snapshot"), (4, "prefill"), (5, "decode")] {
+        assert!(
+            kinds.get(&kind).copied().unwrap_or(0) > 0,
+            "the pack declares no {name} graph: {kinds:?}"
+        );
+    }
+    // The two page tables the contract names, in order.
+    assert_eq!(mc.cache.page_tables.len(), 2);
+    assert_eq!(mc.cache.page_tables[0].buffer, "page_tables");
+    assert_eq!(mc.cache.page_tables[1].buffer, "draft_page_tables");
+
+    // H0: the two page-size declarations disagree on this pack, and the
+    // boot must refuse rather than pick one silently.
+    assert_eq!(mc.cache.page_tokens, 16, "cache contract");
+    assert_eq!(sv.page_tokens, 64, "serving contract");
+    assert_eq!(
+        Geometry::build(16, 64, sv.snapshots as i64, 1, 256, Some(sv.pages)),
+        Err(GeometryFault::PageTokens { cache: 16, serving: 64 })
+    );
+    // The arithmetic that makes it matter: only the serving size can back
+    // the declared context out of 96 pages.
+    assert_eq!(sv.pages * mc.cache.page_tokens, 1536);
+    assert!(sv.pages * mc.cache.page_tokens < sv.max_sequence_tokens);
+    assert!(sv.pages * sv.page_tokens >= sv.max_sequence_tokens);
+
+    // With the cache contract's size (what `serve` stages today) the
+    // geometry is drivable, and its numbers are the pack's, not the docs'.
+    let g = Geometry::new(16, sv.snapshots as i64, 2, 256, Some(sv.pages)).unwrap();
+    assert_eq!(g.rows.live, (1, 2));
+    assert_eq!(g.rows.snapshot, (3, 118), "ring above the live rows (I9)");
+    assert_eq!(g.span(300), 288, "page-rounded at 16, not at 128");
+    assert_eq!(g.span(288), 272);
+    assert_eq!(g.span(16), 0, "one whole page leaves no suffix to prefill");
+    assert_eq!(g.window_pages(300, 16), 20, "ceil(316/16)");
+    assert!(g.window_pages(1500, 16) <= sv.pages);
+    assert!(g.window_pages(2000, 16) > sv.pages, "past the backed window");
+    // Today's numbering aliases on the real rows as soon as batching does.
+    assert!(!Rows::serve_today(16, sv.snapshots as i64).is_disjoint());
+    let rows = Rows::reserved(16, sv.snapshots as i64).expect("two ring rows");
+    assert!(rows.is_disjoint());
+    assert_eq!(rows.snapshot, (17, 118));
+}
+
+/// The flarepack pack's *plan* view: the committed staging shapes. This is
+/// what the runtime stages, so the hook geometry has to agree with it.
+#[test]
+fn real_package_staging_agrees_with_the_geometry() {
+    let base = fixtures_dir();
+    let raw = std::fs::read(format!("{base}/flarepack-qwen35-staging.json")).unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let shape = |graph: &str, buffer: &str| -> Vec<u64> {
+        doc[graph]
+            .as_array()
+            .unwrap_or_else(|| panic!("{graph} is not staged"))
+            .iter()
+            .find(|e| e["buffer"] == buffer)
+            .unwrap_or_else(|| panic!("{graph} does not stage {buffer}"))["shape"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect()
+    };
+    // One lane per admission row; the page table is per lane.
+    assert_eq!(shape("prefill128", "query_lengths"), vec![16]);
+    assert_eq!(shape("prefill128", "page_tables"), vec![16, 4096]);
+    assert_eq!(shape("prefill128", "request_state_rows"), vec![16, 8]);
+    // The vocabulary the histogram is sized for is the contract's.
+    assert_eq!(shape("init1", "admission_histogram"), vec![16, 248_320]);
+    let pages_per_request = 4096 / 16;
+    assert_eq!(pages_per_request, 256, "one request's share of the table");
+
+    // The rows a snapshot stages: destination and endpoint on `init1` and
+    // `snapshot1` only — the snapshot row role the model audits (I3).
+    for graph in ["init1", "snapshot1"] {
+        assert_eq!(shape(graph, "state_destination_slots"), vec![16]);
+        assert_eq!(shape(graph, "state_expected_consumed"), vec![16]);
+        assert_eq!(shape(graph, "state_source_slots"), vec![16]);
+    }
+    for graph in ["prefill128", "decode1"] {
+        assert!(
+            doc[graph]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["buffer"] != "state_expected_consumed"),
+            "{graph} must not stage a snapshot endpoint"
+        );
+    }
+
+    // Geometry from the pack's own plan numbers.
+    let g = Geometry::new(16, 118, 2, pages_per_request, Some(96)).unwrap();
+    assert_eq!(g.pages_per_request, 256);
+    assert_eq!(g.window_pages(300, 16), 20);
+    assert!(g.window_pages(4000, 16) <= 4096);
+    let table = SoundTable::from_geometry(&g, RowAliasing::PerSlot).unwrap();
+    assert_eq!(table.rows(), g.rows);
+}
+
+/// The v4 `gb202` plan, from the committed manifest: the lane count, the
+/// page table, and the completion-record table the model reads per slot.
+#[test]
+fn real_v4_plan_pages_and_records_match_the_hook_contract() {
+    let base = fixtures_dir();
+    let raw = std::fs::read(format!("{base}/gb202-manifest.bin")).unwrap();
+    let dir = ember_core::Manifest::parse(&raw).unwrap().directory().unwrap();
+    let plan = ember_core::LoadPlan::build(&dir).unwrap();
+    assert_eq!(plan.concurrency, 16);
+    assert_eq!(plan.graphs, 88, "the count docs/55's catalog read");
+
+    let buffer = |name: &str| {
+        plan.buffers
+            .iter()
+            .find(|b| b.name == name)
+            .unwrap_or_else(|| panic!("the plan declares no {name}"))
+    };
+    let page_tables = buffer("page_tables");
+    assert_eq!(page_tables.shape, vec![16, 4096]);
+    let pages_per_request = page_tables.shape[1] / plan.concurrency;
+    assert_eq!(pages_per_request, 256, "`Serving::pages_per_request`'s share");
+
+    // The completion table is `[frames, physical slots, words]` and the row
+    // is the ABI-4 24 words the speculative model decodes.
+    let records = buffer("completion_records");
+    assert_eq!(records.shape, vec![2, 16, 24]);
+    assert_eq!(records.shape[1], plan.concurrency, "one row per lane");
+    assert_eq!(records.shape[2], 24, "ABI-4 row width");
+    // A live row per lane must fit the pool the plan charges for.
+    assert!(plan.state_pool_bytes > 0);
+    // The KV planes are declared, not stored: the manifest names the address
+    // and a declared size, and the payload carries no bytes.
+    let kv: Vec<_> = plan.allocations.iter().filter(|a| a.name.starts_with("kv-")).collect();
+    assert!(!kv.is_empty(), "the plan names KV planes");
+    assert!(kv.iter().all(|a| a.size == 0 && a.declared > 0));
+
+    // Geometry from the plan's own numbers, at the page size the store's
+    // packs use (docs/37): the window arithmetic and the lane ceiling hold.
+    let g = Geometry::new(128, 64, plan.concurrency as usize, pages_per_request as i64, None).unwrap();
+    assert_eq!(g.max_batch, 16);
+    assert_eq!(g.rows.live, (1, 16));
+    assert_eq!(g.rows.snapshot, (17, 64));
+    assert_eq!(g.span(300), 256);
+    assert_eq!(g.window_pages(300, 16), 3);
+    // One request's share is 256 page ids. At 128 tokens a page that is
+    // 32,768 tokens of prompt+answer; the page *after* it needs a page the
+    // table does not give this lane. (Both sides are pages: 255/256/257, not
+    // pages against tokens.)
+    assert_eq!(g.window_pages(255 * 128, 0), 255);
+    assert_eq!(g.window_pages(256 * 128, 0), 256);
+    assert_eq!(g.window_pages(256 * 128 + 1, 0), 257);
+    assert!(
+        g.window_pages(256 * 128 + 1, 0) > g.pages_per_request as u64,
+        "one token past the share needs a page id this lane does not own"
+    );
+    // The declared context (2,048 pages at 128 tokens) is eight times the
+    // lane share, so the *backed* bound refuses a long request, not the share.
+    assert_eq!(2048 / pages_per_request, 8);
+}
+
 // ---- the hook surface a boot and a request use -----------------------
 
+/// The production ledger records what `serve` stages, and the audits read it
+/// exactly as they read the test double (`docs/68` H7).
 #[test]
 fn the_staging_ledger_drives_the_audits() {
     let mut ledger = Ledger::new(PAGE, Some(8));
@@ -157,6 +355,9 @@ fn the_staging_ledger_drives_the_audits() {
         matches!(audit_pages(&fresh, 128, PAGE, t1), Err(Refusal::AliasedPages)),
         "an unwritten page cannot back a prefix"
     );
+    // `None` means the boot mapped no plane of its own: there is no page
+    // bound (`docs/43`), so every staged page is recorded, and a page it never
+    // wrote still cannot back a prefix.
     let mut unbounded = Ledger::new(PAGE, None);
     let tu = unbounded.begin_request();
     unbounded.wrote_pages(0, 3);
@@ -167,6 +368,8 @@ fn the_staging_ledger_drives_the_audits() {
         matches!(audit_pages(&unbounded, 513, PAGE, tu), Err(Refusal::AliasedPages)),
         "the fifth page was never written"
     );
+    // The H7 formula carries a lane's page base: a write at base 256 must not
+    // touch lane 0's prefix at pages 0..3.
     let mut lanes = Ledger::new(PAGE, Some(512));
     let t_lane0 = lanes.begin_request();
     lanes.wrote_pages(0, 2);
@@ -194,6 +397,7 @@ fn the_staging_ledger_drives_the_audits() {
     );
 }
 
+/// H0–H2: a boot forms one [`Geometry`], and every count is checked once.
 #[test]
 fn geometry_is_validated_and_owns_the_span() {
     // max_batch 1 reproduces today's ring; batching moves it up.
@@ -211,6 +415,8 @@ fn geometry_is_validated_and_owns_the_span() {
         Geometry::new(PAGE, 3, 2, 64, None),
         Err(RowRoleError::NoRoom { live_hi: 2, snapshot_hi: 3 })
     );
+    // A ring with fewer than two rows cannot satisfy I8, so it is refused;
+    // an inverted ring is its own refusal (D12), not an empty one.
     assert!(matches!(
         SoundTable::with_batch(1, 5, 2, RowAliasing::PerSlot),
         Err(RowRoleError::Inverted { .. })
@@ -227,6 +433,8 @@ fn geometry_is_validated_and_owns_the_span() {
     assert!(Geometry::build(PAGE, PAGE + 1, RING.1, 1, 64, None).is_err());
 }
 
+/// D1/D8 at the seam: a caller that saw images but cannot identify them
+/// gets no hit, rather than a hit on another picture's KV.
 #[test]
 fn an_unidentifiable_image_is_never_admitted() {
     let mut table = SoundTable::new(RING.0, RING.1, RowAliasing::PerSlot);
@@ -282,9 +490,19 @@ fn a_hit_maps_to_the_resume_struct_and_a_metric_code() {
     assert!(codes.iter().all(|c| *c != "hit"));
 }
 
+// ---- ticket fixture 1    // ---- ticket fixture 1: same prefix, different suffix -----------------
+
 /// Two requests sharing a page-aligned prefix but diverging after it:
 /// the hit must restore exactly the shared span and prefill each suffix.
 ///
+/// What the *re-ask* may hit depends on what the pool can prove — the
+/// point this fixture pins. Under the measured pool (any snapshot write
+/// may occupy any entry's rows) the hit's own store empties the cache,
+/// so the re-ask honestly declines (docs/33: "a resumed request does
+/// not re-cache"). Under per-row proven ownership the entry the hit
+/// restored from is still audibly true — its row was untouched, and the
+/// suffix prefill wrote only pages past the prefix — so the re-ask hits
+/// the same 256 again.
 #[test]
 fn same_prefix_different_suffix_hits_at_the_shared_span() {
     let a = text(300, 1);
@@ -340,6 +558,8 @@ fn same_prefix_different_suffix_hits_at_the_shared_span() {
     );
 }
 
+// ---- ticket fixture 2: same text, different image --------------------
+
 /// The headline alias: identical prompt bytes, same patch count, a
 /// different picture. Legacy admits (byte identity only) and restores KV
 /// computed for the other image; sound refuses on image identity — and
@@ -390,6 +610,8 @@ fn same_text_different_image_is_refused_by_identity() {
     }
 }
 
+// ---- ticket fixture 3: two conversations sharing a prefix ------------
+
 /// Conversations A and B share a system prompt; A extends, B asks
 /// something else. Whatever entry survives, a hit is granted only when
 /// the row ledger says the row holds the claimed span.
@@ -417,6 +639,9 @@ fn two_conversations_never_cross_restore() {
         Ok(hit) => assert_eq!(hit.prefix_len, 128),
         other => panic!("B must continue the shared prefix: {other:?}"),
     }
+    // A's longer turn may hit only the 128-token span the surviving
+    // entry audibly holds: B's turn was itself a resume, so its store
+    // was suppressed (I4) and no 256-token entry exists to grant.
     match cycle(&mut table, &mut sim, &a_long, 16, true) {
         Ok(hit) => assert_eq!(hit.prefix_len, 128, "the audited span the row holds"),
         Err(Refusal::StaleRow { .. }) | Err(Refusal::AliasedPages) => {}
@@ -430,6 +655,8 @@ fn two_conversations_never_cross_restore() {
         );
     }
 }
+
+// ---- ticket fixture 4: evict-and-restore -----------------------------
 
 /// The ring wraps onto a live entry's row; a request for the evicted
 /// prefix must miss, not restore the new occupant's state — and even a
@@ -459,6 +686,8 @@ fn evict_and_restore_refuses_the_wrapped_row() {
     }
 }
 
+// ---- ticket fixture 5: out-of-order lanes / generations --------------
+
 /// Two requests claim generations g and g+1; snapshots land in either
 /// order. A restore is sound only at the generation and consumption the
 /// row actually holds — the epoch gate the maintenance kernel enforces
@@ -484,7 +713,7 @@ fn out_of_order_lanes_cannot_restore_a_stale_generation() {
     assert!(sim.audit_row(slot2, 256, g2).is_ok());
     // The same row claimed at the other lane's generation is stale.
     assert!(matches!(sim.audit_row(slot1, 256, g2), Err(Refusal::StaleRow { .. })));
-    // And the row's consumption advanced past the
+    // And the docs/29 shape: the row's consumption advanced past the
     // claim (slot 5 written at 124, restore declaring 64).
     sim.snapshot(slot1, 124, g1);
     assert!(matches!(sim.audit_row(slot1, 64, g1), Err(Refusal::StaleRow { .. })));
@@ -526,6 +755,11 @@ fn out_of_order_lanes_cannot_restore_a_stale_generation() {
     }
 }
 
+// ---- ticket fixture 6: cache-budget clamp ----------------------------
+
+/// A hit is not exempt from the boot's page bound: a clamped cache that
+/// cannot back prompt+budget refuses with ContextLimit even when the
+/// prefix matches (docs/43's 400, applied to resumes).
 #[test]
 fn clamped_budget_refuses_a_hit_that_does_not_fit() {
     let mut table = SoundTable::new(RING.0, RING.1, RowAliasing::NewestSnapshotOnly);
@@ -550,6 +784,8 @@ fn clamped_budget_refuses_a_hit_that_does_not_fit() {
         other => panic!("the boot's page bound must bound resumes too: {other:?}"),
     }
 }
+
+// ---- ticket fixture 7: repeated tokens -------------------------------
 
 /// Periodic prompts defeat sloppy identity: the compare is over exact
 /// spans, so a shorter repeat is not a continuation, and a longer one
@@ -623,6 +859,8 @@ fn a_closing_endpoint_stores_nothing() {
     );
 }
 
+/// A resumed request never stores (docs/29's `'The '`): its snapshot is
+/// one restore removed from a prefill.
 #[test]
 fn a_resumed_request_stores_nothing() {
     let mut table = SoundTable::new(RING.0, RING.1, RowAliasing::PerSlot);
@@ -673,6 +911,12 @@ fn a_batch_snapshot_write_invalidates_entries() {
     );
 }
 
+/// Legacy reproduces the docs/29 §9 numbers end to end, pre-guard: P1
+/// (81 tokens) stores a 64-token entry; turn 4 (124 tokens) hits at 64
+/// and its own snapshot lands at 124; the pre-guard store keeps
+/// advertising 64 off that row; the repeat (145 tokens) restores a row
+/// the audit rejects. With today's `resumed` guard the same turn 4
+/// stores nothing, so the repeat honestly misses.
 #[test]
 fn legacy_reproduces_the_docs29_wrong_consumed_restore() {
     let p = |n: usize| (0..n).map(|i| 1000 + i as u32).collect::<Vec<u32>>();
@@ -689,18 +933,24 @@ fn legacy_reproduces_the_docs29_wrong_consumed_restore() {
     assert_eq!((len, slot), (64, s1));
     sim.prefill(0, 4);
     sim.snapshot(s4, 124, g4);
+    // Pre-guard behaviour (the store that existed when docs/29 measured):
+    // the entry now claims 64 off a row written at 124.
     let mut pre_guard = legacy.clone();
     pre_guard.remember(&p(124), s4, false);
     let (len5, slot5) = {
         let (l, s, _, _) = pre_guard.admit(&p(145)).expect("still byte-hits");
         (l, s)
     };
-    assert_eq!((len5, slot5), (64, s4), "slot 5 at 124, claiming 64");
+    assert_eq!((len5, slot5), (64, s4), "the docs/29 shape: slot 5 at 124, claiming 64");
     assert_eq!(sim.row(slot5), Some((124, g4)));
     assert!(matches!(
         sim.audit_row(slot5, 64, g4),
         Err(Refusal::StaleRow { .. })
     ));
+    // Today's guard: a resumed request stores nothing — and
+    // remember_prefix clears the whole cache first (`remember_prefix`'s clear), so
+    // the repeat honestly declines to a full prefill (docs/33: "a
+    // resumed request does not re-cache").
     legacy.remember(&p(124), s4, true);
     assert!(
         legacy.entry.is_none(),
@@ -788,6 +1038,7 @@ fn sound_refuses_batch_restores_without_rebind() {
         cycle(&mut table, &mut sim, &p, 16, true),
         Err(Refusal::Identity)
     ));
+    // I7: lane 0 of a batch is a batch lane, not the single path.
     for lane in [0usize, 1] {
         match table.admit(&p, 16, Path::Batch { lane }, Request::default(), &Capabilities::default(), &sim) {
             Err(Refusal::BatchRestoreUnsupported) => {}
@@ -821,6 +1072,11 @@ fn sound_refuses_batch_restores_without_rebind() {
 
 // ---- row roles: live state rows vs the snapshot ring -----------------
 
+/// D11: `serve` numbers the live state rows `1 + lane` (`Live::state_slot = 1 + i`) and
+/// the snapshot ring `2..=slot_hi` (the package's declared ring), so with
+/// `--max-batch 2` lane 1's live row **is** the row lane 0's snapshot
+/// wrote. One pool, two roles, no separation — the live write destroys the
+/// snapshot and a later restore reads the wrong request's state.
 ///
 /// The contract requires disjoint roles, the model refuses a boot that
 /// overlaps them, and the pool ledger shows what the overlap would cost.
@@ -866,6 +1122,11 @@ fn live_state_rows_must_not_overlap_the_snapshot_ring() {
     assert_eq!(ok.live_owner(2), Some(1));
 }
 
+/// The I9 boot guard must reject a ring that is not a ring. Two holes were
+/// accepted by the pre-fix code: `Rows::reserved` **invented** a snapshot
+/// row above the package's declared pool, and `Rows::check` accepted an
+/// inverted `[start, end)` as disjoint. The test pinned that behaviour
+/// first; these assertions are the flips.
 #[test]
 fn row_ring_guard_rejects_a_fabricated_or_inverted_ring() {
     // A package that declares 8 snapshot rows cannot host `--max-batch 10`:
@@ -877,6 +1138,8 @@ fn row_ring_guard_rejects_a_fabricated_or_inverted_ring() {
             rows: Rows { live: (1, 10), snapshot: (11, 8) }
         })
     );
+    // Exactly one declared ring row above the live rows is not enough for
+    // I8, and no row is fabricated to make up the second.
     assert_eq!(
         Rows::reserved(10, 11),
         Err(RowRoleError::NoRoom {
@@ -992,6 +1255,11 @@ fn a_two_lane_batch_keeps_lane_zeros_checkpoint() {
 
 // ---- Entries are read only within their continuation mode -----------
 
+/// The namespace rule as the table sees it: a checkpoint is readable only
+/// by a request of the mode that wrote it, and the other mode's store is
+/// still a valid checkpoint for its own readers. That is what lets an
+/// `--mtp` server keep a resident prefix without ever restoring a dense
+/// row through the speculative ladder (docs/442 §4.3).
 #[test]
 fn entries_are_read_only_within_their_continuation_mode() {
     let mut table = SoundTable::new(RING.0, RING.1, RowAliasing::PerSlot);
@@ -1060,6 +1328,14 @@ fn entries_are_read_only_within_their_continuation_mode() {
 
 // ---- A checkpoint is readable only by the arm that staged it ---------
 
+/// The arm rule as the table sees it. The mode is a boot fact; the arm is
+/// policy inside one boot, and it decides what the row holds. A
+/// continuation-mode request restores the row as its own absorbing prefill
+/// staged it, so a dense-arm checkpoint (the default path's first turn,
+/// before the arm has a measured rate) is a miss — not a hit that reads an
+/// execution block the dense arm never wrote. The reverse stays a hit: the
+/// dense ladder may read a row the speculative arm staged, and its own
+/// store re-stamps the entry with its arm (#567 review round 3).
 #[test]
 fn a_continuation_request_restores_only_a_row_the_speculative_arm_staged() {
     let continuation = Request {
@@ -1144,6 +1420,8 @@ fn a_continuation_request_restores_only_a_row_the_speculative_arm_staged() {
     assert_eq!(hit.prefix_len, 256);
 }
 
+/// D1/D8 at the store, not just at admission: a prompt whose images the
+/// caller could not identify leaves no entry, even with a perfect split row.
 #[test]
 fn an_unidentified_image_prompt_stores_nothing() {
     let mut table = SoundTable::new(RING.0, RING.1, RowAliasing::PerSlot);
@@ -1179,6 +1457,9 @@ fn an_unidentified_image_prompt_stores_nothing() {
     assert_eq!(outcome, StoreOutcome::Stored);
 }
 
+/// I3 at store time, on its own: an endpoint the row does not hold is not a
+/// checkpoint, even when the caller offers one (the docs/29 §9 shape one step
+/// earlier — the entry would advertise 128 off a row at 256).
 #[test]
 fn a_store_whose_row_holds_another_span_is_refused() {
     let mut table = SoundTable::new(RING.0, RING.1, RowAliasing::PerSlot);
@@ -1219,6 +1500,8 @@ fn a_store_whose_row_holds_another_span_is_refused() {
     assert_eq!(table.entries().len(), 1);
 }
 
+/// I5 is about writes: a request whose ladder broke before any snapshot
+/// touched no row, so it must not invalidate an entry (P3-1).
 #[test]
 fn an_unwritten_request_does_not_invalidate() {
     let mut table = SoundTable::new(RING.0, RING.1, RowAliasing::NewestSnapshotOnly);
@@ -1301,7 +1584,16 @@ fn stop_eos_budget_disconnect_do_not_change_what_is_stored() {
 
 // ---- ladder fidelity: planned vs executed endpoint -------------------
 
+/// A split request whose replay reached a closing snapshot after the split
+/// leaves a row at the prompt's end, not the split, and the entry
+/// `remember_prefix` would write advertises a span the row does not hold —
+/// the docs/29 shape, on the one path that is supposed to be sound.
 ///
+/// The current `default_ladder_split` no longer plans that trailing close
+/// (docs/54 Phase 1), but the model must keep refusing the endpoint when a
+/// caller reports one: this fixture pins the store-time audit and the
+/// legacy reproduction, so re-adding the trailing snapshot cannot make the
+/// entry sound by changing the plan.
 #[test]
 fn a_trailing_closing_snapshot_makes_the_split_entry_lying() {
     let p = text(300, 41);
@@ -1353,6 +1645,12 @@ fn a_trailing_closing_snapshot_makes_the_split_entry_lying() {
 
 // ---- row ownership: a hit does not spend the row it restored ---------
 
+/// I8, exactly what it is worth: on a two-row ring, a hit that let
+/// `alloc_slot` hand back the restored row would evict the entry it just
+/// used, so the next request misses. Keeping the row disjoint sustains the
+/// hit. This is a hit-rate property, not a correctness one — the restore's
+/// destination is the live row (the three state-row atoms), so writing the
+/// prefix row afterwards aliases nothing a command reads.
 #[test]
 fn a_two_row_ring_keeps_the_entry_it_restored() {
     let mut table = SoundTable::new(2, 3, RowAliasing::PerSlot);
@@ -1381,6 +1679,9 @@ fn a_two_row_ring_keeps_the_entry_it_restored() {
     assert_eq!(hits, 3, "a 2-row ring sustains hits when the row is not spent");
 }
 
+/// The ring wraps onto whichever entry owns the row it returns, and only
+/// that entry (docs/54 Phase 2: per-row invalidation is what lets more
+/// than the newest prefix survive).
 #[test]
 fn ring_reuse_evicts_only_the_entry_that_owns_the_row() {
     let mut table = SoundTable::new(2, 3, RowAliasing::PerSlot);
@@ -1454,6 +1755,87 @@ fn an_image_after_the_cached_span_does_not_change_the_identity() {
         Ok(hit) => assert_eq!(hit.prefix_len, 640),
         other => panic!("an image past the span must not veto the prefix: {other:?}"),
     }
+}
+
+#[test]
+fn cache_salt_combine_namespace_and_domain_identity() {
+    assert_eq!(CacheSalt::from_raw(""), None);
+    let a = CacheSalt::from_raw("tenant-a").expect("non-empty salt");
+    let a2 = CacheSalt::from_raw("tenant-a").expect("deterministic salt");
+    let b = CacheSalt::from_raw("tenant-b").expect("distinct salt");
+    assert_eq!(a, a2);
+    assert_ne!(a, b);
+    assert_eq!(CacheSalt::from_hex(&a.to_hex()), Some(a));
+    assert_eq!(CacheSalt::from_hex("short"), None);
+    assert_eq!(CacheSalt::from_hex(&"z".repeat(64)), None);
+
+    // Single-source parity: header-only and body-only produce identical salt.
+    assert_eq!(CacheSalt::combine(None, None), None);
+    assert_eq!(CacheSalt::combine(Some(a), None), Some(a));
+    assert_eq!(CacheSalt::combine(None, Some(a)), Some(a));
+
+    // Order-sensitive combination: body salt can sub-partition within header
+    // salt but can never escape or collide across outer header salts.
+    let ab = CacheSalt::combine(Some(a), Some(b)).expect("combined");
+    let ba = CacheSalt::combine(Some(b), Some(a)).expect("combined");
+    assert_ne!(ab, a);
+    assert_ne!(ab, b);
+    assert_ne!(ab, ba);
+
+    // Dual-mode domain is [0; 32] (Class A identity) when unsalted and distinct when salted.
+    assert_eq!(CacheSalt::dual_mode_domain(None), [0u8; 32]);
+    let dom_a = CacheSalt::dual_mode_domain(Some(a));
+    let dom_b = CacheSalt::dual_mode_domain(Some(b));
+    assert_ne!(dom_a, [0u8; 32]);
+    assert_ne!(dom_b, [0u8; 32]);
+    assert_ne!(dom_a, dom_b);
+
+    // Namespace child derivation, parsing, and base membership checks.
+    let base_ns = CacheNamespace::new("base-ns");
+    let ns_a = CacheNamespace::new(CacheNamespace::with_cache_salt("base-ns", Some(a)));
+    let ns_b = CacheNamespace::new(CacheNamespace::with_cache_salt("base-ns", Some(b)));
+    assert_eq!(base_ns.cache_salt(), None);
+    assert_eq!(ns_a.cache_salt(), Some(a));
+    assert_eq!(ns_b.cache_salt(), Some(b));
+    assert!(base_ns.belongs_to_base("base-ns"));
+    assert!(ns_a.belongs_to_base("base-ns"));
+    assert!(!ns_a.belongs_to_base("other-ns"));
+    let forged = CacheNamespace::new("base-ns#salt:not-64-hex");
+    assert_eq!(forged.cache_salt(), None);
+    assert!(!forged.belongs_to_base("base-ns"));
+
+    // PackageIdentity: unsalted digest is unchanged; distinct salts fail on Namespace.
+    let prefix = PrefixIdentity {
+        tokens: vec![1, 2, 3, 4],
+        render: RENDER,
+        images: Vec::new(),
+        page_tokens: PAGE,
+    };
+    let make_id = |ns: CacheNamespace| {
+        let mut id = PackageIdentity::new(prefix.clone())
+            .with_content_id(ContentDigest::new([0x11; 32]));
+        id.weights = Some(ContentDigest::new([0x22; 32]));
+        id.tokenizer = Some(ContentDigest::new([0x33; 32]));
+        id.context = Some(ContextGeometry {
+            context_tokens: 4096,
+            page_tokens: PAGE,
+        });
+        id.adapter = AdapterIdentity::Base;
+        id.images_unknown = false;
+        id.namespace = Some(ns);
+        id
+    };
+    let id_base = make_id(base_ns);
+    let id_a = make_id(ns_a);
+    let id_b = make_id(ns_b);
+
+    assert_eq!(id_base.cache_salt(), None);
+    assert_eq!(id_a.cache_salt(), Some(a));
+    assert_ne!(id_base.domain_digest(), id_a.domain_digest());
+    assert_ne!(id_a.domain_digest(), id_b.domain_digest());
+    assert_eq!(id_a.compare(&id_b), KeyCheck::Miss(KeyField::Namespace));
+    assert_eq!(id_a.compare(&id_base), KeyCheck::Miss(KeyField::Namespace));
+    assert_eq!(id_a.compare(&id_a), KeyCheck::Match);
 }
 
 #[rustfmt::skip]

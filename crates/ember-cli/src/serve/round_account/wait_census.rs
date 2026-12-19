@@ -1,3 +1,5 @@
+//! The round account's wait census (#998 "host sleeps before small PCIe
+//! ops"): how often the rank thread left the CPU in one cycle, and where.
 //!
 //! A [`ThreadMark`] is one reading of the calling thread's context switches
 //! (`getrusage(RUSAGE_THREAD)`: voluntary `ru_nvcsw`, involuntary

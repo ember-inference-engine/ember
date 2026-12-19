@@ -19,9 +19,9 @@ fn line_for(ok: bool, notes: impl FnOnce(&mut Serving)) -> String {
 #[test]
 fn a_successful_world_round_feeds_the_partial_minute_line() {
     let line = line_for(true, |serving| {
-        serving.note_census_spec(4, 8, 32, 5, false);
-        serving.note_census_spec(4, 8, 32, 6, false);
-        serving.note_census_spec(4, 1, 4, 1, false);
+        serving.note_census_spec(4, 8, 32, 5, false, ShapeFamily::Fused);
+        serving.note_census_spec(4, 8, 32, 6, false, ShapeFamily::Fused);
+        serving.note_census_spec(4, 1, 4, 1, false, ShapeFamily::Fused);
         serving.note_census_dense(1);
     });
     assert!(line.starts_with("[ census ] rank 0 minute 1 "), "{line}");
@@ -40,7 +40,7 @@ fn a_successful_world_round_feeds_the_partial_minute_line() {
 #[test]
 fn a_failed_world_round_discards_its_launch_keys() {
     let line = line_for(false, |serving| {
-        serving.note_census_spec(8, 8, 64, 9, false);
+        serving.note_census_spec(8, 8, 64, 9, false, ShapeFamily::Fused);
         serving.note_census_dense(4);
     });
     assert!(
@@ -83,17 +83,18 @@ fn a_grouped_dense_step_counts_each_committed_group() {
     // are exactly the two launches this step runs. A cover names the live
     // slots in the order the replay stages them.
     serving.current_plan = Some(Arc::new(crate::launch_plan::StepPlan {
-        lanes: vec![0, 1],
+        lanes: vec![0, 1].into(),
         cover: vec![
             crate::launch_plan::CoverGroup {
-                slots: vec![0],
+                slots: vec![0].into(),
                 width: 1,
             },
             crate::launch_plan::CoverGroup {
-                slots: vec![1],
+                slots: vec![1].into(),
                 width: 1,
             },
-        ],
+        ]
+        .into(),
         ..Default::default()
     }));
     let (conn0, _client0) = pair();
@@ -152,11 +153,11 @@ fn the_world_round_seam_feeds_the_always_on_summary_independently_of_the_census(
     live[0].budget = 4096;
 
     serving.begin_world_round(&live, 1);
-    serving.note_census_spec(1, 8, 8, 3, true);
+    serving.note_census_spec(1, 8, 8, 3, true, ShapeFamily::Fused);
     serving.finish_world_round(true);
 
     serving.begin_world_round(&live, 2);
-    serving.note_census_spec(1, 8, 8, 7, false);
+    serving.note_census_spec(1, 8, 8, 7, false, ShapeFamily::Fused);
     serving.finish_world_round(false);
 
     let summary = serving

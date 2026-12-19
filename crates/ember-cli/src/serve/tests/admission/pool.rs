@@ -18,6 +18,12 @@ fn the_page_stride_follows_the_backing() {
     assert_eq!(lane_page_ceiling_for(None, 4096, 3), None);
 }
 
+/// The ticket's capacity proof at the admission seam: a 32-lane boot that
+/// maps the 8 GiB pool (73,728 pages here) places 32 concurrent
+/// 129,280-token windows (1,010 pages each, 32,320 total) without overlap.
+/// The same window is placed at a one-lane boot. A request past the pool
+/// gets the typed `context_limit` with the real page math, and a request
+/// that only loses to a live lane waits instead of being refused.
 #[test]
 fn a_128k_window_fits_at_width_32_and_past_the_pool_it_is_typed() {
     const PAGE_TOKENS: u32 = 128;
@@ -400,7 +406,7 @@ fn the_replay_eight_pool_admits_96_66_35_lanes_at_384k_max_tokens() {
         assert_eq!(
             POOL / eager,
             eager_lanes,
-            "{prompt}: the eager full-window lanes"
+            "{prompt}: the pre-KVRESERVE full-window lanes"
         );
         assert!(
             (lanes + 1) * quantum > POOL,
@@ -472,7 +478,7 @@ fn the_batch_cap_binds_before_the_pool_at_the_replay_eight_defaults() {
     assert_eq!(free_slot_for_lanes(&lives[..31], 32), Some(31));
 }
 
-///  priced 96 resident 164k sessions at the same 124,143-page pool. A
+/// #505 priced 96 resident 164k sessions at the same 124,143-page pool. A
 /// 32-lane live set is inside that bound, not additive: cold lanes own their
 /// prompt pages, and a warm lane's hit pins its entry plus one answer page.
 /// The total is 96 / 66 / 35 sessions; the entries left beside 32 cold lanes
@@ -509,17 +515,18 @@ fn thirty_two_live_lanes_fit_inside_the_96_66_35_session_bound() {
         assert_eq!(32 + (POOL - 32 * quantum) / stored, total);
     }
 
-    // With 36 stored sessions at 164k tokens and 20 live lanes, the pool
-    // still has room to admit more requests.
-    let deployment_pages = 36 * 164_000usize.div_ceil(128) + 20;
+    // The measured fleet: 36 sessions at the 164k median, 20 live at the
+    // replay-8 peak, is 37.2 % of the pool and far from the 96 wall.
+    let fleet_pages = 36 * 164_000usize.div_ceil(128) + 20;
     assert!(
-        deployment_pages < POOL * 2 / 5,
-        "36 x 1,282 + 20 = {deployment_pages} is 37.2% of the pool"
+        fleet_pages < POOL * 2 / 5,
+        "36 x 1,282 + 20 = {fleet_pages} is 37.2% of the pool"
     );
 }
 
-/// Pool exhaustion returns 503 without `Retry-After`; only a full queue
-/// returns 429.
+/// A KV-pool refusal is the typed 503 the KVRESERVE arm promised; it never
+/// carries `Retry-After` and never becomes the front's queue-full 429. The
+/// 429 remains the queue bound's answer (`reject_queue_full`).
 #[test]
 fn a_pool_refusal_is_a_503_and_never_a_429_queue_full() {
     let error = anyhow::Error::new(KvPoolExhausted {
@@ -646,7 +653,7 @@ fn a_pool_exhausted_growth_hook_ends_only_that_lane() {
     let mut lane = test_live(conn);
     // 32 prompt tokens at 16 tokens/page need page index 2 for the next
     // write; the lane owns two pages, so the hook asks for a third.
-    lane.ids = vec![1; 32];
+    lane.ids = vec![1; 32].into();
     lane.pages = lease.pages().iter().map(|page| *page as i32).collect();
     lane.pool_lease = Some(lease);
     lane.steps = 0;
@@ -671,7 +678,7 @@ fn a_pool_exhausted_growth_hook_ends_only_that_lane() {
     assert_eq!(pool.free_pages(), 2, "the ended lane returns its lease");
 }
 
-/// growth exhaustion is a world decision. Four rank servings
+/// Review B1: growth exhaustion is a world decision. Four rank servings
 /// hold the same two lanes with the same pool capacity; one rank's free
 /// pages are spent by a resident prefix, so it cannot fund lane 1's next
 /// page. Each rank reports its own growth verdict, the step plan ends lane 1
@@ -706,7 +713,7 @@ fn a_pool_shortage_on_one_rank_ends_the_lane_on_all_four_and_the_sibling_decodes
             let (conn, client) = pair();
             let mut lane = test_live(conn);
             lane.slot = slot;
-            lane.ids = vec![1; 32];
+            lane.ids = vec![1; 32].into();
             lane.budget = 4096;
             // Not the sampler's `-1` settle sentinel.
             lane.pending = 0;

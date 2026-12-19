@@ -1,3 +1,4 @@
+//! The prefix-reuse **hook**: the runtime-facing state machine of `docs/68`.
 //!
 //! `prefix_cache` owns the rules (identity, wholeness, endpoint, the row and page
 //! audits, the ring and the generations). This module owns the *lifecycle* a
@@ -5,6 +6,15 @@
 //! actually did (`hit` or `miss`), and entries leave the cache by an explicit
 //! `evict` while an abandoned grant leaves by `release`.
 //!
+//! It is pure and deterministic: every transition is driven by a caller event and
+//! the pool's own tick, never by wall-clock time, and an event that violates the
+//! contract is **refused with a fault, not ignored**. A hit ticket naming an entry
+//! that was evicted or released in the meantime is the canonical case: the
+//! runtime must not restore it, and this module says so.
+//!
+//! The serving patch in `docs/receipts/prefix-integration/` is the only caller
+//! until the integration window lands; until then every entry point is exercised
+//! by this module's tests (`docs/68` §11 has the clause → code → test map).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
@@ -21,8 +31,19 @@ pub type Ticket = u64;
 /// later entry that happens to reuse the row.
 pub type EntryId = u64;
 
+/// Closed tickets retained as tombstones. A ticket registry that only appends
+/// is a production memory leak in a long-lived server (one node per request);
+/// the tombstone window keeps the recent "ticket already closed" fault without
+/// letting the map grow without bound. Open tickets are never pruned.
 const TICKET_TOMBSTONES: usize = 4096;
 
+/// Closed entry tombstones retained. Mirrors `TICKET_TOMBSTONES`: an entry id is
+/// useful to a caller only while the ticket that named it is still in the
+/// registry, so the entry registry uses the same window. Live entries and every
+/// entry a retained ticket names are never candidates (a hit ticket may be
+/// reported after any number of later stores); a very high number of open
+/// tickets therefore bounds the registry by admission, exactly as it does for
+/// tickets.
 const ENTRY_TOMBSTONES: usize = 4096;
 
 /// Whole pages a confirmed restored span covers at a page width: the same
@@ -32,12 +53,15 @@ fn pages_for_span(tokens: usize, page_tokens: u32) -> u64 {
     (tokens as u64).div_ceil(page_tokens.max(1) as u64)
 }
 
+/// Which decision a ticket carries. A hit ticket may only be reported as a hit;
+/// a fresh ticket may only be reported as a miss (I4 is structural here).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TicketKind {
     Hit,
     Fresh,
 }
 
+/// A ticket's lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TicketState {
     /// The admission decision is out; the runtime has not reported back.
@@ -79,6 +103,7 @@ pub struct Grant {
     pub snapshot_slot: i64,
     /// The request-row generation this request claims.
     pub generation: i64,
+    /// The live state row for this request's path (`docs/68` §9.3).
     pub state_slot: i64,
     /// `Some` on a hit: the entry the restore reads.
     pub entry: Option<EntryId>,
@@ -105,6 +130,9 @@ pub struct HitRecord {
     pub entry: EntryId,
 }
 
+/// What `miss` left behind. `stored` is `Some` only for `StoreOutcome::Stored`;
+/// every other outcome is the reason the store was suppressed (H5), which a
+/// runtime can publish as `prefix_store_suppressed{reason}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissRecord {
     pub ticket: Ticket,
@@ -123,9 +151,16 @@ pub struct MissRecord {
 /// it never borrows or exposes the hook's mutable state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrefixMetrics {
+    /// Restores confirmed by `hit`. A hit ticket that is released or faults is
+    /// not counted here.
     pub hits: u64,
     /// Completed prefills reported by `miss`, whatever the store outcome.
     pub misses: u64,
+    /// Every admission that did not grant a hit, by stable [`Refusal`] or
+    /// policy label: cache bypasses that still receive a fresh ticket
+    /// (`identity`, `mtp`, `image_identity`, `batch_restore`, `stale_row`,
+    /// `aliased_pages`, the PX3 policy codes) and the caller's own refusals
+    /// (`context_limit`, `no_such_lane`).
     pub refusals: BTreeMap<&'static str, u64>,
     /// Administrative bypasses ([`crate::prefix_policy::Decision::Bypass`])
     /// among `refusals`. The table-backed [`PrefixHook`] never sets it (it has
@@ -139,6 +174,10 @@ pub struct PrefixMetrics {
     /// Entries the table actually accepted (`StoreOutcome::Stored`). A
     /// suppressed store is a completed miss but not a store.
     pub stores: u64,
+    /// Successful explicit `evict` transitions and capacity victims. Row/page
+    /// ownership invalidation (a reused snapshot row, a write into stored bytes)
+    /// is **not** an eviction and is counted in `invalidations` instead
+    /// (docs/88); `live_entries` still reflects it.
     pub evictions: u64,
     /// Entries removed because their **stored bytes were overwritten** — the
     /// same snapshot row reused, a fresh/restore/snapshot write into their
@@ -152,6 +191,11 @@ pub struct PrefixMetrics {
     /// beside those totals, never instead of them, so the exact-checkpoint
     /// share of `evictions` is `evictions` minus the evicting reasons here.
     pub reply_evictions: BTreeMap<&'static str, u64>,
+    /// Chain rows that left the cache under pressure, by kind
+    /// (`reply_leaf`, `exact_boundary`, `shared_head`): the stored-never-used
+    /// account's denominator (docs/1049-reply-continue.md §3). A merge counts
+    /// the interior it released; an ownership invalidation that merely
+    /// overwrites bytes does not reach here.
     pub row_evictions: BTreeMap<&'static str, u64>,
     /// Of those, the rows no restore ever admitted from (`was_hit` false):
     /// the stored-never-used numerator, published as
@@ -163,9 +207,13 @@ pub struct PrefixMetrics {
     pub reply_released: u64,
     /// Open grants abandoned by `release`, without executing a hit or miss.
     pub releases: u64,
+    /// Every event refused with a [`HookFault`]. Faults never close a ticket
+    /// and never count as a hit, miss, store or release. The one fault that
+    /// also invalidates an entry (`hit` re-audit) still moves `live_entries`.
     pub hook_faults: u64,
     /// Entries currently restorable (hook state `EntryState::Live`).
     pub live_entries: u64,
+    /// Tickets issued and not yet closed by `hit`, `miss` or `release`.
     pub open_tickets: u64,
     /// Pages this layer has pinned or leased, when it owns that state. It does
     /// not: `None` is the clearly named unavailable gauge, never a fake zero.
@@ -177,16 +225,22 @@ pub struct PrefixMetrics {
 /// unchanged: a refused event is not a partial transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookFault {
+    /// No ticket was ever issued with this id.
     UnknownTicket(Ticket),
     /// No entry with this id is known: it was never stored, or its tombstone
     /// aged out of the bounded entry registry (`ENTRY_TOMBSTONES`).
     UnknownEntry(EntryId),
+    /// The ticket was already closed by another event.
     TicketClosed { ticket: Ticket, state: TicketState },
+    /// The event does not belong to this ticket's kind (`hit` on a fresh ticket,
+    /// `miss` on a hit ticket). This is how I4 is enforced structurally: there is
+    /// no path from a hit ticket to a store.
     NotThatKind {
         ticket: Ticket,
         kind: TicketKind,
         event: &'static str,
     },
+    /// The ticket is open, but the entry it names is no longer restorable.
     EntryNotLive { entry: EntryId, state: EntryState },
     /// The entry left the cache before this event.
     EntryAlreadyGone { entry: EntryId, state: EntryState },
@@ -245,9 +299,12 @@ impl std::error::Error for HookFault {}
 struct TicketSlot {
     kind: TicketKind,
     state: TicketState,
+    /// The entry a hit ticket reads (and the entry a miss ticket creates).
     entry: Option<EntryId>,
     /// The admitted prompt, kept so `miss` can store against the same identity.
     prompt: Prompt,
+    /// The continuation mode the ticket admitted under, stamped on the entry a
+    /// miss stores (`Request::mode`).
     mode: ContinuationMode,
     /// What the grant said, so the events report against it.
     prefix_len: usize,
@@ -264,23 +321,34 @@ struct EntrySlot {
     /// of the same length leaves `(slot, span)` unchanged, so the lifecycle has
     /// to compare what the row actually holds, not just how long it is.
     identity: PrefixIdentity,
+    /// The row generation and the pool tick of the snapshot, re-audited at
+    /// `hit`: the pool is re-read on every event (H7), never remembered.
     generation: i64,
     tick: u64,
 }
 
+/// The runtime's cache hook (`docs/68` §9-§11).
 ///
+/// One instance per boot. It owns the [`SoundTable`] and a monotonic ticket and
+/// entry registry; the pool (`&dyn Pool`) is passed to the events that need it
+/// rather than stored, so the hook never holds device state.
 #[derive(Debug)]
 #[allow(dead_code)]
 pub struct PrefixHook {
     table: SoundTable,
     caps: Capabilities,
     tickets: HashMap<Ticket, TicketSlot>,
+    /// Closed ticket ids in a min-heap so tombstone eviction pops the oldest
+    /// closed ticket in O(log N) with O(1) push on monotonic closes.
     closed_tickets: BinaryHeap<Reverse<Ticket>>,
     entries: HashMap<EntryId, EntrySlot>,
     /// Live entry ids in ascending id order so `admit` and `reconcile` visit
     /// only live entries rather than scanning up to `ENTRY_TOMBSTONES` dead rows.
     live_entries: BTreeSet<EntryId>,
+    /// Retained ticket reference counts per entry id.
     entry_refs: HashMap<EntryId, usize>,
+    /// Dead (`Evicted` / `Invalidated`) entries with zero retained ticket
+    /// referents, ordered by ascending id for O(log N) tombstone pruning.
     unreferenced_dead: BTreeSet<EntryId>,
     next_ticket: Ticket,
     next_entry: EntryId,
@@ -291,6 +359,8 @@ pub struct PrefixHook {
 
 #[allow(dead_code)]
 impl PrefixHook {
+    /// A hook over a boot's geometry (H0). Fails exactly when the geometry
+    /// cannot be served — an overlapping or too-small ring.
     pub fn new(geometry: &Geometry, aliasing: RowAliasing) -> Result<Self, RowRoleError> {
         Ok(Self {
             table: SoundTable::from_geometry(geometry, aliasing)?,
@@ -326,6 +396,7 @@ impl PrefixHook {
         &self.table
     }
 
+    /// A ticket's state, for metrics and tests.
     pub fn ticket_state(&self, ticket: Ticket) -> Option<TicketState> {
         self.tickets.get(&ticket).map(|t| t.state)
     }
@@ -335,10 +406,14 @@ impl PrefixHook {
         self.entries.get(&entry).map(|e| e.state)
     }
 
+    /// The most recent entry a ticket created or read.
     pub fn ticket_entry(&self, ticket: Ticket) -> Option<EntryId> {
         self.tickets.get(&ticket).and_then(|t| t.entry)
     }
 
+    /// **Event: `admit`.** Ask the cache what this request may reuse, issuing the
+    /// ticket the later events report against. A refusal is a legal answer and
+    /// issues no ticket.
     pub fn admit(
         &mut self,
         prompt: &Prompt,
@@ -454,6 +529,9 @@ impl PrefixHook {
         }
     }
 
+    /// **Event: `hit`.** The runtime restored the entry and prefilled only the
+    /// suffix. Refused if the ticket is not an open hit ticket or its entry is no
+    /// longer live (evicted, invalidated or released in the meantime).
     pub fn hit(&mut self, ticket: Ticket, pool: &dyn Pool) -> Result<HitRecord, HookFault> {
         let result = self.hit_event(ticket, pool);
         self.account_fault(result)
@@ -514,6 +592,10 @@ impl PrefixHook {
         })
     }
 
+    /// **Event: `miss`.** The runtime prefilled the whole prompt and reports what
+    /// its ladder left. The store runs here, against the admitted identity, and
+    /// its outcome is reported verbatim (`StoreOutcome`); only a `Stored` outcome
+    /// creates an entry id. A hit ticket cannot reach this (I4, structurally).
     pub fn miss(
         &mut self,
         ticket: Ticket,
@@ -544,6 +626,11 @@ impl PrefixHook {
                 resumed: false,
                 mode,
             },
+            // The hook predates the arm split and its tickets carry only the
+            // mode, so this model derives the arm the mode implies. The
+            // serving adapter that production uses names the staged arm
+            // explicitly (`Serving::prefix_store` -> `StateArm`); when this
+            // hook is wired, the arm becomes a `Request` field (docs/442 §4.3).
             crate::prefix_cache::StateArm::staged(mode == ContinuationMode::Mtp),
             &self.caps,
             pool,
@@ -626,6 +713,9 @@ impl PrefixHook {
         }
     }
 
+    /// **Event: `release`.** The runtime abandons an open grant without executing
+    /// it (a client left, a request was refused after admission). Releasing a
+    /// closed ticket is a fault; the entry it named is unaffected.
     pub fn release(&mut self, ticket: Ticket) -> Result<(), HookFault> {
         let result = self.release_event(ticket);
         self.account_fault(result)
@@ -660,6 +750,9 @@ impl PrefixHook {
         result
     }
 
+    /// Tickets currently retained in the registry (open plus bounded
+    /// tombstones). A long-lived server must stay near `TICKET_TOMBSTONES`
+    /// after its in-flight requests close.
     pub fn tracked_tickets(&self) -> usize {
         self.tickets.len()
     }
@@ -767,6 +860,9 @@ impl PrefixHook {
         );
         self.counters.open_tickets += 1;
         self.prune_closed_tickets();
+        // The ticket prune may have dropped the last referent for a dead
+        // entry. Prune with the same rules here, or the entry window stays
+        // above `ENTRY_TOMBSTONES` until an unrelated register/evict/reconcile.
         self.prune_dead_entries();
         ticket
     }
@@ -791,6 +887,9 @@ impl PrefixHook {
         id
     }
 
+    /// Mark every entry the table no longer lists (the ring reused its row, or a
+    /// snapshot write invalidated it) as `Invalidated`, so a stale ticket faults
+    /// instead of restoring it.
     ///
     /// Admission calls this on every request, so only the currently live entries
     /// are inspected against a slot-indexed view of the live table rather than
@@ -849,19 +948,119 @@ impl PrefixHook {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Serving adapter (PX5).
 //
+// `PrefixHook` above owns a `SoundTable`: it is the right lifecycle when the
+// table is the cache. The serving runtime keeps its own entry store (it must
+// own the physical page lease, the reserved snapshot rows and the live-lane
+// page ranges that the pure table does not model), so this adapter exposes the
+// *same* ticket lifecycle over events the runtime really emits. It is not a
+// second cache: it holds no entries and never grants a hit by itself. The only
+// caller is `serve.rs`, and every counter moves at the transition the runtime
+// actually performed:
+//
+// * `grant_hit` / `grant_fresh` at admission (no counter moves: admission is
+//   not a hit, and a fresh grant is not a miss);
+// * `hit` only after the restore and the request completed;
+// * `miss` only after the full prefill completed (whether the store took it or
+//   not);
+// * `release` when the grant was abandoned by a failure, a cancellation or a
+//   refusal that arrived after admission;
+// * `evict` only for a policy eviction (capacity), never for row/page
+//   ownership invalidation (docs/88).
+// ---------------------------------------------------------------------------
 
+/// The serving adapter's per-ticket state. No entry or prompt is retained: the
+/// runtime owns the entry, and a closed ticket cannot be reused.
 #[derive(Debug, Clone, Copy)]
 struct ServingTicket {
     kind: TicketKind,
     state: TicketState,
 }
 
+const SERVING_RING_MASK: usize = TICKET_TOMBSTONES - 1;
+const _: () = assert!(TICKET_TOMBSTONES.is_power_of_two());
+
+// 1-byte compact encoding for `ServingPrefixHook` ring slots:
+const SERVING_SLOT_EMPTY: u8 = 0;
+const SERVING_SLOT_OPEN_HIT: u8 = 1;
+const SERVING_SLOT_OPEN_FRESH: u8 = 2;
+const SERVING_SLOT_CLOSED_HIT: u8 = 3;
+const SERVING_SLOT_CLOSED_MISSED: u8 = 4;
+const SERVING_SLOT_CLOSED_RELEASED_HIT: u8 = 5;
+const SERVING_SLOT_CLOSED_RELEASED_FRESH: u8 = 6;
+
+#[inline(always)]
+fn encode_serving_open(kind: TicketKind) -> u8 {
+    match kind {
+        TicketKind::Hit => SERVING_SLOT_OPEN_HIT,
+        TicketKind::Fresh => SERVING_SLOT_OPEN_FRESH,
+    }
+}
+
+#[inline(always)]
+fn decode_serving_slot(code: u8) -> ServingTicket {
+    match code {
+        SERVING_SLOT_OPEN_HIT => ServingTicket {
+            kind: TicketKind::Hit,
+            state: TicketState::Open,
+        },
+        SERVING_SLOT_OPEN_FRESH => ServingTicket {
+            kind: TicketKind::Fresh,
+            state: TicketState::Open,
+        },
+        SERVING_SLOT_CLOSED_HIT => ServingTicket {
+            kind: TicketKind::Hit,
+            state: TicketState::Hit,
+        },
+        SERVING_SLOT_CLOSED_MISSED => ServingTicket {
+            kind: TicketKind::Fresh,
+            state: TicketState::Missed,
+        },
+        SERVING_SLOT_CLOSED_RELEASED_HIT => ServingTicket {
+            kind: TicketKind::Hit,
+            state: TicketState::Released,
+        },
+        SERVING_SLOT_CLOSED_RELEASED_FRESH => ServingTicket {
+            kind: TicketKind::Fresh,
+            state: TicketState::Released,
+        },
+        _ => unreachable!("invalid serving ticket slot code {code}"),
+    }
+}
+
+#[inline(always)]
+fn serving_closed_state(code: u8) -> TicketState {
+    match code {
+        SERVING_SLOT_CLOSED_HIT => TicketState::Hit,
+        SERVING_SLOT_CLOSED_MISSED => TicketState::Missed,
+        SERVING_SLOT_CLOSED_RELEASED_HIT | SERVING_SLOT_CLOSED_RELEASED_FRESH => {
+            TicketState::Released
+        }
+        _ => unreachable!("expected closed serving ticket slot code, got {code}"),
+    }
+}
+
+/// The PX2 ticket lifecycle for a runtime that owns its own entry store.
 ///
+/// Semantics are those of [`PrefixHook`], minus the table: admission issues one
+/// ticket, exactly one of `hit`/`miss`/`release` closes it, counters move only
+/// on a successful transition, and a refused event moves only `hook_faults`.
+///
+/// Uses a 4 KiB L1d-resident direct-indexed ring covering the most recent
+/// `TICKET_TOMBSTONES` (4096) monotonic ticket ids so steady-state `issue` /
+/// `hit` / `miss` / `release` execute in O(1) without SipHash or `BinaryHeap`
+/// traffic, spilling transparently to `overflow` only when an individual ticket
+/// stays open across >= 4096 subsequent admissions.
 #[derive(Debug)]
 pub struct ServingPrefixHook {
-    tickets: HashMap<Ticket, ServingTicket>,
-    closed_tickets: BinaryHeap<Reverse<Ticket>>,
+    ring_states: Box<[u8; TICKET_TOMBSTONES]>,
+    ring_base: Ticket,
+    oldest_closed_hint: Ticket,
+    tracked_count: usize,
+    overflow: HashMap<Ticket, ServingTicket>,
+    overflow_closed: BinaryHeap<Reverse<Ticket>>,
     next_ticket: Ticket,
     counters: PrefixMetrics,
 }
@@ -869,8 +1068,12 @@ pub struct ServingPrefixHook {
 impl Default for ServingPrefixHook {
     fn default() -> Self {
         Self {
-            tickets: HashMap::new(),
-            closed_tickets: BinaryHeap::new(),
+            ring_states: Box::new([SERVING_SLOT_EMPTY; TICKET_TOMBSTONES]),
+            ring_base: 1,
+            oldest_closed_hint: 1,
+            tracked_count: 0,
+            overflow: HashMap::new(),
+            overflow_closed: BinaryHeap::new(),
             next_ticket: 1,
             counters: PrefixMetrics::default(),
         }
@@ -880,7 +1083,11 @@ impl Default for ServingPrefixHook {
 /// The state a boot self-test restores on one rank's prefix adapter.
 #[derive(Debug, Clone)]
 pub struct ServingPrefixHookSnapshot {
-    tickets: HashMap<Ticket, ServingTicket>,
+    ring_states: Box<[u8; TICKET_TOMBSTONES]>,
+    ring_base: Ticket,
+    oldest_closed_hint: Ticket,
+    tracked_count: usize,
+    overflow: HashMap<Ticket, ServingTicket>,
     next_ticket: Ticket,
     counters: PrefixMetrics,
 }
@@ -890,10 +1097,13 @@ impl ServingPrefixHook {
         Self::default()
     }
 
+    /// The admission issued a hit ticket. The runtime has *not* restored yet;
+    /// [`Self::hit`] is the confirmation.
     pub fn grant_hit(&mut self) -> Ticket {
         self.issue(TicketKind::Hit)
     }
 
+    /// The admission issued a fresh ticket: the request will prefill in full.
     pub fn grant_fresh(&mut self) -> Ticket {
         self.issue(TicketKind::Fresh)
     }
@@ -926,20 +1136,54 @@ impl ServingPrefixHook {
         Ok(())
     }
 
+    /// Abandon an open grant: the runtime executed neither a hit nor a miss.
+    /// Either ticket kind may be released; a closed or unknown ticket is a
+    /// fault and changes nothing.
     pub fn release(&mut self, ticket: Ticket) -> Result<(), HookFault> {
-        let result = match self.tickets.get_mut(&ticket) {
-            None => Err(HookFault::UnknownTicket(ticket)),
-            Some(slot) if slot.state != TicketState::Open => Err(HookFault::TicketClosed {
-                ticket,
-                state: slot.state,
-            }),
-            Some(slot) => {
-                slot.state = TicketState::Released;
-                self.closed_tickets.push(Reverse(ticket));
-                self.counters.releases += 1;
-                self.counters.open_tickets -= 1;
-                Ok(())
+        let result = if ticket >= self.ring_base && ticket < self.next_ticket {
+            let idx = (ticket as usize) & SERVING_RING_MASK;
+            match self.ring_states[idx] {
+                SERVING_SLOT_EMPTY => Err(HookFault::UnknownTicket(ticket)),
+                SERVING_SLOT_OPEN_HIT => {
+                    self.ring_states[idx] = SERVING_SLOT_CLOSED_RELEASED_HIT;
+                    if ticket < self.oldest_closed_hint {
+                        self.oldest_closed_hint = ticket;
+                    }
+                    self.counters.releases += 1;
+                    self.counters.open_tickets -= 1;
+                    Ok(())
+                }
+                SERVING_SLOT_OPEN_FRESH => {
+                    self.ring_states[idx] = SERVING_SLOT_CLOSED_RELEASED_FRESH;
+                    if ticket < self.oldest_closed_hint {
+                        self.oldest_closed_hint = ticket;
+                    }
+                    self.counters.releases += 1;
+                    self.counters.open_tickets -= 1;
+                    Ok(())
+                }
+                closed => Err(HookFault::TicketClosed {
+                    ticket,
+                    state: serving_closed_state(closed),
+                }),
             }
+        } else if !self.overflow.is_empty() {
+            match self.overflow.get_mut(&ticket) {
+                None => Err(HookFault::UnknownTicket(ticket)),
+                Some(slot) if slot.state != TicketState::Open => Err(HookFault::TicketClosed {
+                    ticket,
+                    state: slot.state,
+                }),
+                Some(slot) => {
+                    slot.state = TicketState::Released;
+                    self.overflow_closed.push(Reverse(ticket));
+                    self.counters.releases += 1;
+                    self.counters.open_tickets -= 1;
+                    Ok(())
+                }
+            }
+        } else {
+            Err(HookFault::UnknownTicket(ticket))
         };
         if result.is_err() {
             self.counters.hook_faults += 1;
@@ -947,6 +1191,8 @@ impl ServingPrefixHook {
         result
     }
 
+    /// A policy eviction (capacity) removed one entry. Row/page ownership
+    /// invalidation must not call this (docs/88).
     pub fn evicted(&mut self) {
         self.counters.evictions += 1;
     }
@@ -982,10 +1228,14 @@ impl ServingPrefixHook {
         self.counters.invalidations = self.counters.invalidations.saturating_add(entries);
     }
 
+    /// An admission was refused with `code` (`prefix_cache::Refusal` or a PX3
+    /// refusal code).
     pub fn note_refusal(&mut self, code: &'static str) {
         *self.counters.refusals.entry(code).or_default() += 1;
     }
 
+    /// An admission was administratively bypassed with `code` (PX3
+    /// [`crate::prefix_policy::BypassReason`]).
     pub fn note_bypass(&mut self, code: &'static str) {
         self.counters.bypasses += 1;
         *self.counters.refusals.entry(code).or_default() += 1;
@@ -998,9 +1248,16 @@ impl ServingPrefixHook {
 
     /// A snapshot of the whole adapter state a boot self-test restores.
     ///
+    /// The ticket registry is included: closed tickets are retained as bounded
+    /// tombstones and `ember_prefix_tickets_tracked` renders that count, so
+    /// restoring only the counters would leave the window visible.
     pub fn snapshot(&self) -> ServingPrefixHookSnapshot {
         ServingPrefixHookSnapshot {
-            tickets: self.tickets.clone(),
+            ring_states: self.ring_states.clone(),
+            ring_base: self.ring_base,
+            oldest_closed_hint: self.oldest_closed_hint,
+            tracked_count: self.tracked_count,
+            overflow: self.overflow.clone(),
             next_ticket: self.next_ticket,
             counters: self.counters.clone(),
         }
@@ -1008,45 +1265,122 @@ impl ServingPrefixHook {
 
     /// Restore a [`Self::snapshot`].
     pub fn restore(&mut self, snapshot: ServingPrefixHookSnapshot) {
-        self.closed_tickets = snapshot
-            .tickets
+        self.overflow_closed = snapshot
+            .overflow
             .iter()
             .filter(|(_, slot)| slot.state != TicketState::Open)
             .map(|(ticket, _)| Reverse(*ticket))
             .collect();
-        self.tickets = snapshot.tickets;
+        self.ring_states = snapshot.ring_states;
+        self.ring_base = snapshot.ring_base;
+        self.oldest_closed_hint = snapshot.oldest_closed_hint;
+        self.tracked_count = snapshot.tracked_count;
+        self.overflow = snapshot.overflow;
         self.next_ticket = snapshot.next_ticket;
         self.counters = snapshot.counters;
     }
 
+    /// Open tickets: admission decisions the runtime has not closed yet. An
+    /// idle server must be zero.
     pub fn open_tickets(&self) -> u64 {
         self.counters.open_tickets
     }
 
+    /// Tickets retained in the registry (open plus bounded tombstones).
     pub fn tracked_tickets(&self) -> usize {
-        self.tickets.len()
+        self.tracked_count
     }
 
+    #[inline]
     fn issue(&mut self, kind: TicketKind) -> Ticket {
         let ticket = self.next_ticket;
         self.next_ticket += 1;
-        self.tickets.insert(
-            ticket,
-            ServingTicket {
-                kind,
-                state: TicketState::Open,
-            },
-        );
+        let new_code = encode_serving_open(kind);
+        let idx = (ticket as usize) & SERVING_RING_MASK;
         self.counters.open_tickets += 1;
-        while self.tickets.len() > TICKET_TOMBSTONES {
-            let Some(Reverse(oldest)) = self.closed_tickets.pop() else {
-                break;
-            };
-            self.tickets.remove(&oldest);
+
+        if ticket >= self.ring_base + TICKET_TOMBSTONES as u64 {
+            let old_ticket = self.ring_base;
+            let old_code = self.ring_states[idx];
+            self.ring_base = old_ticket + 1;
+            if self.oldest_closed_hint < self.ring_base {
+                self.oldest_closed_hint = self.ring_base;
+            }
+            // Steady-state O(1) fast path: overwrite the globally oldest closed
+            // tombstone directly in L1d without touching `overflow` or heaps.
+            if old_code >= SERVING_SLOT_CLOSED_HIT
+                && self.overflow_closed.is_empty()
+                && self.tracked_count >= TICKET_TOMBSTONES
+            {
+                self.ring_states[idx] = new_code;
+                if self.tracked_count > TICKET_TOMBSTONES {
+                    self.prune_excess_closed();
+                }
+                return ticket;
+            }
+            self.issue_ring_wrap_cold(idx, old_ticket, old_code, new_code);
+            return ticket;
+        }
+
+        self.ring_states[idx] = new_code;
+        self.tracked_count += 1;
+        if self.tracked_count > TICKET_TOMBSTONES {
+            self.prune_excess_closed();
         }
         ticket
     }
 
+    #[cold]
+    #[inline(never)]
+    fn issue_ring_wrap_cold(&mut self, idx: usize, old_ticket: Ticket, old_code: u8, new_code: u8) {
+        if old_code != SERVING_SLOT_EMPTY {
+            self.overflow
+                .insert(old_ticket, decode_serving_slot(old_code));
+            if old_code >= SERVING_SLOT_CLOSED_HIT {
+                self.overflow_closed.push(Reverse(old_ticket));
+            }
+        }
+        self.ring_states[idx] = new_code;
+        self.tracked_count += 1;
+        if self.tracked_count > TICKET_TOMBSTONES {
+            self.prune_excess_closed();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prune_excess_closed(&mut self) {
+        while self.tracked_count > TICKET_TOMBSTONES {
+            if let Some(Reverse(oldest)) = self.overflow_closed.pop() {
+                let removed = self.overflow.remove(&oldest);
+                debug_assert!(removed.is_some());
+                self.tracked_count -= 1;
+                continue;
+            }
+            let limit = self.next_ticket;
+            let mut cur = self.oldest_closed_hint.max(self.ring_base);
+            let mut found = false;
+            while cur < limit {
+                let sidx = (cur as usize) & SERVING_RING_MASK;
+                if self.ring_states[sidx] >= SERVING_SLOT_CLOSED_HIT {
+                    self.ring_states[sidx] = SERVING_SLOT_EMPTY;
+                    self.tracked_count -= 1;
+                    self.oldest_closed_hint = cur + 1;
+                    found = true;
+                    break;
+                }
+                cur += 1;
+            }
+            if !found {
+                self.oldest_closed_hint = limit;
+                break;
+            }
+        }
+    }
+
+    /// Close one open ticket, with the same fault vocabulary as [`PrefixHook`]
+    /// and the same rule: a refused event changes nothing but `hook_faults`.
+    #[inline]
     fn close(
         &mut self,
         ticket: Ticket,
@@ -1054,7 +1388,65 @@ impl ServingPrefixHook {
         state: TicketState,
         event: &'static str,
     ) -> Result<(), HookFault> {
-        let result = match self.tickets.get_mut(&ticket) {
+        let result = if ticket >= self.ring_base && ticket < self.next_ticket {
+            let idx = (ticket as usize) & SERVING_RING_MASK;
+            let expected_open = encode_serving_open(kind);
+            let code = self.ring_states[idx];
+            if code == expected_open {
+                self.ring_states[idx] = match state {
+                    TicketState::Hit => SERVING_SLOT_CLOSED_HIT,
+                    TicketState::Missed => SERVING_SLOT_CLOSED_MISSED,
+                    TicketState::Released => match kind {
+                        TicketKind::Hit => SERVING_SLOT_CLOSED_RELEASED_HIT,
+                        TicketKind::Fresh => SERVING_SLOT_CLOSED_RELEASED_FRESH,
+                    },
+                    TicketState::Open => unreachable!("close never transitions to Open"),
+                };
+                if ticket < self.oldest_closed_hint {
+                    self.oldest_closed_hint = ticket;
+                }
+                self.counters.open_tickets -= 1;
+                Ok(())
+            } else {
+                match code {
+                    SERVING_SLOT_EMPTY => Err(HookFault::UnknownTicket(ticket)),
+                    SERVING_SLOT_OPEN_HIT => Err(HookFault::NotThatKind {
+                        ticket,
+                        kind: TicketKind::Hit,
+                        event,
+                    }),
+                    SERVING_SLOT_OPEN_FRESH => Err(HookFault::NotThatKind {
+                        ticket,
+                        kind: TicketKind::Fresh,
+                        event,
+                    }),
+                    closed => Err(HookFault::TicketClosed {
+                        ticket,
+                        state: serving_closed_state(closed),
+                    }),
+                }
+            }
+        } else if !self.overflow.is_empty() {
+            self.close_overflow_cold(ticket, kind, state, event)
+        } else {
+            Err(HookFault::UnknownTicket(ticket))
+        };
+        if result.is_err() {
+            self.counters.hook_faults += 1;
+        }
+        result
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn close_overflow_cold(
+        &mut self,
+        ticket: Ticket,
+        kind: TicketKind,
+        state: TicketState,
+        event: &'static str,
+    ) -> Result<(), HookFault> {
+        match self.overflow.get_mut(&ticket) {
             None => Err(HookFault::UnknownTicket(ticket)),
             Some(slot) if slot.state != TicketState::Open => Err(HookFault::TicketClosed {
                 ticket,
@@ -1067,15 +1459,11 @@ impl ServingPrefixHook {
             }),
             Some(slot) => {
                 slot.state = state;
-                self.closed_tickets.push(Reverse(ticket));
+                self.overflow_closed.push(Reverse(ticket));
                 self.counters.open_tickets -= 1;
                 Ok(())
             }
-        };
-        if result.is_err() {
-            self.counters.hook_faults += 1;
         }
-        result
     }
 }
 
@@ -1156,6 +1544,8 @@ mod tests {
         (grant, rec)
     }
 
+    // ---- H3/H4: admit issues the ticket the runtime reports against --------
+
     #[test]
     fn admit_refuses_a_cold_cache_without_a_ticket_and_grants_a_fresh_one() {
         let (mut h, mut pool) = hook();
@@ -1194,6 +1584,7 @@ mod tests {
             }
             Admission::Refused(r) => panic!("a miss is not a refusal: {r:?}"),
         };
+        // These are legal misses: each still gets a ticket, a row and a reason.
         assert_eq!(
             fresh(
                 &mut h,
@@ -1223,6 +1614,7 @@ mod tests {
             ),
             Some(Refusal::BatchRestoreUnsupported)
         );
+        // The two the caller must answer stop here, with no ticket.
         let before = h.next_ticket;
         assert_eq!(
             h.admit(&p, 1, Path::Batch { lane: 9 }, Request::default(), &pool)
@@ -1266,6 +1658,8 @@ mod tests {
         );
     }
 
+    // ---- H4/H5: the hit path, and the hit-rate rules ----------------------
+
     #[test]
     fn a_continuation_hits_the_stored_entry_and_confirms() {
         let (mut h, mut pool) = hook();
@@ -1293,6 +1687,7 @@ mod tests {
         let rec = h.hit(grant.ticket, &pool).expect("hit confirms");
         assert_eq!(rec.entry, entry);
         assert_eq!(h.ticket_state(grant.ticket), Some(TicketState::Hit));
+        // A hit ticket can never report a miss: I4 is structural.
         assert_eq!(
             h.miss(grant.ticket, Endpoint::Split { consumed: span }, &pool),
             Err(HookFault::TicketClosed {
@@ -1318,6 +1713,8 @@ mod tests {
         );
         assert_eq!(h.release(999), Err(HookFault::UnknownTicket(999)));
     }
+
+    // ---- H5: the store's outcome is reported, not guessed ----------------
 
     #[test]
     fn a_closing_endpoint_reports_not_stored() {
@@ -1366,6 +1763,8 @@ mod tests {
         assert_eq!(rec.outcome, StoreOutcome::RowMismatch);
         assert_eq!(rec.entry, None);
     }
+
+    // ---- H2: the partial tail page the store can advertise ----------------
 
     #[test]
     fn a_partial_tail_page_stores_its_own_span_and_is_restorable() {
@@ -1445,6 +1844,7 @@ mod tests {
         let (_, rec) = fresh_cycle(&mut h, &mut pool, &p, 16);
         let entry = rec.entry.expect("stored");
 
+        // An open hit ticket is out…
         let longer = text(320, 8);
         pool.begin_request();
         let span = span(p.tokens.len());
@@ -1467,6 +1867,7 @@ mod tests {
                 state: EntryState::Evicted
             })
         );
+        // The ticket stayed open: the refusal did not consume it.
         assert_eq!(h.ticket_state(grant.ticket), Some(TicketState::Open));
         // The table forgot it, so a later admission cannot grant it again.
         pool.begin_request();
@@ -1543,6 +1944,8 @@ mod tests {
         let row = h.entries[&entry].slot;
         assert_eq!(row, 2);
 
+        // Open a hit ticket for A, so the row is named by an open ticket when
+        // another request overwrites it.
         let longer = text(320, 20);
         pool.begin_request();
         let span_a = span(a.tokens.len());
@@ -1654,6 +2057,9 @@ mod tests {
         }
         assert_eq!(h.metrics().open_tickets, 2);
 
+        // Both tickets named one entry. The first failed re-audit invalidates
+        // it; the second must fault at the state gate without decrementing the
+        // live gauge again.
         pool.snapshot(row, span_a as i64, h.entries[&entry].generation + 100);
         for ticket in [tickets[0], tickets[1]] {
             assert_eq!(
@@ -1726,6 +2132,7 @@ mod tests {
     fn every_invalid_transition_is_refused_and_none_mutates() {
         let (mut h, mut pool) = hook();
         pool.begin_request();
+        // A fresh ticket in the open state.
         let p = text(300, 12);
         let fresh = match h
             .admit(&p, 16, Path::Single, Request::default(), &pool)
@@ -1734,6 +2141,7 @@ mod tests {
             Admission::Granted(g) => g,
             other => panic!("{other:?}"),
         };
+        // hit on a fresh ticket: kind mismatch, no state change.
         assert_eq!(
             h.hit(fresh.ticket, &pool),
             Err(HookFault::NotThatKind {
@@ -1743,6 +2151,7 @@ mod tests {
             })
         );
         assert_eq!(h.ticket_state(fresh.ticket), Some(TicketState::Open));
+        // miss on an unknown ticket.
         assert_eq!(
             h.miss(404, Endpoint::Unwritten, &pool),
             Err(HookFault::UnknownTicket(404))
@@ -1750,6 +2159,7 @@ mod tests {
         // evict/release of things that do not exist.
         assert_eq!(h.evict(404), Err(HookFault::UnknownEntry(404)));
         assert_eq!(h.release(404), Err(HookFault::UnknownTicket(404)));
+        // The fresh ticket still closes exactly once, as a miss.
         pool.wrote_pages(0, 2);
         let span = span(p.tokens.len());
         pool.snapshot(fresh.snapshot_slot, span as i64, fresh.generation);
@@ -1956,6 +2366,7 @@ mod tests {
         pool.begin_request();
         let p = text(300, 41);
 
+        // Cache bypasses still receive a fresh ticket and are counted by reason.
         let mode = match h
             .admit(
                 &p,
@@ -2002,6 +2413,7 @@ mod tests {
         assert_eq!(h.metrics().refusals.get("batch_restore"), Some(&1));
         h.release(batch.ticket).expect("release the batch ticket");
 
+        // The caller's own refusals issue no ticket at all.
         let before = h.metrics().open_tickets;
         assert_eq!(
             h.admit(&p, 1, Path::Batch { lane: 9 }, Request::default(), &pool)
@@ -2023,6 +2435,7 @@ mod tests {
         assert_eq!(after.misses, 0);
         assert_eq!(after.stores, 0);
 
+        // A hit-time caller refusal is the same: no ticket, no miss.
         let (_, rec) = fresh_cycle(&mut h, &mut pool, &p, 16);
         assert!(rec.entry.is_some());
         let before = h.metrics().open_tickets;
@@ -2344,6 +2757,11 @@ mod tests {
         assert_eq!(m.refusals.get("image_identity"), Some(&1));
     }
 
+    /// A long-lived server closes one ticket per request. If the registry kept
+    /// every closed ticket, the process would grow by one node per request for
+    /// its whole life. The newest tombstone window stays readable as
+    /// `TicketClosed`; older ids are `UnknownTicket`, which is still a counted
+    /// fault and never a successful transition.
     #[test]
     fn closed_serving_tickets_are_pruned_to_a_bounded_registry() {
         let mut hook = ServingPrefixHook::new();
@@ -2377,6 +2795,12 @@ mod tests {
         assert_eq!(hook.metrics().hook_faults, 2);
     }
 
+    /// The ticket registry has a 4,096-node tombstone window; the entry
+    /// registry now matches it. A server that stores and evicts one prefix per
+    /// request must not retain one `EntrySlot` (with its full token vector) per
+    /// request forever. This is the bounded-memory regression: 5,000 and 10,000
+    /// cycles stay inside the declared window and debug-visible state saturates
+    /// instead of growing linearly.
     #[test]
     fn entry_tombstones_are_pruned_to_a_bounded_registry() {
         let (mut h, mut pool) = hook();
@@ -2456,6 +2880,11 @@ mod tests {
         assert_eq!(h.metrics().hook_faults, 2);
     }
 
+    /// Run the legal issue/release-boundary sequence for `pairs` store +
+    /// open-hit-ticket pairs. Every entry is evicted while its open hit ticket
+    /// still names it, every hit ticket is released, and one cold admit then
+    /// prunes the ticket window. `first_entry_state` is the expected state of
+    /// entry 1 after that terminal `issue`.
     fn issue_prune_sequence(pairs: u32, first_entry_state: Option<EntryState>) {
         let g = geometry(9_000, 1);
         let mut h = PrefixHook::new(&g, RowAliasing::PerSlot).expect("hook");
@@ -2468,6 +2897,8 @@ mod tests {
             let (_grant, rec) = fresh_cycle(&mut h, &mut pool, &p, 16);
             let entry = rec.entry.expect("stored");
             entries.push(entry);
+            // An open hit ticket names the entry, as an in-flight restore
+            // would; it protects the entry from the entry prune.
             let continuation = text(320, i);
             pool.begin_request();
             let grant = match h
@@ -2486,6 +2917,9 @@ mod tests {
         assert_eq!(h.tracked_tickets(), pairs as usize);
         assert_eq!(h.tracked_entries(), pairs as usize);
 
+        // Evict every entry while its open ticket still names it. The open
+        // ticket protects the tombstone, so the entry registry cannot drop
+        // anything yet; the table and live gauge empty out.
         for entry in &entries {
             h.evict(*entry).expect("evict a live entry");
         }
@@ -2493,6 +2927,8 @@ mod tests {
         assert_eq!(h.table().metrics().entries, 0);
         assert_eq!(h.tracked_entries(), pairs as usize);
 
+        // Close the tickets. They are retained tombstones and still name
+        // their entries, so no entry is orphaned until `issue` prunes them.
         for ticket in &hit_tickets {
             h.release(*ticket).expect("release the open hit ticket");
         }
@@ -2500,6 +2936,9 @@ mod tests {
         assert_eq!(h.tracked_tickets(), pairs as usize);
         assert_eq!(h.tracked_entries(), pairs as usize);
 
+        // One cold admission prunes the ticket tombstones to the 4,096
+        // cap. The entries those tickets were the last referent for must
+        // leave in the same `issue`, leaving exactly the entry window.
         let cold = text(300, 99_999);
         pool.begin_request();
         let cold_grant = match h
@@ -2566,11 +3005,17 @@ mod tests {
         assert_eq!(m.refusals.get("identity"), Some(&(pairs as u64 + 1)));
     }
 
+    /// The exact 4,097 legal sequence: the smallest overshoot of the entry
+    /// window, with every dead entry protected by an open hit ticket until the
+    /// terminal issue prunes the ticket window. Before the issue-time entry
+    /// prune this ended idle with 4,097 dead `EntrySlot`s.
     #[test]
     fn ticket_pruning_in_issue_prunes_the_entries_it_orphans() {
         issue_prune_sequence(ENTRY_TOMBSTONES as u32 + 1, None);
     }
 
+    /// Exactly 4,096 entries is the boundary: the terminal issue prunes one
+    /// ticket tombstone but must not prune any entry, including the oldest.
     #[test]
     fn ticket_pruning_in_issue_keeps_the_entry_window_boundary() {
         issue_prune_sequence(ENTRY_TOMBSTONES as u32, Some(EntryState::Evicted));
@@ -2582,6 +3027,9 @@ mod tests {
         issue_prune_sequence(4_200, None);
     }
 
+    /// The issue-time prune uses the same reference rules as the other paths:
+    /// a live entry and an entry named by a still-open hit ticket survive even
+    /// when the prune runs, and only orphaned dead entries leave.
     #[test]
     fn issue_pruning_keeps_live_and_open_ticket_entries() {
         let g = geometry(9_000, 1);
@@ -2611,12 +3059,17 @@ mod tests {
         }
         assert_eq!(h.tracked_entries(), pairs as usize);
 
+        // A live entry created after the entries are dead: its store ticket is
+        // closed but still retained, and the entry itself is never a candidate.
         let live_prompt = text(300, 99_999);
         let (_grant, live_rec) = fresh_cycle(&mut h, &mut pool, &live_prompt, 16);
         let live_entry = live_rec.entry.expect("stored");
         assert_eq!(h.entry_state(live_entry), Some(EntryState::Live));
         assert_eq!(h.tracked_entries(), pairs as usize + 1);
 
+        // Release the two oldest hit tickets. Their entries become orphaned,
+        // but the tickets are still retained (and still name them) until the
+        // terminal issue prunes the ticket window.
         h.release(hit_tickets[0]).expect("release oldest");
         h.release(hit_tickets[1]).expect("release next");
         let kept_open = hit_tickets[100];
@@ -2694,6 +3147,9 @@ mod tests {
         assert_eq!(h.entry_state(live_entry), Some(EntryState::Live));
     }
 
+    /// An entry a still-open hit ticket names must survive entry pruning even
+    /// after the table invalidated it: `hit` must report the lifecycle fault
+    /// (`EntryNotLive`), never `UnknownEntry` because the registry forgot it.
     #[test]
     fn an_open_hit_ticket_keeps_its_entry_across_entry_pruning() {
         let (mut h, mut pool) = hook();
@@ -2711,6 +3167,9 @@ mod tests {
         };
         assert_eq!(grant.kind, TicketKind::Hit);
         assert_eq!(grant.entry, Some(entry));
+        // Churn far past the entry window. The open hit ticket is never pruned,
+        // so the entry it names must stay resolvable even after the table's ring
+        // reuses its row.
         for cycle in 0..(ENTRY_TOMBSTONES as u32 + 8) {
             let p = text(300, 10_000 + cycle);
             let (_grant, rec) = fresh_cycle(&mut h, &mut pool, &p, 16);
@@ -2810,6 +3269,7 @@ mod tests {
             closed.push(t);
         }
         assert_eq!(sh.tracked_tickets(), TICKET_TOMBSTONES);
+        // Oldest 264 closed tickets were evicted; newest remain closed.
         for &t in &closed[..264] {
             assert_eq!(sh.miss(t, false), Err(HookFault::UnknownTicket(t)));
         }
@@ -2818,6 +3278,7 @@ mod tests {
             sh.miss(surviving_closed, false),
             Err(HookFault::TicketClosed { .. })
         ));
+        // Snapshot + restore preserves both pinned open tickets and closed-ticket pruning.
         let snap = sh.snapshot();
         let mut restored = ServingPrefixHook::new();
         restored.restore(snap);
@@ -2830,5 +3291,250 @@ mod tests {
         restored.miss(extra, false).unwrap();
         assert_eq!(restored.tracked_tickets(), TICKET_TOMBSTONES);
         assert_eq!(restored.open_tickets(), 0);
+    }
+
+    #[test]
+    fn serving_hook_ring_matches_hashmap_reference_under_out_of_order_and_overflow_stress() {
+        #[derive(Default)]
+        struct RefHook {
+            tickets: HashMap<Ticket, ServingTicket>,
+            closed: BinaryHeap<Reverse<Ticket>>,
+            next: Ticket,
+            open: u64,
+        }
+        impl RefHook {
+            fn new() -> Self {
+                Self {
+                    next: 1,
+                    ..Self::default()
+                }
+            }
+            fn issue(&mut self, kind: TicketKind) -> Ticket {
+                let t = self.next;
+                self.next += 1;
+                self.tickets.insert(
+                    t,
+                    ServingTicket {
+                        kind,
+                        state: TicketState::Open,
+                    },
+                );
+                self.open += 1;
+                while self.tickets.len() > TICKET_TOMBSTONES {
+                    let Some(Reverse(old)) = self.closed.pop() else {
+                        break;
+                    };
+                    self.tickets.remove(&old);
+                }
+                t
+            }
+            fn close(
+                &mut self,
+                t: Ticket,
+                kind: TicketKind,
+                state: TicketState,
+                ev: &'static str,
+            ) -> Result<(), HookFault> {
+                match self.tickets.get_mut(&t) {
+                    None => Err(HookFault::UnknownTicket(t)),
+                    Some(s) if s.state != TicketState::Open => Err(HookFault::TicketClosed {
+                        ticket: t,
+                        state: s.state,
+                    }),
+                    Some(s) if s.kind != kind => Err(HookFault::NotThatKind {
+                        ticket: t,
+                        kind: s.kind,
+                        event: ev,
+                    }),
+                    Some(s) => {
+                        s.state = state;
+                        self.closed.push(Reverse(t));
+                        self.open -= 1;
+                        Ok(())
+                    }
+                }
+            }
+            fn release(&mut self, t: Ticket) -> Result<(), HookFault> {
+                match self.tickets.get_mut(&t) {
+                    None => Err(HookFault::UnknownTicket(t)),
+                    Some(s) if s.state != TicketState::Open => Err(HookFault::TicketClosed {
+                        ticket: t,
+                        state: s.state,
+                    }),
+                    Some(s) => {
+                        s.state = TicketState::Released;
+                        self.closed.push(Reverse(t));
+                        self.open -= 1;
+                        Ok(())
+                    }
+                }
+            }
+        }
+
+        let mut fast = ServingPrefixHook::new();
+        let mut r = RefHook::new();
+        let mut live: Vec<Ticket> = Vec::new();
+        let mut pinned: Vec<Ticket> = Vec::new();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_rand = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        // Pin 32 long-lived tickets that stay open across > 2x TICKET_TOMBSTONES
+        // issues to stress the ring -> overflow -> overflow_closed path.
+        for i in 0..32 {
+            let t = if i % 2 == 0 {
+                let a = fast.grant_hit();
+                let b = r.issue(TicketKind::Hit);
+                assert_eq!(a, b);
+                a
+            } else {
+                let a = fast.grant_fresh();
+                let b = r.issue(TicketKind::Fresh);
+                assert_eq!(a, b);
+                a
+            };
+            pinned.push(t);
+        }
+
+        for step in 0..12_000usize {
+            let roll = next_rand() % 100;
+            if roll < 52 || live.is_empty() {
+                let kind = if next_rand() & 1 == 0 {
+                    TicketKind::Hit
+                } else {
+                    TicketKind::Fresh
+                };
+                let a = match kind {
+                    TicketKind::Hit => fast.grant_hit(),
+                    TicketKind::Fresh => fast.grant_fresh(),
+                };
+                let b = r.issue(kind);
+                assert_eq!(a, b);
+                live.push(a);
+            } else {
+                let idx = (next_rand() as usize) % live.len();
+                let t = live.swap_remove(idx);
+                let action = next_rand() % 3;
+                let (ra, rb) = match action {
+                    0 => (
+                        fast.hit(t, 512, 128),
+                        r.close(t, TicketKind::Hit, TicketState::Hit, "hit"),
+                    ),
+                    1 => (
+                        fast.miss(t, true),
+                        r.close(t, TicketKind::Fresh, TicketState::Missed, "miss"),
+                    ),
+                    _ => (fast.release(t), r.release(t)),
+                };
+                assert_eq!(ra, rb, "step={step} close t={t} action={action}");
+                if ra.is_err() {
+                    // Wrong-kind fault keeps ticket open; put it back to close later.
+                    live.push(t);
+                }
+            }
+            if step == 6_000 {
+                // Close half of the overflow-resident pinned tickets out of order.
+                for &t in &pinned[..16] {
+                    let ra = fast.release(t);
+                    let rb = r.release(t);
+                    assert_eq!(ra, rb);
+                }
+                // Snapshot + restore mid-stream!
+                let snap = fast.snapshot();
+                fast = ServingPrefixHook::new();
+                fast.restore(snap);
+            }
+            if step % 97 == 0 {
+                // Probe an old/pruned or recently closed ticket for exact fault parity.
+                let probe = (next_rand() % (r.next + 4)) as Ticket;
+                assert_eq!(
+                    fast.release(probe),
+                    r.release(probe),
+                    "probe={probe} step={step}"
+                );
+                live.retain(|&x| x != probe);
+                pinned.retain(|&x| x != probe);
+            }
+            assert_eq!(fast.tracked_tickets(), r.tickets.len(), "step={step}");
+            assert_eq!(fast.open_tickets(), r.open, "step={step}");
+        }
+        // Drain remaining pinned & live tickets cleanly.
+        for t in pinned.into_iter().chain(live.into_iter()) {
+            assert_eq!(fast.release(t), r.release(t));
+        }
+        assert_eq!(fast.open_tickets(), 0);
+        assert_eq!(fast.tracked_tickets(), r.tickets.len());
+    }
+
+    #[test]
+    #[ignore = "CPU microbenchmark; run with --release -- --ignored --nocapture"]
+    fn bench_serving_prefix_hook_lifecycle() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn run_bench<F: FnMut() -> u64>(label: &str, iters: usize, mut f: F) {
+            let mut sink = 0u64;
+            for _ in 0..(iters / 10).max(16) {
+                sink ^= black_box(f());
+            }
+            let mut runs = [0.0f64; 5];
+            for r in &mut runs {
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    sink ^= black_box(f());
+                }
+                *r = t0.elapsed().as_nanos() as f64 / iters as f64;
+            }
+            runs.sort_by(f64::total_cmp);
+            eprintln!(
+                "BENCH {:48} median={:8.2} ns  runs=[{:.1}, {:.1}, {:.1}, {:.1}, {:.1}] (sink={sink})",
+                label, runs[2], runs[0], runs[1], runs[2], runs[3], runs[4]
+            );
+        }
+
+        // 1. Steady-state serving lifecycle at full 4096 tombstone window (monotonic close)
+        let mut hook = ServingPrefixHook::new();
+        for _ in 0..(TICKET_TOMBSTONES + 128) {
+            let t = hook.grant_hit();
+            hook.hit(t, 2048, 128).unwrap();
+        }
+        run_bench(
+            "prefix_hook steady grant_hit+hit (4096 full)",
+            50_000,
+            || {
+                let t = hook.grant_hit();
+                hook.hit(t, 4096, 128).unwrap();
+                t
+            },
+        );
+
+        // 2. Concurrent C256 window (256 in-flight open tickets, out-of-order closes)
+        let mut hook256 = ServingPrefixHook::new();
+        for _ in 0..(TICKET_TOMBSTONES + 128) {
+            let t = hook256.grant_fresh();
+            hook256.miss(t, true).unwrap();
+        }
+        let mut inflight = [0u64; 256];
+        for slot in &mut inflight {
+            *slot = hook256.grant_hit();
+        }
+        let mut cursor = 0usize;
+        run_bench("prefix_hook C256 out-of-order grant+close", 50_000, || {
+            let idx = (cursor * 17) & 255;
+            let old = inflight[idx];
+            if cursor & 3 == 0 {
+                hook256.release(old).unwrap();
+            } else {
+                hook256.hit(old, 1024, 128).unwrap();
+            }
+            let next = hook256.grant_hit();
+            inflight[idx] = next;
+            cursor += 1;
+            next
+        });
     }
 }

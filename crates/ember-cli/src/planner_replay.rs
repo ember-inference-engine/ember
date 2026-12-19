@@ -790,6 +790,66 @@ pub(crate) struct ReplayReport {
     pub(crate) outcomes: usize,
 }
 
+pub(crate) fn run(
+    ledger: &Path,
+    rank: Option<u32>,
+    all_ranks: bool,
+    json_out: bool,
+    allow_open_attempts: bool,
+) -> Result<()> {
+    let report = replay_with_outcome_policy(ledger, rank, all_ranks, allow_open_attempts)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "planner replay: OK {}: {} decision(s) ({} primary, {} shadow), {} outcome record(s) in {} stream(s)",
+            if all_ranks {
+                "all ranks".to_string()
+            } else {
+                format!("rank {}", rank.unwrap_or(0))
+            },
+            report.decisions,
+            report.primary,
+            report.shadow,
+            report.outcomes,
+            report.streams.len()
+        );
+        println!(
+            "  classification: {} (not a card, launch or throughput result)",
+            report.classification
+        );
+        if report.partial_links > 0 {
+            println!(
+                "  partial: {} externally originated execution link(s) unverifiable",
+                report.partial_links
+            );
+        }
+        for stream in &report.streams {
+            println!(
+                "  rank {} (world {}): {} decision(s), {} record(s), {}",
+                stream.rank,
+                stream.world_size,
+                stream.decisions,
+                stream.records,
+                stream.path.display()
+            );
+            if !stream.open_attempts.is_empty() {
+                println!(
+                    "    no terminal outcome for attempts {:?}",
+                    stream.open_attempts
+                );
+            }
+            if stream.retired > 0 {
+                println!(
+                    "    {} queued attempt(s) retired without a token outcome",
+                    stream.retired
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) fn replay(ledger: &Path, rank: Option<u32>, all_ranks: bool) -> Result<ReplayReport> {
     replay_with_outcome_policy(ledger, rank, all_ranks, false)
@@ -2074,10 +2134,10 @@ fn validate_wave_choice(
     );
     ensure!(!groups.is_empty(), "empty group list");
     ensure!(
-        record.lanes.len() <= 64,
-        "selected wave exceeds its u64 mask"
+        record.lanes.len() <= crate::mtp_cohort::round::MAX_WAVE_LANES,
+        "selected wave exceeds its LaneMask capacity"
     );
-    let mut covered = 0u64;
+    let mut covered = crate::mtp_cohort::LaneMask::EMPTY;
     let mut replayed = Vec::with_capacity(groups.len());
     for (index, group) in groups.iter().enumerate() {
         ensure!(
@@ -2091,7 +2151,7 @@ fn validate_wave_choice(
             "group {index}: submitted flag disagrees with kind {:?}",
             group.kind
         );
-        ensure!(covered & group.mask == 0, "overlapping group {index}");
+        ensure!(!covered.intersects(group.mask), "overlapping group {index}");
         covered |= group.mask;
         replayed.push(ReplayedGroup {
             kind: group.kind.clone(),
@@ -2113,14 +2173,10 @@ fn validate_wave_group(
     index: usize,
     group: &WaveGroupRecord,
 ) -> Result<()> {
-    ensure!(group.mask != 0, "group {index}: empty mask");
-    let allowed = if record.lanes.len() == 64 {
-        u64::MAX
-    } else {
-        (1u64 << record.lanes.len()) - 1
-    };
+    ensure!(!group.mask.is_empty(), "group {index}: empty mask");
+    let allowed = crate::mtp_cohort::LaneMask::all(record.lanes.len());
     ensure!(
-        group.mask & !allowed == 0,
+        (group.mask & !allowed).is_empty(),
         "group {index}: mask has a lane outside the wave"
     );
     ensure!(
@@ -2130,7 +2186,7 @@ fn validate_wave_group(
         record.lanes.len()
     );
     for lane in 0..record.lanes.len() {
-        let masked = group.mask & (1u64 << lane) != 0;
+        let masked = group.mask.contains(lane);
         let length = group.lengths[lane];
         if masked {
             ensure!(
@@ -2840,8 +2896,7 @@ mod tests {
                     GroupKind::WidthOne => "width_one",
                     GroupKind::Packed => "packed",
                 };
-                let lanes: Vec<usize> =
-                    (0..4).filter(|lane| group.mask & (1 << lane) != 0).collect();
+                let lanes: Vec<usize> = (0..4).filter(|&lane| group.mask.contains(lane)).collect();
                 json!({
                     "ordinal": ordinal,
                     "kind": kind,
@@ -3128,8 +3183,8 @@ mod tests {
         // 1. Reordered JSON keys (`data` before `kind`, exercising DOM fallback)
         //    must yield the exact same ReplayReport fields as standard key order
         //    (streaming fast path).
-        let dir_fast = temp_dir("replay-fast");
-        let dir_dom = temp_dir("replay-dom");
+        let dir_fast = temp_dir("pr37-fast");
+        let dir_dom = temp_dir("pr37-dom");
         let events: Vec<(u64, &str, Value)> = vec![
             (0, "header", header(0, 1)),
             (1, "round_begin", json!({"round": 1})),
@@ -3188,7 +3243,7 @@ mod tests {
 
         // 2. Missing required `stage` key (vs explicit `null`) falls back cleanly
         //    and reports `launch 1 has no stage`.
-        let dir_miss = temp_dir("replay-missing-stage");
+        let dir_miss = temp_dir("pr37-missing-stage");
         let mut bad_launch = launch();
         bad_launch.as_object_mut().unwrap().remove("stage");
         write_stream(
@@ -3213,7 +3268,7 @@ mod tests {
 
         // 3. Missing `census_minute` on `round_finish` (vs explicit `null`)
         //    also falls back cleanly and reports `round_finish.census_minute missing`.
-        let dir_rf = temp_dir("replay-missing-census");
+        let dir_rf = temp_dir("pr37-missing-census");
         write_stream(
             &dir_rf,
             0,

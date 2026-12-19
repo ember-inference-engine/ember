@@ -1,7 +1,7 @@
 //! Embedded Jinja-compatible execution of a package's own chat template.
 //!
 //! The template is the publisher's own source, executed by the embedded
-//! minijinja engine with the small set of Python-isms a package's Qwen or GLM
+//! minijinja engine with the small set of Python-isms the shipped Qwen and GLM
 //! templates rely on: `raise_exception`, a Python-faithful `tojson`, and the
 //! string/mapping methods those templates call. Nothing is approximated and no
 //! system preamble is written here: every byte of the prompt, including the
@@ -26,10 +26,29 @@ use crate::chat::{Message, RenderOptions};
 use crate::{Error, Result};
 
 mod context;
+pub use context::EncodedToolsKey;
 use context::*;
+pub(crate) use context::{
+    encode_serving_tools_key, match_serving_tools_key, serving_tools_quick_sig,
+};
 #[rustfmt::skip]
 mod filters;
 use filters::*;
+mod incremental;
+mod raw_cache;
+pub use raw_cache::{ExactPlainTokenized, JinjaRawLookup, JinjaRawPrefixHit, JinjaRenderHandle};
+mod render_cache;
+use render_cache::*;
+
+/// Shared output of a Jinja chat render, avoiding full-prompt `String` copies
+/// between `JinjaChatTemplate`'s render cache and downstream tokenization
+/// caches, plus optional byte-prefix provenance when incremental resume spliced
+/// `rendered[..prefix_bytes]` verbatim from a parent render.
+pub struct JinjaSharedRender {
+    pub rendered: std::sync::Arc<String>,
+    pub handle: Option<JinjaRenderHandle>,
+    pub proven_prefix: Option<(std::sync::Arc<String>, usize)>,
+}
 
 /// A package template asset larger than this cannot be compiled. Shipped chat
 /// templates are tens of KiB; the bound keeps a hostile package from handing
@@ -53,7 +72,7 @@ pub const MAX_TOJSON_SEPARATOR_BYTES: usize = 64;
 /// hostile nested structure gets a typed refusal instead of a stack overflow
 /// or an indentation-amplified allocation.
 pub const MAX_TOJSON_NESTING: usize = 128;
-/// Per-render instruction budget. The Qwen/GLM templates use a few
+/// Per-render instruction budget. The shipped Qwen/GLM templates use a few
 /// thousand instructions; 2M instructions is generous for ordinary history and
 /// still stops the 100000x100000 nested-loop DoS immediately.
 pub const RENDER_FUEL: u64 = 2_000_000;
@@ -117,7 +136,9 @@ impl ChatFamily {
 pub struct JinjaChatTemplate {
     env: Environment<'static>,
     family: Option<ChatFamily>,
+    incremental: Option<incremental::IncrementalPlan>,
     tools_cache: Mutex<ToolsValueCache>,
+    render_cache: Mutex<RenderOutputCache>,
 }
 
 impl JinjaChatTemplate {
@@ -135,10 +156,14 @@ impl JinjaChatTemplate {
         let mut env = environment();
         env.add_template_owned("chat", source.to_string())
             .map_err(compile_error)?;
+        let incremental =
+            incremental::IncrementalPlan::analyze(source).filter(|plan| plan.install(&mut env));
         Ok(JinjaChatTemplate {
             env,
             family: ChatFamily::detect(source),
+            incremental,
             tools_cache: Mutex::new(ToolsValueCache::new()),
+            render_cache: Mutex::new(RenderOutputCache::new()),
         })
     }
 
@@ -149,26 +174,333 @@ impl JinjaChatTemplate {
         tools: Option<&[Json]>,
         opts: &RenderOptions,
     ) -> Result<String> {
-        let tool_args = validate_tool_arguments(messages)?;
-        let cached_tools = tools.map(|t| ToolsValueCache::get_or_build(&self.tools_cache, t));
-        let context = build_render_context(messages, &tool_args, cached_tools, opts, self.family);
-        let template = self
-            .env
-            .get_template("chat")
-            .map_err(|e| Error::Container(format!("chat template: {e}")))?;
+        self.render_with_raw_args(messages, None, tools, opts)
+            .map(|(rendered, _)| rendered)
+    }
+
+    /// Match raw request JSON messages directly against the template's render
+    /// cache before full `Message` conversion and tool-argument JSON parsing.
+    #[must_use]
+    pub fn lookup_raw(
+        &self,
+        raw_messages: &[Json],
+        tools: Option<&[Json]>,
+        opts: &RenderOptions,
+        cache_id: u64,
+    ) -> JinjaRawLookup {
+        raw_cache::lookup_raw(&self.render_cache, raw_messages, tools, opts, cache_id)
+    }
+
+    /// Render a conversation continuing a verified [`JinjaRawPrefixHit`] by
+    /// constructing only `suffix_messages` and reusing the cached prefix
+    /// `Value` nodes via O(1) refcount clones.
+    pub fn render_with_raw_prefix(
+        &self,
+        hit: &JinjaRawPrefixHit,
+        suffix_messages: &[Message],
+        suffix_raw_args: Vec<Vec<Option<Box<str>>>>,
+        tools: Option<&[Json]>,
+        opts: &RenderOptions,
+    ) -> Result<(String, Option<JinjaRenderHandle>)> {
+        let out =
+            self.render_with_raw_prefix_shared(hit, suffix_messages, suffix_raw_args, tools, opts)?;
+        let rendered = std::sync::Arc::try_unwrap(out.rendered).unwrap_or_else(|a| (*a).clone());
+        Ok((rendered, out.handle))
+    }
+
+    /// Zero-copy shared variant of [`Self::render_with_raw_prefix`] returning
+    /// the cached `Arc<String>` directly plus optional `(parent_rendered,
+    /// prefix_bytes)` provenance when incremental resume spliced the leading
+    /// bytes verbatim from the parent render.
+    pub fn render_with_raw_prefix_shared(
+        &self,
+        hit: &JinjaRawPrefixHit,
+        suffix_messages: &[Message],
+        suffix_raw_args: Vec<Vec<Option<Box<str>>>>,
+        tools: Option<&[Json]>,
+        opts: &RenderOptions,
+    ) -> Result<JinjaSharedRender> {
+        let prefix_len = hit.prefix_len;
+        let prefix_msgs = &hit.entry.msgs[..prefix_len];
+        let (msgs_fp, msg_fps) =
+            raw_cache::extend_fingerprints(&hit.entry.msg_fps[..prefix_len], suffix_messages);
+        let est_cap = hit
+            .entry
+            .rendered
+            .len()
+            .saturating_add(estimate_render_capacity(suffix_messages, None))
+            .min(MAX_RENDER_OUTPUT_BYTES);
+        let parent_entry = if hit.replace_parent {
+            Some(std::sync::Arc::clone(&hit.entry))
+        } else {
+            None
+        };
+        self.render_from_parts(
+            prefix_msgs,
+            Some(&hit.entry),
+            suffix_messages,
+            Some(suffix_raw_args),
+            msgs_fp,
+            msg_fps,
+            tools,
+            hit.tools_verified,
+            hit.verified_tools.clone(),
+            opts,
+            est_cap,
+            parent_entry,
+        )
+    }
+
+    /// Render the template from converted `messages`, optionally recording each
+    /// message's raw JSON tool-argument strings so subsequent turns can match
+    /// directly via [`Self::lookup_raw`], and returning a handle to attach
+    /// finalized plain tokenization.
+    pub fn render_with_raw_args(
+        &self,
+        messages: &[Message],
+        raw_args: Option<Vec<Vec<Option<Box<str>>>>>,
+        tools: Option<&[Json]>,
+        opts: &RenderOptions,
+    ) -> Result<(String, Option<JinjaRenderHandle>)> {
+        let out = self.render_with_raw_args_shared(messages, raw_args, tools, opts)?;
+        let rendered = std::sync::Arc::try_unwrap(out.rendered).unwrap_or_else(|a| (*a).clone());
+        Ok((rendered, out.handle))
+    }
+
+    /// Zero-copy shared variant of [`Self::render_with_raw_args`] returning the
+    /// cached `Arc<String>` directly plus optional incremental-resume prefix
+    /// provenance.
+    pub fn render_with_raw_args_shared(
+        &self,
+        messages: &[Message],
+        raw_args: Option<Vec<Vec<Option<Box<str>>>>>,
+        tools: Option<&[Json]>,
+        opts: &RenderOptions,
+    ) -> Result<JinjaSharedRender> {
+        let (msgs_fp, msg_fps, prefix_entry, prefix_len, replace_parent) =
+            match RenderOutputCache::lookup(&self.render_cache, messages, tools, opts) {
+                RenderCacheLookup::Exact(entry) => {
+                    let rendered = std::sync::Arc::clone(&entry.rendered);
+                    return Ok(JinjaSharedRender {
+                        rendered,
+                        handle: Some(JinjaRenderHandle(entry)),
+                        proven_prefix: None,
+                    });
+                }
+                RenderCacheLookup::Miss {
+                    msgs_fp,
+                    msg_fps,
+                    prefix_entry,
+                    prefix_len,
+                    replace_parent,
+                } => (msgs_fp, msg_fps, prefix_entry, prefix_len, replace_parent),
+            };
+        let suffix_raw_args = raw_args.map(|mut all| {
+            if prefix_len <= all.len() {
+                all.split_off(prefix_len)
+            } else {
+                Vec::new()
+            }
+        });
+        let prefix_msgs = RenderCacheLookup::prefix_slice(&prefix_entry, prefix_len);
         let est_cap = estimate_render_capacity(messages, tools);
-        let mut output = LimitedOutput::with_capacity(est_cap, MAX_RENDER_OUTPUT_BYTES);
-        let result = template.render_captured_to(context, &mut output);
-        if output.exceeded {
-            return Err(Error::Container(format!(
-                "chat template: rendered output exceeds the {MAX_RENDER_OUTPUT_BYTES}-byte limit"
-            )));
-        }
-        result.map_err(render_error)?;
-        String::from_utf8(output.bytes).map_err(|error| {
-            Error::Container(format!(
-                "chat template: rendered output is not UTF-8: {error}"
-            ))
+        let parent_entry = if replace_parent {
+            prefix_entry.clone()
+        } else {
+            None
+        };
+        self.render_from_parts(
+            prefix_msgs,
+            prefix_entry.as_ref(),
+            &messages[prefix_len..],
+            suffix_raw_args,
+            msgs_fp,
+            msg_fps,
+            tools,
+            false,
+            None,
+            opts,
+            est_cap,
+            parent_entry,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_from_parts(
+        &self,
+        prefix_msgs: &[std::sync::Arc<CachedMsg>],
+        prefix_entry: Option<&std::sync::Arc<RenderCacheEntry>>,
+        suffix_messages: &[Message],
+        suffix_raw_args: Option<Vec<Vec<Option<Box<str>>>>>,
+        msgs_fp: u64,
+        msg_fps: Box<[u64]>,
+        tools: Option<&[Json]>,
+        tools_verified: bool,
+        verified_tools: Option<(u64, std::sync::Arc<[u8]>)>,
+        opts: &RenderOptions,
+        est_cap: usize,
+        parent_entry: Option<std::sync::Arc<RenderCacheEntry>>,
+    ) -> Result<JinjaSharedRender> {
+        let suffix_tool_args = validate_tool_arguments(suffix_messages)?;
+        let (cached_tools, tools_hash, tools_encoded) = if let (true, Some(parent)) =
+            (tools_verified, prefix_entry)
+        {
+            match (
+                tools,
+                parent.tools_value.as_ref(),
+                parent.tools_encoded.as_ref(),
+            ) {
+                (None, None, None) => (None, 0u64, None),
+                (Some(_), Some(val), Some(parent_enc)) => {
+                    let (h, enc) = verified_tools
+                        .unwrap_or_else(|| (parent.tools_hash, std::sync::Arc::clone(parent_enc)));
+                    (Some(val.clone()), h, Some(enc))
+                }
+                (Some(t), _, _) => {
+                    let (val, enc) = ToolsValueCache::get_or_build_with_key(&self.tools_cache, t);
+                    let (h, b) = enc.map_or((0u64, None), |(h, b)| (h, Some(b)));
+                    (Some(val), h, b)
+                }
+                (None, _, _) => (None, 0u64, None),
+            }
+        } else {
+            match tools {
+                Some(t) => {
+                    let (val, enc) = ToolsValueCache::get_or_build_with_key(&self.tools_cache, t);
+                    let (h, b) = enc.map_or((0u64, None), |(h, b)| (h, Some(b)));
+                    (Some(val), h, b)
+                }
+                None => (None, 0u64, None),
+            }
+        };
+        let (msgs_arc, msgs_charge) = build_msgs_arc_with_prefix_and_raw(
+            prefix_msgs,
+            suffix_messages,
+            suffix_raw_args,
+            &suffix_tool_args,
+        );
+
+        let tools_cacheable = tools.is_none() || tools_encoded.is_some();
+        let resumed = if tools_cacheable {
+            if let (Some(plan), Some(parent)) = (&self.incremental, prefix_entry) {
+                let same_tools = tools_verified
+                    || same_tools_encoded(
+                        parent.tools_hash,
+                        &parent.tools_encoded,
+                        tools_hash,
+                        &tools_encoded,
+                    );
+                if same_tools
+                    && parent.opts.matches(opts)
+                    && prefix_msgs.len() == parent.msgs.len()
+                    && !suffix_messages.is_empty()
+                {
+                    if let Some(parent_inc) = parent.incremental.as_ref() {
+                        plan.try_resume(
+                            &self.env,
+                            &parent.rendered,
+                            parent_inc,
+                            prefix_msgs.len(),
+                            &msgs_arc,
+                            suffix_messages,
+                            cached_tools.clone(),
+                            opts,
+                            self.family,
+                        )
+                        .map(|(rendered, inc_data, prefix_end_byte)| {
+                            let proven = (prefix_end_byte > 0).then(|| {
+                                (std::sync::Arc::clone(&parent.rendered), prefix_end_byte)
+                            });
+                            (rendered, inc_data, proven)
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (rendered_str, inc_data, proven_prefix) = match resumed {
+            Some(triple) => triple,
+            None => {
+                let context = build_render_context_for_msgs(
+                    &msgs_arc,
+                    cached_tools.clone(),
+                    opts,
+                    self.family,
+                );
+                let tracked = if tools_cacheable {
+                    if let Some(plan) = &self.incremental {
+                        plan.render_tracked(&self.env, context.clone(), msgs_arc.len(), est_cap)
+                            .ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                match tracked {
+                    Some((rendered, inc)) => (rendered, inc, None),
+                    None => {
+                        let template = self
+                            .env
+                            .get_template("chat")
+                            .map_err(|e| Error::Container(format!("chat template: {e}")))?;
+                        let mut output =
+                            LimitedOutput::with_capacity(est_cap, MAX_RENDER_OUTPUT_BYTES);
+                        let result = template.render_captured_to(context, &mut output);
+                        if output.exceeded {
+                            return Err(Error::Container(format!(
+                                "chat template: rendered output exceeds the {MAX_RENDER_OUTPUT_BYTES}-byte limit"
+                            )));
+                        }
+                        result.map_err(render_error)?;
+                        let rendered = String::from_utf8(output.bytes).map_err(|error| {
+                            Error::Container(format!(
+                                "chat template: rendered output is not UTF-8: {error}"
+                            ))
+                        })?;
+                        (rendered, None, None)
+                    }
+                }
+            }
+        };
+
+        let mut rendered = std::sync::Arc::new(rendered_str);
+        let handle = if tools_cacheable {
+            RenderOutputCache::store(
+                &self.render_cache,
+                msgs_fp,
+                msg_fps,
+                msgs_arc,
+                msgs_charge,
+                tools_hash,
+                tools_encoded,
+                cached_tools,
+                opts,
+                std::sync::Arc::clone(&rendered),
+                inc_data,
+                parent_entry,
+            )
+            .map(|entry| {
+                // Share the exact `Arc<String>` retained by the cache (even
+                // when deduplicated against a concurrent render of this turn).
+                rendered = std::sync::Arc::clone(&entry.rendered);
+                JinjaRenderHandle(entry)
+            })
+        } else {
+            None
+        };
+        Ok(JinjaSharedRender {
+            rendered,
+            handle,
+            proven_prefix,
         })
     }
 }
@@ -190,6 +522,7 @@ struct LimitedOutput {
     bytes: Vec<u8>,
     limit: usize,
     exceeded: bool,
+    written: Option<std::rc::Rc<std::cell::Cell<usize>>>,
 }
 
 impl LimitedOutput {
@@ -199,6 +532,7 @@ impl LimitedOutput {
             bytes: Vec::new(),
             limit,
             exceeded: false,
+            written: None,
         }
     }
 
@@ -207,6 +541,20 @@ impl LimitedOutput {
             bytes: Vec::with_capacity(capacity.min(limit)),
             limit,
             exceeded: false,
+            written: None,
+        }
+    }
+
+    fn with_capacity_and_counter(
+        capacity: usize,
+        limit: usize,
+        written: std::rc::Rc<std::cell::Cell<usize>>,
+    ) -> Self {
+        Self {
+            bytes: Vec::with_capacity(capacity.min(limit)),
+            limit,
+            exceeded: false,
+            written: Some(written),
         }
     }
 
@@ -243,18 +591,15 @@ impl LimitedOutput {
 
     #[cold]
     fn limit_error(&self) -> MjError {
-        MjError::new(
-            ErrorKind::InvalidOperation,
-            format!(
-                "tojson: serialized value exceeds the {}-byte render limit",
-                self.limit
-            ),
-        )
+        json_limit_error(self.limit)
     }
+}
 
-    fn into_bytes(self) -> Vec<u8> {
-        self.bytes
-    }
+#[cold]
+fn json_limit_error(limit: usize) -> MjError {
+    tojson_error(format!(
+        "tojson: serialized value exceeds the {limit}-byte render limit"
+    ))
 }
 
 impl std::io::Write for LimitedOutput {
@@ -268,6 +613,9 @@ impl std::io::Write for LimitedOutput {
             )));
         }
         self.bytes.extend_from_slice(buf);
+        if let Some(ref written) = self.written {
+            written.set(self.bytes.len());
+        }
         Ok(buf.len())
     }
 
@@ -966,6 +1314,25 @@ fn tojson(value: Value, args: Rest<Value>) -> std::result::Result<Value, MjError
     }
     let kwargs = Kwargs::from_value(Some(&args.0[0]))
         .map_err(|_| MjError::new(ErrorKind::TooManyArguments, "too many arguments"))?;
+    // Fast path for `tojson(ensure_ascii=False)` (hot in GLM 5.3's tool block
+    // and tool-call arguments): when the sole kwarg is `ensure_ascii` set to
+    // `false` or `None`, the format is identical to `DEFAULT_JSON_FMT`.
+    if args.0[0].len() == Some(1) {
+        static ENSURE_ASCII_KEY: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+        let key = ENSURE_ASCII_KEY.get_or_init(|| Value::from("ensure_ascii"));
+        if let Some(ea) = args.0[0].as_object().and_then(|o| o.get_value(key)) {
+            if (ea.kind() == ValueKind::Bool && !ea.is_true()) || ea.kind() == ValueKind::None {
+                if let Some(cached) = cached_default_tojson(&value) {
+                    return Ok(cached);
+                }
+                return format_mj_value_to_value(
+                    &value,
+                    &DEFAULT_JSON_FMT,
+                    MAX_RENDER_OUTPUT_BYTES,
+                );
+            }
+        }
+    }
     let mut has_indent = false;
     let mut has_separators = false;
     let mut has_ensure_ascii = false;
@@ -1308,26 +1675,192 @@ fn format_json_value(
     format_json_value_with_limit(value, formatting, MAX_RENDER_OUTPUT_BYTES)
 }
 
+/// JSON writers only append whole UTF-8 fragments. The VM owns its output;
+/// DSML appends to an existing prompt with a fresh byte limit per document.
+trait JsonSink {
+    fn write_str(&mut self, text: &str) -> std::result::Result<(), MjError>;
+}
+
+impl JsonSink for LimitedOutput {
+    #[inline]
+    fn write_str(&mut self, text: &str) -> std::result::Result<(), MjError> {
+        LimitedOutput::write_str(self, text)
+    }
+}
+
+struct PromptDocument<'a> {
+    text: &'a mut String,
+    end: usize,
+}
+
+impl PromptDocument<'_> {
+    #[inline]
+    fn write_json_str_fast(&mut self, s: &str) -> std::result::Result<(), MjError> {
+        let bytes = s.as_bytes();
+        let first_esc = find_next_json_escape(bytes, 0);
+        if first_esc == bytes.len() {
+            let need = bytes.len().saturating_add(2);
+            if need > self.end - self.text.len() {
+                return Err(json_limit_error(MAX_RENDER_OUTPUT_BYTES));
+            }
+            self.text.reserve(need);
+            self.text.push('"');
+            self.text.push_str(s);
+            self.text.push('"');
+            return Ok(());
+        }
+        self.write_str("\"")?;
+        let mut run_start = 0usize;
+        let mut i = first_esc;
+        while i < bytes.len() {
+            if run_start < i {
+                self.write_str(&s[run_start..i])?;
+            }
+            let b = bytes[i];
+            let esc = JSON_ESCAPE_LUT[b as usize];
+            if esc == 1 {
+                write_u16_escape(u16::from(b), self)?;
+            } else {
+                self.write_str(short_json_escape(esc))?;
+            }
+            run_start = i + 1;
+            i = find_next_json_escape(bytes, run_start);
+        }
+        if run_start < bytes.len() {
+            self.write_str(&s[run_start..])?;
+        }
+        self.write_str("\"")
+    }
+
+    #[inline]
+    fn write_key_colon_fast(&mut self, first: bool, key: &str) -> std::result::Result<(), MjError> {
+        let bytes = key.as_bytes();
+        if find_next_json_escape(bytes, 0) == bytes.len() {
+            let prefix = if first { "\"" } else { ", \"" };
+            let need = prefix.len().saturating_add(bytes.len()).saturating_add(3);
+            if need > self.end - self.text.len() {
+                return Err(json_limit_error(MAX_RENDER_OUTPUT_BYTES));
+            }
+            self.text.reserve(need);
+            self.text.push_str(prefix);
+            self.text.push_str(key);
+            self.text.push_str("\": ");
+            return Ok(());
+        }
+        if !first {
+            self.write_str(", ")?;
+        }
+        self.write_json_str_fast(key)?;
+        self.write_str(": ")
+    }
+}
+
+impl JsonSink for PromptDocument<'_> {
+    #[inline]
+    fn write_str(&mut self, text: &str) -> std::result::Result<(), MjError> {
+        if text.len() > self.end - self.text.len() {
+            return Err(json_limit_error(MAX_RENDER_OUTPUT_BYTES));
+        }
+        self.text.push_str(text);
+        Ok(())
+    }
+}
+
+/// Fast specialized serializer for `DEFAULT_JSON_FMT` (`ensure_ascii: false`,
+/// `indent: None`, `item_separator: ", "`, `key_separator: ": "`,
+/// `sort_keys: false`) writing directly into [`PromptDocument`].
+fn write_python_json_default(
+    value: &Json,
+    level: usize,
+    out: &mut PromptDocument<'_>,
+) -> std::result::Result<(), MjError> {
+    if level > MAX_TOJSON_NESTING {
+        return Err(tojson_error(format!(
+            "value nesting is deeper than the {MAX_TOJSON_NESTING}-level limit"
+        )));
+    }
+    match value {
+        Json::Null => out.write_str("null"),
+        Json::Bool(true) => out.write_str("true"),
+        Json::Bool(false) => out.write_str("false"),
+        Json::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                return write_i64(i, out);
+            }
+            if let Some(u) = n.as_u64() {
+                return write_u64(u, out);
+            }
+            if let Some(f) = n.as_f64() {
+                return write_python_float(f, out);
+            }
+            out.write_str(&n.to_string())
+        }
+        Json::String(s) => out.write_json_str_fast(s),
+        Json::Array(items) => {
+            out.write_str("[")?;
+            for (index, item) in items.iter().enumerate() {
+                if index != 0 {
+                    out.write_str(", ")?;
+                }
+                write_python_json_default(item, level + 1, out)?;
+            }
+            out.write_str("]")
+        }
+        Json::Object(map) => {
+            out.write_str("{")?;
+            for (index, (key, item)) in map.iter().enumerate() {
+                out.write_key_colon_fast(index == 0, key)?;
+                write_python_json_default(item, level + 1, out)?;
+            }
+            out.write_str("}")
+        }
+    }
+}
+
+fn append_python_document(
+    text: &mut String,
+    write: impl FnOnce(&mut PromptDocument<'_>) -> std::result::Result<(), MjError>,
+) -> Result<()> {
+    let end = text.len().saturating_add(MAX_RENDER_OUTPUT_BYTES);
+    write(&mut PromptDocument { text, end })
+        .map_err(|error| Error::Container(format!("dsml to_json: {error}")))
+}
+
 /// `json.dumps(ensure_ascii=False)` over a plain JSON value: `", "` between
 /// items, `": "` after keys, insertion order kept, output byte-bounded.
 ///
 /// The DSML encoder's tool schemas must byte-match the reference encoder's
 /// output, and that reference builds every schema with exactly this call.
 pub(crate) fn python_dumps(value: &Json) -> Result<String> {
-    let fmt = JsonFmt {
-        ensure_ascii: false,
-        indent: None,
-        item_separator: ", ",
-        key_separator: ": ",
-        sort_keys: false,
-    };
-    let mut out = LimitedOutput::with_capacity(256, MAX_RENDER_OUTPUT_BYTES);
-    write_json(value, &fmt, 0, &mut out)
-        .map_err(|error| Error::Container(format!("dsml to_json: {error}")))?;
-    String::from_utf8(out.into_bytes()).map_err(|error| {
-        Error::Container(format!(
-            "dsml to_json: serialized value is not UTF-8: {error}"
-        ))
+    let mut text = String::with_capacity(256);
+    append_python_json(&mut text, value)?;
+    Ok(text)
+}
+
+pub(crate) fn append_python_json(text: &mut String, value: &Json) -> Result<()> {
+    append_python_document(text, |out| write_python_json_default(value, 0, out))
+}
+
+/// The serving projection has fixed keys and order. The bound includes all
+/// three fields and their punctuation, just like serializing one root object.
+pub(crate) fn append_python_tool(
+    text: &mut String,
+    name: &str,
+    description: &str,
+    parameters: Option<&Json>,
+) -> Result<()> {
+    append_python_document(text, |out| {
+        out.write_str("{\"name\": ")?;
+        out.write_json_str_fast(name)?;
+        out.write_str(", \"description\": ")?;
+        out.write_json_str_fast(description)?;
+        out.write_str(", \"parameters\": ")?;
+        if let Some(value) = parameters {
+            write_python_json_default(value, 1, out)?;
+        } else {
+            out.write_str("{}")?;
+        }
+        out.write_str("}")
     })
 }
 
@@ -1339,7 +1872,7 @@ fn format_json_value_with_limit(
 ) -> std::result::Result<String, MjError> {
     let mut out = LimitedOutput::with_capacity(256, limit);
     write_json(value, &formatting.as_fmt(), 0, &mut out)?;
-    String::from_utf8(out.into_bytes())
+    String::from_utf8(out.bytes)
         .map_err(|error| tojson_error(format!("serialized value is not UTF-8: {error}")))
 }
 
@@ -1360,7 +1893,7 @@ fn format_mj_value_with_limit(
     .min(64 * 1024);
     let mut out = LimitedOutput::with_capacity(init_cap, limit);
     write_mj_value(value, fmt, 0, &mut out)?;
-    String::from_utf8(out.into_bytes())
+    String::from_utf8(out.bytes)
         .map_err(|error| tojson_error(format!("serialized value is not UTF-8: {error}")))
 }
 
@@ -1413,10 +1946,7 @@ fn format_mj_value_to_value(
             if let Some(s) = value.as_str() {
                 if s.len() <= 254
                     && s.len() + 2 <= limit
-                    && !s
-                        .as_bytes()
-                        .iter()
-                        .any(|&b| JSON_ESCAPE_LUT[b as usize] != 0)
+                    && find_next_json_escape(s.as_bytes(), 0) == s.len()
                 {
                     let mut buf = [0u8; 256];
                     buf[0] = b'"';
@@ -1807,7 +2337,7 @@ fn write_json(
     value: &Json,
     formatting: &JsonFmt<'_>,
     level: usize,
-    out: &mut LimitedOutput,
+    out: &mut impl JsonSink,
 ) -> std::result::Result<(), MjError> {
     if level > MAX_TOJSON_NESTING {
         return Err(tojson_error(format!(
@@ -1815,9 +2345,9 @@ fn write_json(
         )));
     }
     match value {
-        Json::Null => out.write_bytes(b"null"),
-        Json::Bool(true) => out.write_bytes(b"true"),
-        Json::Bool(false) => out.write_bytes(b"false"),
+        Json::Null => out.write_str("null"),
+        Json::Bool(true) => out.write_str("true"),
+        Json::Bool(false) => out.write_str("false"),
         Json::Number(n) => {
             // Python prints an integral float with a trailing `.0`, and chooses
             // scientific notation at its own thresholds (1e16, 1e-05). A JSON
@@ -1835,7 +2365,7 @@ fn write_json(
         }
         Json::String(s) => write_json_string(s, formatting.ensure_ascii, out),
         Json::Array(items) => {
-            out.write_byte(b'[')?;
+            out.write_str("[")?;
             for (index, item) in items.iter().enumerate() {
                 if index != 0 {
                     out.write_str(formatting.item_separator)?;
@@ -1846,10 +2376,10 @@ fn write_json(
             if !items.is_empty() {
                 write_newline(formatting, level, out)?;
             }
-            out.write_byte(b']')
+            out.write_str("]")
         }
         Json::Object(map) => {
-            out.write_byte(b'{')?;
+            out.write_str("{")?;
             if formatting.sort_keys {
                 let mut entries: Vec<_> = map.iter().collect();
                 entries.sort_by(|left, right| left.0.cmp(right.0));
@@ -1876,7 +2406,7 @@ fn write_json(
             if !map.is_empty() {
                 write_newline(formatting, level, out)?;
             }
-            out.write_byte(b'}')
+            out.write_str("}")
         }
     }
 }
@@ -1885,10 +2415,10 @@ fn write_json(
 fn write_newline(
     formatting: &JsonFmt<'_>,
     level: usize,
-    out: &mut LimitedOutput,
+    out: &mut impl JsonSink,
 ) -> std::result::Result<(), MjError> {
     if let Some(indent) = formatting.indent {
-        out.write_byte(b'\n')?;
+        out.write_str("\n")?;
         for _ in 0..level {
             out.write_str(indent)?;
         }
@@ -1896,38 +2426,45 @@ fn write_newline(
     Ok(())
 }
 
+const DIGITS_200: &[u8; 200] = b"\
+    0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
+
 #[inline]
-fn format_u64_stack(mut v: u64, buf: &mut [u8; 24]) -> &str {
+fn write_u64_digits(mut v: u64, buf: &mut [u8; 24]) -> usize {
     let mut pos = buf.len();
-    if v == 0 {
-        pos -= 1;
-        buf[pos] = b'0';
-    } else {
-        while v > 0 {
-            pos -= 1;
-            buf[pos] = b'0' + (v % 10) as u8;
-            v /= 10;
-        }
+    while v >= 100 {
+        let rem = ((v % 100) as usize) * 2;
+        v /= 100;
+        pos -= 2;
+        buf[pos] = DIGITS_200[rem];
+        buf[pos + 1] = DIGITS_200[rem + 1];
     }
+    if v >= 10 {
+        let rem = (v as usize) * 2;
+        pos -= 2;
+        buf[pos] = DIGITS_200[rem];
+        buf[pos + 1] = DIGITS_200[rem + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + (v as u8);
+    }
+    pos
+}
+
+#[inline]
+fn format_u64_stack(v: u64, buf: &mut [u8; 24]) -> &str {
+    let pos = write_u64_digits(v, buf);
     std::str::from_utf8(&buf[pos..]).expect("ASCII digits")
 }
 
 #[inline]
 fn format_i64_stack(v: i64, buf: &mut [u8; 24]) -> &str {
-    let neg = v < 0;
-    let mut mag = v.unsigned_abs();
-    let mut pos = buf.len();
-    if mag == 0 {
-        pos -= 1;
-        buf[pos] = b'0';
-    } else {
-        while mag > 0 {
-            pos -= 1;
-            buf[pos] = b'0' + (mag % 10) as u8;
-            mag /= 10;
-        }
-    }
-    if neg {
+    let mut pos = write_u64_digits(v.unsigned_abs(), buf);
+    if v < 0 {
         pos -= 1;
         buf[pos] = b'-';
     }
@@ -1935,13 +2472,13 @@ fn format_i64_stack(v: i64, buf: &mut [u8; 24]) -> &str {
 }
 
 #[inline]
-fn write_u64(v: u64, out: &mut LimitedOutput) -> std::result::Result<(), MjError> {
+fn write_u64(v: u64, out: &mut impl JsonSink) -> std::result::Result<(), MjError> {
     let mut buf = [0u8; 24];
     out.write_str(format_u64_stack(v, &mut buf))
 }
 
 #[inline]
-fn write_i64(v: i64, out: &mut LimitedOutput) -> std::result::Result<(), MjError> {
+fn write_i64(v: i64, out: &mut impl JsonSink) -> std::result::Result<(), MjError> {
     let mut buf = [0u8; 24];
     out.write_str(format_i64_stack(v, &mut buf))
 }
@@ -2091,7 +2628,7 @@ fn format_python_float_stack(value: f64, out: &mut [u8; 48]) -> &str {
 }
 
 #[inline]
-fn write_python_float(value: f64, out: &mut LimitedOutput) -> std::result::Result<(), MjError> {
+fn write_python_float(value: f64, out: &mut impl JsonSink) -> std::result::Result<(), MjError> {
     let mut buf = [0u8; 48];
     out.write_str(format_python_float_stack(value, &mut buf))
 }
@@ -2132,75 +2669,280 @@ const JSON_ESCAPE_LUT: [u8; 256] = {
     t
 };
 
+/// Cached runtime detection of x86_64 AVX2 (Zen 3+ safe, no AVX-512).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    // 0 = uninitialized, 1 = absent, 2 = present
+    static AVX2_STATE: AtomicU8 = AtomicU8::new(0);
+    match AVX2_STATE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let detected = std::is_x86_feature_detected!("avx2");
+            AVX2_STATE.store(if detected { 2 } else { 1 }, Ordering::Relaxed);
+            detected
+        }
+    }
+}
+
+/// Branchless 8-byte SWAR predicate: returns `true` iff any byte in `word`
+/// satisfies `b < 0x20 || b == b'"' || b == b'\\'` (exact match for nonzero
+/// entries of [`JSON_ESCAPE_LUT`], passing UTF-8 bytes `>= 0x80` through).
+#[inline]
+fn swar_needs_json_escape(word: u64) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const CTRL: u64 = 0x2020_2020_2020_2020;
+    let ctrl = word.wrapping_sub(CTRL) & !word;
+    let q = word ^ 0x2222_2222_2222_2222;
+    let quote = q.wrapping_sub(LO) & !q;
+    let b = word ^ 0x5c5c_5c5c_5c5c_5c5c;
+    let bslash = b.wrapping_sub(LO) & !b;
+    ((ctrl | quote | bslash) & HI) != 0
+}
+
+/// Branchless 8-byte SWAR predicate for `ensure_ascii == true`: returns `true`
+/// iff any byte in `word` satisfies `b < 0x20 || b >= 0x7f || b == b'"' || b == b'\\'`.
+#[inline]
+fn swar_needs_json_escape_ascii(word: u64) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    if (word & HI) != 0 {
+        return true;
+    }
+    // With bit 7 clear in every lane (`0x00..=0x7f`), adding `1` sets bit 7
+    // iff that byte is `0x7f` (with zero carry into neighboring lanes).
+    if (word.wrapping_add(LO) & HI) != 0 {
+        return true;
+    }
+    swar_needs_json_escape(word)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_next_json_escape_avx2(bytes: &[u8], mut i: usize) -> usize {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_min_epu8, _mm256_movemask_epi8,
+        _mm256_or_si256, _mm256_set1_epi8,
+    };
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    let v1f = _mm256_set1_epi8(0x1f);
+    let vquote = _mm256_set1_epi8(b'"' as i8);
+    let vbslash = _mm256_set1_epi8(b'\\' as i8);
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len`, so `ptr.add(i)` is valid for an unaligned 32-byte read.
+        let v = unsafe { _mm256_loadu_si256(ptr.add(i).cast::<__m256i>()) };
+        let ctrl = _mm256_cmpeq_epi8(_mm256_min_epu8(v, v1f), v);
+        let q = _mm256_cmpeq_epi8(v, vquote);
+        let b = _mm256_cmpeq_epi8(v, vbslash);
+        let mask = _mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(ctrl, q), b)) as u32;
+        if mask != 0 {
+            return i + mask.trailing_zeros() as usize;
+        }
+        i += 32;
+    }
+    i
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_next_json_escape_ascii_avx2(bytes: &[u8], mut i: usize) -> usize {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi8, _mm256_cmpgt_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+        _mm256_or_si256, _mm256_set1_epi8,
+    };
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    let v20 = _mm256_set1_epi8(0x20);
+    let v7f = _mm256_set1_epi8(0x7f);
+    let vquote = _mm256_set1_epi8(b'"' as i8);
+    let vbslash = _mm256_set1_epi8(b'\\' as i8);
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len`, so `ptr.add(i)` is valid for an unaligned 32-byte read.
+        let v = unsafe { _mm256_loadu_si256(ptr.add(i).cast::<__m256i>()) };
+        // Signed `i8` compare `0x20 > v` matches BOTH C0 controls (`0x00..=0x1f`)
+        // AND non-ASCII bytes (`0x80..=0xff`, negative as `i8`) in one op.
+        let ctrl_or_non_ascii = _mm256_cmpgt_epi8(v20, v);
+        let del = _mm256_cmpeq_epi8(v, v7f);
+        let q = _mm256_cmpeq_epi8(v, vquote);
+        let b = _mm256_cmpeq_epi8(v, vbslash);
+        let mask = _mm256_movemask_epi8(_mm256_or_si256(
+            _mm256_or_si256(ctrl_or_non_ascii, del),
+            _mm256_or_si256(q, b),
+        )) as u32;
+        if mask != 0 {
+            return i + mask.trailing_zeros() as usize;
+        }
+        i += 32;
+    }
+    i
+}
+
+#[inline]
+fn find_next_json_escape_swar(bytes: &[u8], mut i: usize) -> usize {
+    while i + 8 <= bytes.len() {
+        let word = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        if swar_needs_json_escape(word) {
+            break;
+        }
+        i += 8;
+    }
+    while i < bytes.len() && JSON_ESCAPE_LUT[bytes[i] as usize] == 0 {
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn find_next_json_escape(bytes: &[u8], mut i: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if bytes.len().saturating_sub(i) >= 32 && has_avx2() {
+            // SAFETY: `has_avx2()` verified AVX2 support at runtime; `find_next_json_escape_avx2`
+            // only reads within `bytes` and returns either an exact match index or the tail start.
+            i = unsafe { find_next_json_escape_avx2(bytes, i) };
+            if i < bytes.len() && JSON_ESCAPE_LUT[bytes[i] as usize] != 0 {
+                return i;
+            }
+        }
+    }
+    find_next_json_escape_swar(bytes, i)
+}
+
+#[inline]
+fn find_next_json_escape_ascii_swar(bytes: &[u8], mut i: usize) -> usize {
+    while i + 8 <= bytes.len() {
+        let word = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        if swar_needs_json_escape_ascii(word) {
+            break;
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= 0x7f || JSON_ESCAPE_LUT[b as usize] != 0 {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn find_next_json_escape_ascii(bytes: &[u8], mut i: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if bytes.len().saturating_sub(i) >= 32 && has_avx2() {
+            // SAFETY: `has_avx2()` verified AVX2 support at runtime;
+            // `find_next_json_escape_ascii_avx2` only reads within `bytes`.
+            i = unsafe { find_next_json_escape_ascii_avx2(bytes, i) };
+            if i < bytes.len() {
+                let b = bytes[i];
+                if b >= 0x7f || JSON_ESCAPE_LUT[b as usize] != 0 {
+                    return i;
+                }
+            }
+        }
+    }
+    find_next_json_escape_ascii_swar(bytes, i)
+}
+
 fn write_json_string(
     s: &str,
     ensure_ascii: bool,
-    out: &mut LimitedOutput,
+    out: &mut impl JsonSink,
 ) -> std::result::Result<(), MjError> {
     // This is serde_json's escaping table (quote, reverse solidus, the five
     // short control escapes, and \u00xx for the rest of C0), plus the loader's
     // optional ASCII pass. `<`, `>`, `&` and `'` are ordinary characters and
     // are never rewritten. Escaping writes directly to the bounded sink, so a
     // large input string never produces an unbounded second copy.
-    out.write_byte(b'"')?;
+    out.write_str("\"")?;
     let bytes = s.as_bytes();
     let mut run_start = 0usize;
     if !ensure_ascii {
-        for (i, &b) in bytes.iter().enumerate() {
-            let esc = JSON_ESCAPE_LUT[b as usize];
-            if esc == 0 {
-                continue;
-            }
+        let mut i = find_next_json_escape(bytes, 0);
+        while i < bytes.len() {
             if run_start < i {
-                out.write_bytes(&bytes[run_start..i])?;
+                out.write_str(&s[run_start..i])?;
             }
+            let b = bytes[i];
+            let esc = JSON_ESCAPE_LUT[b as usize];
             if esc == 1 {
                 write_u16_escape(u16::from(b), out)?;
             } else {
-                out.write_bytes(&[b'\\', esc])?;
+                out.write_str(short_json_escape(esc))?;
             }
             run_start = i + 1;
+            i = find_next_json_escape(bytes, run_start);
         }
     } else {
-        let mut i = 0usize;
+        let mut i = find_next_json_escape_ascii(bytes, 0);
         while i < bytes.len() {
+            if run_start < i {
+                out.write_str(&s[run_start..i])?;
+            }
             let b = bytes[i];
             if b < 0x7f {
                 let esc = JSON_ESCAPE_LUT[b as usize];
-                if esc == 0 {
-                    i += 1;
-                    continue;
-                }
-                if run_start < i {
-                    out.write_bytes(&bytes[run_start..i])?;
-                }
                 if esc == 1 {
                     write_u16_escape(u16::from(b), out)?;
                 } else {
-                    out.write_bytes(&[b'\\', esc])?;
+                    out.write_str(short_json_escape(esc))?;
                 }
-                i += 1;
-                run_start = i;
+                run_start = i + 1;
             } else {
-                if run_start < i {
-                    out.write_bytes(&bytes[run_start..i])?;
-                }
                 let ch = s[i..].chars().next().expect("valid UTF-8 boundary");
                 for unit in ch.encode_utf16(&mut [0; 2]) {
                     write_u16_escape(*unit, out)?;
                 }
-                i += ch.len_utf8();
-                run_start = i;
+                run_start = i + ch.len_utf8();
             }
+            i = find_next_json_escape_ascii(bytes, run_start);
         }
     }
     if run_start < bytes.len() {
-        out.write_bytes(&bytes[run_start..])?;
+        out.write_str(&s[run_start..])?;
     }
-    out.write_byte(b'"')
+    out.write_str("\"")
 }
 
-fn write_u16_escape(unit: u16, out: &mut LimitedOutput) -> std::result::Result<(), MjError> {
+#[inline]
+fn short_json_escape(esc: u8) -> &'static str {
+    match esc {
+        b'"' => "\\\"",
+        b'\\' => "\\\\",
+        b'b' => "\\b",
+        b't' => "\\t",
+        b'n' => "\\n",
+        b'f' => "\\f",
+        b'r' => "\\r",
+        _ => unreachable!("unknown short JSON escape"),
+    }
+}
+
+fn write_u16_escape(unit: u16, out: &mut impl JsonSink) -> std::result::Result<(), MjError> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let bytes = [
         b'\\',
@@ -2210,7 +2952,7 @@ fn write_u16_escape(unit: u16, out: &mut LimitedOutput) -> std::result::Result<(
         HEX[((unit >> 4) & 0xf) as usize],
         HEX[(unit & 0xf) as usize],
     ];
-    out.write_bytes(&bytes)
+    out.write_str(std::str::from_utf8(&bytes).expect("ASCII hex escape"))
 }
 
 // ---------------------------------------------------------------------------
@@ -2260,17 +3002,34 @@ fn unknown_method(
             return Ok(Value::from(method_string(value, method)?.ends_with(suffix)));
         }
         "split" => {
-            let split = if args.is_empty() {
-                None
-            } else {
-                let _ = arg_str(args, 0, method)?;
-                Some(args[0].clone())
-            };
-            return bounded_split(value, split, None);
+            if args.is_empty() {
+                return bounded_split_str(value, None, None);
+            }
+            let sep = arg_str(args, 0, method)?;
+            if sep.len() > MAX_RENDER_OUTPUT_BYTES {
+                check_value_content_bounds(&args[0], StringifyMode::Display, "split")?;
+            }
+            return bounded_split_str(value, Some(sep), None);
         }
         "strip" | "lstrip" | "rstrip" => {
             let text = method_string(value, method)?;
             let trimmed = if args.is_empty() {
+                let bytes = text.as_bytes();
+                let no_trim = bytes.is_empty()
+                    || match method {
+                        "strip" => {
+                            (0x21..=0x7f).contains(&bytes[0])
+                                && (0x21..=0x7f).contains(&bytes[bytes.len() - 1])
+                        }
+                        "lstrip" => (0x21..=0x7f).contains(&bytes[0]),
+                        _ => (0x21..=0x7f).contains(&bytes[bytes.len() - 1]),
+                    };
+                if no_trim {
+                    if !value.is_safe() {
+                        return Ok(value.clone());
+                    }
+                    return Ok(Value::from(text));
+                }
                 match method {
                     "strip" => text.trim_matches(is_python_space),
                     "lstrip" => text.trim_start_matches(is_python_space),
@@ -2293,6 +3052,9 @@ fn unknown_method(
         "replace" => {
             let old = arg_str(args, 0, method)?;
             let new = arg_str(args, 1, method)?;
+            if !args[0].is_safe() && !args[1].is_safe() {
+                return bounded_replace(state, value, &args[0], &args[1]);
+            }
             return bounded_replace(state, value, &Value::from(old), &Value::from(new));
         }
         "lower" => return bounded_lower(state, value),
@@ -2444,6 +3206,9 @@ fn estimate_render_capacity(messages: &[Message], tools: Option<&[Json]>) -> usi
 mod tests;
 
 #[cfg(test)]
+mod incremental_tests;
+
+#[cfg(test)]
 mod fast_path_tests {
     use super::*;
     use serde_json::json;
@@ -2572,7 +3337,9 @@ mod fast_path_tests {
         assert_eq!(tmpl.tools_cache.lock().unwrap().len(), TOOLS_CACHE_CAPACITY);
 
         // Concurrent threads sharing one compiled template produce identical output.
-        let shared = std::sync::Arc::new(JinjaChatTemplate::compile("{{ tools | tojson }}").unwrap());
+        let base = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/chat_templates");
+        let glm_src = std::fs::read_to_string(format!("{base}/glm53.jinja")).unwrap();
+        let shared = std::sync::Arc::new(JinjaChatTemplate::compile(&glm_src).unwrap());
         let tools_a = vec![json!({
             "type": "function",
             "function": {
@@ -2732,6 +3499,688 @@ mod fast_path_tests {
         assert!(
             dbg_out.contains("1.25") && dbg_out.contains("\"role\": \"system\""),
             "{dbg_out}"
+        );
+    }
+
+    #[test]
+    fn swar_json_escape_matches_lut_for_every_byte_and_lane() {
+        for b in 0u8..=255u8 {
+            let expected = JSON_ESCAPE_LUT[b as usize] != 0;
+            for lane in 0..8 {
+                // Surround `b` with neutral ASCII bytes and non-ASCII bytes to
+                // verify neither borrow nor carry corrupts adjacent lanes.
+                for fill in [b'a', 0x20u8, 0x7fu8, 0x80u8, 0xffu8] {
+                    let mut bytes = [fill; 8];
+                    bytes[lane] = b;
+                    let word = u64::from_le_bytes(bytes);
+                    assert_eq!(
+                        swar_needs_json_escape(word),
+                        expected,
+                        "byte={b:#04x} lane={lane} fill={fill:#04x}"
+                    );
+                }
+            }
+        }
+        // Check `write_json_string` across lengths 0..48 with escapes at every
+        // alignment relative to the 8-byte SWAR stride.
+        let samples = [
+            "",
+            "a",
+            "abcdefgh",
+            "abcdefghi",
+            "café 日本語 🚀 plain UTF-8 bytes over 16",
+            "0123456\"89abcdef\\ghijkl\n\t\r\u{0008}\u{000c}\u{0001}\u{001f}z",
+            "\"leading and trailing\\",
+            "01234567\u{0000}89abcdef01234567\"",
+        ];
+        for s in samples {
+            let mut out = LimitedOutput::new(4096);
+            write_json_string(s, false, &mut out).unwrap();
+            let got = String::from_utf8(out.bytes).unwrap();
+            let want = serde_json::to_string(s).unwrap();
+            assert_eq!(got, want, "sample={s:?}");
+        }
+    }
+
+    #[test]
+    fn tojson_single_kwarg_and_digits200_match_stock_semantics() {
+        let tmpl = JinjaChatTemplate::compile(concat!(
+            "def={{ tools[0]|tojson }}|",
+            "ea_f={{ tools[0]|tojson(ensure_ascii=False) }}|",
+            "ea_n={{ tools[0]|tojson(ensure_ascii=None) }}|",
+            "ea_t={{ tools[0]|tojson(ensure_ascii=True) }}|",
+            "ea_sort={{ tools[0]|tojson(ensure_ascii=False, sort_keys=True) }}|",
+            "ints={{ tools[0].nums|tojson(ensure_ascii=False) }}"
+        ))
+        .unwrap();
+        let tools = vec![serde_json::from_str(
+            r#"{"z": "café", "a": "ok", "nums": [0, 9, 10, 99, 100, -42]}"#,
+        )
+        .unwrap()];
+        let msgs = [Message::user("hi")];
+        let opts = RenderOptions::default();
+        // Also exercise `format_u64_stack` and `format_i64_stack` across digit
+        // widths (1, 2, 3, max, min).
+        let mut buf = [0u8; 24];
+        for u in [0u64, 1, 9, 10, 99, 100, 999, 1000, 123_456_789, u64::MAX] {
+            assert_eq!(format_u64_stack(u, &mut buf), u.to_string());
+        }
+        for i in [
+            i64::MIN,
+            -1000,
+            -100,
+            -99,
+            -10,
+            -9,
+            -1,
+            0,
+            1,
+            9,
+            10,
+            99,
+            100,
+            i64::MAX,
+        ] {
+            assert_eq!(format_i64_stack(i, &mut buf), i.to_string());
+        }
+
+        let got = tmpl.render(&msgs, Some(&tools), &opts).unwrap();
+        assert!(
+            got.contains(r#"def={"z": "café", "a": "ok", "nums": [0, 9, 10, 99, 100, -42]}"#)
+                && got
+                    .contains(r#"ea_f={"z": "café", "a": "ok", "nums": [0, 9, 10, 99, 100, -42]}"#)
+                && got
+                    .contains(r#"ea_n={"z": "café", "a": "ok", "nums": [0, 9, 10, 99, 100, -42]}"#)
+                && got.contains(
+                    r#"ea_t={"z": "caf\u00e9", "a": "ok", "nums": [0, 9, 10, 99, 100, -42]}"#
+                )
+                && got.contains(
+                    r#"ea_sort={"a": "ok", "nums": [0, 9, 10, 99, 100, -42], "z": "café"}"#
+                )
+                && got.contains("ints=[0, 9, 10, 99, 100, -42]"),
+            "{got}"
+        );
+
+        // Positional dict and bad `ensure_ascii` type must still fail.
+        let pos_dict =
+            JinjaChatTemplate::compile("{{ tools[0]|tojson({'ensure_ascii': false}) }}").unwrap();
+        assert!(pos_dict.render(&msgs, Some(&tools), &opts).is_err());
+        let bad_type =
+            JinjaChatTemplate::compile("{{ tools[0]|tojson(ensure_ascii=123) }}").unwrap();
+        assert!(bad_type.render(&msgs, Some(&tools), &opts).is_err());
+    }
+
+    fn assistant_call(
+        content: impl Into<String>,
+        tool_calls: Vec<crate::chat::ToolCallMessage>,
+    ) -> Message {
+        Message {
+            role: "assistant".into(),
+            content: content.into(),
+            reasoning: None,
+            tool_calls,
+            tool_call_id: None,
+        }
+    }
+
+    fn tool_reply(call_id: impl Into<String>, content: impl Into<String>) -> Message {
+        Message {
+            role: "tool".into(),
+            content: content.into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: Some(call_id.into()),
+        }
+    }
+
+    #[test]
+    fn dictsort_items_split_trim_and_methods_match_stock_semantics() {
+        let src = concat!(
+            "ds_tool={{ tools[0]|dictsort|tojson }}|",
+            "ds_rev={{ tools[0]|dictsort(reverse=true)|tojson }}|",
+            "ds_cs={{ tools[0]|dictsort(case_sensitive=true)|tojson }}|",
+            "ds_arg={{ messages[1].tool_calls[0].function.arguments|dictsort|tojson }}|",
+            "it_arg={{ messages[1].tool_calls[0].function.arguments.items()|list|tojson }}|",
+            "sp0={{ 'hello world'.split('<missing>')|tojson }}|",
+            "sp1={{ ''|split('<missing>')|tojson }}|",
+            "sp2={{ 'a,b,c'|split(',', 0)|tojson }}|",
+            "sp3={{ 'a,b,c'|split(',', 1)|tojson }}|",
+            "sp4={{ 'a b  c'.split()|tojson }}|",
+            "sp_safe={{ ('plain'|safe|split('x'))[0] is safe }}|",
+            "tr_u={{ ('\u{00a0}hi\u{2003}')|trim }}|",
+            "tr_utf8={{ '日本語'|trim }}|",
+            "st_u={{ ('\u{00a0}hi\u{2003}').strip() }}|",
+            "st_l={{ '  abc  '.lstrip() }}|",
+            "st_r={{ '  abc  '.rstrip() }}|",
+            "rp={{ 'abc'.replace('b', 'X') }}"
+        );
+        let tmpl = JinjaChatTemplate::compile(src).unwrap();
+        let tools = vec![serde_json::from_str(r#"{"b": 1, "A": 2, "a": 3}"#).unwrap()];
+        let call = crate::chat::ToolCallMessage {
+            id: Some("c1".into()),
+            name: "read".into(),
+            arguments: serde_json::from_str(r#"{"z": 1, "a": "ok"}"#).unwrap(),
+        };
+        let msgs = [Message::user("hi"), assistant_call("", vec![call])];
+        let opts = RenderOptions::default();
+        let first = tmpl.render(&msgs, Some(&tools), &opts).unwrap();
+        // Turn N+1 forces prefix `msg_values` reuse (warming `JsonMapObj` caches).
+        let mut turn2 = msgs.to_vec();
+        turn2.push(tool_reply("c1", "done"));
+        let second = tmpl.render(&turn2, Some(&tools), &opts).unwrap();
+        assert_eq!(first, second);
+        let fresh = JinjaChatTemplate::compile(src)
+            .unwrap()
+            .render(&turn2, Some(&tools), &opts)
+            .unwrap();
+        assert_eq!(second, fresh);
+        assert!(
+            first.contains(r#"ds_arg=[["a", "ok"], ["z", 1]]"#)
+                && first.contains(r#"it_arg=[["z", 1], ["a", "ok"]]"#)
+                && first.contains(r#"sp0=["hello world"]"#)
+                && first.contains(r#"sp1=[""]"#)
+                && first.contains(r#"sp2=["a,b,c"]"#)
+                && first.contains(r#"sp3=["a", "b,c"]"#)
+                && first.contains(r#"sp4=["a", "b", "c"]"#)
+                && first.contains("sp_safe=True")
+                && first.contains("tr_u=hi|")
+                && first.contains("tr_utf8=日本語|")
+                && first.contains("st_u=hi|")
+                && first.contains("st_l=abc  |")
+                && first.contains("st_r=  abc|")
+                && first.contains("rp=aXc"),
+            "{first}"
+        );
+    }
+
+    #[test]
+    fn render_cache_exact_prefix_growth_discrimination_and_concurrency() {
+        let base = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/chat_templates");
+        let qwen_src = std::fs::read_to_string(format!("{base}/qwen38.jinja")).unwrap();
+        let glm_src = std::fs::read_to_string(format!("{base}/glm53.jinja")).unwrap();
+        let gemma_src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/chat-templates/gemma4-canonical-12b-26b.jinja"
+        ))
+        .unwrap();
+
+        let tools_a = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path"},
+                        "limit": {"type": "integer", "description": "Lines"}
+                    },
+                    "required": ["path"]
+                }
+            }
+        })];
+        let tools_b = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "grep",
+                "description": "Search files",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"pattern": {"type": "string"}},
+                    "required": ["pattern"]
+                }
+            }
+        })];
+
+        // 1. Multi-turn growth replaces parent in-place (1 slot per session)
+        //    and matches fresh uncached renders byte-for-byte across all 3 families.
+        for (name, src) in [
+            ("qwen38", &qwen_src),
+            ("glm53", &glm_src),
+            ("gemma4", &gemma_src),
+        ] {
+            let tmpl = JinjaChatTemplate::compile(src).unwrap();
+            let opts = RenderOptions::default();
+            let mut history = vec![
+                Message::system("You are a coding assistant."),
+                Message::user("Inspect main.rs"),
+            ];
+            let r1 = tmpl.render(&history, Some(&tools_a), &opts).unwrap();
+            let r1_exact = tmpl.render(&history, Some(&tools_a), &opts).unwrap();
+            assert_eq!(r1, r1_exact, "{name} exact hit");
+            assert_eq!(tmpl.render_cache.lock().unwrap().len(), 1, "{name}");
+
+            for turn in 0..4 {
+                history.push(assistant_call(
+                    format!("Checking turn {turn}."),
+                    vec![crate::chat::ToolCallMessage {
+                        id: Some(format!("call_{turn}")),
+                        name: "read_file".into(),
+                        arguments: json!({"path": format!("src/f{turn}.rs"), "limit": 100 + turn}),
+                    }],
+                ));
+                history.push(tool_reply(
+                    format!("call_{turn}"),
+                    format!("fn f{turn}() {{}}"),
+                ));
+                let cached = tmpl.render(&history, Some(&tools_a), &opts).unwrap();
+                let cached_exact = tmpl.render(&history, Some(&tools_a), &opts).unwrap();
+                let fresh = JinjaChatTemplate::compile(src)
+                    .unwrap()
+                    .render(&history, Some(&tools_a), &opts)
+                    .unwrap();
+                assert_eq!(cached, fresh, "{name} turn {turn} continuation");
+                assert_eq!(cached_exact, fresh, "{name} turn {turn} exact");
+                // Advancing the same session replaces its parent entry in-place.
+                assert_eq!(
+                    tmpl.render_cache.lock().unwrap().len(),
+                    1,
+                    "{name} turn {turn}"
+                );
+            }
+
+            // Forked branch shares prefix `msg_values` without replacing sibling.
+            let mut fork_b = history[..history.len() - 1].to_vec();
+            fork_b.push(tool_reply("call_3", "alternate tool output"));
+            let fork_cached = tmpl.render(&fork_b, Some(&tools_a), &opts).unwrap();
+            let fork_fresh = JinjaChatTemplate::compile(src)
+                .unwrap()
+                .render(&fork_b, Some(&tools_a), &opts)
+                .unwrap();
+            assert_eq!(fork_cached, fork_fresh, "{name} fork");
+            assert_eq!(
+                tmpl.render_cache.lock().unwrap().len(),
+                2,
+                "{name} fork len"
+            );
+            assert!(tmpl.render_cache.lock().unwrap().total_bytes() > 0);
+        }
+
+        // 2. Strict key discrimination: key order, -0.0 vs 0.0, 1 vs 1.0,
+        //    RenderOptions, and tools changes never alias.
+        let strict_tmpl = JinjaChatTemplate::compile(concat!(
+            "agp={{ add_generation_prompt }}|",
+            "et={{ enable_thinking }}|",
+            "re={{ reasoning_effort }}|",
+            "pt={{ preserve_thinking }}|",
+            "tools={{ tools|tojson if tools else 'none' }}|",
+            "arg={{ messages[0].tool_calls[0].function.arguments|tojson if messages[0].tool_calls else '' }}"
+        ))
+        .unwrap();
+        let make_msg = |raw_args: &str| {
+            vec![assistant_call(
+                "",
+                vec![crate::chat::ToolCallMessage {
+                    id: Some("c".into()),
+                    name: "f".into(),
+                    arguments: serde_json::from_str(raw_args).unwrap(),
+                }],
+            )]
+        };
+        let base_opts = RenderOptions::default();
+        for (raw, want_arg) in [
+            (r#"{"z": 1, "a": 2}"#, r#"{"z": 1, "a": 2}"#),
+            (r#"{"a": 2, "z": 1}"#, r#"{"a": 2, "z": 1}"#),
+            (r#"{"v": 1}"#, r#"{"v": 1}"#),
+            (r#"{"v": 1.0}"#, r#"{"v": 1.0}"#),
+            (r#"{"v": 0.0}"#, r#"{"v": 0.0}"#),
+            (r#"{"v": -0.0}"#, r#"{"v": -0.0}"#),
+        ] {
+            let out = strict_tmpl
+                .render(&make_msg(raw), None, &base_opts)
+                .unwrap();
+            assert!(out.ends_with(&format!("arg={want_arg}")), "{out}");
+        }
+        let m0 = make_msg(r#"{"a": 1}"#);
+        let o_agp = RenderOptions {
+            add_generation_prompt: false,
+            ..RenderOptions::default()
+        };
+        let o_et = RenderOptions {
+            enable_thinking: Some(false),
+            ..RenderOptions::default()
+        };
+        let o_re = RenderOptions {
+            reasoning_effort: Some("high".into()),
+            ..RenderOptions::default()
+        };
+        let o_pt = RenderOptions {
+            preserve_thinking: Some(true),
+            ..RenderOptions::default()
+        };
+        assert_ne!(
+            strict_tmpl.render(&m0, None, &base_opts).unwrap(),
+            strict_tmpl.render(&m0, None, &o_agp).unwrap()
+        );
+        assert_ne!(
+            strict_tmpl.render(&m0, None, &base_opts).unwrap(),
+            strict_tmpl.render(&m0, None, &o_et).unwrap()
+        );
+        assert_ne!(
+            strict_tmpl.render(&m0, None, &base_opts).unwrap(),
+            strict_tmpl.render(&m0, None, &o_re).unwrap()
+        );
+        assert_ne!(
+            strict_tmpl.render(&m0, None, &base_opts).unwrap(),
+            strict_tmpl.render(&m0, None, &o_pt).unwrap()
+        );
+        assert_ne!(
+            strict_tmpl.render(&m0, Some(&tools_a), &base_opts).unwrap(),
+            strict_tmpl.render(&m0, Some(&tools_b), &base_opts).unwrap()
+        );
+        assert_ne!(
+            strict_tmpl.render(&m0, None, &base_opts).unwrap(),
+            strict_tmpl.render(&m0, Some(&tools_a), &base_opts).unwrap()
+        );
+
+        // 3. Invalid tool arguments in suffix still fail and never pollute cache.
+        let mut bad_hist = m0.clone();
+        bad_hist.push(assistant_call(
+            "",
+            vec![crate::chat::ToolCallMessage {
+                id: Some("bad".into()),
+                name: "broken".into(),
+                arguments: json!(42),
+            }],
+        ));
+        let before_len = strict_tmpl.render_cache.lock().unwrap().len();
+        assert!(strict_tmpl.render(&bad_hist, None, &base_opts).is_err());
+        assert_eq!(strict_tmpl.render_cache.lock().unwrap().len(), before_len);
+
+        // 4. LRU capacity bound (<= RENDER_CACHE_CAPACITY entries) and oversized entry refusal.
+        let cap_tmpl = JinjaChatTemplate::compile("{{ messages[0].content }}").unwrap();
+        for i in 0..(RENDER_CACHE_CAPACITY + 16) {
+            let m = [Message::user(format!("session-{i}"))];
+            assert_eq!(
+                cap_tmpl.render(&m, None, &base_opts).unwrap(),
+                format!("session-{i}")
+            );
+        }
+        assert_eq!(
+            cap_tmpl.render_cache.lock().unwrap().len(),
+            RENDER_CACHE_CAPACITY
+        );
+        // 3 MiB input yields ~9 MiB total charge (> MAX_RENDER_ENTRY_BYTES = 8 MiB)
+        // while staying under MAX_RENDER_OUTPUT_BYTES (8 MiB).
+        let huge = [Message::user("x".repeat(3 * 1024 * 1024))];
+        assert_eq!(
+            cap_tmpl.render(&huge, None, &base_opts).unwrap().len(),
+            3 * 1024 * 1024
+        );
+        // Oversized entry (> MAX_RENDER_ENTRY_BYTES) is skipped without disturbing LRU.
+        assert_eq!(
+            cap_tmpl.render_cache.lock().unwrap().len(),
+            RENDER_CACHE_CAPACITY
+        );
+        assert!(cap_tmpl.render_cache.lock().unwrap().total_bytes() <= MAX_RENDER_CACHE_BYTES);
+        const {
+            assert!(MAX_RENDER_ENTRY_BYTES <= MAX_RENDER_CACHE_BYTES);
+        }
+
+        // 5. Concurrent access across 8 threads matches uncached reference.
+        let shared = std::sync::Arc::new(JinjaChatTemplate::compile(&qwen_src).unwrap());
+        let h_a = vec![Message::system("sys"), Message::user("question A")];
+        let h_b = vec![Message::system("sys"), Message::user("question B")];
+        let want_a = JinjaChatTemplate::compile(&qwen_src)
+            .unwrap()
+            .render(&h_a, Some(&tools_a), &base_opts)
+            .unwrap();
+        let want_b = JinjaChatTemplate::compile(&qwen_src)
+            .unwrap()
+            .render(&h_b, Some(&tools_b), &base_opts)
+            .unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|tid| {
+                let tmpl = std::sync::Arc::clone(&shared);
+                let ha = h_a.clone();
+                let hb = h_b.clone();
+                let ta = tools_a.clone();
+                let tb = tools_b.clone();
+                let wa = want_a.clone();
+                let wb = want_b.clone();
+                std::thread::spawn(move || {
+                    let o = RenderOptions::default();
+                    for step in 0..24 {
+                        if (tid + step) % 2 == 0 {
+                            assert_eq!(tmpl.render(&ha, Some(&ta), &o).unwrap(), *wa);
+                        } else {
+                            assert_eq!(tmpl.render(&hb, Some(&tb), &o).unwrap(), *wb);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn avx2_and_swar_json_escape_scanners_match_scalar_for_every_byte_and_offset() {
+        // Exhaustive 256-byte x 65-offset verification across AVX2 (32B) and
+        // SWAR (8B) boundaries for both `ensure_ascii == false` and `true`.
+        let mut buf = [b'a'; 72];
+        for byte in 0u8..=255 {
+            let want_utf8 = JSON_ESCAPE_LUT[byte as usize] != 0;
+            let want_ascii = byte >= 0x7f || want_utf8;
+            for pos in 0..=64 {
+                buf[pos] = byte;
+                let slice = &buf[..65];
+                let expected_utf8 = if want_utf8 { pos } else { slice.len() };
+                let expected_ascii = if want_ascii { pos } else { slice.len() };
+                assert_eq!(
+                    find_next_json_escape(slice, 0),
+                    expected_utf8,
+                    "utf8 mismatch byte=0x{byte:02x} pos={pos}"
+                );
+                assert_eq!(
+                    find_next_json_escape_swar(slice, 0),
+                    expected_utf8,
+                    "utf8 swar mismatch byte=0x{byte:02x} pos={pos}"
+                );
+                assert_eq!(
+                    find_next_json_escape_ascii(slice, 0),
+                    expected_ascii,
+                    "ascii mismatch byte=0x{byte:02x} pos={pos}"
+                );
+                assert_eq!(
+                    find_next_json_escape_ascii_swar(slice, 0),
+                    expected_ascii,
+                    "ascii swar mismatch byte=0x{byte:02x} pos={pos}"
+                );
+                // Also test non-zero starting offset across 0..=33.
+                if pos > 0 {
+                    let start = pos.saturating_sub(33);
+                    assert_eq!(find_next_json_escape(slice, start), expected_utf8);
+                    assert_eq!(find_next_json_escape_ascii(slice, start), expected_ascii);
+                }
+                buf[pos] = b'a';
+            }
+        }
+
+        // Verify `write_json_string` byte-exact parity against scalar oracle on
+        // controls, quotes, backslashes, DEL (0x7f), 2/3/4-byte UTF-8, and long runs.
+        let mut rich = String::new();
+        rich.push_str(&"x".repeat(45));
+        for c in 0u8..=0x7f {
+            rich.push(c as char);
+        }
+        rich.push_str(&"y".repeat(64));
+        rich.push_str("café — 日本語 🚀 \"quoted\\path\"\t\r\n\x08\x0c\x7f");
+        rich.push_str(&"z".repeat(129));
+
+        struct StrSink(String);
+        impl JsonSink for StrSink {
+            fn write_str(&mut self, s: &str) -> std::result::Result<(), MjError> {
+                self.0.push_str(s);
+                Ok(())
+            }
+        }
+        let reference_write = |s: &str, ensure_ascii: bool| -> String {
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('"');
+            for ch in s.chars() {
+                let code = ch as u32;
+                if code < 0x7f {
+                    let esc = JSON_ESCAPE_LUT[code as usize];
+                    if esc == 0 {
+                        out.push(ch);
+                    } else if esc == 1 {
+                        out.push_str(&format!("\\u{code:04x}"));
+                    } else {
+                        out.push_str(short_json_escape(esc));
+                    }
+                } else if !ensure_ascii {
+                    out.push(ch);
+                } else {
+                    for unit in ch.encode_utf16(&mut [0; 2]) {
+                        out.push_str(&format!("\\u{unit:04x}"));
+                    }
+                }
+            }
+            out.push('"');
+            out
+        };
+
+        for ensure_ascii in [false, true] {
+            let mut sink = StrSink(String::new());
+            write_json_string(&rich, ensure_ascii, &mut sink).unwrap();
+            assert_eq!(
+                sink.0,
+                reference_write(&rich, ensure_ascii),
+                "write_json_string mismatch for ensure_ascii={ensure_ascii}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU A/B microbenchmark for AVX2 vs SWAR/scalar JSON escape scanning in chat_jinja"]
+    fn bench_tojson_escape_scanners() {
+        struct CountingSink {
+            out: String,
+        }
+        impl JsonSink for CountingSink {
+            fn write_str(&mut self, s: &str) -> std::result::Result<(), MjError> {
+                self.out.push_str(s);
+                Ok(())
+            }
+        }
+        // 16 KiB realistic code/tool-argument payload with occasional newlines/quotes.
+        let mut payload = String::with_capacity(16 * 1024);
+        while payload.len() < 16 * 1024 {
+            payload.push_str(
+                "fn process_request(ctx: &Context, slot: usize) -> Result<usize> { // normal ASCII run of code\n",
+            );
+            payload.push_str("    let key = \"tool_call_argument_value_0123456789abcdef\";\n");
+        }
+        let bytes = payload.as_bytes();
+        let iters = 5_000u32;
+
+        // 1) ensure_ascii == false: AVX2+SWAR vs SWAR-only scanner.
+        let mut sink_new = CountingSink {
+            out: String::with_capacity(payload.len() + 1024),
+        };
+        for _ in 0..200 {
+            sink_new.out.clear();
+            write_json_string(std::hint::black_box(&payload), false, &mut sink_new).unwrap();
+        }
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            sink_new.out.clear();
+            write_json_string(std::hint::black_box(&payload), false, &mut sink_new).unwrap();
+            std::hint::black_box(sink_new.out.len());
+        }
+        let utf8_new_ns = t0.elapsed().as_secs_f64() * 1e9 / f64::from(iters);
+
+        let mut sink_swar = CountingSink {
+            out: String::with_capacity(payload.len() + 1024),
+        };
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            sink_swar.out.clear();
+            sink_swar.write_str("\"").unwrap();
+            let mut rs = 0usize;
+            let mut i = find_next_json_escape_swar(std::hint::black_box(bytes), 0);
+            while i < bytes.len() {
+                if rs < i {
+                    sink_swar.write_str(&payload[rs..i]).unwrap();
+                }
+                let esc = JSON_ESCAPE_LUT[bytes[i] as usize];
+                if esc == 1 {
+                    write_u16_escape(u16::from(bytes[i]), &mut sink_swar).unwrap();
+                } else {
+                    sink_swar.write_str(short_json_escape(esc)).unwrap();
+                }
+                rs = i + 1;
+                i = find_next_json_escape_swar(bytes, rs);
+            }
+            if rs < bytes.len() {
+                sink_swar.write_str(&payload[rs..]).unwrap();
+            }
+            sink_swar.write_str("\"").unwrap();
+            std::hint::black_box(sink_swar.out.len());
+        }
+        let utf8_old_ns = t1.elapsed().as_secs_f64() * 1e9 / f64::from(iters);
+        assert_eq!(sink_new.out, sink_swar.out);
+
+        // 2) ensure_ascii == true: AVX2+SWAR vs old 1-byte scalar loop.
+        let t2 = std::time::Instant::now();
+        for _ in 0..iters {
+            sink_new.out.clear();
+            write_json_string(std::hint::black_box(&payload), true, &mut sink_new).unwrap();
+            std::hint::black_box(sink_new.out.len());
+        }
+        let ascii_new_ns = t2.elapsed().as_secs_f64() * 1e9 / f64::from(iters);
+
+        let t3 = std::time::Instant::now();
+        for _ in 0..iters {
+            sink_swar.out.clear();
+            sink_swar.write_str("\"").unwrap();
+            let mut rs = 0usize;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b < 0x7f {
+                    let esc = JSON_ESCAPE_LUT[b as usize];
+                    if esc == 0 {
+                        i += 1;
+                        continue;
+                    }
+                    if rs < i {
+                        sink_swar.write_str(&payload[rs..i]).unwrap();
+                    }
+                    if esc == 1 {
+                        write_u16_escape(u16::from(b), &mut sink_swar).unwrap();
+                    } else {
+                        sink_swar.write_str(short_json_escape(esc)).unwrap();
+                    }
+                    i += 1;
+                    rs = i;
+                } else {
+                    if rs < i {
+                        sink_swar.write_str(&payload[rs..i]).unwrap();
+                    }
+                    let ch = payload[i..].chars().next().unwrap();
+                    for unit in ch.encode_utf16(&mut [0; 2]) {
+                        write_u16_escape(*unit, &mut sink_swar).unwrap();
+                    }
+                    i += ch.len_utf8();
+                    rs = i;
+                }
+            }
+            if rs < bytes.len() {
+                sink_swar.write_str(&payload[rs..]).unwrap();
+            }
+            sink_swar.write_str("\"").unwrap();
+            std::hint::black_box(sink_swar.out.len());
+        }
+        let ascii_old_ns = t3.elapsed().as_secs_f64() * 1e9 / f64::from(iters);
+        assert_eq!(sink_new.out, sink_swar.out);
+
+        eprintln!(
+            "BENCH_CHAT_JINJA_ESCAPE utf8_swar_ns={utf8_old_ns:.1} utf8_avx2_ns={utf8_new_ns:.1} utf8_speedup={:.2}x | ascii_scalar_ns={ascii_old_ns:.1} ascii_avx2_ns={ascii_new_ns:.1} ascii_speedup={:.2}x",
+            utf8_old_ns / utf8_new_ns,
+            ascii_old_ns / ascii_new_ns
         );
     }
 }

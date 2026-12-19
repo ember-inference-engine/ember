@@ -1,3 +1,4 @@
+//! The CUDA-driver smoke tests, moved out of `lib.rs` unchanged.
     use super::*;
     use ember_core::manifest::CudaLimit;
 
@@ -16,14 +17,20 @@
                 ..Default::default()
             },
         ] {
-            let error = Cuda::new_configured(0, &context)
-                .err()
-                .expect("an unsupported context must be refused");
-            assert!(
-                error
-                    .to_string()
-                    .contains("unsupported CUDA context configuration"),
-                "{error:#}"
-            );
+            for error in [
+                Cuda::new_configured(0, &context)
+                    .err()
+                    .expect("an unsupported context must be refused"),
+                Cuda::new_configured_defer_stack_limit(0, &context)
+                    .err()
+                    .expect("an unsupported deferred-stack context must be refused"),
+            ] {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("unsupported CUDA context configuration"),
+                    "{error:#}"
+                );
+            }
         }
     }

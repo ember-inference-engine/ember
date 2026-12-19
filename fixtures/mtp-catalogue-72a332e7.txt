@@ -1,0 +1,80 @@
+# Graph catalogue names from the Wave-6 DSV41 package, HF revision
+# 72a332e7cf92fd5fe8bee8108e0c8e2817ccfd4d. Primary `model.safetensors`
+# sha256 78582467926ce385d7ab04052f1a86682f7f28ce6612e2993d6d04495d1fae4f;
+# `flare.manifest` tensor sha256
+# 2c214f3aa7dba60ad6a180a6312c5df6393e09498df4062a69ab9c0653cdd06b.
+# Names only, not a verified deployment: see
+# docs/history/622-mtp-arm-policy.md §10.
+decode16
+decode32
+decode8
+packed-speculative16x8-drafts7-tokens100
+packed-speculative16x8-drafts7-tokens128
+packed-speculative16x8-drafts7-tokens17
+packed-speculative16x8-drafts7-tokens19
+packed-speculative16x8-drafts7-tokens22
+packed-speculative16x8-drafts7-tokens28
+packed-speculative16x8-drafts7-tokens32
+packed-speculative16x8-drafts7-tokens36
+packed-speculative16x8-drafts7-tokens41
+packed-speculative16x8-drafts7-tokens47
+packed-speculative16x8-drafts7-tokens54
+packed-speculative16x8-drafts7-tokens61
+packed-speculative16x8-drafts7-tokens78
+packed-speculative16x8-drafts7-tokens88
+packed-speculative1x8-drafts7-tokens2
+packed-speculative1x8-drafts7-tokens3
+packed-speculative1x8-drafts7-tokens4
+packed-speculative1x8-drafts7-tokens5
+packed-speculative1x8-drafts7-tokens6
+packed-speculative1x8-drafts7-tokens7
+packed-speculative1x8-drafts7-tokens8
+packed-speculative2x8-drafts7-tokens11
+packed-speculative2x8-drafts7-tokens13
+packed-speculative2x8-drafts7-tokens16
+packed-speculative2x8-drafts7-tokens3
+packed-speculative2x8-drafts7-tokens4
+packed-speculative2x8-drafts7-tokens5
+packed-speculative2x8-drafts7-tokens6
+packed-speculative2x8-drafts7-tokens7
+packed-speculative2x8-drafts7-tokens8
+packed-speculative2x8-drafts7-tokens9
+packed-speculative32x8-drafts7-tokens108
+packed-speculative32x8-drafts7-tokens128
+packed-speculative32x8-drafts7-tokens33
+packed-speculative32x8-drafts7-tokens39
+packed-speculative32x8-drafts7-tokens46
+packed-speculative32x8-drafts7-tokens55
+packed-speculative32x8-drafts7-tokens65
+packed-speculative32x8-drafts7-tokens77
+packed-speculative32x8-drafts7-tokens91
+packed-speculative4x8-drafts7-tokens10
+packed-speculative4x8-drafts7-tokens11
+packed-speculative4x8-drafts7-tokens13
+packed-speculative4x8-drafts7-tokens16
+packed-speculative4x8-drafts7-tokens20
+packed-speculative4x8-drafts7-tokens25
+packed-speculative4x8-drafts7-tokens28
+packed-speculative4x8-drafts7-tokens32
+packed-speculative4x8-drafts7-tokens5
+packed-speculative4x8-drafts7-tokens6
+packed-speculative4x8-drafts7-tokens7
+packed-speculative4x8-drafts7-tokens8
+packed-speculative8x8-drafts7-tokens10
+packed-speculative8x8-drafts7-tokens12
+packed-speculative8x8-drafts7-tokens15
+packed-speculative8x8-drafts7-tokens19
+packed-speculative8x8-drafts7-tokens24
+packed-speculative8x8-drafts7-tokens27
+packed-speculative8x8-drafts7-tokens31
+packed-speculative8x8-drafts7-tokens39
+packed-speculative8x8-drafts7-tokens44
+packed-speculative8x8-drafts7-tokens50
+packed-speculative8x8-drafts7-tokens64
+packed-speculative8x8-drafts7-tokens9
+speculative16x1
+speculative1x1
+speculative2x1
+speculative32x1
+speculative4x1
+speculative8x1

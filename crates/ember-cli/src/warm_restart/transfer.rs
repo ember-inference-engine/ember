@@ -4,6 +4,23 @@
 //! Replaces per-plane synchronous null-stream copies (`Cuda::copy_htod` and
 //! `readback::Device::read`) with one reusable two-half page-locked buffer
 //! (`2 x 4 MiB = 8 MiB`) and two non-timing CUDA events on the serving stream:
+//!
+//! - **Park (D2H):** packs all KV planes' physical page runs into double-buffered
+//!   `4 MiB` batches via [`readback::gather_plane_batches_pinned`] (overlapping
+//!   PCIe D2H DMA with fused 64 KiB L1/L2-resident sentinel verification and
+//!   direct copy into `record.planes`), then settles the full `STATE_ROW_BYTES`
+//!   (`0x2e7200` ≈ 2.90 MiB) state row in one single-fence double-copy via
+//!   [`readback::settle_pinned_with`] (`Site::ParkStateRow`, `Witness::Agree`).
+//! - **Restore (H2D):** streams all KV planes' runs and the state row across the
+//!   two `4 MiB` pinned halves via `copy_htod_async` directly on the serving
+//!   stream, packing across record boundaries with zero per-record
+//!   `stream_sync(0)` and zero pre-overflow `stream_sync(stream)` (FIFO-ordered
+//!   behind any prior overflow demotions), finishing with one single trailing
+//!   event wait before `/health` opens.
+//! - **#563 safety:** if any async DMA error cannot be drained with
+//!   `stream_sync`, `faulted` is set, the serving fault stop is requested, and
+//!   the bounded `ManuallyDrop` pinned allocation is leaked rather than freed
+//!   under live DMA.
 
 use anyhow::{bail, Context, Result};
 use ember_cuda::{Cuda, Pinned};
@@ -25,6 +42,10 @@ pub(crate) const PARK_STAGING_BYTES: usize = 8 << 20;
 /// DMA/CPU overlap) and collapsing 128-512 plane runs into 4-8 event syncs.
 const D2H_BATCH_TARGET: usize = 2 << 20;
 
+/// Low-level asynchronous pinned CUDA transfer operations for warm-restart
+/// park (D2H) and restore (H2D). Both production `&Cuda` and pure-CPU test
+/// doubles implement this trait so batching, sentinel settlement, and `#563`
+/// drain-or-poison logic are shared verbatim.
 pub(crate) trait ParkTransferOps: PinnedD2hOps {
     fn copy_htod_async(&mut self, stream: u64, dst: u64, src: &[u8]) -> Result<()>;
 }
@@ -129,6 +150,9 @@ impl ParkTransferStaging<Pinned> {
         Ok(Self::from_parts(pinned, stream, [e0, e1]))
     }
 
+    /// Destroy the staging events when no DMA is in flight, then drop the
+    /// staging window. When faulted or pending, leaves the handles and pinned
+    /// memory leaked per `#563`.
     pub(crate) fn destroy_cuda(self, cuda: &Cuda) {
         if !self.faulted && !self.has_in_flight() {
             let _ = cuda.event_destroy(self.events[0]);
@@ -155,6 +179,7 @@ impl<Buffer> ParkTransferStaging<Buffer> {
         }
     }
 
+    /// Whether a failed CUDA drain poisoned this staging window (`#563`).
     pub(crate) fn is_faulted(&self) -> bool {
         self.faulted
     }

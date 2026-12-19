@@ -22,28 +22,7 @@ pub(super) fn send_wave_continuous_streams_with_timeout<R: std::borrow::Borrow<R
     wave_id: u64,
     write_timeout: Duration,
 ) -> Result<Vec<TcpStream>, String> {
-    let mut streams = Vec::with_capacity(requests.len());
-    let wave_id_s = wave_id.to_string();
-    let lanes_s = requests.len().to_string();
-    for (lane, request) in requests.iter().enumerate() {
-        let mut stream = connect_rank_lane(port)?;
-        stream
-            .set_read_timeout(Some(REQUEST_TIMEOUT))
-            .map_err(|e| e.to_string())?;
-        stream
-            .set_write_timeout(Some(write_timeout))
-            .map_err(|e| e.to_string())?;
-        let lane_s = lane.to_string();
-        let extra = [
-            (WAVE_ID_HEADER, wave_id_s.as_str()),
-            (WAVE_LANE_HEADER, lane_s.as_str()),
-            (WAVE_LANES_HEADER, lanes_s.as_str()),
-        ];
-        write_request_with_headers(&mut stream, port, request.borrow(), &extra, None)
-            .map_err(|e| format!("write to rank port {port}: {e}"))?;
-        streams.push(stream);
-    }
-    Ok(streams)
+    send_wave_requests_inner(port, requests, wave_id, write_timeout, None)
 }
 
 #[cfg(test)]
@@ -63,6 +42,14 @@ pub(super) fn send_wave_continuous<R: std::borrow::Borrow<Request>>(
     admission: &crate::continuous::WorldAdmission,
 ) -> Result<Vec<Option<Response>>, String> {
     let streams = send_wave_continuous_streams(port, requests, wave_id)?;
+    #[cfg(unix)]
+    if streams.len() > 1 {
+        #[cfg(test)]
+        if let Some(started) = CONTINUOUS_READ_STARTED.take() {
+            started.send(()).expect("observe the lane read");
+        }
+        return read_wave_streams_poll(port, streams, REQUEST_TIMEOUT, Some((wave_id, admission)));
+    }
     let mut responses = Vec::with_capacity(streams.len());
     for (lane, mut stream) in streams.into_iter().enumerate() {
         let key = crate::continuous::LaneKey::new(wave_id, lane);
@@ -100,6 +87,14 @@ pub(super) fn send_wave<R: std::borrow::Borrow<Request>>(
     wave_id: u64,
 ) -> Result<Vec<Response>, String> {
     let streams = send_wave_requests(port, requests, wave_id)?;
+    #[cfg(unix)]
+    if streams.len() > 1 {
+        let out = read_wave_streams_poll(port, streams, REQUEST_TIMEOUT, None)?;
+        return out
+            .into_iter()
+            .map(|opt| opt.ok_or_else(|| format!("rank port {port}: missing lane response")))
+            .collect();
+    }
     let mut responses = Vec::with_capacity(streams.len());
     for mut stream in streams {
         let mut raw = Vec::with_capacity(4096);
@@ -153,8 +148,7 @@ fn send_wave_requests_inner<R: std::borrow::Borrow<Request>>(
     stamps: Option<&[String]>,
 ) -> Result<Vec<TcpStream>, String> {
     let mut streams = Vec::with_capacity(requests.len());
-    let wave_id_s = wave_id.to_string();
-    let lanes_s = requests.len().to_string();
+    let mut head_buf = Vec::with_capacity(512);
     for (lane, request) in requests.iter().enumerate() {
         let mut stream = connect_rank_lane(port)?;
         stream
@@ -171,18 +165,221 @@ fn send_wave_requests_inner<R: std::borrow::Borrow<Request>>(
         // the 22 warm-up and 4 measured one-lane cohorts. A tagged one-lane
         // cohort reaches `take_queued_wave` and gets the same per-lane
         // admission plan as any larger wave.
-        let lane_s = lane.to_string();
-        let extra = [
-            (WAVE_ID_HEADER, wave_id_s.as_str()),
-            (WAVE_LANE_HEADER, lane_s.as_str()),
-            (WAVE_LANES_HEADER, lanes_s.as_str()),
-        ];
-        let stamp = stamps.and_then(|all| all.get(lane)).map(String::as_str);
-        write_request_with_headers(&mut stream, port, request.borrow(), &extra, stamp)
-            .map_err(|e| format!("write to rank port {port}: {e}"))?;
+        let wave = WaveHeaders {
+            tag: crate::serve::WaveTag {
+                id: wave_id,
+                lane,
+                lanes: requests.len(),
+            },
+            join_epoch: None,
+            stamp_override: stamps.and_then(|all| all.get(lane)).map(String::as_str),
+        };
+        write_rank_request(
+            &mut stream,
+            port,
+            request.borrow(),
+            Some(wave),
+            &mut head_buf,
+        )
+        .map_err(|e| format!("write to rank port {port}: {e}"))?;
         streams.push(stream);
     }
     Ok(streams)
+}
+
+/// Extract a declared `Content-Length` from a completed HTTP response header
+/// block, bounded at [`MAX_BODY`] so a malformed header cannot over-reserve.
+#[cfg(unix)]
+fn declared_response_body_len(head: &[u8]) -> Option<usize> {
+    let text = std::str::from_utf8(head).ok()?;
+    for line in text.split("\r\n").skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            let len = value.trim().parse::<usize>().ok()?;
+            return Some(len.min(MAX_BODY));
+        }
+    }
+    None
+}
+
+/// Drain every lane's buffered response from one rank concurrently via
+/// non-blocking `libc::poll(2)` while returning results in strict `0..len`
+/// lane order.
+///
+/// Prevents short/finished lanes from waiting behind a slower earlier lane's
+/// blocking `read_to_end`, avoids responder socket backpressure, pre-reserves
+/// each lane's response buffer once its `Content-Length` header arrives, and
+/// honors mid-read continuous cancellation per lane.
+#[cfg(unix)]
+fn read_wave_streams_poll(
+    port: u16,
+    streams: Vec<TcpStream>,
+    read_timeout: Duration,
+    cancel: Option<(u64, &crate::continuous::WorldAdmission)>,
+) -> Result<Vec<Option<Response>>, String> {
+    use std::os::fd::AsRawFd;
+
+    struct ReadSlot {
+        stream: Option<TcpStream>,
+        raw: Vec<u8>,
+        scan_from: usize,
+        header_seen: bool,
+        last_progress: Instant,
+    }
+
+    let is_canceled = |lane: usize| {
+        cancel.is_some_and(|(wave_id, admission)| {
+            admission.is_canceled(crate::continuous::LaneKey::new(wave_id, lane))
+        })
+    };
+
+    let now = Instant::now();
+    let mut states: Vec<ReadSlot> = Vec::with_capacity(streams.len());
+    for stream in streams {
+        stream.set_nonblocking(true).map_err(|e| e.to_string())?;
+        states.push(ReadSlot {
+            stream: Some(stream),
+            raw: Vec::with_capacity(4096),
+            scan_from: 0,
+            header_seen: false,
+            last_progress: now,
+        });
+    }
+    let mut out: Vec<Option<Response>> = (0..states.len()).map(|_| None).collect();
+    let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(states.len());
+    let mut active_lanes: Vec<usize> = Vec::with_capacity(states.len());
+    let mut chunk = vec![0u8; 32 * 1024];
+
+    loop {
+        let now = Instant::now();
+        pollfds.clear();
+        active_lanes.clear();
+        let mut min_remaining: Option<Duration> = None;
+
+        for (lane, state) in states.iter_mut().enumerate() {
+            let Some(ref stream) = state.stream else {
+                continue;
+            };
+            let elapsed = now.saturating_duration_since(state.last_progress);
+            if elapsed >= read_timeout {
+                state.stream = None;
+                if is_canceled(lane) {
+                    out[lane] = None;
+                    continue;
+                }
+                return Err(format!("read from rank port {port}: timed out"));
+            }
+            let rem = read_timeout - elapsed;
+            min_remaining = Some(min_remaining.map_or(rem, |cur| cur.min(rem)));
+            pollfds.push(libc::pollfd {
+                fd: stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            active_lanes.push(lane);
+        }
+
+        if pollfds.is_empty() {
+            break;
+        }
+
+        let timeout_ms: libc::c_int = match min_remaining {
+            None => -1,
+            Some(rem) => rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int,
+        };
+        // SAFETY: `pollfds` is a live contiguous `Vec<libc::pollfd>` of length
+        // `pollfds.len()`, and every `fd` in it is borrowed from an open
+        // `TcpStream` owned by `states` for the duration of this call.
+        let ready = unsafe {
+            libc::poll(
+                pollfds.as_mut_ptr(),
+                pollfds.len() as libc::nfds_t,
+                timeout_ms,
+            )
+        };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("read from rank port {port}: {err}"));
+        }
+        if ready == 0 {
+            continue;
+        }
+
+        let read_at = Instant::now();
+        for (pfd, &lane) in pollfds.iter().zip(active_lanes.iter()) {
+            if pfd.revents == 0 {
+                continue;
+            }
+            if (pfd.revents & libc::POLLNVAL) != 0 {
+                states[lane].stream = None;
+                if is_canceled(lane) {
+                    out[lane] = None;
+                    continue;
+                }
+                return Err(format!(
+                    "read from rank port {port}: invalid socket descriptor"
+                ));
+            }
+            // Cap reads per poll wakeup (up to 512 KiB/lane) so one fast lane
+            // cannot starve sibling lanes sharing the same poll loop.
+            for _ in 0..16 {
+                let read_res = match states[lane].stream.as_mut() {
+                    Some(stream) => stream.read(&mut chunk),
+                    None => break,
+                };
+                match read_res {
+                    Ok(0) => {
+                        states[lane].stream = None;
+                        let raw = std::mem::take(&mut states[lane].raw);
+                        match parse_response(raw) {
+                            Ok(response) => out[lane] = Some(response),
+                            Err(_) if is_canceled(lane) => out[lane] = None,
+                            Err(error) => return Err(format!("rank port {port}: {error}")),
+                        }
+                        break;
+                    }
+                    Ok(n) => {
+                        let state = &mut states[lane];
+                        state.last_progress = read_at;
+                        state.raw.extend_from_slice(&chunk[..n]);
+                        if !state.header_seen {
+                            if let Some(rel) = find_header_end(&state.raw[state.scan_from..]) {
+                                let header_end = state.scan_from + rel;
+                                state.header_seen = true;
+                                if let Some(body_len) =
+                                    declared_response_body_len(&state.raw[..header_end])
+                                {
+                                    let need = (header_end + 4).saturating_add(body_len);
+                                    if need > state.raw.len() {
+                                        state.raw.reserve(need - state.raw.len());
+                                    }
+                                }
+                            } else {
+                                state.scan_from = state.raw.len().saturating_sub(3);
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        states[lane].stream = None;
+                        if is_canceled(lane) {
+                            out[lane] = None;
+                            break;
+                        }
+                        return Err(format!("read from rank port {port}: {error}"));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out)
 }
 
 /// Connect one lane socket to a rank with the boot's connect bound.
@@ -299,6 +496,15 @@ pub(super) fn drain_shutdown_lanes(
 /// Answer every lane still queued at the front when its world aborted, and
 /// return the number answered.
 ///
+/// The predecessor of this drain is [`drain_shutdown_lanes`]: a stop that is
+/// not SIGINT used to break the collector without touching `deferred` or the
+/// accept channel, so a queued lane's connection was closed by the dropped
+/// sink with a bare FIN (table row W43). Each lane now gets its route's typed
+/// `503 Retry-After: 1 rank_world_aborted` before that close, with the abort
+/// reason, exactly as a dispatched lane gets it from
+/// [`publish_aborted_wave`]. The envelope is the lane's own: an Anthropic
+/// Messages lane gets `{"type":"error"}`, every other route the front's
+/// `rank_world_error` body.
 ///
 /// `rx` is drained only after the accept loop returned and its workers were
 /// joined (see [`AcceptedConnections::stop`]), so no sink clone can hand over
@@ -320,6 +526,9 @@ pub(super) fn drain_aborted_lanes(
     answered
 }
 
+/// Answer a formed cohort that never reached a rank because the abort caught
+/// its announcement: the same typed answer a queued lane gets (W43), in each
+/// lane's envelope. Without this the cohort's lanes were dropped unanswered.
 pub(super) fn publish_queued_abort(wave: &mut [Incoming], reason: &str) {
     for item in wave {
         answer_aborted_lane(item, reason);
@@ -434,7 +643,37 @@ pub(super) fn dispatch_stream_wave(
             }
         })
         .collect();
-    stream_wave(&mut lanes, ports, world)
+    #[cfg(unix)]
+    {
+        stream_wave_with_relays(&mut lanes, ports, world, |lanes, lane_streams, commits| {
+            let publish = vec![true; lanes.len()];
+            let mut clients: Vec<Option<&mut ClientStream>> =
+                lanes.iter_mut().map(|lane| Some(&mut *lane.client)).collect();
+            let mut relays: Vec<Option<LaneRelay>> = (0..clients.len()).map(|_| None).collect();
+            relay_wave_poll_clients(
+                lane_streams,
+                ports,
+                commits,
+                &publish,
+                &mut clients,
+                |lane, _client, relay| {
+                    relays[lane] = Some(relay);
+                },
+            );
+            relays
+                .into_iter()
+                .map(|r| {
+                    r.unwrap_or_else(|| {
+                        LaneRelay::failed(0, "multiplexed lane relay did not complete".to_string())
+                    })
+                })
+                .collect()
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        stream_wave(&mut lanes, ports, world)
+    }
 }
 
 /// Relay every lane of a wave to the client, then publish only when the whole
@@ -450,6 +689,45 @@ pub(super) fn stream_wave<W: Write + Send>(
     lanes: &mut [StreamLane<'_, W>],
     ports: &[u16],
     world: &RankWorld,
+) -> anyhow::Result<()> {
+    stream_wave_with_relays(lanes, ports, world, |lanes, lane_streams, commits| {
+        if lanes.len() == 1 {
+            let mut lane_streams = lane_streams;
+            let streams = lane_streams.pop().unwrap_or_default();
+            return vec![relay_lane(streams, ports, commits[0], true, lanes[0].client)];
+        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = lanes
+                .iter_mut()
+                .zip(lane_streams)
+                .enumerate()
+                .map(|(lane, (item, streams))| {
+                    let client = &mut *item.client;
+                    let lane_commit = commits[lane];
+                    scope.spawn(move || relay_lane(streams, ports, lane_commit, true, client))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        LaneRelay::failed(0, "lane relay thread panicked".to_string())
+                    })
+                })
+                .collect()
+        })
+    })
+}
+
+fn stream_wave_with_relays<W: Write + Send>(
+    lanes: &mut [StreamLane<'_, W>],
+    ports: &[u16],
+    world: &RankWorld,
+    relay_lanes: impl FnOnce(
+        &mut [StreamLane<'_, W>],
+        Vec<Vec<TcpStream>>,
+        &[Option<StreamCommit>],
+    ) -> Vec<LaneRelay>,
 ) -> anyhow::Result<()> {
     let wave_id = NEXT_WAVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let _forget = ForgetWaveOnDrop(world, wave_id);
@@ -532,26 +810,7 @@ pub(super) fn stream_wave<W: Write + Send>(
             .all(|lane| !lane.request.stream || lane.request.relays_stream()),
         "an unrelayed stream must be buffered before it reaches stream_wave"
     );
-    let mut relays: Vec<LaneRelay> = std::thread::scope(|scope| {
-        let handles: Vec<_> = lanes
-            .iter_mut()
-            .zip(lane_streams)
-            .enumerate()
-            .map(|(lane, (item, streams))| {
-                let client = &mut *item.client;
-                let lane_commit = commits[lane];
-                scope.spawn(move || relay_lane(streams, ports, lane_commit, true, client))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle.join().unwrap_or_else(|_| {
-                    LaneRelay::failed(0, "lane relay thread panicked".to_string())
-                })
-            })
-            .collect()
-    });
+    let mut relays: Vec<LaneRelay> = relay_lanes(lanes, lane_streams, &commits);
     let send_us = wave_start.elapsed().as_micros();
     // Owned: the copy must not keep `relays` borrowed, because the abort
     // publish below needs it mutably to record the one terminal frame.
@@ -1152,7 +1411,7 @@ fn relay_lane_poll<W: Write>(
         })
         .collect();
 
-    let mut pending: Vec<u8> = Vec::new();
+    let mut pending_start = 0;
     let mut header_done = false;
     let mut started = false;
     let mut broken = false;
@@ -1162,7 +1421,7 @@ fn relay_lane_poll<W: Write>(
 
     let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(states.len());
     let mut active_ranks: Vec<usize> = Vec::with_capacity(states.len());
-    let mut chunk = [0u8; 8192];
+    let mut chunk = [0u8; 32768];
 
     loop {
         let now = Instant::now();
@@ -1276,23 +1535,22 @@ fn relay_lane_poll<W: Write>(
                                                 broken = true;
                                             }
                                         }
-                                        if started && !broken {
-                                            pending.extend_from_slice(&state.raw[end + 4..]);
-                                        }
+                                        pending_start = end + 4;
                                     }
-                                } else if !broken {
-                                    pending.extend_from_slice(&chunk[..n]);
                                 }
                                 if started && !broken {
-                                    drain_sse_blocks(
-                                        &mut pending,
+                                    match drain_sse_blocks(
+                                        &state.raw[pending_start..],
+                                        n,
                                         client,
                                         commit,
                                         &mut held_commit,
                                         &mut commit_seen,
                                         &mut next_sequence,
-                                        &mut broken,
-                                    );
+                                    ) {
+                                        Ok(consumed) => pending_start += consumed,
+                                        Err(()) => broken = true,
+                                    }
                                 }
                                 if broken {
                                     // Close rank 0 and every still-open peer
@@ -1333,6 +1591,7 @@ fn relay_lane_poll<W: Write>(
     }
 
     if let Some(commit) = commit {
+        let pending = &states[0].raw[pending_start..];
         if commit == StreamCommit::Responses && !commit_seen {
             // Never publish a partial frame or a dispatchable item from a
             // stream that reached EOF without a complete terminal event.
@@ -1343,9 +1602,9 @@ fn relay_lane_poll<W: Write>(
             && !commit_seen
             && !pending.is_empty()
         {
-            if commit.could_close(&pending) {
-                held_commit = pending;
-            } else if !write_client(client, &pending) {
+            if commit.could_close(pending) {
+                held_commit = pending.to_vec();
+            } else if !write_client(client, pending) {
                 broken = true;
             }
         }
@@ -1414,6 +1673,707 @@ fn relay_lane_poll<W: Write>(
         next_sequence,
         broken,
         failed_frame: false,
+    }
+}
+
+#[cfg(unix)]
+struct NonBlockingClientWriter<'a> {
+    client: &'a mut ClientStream,
+    pending: &'a mut Vec<u8>,
+    pending_off: &'a mut usize,
+    stalled_since: &'a mut Option<Instant>,
+    publish: bool,
+    now: Instant,
+}
+
+#[cfg(unix)]
+impl Write for NonBlockingClientWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if !self.publish || buf.is_empty() {
+            return Ok(buf.len());
+        }
+        if *self.pending_off < self.pending.len() {
+            self.pending.extend_from_slice(buf);
+            return Ok(buf.len());
+        }
+        let mut written = 0usize;
+        while written < buf.len() {
+            match self.client.write_nonblocking(&buf[written..]) {
+                Ok(0) => {
+                    self.client.mark_capture_failed();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "zero-byte client write",
+                    ));
+                }
+                Ok(n) => {
+                    written += n;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if self.client.raw_tcp_fd().is_some() {
+                        self.pending.clear();
+                        self.pending.extend_from_slice(&buf[written..]);
+                        *self.pending_off = 0;
+                        *self.stalled_since = Some(self.now);
+                        return Ok(buf.len());
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+struct WaveRankRead {
+    stream: Option<TcpStream>,
+    port: u16,
+    raw: Vec<u8>,
+    error: Option<(usize, String)>,
+    timeout: Option<Duration>,
+    last_progress: Instant,
+}
+
+#[cfg(unix)]
+struct WaveLaneState {
+    states: Vec<WaveRankRead>,
+    commit: Option<StreamCommit>,
+    publish: bool,
+    pending_start: usize,
+    header_done: bool,
+    started: bool,
+    broken: bool,
+    held_commit: Vec<u8>,
+    commit_seen: bool,
+    next_sequence: u64,
+    client_pending: Vec<u8>,
+    client_pending_off: usize,
+    stalled_since: Option<Instant>,
+    eof_tail_flushed: bool,
+    completed: bool,
+}
+
+#[cfg(unix)]
+impl WaveLaneState {
+    #[inline]
+    fn has_pending_client_write(&self) -> bool {
+        self.client_pending_off < self.client_pending.len()
+    }
+
+    fn mark_broken(&mut self) {
+        self.broken = true;
+        self.client_pending.clear();
+        self.client_pending_off = 0;
+        self.stalled_since = None;
+        if let Some(rank0) = self.states.first_mut() {
+            rank0.stream = None;
+        }
+        for (peer_rank, peer) in self.states.iter_mut().enumerate().skip(1) {
+            if peer.stream.take().is_some() && peer.error.is_none() {
+                peer.error = Some((peer_rank, format!("rank port {}: client gone", peer.port)));
+            }
+        }
+    }
+
+    fn finalize_relay(&mut self, ports_len: usize) -> LaneRelay {
+        let states = std::mem::take(&mut self.states);
+        let mut results: Vec<Result<Response, (usize, String)>> = Vec::with_capacity(ports_len);
+        let mut rank_iter = states.into_iter().enumerate();
+        if let Some((_, mut rank0)) = rank_iter.next() {
+            if self.commit.is_some() {
+                let response = match parse_response(rank0.raw) {
+                    Ok(response) => Some(response),
+                    Err(e) => {
+                        if rank0.error.is_none() {
+                            rank0.error = Some((0, format!("rank port {}: {e}", rank0.port)));
+                        }
+                        None
+                    }
+                };
+                if let Some(response) = response {
+                    results.push(Ok(response));
+                }
+                if let Some(err) = rank0.error {
+                    results.push(Err(err));
+                }
+            } else if let Some(err) = rank0.error {
+                results.push(Err(err));
+            } else {
+                results.push(
+                    parse_response(rank0.raw)
+                        .map_err(|e| (0, format!("rank port {}: {e}", rank0.port))),
+                );
+            }
+        }
+        for (rank, state) in rank_iter {
+            if let Some(err) = state.error {
+                results.push(Err(err));
+            } else {
+                results.push(
+                    parse_response(state.raw)
+                        .map_err(|e| (rank, format!("rank port {}: {e}", state.port))),
+                );
+            }
+        }
+        let mut error = None;
+        let mut responses = Vec::with_capacity(results.len());
+        for result in results {
+            match result {
+                Ok(response) => {
+                    if error.is_none() {
+                        responses.push(response);
+                    }
+                }
+                Err(failure) => {
+                    if error.is_none() {
+                        error = Some(failure);
+                    }
+                }
+            }
+        }
+        LaneRelay {
+            responses,
+            error,
+            started: self.started,
+            held_commit: std::mem::take(&mut self.held_commit),
+            next_sequence: self.next_sequence,
+            broken: self.broken,
+            failed_frame: false,
+        }
+    }
+}
+
+/// Multiplex every lane × rank socket of a streaming TP wave on the caller's
+/// thread using `poll(2)`, eliminating `O(C)` per-lane OS thread spawns while
+/// forwarding SSE frames non-blockingly (`MSG_DONTWAIT | MSG_NOSIGNAL`) with
+/// per-lane `POLLOUT` backpressure spillover bounded by `STREAM_WRITE_TIMEOUT`.
+///
+/// Calls `on_lane_complete` as soon as an individual lane's rank streams finish
+/// (and any buffered client tail drains), enabling immediate per-lane verdicts
+/// for continuous streaming cohorts without waiting on slower sibling lanes.
+#[cfg(unix)]
+pub(super) fn relay_wave_poll_clients<'c>(
+    lane_streams: Vec<Vec<TcpStream>>,
+    ports: &[u16],
+    commits: &[Option<StreamCommit>],
+    publish: &[bool],
+    clients: &mut [Option<&'c mut ClientStream>],
+    on_lane_complete: impl FnMut(usize, &'c mut ClientStream, LaneRelay),
+) {
+    relay_wave_poll_clients_with_write_timeout(
+        lane_streams,
+        ports,
+        commits,
+        publish,
+        clients,
+        STREAM_WRITE_TIMEOUT,
+        on_lane_complete,
+    );
+}
+
+#[cfg(unix)]
+fn relay_wave_poll_clients_with_write_timeout<'c>(
+    lane_streams: Vec<Vec<TcpStream>>,
+    ports: &[u16],
+    commits: &[Option<StreamCommit>],
+    publish: &[bool],
+    clients: &mut [Option<&'c mut ClientStream>],
+    write_timeout: Duration,
+    mut on_lane_complete: impl FnMut(usize, &'c mut ClientStream, LaneRelay),
+) {
+    use std::os::fd::AsRawFd;
+
+    #[derive(Clone, Copy)]
+    enum PollTarget {
+        Rank { lane: usize, rank: usize },
+        ClientOut { lane: usize },
+    }
+
+    let lane_count = clients.len();
+    if lane_count == 0 {
+        return;
+    }
+
+    let now = Instant::now();
+    let mut active_lanes = 0usize;
+    let mut lanes: Vec<WaveLaneState> = Vec::with_capacity(lane_count);
+
+    for (lane_idx, streams) in lane_streams.into_iter().enumerate() {
+        let lane_commit = commits[lane_idx];
+        let lane_publish = publish[lane_idx];
+        if clients[lane_idx].is_none() || ports.is_empty() || streams.len() != ports.len() {
+            if let Some(client) = clients[lane_idx].take() {
+                on_lane_complete(
+                    lane_idx,
+                    client,
+                    LaneRelay::failed(0, "a lane has fewer rank streams than ranks".to_string()),
+                );
+            }
+            lanes.push(WaveLaneState {
+                states: Vec::new(),
+                commit: lane_commit,
+                publish: lane_publish,
+                pending_start: 0,
+                header_done: false,
+                started: false,
+                broken: false,
+                held_commit: Vec::new(),
+                commit_seen: false,
+                next_sequence: 0,
+                client_pending: Vec::new(),
+                client_pending_off: 0,
+                stalled_since: None,
+                eof_tail_flushed: true,
+                completed: true,
+            });
+            continue;
+        }
+        let states: Vec<WaveRankRead> = streams
+            .into_iter()
+            .zip(ports.iter().copied())
+            .enumerate()
+            .map(|(rank, (stream, port))| {
+                let timeout = stream.read_timeout().ok().flatten();
+                let mut error = None;
+                let open = match stream.set_nonblocking(true) {
+                    Ok(()) => Some(stream),
+                    Err(e) => {
+                        error = Some((rank, format!("rank port {port}: {e}")));
+                        None
+                    }
+                };
+                WaveRankRead {
+                    stream: open,
+                    port,
+                    raw: Vec::with_capacity(4096),
+                    error,
+                    timeout,
+                    last_progress: now,
+                }
+            })
+            .collect();
+        active_lanes += 1;
+        lanes.push(WaveLaneState {
+            states,
+            commit: lane_commit,
+            publish: lane_publish,
+            pending_start: 0,
+            header_done: false,
+            started: false,
+            broken: false,
+            held_commit: Vec::new(),
+            commit_seen: false,
+            next_sequence: 0,
+            client_pending: Vec::new(),
+            client_pending_off: 0,
+            stalled_since: None,
+            eof_tail_flushed: false,
+            completed: false,
+        });
+    }
+
+    let try_complete = |lane_idx: usize,
+                        lane: &mut WaveLaneState,
+                        client_slot: &mut Option<&'c mut ClientStream>,
+                        at: Instant,
+                        on_complete: &mut dyn FnMut(usize, &'c mut ClientStream, LaneRelay)|
+     -> bool {
+        if lane.completed {
+            return false;
+        }
+        if !lane.broken {
+            if lane.states.iter().any(|s| s.stream.is_some()) || lane.has_pending_client_write() {
+                return false;
+            }
+            if !lane.eof_tail_flushed {
+                lane.eof_tail_flushed = true;
+                if let Some(commit) = lane.commit {
+                    let pending = &lane.states[0].raw[lane.pending_start..];
+                    if commit == StreamCommit::Responses && !lane.commit_seen {
+                        lane.held_commit.clear();
+                    } else if lane.states[0].error.is_none()
+                        && lane.started
+                        && !lane.broken
+                        && !lane.commit_seen
+                        && !pending.is_empty()
+                    {
+                        if commit.could_close(pending) {
+                            lane.held_commit = pending.to_vec();
+                        } else if let Some(client) = client_slot.as_deref_mut() {
+                            let mut writer = NonBlockingClientWriter {
+                                client,
+                                pending: &mut lane.client_pending,
+                                pending_off: &mut lane.client_pending_off,
+                                stalled_since: &mut lane.stalled_since,
+                                publish: lane.publish,
+                                now: at,
+                            };
+                            if !write_client(&mut writer, pending) {
+                                lane.mark_broken();
+                            }
+                        }
+                    }
+                }
+                if !lane.broken && lane.has_pending_client_write() {
+                    return false;
+                }
+            }
+        }
+        lane.completed = true;
+        let relay = lane.finalize_relay(ports.len());
+        if let Some(client) = client_slot.take() {
+            on_complete(lane_idx, client, relay);
+        }
+        true
+    };
+
+    // Complete any lane whose sockets all failed `set_nonblocking` at startup.
+    for lane_idx in 0..lane_count {
+        if try_complete(
+            lane_idx,
+            &mut lanes[lane_idx],
+            &mut clients[lane_idx],
+            now,
+            &mut on_lane_complete,
+        ) {
+            active_lanes -= 1;
+        }
+    }
+
+    let cap = lane_count.saturating_mul(ports.len().saturating_add(1));
+    let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(cap);
+    let mut targets: Vec<PollTarget> = Vec::with_capacity(cap);
+    let mut chunk = [0u8; 32768];
+
+    while active_lanes > 0 {
+        let now = Instant::now();
+        pollfds.clear();
+        targets.clear();
+        let mut min_remaining: Option<Duration> = None;
+
+        for lane_idx in 0..lane_count {
+            let lane = &mut lanes[lane_idx];
+            if lane.completed {
+                continue;
+            }
+            if !lane.broken && lane.has_pending_client_write() {
+                let elapsed = lane
+                    .stalled_since
+                    .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+                if elapsed >= write_timeout {
+                    if let Some(client) = clients[lane_idx].as_deref_mut() {
+                        client.mark_capture_failed();
+                    }
+                    lane.mark_broken();
+                } else {
+                    let rem = write_timeout - elapsed;
+                    min_remaining = Some(min_remaining.map_or(rem, |cur| cur.min(rem)));
+                    if let Some(fd) = clients[lane_idx]
+                        .as_deref()
+                        .and_then(ClientStream::raw_tcp_fd)
+                    {
+                        pollfds.push(libc::pollfd {
+                            fd,
+                            events: libc::POLLOUT,
+                            revents: 0,
+                        });
+                        targets.push(PollTarget::ClientOut { lane: lane_idx });
+                    }
+                }
+            }
+            if !lane.broken {
+                let backpressured = lane.has_pending_client_write();
+                for (rank, state) in lane.states.iter_mut().enumerate() {
+                    if rank == 0 && backpressured {
+                        // Pause reading rank 0 until its client socket drains
+                        // the buffered tail (bounded by `write_timeout`).
+                        continue;
+                    }
+                    let Some(ref stream) = state.stream else {
+                        continue;
+                    };
+                    if let Some(timeout) = state.timeout {
+                        let elapsed = now.saturating_duration_since(state.last_progress);
+                        if elapsed >= timeout {
+                            let e = std::io::Error::from(std::io::ErrorKind::TimedOut);
+                            state.error =
+                                Some((rank, format!("read from rank port {}: {e}", state.port)));
+                            state.stream = None;
+                            continue;
+                        }
+                        let rem = timeout - elapsed;
+                        min_remaining = Some(min_remaining.map_or(rem, |cur| cur.min(rem)));
+                    }
+                    pollfds.push(libc::pollfd {
+                        fd: stream.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                    targets.push(PollTarget::Rank {
+                        lane: lane_idx,
+                        rank,
+                    });
+                }
+            }
+            if try_complete(
+                lane_idx,
+                lane,
+                &mut clients[lane_idx],
+                now,
+                &mut on_lane_complete,
+            ) {
+                active_lanes -= 1;
+            }
+        }
+
+        if active_lanes == 0 {
+            break;
+        }
+        if pollfds.is_empty() {
+            continue;
+        }
+
+        let timeout_ms: libc::c_int = match min_remaining {
+            None => -1,
+            Some(rem) => rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int,
+        };
+
+        // SAFETY: `pollfds` is a live, contiguous `Vec<libc::pollfd>` of length
+        // `pollfds.len()`, and every `fd` in it is borrowed from an open
+        // `TcpStream` or `ClientStream` owned for the entire duration of this call.
+        let ready = unsafe {
+            libc::poll(
+                pollfds.as_mut_ptr(),
+                pollfds.len() as libc::nfds_t,
+                timeout_ms,
+            )
+        };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            let fail_at = Instant::now();
+            for lane_idx in 0..lane_count {
+                let lane = &mut lanes[lane_idx];
+                if lane.completed {
+                    continue;
+                }
+                for (rank, state) in lane.states.iter_mut().enumerate() {
+                    if state.stream.take().is_some() && state.error.is_none() {
+                        state.error =
+                            Some((rank, format!("read from rank port {}: {err}", state.port)));
+                    }
+                }
+                if lane.has_pending_client_write() {
+                    if let Some(client) = clients[lane_idx].as_deref_mut() {
+                        client.mark_capture_failed();
+                    }
+                    lane.mark_broken();
+                }
+                let _ = try_complete(
+                    lane_idx,
+                    lane,
+                    &mut clients[lane_idx],
+                    fail_at,
+                    &mut on_lane_complete,
+                );
+            }
+            break;
+        }
+        if ready == 0 {
+            continue;
+        }
+
+        let read_at = Instant::now();
+        for (pfd, &target) in pollfds.iter().zip(targets.iter()) {
+            if pfd.revents == 0 {
+                continue;
+            }
+            match target {
+                PollTarget::ClientOut { lane: lane_idx } => {
+                    let lane = &mut lanes[lane_idx];
+                    if lane.completed || lane.broken {
+                        continue;
+                    }
+                    if let Some(client) = clients[lane_idx].as_deref_mut() {
+                        while lane.client_pending_off < lane.client_pending.len() {
+                            match client
+                                .write_nonblocking(&lane.client_pending[lane.client_pending_off..])
+                            {
+                                Ok(0) => {
+                                    client.mark_capture_failed();
+                                    lane.mark_broken();
+                                    break;
+                                }
+                                Ok(n) => {
+                                    lane.client_pending_off += n;
+                                    lane.stalled_since = Some(read_at);
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(_) => {
+                                    lane.mark_broken();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !lane.broken && !lane.has_pending_client_write() {
+                        lane.client_pending.clear();
+                        lane.client_pending_off = 0;
+                        lane.stalled_since = None;
+                        if let Some(rank0) = lane.states.first_mut() {
+                            rank0.last_progress = read_at;
+                        }
+                    }
+                    if try_complete(
+                        lane_idx,
+                        lane,
+                        &mut clients[lane_idx],
+                        read_at,
+                        &mut on_lane_complete,
+                    ) {
+                        active_lanes -= 1;
+                    }
+                }
+                PollTarget::Rank {
+                    lane: lane_idx,
+                    rank,
+                } => {
+                    let lane = &mut lanes[lane_idx];
+                    if lane.completed || lane.broken {
+                        continue;
+                    }
+                    if (pfd.revents & libc::POLLNVAL) != 0 {
+                        let state = &mut lane.states[rank];
+                        state.error = Some((
+                            rank,
+                            format!("read from rank port {}: invalid descriptor", state.port),
+                        ));
+                        state.stream = None;
+                        if try_complete(
+                            lane_idx,
+                            lane,
+                            &mut clients[lane_idx],
+                            read_at,
+                            &mut on_lane_complete,
+                        ) {
+                            active_lanes -= 1;
+                        }
+                        continue;
+                    }
+                    if let Some(client) = clients[lane_idx].as_deref_mut() {
+                        for _ in 0..8 {
+                            if rank == 0 && lane.has_pending_client_write() {
+                                break;
+                            }
+                            let read_res = match lane.states[rank].stream.as_mut() {
+                                Some(stream) => stream.read(&mut chunk),
+                                None => break,
+                            };
+                            match read_res {
+                                Ok(0) => {
+                                    lane.states[rank].stream = None;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    let state = &mut lane.states[rank];
+                                    state.last_progress = read_at;
+                                    state.raw.extend_from_slice(&chunk[..n]);
+                                    if rank == 0 {
+                                        if let Some(commit) = lane.commit {
+                                            if !lane.header_done {
+                                                if let Some(end) = find_header_end(&state.raw) {
+                                                    lane.header_done = true;
+                                                    let head =
+                                                        String::from_utf8_lossy(&state.raw[..end]);
+                                                    if head.starts_with("HTTP/1.1 200")
+                                                        && header_is_event_stream(&head)
+                                                    {
+                                                        let mut writer = NonBlockingClientWriter {
+                                                            client,
+                                                            pending: &mut lane.client_pending,
+                                                            pending_off: &mut lane
+                                                                .client_pending_off,
+                                                            stalled_since: &mut lane.stalled_since,
+                                                            publish: lane.publish,
+                                                            now: read_at,
+                                                        };
+                                                        if write_client(
+                                                            &mut writer,
+                                                            &state.raw[..end + 4],
+                                                        ) {
+                                                            lane.started = true;
+                                                        } else {
+                                                            lane.broken = true;
+                                                        }
+                                                    }
+                                                    lane.pending_start = end + 4;
+                                                }
+                                            }
+                                            if lane.started && !lane.broken {
+                                                let mut writer = NonBlockingClientWriter {
+                                                    client,
+                                                    pending: &mut lane.client_pending,
+                                                    pending_off: &mut lane.client_pending_off,
+                                                    stalled_since: &mut lane.stalled_since,
+                                                    publish: lane.publish,
+                                                    now: read_at,
+                                                };
+                                                match drain_sse_blocks(
+                                                    &state.raw[lane.pending_start..],
+                                                    n,
+                                                    &mut writer,
+                                                    commit,
+                                                    &mut lane.held_commit,
+                                                    &mut lane.commit_seen,
+                                                    &mut lane.next_sequence,
+                                                ) {
+                                                    Ok(consumed) => lane.pending_start += consumed,
+                                                    Err(()) => lane.broken = true,
+                                                }
+                                            }
+                                            if lane.broken {
+                                                lane.mark_broken();
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(e) => {
+                                    let state = &mut lane.states[rank];
+                                    state.error = Some((
+                                        rank,
+                                        format!("read from rank port {}: {e}", state.port),
+                                    ));
+                                    state.stream = None;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if try_complete(
+                        lane_idx,
+                        lane,
+                        &mut clients[lane_idx],
+                        read_at,
+                        &mut on_lane_complete,
+                    ) {
+                        active_lanes -= 1;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1542,7 +2502,7 @@ pub(super) fn forward_rank0<W: Write>(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Forwarded {
     let mut raw = Vec::new();
-    let mut pending: Vec<u8> = Vec::new();
+    let mut pending_start = 0;
     let mut header_done = false;
     let mut started = false;
     let mut broken = false;
@@ -1574,24 +2534,21 @@ pub(super) fn forward_rank0<W: Write>(
                     broken = true;
                 }
             }
-            // `pending` only ever holds bytes that are still candidates for
-            // publication; the raw response keeps everything for verification.
-            if started && !broken {
-                pending.extend_from_slice(&raw[end + 4..]);
-            }
-        } else if !broken {
-            pending.extend_from_slice(&chunk[..n]);
+            pending_start = end + 4;
         }
         if started && !broken {
-            drain_sse_blocks(
-                &mut pending,
+            match drain_sse_blocks(
+                &raw[pending_start..],
+                n,
                 client,
                 commit,
                 &mut held_commit,
                 &mut commit_seen,
                 &mut next_sequence,
-                &mut broken,
-            );
+            ) {
+                Ok(consumed) => pending_start += consumed,
+                Err(()) => broken = true,
+            }
         }
         if broken {
             // The bytes cannot reach a client. Closing this stream and the
@@ -1602,12 +2559,13 @@ pub(super) fn forward_rank0<W: Write>(
             break;
         }
     }
+    let pending = &raw[pending_start..];
     if commit == StreamCommit::Responses && !commit_seen {
         held_commit.clear();
     } else if error.is_none() && started && !broken && !commit_seen && !pending.is_empty() {
-        if commit.could_close(&pending) {
-            held_commit = pending;
-        } else if !write_client(client, &pending) {
+        if commit.could_close(pending) {
+            held_commit = pending.to_vec();
+        } else if !write_client(client, pending) {
             broken = true;
             cancel.store(true, Ordering::SeqCst);
         }
@@ -1646,20 +2604,25 @@ pub(super) fn header_is_event_stream(head: &str) -> bool {
     })
 }
 
-/// Forward every complete SSE block, holding the lane's commit block.
+/// Forward complete SSE blocks from rank 0's retained reply. Return the
+/// consumed length, leaving any incomplete block in `raw` for the next read.
 pub(super) fn drain_sse_blocks<W: Write>(
-    pending: &mut Vec<u8>,
+    pending: &[u8],
+    bytes_read: usize,
     client: &mut W,
     commit: StreamCommit,
     held_commit: &mut Vec<u8>,
     commit_seen: &mut bool,
     next_sequence: &mut u64,
-    broken: &mut bool,
-) {
+) -> Result<usize, ()> {
     let mut pos = 0usize;
     let mut flush_start = 0usize;
-    while let Some(rel_end) = find_double_newline(&pending[pos..]) {
-        let block_end = pos + rel_end + 2;
+    // The previous read had no complete delimiter in the pending block. Only
+    // its final byte can join the new read to make one across the boundary.
+    let mut search = pending.len().saturating_sub(bytes_read + 1);
+    while let Some(rel_end) = find_double_newline(&pending[search..]) {
+        let block_end = search + rel_end + 2;
+        search = block_end;
         if *commit_seen {
             // A stream ends at its commit block; nothing after it is published.
             pos = block_end;
@@ -1669,9 +2632,7 @@ pub(super) fn drain_sse_blocks<W: Write>(
         let block = &pending[pos..block_end];
         if !held_commit.is_empty() || commit.begins_hold(block) {
             if pos > flush_start && !write_client(client, &pending[flush_start..pos]) {
-                pending.drain(..pos);
-                *broken = true;
-                return;
+                return Err(());
             }
             held_commit.extend_from_slice(block);
             *commit_seen = commit.closes(block);
@@ -1685,15 +2646,9 @@ pub(super) fn drain_sse_blocks<W: Write>(
         }
     }
     if pos > flush_start && !*commit_seen && !write_client(client, &pending[flush_start..pos]) {
-        pending.drain(..pos);
-        *broken = true;
-        return;
+        return Err(());
     }
-    if pos == pending.len() {
-        pending.clear();
-    } else if pos > 0 {
-        pending.drain(..pos);
-    }
+    Ok(pos)
 }
 
 pub(super) fn write_client<W: Write>(client: &mut W, bytes: &[u8]) -> bool {
@@ -1701,16 +2656,8 @@ pub(super) fn write_client<W: Write>(client: &mut W, bytes: &[u8]) -> bool {
 }
 
 pub(super) fn find_double_newline(buf: &[u8]) -> Option<usize> {
-    let mut i = 0;
-    while i + 1 < buf.len() {
-        let rel = buf[i..buf.len() - 1].iter().position(|&b| b == b'\n')?;
-        let at = i + rel;
-        if buf[at + 1] == b'\n' {
-            return Some(at);
-        }
-        i = at + 1;
-    }
-    None
+    memchr::memchr_iter(b'\n', &buf[..buf.len().saturating_sub(1)])
+        .find(|&at| buf[at + 1] == b'\n')
 }
 
 /// Read one rank's whole response for a lane.
@@ -1781,9 +2728,18 @@ pub(super) fn stream_responses_agree(first: &Response, other: &Response) -> bool
 }
 
 pub(super) fn is_event_stream_response(response: &Response) -> bool {
-    response.status == 200
-        && response_content_type(&response.raw)
-            .is_some_and(|value| value.starts_with("text/event-stream"))
+    if response.status != 200 {
+        return false;
+    }
+    match response_content_type_ascii(&response.raw) {
+        Some(Some(value)) => {
+            const PREFIX: &[u8] = b"text/event-stream";
+            value.len() >= PREFIX.len() && value[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+        }
+        Some(None) => false,
+        None => response_content_type(&response.raw)
+            .is_some_and(|value| value.starts_with("text/event-stream")),
+    }
 }
 
 pub(super) fn response_status_line(raw: &[u8]) -> &[u8] {
@@ -1792,6 +2748,44 @@ pub(super) fn response_status_line(raw: &[u8]) -> &[u8] {
         .position(|window| window == b"\r\n")
         .unwrap_or(raw.len());
     &raw[..end]
+}
+
+/// Zero-allocation raw header scan for pure-ASCII HTTP response heads.
+/// Returns `Some(Some(val))` when a `Content-Type` header is present,
+/// `Some(None)` when the head is ASCII with no `Content-Type` (or no header
+/// terminator), and `None` when non-ASCII bytes require the Unicode-aware
+/// fallback [`response_content_type`].
+fn response_content_type_ascii(raw: &[u8]) -> Option<Option<&[u8]>> {
+    let Some(end) = find_header_end(raw) else {
+        return Some(None);
+    };
+    let head = &raw[..end];
+    if !head.is_ascii() {
+        return None;
+    }
+    for line in head.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let name = line[..colon].trim_ascii();
+        if name.eq_ignore_ascii_case(b"content-type") {
+            return Some(Some(line[colon + 1..].trim_ascii()));
+        }
+    }
+    Some(None)
+}
+
+/// Zero-allocation ASCII case-insensitive equality for two HTTP responses'
+/// `Content-Type` headers, falling back to Unicode-aware [`response_content_type`]
+/// only when a non-ASCII byte is present in either response head.
+pub(super) fn response_content_types_match(a: &[u8], b: &[u8]) -> bool {
+    match (response_content_type_ascii(a), response_content_type_ascii(b)) {
+        (Some(None), Some(None)) => true,
+        (Some(Some(va)), Some(Some(vb))) => va.eq_ignore_ascii_case(vb),
+        (Some(_), Some(_)) => false,
+        _ => response_content_type(a) == response_content_type(b),
+    }
 }
 
 pub(super) fn response_content_type(raw: &[u8]) -> Option<String> {
@@ -1804,4 +2798,734 @@ pub(super) fn response_content_type(raw: &[u8]) -> Option<String> {
                 .eq_ignore_ascii_case("content-type")
                 .then(|| value.trim().to_ascii_lowercase())
         })
+}
+
+#[cfg(all(test, unix))]
+mod poll_wave_tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::Arc;
+
+    fn read_http_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 16384];
+        let header_end = loop {
+            if let Some(pos) = find_header_end(&buf) {
+                break pos;
+            }
+            let n = stream.read(&mut tmp).expect("read request head");
+            assert!(n > 0, "eof before header terminator");
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let content_len: usize = head
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let mut body = buf[header_end + 4..].to_vec();
+        body.reserve(content_len.saturating_sub(body.len()));
+        while body.len() < content_len {
+            let need = (content_len - body.len()).min(tmp.len());
+            let n = stream.read(&mut tmp[..need]).expect("read request body");
+            assert!(n > 0, "eof mid-body");
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(content_len);
+        (head, body)
+    }
+
+    fn http_json_reply(body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128 + body.len());
+        write!(
+            &mut out,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn send_wave_requests_reuses_head_buffer_and_preserves_lane_stamps() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind rank");
+        let port = listener.local_addr().unwrap().port();
+        let lanes = 8usize;
+        let requests: Vec<Request> = (0..lanes)
+            .map(|lane| Request {
+                method: "POST".into(),
+                path: "/v1/chat/completions".into(),
+                headers: vec![("X-Test-Lane".into(), lane.to_string())],
+                body: format!(r#"{{"lane":{lane}}}"#).into_bytes(),
+                stream: false,
+                body_affinity_hash: None,
+                body_content_prefixes: None,
+            })
+            .collect();
+        let stamps: Vec<String> = (0..lanes).map(|lane| format!("stamp-lane-{lane}")).collect();
+
+        let server = std::thread::spawn(move || {
+            (0..lanes)
+                .map(|_| {
+                    let (mut stream, _) = listener.accept().expect("accept lane");
+                    read_http_request(&mut stream)
+                })
+                .collect::<Vec<_>>()
+        });
+
+        let streams =
+            send_wave_requests_stamped(port, &requests, 99, &stamps).expect("send stamped wave");
+        assert_eq!(streams.len(), lanes);
+        let observed = server.join().unwrap();
+
+        for (lane, (head, body)) in observed.into_iter().enumerate() {
+            let lower = head.to_ascii_lowercase();
+            assert!(lower.contains("x-ember-wave-id: 99"), "{head}");
+            assert!(
+                lower.contains(&format!("x-ember-wave-lane: {lane}")),
+                "{head}"
+            );
+            assert!(
+                lower.contains(&format!("x-ember-wave-lanes: {lanes}")),
+                "{head}"
+            );
+            assert!(
+                lower.contains(&format!("x-ember-request-stamp: stamp-lane-{lane}")),
+                "{head}"
+            );
+            assert_eq!(body, format!(r#"{{"lane":{lane}}}"#).as_bytes());
+        }
+    }
+
+    /// Fast continuous lanes drain and release rank responder backpressure
+    /// while slow lane 0 is still running, and a canceled lane returns `None`
+    /// without failing sibling lanes.
+    #[test]
+    fn multiplexed_wave_continuous_read_drains_fast_lanes_before_slow_lane_and_handles_cancel() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind rank");
+        let port = listener.local_addr().unwrap().port();
+        let lanes = 6usize;
+        let reply_bytes = 4 << 20; // 4 MiB each so a serial reader blocked on lane 0 stalls writers.
+        let admission = Arc::new(crate::continuous::WorldAdmission::new(1));
+        admission
+            .announce_initial(11, lanes, &vec![false; lanes])
+            .expect("announce continuous wave");
+
+        let requests: Vec<Request> = (0..lanes)
+            .map(|lane| Request {
+                method: "POST".into(),
+                path: "/v1/chat/completions".into(),
+                headers: Vec::new(),
+                body: format!(r#"{{"lane":{lane}}}"#).into_bytes(),
+                stream: false,
+                body_affinity_hash: None,
+                body_content_prefixes: None,
+            })
+            .collect();
+
+        let fast_writers_finished = Arc::new(AtomicUsize::new(0));
+        let (read_started_tx, read_started_rx) = std::sync::mpsc::channel();
+        let server = {
+            let admission = Arc::clone(&admission);
+            let fast_writers_finished = Arc::clone(&fast_writers_finished);
+            std::thread::spawn(move || {
+                let mut streams: Vec<Option<TcpStream>> = (0..lanes)
+                    .map(|_| {
+                        let (mut s, _) = listener.accept().expect("accept lane");
+                        let _ = read_http_request(&mut s);
+                        Some(s)
+                    })
+                    .collect();
+                read_started_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("reader entered poll loop");
+
+                // Cancel lane 2 mid-read and close its socket without a reply.
+                admission.cancel(crate::continuous::LaneKey::new(11, 2));
+                drop(streams[2].take());
+
+                // Write 4 MiB replies on lanes 1, 3, 4, 5 BEFORE writing lane 0.
+                // A serial reader blocked on lane 0 would block these writes once
+                // the loopback buffer fills; multiplexed polling drains them all
+                // concurrently so every fast write completes before lane 0 starts.
+                let mut handles = Vec::new();
+                for lane in [1usize, 3, 4, 5] {
+                    let mut stream = streams[lane].take().unwrap();
+                    let finished = Arc::clone(&fast_writers_finished);
+                    handles.push(std::thread::spawn(move || {
+                        let body = vec![b'0' + lane as u8; reply_bytes];
+                        let raw = http_json_reply(&body);
+                        stream.write_all(&raw).expect("write fast lane");
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                        finished.fetch_add(1, AtomicOrdering::SeqCst);
+                    }));
+                }
+                for handle in handles {
+                    handle.join().unwrap();
+                }
+                assert_eq!(
+                    fast_writers_finished.load(AtomicOrdering::SeqCst),
+                    4,
+                    "all fast lane writers completed before lane 0 sent any byte"
+                );
+                let mut lane0 = streams[0].take().unwrap();
+                let raw0 = http_json_reply(b"{\"lane\":0}");
+                lane0.write_all(&raw0).expect("write slow lane 0");
+            })
+        };
+
+        CONTINUOUS_READ_STARTED.set(Some(read_started_tx));
+        let responses = send_wave_continuous(port, &requests, 11, &admission)
+            .expect("multiplexed continuous wave succeeds");
+        server.join().unwrap();
+
+        assert_eq!(responses.len(), lanes);
+        assert_eq!(
+            responses[0].as_ref().expect("lane 0").body(),
+            b"{\"lane\":0}"
+        );
+        assert!(responses[2].is_none(), "canceled lane 2 is absent");
+        for lane in [1usize, 3, 4, 5] {
+            let body = responses[lane].as_ref().expect("fast lane").body();
+            assert_eq!(body.len(), reply_bytes);
+            assert!(body.iter().all(|&b| b == b'0' + lane as u8));
+        }
+    }
+
+    #[test]
+    fn multiplexed_wave_read_matches_serial_order_and_status() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind rank");
+        let port = listener.local_addr().unwrap().port();
+        let lanes = 8usize;
+        let requests: Vec<Request> = (0..lanes)
+            .map(|lane| Request {
+                method: "POST".into(),
+                path: "/v1/completions".into(),
+                headers: Vec::new(),
+                body: format!(r#"{{"lane":{lane}}}"#).into_bytes(),
+                stream: false,
+                body_affinity_hash: None,
+                body_content_prefixes: None,
+            })
+            .collect();
+
+        let server = std::thread::spawn(move || {
+            let mut accepted: Vec<TcpStream> = (0..lanes)
+                .map(|_| {
+                    let (mut s, _) = listener.accept().expect("accept");
+                    let _ = read_http_request(&mut s);
+                    s
+                })
+                .collect();
+            for lane in [7usize, 5, 3, 1, 6, 4, 2, 0] {
+                let body = format!(r#"{{"reply_lane":{lane}}}"#);
+                let raw = http_json_reply(body.as_bytes());
+                accepted[lane].write_all(&raw).expect("reply");
+                let _ = accepted[lane].shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let responses = send_wave(port, &requests, 55).expect("send_wave");
+        server.join().unwrap();
+        assert_eq!(responses.len(), lanes);
+        for (lane, resp) in responses.iter().enumerate() {
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body(), format!(r#"{{"reply_lane":{lane}}}"#).as_bytes());
+        }
+    }
+
+    #[test]
+    fn multiplexed_wave_read_fails_typed_on_uncanceled_eof() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind rank");
+        let port = listener.local_addr().unwrap().port();
+        let requests: Vec<Request> = (0..4)
+            .map(|lane| Request {
+                method: "POST".into(),
+                path: "/v1/completions".into(),
+                headers: Vec::new(),
+                body: format!(r#"{{"lane":{lane}}}"#).into_bytes(),
+                stream: false,
+                body_affinity_hash: None,
+                body_content_prefixes: None,
+            })
+            .collect();
+        let server = std::thread::spawn(move || {
+            let mut accepted: Vec<TcpStream> = (0..4)
+                .map(|_| {
+                    let (mut s, _) = listener.accept().expect("accept");
+                    let _ = read_http_request(&mut s);
+                    s
+                })
+                .collect();
+            // Drop lane 2 with no HTTP response while other lanes reply.
+            let _ = accepted.remove(2);
+            for mut s in accepted {
+                let raw = http_json_reply(b"{\"ok\":true}");
+                let _ = s.write_all(&raw);
+            }
+        });
+        let Err(err) = send_wave(port, &requests, 88) else {
+            panic!("truncated lane must fail");
+        };
+        server.join().unwrap();
+        assert!(err.contains(&format!("rank port {port}")), "{err}");
+    }
+
+    #[test]
+    fn zero_alloc_content_type_helpers_match_string_oracle() {
+        let headers: &[&[u8]] = &[
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\ncontent-type:   TEXT/EVENT-STREAM; CHARSET=UTF-8  \r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nX-Other: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; note=caf\xc3\xa9\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\n\xc2\xa0Content-Type: text/event-stream\r\n\r\n",
+            b"truncated-without-crlfcrlf",
+        ];
+        for &a in headers {
+            if let Ok(resp) = parse_response(a.to_vec()) {
+                let oracle_sse =
+                    resp.status == 200
+                        && response_content_type(a)
+                            .is_some_and(|v| v.starts_with("text/event-stream"));
+                assert_eq!(is_event_stream_response(&resp), oracle_sse);
+            }
+            for &b in headers {
+                assert_eq!(
+                    response_content_types_match(a, b),
+                    response_content_type(a) == response_content_type(b)
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let client = TcpStream::connect(addr).expect("connect loopback");
+        let (server, _) = listener.accept().expect("accept loopback");
+        (client, server)
+    }
+
+    /// Multiplexed `poll(2)` wave relay completes fast lanes and fires
+    /// `on_lane_complete` immediately while slower sibling lanes are still open.
+    #[cfg(unix)]
+    #[test]
+    fn relay_wave_poll_clients_completes_fast_lanes_before_slow_sibling() {
+        let lanes = 4usize;
+        let ports = [19001u16, 19002u16];
+        let mut client_readers = Vec::with_capacity(lanes);
+        let mut client_streams = Vec::with_capacity(lanes);
+        let mut lane_streams = Vec::with_capacity(lanes);
+        let mut rank_writers: Vec<Vec<TcpStream>> = (0..lanes).map(|_| Vec::new()).collect();
+
+        for writers in &mut rank_writers {
+            let (c_side, s_side) = tcp_pair();
+            client_readers.push(c_side);
+            client_streams.push(ClientStream::tcp(s_side, true));
+            let mut per_lane = Vec::with_capacity(ports.len());
+            for _ in 0..ports.len() {
+                let (r_read, r_write) = tcp_pair();
+                per_lane.push(r_read);
+                writers.push(r_write);
+            }
+            lane_streams.push(per_lane);
+        }
+
+        let (fast_done_tx, fast_done_rx) = std::sync::mpsc::channel();
+        let rank_thread = std::thread::spawn(move || {
+            let sse_head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+            // Finish lane 2 immediately while lanes 0, 1, 3 stay open waiting for
+            // the callback signal proving lane 2 completed before they closed.
+            for _ in 0..2 {
+                let mut w = rank_writers[2].remove(0);
+                w.write_all(sse_head).unwrap();
+                w.write_all(b"data: {\"lane\":2,\"delta\":\"fast\"}\n\n")
+                    .unwrap();
+                w.write_all(b"data: [DONE]\n\n").unwrap();
+                drop(w);
+            }
+            fast_done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("fast lane 2 must complete before slow siblings close");
+
+            for (lane, mut writers) in rank_writers.into_iter().enumerate() {
+                if lane == 2 {
+                    continue;
+                }
+                for mut w in writers.drain(..) {
+                    w.write_all(sse_head).unwrap();
+                    w.write_all(format!("data: {{\"lane\":{lane}}}\n\n").as_bytes())
+                        .unwrap();
+                    w.write_all(b"data: [DONE]\n\n").unwrap();
+                    drop(w);
+                }
+            }
+        });
+
+        let commits = vec![Some(StreamCommit::Done); lanes];
+        let publish = vec![true; lanes];
+        let mut client_refs: Vec<Option<&mut ClientStream>> =
+            client_streams.iter_mut().map(Some).collect();
+        let mut order = Vec::new();
+        let mut relays: Vec<Option<LaneRelay>> = (0..lanes).map(|_| None).collect();
+
+        relay_wave_poll_clients(
+            lane_streams,
+            &ports,
+            &commits,
+            &publish,
+            &mut client_refs,
+            |lane, client, relay| {
+                order.push(lane);
+                assert!(relay.started, "lane {lane} should have started SSE");
+                assert!(!relay.broken, "lane {lane} should not be broken");
+                assert_eq!(relay.held_commit, b"data: [DONE]\n\n");
+                assert_eq!(relay.responses.len(), 2);
+                assert!(write_client(client, &relay.held_commit));
+                relays[lane] = Some(relay);
+                if lane == 2 {
+                    let _ = fast_done_tx.send(());
+                }
+            },
+        );
+        rank_thread.join().unwrap();
+        drop(client_streams);
+
+        assert_eq!(order[0], 2, "fast lane 2 must complete first: {order:?}");
+        assert_eq!(order.len(), lanes);
+        for (lane, mut reader) in client_readers.into_iter().enumerate() {
+            let mut body = String::new();
+            reader.read_to_string(&mut body).unwrap();
+            assert!(
+                body.contains(&format!("\"lane\":{lane}")),
+                "lane {lane} body: {body}"
+            );
+            assert!(
+                body.ends_with("data: [DONE]\n\n"),
+                "lane {lane} missing [DONE]: {body}"
+            );
+        }
+    }
+
+    /// A stalled backpressured client on lane 0 must not stall healthy lane 1
+    /// and must time out cleanly after `write_timeout` with `broken == true`.
+    #[cfg(unix)]
+    #[test]
+    fn relay_wave_poll_clients_isolates_slow_backpressured_client_and_times_out_cleanly() {
+        let ports = [19011u16, 19012u16];
+        let (c0_read, c0_write) = tcp_pair();
+        let (mut c1_read, c1_write) = tcp_pair();
+        let mut client_streams = vec![
+            ClientStream::tcp(c0_write, true),
+            ClientStream::tcp(c1_write, true),
+        ];
+
+        let mut lane_streams = Vec::with_capacity(2);
+        let mut rank_writers: Vec<Vec<TcpStream>> = vec![Vec::new(), Vec::new()];
+        for writers in &mut rank_writers {
+            let mut per_lane = Vec::with_capacity(2);
+            for _ in 0..2 {
+                let (r_read, r_write) = tcp_pair();
+                per_lane.push(r_read);
+                writers.push(r_write);
+            }
+            lane_streams.push(per_lane);
+        }
+
+        // Keep `c0_read` open without ever reading from it so lane 0's kernel
+        // send buffer fills up and triggers `WouldBlock` + `POLLOUT` spillover.
+        let (lane1_done_tx, lane1_done_rx) = std::sync::mpsc::channel();
+        let rank_thread = std::thread::spawn(move || {
+            let sse_head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+            let big_chunk = format!("data: {}\n\n", "x".repeat(32 * 1024));
+            let mut r0_l0 = rank_writers[0].remove(0);
+            let mut r1_l0 = rank_writers[0].remove(0);
+            let mut r0_l1 = rank_writers[1].remove(0);
+            let mut r1_l1 = rank_writers[1].remove(0);
+
+            // Spawn lane 0 feeder that blasts > 8 MiB until broken/closed.
+            let l0_feeder = std::thread::spawn(move || {
+                let _ = r0_l0.write_all(sse_head);
+                let _ = r1_l0.write_all(sse_head);
+                for _ in 0..300 {
+                    if r0_l0.write_all(big_chunk.as_bytes()).is_err() {
+                        break;
+                    }
+                    let _ = r1_l0.write_all(b"data: ok\n\n");
+                }
+            });
+
+            // Healthy lane 1 sends and closes immediately while lane 0 is stalled.
+            for w in [&mut r0_l1, &mut r1_l1] {
+                w.write_all(sse_head).unwrap();
+                w.write_all(b"data: {\"lane\":1,\"ok\":true}\n\n").unwrap();
+                w.write_all(b"data: [DONE]\n\n").unwrap();
+            }
+            drop(r0_l1);
+            drop(r1_l1);
+            lane1_done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("healthy lane 1 must complete without waiting on stalled lane 0");
+            l0_feeder.join().unwrap();
+        });
+
+        let commits = [Some(StreamCommit::Done), Some(StreamCommit::Done)];
+        let publish = [true, true];
+        let mut client_refs: Vec<Option<&mut ClientStream>> =
+            client_streams.iter_mut().map(Some).collect();
+        let mut results: [Option<LaneRelay>; 2] = [None, None];
+        let mut completion_order = Vec::new();
+
+        relay_wave_poll_clients_with_write_timeout(
+            lane_streams,
+            &ports,
+            &commits,
+            &publish,
+            &mut client_refs,
+            Duration::from_millis(120),
+            |lane, client, relay| {
+                completion_order.push(lane);
+                if lane == 1 {
+                    assert!(write_client(client, &relay.held_commit));
+                    let _ = lane1_done_tx.send(());
+                }
+                results[lane] = Some(relay);
+            },
+        );
+        rank_thread.join().unwrap();
+        drop(c0_read);
+
+        assert_eq!(completion_order, vec![1, 0]);
+        let r0 = results[0].as_ref().unwrap();
+        let r1 = results[1].as_ref().unwrap();
+        assert!(r0.broken, "stalled lane 0 must time out as broken");
+        assert!(!r1.broken && r1.error.is_none() && r1.started);
+        let (_, cap0_failed) = client_streams[0].take_captured();
+        assert!(cap0_failed, "stalled lane 0 must mark capture failed");
+        drop(client_streams);
+
+        let mut c1_body = String::new();
+        c1_read.read_to_string(&mut c1_body).unwrap();
+        assert!(c1_body.contains("\"lane\":1") && c1_body.ends_with("data: [DONE]\n\n"));
+    }
+
+    /// Pre-refused (`publish = false`) lanes drain silently with zero bytes
+    /// written to the client, while healthy and disconnected lanes coexist cleanly.
+    #[cfg(unix)]
+    #[test]
+    fn relay_wave_poll_clients_handles_unpublish_drain_and_client_disconnect() {
+        let ports = [19021u16, 19022u16];
+        let (mut c0_read, c0_write) = tcp_pair();
+        let (mut c1_read, c1_write) = tcp_pair();
+        let (c2_read, c2_write) = tcp_pair();
+        drop(c2_read); // Client 2 disconnected before reply arrives.
+
+        let mut client_streams = vec![
+            ClientStream::tcp(c0_write, true),
+            ClientStream::tcp(c1_write, true),
+            ClientStream::tcp(c2_write, true),
+        ];
+        let mut lane_streams = Vec::with_capacity(3);
+        let mut rank_writers: Vec<Vec<TcpStream>> = vec![Vec::new(), Vec::new(), Vec::new()];
+        for writers in &mut rank_writers {
+            let mut per_lane = Vec::with_capacity(2);
+            for _ in 0..2 {
+                let (r_read, r_write) = tcp_pair();
+                per_lane.push(r_read);
+                writers.push(r_write);
+            }
+            lane_streams.push(per_lane);
+        }
+
+        let rank_thread = std::thread::spawn(move || {
+            let sse_head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+            for (lane, mut writers) in rank_writers.into_iter().enumerate() {
+                for mut w in writers.drain(..) {
+                    let _ = w.write_all(sse_head);
+                    for k in 0..4 {
+                        if w.write_all(format!("data: {{\"lane\":{lane},\"k\":{k}}}\n\n").as_bytes())
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    let _ = w.write_all(b"data: [DONE]\n\n");
+                }
+            }
+        });
+
+        let commits = [Some(StreamCommit::Done); 3];
+        let publish = [true, false, true];
+        let mut client_refs: Vec<Option<&mut ClientStream>> =
+            client_streams.iter_mut().map(Some).collect();
+        let mut relays: [Option<LaneRelay>; 3] = [None, None, None];
+
+        relay_wave_poll_clients(
+            lane_streams,
+            &ports,
+            &commits,
+            &publish,
+            &mut client_refs,
+            |lane, client, relay| {
+                if lane == 0 {
+                    assert!(write_client(client, &relay.held_commit));
+                }
+                relays[lane] = Some(relay);
+            },
+        );
+        rank_thread.join().unwrap();
+        drop(client_streams);
+
+        let r0 = relays[0].as_ref().unwrap();
+        let r1 = relays[1].as_ref().unwrap();
+        let r2 = relays[2].as_ref().unwrap();
+        assert!(!r0.broken && r0.error.is_none() && r0.responses.len() == 2);
+        assert!(!r1.broken && r1.error.is_none() && r1.responses.len() == 2);
+        assert!(r2.broken, "disconnected lane 2 must report broken");
+
+        let mut b0 = String::new();
+        c0_read.read_to_string(&mut b0).unwrap();
+        assert!(b0.contains("\"lane\":0") && b0.ends_with("data: [DONE]\n\n"));
+
+        let mut b1 = Vec::new();
+        c1_read.read_to_end(&mut b1).unwrap();
+        assert!(b1.is_empty(), "unpublished lane 1 must receive 0 bytes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "CPU A/B microbenchmark comparing multiplexed poll(2) wave relay vs thread-per-lane at C=64 x 4 ranks"]
+    fn bench_relay_wave_poll_vs_threaded_c64() {
+        let lanes = 64usize;
+        let ranks = 4usize;
+        let ports = [19100u16, 19101, 19102, 19103];
+        let mut sse_payload =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n".to_vec();
+        for tok in 0..8 {
+            sse_payload.extend_from_slice(
+                format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"tok{tok}\"}}}}]}}\n\n")
+                    .as_bytes(),
+            );
+        }
+        sse_payload.extend_from_slice(b"data: [DONE]\n\n");
+        let payload = Arc::new(sse_payload);
+
+        let run_once = |multiplexed: bool| -> (Duration, Vec<Vec<u8>>) {
+            let mut client_readers = Vec::with_capacity(lanes);
+            let mut client_streams = Vec::with_capacity(lanes);
+            let mut lane_streams = Vec::with_capacity(lanes);
+            let mut rank_writers: Vec<TcpStream> = Vec::with_capacity(lanes * ranks);
+            for _ in 0..lanes {
+                let (c_read, c_write) = tcp_pair();
+                client_readers.push(c_read);
+                client_streams.push(ClientStream::tcp(c_write, false));
+                let mut per_lane = Vec::with_capacity(ranks);
+                for _ in 0..ranks {
+                    let (r_read, r_write) = tcp_pair();
+                    per_lane.push(r_read);
+                    rank_writers.push(r_write);
+                }
+                lane_streams.push(per_lane);
+            }
+            let payload_ref = Arc::clone(&payload);
+            let writer_handle = std::thread::spawn(move || {
+                for mut w in rank_writers {
+                    w.write_all(&payload_ref).unwrap();
+                }
+            });
+            let reader_handle = std::thread::spawn(move || {
+                let mut out = Vec::with_capacity(lanes);
+                for mut r in client_readers {
+                    let mut buf = Vec::new();
+                    r.read_to_end(&mut buf).unwrap();
+                    out.push(buf);
+                }
+                out
+            });
+
+            let commits = vec![Some(StreamCommit::Done); lanes];
+            let publish = vec![true; lanes];
+            let t0 = Instant::now();
+            if multiplexed {
+                let mut client_refs: Vec<Option<&mut ClientStream>> =
+            client_streams.iter_mut().map(Some).collect();
+                relay_wave_poll_clients(
+                    lane_streams,
+                    &ports,
+                    &commits,
+                    &publish,
+                    &mut client_refs,
+                    |_lane, client, relay| {
+                        assert!(!relay.broken && relay.error.is_none());
+                        assert!(write_client(client, &relay.held_commit));
+                    },
+                );
+            } else {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = client_streams
+                        .iter_mut()
+                        .zip(lane_streams)
+                        .enumerate()
+                        .map(|(lane, (client, streams))| {
+                            let lane_commit = commits[lane];
+                            scope.spawn(move || {
+                                let relay = relay_lane(streams, &ports, lane_commit, true, client);
+                                assert!(!relay.broken && relay.error.is_none());
+                                assert!(write_client(client, &relay.held_commit));
+                            })
+                        })
+                        .collect();
+                    for h in handles {
+                        h.join().unwrap();
+                    }
+                });
+            }
+            let elapsed = t0.elapsed();
+            drop(client_streams);
+            writer_handle.join().unwrap();
+            let bodies = reader_handle.join().unwrap();
+            (elapsed, bodies)
+        };
+
+        // Warmup + parity check.
+        let (_, b_mux) = run_once(true);
+        let (_, b_thr) = run_once(false);
+        assert_eq!(b_mux, b_thr);
+
+        let rounds = 8usize;
+        let mut mux_us = Vec::with_capacity(rounds);
+        let mut thr_us = Vec::with_capacity(rounds);
+        for r in 0..rounds {
+            if r % 2 == 0 {
+                let (d_m, _) = run_once(true);
+                let (d_t, _) = run_once(false);
+                mux_us.push(d_m.as_secs_f64() * 1e6);
+                thr_us.push(d_t.as_secs_f64() * 1e6);
+            } else {
+                let (d_t, _) = run_once(false);
+                let (d_m, _) = run_once(true);
+                thr_us.push(d_t.as_secs_f64() * 1e6);
+                mux_us.push(d_m.as_secs_f64() * 1e6);
+            }
+        }
+        mux_us.sort_by(f64::total_cmp);
+        thr_us.sort_by(f64::total_cmp);
+        let med_mux = mux_us[rounds / 2];
+        let med_thr = thr_us[rounds / 2];
+        eprintln!(
+            "BENCH_WORLD_PROXY_STREAM_WAVE_C64x4 threaded_med_us={med_thr:.1} poll_mux_med_us={med_mux:.1} speedup={:.2}x threaded_min_us={:.1} poll_mux_min_us={:.1}",
+            med_thr / med_mux,
+            thr_us[0],
+            mux_us[0]
+        );
+    }
 }

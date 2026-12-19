@@ -4,7 +4,7 @@
 //! OpenAI's `/v1` error object and text-completion request/response schema,
 //! Anthropic's `/v1/messages` error and event schema, and Ollama's `/api/*`
 //! discovery and generation objects. The exact bytes Ember emits are pinned by
-//! the protocol fixtures in `fixtures/api/`.
+//! `fixtures/api-compat` and the route matrix in `docs/85-route-matrix.md`.
 //! Frames use the Server-Sent Events format (an optional `event:` line, one
 //! `data:` line, then a blank line); only the OpenAI family uses the
 //! `data: [DONE]` sentinel.
@@ -15,7 +15,8 @@
 //!
 //! This module only parses/validates requests and maps responses. It opens no
 //! sockets, performs no routing, and touches no device. The serving wire-up is
-//! a separate concern.
+//! a separate concern; `docs/73-http-client-compat.md` records the decision and
+//! non-goals.
 //!
 //! The serving path wires the request parsers and the encoders it needs; the
 //! remaining pure parse/encode helpers are contract fixtures exercised by this
@@ -34,10 +35,18 @@ mod messages;
 mod ollama;
 #[rustfmt::skip]
 mod responses;
+mod wire_encode;
 pub use messages::*;
 pub use ollama::*;
 pub use responses::*;
+pub(crate) use wire_encode::{
+    push_f64_display_str, push_f64_fixed6_str, push_i64_str, push_json_f64_str, push_json_str,
+    push_json_str_body, push_json_value_str, push_u64_str, with_wire_buf, write_json_str,
+    write_json_str_body, write_json_value_into, write_u64_ascii,
+};
 
+/// The largest request body Ember reads. A longer body is refused with the
+/// route family's 413 `request_too_large` answer (`docs/85`).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 /// The largest alternative-token count the logprob controls accept; the
@@ -450,6 +459,9 @@ pub struct CompletionRequest {
     pub continuous_usage_stats: bool,
     pub echo: bool,
     pub stop: Vec<String>,
+    /// Whether the request suppresses the package's EOS/end-of-turn id. Only
+    /// honored when the server was started with `--allow-ignore-eos`
+    /// (`docs/186`).
     pub ignore_eos: bool,
     /// Minimum generated tokens before EOS may finish the request. Only
     /// honored under the same benchmark gate.
@@ -486,13 +498,100 @@ pub fn parse_completions(body: &Value) -> Result<CompletionRequest, ProtocolErro
     let object = body
         .as_object()
         .ok_or_else(|| ProtocolError::bad_request("request must be a JSON object"))?;
-    reject_unsupported(object, &["logit_bias", "guided_json"])?;
-    reject_unsupported(object, &["suffix"])?;
-    reject_unsupported(object, &["tools", "tool_choice"])?;
-    reject_global_controls(object)?;
 
-    let prompts = parse_completion_prompts(field(object, "prompt"))?;
-    let n = match field(object, "n") {
+    // Single pass over the request object to capture every control without
+    // repeating 25+ `IndexMap::get` probes; refusals are then checked in the
+    // exact public refusal order below.
+    let mut raw_logit_bias: Option<&Value> = None;
+    let mut raw_guided_json: Option<&Value> = None;
+    let mut raw_suffix: Option<&Value> = None;
+    let mut raw_tools: Option<&Value> = None;
+    let mut raw_tool_choice: Option<&Value> = None;
+    let mut raw_audio: Option<&Value> = None;
+    let mut raw_mcp_servers: Option<&Value> = None;
+    let mut raw_container: Option<&Value> = None;
+    let mut raw_prediction: Option<&Value> = None;
+    let mut raw_max_tool_calls: Option<&Value> = None;
+    let mut raw_context_management: Option<&Value> = None;
+    let mut raw_prompt: Option<&Value> = None;
+    let mut raw_n: Option<&Value> = None;
+    let mut raw_best_of: Option<&Value> = None;
+    let mut raw_max_tokens: Option<&Value> = None;
+    let mut raw_stream: Option<&Value> = None;
+    let mut raw_stream_options: Option<&Value> = None;
+    let mut raw_echo: Option<&Value> = None;
+    let mut raw_stop: Option<&Value> = None;
+    let mut raw_ignore_eos: Option<&Value> = None;
+    let mut raw_min_tokens: Option<&Value> = None;
+    let mut raw_top_logprobs: Option<&Value> = None;
+    let mut raw_logprobs: Option<&Value> = None;
+    let mut raw_logprob_token_ids: Option<&Value> = None;
+    let mut raw_forced_tokens: Option<&Value> = None;
+    let mut raw_return_tokens_as_token_ids: Option<&Value> = None;
+    let mut raw_prompt_logprobs: Option<&Value> = None;
+
+    for (key, value) in object {
+        if value.is_null() {
+            continue;
+        }
+        match key.as_str() {
+            "logit_bias" => raw_logit_bias = Some(value),
+            "guided_json" => raw_guided_json = Some(value),
+            "suffix" => raw_suffix = Some(value),
+            "tools" => raw_tools = Some(value),
+            "tool_choice" => raw_tool_choice = Some(value),
+            "audio" => raw_audio = Some(value),
+            "mcp_servers" => raw_mcp_servers = Some(value),
+            "container" => raw_container = Some(value),
+            "prediction" => raw_prediction = Some(value),
+            "max_tool_calls" => raw_max_tool_calls = Some(value),
+            "context_management" => raw_context_management = Some(value),
+            "prompt" => raw_prompt = Some(value),
+            "n" => raw_n = Some(value),
+            "best_of" => raw_best_of = Some(value),
+            "max_tokens" => raw_max_tokens = Some(value),
+            "stream" => raw_stream = Some(value),
+            "stream_options" => raw_stream_options = Some(value),
+            "echo" => raw_echo = Some(value),
+            "stop" => raw_stop = Some(value),
+            "ignore_eos" => raw_ignore_eos = Some(value),
+            "min_tokens" => raw_min_tokens = Some(value),
+            "top_logprobs" => raw_top_logprobs = Some(value),
+            "logprobs" => raw_logprobs = Some(value),
+            "logprob_token_ids" => raw_logprob_token_ids = Some(value),
+            "forced_tokens" => raw_forced_tokens = Some(value),
+            "return_tokens_as_token_ids" => raw_return_tokens_as_token_ids = Some(value),
+            "prompt_logprobs" => raw_prompt_logprobs = Some(value),
+            _ => {}
+        }
+    }
+
+    for (key, value) in [
+        ("logit_bias", raw_logit_bias),
+        ("guided_json", raw_guided_json),
+        ("suffix", raw_suffix),
+        ("tools", raw_tools),
+        ("tool_choice", raw_tool_choice),
+        ("audio", raw_audio),
+        ("mcp_servers", raw_mcp_servers),
+        ("container", raw_container),
+        ("prediction", raw_prediction),
+        ("max_tool_calls", raw_max_tool_calls),
+    ] {
+        if value.is_some_and(|v| v != &Value::Bool(false)) {
+            return Err(ProtocolError::bad_request(format!(
+                "{key} is not supported"
+            )));
+        }
+    }
+    if raw_context_management.is_some() {
+        return Err(ProtocolError::bad_request(
+            "context_management supports only preserving all thinking; server-side context edits are not supported",
+        ));
+    }
+
+    let prompts = parse_completion_prompts(raw_prompt)?;
+    let n = match raw_n {
         None => 1,
         Some(value) => value
             .as_u64()
@@ -500,8 +599,8 @@ pub fn parse_completions(body: &Value) -> Result<CompletionRequest, ProtocolErro
             .filter(|value| *value > 0)
             .ok_or_else(|| ProtocolError::bad_request("n must be positive"))?,
     };
-    validate_best_of(object, n)?;
-    let max_tokens = match field(object, "max_tokens") {
+    validate_best_of_value(raw_best_of, n)?;
+    let max_tokens = match raw_max_tokens {
         None => None,
         Some(value) => {
             let limit = value.as_u64().ok_or_else(|| {
@@ -518,32 +617,30 @@ pub fn parse_completions(body: &Value) -> Result<CompletionRequest, ProtocolErro
             Some(limit)
         }
     };
-    let stream = flag(field(object, "stream"), "stream")?;
-    let (include_usage, continuous_usage_stats) = parse_stream_options(object)?;
-    let echo = flag(field(object, "echo"), "echo")?;
-    let stop = strings(field(object, "stop"))?;
-    let ignore_eos = flag(field(object, "ignore_eos"), "ignore_eos")?;
-    let min_tokens = match field(object, "min_tokens") {
+    let stream = flag(raw_stream, "stream")?;
+    let (include_usage, continuous_usage_stats) = parse_stream_options(raw_stream_options)?;
+    let echo = flag(raw_echo, "echo")?;
+    let stop = strings(raw_stop)?;
+    let ignore_eos = flag(raw_ignore_eos, "ignore_eos")?;
+    let min_tokens = match raw_min_tokens {
         None => 0,
         Some(value) => usize::try_from(value.as_u64().ok_or_else(|| {
             ProtocolError::bad_request("min_tokens must be a non-negative integer")
         })?)
         .unwrap_or(usize::MAX),
     };
-    let logprobs = parse_completion_logprobs(object)?;
-    let logprob_token_ids = parse_logprob_token_ids(object)?;
-    let forced_tokens = parse_forced_tokens(object)?;
-    let return_tokens_as_token_ids = flag(
-        field(object, "return_tokens_as_token_ids"),
-        "return_tokens_as_token_ids",
-    )?;
+    let logprobs = parse_completion_logprobs_values(raw_top_logprobs, raw_logprobs)?;
+    let logprob_token_ids = parse_logprob_token_ids_value(raw_logprob_token_ids)?;
+    let forced_tokens = parse_forced_tokens(raw_forced_tokens)?;
+    let return_tokens_as_token_ids =
+        flag(raw_return_tokens_as_token_ids, "return_tokens_as_token_ids")?;
     if !logprob_token_ids.is_empty() && logprobs.is_none() {
         return Err(ProtocolError::bad_request(
             "logprob_token_ids requires generation logprobs to be enabled",
         ));
     }
-    let prompt_logprobs_present = field(object, "prompt_logprobs").is_some();
-    let prompt_logprobs = match field(object, "prompt_logprobs") {
+    let prompt_logprobs_present = raw_prompt_logprobs.is_some();
+    let prompt_logprobs = match raw_prompt_logprobs {
         Some(Value::Bool(false)) => None,
         None if echo => logprobs,
         None => None,
@@ -634,15 +731,18 @@ fn token_ids(value: &Value) -> Option<Vec<u32>> {
         .collect()
 }
 
-fn parse_completion_logprobs(object: &Map<String, Value>) -> Result<Option<u8>, ProtocolError> {
-    if field(object, "top_logprobs").is_some() {
+fn parse_completion_logprobs_values(
+    top_logprobs: Option<&Value>,
+    logprobs: Option<&Value>,
+) -> Result<Option<u8>, ProtocolError> {
+    if top_logprobs.is_some() {
         // Chat and Responses spell the alternatives `top_logprobs`; the
         // legacy completions schema uses the integer `logprobs` form.
         return Err(ProtocolError::bad_request(
             "completions use integer logprobs",
         ));
     }
-    match field(object, "logprobs") {
+    match logprobs {
         None => Ok(None),
         // `false` is the neutral "no logprobs" spelling a typed client sends;
         // it is not an out-of-range integer.
@@ -710,15 +810,25 @@ pub fn chat_usage(
     cached_tokens: u64,
     reasoning_tokens: u64,
 ) -> Value {
-    json!({
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": prompt_tokens + completion_tokens,
-        "prompt_tokens_details": {"cached_tokens": cached_tokens},
-        "prompt_cache_hit_tokens": cached_tokens,
-        "prompt_cache_miss_tokens": prompt_tokens.saturating_sub(cached_tokens),
-        "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
-    })
+    // Give the ordered usage map its final size before inserting the fields.
+    Value::from_iter([
+        ("prompt_tokens", prompt_tokens.into()),
+        ("completion_tokens", completion_tokens.into()),
+        ("total_tokens", (prompt_tokens + completion_tokens).into()),
+        (
+            "prompt_tokens_details",
+            Value::from_iter([("cached_tokens", Value::from(cached_tokens))]),
+        ),
+        ("prompt_cache_hit_tokens", cached_tokens.into()),
+        (
+            "prompt_cache_miss_tokens",
+            prompt_tokens.saturating_sub(cached_tokens).into(),
+        ),
+        (
+            "completion_tokens_details",
+            Value::from_iter([("reasoning_tokens", Value::from(reasoning_tokens))]),
+        ),
+    ])
 }
 
 /// Buffered `POST /v1/completions` response.
@@ -832,7 +942,11 @@ fn reject_global_controls(object: &Map<String, Value>) -> Result<(), ProtocolErr
 /// `best_of` is OpenAI's ranked-sampling count. Ember does not rank, so it is
 /// neutral when absent or null and accepted only when it equals `n`.
 fn validate_best_of(object: &Map<String, Value>, n: usize) -> Result<(), ProtocolError> {
-    match field(object, "best_of") {
+    validate_best_of_value(field(object, "best_of"), n)
+}
+
+fn validate_best_of_value(value: Option<&Value>, n: usize) -> Result<(), ProtocolError> {
+    match value {
         None => Ok(()),
         Some(value) if value.as_u64() == Some(n as u64) => Ok(()),
         Some(_) => Err(ProtocolError::bad_request(
@@ -845,7 +959,11 @@ fn validate_best_of(object: &Map<String, Value>, n: usize) -> Result<(), Protoco
 /// preserving the first occurrence order. The cap bounds the readback work one
 /// request can ask for.
 fn parse_logprob_token_ids(object: &Map<String, Value>) -> Result<Vec<u32>, ProtocolError> {
-    let Some(value) = field(object, "logprob_token_ids") else {
+    parse_logprob_token_ids_value(field(object, "logprob_token_ids"))
+}
+
+fn parse_logprob_token_ids_value(value: Option<&Value>) -> Result<Vec<u32>, ProtocolError> {
+    let Some(value) = value else {
         return Ok(Vec::new());
     };
     let values = value.as_array().ok_or_else(|| {
@@ -856,18 +974,47 @@ fn parse_logprob_token_ids(object: &Map<String, Value>) -> Result<Vec<u32>, Prot
             "logprob_token_ids accepts at most 128 elements",
         ));
     }
-    let mut ids = Vec::new();
-    for value in values {
-        let id = value
-            .as_u64()
-            .and_then(|id| i32::try_from(id).ok())
-            .ok_or_else(|| {
-                ProtocolError::bad_request(
-                    "logprob_token_ids must contain nonnegative int32 integers",
-                )
-            })? as u32;
-        if !ids.contains(&id) {
-            ids.push(id);
+    let mut ids = Vec::with_capacity(values.len());
+    if values.len() <= 16 {
+        for value in values {
+            let id = value
+                .as_u64()
+                .and_then(|id| i32::try_from(id).ok())
+                .ok_or_else(|| {
+                    ProtocolError::bad_request(
+                        "logprob_token_ids must contain nonnegative int32 integers",
+                    )
+                })? as u32;
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    } else {
+        // Every validated ID fits in `0..=i32::MAX`, so `u32::MAX` is an exact
+        // empty sentinel in a 256-slot stack open-addressed table (load <= 0.5).
+        let mut seen = [u32::MAX; 256];
+        for value in values {
+            let id = value
+                .as_u64()
+                .and_then(|id| i32::try_from(id).ok())
+                .ok_or_else(|| {
+                    ProtocolError::bad_request(
+                        "logprob_token_ids must contain nonnegative int32 integers",
+                    )
+                })? as u32;
+            let mut slot = (id.wrapping_mul(0x9E37_79B1) >> 24) as usize;
+            loop {
+                let entry = seen[slot];
+                if entry == id {
+                    break;
+                }
+                if entry == u32::MAX {
+                    seen[slot] = id;
+                    ids.push(id);
+                    break;
+                }
+                slot = (slot + 1) & 255;
+            }
         }
     }
     Ok(ids)
@@ -875,8 +1022,8 @@ fn parse_logprob_token_ids(object: &Map<String, Value>) -> Result<Vec<u32>, Prot
 
 /// The diagnostic teacher-forcing sequence. Its public bound is 1..=256 IDs;
 /// duplicates are kept because a repeated token is a legitimate forcing plan.
-fn parse_forced_tokens(object: &Map<String, Value>) -> Result<Vec<u32>, ProtocolError> {
-    let Some(value) = field(object, "forced_tokens") else {
+fn parse_forced_tokens(value: Option<&Value>) -> Result<Vec<u32>, ProtocolError> {
+    let Some(value) = value else {
         return Ok(Vec::new());
     };
     let values = value
@@ -936,8 +1083,8 @@ fn flag_default(value: Option<&Value>, name: &str, default: bool) -> Result<bool
 /// `stream_options` carries the usage opt-ins. Only the two implemented keys
 /// are read; an unknown key is refused by name rather than ignored, and
 /// `continuous_usage_stats` takes effect only under `include_usage`.
-fn parse_stream_options(object: &Map<String, Value>) -> Result<(bool, bool), ProtocolError> {
-    match object.get("stream_options") {
+fn parse_stream_options(value: Option<&Value>) -> Result<(bool, bool), ProtocolError> {
+    match value {
         None | Some(Value::Null) => Ok((false, false)),
         Some(Value::Object(options)) => {
             for key in options.keys() {
@@ -981,12 +1128,15 @@ fn strings(value: Option<&Value>) -> Result<Vec<String>, ProtocolError> {
     }
 }
 
-fn required_string(value: &Value, key: &str) -> Result<String, ProtocolError> {
+fn required_str<'a>(value: &'a Value, key: &str) -> Result<&'a str, ProtocolError> {
     value
         .get(key)
         .and_then(Value::as_str)
-        .map(str::to_string)
         .ok_or_else(|| ProtocolError::bad_request(format!("{key} must be a string")))
+}
+
+fn required_string(value: &Value, key: &str) -> Result<String, ProtocolError> {
+    required_str(value, key).map(str::to_string)
 }
 
 fn optional_string(value: &Value, key: &str) -> Result<Option<String>, ProtocolError> {

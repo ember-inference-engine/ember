@@ -1,6 +1,6 @@
 //! The package's structured-output claim, validated in one place.
 //!
-//!  defines the claim (`Facts.f12`) and the geometry that backs it: the
+//! docs/67 defines the claim (`Facts.f12`) and the geometry that backs it: the
 //! `sampling_grammar_mask`/`admission_grammar_mask`/`admission_grammar_enabled`
 //! trio, a consumer node inside every sampling graph, and optionally a pinned
 //! schema digest. This module turns those facts into a deterministic verdict so

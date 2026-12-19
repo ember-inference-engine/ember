@@ -51,7 +51,7 @@ fn assert_ticket_envelope(bytes: &[u8]) {
 fn truncated_envelope_is_a_typed_refusal() {
     let complete = envelope(&[ENV_VERSION, ENV_VOCABULARY, ENV_GRAPH, ENV_FRONTEND]);
     assert_eq!(complete.len(), 30);
-    // The earlier check's exact 29-byte case (last frontend byte removed).
+    // The review's exact 29-byte case (last frontend byte removed).
     assert!(
         parse_model_contract(&complete[..29]).is_none(),
         "29-byte truncated envelope must not default the frontend"
@@ -216,7 +216,7 @@ fn an_unknown_field_does_not_hide_a_truncated_field_after_it() {
     assert_eq!(repro.len(), 26);
     assert!(
         parse_model_contract(&repro).is_none(),
-        "the 26-byte repro must be refused"
+        "the 26-byte review repro must be refused"
     );
     for (label, bad) in TRUNCATED_FIELDS
         .iter()
@@ -251,7 +251,7 @@ fn a_truncated_field_before_the_graph_is_not_a_prefix() {
     assert_eq!(repro.len(), 19);
     assert!(
         parse_model_contract(&repro).is_none(),
-        "the 19-byte repro must be refused"
+        "the 19-byte review repro must be refused"
     );
     for bad in [&[0x3a, 0x80][..], &[0x7f, 0x00], &[0x00], &[0x0f]] {
         let mut bytes = bad.to_vec();

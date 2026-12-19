@@ -25,6 +25,7 @@ fn completion_table(layer: u32) -> (MailboxTable, Arc<PrefetchSlot>, Vec<u8>) {
         AtomicUsize::new(staging[0].as_ptr() as usize),
         AtomicUsize::new(staging[1].as_ptr() as usize),
     ]);
+    let prefetch_cancel = Arc::clone(&slot.cancel);
     let table = MailboxTable {
         layer,
         geometry,
@@ -37,14 +38,20 @@ fn completion_table(layer: u32) -> (MailboxTable, Arc<PrefetchSlot>, Vec<u8>) {
         staging_flag_dev: [0; STAGING_FRAMES],
         staging,
         staging_ptrs,
-        prefetch_plane: None,
         sender: None,
         worker: None,
+        prefetch_sender: None,
+        prefetch_worker: None,
         cancel_generation: Arc::new(AtomicU64::new(0)),
+        prefetch_cancel,
         error: Arc::new(ErrorSlots::new()),
         stats: Arc::new(std::array::from_fn(|_| Stats::default())),
         ring_consumed: Arc::new(AtomicU64::new(0)),
-        prefetch: Arc::clone(&slot),
+        prefetch_pool: vec![PrefetchBuffer {
+            slot: Arc::clone(&slot),
+            backing: PrefetchBacking::External,
+        }],
+        prefetch_max_slots: 1,
     };
     (table, slot, buffer)
 }
@@ -81,8 +88,12 @@ fn prefetch_pending(
         tables: slots
             .iter()
             .enumerate()
-            .map(|(index, slot)| (index as u32 + 1, Arc::clone(slot)))
+            .map(|(index, slot)| (index as u32 + 1, 0, Arc::clone(slot)))
             .collect(),
+        window: None,
+        cp_shard: None,
+        consumed_tokens: 0,
+        settled: false,
     };
     for (index, slot) in slots.iter().enumerate() {
         slot.publish(PrearmDone {
@@ -121,6 +132,8 @@ fn next_prefetch_request_completes(
         )
         .expect("the next request completes");
     assert_eq!(enqueued, vec![1, 2], "both tables enqueue their HtoD");
+    // The caller's `finish` consumes the ticket; the test does not launch a
+    // graph, so clear the arm it leaves here.
     delivery.state.borrow_mut().tickets.clear();
     for (index, slot) in slots.iter().enumerate() {
         assert!(
@@ -242,6 +255,7 @@ fn complete_prefetch_swaps_pinned_plane_without_copy() {
         AtomicUsize::new(staging[1].as_ptr() as usize),
     ]);
     let slot = Arc::new(PrefetchSlot::new(orig_prefetch));
+    let prefetch_cancel = Arc::clone(&slot.cancel);
     let mut delivery = MailboxDelivery::empty_for_test();
     delivery.tables.push(MailboxTable {
         layer: 1,
@@ -255,14 +269,20 @@ fn complete_prefetch_swaps_pinned_plane_without_copy() {
         staging_flag_dev: [0; STAGING_FRAMES],
         staging,
         staging_ptrs: Arc::clone(&staging_ptrs),
-        prefetch_plane: Some(prefetch_plane),
         sender: None,
         worker: None,
+        prefetch_sender: None,
+        prefetch_worker: None,
         cancel_generation: Arc::new(AtomicU64::new(0)),
+        prefetch_cancel,
         error: Arc::new(ErrorSlots::new()),
         stats: Arc::new(std::array::from_fn(|_| Stats::default())),
         ring_consumed: Arc::new(AtomicU64::new(0)),
-        prefetch: Arc::clone(&slot),
+        prefetch_pool: vec![PrefetchBuffer {
+            slot: Arc::clone(&slot),
+            backing: PrefetchBacking::Pinned(prefetch_plane),
+        }],
+        prefetch_max_slots: 1,
     });
 
     let pending = prefetch_pending(std::slice::from_ref(&slot), 1, &[]);

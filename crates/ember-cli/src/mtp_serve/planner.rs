@@ -245,7 +245,6 @@ impl AcceptanceEstimateSnapshot {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn to_estimate(self) -> AcceptanceEstimate {
         AcceptanceEstimate {
             offered: self.offered,
@@ -321,10 +320,33 @@ pub fn validate_survival(row: &[f32], extent: usize) -> std::result::Result<(), 
 
 /// Samples kept per captured graph shape for the median cost.
 ///
+/// Nine samples and the 30 s [`ROUND_COST_TTL`] are the policy's measurement
+/// parameters; the reference's cost window
+/// (`helios/src/scheduler/cost.rs:58-86,162-186,247-270`) is the precedent for
+/// their values. The ring and its reads are Ember's: each committed whole
+/// round is keyed by the captured graph name, whose `(batch, width, drafts,
+/// packed)` is the shape, and only the nine-sample median is stored. The ring
+/// is **not** the served-rate window: nine rounds of low draft acceptance can
+/// price a wide rung below a one-token rung while the wide rung served more
+/// over the cell (`david/ember#615` comment 28133), so
+/// [`RoundWindow::rate`] sums every fresh round and the ring only supplies
+/// [`RoundCosts::median_at`].
 pub const ROUND_COST_SAMPLES: usize = 9;
 /// Fresh steady samples a shape needs before the one-lane chooser ranks it as
 /// measured.
 ///
+/// The gpu-609 post-merge A/B (david/ember#609 comment 27049) is the receipt:
+/// the same binary settled run 1's C1 cell on one rung and run 2's on
+/// another, −3.01 % after +19.35 %. The recorded sample counts name the
+/// mechanism — every rung the chooser did **not** take was priced by exactly
+/// **one** sample for the whole cell (`tokens8/7/6/2` and `speculative1x1`
+/// hold 1 sample each in both boots), while the rung it took owned 94–202.
+/// A one-sample median is one round: the widest rung's read 15305 µs in run 1
+/// and 17054 µs in run 2 (+11 %), and the rival rungs' score gap at this
+/// operating point is 1–3 %, so the boot's first noisy round — not the
+/// shape's steady cost — decided the cell. Ember sorts *unmeasured*
+/// candidates ahead of measured ones; the earlier code had made "one sample"
+/// mean measured, so the exploration pass ended after one round per rung.
 ///
 /// Three is the smallest median with a majority: one cold or noisy round
 /// cannot price a shape.
@@ -336,6 +358,8 @@ pub const ROUND_COST_FULL_SAMPLES: usize = 8;
 /// Fresh rounds a shape needs before it has a post-probe ranking window: the
 /// [`ROUND_COST_MIN_SAMPLES`] probes plus [`ROUND_COST_FULL_SAMPLES`] rounds.
 ///
+/// A rung below this count is a probe candidate, not a price: it may not take
+/// the cell and it may not take the lead (see [`RoundCosts`]).
 pub const ROUND_COST_RANK_SAMPLES: usize = ROUND_COST_MIN_SAMPLES + ROUND_COST_FULL_SAMPLES;
 
 /// Observed spec rounds between cohort exploration probes.
@@ -500,6 +524,10 @@ pub(crate) struct ShapeCost {
     /// reads a word per shape instead of copying and sorting a nine-sample
     /// ring for every measured entry.
     median_micros: u32,
+    /// Every fresh round's wall time since the entry's last TTL reset. This is
+    /// the served-rate window: a nine-round ring can be a low-acceptance
+    /// stretch of a variable-emission rung, not its rate (`david/ember#615`
+    /// comment 28133).
     total_micros: u64,
     /// Every fresh round's served tokens, aligned with `total_micros`.
     total_tokens: u64,
@@ -533,6 +561,12 @@ pub struct RoundWindow {
 }
 
 impl RoundWindow {
+    /// Emitted tokens per second over the whole fresh window: what the rung
+    /// actually served. This is the arm policy's rule (`RateWindow::rate`,
+    /// #604) applied to the width choice. It is not the nine-round median
+    /// window: a low-acceptance stretch must not price a wider rung below a
+    /// one-token rung that served less over the cell (`david/ember#615`
+    /// comment 28133).
     #[must_use]
     pub fn rate(&self) -> f64 {
         if self.micros == 0 {
@@ -547,13 +581,189 @@ impl RoundWindow {
 /// The median ring prices a shape's cost. The whole fresh window records
 /// its served rate for measured selection when no controller rung fits.
 ///
+/// The dense arm prices the speculative arm with [`Self::arm_spec_rate_at`]: the
+/// steady one-lane rounds this boot served **after** the chosen width's cost
+/// calibration, summed to a served rate. The calibration sweep's three rounds
+/// per width are information for the width choice, not evidence about the arm:
+/// a sweep that spent its rounds at widths 2-8 on sampled prose reported a
+/// served rate far below the rung the request then held, and a boot that let
+/// that sample price the arm served the whole next request dense (boot B of
+/// `SPLIT WAVE 0 GPU`, `david/ember#603` comment 32084).
+const EMPTY_INDEX_SLOT: u32 = u32::MAX;
+
+/// Fast non-cryptographic 64-bit hash over graph names for the internal
+/// `ShapeTable` open-addressed lookup index.
+#[inline]
+fn fast_shape_hash(name: &str) -> u64 {
+    let bytes = name.as_bytes();
+    let len = bytes.len();
+    let mut h = (len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let word = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        h = (h ^ word).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        i += 8;
+    }
+    if i < len {
+        let mut tail = 0u64;
+        let mut shift = 0u32;
+        while i < len {
+            tail |= u64::from(bytes[i]) << shift;
+            shift += 8;
+            i += 1;
+        }
+        h = (h ^ tail).wrapping_mul(0x94D0_49BB_1331_11EB);
+    }
+    h ^ (h >> 31)
+}
+
+/// Tail-first string equality: speculative graph names share a long identical
+/// prefix (`packed-speculative…`) and diverge in their trailing `tokens{P}`
+/// digits, so comparing length and the last 8 bytes rejects mismatches in one
+/// comparison before scanning the full string.
+#[inline(always)]
+fn str_eq_tail_first(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let len = ab.len();
+    if len >= 8 && ab[len - 8..] != bb[len - 8..] {
+        return false;
+    }
+    ab == bb
+}
+
+/// Catalogue-aligned entry order for [`ShapeTable::entries`]: groups DSV4.1
+/// graphs by `(batch, width, packed)` so sequential per-batch sweeps hit the
+/// cursor without bouncing on digit-width boundaries (`tokens91` -> `tokens108`).
+/// Only evaluated on insert or snapshot rebuild; lookups never parse names.
+fn cmp_shape_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let key = |name: &str| {
+        SpecGraph::from_name(name).map_or((usize::MAX, usize::MAX, usize::MAX), |g| {
+            (g.batch, g.width, g.packed)
+        })
+    };
+    key(a).cmp(&key(b)).then_with(|| a.cmp(b))
+}
+
+/// Sorted shape cost table paired with a compact open-addressed hash index for
+/// O(1) cursor-miss resolution without binary searching or parsing names.
+#[derive(Clone, Debug, Default)]
+struct ShapeTable {
+    entries: Vec<(Arc<str>, ShapeCost)>,
+    index: Vec<(u64, u32)>,
+}
+
+impl ShapeTable {
+    fn from_entries(mut entries: Vec<(Arc<str>, ShapeCost)>) -> Self {
+        entries.sort_unstable_by(|(a, _), (b, _)| cmp_shape_order(a.as_ref(), b.as_ref()));
+        let mut table = Self {
+            entries,
+            index: Vec::new(),
+        };
+        table.rebuild_index();
+        table
+    }
+
+    fn rebuild_index(&mut self) {
+        if self.entries.is_empty() {
+            self.index.clear();
+            return;
+        }
+        let cap = (self.entries.len().saturating_mul(2))
+            .next_power_of_two()
+            .max(8);
+        let mask = cap - 1;
+        self.index.clear();
+        self.index.resize(cap, (0, EMPTY_INDEX_SLOT));
+        for (idx, (name, _)) in self.entries.iter().enumerate() {
+            let hash = fast_shape_hash(name.as_ref());
+            let mut slot = (hash as usize) & mask;
+            while self.index[slot].1 != EMPTY_INDEX_SLOT {
+                slot = (slot + 1) & mask;
+            }
+            self.index[slot] = (hash, idx as u32);
+        }
+    }
+
+    #[inline]
+    fn get_index(&self, graph: &str) -> Option<usize> {
+        let cap = self.index.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let hash = fast_shape_hash(graph);
+        let mut slot = (hash as usize) & mask;
+        loop {
+            let (slot_hash, idx) = self.index[slot];
+            if idx == EMPTY_INDEX_SLOT {
+                return None;
+            }
+            if slot_hash == hash {
+                let idx = idx as usize;
+                if str_eq_tail_first(self.entries[idx].0.as_ref(), graph) {
+                    return Some(idx);
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn get(&self, graph: &str) -> Option<&ShapeCost> {
+        let idx = self.get_index(graph)?;
+        Some(&self.entries[idx].1)
+    }
+
+    fn upsert(&mut self, name: Arc<str>, entry: ShapeCost) {
+        if let Some(idx) = self.get_index(name.as_ref()) {
+            self.entries[idx].1 = entry;
+            return;
+        }
+        let pos = match self
+            .entries
+            .binary_search_by(|(k, _)| cmp_shape_order(k.as_ref(), name.as_ref()))
+        {
+            Ok(idx) => {
+                self.entries[idx].1 = entry;
+                return;
+            }
+            Err(idx) => idx,
+        };
+        self.entries.insert(pos, (name, entry));
+        self.rebuild_index();
+    }
+}
+
+/// Pre-resolved freshness clock for a whole-catalogue [`RoundCosts`] sweep.
+///
+/// Computes the test pricing-time clamp and `now - ttl` cutoff once per sweep
+/// so each shape checks `observed >= cutoff` in one comparison.
+#[derive(Clone, Copy)]
+pub(crate) struct FreshClock {
+    now: std::time::Instant,
+    cutoff: Option<std::time::Instant>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RoundCosts {
     // Reports, the step plan and installed rank tables share the cold sorted
-    // shape list via `Arc`. The currently active shape sits in the inline
-    // `hot` overlay so steady-state commits mutate in place with zero
-    // `Arc::make_mut` clones and zero heap allocations.
-    shapes: Arc<Vec<(Arc<str>, ShapeCost)>>,
+    // shape table and hash index via `Arc`. The currently active shape sits in
+    // the inline `hot` overlay so steady-state commits mutate in place with
+    // zero `Arc::make_mut` clones and zero heap allocations.
+    shapes: Arc<ShapeTable>,
     hot: Option<(Arc<str>, ShapeCost)>,
     ttl: std::time::Duration,
     #[cfg(test)]
@@ -616,7 +826,7 @@ impl PartialEq for RoundCosts {
                 return false;
             }
         }
-        for (name, entry) in self.shapes.iter() {
+        for (name, entry) in &self.shapes.entries {
             if self
                 .hot
                 .as_ref()
@@ -657,30 +867,75 @@ pub(crate) struct RoundCostsSnapshot {
 }
 
 impl RoundCosts {
+    /// Pre-resolve the freshness clock once before sweeping a catalogue.
+    #[inline]
+    pub(crate) fn fresh_clock(&self, now: std::time::Instant) -> FreshClock {
+        #[cfg(test)]
+        let now = self.pricing_time(now);
+        FreshClock {
+            now,
+            cutoff: now.checked_sub(self.ttl),
+        }
+    }
+
+    #[inline(always)]
+    fn is_fresh(&self, clock: FreshClock, observed: std::time::Instant) -> bool {
+        match clock.cutoff {
+            Some(cutoff) => observed >= cutoff,
+            None => clock.now.saturating_duration_since(observed) <= self.ttl,
+        }
+    }
+
     #[inline]
     fn shape(&self, graph: &str) -> Option<&ShapeCost> {
         if let Some((hot_name, entry)) = &self.hot {
-            if hot_name.as_ref() == graph {
+            if str_eq_tail_first(hot_name.as_ref(), graph) {
                 return Some(entry);
             }
         }
-        self.shapes
-            .binary_search_by(|(name, _)| name.as_ref().cmp(graph))
-            .ok()
-            .map(|idx| &self.shapes[idx].1)
+        self.shapes.get(graph)
+    }
+
+    #[inline(always)]
+    fn shape_cursor(&self, graph: &str, cursor: &mut usize) -> Option<&ShapeCost> {
+        if let Some((hot_name, entry)) = &self.hot {
+            if str_eq_tail_first(hot_name.as_ref(), graph) {
+                return Some(entry);
+            }
+        }
+        let entries = self.shapes.entries.as_slice();
+        let cur = *cursor;
+        if let Some((name, entry)) = entries.get(cur) {
+            if str_eq_tail_first(name.as_ref(), graph) {
+                *cursor = cur + 1;
+                return Some(entry);
+            }
+        }
+        self.shape_cursor_miss(graph, cursor)
+    }
+
+    #[inline(never)]
+    fn shape_cursor_miss(&self, graph: &str, cursor: &mut usize) -> Option<&ShapeCost> {
+        let entries = self.shapes.entries.as_slice();
+        let next = cursor.saturating_add(1);
+        if let Some((name, entry)) = entries.get(next) {
+            if str_eq_tail_first(name.as_ref(), graph) {
+                *cursor = next + 1;
+                return Some(entry);
+            }
+        }
+        if let Some(idx) = self.shapes.get_index(graph) {
+            *cursor = idx + 1;
+            Some(&entries[idx].1)
+        } else {
+            None
+        }
     }
 
     fn shape_count(&self) -> usize {
-        let base = self.shapes.len();
+        let base = self.shapes.entries.len();
         match &self.hot {
-            Some((name, _))
-                if self
-                    .shapes
-                    .binary_search_by(|(k, _)| k.as_ref().cmp(name.as_ref()))
-                    .is_err() =>
-            {
-                base + 1
-            }
+            Some((name, _)) if self.shapes.get_index(name.as_ref()).is_none() => base + 1,
             _ => base,
         }
     }
@@ -720,6 +975,139 @@ impl RoundCosts {
         self.frozen_at.map_or(now, |at| at.min(now))
     }
 
+    /// Serialize the exact [`RoundCostsSnapshot`] JSON at `now` directly into
+    /// `out`, preserving `BTreeMap<String, ShapeCostSnapshot>` lexicographical
+    /// key order with zero `BTreeMap` or `String` allocations.
+    pub(crate) fn write_snapshot_json_at<W: std::io::Write + ?Sized>(
+        &self,
+        now: std::time::Instant,
+        out: &mut W,
+    ) -> std::io::Result<()> {
+        use crate::planner_ledger::json_wire::{
+            write_bool, write_json_str, write_opt_json_str, write_opt_u64, write_opt_u8,
+            write_opt_usize, write_u32, write_u64, write_u8,
+        };
+        #[cfg(test)]
+        let now = self.pricing_time(now);
+        let ttl = self.ttl;
+        let age = |observed: Option<std::time::Instant>| {
+            observed
+                .and_then(|observed| now.checked_duration_since(observed))
+                .map(|age| u64::try_from(age.as_nanos()).unwrap_or(u64::MAX))
+        };
+        let fresh = |observed: Option<std::time::Instant>| {
+            observed.is_none_or(|observed| now.saturating_duration_since(observed) <= ttl)
+        };
+        let write_shape = |out: &mut W, name: &str, entry: &ShapeCost| -> std::io::Result<()> {
+            write_json_str(out, name)?;
+            out.write_all(b":{\"micros\":[")?;
+            for (idx, &v) in entry.micros.iter().enumerate() {
+                if idx > 0 {
+                    out.write_all(b",")?;
+                }
+                write_u32(out, v)?;
+            }
+            out.write_all(b"],\"tokens\":[")?;
+            for (idx, &v) in entry.tokens.iter().enumerate() {
+                if idx > 0 {
+                    out.write_all(b",")?;
+                }
+                write_u32(out, v)?;
+            }
+            out.write_all(b"],\"len\":")?;
+            write_u8(out, entry.len)?;
+            out.write_all(b",\"next\":")?;
+            write_u8(out, entry.next)?;
+            out.write_all(b",\"total_micros\":")?;
+            write_u64(out, entry.total_micros)?;
+            out.write_all(b",\"total_tokens\":")?;
+            write_u64(out, entry.total_tokens)?;
+            out.write_all(b",\"count\":")?;
+            write_u32(out, entry.count)?;
+            out.write_all(b",\"post_micros\":")?;
+            write_u64(out, entry.post_micros)?;
+            out.write_all(b",\"post_tokens\":")?;
+            write_u64(out, entry.post_tokens)?;
+            out.write_all(b",\"post_count\":")?;
+            write_u32(out, entry.post_count)?;
+            out.write_all(b",\"fresh\":")?;
+            write_bool(out, fresh(entry.observed_at))?;
+            out.write_all(b",\"age_ns\":")?;
+            write_opt_u64(out, age(entry.observed_at))?;
+            out.write_all(b"}")
+        };
+
+        // Collect borrowed `(name, entry)` pairs with `hot` shadowing any base
+        // entry of the same name, then sort lexicographically to match
+        // `BTreeMap<String, ShapeCostSnapshot>`.
+        let base = self.shapes.entries.as_slice();
+        let hot = self.hot.as_ref();
+        let max_entries = base.len() + usize::from(hot.is_some());
+        const INLINE_SORT: usize = 256;
+        let dummy = ShapeCost::default();
+        let mut stack = [("", &dummy); INLINE_SORT];
+        let mut heap: Vec<(&str, &ShapeCost)> = Vec::new();
+        let pairs: &mut [(&str, &ShapeCost)] = if max_entries <= INLINE_SORT {
+            let mut len = 0usize;
+            for (name, entry) in base {
+                if hot.is_some_and(|(h, _)| h.as_ref() == name.as_ref()) {
+                    continue;
+                }
+                stack[len] = (name.as_ref(), entry);
+                len += 1;
+            }
+            if let Some((name, entry)) = hot {
+                stack[len] = (name.as_ref(), entry);
+                len += 1;
+            }
+            &mut stack[..len]
+        } else {
+            heap.reserve(max_entries);
+            for (name, entry) in base {
+                if hot.is_some_and(|(h, _)| h.as_ref() == name.as_ref()) {
+                    continue;
+                }
+                heap.push((name.as_ref(), entry));
+            }
+            if let Some((name, entry)) = hot {
+                heap.push((name.as_ref(), entry));
+            }
+            &mut heap
+        };
+        pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+        out.write_all(b"{\"shapes\":{")?;
+        for (idx, &(name, entry)) in pairs.iter().enumerate() {
+            if idx > 0 {
+                out.write_all(b",")?;
+            }
+            write_shape(out, name, entry)?;
+        }
+        out.write_all(b"},\"ttl_us\":")?;
+        write_u64(out, u64::try_from(self.ttl.as_micros()).unwrap_or(u64::MAX))?;
+        out.write_all(b",\"rounds\":")?;
+        write_u64(out, self.rounds)?;
+        out.write_all(b",\"leader\":")?;
+        write_opt_json_str(out, self.leader.as_deref())?;
+        out.write_all(b",\"width\":")?;
+        self.width.write_snapshot_json(out)?;
+        out.write_all(b",\"width_controller\":true,\"calibrated_one_lane\":")?;
+        write_opt_u8(out, self.calibrated_one_lane)?;
+        out.write_all(b",\"arm_incumbent\":")?;
+        write_opt_usize(out, self.arm_incumbent)?;
+        out.write_all(b",\"arm_rounds\":")?;
+        write_u64(out, self.arm_rounds)?;
+        out.write_all(b",\"arm_tokens\":")?;
+        write_u64(out, self.arm_tokens)?;
+        out.write_all(b",\"arm_micros\":")?;
+        write_u64(out, self.arm_micros)?;
+        out.write_all(b",\"arm_fresh\":")?;
+        write_bool(out, fresh(self.arm_observed_at))?;
+        out.write_all(b",\"arm_age_ns\":")?;
+        write_opt_u64(out, age(self.arm_observed_at))?;
+        out.write_all(b"}")
+    }
+
     /// Snapshot every table input a planner decision reads.
     pub(crate) fn snapshot_at(&self, now: std::time::Instant) -> RoundCostsSnapshot {
         #[cfg(test)]
@@ -749,6 +1137,7 @@ impl RoundCosts {
         };
         let mut shapes: std::collections::BTreeMap<String, ShapeCostSnapshot> = self
             .shapes
+            .entries
             .iter()
             .map(|(name, entry)| (name.to_string(), to_snapshot(entry)))
             .collect();
@@ -775,7 +1164,6 @@ impl RoundCosts {
     /// Restore a decision's table against a frozen replay clock. Fresh entries
     /// are stamped at `now`; stale ones at a point strictly older than the
     /// restored TTL, so no read can admit them.
-    #[cfg(test)]
     pub(crate) fn from_snapshot_at(snapshot: &RoundCostsSnapshot, now: std::time::Instant) -> Self {
         let ttl = std::time::Duration::from_micros(snapshot.ttl_us);
         let stamp = |fresh: bool, age_ns: Option<u64>| {
@@ -792,8 +1180,7 @@ impl RoundCosts {
                     .or(Some(now))
             }
         };
-        // `snapshot.shapes` is a `BTreeMap`, so collecting preserves sorted key order.
-        let shapes: Vec<(Arc<str>, ShapeCost)> = snapshot
+        let entries: Vec<(Arc<str>, ShapeCost)> = snapshot
             .shapes
             .iter()
             .map(|(name, entry)| {
@@ -817,7 +1204,7 @@ impl RoundCosts {
             })
             .collect();
         Self {
-            shapes: Arc::new(shapes),
+            shapes: Arc::new(ShapeTable::from_entries(entries)),
             hot: None,
             ttl,
             #[cfg(test)]
@@ -940,21 +1327,14 @@ impl RoundCosts {
             .is_some_and(|(name, _)| name.as_ref() == graph);
         if !hot_matches {
             if let Some((old_name, old_entry)) = self.hot.take() {
-                let shapes = Arc::make_mut(&mut self.shapes);
-                match shapes.binary_search_by(|(name, _)| name.as_ref().cmp(old_name.as_ref())) {
-                    Ok(idx) => shapes[idx].1 = old_entry,
-                    Err(idx) => shapes.insert(idx, (old_name, old_entry)),
-                }
+                Arc::make_mut(&mut self.shapes).upsert(old_name, old_entry);
             }
-            let (key, existing) = match self
-                .shapes
-                .binary_search_by(|(name, _)| name.as_ref().cmp(graph))
-            {
-                Ok(idx) => {
-                    let (ref k, ref v) = self.shapes[idx];
+            let (key, existing) = match self.shapes.get_index(graph) {
+                Some(idx) => {
+                    let (ref k, ref v) = self.shapes.entries[idx];
                     (Arc::clone(k), *v)
                 }
-                Err(_) => (Arc::<str>::from(graph), ShapeCost::default()),
+                None => (Arc::<str>::from(graph), ShapeCost::default()),
             };
             self.hot = Some((key, existing));
         }
@@ -990,6 +1370,13 @@ impl RoundCosts {
     /// Record one committed speculative round: its whole-round cost and, on
     /// the one-lane steady path, its acceptance.
     ///
+    /// This is the only feed a speculative commit needs. Every serving path
+    /// that commits a round — the per-request loop and the serial group round —
+    /// calls it, so a new path cannot price the cost table while leaving the
+    /// width controller cold. That split is
+    /// exactly the #675 GPU failure (ember#603 c31281): the serial group round
+    /// served a one-lane C1 cell and called `observe` only, so `rounds()` stayed
+    /// 0 and every choice stayed in `CostCalibration`.
     ///
     /// `offered` is the drafts the round actually offered and `accepted` the
     /// prefix it accepted; `lanes` is the wave's lane count. A multi-lane
@@ -1110,6 +1497,83 @@ impl RoundCosts {
         Some((samples, median))
     }
 
+    /// Cursor-accelerated variant of [`Self::fresh_window_and_median_at`] using
+    /// a pre-resolved [`FreshClock`]. Returns the exact same result as
+    /// [`Self::fresh_window_and_median_at`].
+    #[inline(always)]
+    pub(crate) fn fresh_window_and_median_cursor_clock(
+        &self,
+        clock: FreshClock,
+        graph: &str,
+        cursor: &mut usize,
+    ) -> Option<(usize, Option<u64>)> {
+        let entry = self.shape_cursor(graph, cursor)?;
+        let observed = entry.observed_at?;
+        if !self.is_fresh(clock, observed) || entry.count == 0 {
+            return None;
+        }
+        let samples = usize::try_from(entry.count).unwrap_or(usize::MAX);
+        let median = (entry.len != 0).then(|| u64::from(entry.median_micros));
+        Some((samples, median))
+    }
+
+    /// Cursor-accelerated variant of [`Self::fresh_window_and_median_at`] for
+    /// catalogue sweeps. Returns the exact same result as
+    /// [`Self::fresh_window_and_median_at`].
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn fresh_window_and_median_cursor(
+        &self,
+        now: std::time::Instant,
+        graph: &str,
+        cursor: &mut usize,
+    ) -> Option<(usize, Option<u64>)> {
+        self.fresh_window_and_median_cursor_clock(self.fresh_clock(now), graph, cursor)
+    }
+
+    /// Single-lookup variant returning both the full fresh [`RoundWindow`] and
+    /// the ring median (`None` when the ring is empty), eliminating duplicate
+    /// graph-name hashes on the one-lane selector hot path.
+    #[inline]
+    pub(crate) fn fresh_window_with_median_at(
+        &self,
+        now: std::time::Instant,
+        graph: &str,
+    ) -> Option<(RoundWindow, Option<u64>)> {
+        #[cfg(test)]
+        let now = self.pricing_time(now);
+        let entry = self.shape(graph)?;
+        let observed = entry.observed_at?;
+        if now.saturating_duration_since(observed) > self.ttl || entry.count == 0 {
+            return None;
+        }
+        let window = RoundWindow {
+            samples: usize::try_from(entry.count).unwrap_or(usize::MAX),
+            micros: entry.total_micros,
+            tokens: entry.total_tokens,
+        };
+        let median = (entry.len != 0).then(|| u64::from(entry.median_micros));
+        Some((window, median))
+    }
+
+    /// Cheap clock-free guard for [`DenseFallbackPolicy::with_width_model`]:
+    /// returns `false` whenever [`Self::arm_spec_rate_at`] is guaranteed to
+    /// return `None` regardless of the current clock.
+    #[inline]
+    pub(crate) fn has_arm_spec_candidate(&self) -> bool {
+        self.arm_observed_at.is_some()
+            && self.arm_incumbent == self.width.incumbent()
+            && self.arm_rounds >= ARM_SPEC_MIN_ROUNDS as u64
+            && self.arm_micros > 0
+    }
+
+    /// The whole fresh measured window for `graph`, `None` when the shape is
+    /// absent or every sample is stale. This is what the one-lane argmax
+    /// fallback ranks at [`ROUND_COST_MIN_SAMPLES`] rounds: every round since
+    /// the window's TTL reset, not the nine-round median ring, whose
+    /// low-acceptance stretch can price a wide rung below a one-token rung
+    /// (`david/ember#615` comment 28133). The dense arm prices its own
+    /// post-calibration window ([`Self::arm_spec_rate_at`]).
     #[must_use]
     pub fn fresh_window_at(&self, now: std::time::Instant, graph: &str) -> Option<RoundWindow> {
         #[cfg(test)]
@@ -1188,10 +1652,17 @@ impl RoundCosts {
 }
 
 /// Most request rows one cohort observation can name.
-pub const MAX_COHORT_LANES: usize = 64;
+pub const MAX_COHORT_LANES: usize = 512;
 
 /// Whether a round's wall time is a steady-state rate sample.
 ///
+/// A round that builds or instantiates its graph pays a one-time capture. The
+/// measured cost is 12-24x a steady round — 185-201 ms against the 15.7 ms
+/// `tokens8` round (issue #564, comment 24442) — and it happens once per boot
+/// per graph. Recording it as a rate made a four-round cold probe price
+/// speculation at ~5 tok/s and sent the next seven one-lane requests dense
+/// (#564, comment 24872), and the same capture sample priced its shape at 24x
+/// its steady round in the width chooser. Both consumers ignore it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoundKind {
     /// The launch hit an executable that was already built.
@@ -1283,6 +1754,17 @@ impl RateWindow {
 
     /// The window's emitted tokens per second: `sum(tokens) / sum(micros)`.
     ///
+    /// This is the rate the arm decision compares, and it is the throughput the
+    /// arm actually served across the window. It is deliberately **not** the
+    /// median of each round's own `tokens / micros`. A speculative round's
+    /// emitted count is variable — the 7-draft C1 round emitted 1 token on 27 %
+    /// of rounds and 2 on another 27 % (issue #564, comment 24442) — so the
+    /// median of per-round rates prices the arm at its *median round*
+    /// (2 tokens / 15.769 ms = 126.8 tok/s), not at its 173.5 tok/s, and a
+    /// speculative arm that is 17 % faster than the dense step loses by
+    /// construction while a dense step (always one token) is priced exactly.
+    /// The nine-sample window bounds how far one transient round can move the
+    /// rate; a round that built its graph never enters ([`RoundKind`]).
     #[must_use]
     pub fn rate(&self) -> Option<f32> {
         let mut tokens = 0usize;
@@ -1327,5 +1809,177 @@ impl RateWindow {
         }
         let latest = (usize::from(self.next) + RATE_WINDOW - 1) % RATE_WINDOW;
         Some(self.samples[latest])
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+
+    #[test]
+    fn fresh_window_and_median_cursor_matches_binary_search_in_all_orders() {
+        let names: Vec<&str> = include_str!("../../../../fixtures/mtp-catalogue-72a332e7.txt")
+            .lines()
+            .filter(|name| {
+                name.starts_with("packed-speculative") || name.starts_with("speculative")
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let mut costs = RoundCosts::new();
+        for (i, &name) in names.iter().enumerate() {
+            if i % 5 == 0 {
+                continue; // Leave holes to test missing-key cursor progression.
+            }
+            let us = 4_000 + (i as u64) * 53;
+            for _ in 0..ROUND_COST_MIN_SAMPLES {
+                costs.observe_at(start, name, us, 4, RoundKind::Steady);
+            }
+        }
+        // Leave one entry in the hot overlay shadowing a previously flushed key.
+        costs.observe_at(start, names[3], 9_999, 7, RoundKind::Steady);
+
+        // Catalogue order (batch-sorted, lexicographic within each batch).
+        let mut sorted = names.clone();
+        sorted.sort_by_key(|&n| {
+            let g = ember_core::mtp::SpecGraph::from_name(n).unwrap();
+            (g.batch, g.width)
+        });
+        let reversed: Vec<&str> = sorted.iter().copied().rev().collect();
+        let stale_now = start + ROUND_COST_TTL + std::time::Duration::from_secs(1);
+
+        for now in [start, stale_now] {
+            for order in [sorted.as_slice(), reversed.as_slice(), names.as_slice()] {
+                let mut cursor = 0usize;
+                for &name in order {
+                    let got = costs.fresh_window_and_median_cursor(now, name, &mut cursor);
+                    let exp = costs.fresh_window_and_median_at(now, name);
+                    assert_eq!(got, exp, "mismatch for {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_clock_matches_direct_lookup_across_ttl_edges_and_hot_updates() {
+        let base = std::time::Instant::now();
+        let ttl = std::time::Duration::from_secs(10);
+        let mut costs = RoundCosts::new().with_ttl(ttl);
+        let keys = [
+            "packed-speculative32x8-drafts7-tokens128",
+            "packed-speculative32x8-drafts7-tokens33",
+            "packed-speculative16x8-drafts7-tokens100",
+            "packed-speculative16x8-drafts7-tokens17",
+            "speculative4x1",
+            "custom-non-spec-graph",
+        ];
+        for (i, &k) in keys.iter().enumerate() {
+            let obs = base + std::time::Duration::from_secs(i as u64);
+            for _ in 0..ROUND_COST_MIN_SAMPLES {
+                costs.observe_at(obs, k, 5_000 + i as u64 * 100, 4, RoundKind::Steady);
+            }
+        }
+        // Snapshot round-trip and equality check across ShapeTable rebuild.
+        let restored = RoundCosts::from_snapshot_at(
+            &costs.snapshot_at(base + std::time::Duration::from_secs(6)),
+            base + std::time::Duration::from_secs(6),
+        );
+        for &k in &keys {
+            assert_eq!(
+                restored.fresh_window_and_median_at(base + std::time::Duration::from_secs(6), k),
+                costs.fresh_window_and_median_at(base + std::time::Duration::from_secs(6), k),
+                "snapshot mismatch for {k}"
+            );
+        }
+        // Check exact TTL edge (observed == cutoff), 1ns past TTL, and future observation.
+        for offset_ns in [
+            0u64,
+            5_000_000_000,
+            10_000_000_000,
+            10_000_000_001,
+            12_000_000_000,
+            15_000_000_001,
+        ] {
+            let now = base + std::time::Duration::from_nanos(offset_ns);
+            let clock = costs.fresh_clock(now);
+            let mut cursor = 0usize;
+            for &k in keys.iter().chain(&["missing-graph"]) {
+                assert_eq!(
+                    costs.fresh_window_and_median_cursor_clock(clock, k, &mut cursor),
+                    costs.fresh_window_and_median_at(now, k),
+                    "edge mismatch for {k} at +{offset_ns}ns"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn write_snapshot_json_and_single_lookup_match_reference_byte_for_byte() {
+        let base = std::time::Instant::now();
+        let ttl = std::time::Duration::from_secs(10);
+        let mut costs = RoundCosts::new().with_ttl(ttl);
+        let mut empty_got = Vec::new();
+        costs.write_snapshot_json_at(base, &mut empty_got).unwrap();
+        assert_eq!(
+            empty_got,
+            serde_json::to_vec(&costs.snapshot_at(base)).unwrap()
+        );
+        assert!(!costs.has_arm_spec_candidate());
+
+        let keys = [
+            "packed-speculative32x8-drafts7-tokens128",
+            "packed-speculative1x8-drafts7-tokens8",
+            "packed-speculative4x8-drafts7-tokens16",
+            "speculative4x1",
+        ];
+        for (i, &k) in keys.iter().enumerate() {
+            let obs = base + std::time::Duration::from_secs(i as u64);
+            for s in 0..4 {
+                costs.observe_at(
+                    obs,
+                    k,
+                    4_000 + i as u64 * 100 + s * 10,
+                    4,
+                    RoundKind::Steady,
+                );
+            }
+            costs.observe_acceptance(k, 4_200, 7, 4);
+        }
+        // Hot shadows an existing key in `shapes` and also test a brand-new hot key.
+        costs.observe_at(
+            base + std::time::Duration::from_secs(5),
+            keys[1],
+            3_900,
+            6,
+            RoundKind::Steady,
+        );
+        let now = base + std::time::Duration::from_secs(11);
+        let mut got = Vec::new();
+        costs.write_snapshot_json_at(now, &mut got).unwrap();
+        assert_eq!(got, serde_json::to_vec(&costs.snapshot_at(now)).unwrap());
+
+        costs.observe_at(
+            now,
+            "brand-new\"escaped\\graph",
+            5_123,
+            3,
+            RoundKind::Steady,
+        );
+        let mut got2 = Vec::new();
+        costs.write_snapshot_json_at(now, &mut got2).unwrap();
+        assert_eq!(got2, serde_json::to_vec(&costs.snapshot_at(now)).unwrap());
+
+        for &k in keys
+            .iter()
+            .chain(&["brand-new\"escaped\\graph", "missing-graph"])
+        {
+            let expected = costs
+                .fresh_window_at(now, k)
+                .map(|w| (w, costs.median_at(now, k)));
+            assert_eq!(
+                costs.fresh_window_with_median_at(now, k),
+                expected,
+                "single-lookup mismatch for {k}"
+            );
+        }
     }
 }

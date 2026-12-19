@@ -11,6 +11,24 @@
 //!   `execution/manifest.rs` at NVIDIA/hyperflare-inference `18b16e17`,
 //!   Apache License 2.0 (Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
 //!   and Flare contributors); read 2026-11-27.
+//! * payload-2 contract facts (served families, execution shape) —
+//!   `docs/01-format.md` and `docs/133` in this repository.
+//!
+//! Kernel-exact (c) arithmetic, proved against the package on recorded tensors:
+//! * head partitions, flags and execution shape —
+//!   `manifest_wire_golden.json`-pinned `gb202_context_matches_the_pinned_package`,
+//!   `abi5_contract3_without_tuning_preflights`, and the `abi5-*`/`tp2-mutants`
+//!   corpus (`fixtures/independence-corpus.sha256`).
+//! * completion row widths (16 header words, a 24-word ABI-4 record, an 8-word
+//!   legacy row): the geometry follows from these widths, the signed
+//!   `completion_token_capacity` and `concurrency.next_power_of_two()`, so
+//!   `super::validate::validate_completion_geometry` derives it instead of
+//!   matching a kernel. a60e3d87 declares capacity 8 and concurrency 32, which
+//!   gives `[2, 32, 24]` and `[2, 32, 7]`;
+//!   `the_official_package_completion_geometry_is_derived_from_its_declaration`
+//!   pins that, and `a_completion_table_wider_than_eight_tokens_is_accepted`
+//!   plus `abi6_shallow_capacity_sizes_the_optional_completion_frames` prove the
+//!   general rule.
 
 use super::*;
 
@@ -80,18 +98,32 @@ impl Payload2 {
         Ok(())
     }
 
-    pub(super) fn validate_publisher(&self) -> Result<()> {
-        let envelope = Msg::new(&self.raw);
-        let package =
-            Msg::new(envelope.bytes(4)?.ok_or_else(|| {
-                Error::Manifest("payload envelope carries no package body".into())
-            })?);
+    pub(super) fn validate_publisher_body(&self, package_body: &[u8]) -> Result<()> {
+        let package = Msg::new(package_body);
         let publisher = package
             .msg(5)?
             .ok_or_else(|| Error::Manifest("package has no publisher metadata".into()))?;
-        let namespace = publisher.str_or(1, "")?;
-        let source = publisher.str_or(2, "")?;
-        let development = publisher.u64_or(3, 0)? != 0;
+        let mut f_ns: Option<crate::pb::Field<'_>> = None;
+        let mut f_src: Option<crate::pb::Field<'_>> = None;
+        let mut f_dev: Option<crate::pb::Field<'_>> = None;
+        for field in crate::pb::iter_fields(publisher.0) {
+            let field = field?;
+            match field.num {
+                1 if f_ns.is_none() => f_ns = Some(field),
+                2 if f_src.is_none() => f_src = Some(field),
+                3 if f_dev.is_none() => f_dev = Some(field),
+                _ => {}
+            }
+        }
+        let namespace = f_ns
+            .and_then(|f| f.as_bytes())
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        let source = f_src
+            .and_then(|f| f.as_bytes())
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        let development = f_dev.and_then(|f| f.as_u64()).unwrap_or(0) != 0;
         if namespace.is_empty()
             || namespace.len() > 96
             || !namespace.as_bytes()[0].is_ascii_alphanumeric()
@@ -251,7 +283,7 @@ pub(super) fn prepared_view_bytes(
     elements.checked_mul(element_bytes).ok_or_else(overflow)
 }
 
-pub(super) fn validate_prepared_catalog(rank: &Rank, extents: &BTreeMap<&str, u64>) -> Result<()> {
+pub(super) fn validate_prepared_catalog(rank: &Rank, alloc_extents: &[u64]) -> Result<()> {
     let Some(catalog) = rank.prepared_weights.as_ref() else {
         return Ok(());
     };
@@ -261,7 +293,7 @@ pub(super) fn validate_prepared_catalog(rank: &Rank, extents: &BTreeMap<&str, u6
             rank.rank, catalog.version
         )));
     }
-    let mut names = BTreeSet::new();
+    let mut names: FastSet<&str> = fast_set_with_capacity(catalog.views.len());
     for (index, view) in catalog.views.iter().enumerate() {
         if view.name.is_empty() || !names.insert(view.name.as_str()) {
             return Err(Error::Manifest(format!(
@@ -305,7 +337,7 @@ pub(super) fn validate_prepared_catalog(rank: &Rank, extents: &BTreeMap<&str, u6
                 rank.allocations.len()
             ))
         })?;
-        let extent = *extents.get(allocation.name.as_str()).ok_or_else(|| {
+        let extent = *alloc_extents.get(view.allocation).ok_or_else(|| {
             Error::Manifest(format!(
                 "rank {} prepared weight {:?} names allocation {:?} with no extent",
                 rank.rank, view.name, allocation.name
@@ -393,7 +425,7 @@ pub(super) fn validate_prepared_catalog(rank: &Rank, extents: &BTreeMap<&str, u6
             let _ = &source.tensor;
         }
     }
-    let mut unavailable = BTreeSet::new();
+    let mut unavailable: FastSet<&str> = fast_set_with_capacity(catalog.unavailable.len());
     for name in &catalog.unavailable {
         if name.is_empty() || !unavailable.insert(name.as_str()) {
             return Err(Error::Manifest(format!(
@@ -420,23 +452,79 @@ pub(super) const SERVED_GRAPH_KINDS: [&str; 11] = [
     "vision",
 ];
 
+/// Prefix used by dual-mode DP-EP packages for embedded low-load
+/// TP-Attention + EP-MoE execution graphs.
+pub const NARROW_GRAPH_PREFIX: &str = "narrow-";
+
+/// Strip a context-parallel sharded-KV decode graph prefix (`cp4_` or `cp2_`)
+/// when `name` names a served CP sharded-KV decode or speculative graph
+/// (`cp{2,4}_decode*`, `cp{2,4}_speculative*`, `cp{2,4}_packed-speculative*`,
+/// `cp{2,4}_packed-proposal*`, `cp{2,4}_packed-verify*`).
+///
+/// Strictly rejects CP prefill graphs (`cp4_prefill*`), nested prefixes
+/// (`cp4_cp4_*`, `cp4_narrow-*`), and unprefixed/narrow graphs.
+#[must_use]
+pub fn strip_cp_decode_graph_prefix(name: &str) -> Option<(usize, &str)> {
+    let (group, tail) = if let Some(rest) = name.strip_prefix("cp4_") {
+        (4usize, rest)
+    } else if let Some(rest) = name.strip_prefix("cp2_") {
+        (2usize, rest)
+    } else {
+        return None;
+    };
+    const CP_DECODE_FAMILIES: [&str; 5] = [
+        "decode",
+        "speculative",
+        "packed-speculative",
+        "packed-proposal",
+        "packed-verify",
+    ];
+    CP_DECODE_FAMILIES
+        .iter()
+        .any(|family| tail.starts_with(family))
+        .then_some((group, tail))
+}
+
+/// True when `name` names a served CP sharded-KV decode or speculative graph.
+#[must_use]
+pub fn is_cp_decode_graph_name(name: &str) -> bool {
+    strip_cp_decode_graph_prefix(name).is_some()
+}
+
 /// Whether `name` claims a graph family this build selects and stages.
 ///
 /// The families are the maintenance and ladder graphs (`init`, `restore`,
-/// `snapshot`, `prefill`, `terminal_prefill`, `scored_prefill`, `decode`,
-/// `resume`, `vision`, `audio`) and both speculative spellings. A graph outside
-/// every family is not a required graph: a later export may add one, and this
-/// build must load the package and leave that graph unused rather than refuse
+/// `snapshot`, `prefill`, `terminal_prefill`, their packed variants including
+/// compact `packed-prefill-b{B}-w{W}-p{P}` and
+/// `packed-terminal-prefill-b{B}-w{W}-p{P}`, wide-only `coexec_prefill{T}`
+/// DP-EP co-execution prefill graphs, `cp{2,4}_prefill{T}` CP prefill graphs,
+/// `cp{2,4}_{decode,speculative,packed-speculative,packed-proposal,packed-verify}*` CP sharded-KV
+/// decode graphs, `scored_prefill`, `decode`, `resume`, `vision`, `audio`) and
+/// the speculative families. Dual-catalog `narrow-*` spellings follow the same
+/// path as their unprefixed logical names, except wide-only `coexec_prefill*`
+/// and `cp{2,4}_*`. A graph outside every family is not required: a later
+/// export may add one, and this build must leave it unused rather than refuse
 /// the load. A graph inside a family is required, so its operation, name and
 /// descriptor must still agree exactly.
 #[must_use]
 pub fn is_served_graph_name(name: &str) -> bool {
-    const FAMILIES: [&str; 14] = [
+    if name.starts_with("coexec_prefill")
+        || name.starts_with("cp4_prefill")
+        || name.starts_with("cp2_prefill")
+        || is_cp_decode_graph_name(name)
+    {
+        return true;
+    }
+    const FAMILIES: [&str; 18] = [
         "init",
         "restore",
         "snapshot",
         "prefill",
         "terminal_prefill",
+        "packed_prefill",
+        "terminal_packed_prefill",
+        "packed-prefill",
+        "packed-terminal-prefill",
         "scored_prefill",
         "decode",
         "resume",
@@ -447,7 +535,175 @@ pub fn is_served_graph_name(name: &str) -> bool {
         "packed-proposal",
         "packed-verify",
     ];
-    FAMILIES.iter().any(|family| name.starts_with(family))
+    let logical = name.strip_prefix(NARROW_GRAPH_PREFIX).unwrap_or(name);
+    FAMILIES.iter().any(|family| logical.starts_with(family))
+}
+
+fn parse_coexec_prefill_capacity(rest: &str) -> Option<u64> {
+    let rest = rest.strip_suffix("-no-mtp").unwrap_or(rest);
+    if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let cap = rest.parse::<u64>().ok()?;
+    (cap > 0).then_some(cap)
+}
+
+fn parse_cp_prefill_capacity(rest: &str, cp_group: u64) -> Option<u64> {
+    let rest = rest.strip_suffix("-no-mtp").unwrap_or(rest);
+    if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let cap = rest.parse::<u64>().ok()?;
+    let align = 2 * cp_group;
+    (cap > 0 && cap.is_multiple_of(align)).then_some(cap)
+}
+
+fn parse_compact_packed_prefill(logical: &str, prefix: &str) -> Option<(u64, u64, u64)> {
+    let rest = logical.strip_prefix(prefix)?;
+    let rest = rest.strip_suffix("-no-mtp").unwrap_or(rest);
+    let mut parts = rest.split('-');
+    let batch = parts.next()?.strip_prefix('b')?.parse::<u64>().ok()?;
+    let width = parts.next()?.strip_prefix('w')?.parse::<u64>().ok()?;
+    let packed = parts.next()?.strip_prefix('p')?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((batch, width, packed))
+}
+
+/// Validate the explicit token extent before it is used by either scheduler
+/// preflight or the independent rank-local Engram geometry check. Speculative
+/// descriptors have their own name/geometry agreement in scheduler preflight.
+pub(super) fn validate_packed_capacity(
+    name: &str,
+    kind: &str,
+    batch: u64,
+    tokens: u64,
+    packed: u64,
+) -> Result<()> {
+    if let Some(rest) = name.strip_prefix("coexec_prefill") {
+        let Some(name_tokens) = parse_coexec_prefill_capacity(rest) else {
+            return Err(Error::Manifest(format!(
+                "execution graph {name} must follow coexec_prefill{{T}}[-no-mtp]"
+            )));
+        };
+        if kind != "prefill" {
+            return Err(Error::Manifest(format!(
+                "execution graph {name} must declare kind \"prefill\", got {kind:?}"
+            )));
+        }
+        if batch != 1 || tokens != name_tokens || packed != 0 {
+            return Err(Error::Manifest(format!(
+                "execution graph {name} descriptor (batch_capacity {batch}, token_capacity {tokens}, \
+                 packed_token_capacity {packed}) disagrees with coexec_prefill geometry \
+                 (batch_capacity 1, token_capacity {name_tokens}, packed_token_capacity 0)"
+            )));
+        }
+        return Ok(());
+    }
+    if let Some((cp_group, prefix, rest)) = name
+        .strip_prefix("cp4_prefill")
+        .map(|r| (4u64, "cp4_prefill", r))
+        .or_else(|| {
+            name.strip_prefix("cp2_prefill")
+                .map(|r| (2u64, "cp2_prefill", r))
+        })
+    {
+        let Some(name_tokens) = parse_cp_prefill_capacity(rest, cp_group) else {
+            return Err(Error::Manifest(format!(
+                "execution graph {name} must follow {prefix}{{T}}[-no-mtp] with T > 0 divisible by {}",
+                2 * cp_group
+            )));
+        };
+        if kind != "prefill" {
+            return Err(Error::Manifest(format!(
+                "execution graph {name} must declare kind \"prefill\", got {kind:?}"
+            )));
+        }
+        if batch != 1 || tokens != name_tokens || packed != 0 {
+            return Err(Error::Manifest(format!(
+                "execution graph {name} descriptor (batch_capacity {batch}, token_capacity {tokens}, \
+                 packed_token_capacity {packed}) disagrees with {prefix} geometry \
+                 (batch_capacity 1, token_capacity {name_tokens}, packed_token_capacity 0)"
+            )));
+        }
+        return Ok(());
+    }
+    if let Some((_, cp_tail)) = strip_cp_decode_graph_prefix(name) {
+        if cp_tail.starts_with("decode") {
+            if kind != "decode" {
+                return Err(Error::Manifest(format!(
+                    "execution graph {name} must declare kind \"decode\", got {kind:?}"
+                )));
+            }
+            if packed != 0 {
+                return Err(Error::Manifest(format!(
+                    "execution graph {name} of kind decode must not declare nonzero packed_token_capacity {packed}"
+                )));
+            }
+            return Ok(());
+        }
+        if kind != "speculative" {
+            return Err(Error::Manifest(format!(
+                "execution graph {name} must declare kind \"speculative\", got {kind:?}"
+            )));
+        }
+        return Ok(());
+    }
+    let logical = name.strip_prefix(NARROW_GRAPH_PREFIX).unwrap_or(name);
+    let compact_family = if logical.starts_with("packed-terminal-prefill") {
+        Some(("packed-terminal-prefill-", "terminal_prefill"))
+    } else if logical.starts_with("packed-prefill") {
+        Some(("packed-prefill-", "prefill"))
+    } else {
+        None
+    };
+    if let Some((prefix, expected_kind)) = compact_family {
+        let Some((name_batch, name_width, name_packed)) =
+            parse_compact_packed_prefill(logical, prefix)
+        else {
+            return Err(Error::Manifest(format!(
+                "execution graph {name} must follow {prefix}b{{B}}-w{{W}}-p{{P}}[-no-mtp]"
+            )));
+        };
+        if kind != expected_kind {
+            return Err(Error::Manifest(format!(
+                "execution graph {name} must declare kind \"{expected_kind}\", got {kind:?}"
+            )));
+        }
+        if batch != name_batch || tokens != name_width || packed != name_packed {
+            return Err(Error::Manifest(format!(
+                "execution graph {name} descriptor (batch_capacity {batch}, token_capacity {tokens}, \
+                 packed_token_capacity {packed}) disagrees with name geometry \
+                 (b{name_batch}-w{name_width}-p{name_packed})"
+            )));
+        }
+        if batch <= 1 || tokens == 0 || packed < tokens || packed > batch.saturating_mul(tokens) {
+            return Err(Error::Manifest(format!(
+                "execution graph {name} declares invalid compact packed_token_capacity {packed}: \
+                 requires batch_capacity > 1, token_capacity > 0, and token_capacity <= \
+                 packed_token_capacity <= batch_capacity * token_capacity \
+                 (batch_capacity {batch}, token_capacity {tokens})"
+            )));
+        }
+        return Ok(());
+    }
+    if packed == 0 || kind == "speculative" {
+        return Ok(());
+    }
+    if matches!(kind, "prefill" | "terminal_prefill") {
+        if batch > 1 && packed == tokens {
+            return Ok(());
+        }
+        return Err(Error::Manifest(format!(
+            "execution graph {name} declares packed_token_capacity {packed}: {kind} requires \
+             batch_capacity > 1 and packed_token_capacity == token_capacity \
+             (batch_capacity {batch}, token_capacity {tokens})"
+        )));
+    }
+    Err(Error::Manifest(format!(
+        "execution graph {name} of kind {kind} must not declare nonzero packed_token_capacity {packed}"
+    )))
 }
 
 /// The execution and semantic catalogs must use operation names this build
@@ -471,7 +727,8 @@ pub(super) fn validate_execution_shape(
         .scheduler
         .as_ref()
         .ok_or_else(|| Error::Manifest("execution manifest carries no scheduler layout".into()))?;
-    let mut graph_names = BTreeSet::new();
+    let mut graph_names: FastSet<&str> = fast_set_with_capacity(scheduler.graphs.len());
+    let mut contract_by_name: Option<FastMap<&str, &SemanticGraph>> = None;
     for graph in &scheduler.graphs {
         if graph.name.is_empty() || !graph_names.insert(graph.name.as_str()) {
             return Err(Error::Manifest(
@@ -495,6 +752,13 @@ pub(super) fn validate_execution_shape(
                 graph.name, graph.sampling_mode
             )));
         }
+        validate_packed_capacity(
+            &graph.name,
+            &graph.kind,
+            graph.batch_capacity,
+            graph.token_capacity,
+            graph.packed_token_capacity,
+        )?;
         // ABI 5/ABI 6 with contract 3 describes the complete speculative
         // operation in the execution row itself: the name is only a locator,
         // the descriptor is the signed geometry. Require them to agree so a
@@ -503,10 +767,18 @@ pub(super) fn validate_execution_shape(
             && contract.version == 3
             && graph.kind == "speculative"
         {
-            validate_speculative_agreement(graph, contract)?;
+            let map = contract_by_name.get_or_insert_with(|| {
+                let mut m = fast_map_with_capacity(contract.graphs.len());
+                for candidate in &contract.graphs {
+                    m.entry(candidate.name.as_str()).or_insert(candidate);
+                }
+                m
+            });
+            let semantic_graph = map.get(graph.name.as_str()).copied();
+            validate_speculative_agreement_with(graph, semantic_graph)?;
         }
     }
-    let mut contract_names = BTreeSet::new();
+    let mut contract_names: FastSet<&str> = fast_set_with_capacity(contract.graphs.len());
     for graph in &contract.graphs {
         if graph.name.is_empty() || !contract_names.insert(graph.name.as_str()) {
             return Err(Error::Manifest(

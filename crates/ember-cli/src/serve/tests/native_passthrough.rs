@@ -1,3 +1,6 @@
+//! The model-mistake passthrough tests: an undeclared native call, an
+//! unparseable argument value and a cap inside a frame are answers with a
+//! normal finish reason, not terminal errors (`#998`).
 use super::*;
 use crate::serve::tests::native::recorded_native_frontend;
 
@@ -25,6 +28,9 @@ fn native_cap_inside_a_call_is_observed_as_an_anomaly() {
     assert_eq!(reply.message["tool_calls"][0]["function"]["name"], "lookup");
 }
 
+/// A JSON-looking value that does not parse reaches the client as the raw
+/// string the model wrote, so `arguments` stays a valid JSON object. This is
+/// the DeepSeek `arguments` contract and the non-strict helios fallback.
 #[test]
 fn native_malformed_argument_value_is_passed_through() {
     let text = "<tool_call>\n<function=lookup>\n<parameter=query>\n{\"a\":\n</parameter>\n</function>\n</tool_call>";
@@ -81,7 +87,7 @@ fn a_streamed_example_frame_is_text_and_the_real_call_answers() {
     let format = recorded_native_frontend()
         .native_format()
         .expect("deepseek native format");
-    live.req = request;
+    live.req = request.into();
     live.out = ids;
     live.native = Some(NativeStream::new(
         native_parser_config(&plan, format, ChoiceFrame::Open),
@@ -102,15 +108,18 @@ fn a_streamed_example_frame_is_text_and_the_real_call_answers() {
     serving.tokenizer = std::sync::Arc::new(tokenizer);
     serving.chat = recorded_native_frontend();
     serving.metrics.request_log = Some(std::sync::Arc::new(
-        crate::request_capture::RequestLog::for_test(
+        crate::dogfood::RequestLog::for_test(
             &log_path,
-            crate::request_capture::REQUEST_LOG_ROTATE_BYTES,
+            crate::dogfood::REQUEST_LOG_ROTATE_BYTES,
             "cpu-test",
         )
         .expect("open request log"),
     ));
-    serving.capture =
-        Some(crate::request_capture::RequestCapture::failures_only(&dir).expect("failure capture"));
+    serving.capture = Some(
+        crate::dogfood::RequestCapture::failures_only(&dir)
+            .expect("failure capture")
+            .into(),
+    );
     let mut first_error = None;
     assert!(
         serving.finish_lane(live, &mut first_error).is_none(),
@@ -263,9 +272,9 @@ fn the_single_path_undeclared_frame_is_text_and_logged() {
     std::fs::create_dir_all(&dir).expect("temp dir");
     let log_path = dir.join("requests.jsonl");
     serving.metrics.request_log = Some(std::sync::Arc::new(
-        crate::request_capture::RequestLog::for_test(
+        crate::dogfood::RequestLog::for_test(
             &log_path,
-            crate::request_capture::REQUEST_LOG_ROTATE_BYTES,
+            crate::dogfood::REQUEST_LOG_ROTATE_BYTES,
             "cpu-test",
         )
         .expect("open request log"),
@@ -307,6 +316,9 @@ fn the_single_path_undeclared_frame_is_text_and_logged() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// A malformed frame is a failed tool call, not an answer. Text plus `stop`
+/// ends an agent loop; `500 native_tool_frame_malformed` is what the reference
+/// engine returns and what omp retries.
 #[test]
 fn every_malformed_native_frame_is_a_retryable_error() {
     let cases = [
@@ -396,6 +408,8 @@ fn a_truncated_native_frame_is_a_partial_call_with_length() {
     assert_eq!(reply.message["content"], serde_json::Value::Null);
 }
 
+/// c85273: EOS at 533/8192 with a closed invoke and calls block, but three
+/// parameter opens and only two closes. The payload and names are synthetic.
 #[test]
 fn c64_closed_dsml_frame_with_an_unclosed_first_parameter_returns_the_emitted_prefix() {
     const TAIL: &str =
@@ -420,7 +434,7 @@ fn c64_closed_dsml_frame_with_an_unclosed_first_parameter_returns_the_emitted_pr
         let (conn, client) = pair();
         let mut live = test_live(conn);
         live.sink.begin_sse().expect("SSE header");
-        live.req = request.clone();
+        live.req = request.clone().into();
         live.budget = 8192;
         live.reasoning_expected = true;
         live.native = Some(super::native::recorded_native_stream(&request));
@@ -529,7 +543,7 @@ fn a_streamed_malformed_frame_is_a_retryable_error() {
     let format = native_qwen_frontend()
         .native_format()
         .expect("qwen native format");
-    live.req = request;
+    live.req = request.into();
     live.out = ids;
     live.native = Some(NativeStream::new(
         native_parser_config(&plan, format, ChoiceFrame::Open),
@@ -559,15 +573,18 @@ fn a_streamed_malformed_frame_is_a_retryable_error() {
     let mut serving = replay_serving(false, &[], false);
     serving.chat = native_qwen_frontend();
     serving.metrics.request_log = Some(std::sync::Arc::new(
-        crate::request_capture::RequestLog::for_test(
+        crate::dogfood::RequestLog::for_test(
             &log_path,
-            crate::request_capture::REQUEST_LOG_ROTATE_BYTES,
+            crate::dogfood::REQUEST_LOG_ROTATE_BYTES,
             "cpu-test",
         )
         .expect("open request log"),
     ));
-    serving.capture =
-        Some(crate::request_capture::RequestCapture::failures_only(&dir).expect("failure capture"));
+    serving.capture = Some(
+        crate::dogfood::RequestCapture::failures_only(&dir)
+            .expect("failure capture")
+            .into(),
+    );
     let mut first_error = None;
     assert!(
         serving.finish_lane(live, &mut first_error).is_none(),
@@ -627,6 +644,10 @@ fn a_streamed_malformed_frame_is_a_retryable_error() {
     let mut decoder = flate2::read::GzDecoder::new(file);
     let trace: serde_json::Value = serde_json::from_reader(&mut decoder).expect("trace");
     assert_eq!(trace["source"]["failure_class"], "native_tool_parse");
+    assert_eq!(
+        trace["source"]["generated_token_ids"],
+        serde_json::json!(full.chars().map(|ch| char_ids[&ch]).collect::<Vec<_>>())
+    );
     assert!(
         trace["source"]["raw_completion"]
             .as_str()
@@ -655,8 +676,11 @@ fn a_forced_choice_terminal_captures_the_refusals_raw_completion() {
     ));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let mut serving = replay_serving(false, &[], false);
-    serving.capture =
-        Some(crate::request_capture::RequestCapture::failures_only(&dir).expect("failure capture"));
+    serving.capture = Some(
+        crate::dogfood::RequestCapture::failures_only(&dir)
+            .expect("failure capture")
+            .into(),
+    );
     let mut refusal = NativeToolRefusal::parse("undeclared tool missing__lookup under required");
     refusal.raw_completion = Some("<tool_call><function=missing__lookup></tool_call>".into());
     let error = anyhow::Error::new(refusal);
@@ -712,8 +736,12 @@ fn the_single_path_forced_malformed_frame_writes_its_terminal_bundle() {
         ),
     ];
     for (name, text) in cases {
-        let (_tokenizer, char_ids) = replay_tokenizer();
-        let tokens: Vec<u32> = text.chars().map(|ch| char_ids[&ch]).collect();
+        let (tokenizer, char_ids) = replay_tokenizer();
+        let mut tokens: Vec<u32> = text.chars().map(|ch| char_ids[&ch]).collect();
+        // The replay tokenizer also spells '<' as a byte-fallback ID. The
+        // bundle must distinguish this stream from re-encoding the same text.
+        tokens[0] = 1000 + u32::from(b'<');
+        assert_eq!(tokenizer.decode_visible(&tokens).unwrap(), text);
         // The stream ends on a package stop id: a cap inside the frame is the
         // separate `length` case, not this refusal.
         let mut serving = replay_serving(false, &tokens, true);
@@ -727,8 +755,11 @@ fn the_single_path_forced_malformed_frame_writes_its_terminal_bundle() {
                 .map_or(0, |d| d.as_nanos())
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        serving.capture =
-            Some(crate::request_capture::RequestCapture::failures_only(&dir).expect("failure capture"));
+        serving.capture = Some(
+            crate::dogfood::RequestCapture::failures_only(&dir)
+                .expect("failure capture")
+                .into(),
+        );
         let mut body = native_tool_request(true, "required");
         body["messages"] = serde_json::json!([{"role": "user", "content": "hi"}]);
         body["stream"] = serde_json::json!(true);
@@ -795,6 +826,11 @@ fn the_single_path_forced_malformed_frame_writes_its_terminal_bundle() {
             text.starts_with(raw) && raw.contains("<tool_call>"),
             "{name}: the raw malformed frame is captured: {raw:?}"
         );
+        assert_eq!(
+            trace["source"]["generated_token_ids"],
+            serde_json::json!(&tokens[..raw.len()]),
+            "{name}: capture the refused prefix, not the rest of the replay"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 }
@@ -855,7 +891,7 @@ fn stream_native_text(text: &str, request: &serde_json::Value) -> (String, serde
     let format = recorded_native_frontend()
         .native_format()
         .expect("deepseek native format");
-    live.req = request;
+    live.req = request.into();
     live.out = ids;
     live.budget = u32::MAX;
     live.stopped = true;
@@ -879,9 +915,9 @@ fn stream_native_text(text: &str, request: &serde_json::Value) -> (String, serde
     serving.tokenizer = std::sync::Arc::new(tokenizer);
     serving.chat = recorded_native_frontend();
     serving.metrics.request_log = Some(std::sync::Arc::new(
-        crate::request_capture::RequestLog::for_test(
+        crate::dogfood::RequestLog::for_test(
             &log_path,
-            crate::request_capture::REQUEST_LOG_ROTATE_BYTES,
+            crate::dogfood::REQUEST_LOG_ROTATE_BYTES,
             "cpu-test",
         )
         .expect("open request log"),
@@ -900,6 +936,9 @@ fn stream_native_text(text: &str, request: &serde_json::Value) -> (String, serde
     (reply, record)
 }
 
+/// Round 2 of #1147: an outer opener followed by prose is not a frame. The
+/// whole element is text with `stop`, no call, and the new counter names the
+/// structural case.
 #[test]
 fn a_prose_frame_is_text_and_logged() {
     let full = "<｜DSML｜ calls>\nThe example uses a parameter for the query.\n</｜DSML｜ calls>";
@@ -921,6 +960,9 @@ fn a_prose_frame_is_text_and_logged() {
     assert_eq!(record["tool_calls"], 0);
 }
 
+/// Round 2 of #1147: a declared call whose string value holds the frame text
+/// is one normal call. The inner parameter close is content because its open
+/// is balanced; the value's real close is the one followed by the invoke close.
 #[test]
 fn a_value_that_holds_a_frame_is_one_call() {
     let value = "<｜DSML｜ calls>\n\
@@ -1072,7 +1114,7 @@ fn native_sse_coalesces_prose_into_one_frame_and_preserves_whitespace_hold() {
     let ids: Vec<u32> = fixture.chars().map(|ch| char_ids[&ch]).collect();
     let (conn, client) = pair();
     let mut live = test_live(conn);
-    live.req = native_tool_request(true, "auto");
+    live.req = native_tool_request(true, "auto").into();
     live.out = ids;
     live.native = Some(NativeStream::new(
         ember_core::tool_parser::ParserConfig::new(
@@ -1102,7 +1144,7 @@ fn native_sse_coalesces_prose_into_one_frame_and_preserves_whitespace_hold() {
     let ids2: Vec<u32> = ws_tool.chars().map(|ch| ids2_map[&ch]).collect();
     let (conn2, client2) = pair();
     let mut live2 = test_live(conn2);
-    live2.req = native_tool_request(true, "auto");
+    live2.req = native_tool_request(true, "auto").into();
     live2.out = ids2;
     let mut cfg = ember_core::tool_parser::ParserConfig::new(
         ember_core::tool_parser::NativeToolFormat::Dsml {

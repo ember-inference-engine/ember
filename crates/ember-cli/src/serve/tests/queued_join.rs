@@ -10,7 +10,7 @@
 //! board is asked with nothing on the stream.
 //!
 //! The fixture (measured catalogue, seeded width controller, two-rung join)
-//! follows the earlier check reproduction at the recorded checkout.
+//! follows the review reproduction at `agent-ember-tp4/ember@ad3b9062`.
 use super::*;
 use crate::contract_spec::SpecFrameOutcome;
 use crate::mtp_serve::{RoundCosts, RoundPlan, VerificationPolicy};
@@ -154,6 +154,7 @@ fn joiner() -> Live {
     ladder.reports[0].sample = true;
     ladder.reports.push(crate::contract_stage::Report {
         graph: "prefill64".to_string(),
+        bytes: 64,
         skipped: Vec::new(),
         sample: true,
         pending_input: false,
@@ -165,7 +166,7 @@ fn joiner() -> Live {
     });
     let mut joiner = test_live(pair().0);
     joiner.slot = 4;
-    joiner.ids = vec![1];
+    joiner.ids = vec![1].into();
     joiner.budget = 64;
     joiner.pending = 0;
     joiner.streaming = false;

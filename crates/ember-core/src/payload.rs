@@ -104,7 +104,7 @@ struct Blob {
 /// concatenated from them.
 ///
 /// `flare.layout` is a JSON tensor in the primary:
-/// `{ "version": 1, "files": { "<name>": [[size, "<blob>"],...] } }`. A blob entry
+/// `{ "version": 1, "files": { "<name>": [[size, "<blob>"], ...] } }`. A blob entry
 /// with an empty name is that many zero bytes. This is the format
 /// `heliopause/src/export/archive.rs` writes (`Layout`), and the reason a package can
 /// be 900 KB on disk with 22 GiB of companions behind it.
@@ -453,6 +453,17 @@ impl<'a> Metadata<'a> {
         }
     }
 
+    /// The signed [`crate::ParallelismContract`] declared in the package's
+    /// preparation manifest (Format-6 `ModelIndex.f12` / Payload-2
+    /// `DeploymentBody.f10`), defaulting to TP on legacy packages.
+    pub fn parallelism(&self) -> Result<crate::ParallelismContract> {
+        match self {
+            Metadata::V4(m) => Ok(crate::ParallelismContract::tp_default(m.ranks())),
+            Metadata::V6(f) => f.parallelism(),
+            Metadata::P2(p) => Ok(p.parallelism),
+        }
+    }
+
     /// The format-6 envelope, when this package is format 6.
     pub fn as_format6(&self) -> Option<&Format6<'a>> {
         match self {
@@ -523,6 +534,7 @@ pub struct Package {
     /// same inode because lazy materialization never renames the file.
     p2_file: Option<File>,
     payload2: Option<Arc<Payload2>>,
+    serving_envelope: Option<Arc<crate::payload2::ServingEnvelope>>,
 }
 
 impl Package {
@@ -561,6 +573,7 @@ impl Package {
                 payload_extent,
                 p2_file: None,
                 payload2: Some(payload2),
+                serving_envelope: None,
             });
         }
         let (off, len) = layout
@@ -620,6 +633,7 @@ impl Package {
             payload_extent,
             p2_file: None,
             payload2: None,
+            serving_envelope: None,
         })
     }
 
@@ -678,6 +692,7 @@ impl Package {
             payload_extent,
             p2_file: None,
             payload2: Some(payload2),
+            serving_envelope: None,
         })
     }
 
@@ -1257,6 +1272,10 @@ impl Package {
         Ok(())
     }
 
+    /// B0.2 (docs/57 §3.7, docs/81): everything `serve`/`infer` verify before
+    /// any plan, CUDA context, mapping or session exists — the package-level
+    /// trust check `ember load`/`ember verify` already run, with no skip flag
+    /// and no warn-only mode:
     ///
     /// * [`crate::rank::verify_rank`] — every signed group under the
     ///   publisher's Ed25519 key, with the rank-0 directory record among the
@@ -1264,7 +1283,7 @@ impl Package {
     ///   payload-2 package, deployment and rank bodies plus commitments);
     /// * [`Package::verify_payload`] — format-6 stored-data ranges and catalog
     ///   resource digests. Format 4 declares no payload digest; its
-    ///   executables authenticate at AEAD decryption. Payload
+    ///   executables authenticate at AEAD decryption (docs/81 §2). Payload
     ///   format 2 re-hashes initializer/global payloads against their signed
     ///   descriptors while materializing, so this entry point has no second
     ///   source copy to check.
@@ -1296,6 +1315,9 @@ impl Package {
         payload2.authenticate(publisher_public_key)
     }
 
+    /// Run the complete payload-2 pass and write an install-time sealed
+    /// receipt for it. A first `serve` with that receipt starts no background
+    /// byte pass. Non-payload-2 packages are refused by name.
     pub fn seal_payload2(
         &self,
         publisher_public_key: &[u8; 32],
@@ -1310,6 +1332,10 @@ impl Package {
 
     /// Admit a payload-format-2 package under one boot policy.
     ///
+    /// `Fast` verifies every signed body and the signed structure, then defers
+    /// the byte-level pass (or accepts a matching receipt). `Paranoid` is
+    /// exactly [`Package::authenticate_payload2`]. A non-payload-2 package is
+    /// refused by name: formats 4/6 have no deferred admission.
     pub fn admit_payload2(
         &self,
         publisher_public_key: &[u8; 32],
@@ -1338,9 +1364,11 @@ impl Package {
                 .payload2
                 .clone()
                 .ok_or_else(|| Error::Manifest("payload-2 view is missing".into()))?;
-            // The rank's signed membership is a cheap signature check and is
-            // kept in front of admission so an unknown rank is refused by name
-            // before any read.
+            // Keep the immutable envelope proof alive across overlapping
+            // rank sessions. Membership, policy and poison are still checked
+            // in their original order on every admission.
+            self.serving_envelope
+                .get_or_insert_with(|| payload2.hold_serving_envelope());
             crate::rank::verify_rank(&metadata, publisher_public_key, rank)?;
             let report = payload2.admit(publisher_public_key, options)?;
             payload2.preflight_for_rank(rank as u32)?;

@@ -1,3 +1,4 @@
+//! The `completion` mtp tests; split out of `completion.rs` unchanged.
 use super::*;
 
 /// A package with no restore graph cannot serve a hit under `--mtp`, even
@@ -193,7 +194,7 @@ fn an_mtp_join_reports_its_launched_ladder_to_the_plan() {
     let mut joining = test_live(pair().0);
     joining.slot = SLOT;
     joining.streaming = false;
-    joining.ids = vec![7; 4_096];
+    joining.ids = vec![7; 4_096].into();
     joining.resume.prefix_len = SPAN;
     joining.mtp = Some(mtp_test_sidecar());
     joining.mtp_launches = 3;
@@ -249,6 +250,7 @@ pub(crate) fn mtp_staged_ladder(
     let report = |graph: &str, sample: bool, start: usize, end: usize, sequence: i64| {
         crate::contract_stage::Report {
             graph: graph.to_string(),
+            bytes: 0,
             skipped: Vec::new(),
             sample,
             pending_input: false,
@@ -267,6 +269,7 @@ pub(crate) fn mtp_staged_ladder(
             launches: 0,
             unresolved: Vec::new(),
         },
+        local_launches: Default::default(),
         reports: vec![
             report("prefill128", true, start, end, 1),
             report("snapshot1", false, start, end, 2),
@@ -298,7 +301,29 @@ pub(crate) fn mtp_staged_ladder(
         refusal: None,
         media: false,
         published: None,
+        page_table_window_len: 0,
+        virtual_transfers: Default::default(),
     }
+}
+
+#[test]
+fn mtp_prefill_upload_borrows_only_the_staged_page_window() {
+    let mut state = mtp_staged_ladder(128, 0, 2, 3, 0, 128);
+    let mut pages = vec![29, 3];
+    state.page_table_window_len = pages.len();
+    pages.push(31);
+    // A packed/upcast turn can move the cursor without consuming the row.
+    state.next = 1;
+    let (slot, window) = state.pending_page_table(&pages).unwrap().unwrap();
+    assert_eq!(slot, 2);
+    assert_eq!(window.as_ptr(), pages.as_ptr());
+    let mut row = [0; 16];
+    crate::session::fill_page_table_row_bytes(window, 4, &mut row);
+    let expected = [29, 3, -1, -1].map(i32::to_le_bytes);
+    assert_eq!(row.as_slice(), expected.as_flattened());
+    assert!(state.pending_page_table(&pages[..1]).is_err());
+    state.page_table_window_len = 0;
+    assert_eq!(state.pending_page_table(&pages).unwrap(), None);
 }
 
 /// A staged MTP publisher ladder cut into `rungs` suffix prefills with no
@@ -317,6 +342,7 @@ pub(crate) fn mtp_chunked_ladder(
     let report = |graph: &str, sample: bool, start: usize, end: usize, sequence: i64| {
         crate::contract_stage::Report {
             graph: graph.to_string(),
+            bytes: 0,
             skipped: Vec::new(),
             sample,
             pending_input: false,
@@ -354,6 +380,7 @@ pub(crate) fn mtp_chunked_ladder(
             launches: 0,
             unresolved: Vec::new(),
         },
+        local_launches: Default::default(),
         reports,
         next: 0,
         last_prefill: rungs - 1,
@@ -382,6 +409,8 @@ pub(crate) fn mtp_chunked_ladder(
         refusal: None,
         media: false,
         published: None,
+        page_table_window_len: 0,
+        virtual_transfers: Default::default(),
     }
 }
 
@@ -392,6 +421,7 @@ pub(crate) fn mtp_report(
 ) -> crate::contract_stage::Report {
     crate::contract_stage::Report {
         graph: graph.to_string(),
+        bytes: 0,
         skipped: Vec::new(),
         sample: false,
         pending_input: false,

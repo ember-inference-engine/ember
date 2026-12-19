@@ -1,6 +1,8 @@
+//! Admission options and verification pacing, moved out of `payload2/mod.rs` unchanged.
 use super::*;
 
 impl AdmissionOptions {
+    /// Fast admission with no persistent receipt cache.
     pub fn fast() -> Self {
         Self {
             mode: AdmissionMode::Fast,
@@ -9,6 +11,7 @@ impl AdmissionOptions {
         }
     }
 
+    /// Fast admission backed by a receipt cache at `path`.
     pub fn fast_with_receipts(path: impl Into<PathBuf>) -> Self {
         Self {
             mode: AdmissionMode::Fast,
@@ -17,6 +20,10 @@ impl AdmissionOptions {
         }
     }
 
+    /// Admission for a one-shot read-only command: a matching receipt proves the
+    /// stored bytes, a v2.1 declaration uses its signed slice table and
+    /// witnesses, and anything else runs the complete streaming pass now,
+    /// because the process has no lifetime to defer it into.
     pub fn readonly(receipts: Option<PathBuf>) -> Self {
         Self {
             mode: AdmissionMode::Fast,
@@ -34,6 +41,8 @@ impl AdmissionOptions {
         }
     }
 
+    /// The default serving policy: fast admission with the standard receipt
+    /// cache, or paranoid when explicitly requested.
     pub fn for_serve(paranoid: bool, receipts: Option<PathBuf>) -> Self {
         if paranoid {
             Self::paranoid()

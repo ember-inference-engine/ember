@@ -18,7 +18,6 @@ impl Serving {
     /// checkpoint, never in preference to one. A test can move the clock without
     /// sleeping by setting `cache_now_override`.
     pub(super) fn cache_now_ms(&self) -> u64 {
-        #[cfg(test)]
         if let Some(now) = self.cache_now_override {
             return now;
         }
@@ -105,7 +104,7 @@ impl Serving {
     /// row reuse were written when an MTP lane could not hold a page lease at
     /// all (`--kv-pool-pages --mtp` was a boot refusal), so the exclusion
     /// outlived its reason and every hit on an `--mtp` boot restored while the
-    /// default boot's session grew in place. The row's geometry
+    /// default boot's session grew in place (docs/442 §4.3). The row's geometry
     /// is the same on both boots: a state transfer copies one row, the ring row
     /// a checkpoint names is that one row whatever the catalogue's execution
     /// block (the block is the lane's *live* rows, `1 + slot * E`), and the
@@ -144,9 +143,16 @@ impl Serving {
             // An overflow row is not a graph destination: the hit takes a
             // package row and restores through it (`stage_overflow_restore`).
             && !self.overflow_virtual(entry.slot)
+            // Atomically retire this slot from `DualModeWorldState` before
+            // allowing an in-place forward pass to overwrite it. If a sibling
+            // rank holds a BAR1 P2P pin on `entry.slot`, refuse in-place reuse
+            // so the hit takes a fresh destination row instead of tearing the
+            // peer's in-flight DMA.
+            && self.try_retire_parked_slot_for_mutation(entry.slot)
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn prefix_store_with_dense(
         &mut self,
         ids: &[u32],
@@ -163,6 +169,42 @@ impl Serving {
         audio: bool,
         dense_structural: bool,
     ) -> bool {
+        self.prefix_store_with_dense_and_salt(
+            ids,
+            cache_boundary,
+            session_boundary,
+            reasoning_expected,
+            snapshot_slot,
+            page_base,
+            pages,
+            lease,
+            page_count,
+            arm,
+            images,
+            audio,
+            dense_structural,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prefix_store_with_dense_and_salt(
+        &mut self,
+        ids: &[u32],
+        cache_boundary: usize,
+        session_boundary: usize,
+        reasoning_expected: bool,
+        snapshot_slot: i64,
+        page_base: i64,
+        pages: &[i32],
+        lease: Option<&mut ember_core::PageLease>,
+        page_count: usize,
+        arm: StateArm,
+        images: &[ember_core::VisionInputs],
+        audio: bool,
+        dense_structural: bool,
+        cache_salt: Option<crate::prefix_cache::CacheSalt>,
+    ) -> bool {
         #[cfg(test)]
         crate::serve::sim4::trace_store(
             ids.len(),
@@ -174,10 +216,10 @@ impl Serving {
         // Read the clock before the insert borrows the cache, the sequence and
         // the hook mutably.
         let now_ms = self.cache_now_ms();
-        // A scratch fallback row is not part of the snapshot ring: it aliases a
-        // live lane's state row or sits below the ring. A ring row is usable
-        // whether it is KV-aliased (legacy) or dedicated (paged).
-        if !self.snapshot_row_in_ring(snapshot_slot) {
+        // A scratch fallback row is not part of the snapshot ring or overflow
+        // tier: it aliases a live lane's state row or sits below the ring. A
+        // physical ring row or virtual overflow row is storable.
+        if !self.snapshot_row_storable(snapshot_slot) {
             return self.suppress_session_store(snapshot_slot, "row_not_in_ring");
         }
         // An MTP boot without a restore graph cannot read an entry back. Do
@@ -199,7 +241,7 @@ impl Serving {
         // ladder's "this turn has no checkpoint" value: either no snapshot was
         // launched, or one was and its row was refused, and
         // `apply_state_transfer_decision` cleared the boundary (on every rank
-        // of a cross-rank world). The legacy `--prefix-cache`
+        // of a cross-rank world, docs/405 §1.6). The legacy `--prefix-cache`
         // rule below derives its span from the prompt length rather than from
         // the boundary, so without this gate it still advertised a
         // `snapshot_slot` that no accepted row holds.
@@ -310,23 +352,61 @@ impl Serving {
         } else {
             stored_tokens
         };
-        let Some(key) = store_key(boot, store_ids, reasoning_expected, &self.render, usable) else {
+        let Some(key) = store_key_with_salt(
+            boot,
+            store_ids,
+            reasoning_expected,
+            &self.render,
+            usable,
+            cache_salt,
+        ) else {
             return self.suppress_session_store(snapshot_slot, "key");
         };
+        // Each entry owns disjoint ids and a snapshot row. The row's previous
+        // owner is an ownership invalidation, not a policy eviction.
+        // An **exact-span** store would replace a resident entry with the same
+        // token span and no new reusable boundary: the old entry already serves
+        // every future turn the new one would. Suppress it instead of churning
+        // `replaced` and the ring row (this also covers a repeated full-prefill
+        // miss of a conversation whose entry is still exactly as long). A
+        // shorter store beside a longer entry is a new boundary a replay of an
+        // earlier turn can restore, so it is kept: the old `>=` test hid the
+        // shorter checkpoint whenever a later turn's entry was still resident
+        // (C4 `omp-05#t2` after `omp-05#t3`). The arm is part of "serves every
+        // future turn": a dense store can read either arm's row, while a
+        // speculative store needs a speculative-staged span (docs/442 §4.3).
+        let store_chain = self.session_cache.then(|| {
+            crate::prompt_token_cache::PromptTokenCache::chain_for_mutex(
+                &self.prompt_tokens,
+                key.prefix.tokens.as_slice(),
+                self.page_tokens.max(1),
+                key.domain_digest(),
+            )
+        });
         if self.session_cache && !stored_tokens.is_empty() {
-            let redundant = self.cached.iter().position(|entry| {
-                !entry.poisoned
-                    && entry.key.span() == stored_tokens.len()
-                    && (entry.arm == arm || arm == StateArm::Dense)
-                    && same_session_lineage(entry, &key, stored_tokens)
-            });
+            let redundant = self.resident_chain_index.find_redundant_store_index(
+                &self.cached,
+                self.page_tokens,
+                &key,
+                stored_tokens,
+                arm,
+                store_chain.as_deref(),
+            );
             if let Some(index) = redundant {
                 // The store is redundant, not the request: the conversation
                 // just re-sent a span the resident checkpoint serves. Touch it
                 // so the activity window does not retire it as idle.
                 self.prefix_seq += 1;
-                self.cached[index].last_used = self.prefix_seq;
-                self.cached[index].last_active_ms = now_ms;
+                let seq = self.prefix_seq;
+                let mut hit_entry_seq = 0u64;
+                self.cached
+                    .mutate_metadata_at(index, &mut self.resident_chain_index, |entry| {
+                        entry.mark_reused();
+                        entry.last_used = seq;
+                        entry.last_active_ms = now_ms;
+                        hit_entry_seq = entry.seq;
+                    });
+                self.host_tier.record_prefix_hit(hit_entry_seq);
                 return self.suppress_session_store(snapshot_slot, "equal_span");
             }
         }
@@ -341,9 +421,30 @@ impl Serving {
         let chain_store = self.session_cache && self.kv_pool.is_some();
         let mut lineage_positions = Vec::new();
         let mut lineage_saved = Vec::new();
+        let pre_len = self.cached.len();
+        let pre_ring_id = self.cached.ring_id();
+        let pre_overflow_epoch = self.overflow.as_mut().and_then(|tier| {
+            tier.reconcile_sync_before_store(&self.cached, self.slot_lo, self.slot_hi)
+        });
+        let pre_chain_structural_epoch = if chain_store {
+            self.resident_chain_index
+                .ensure_synced(&self.cached, self.page_tokens);
+            Some(self.cached.structural_epoch())
+        } else {
+            None
+        };
+        let mut parent_was_reply: Option<(i64, Option<i64>)> = None;
+        let mut dropped_prefix_share: Option<ember_core::PageLease> = None;
         let outcome = if chain_store {
-            let parent = chain_parent_slot(&self.cached, &key, store_ids, arm);
-            if parent.is_none() {
+            let parent = self.resident_chain_index.find_chain_parent_slot(
+                &self.cached,
+                self.page_tokens,
+                &key,
+                store_ids,
+                arm,
+                store_chain.as_deref(),
+            );
+            if parent.is_none() && self.resident_chain_index.non_chain_count() > 0 {
                 // A lineage with no chain yet (a legacy `--prefix-cache` entry
                 // or a test fixture) keeps the one-copy rule: this store's new
                 // head replaces it. Chain entries are never superseded, so a
@@ -353,30 +454,35 @@ impl Serving {
                     .iter()
                     .enumerate()
                     .filter(|(_, entry)| {
-                        !entry.in_chain() && same_session_lineage(entry, &key, store_ids)
+                        !entry.in_chain()
+                            && same_session_lineage_with_chain(
+                                entry,
+                                &key,
+                                store_ids,
+                                store_chain.as_deref(),
+                            )
                     })
                     .map(|(index, _)| index)
                     .collect();
                 if positions.iter().any(|&index| self.cached[index].in_use) {
                     return self.suppress_session_store(snapshot_slot, "lineage_pinned");
                 }
-                lineage_saved = take_lineage_predecessors(&mut self.cached, &positions);
-                lineage_positions = positions;
+                if !positions.is_empty() {
+                    lineage_saved = take_lineage_predecessors(&mut self.cached, &positions);
+                    lineage_positions = positions;
+                }
             }
-            let prebuilt_chain = parent.is_none().then(|| {
-                self.prompt_tokens
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .chain_for(
-                        key.prefix.tokens.as_slice(),
-                        self.page_tokens.max(1),
-                        key.domain_digest(),
-                    )
+            let parent_entry = parent.and_then(|slot| {
+                self.resident_chain_index
+                    .slot_deque_index(slot)
+                    .and_then(|idx| self.cached.get(idx).filter(|e| e.slot == slot))
+                    .or_else(|| self.cached.iter().find(|entry| entry.slot == slot))
             });
-            let lease_offset = parent
-                .and_then(|slot| self.cached.iter().find(|entry| entry.slot == slot))
-                .map_or(0, |entry| entry.stored_pages);
-            insert_checkpoint_releasing_with_victims_and_chain(
+            if let Some(entry) = parent_entry.filter(|entry| entry.is_reply()) {
+                parent_was_reply = Some((entry.slot, entry.parent_slot()));
+            }
+            let lease_offset = parent_entry.map_or(0, |entry| entry.stored_pages);
+            insert_checkpoint_releasing_with_victims_chain_and_share(
                 &mut self.cached,
                 self.page_tokens,
                 boot.capacity_pages,
@@ -395,7 +501,8 @@ impl Serving {
                 &mut self.prefix_hook,
                 &mut released,
                 &mut victims,
-                prebuilt_chain,
+                store_chain,
+                Some(&mut dropped_prefix_share),
             )
         } else {
             // Move a same-lineage predecessor aside for capacity, but do not
@@ -405,26 +512,23 @@ impl Serving {
             // served the next turn. The replacement counters move only on a
             // committed store.
             if self.session_cache && !stored_tokens.is_empty() {
-                match session_lineage_predecessors(&self.cached, &key, stored_tokens) {
+                match session_lineage_predecessors_with_chain(
+                    &self.cached,
+                    &key,
+                    stored_tokens,
+                    store_chain.as_deref(),
+                ) {
                     Ok(positions) => {
-                        lineage_saved = take_lineage_predecessors(&mut self.cached, &positions);
-                        lineage_positions = positions;
+                        if !positions.is_empty() {
+                            lineage_saved = take_lineage_predecessors(&mut self.cached, &positions);
+                            lineage_positions = positions;
+                        }
                     }
                     Err(()) => {
                         return self.suppress_session_store(snapshot_slot, "lineage_pinned");
                     }
                 }
             }
-            let prebuilt_chain = self.session_cache.then(|| {
-                self.prompt_tokens
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .chain_for(
-                        key.prefix.tokens.as_slice(),
-                        self.page_tokens.max(1),
-                        key.domain_digest(),
-                    )
-            });
             insert_prefix_releasing_at_with_victims_and_chain(
                 &mut self.cached,
                 self.page_tokens,
@@ -441,7 +545,7 @@ impl Serving {
                 &mut self.prefix_hook,
                 &mut released,
                 &mut victims,
-                prebuilt_chain,
+                store_chain,
             )
         };
         let stored = outcome == StoreOutcome::Stored;
@@ -459,27 +563,98 @@ impl Serving {
                 self.metrics.session_replaced += lineage_saved.len() as u64;
                 released.append(&mut lineage_saved);
             }
+            // Claim the row before clearing the released entries: a same-slot
+            // replacement frees the old owner, but this store's entry now names
+            // the alias those bytes belong to. Clearing first would zero the
+            // row this request just wrote (B4.1).
+            //
+            // Stamp both `snapshot_pages` and the row-account clocks through
+            // `mutate_metadata_at(0, ...)` when the stored entry sits at the
+            // front so these metadata-only updates do not bump
+            // `structural_epoch`; `notify_push_front` then requires
+            // `cached.structural_epoch() == pre_epoch + 1` and fails closed on
+            // any unexpected structural mutation inside the insert window.
             let alias = self.snapshot_alias(snapshot_slot);
-            claim_prefix_snapshot(&mut self.cached, snapshot_slot, alias);
-            // The row account's stamps: this checkpoint's age zero is now.
-            if let Some(link) = self
+            if self
                 .cached
-                .iter_mut()
-                .find(|entry| entry.slot == snapshot_slot)
-                .and_then(|entry| entry.link.as_mut())
+                .front()
+                .is_some_and(|entry| entry.slot == snapshot_slot)
             {
-                link.stored_alloc = self.ring_alloc_clock;
-                link.stored_turns = self.turn_clock;
+                let alloc_clock = self.ring_alloc_clock;
+                let turn_clock = self.turn_clock;
+                self.cached
+                    .mutate_metadata_at(0, &mut self.resident_chain_index, |entry| {
+                        if let Some(alias) = alias {
+                            entry.snapshot_pages = alias;
+                        }
+                        if let Some(link) = entry.link.as_mut() {
+                            link.stored_alloc = alloc_clock;
+                            link.stored_turns = turn_clock;
+                        }
+                    });
+            } else {
+                let alloc_clock = self.ring_alloc_clock;
+                let turn_clock = self.turn_clock;
+                self.cached.mutate_metadata_by_slot(
+                    snapshot_slot,
+                    &mut self.resident_chain_index,
+                    |entry| {
+                        if let Some(alias) = alias {
+                            entry.snapshot_pages = alias;
+                        }
+                        if let Some(link) = entry.link.as_mut() {
+                            link.stored_alloc = alloc_clock;
+                            link.stored_turns = turn_clock;
+                        }
+                    },
+                );
             }
-        } else {
+            let pushed_single_front = released.is_empty()
+                && victims.is_empty()
+                && lineage_saved.is_empty()
+                && self.cached.ring_id() == pre_ring_id
+                && self.cached.len() == pre_len + 1
+                && self
+                    .cached
+                    .front()
+                    .is_some_and(|entry| entry.slot == snapshot_slot);
+            if let Some(pre_structural_epoch) = pre_chain_structural_epoch {
+                if pushed_single_front {
+                    self.resident_chain_index.on_push_front(
+                        &self.cached,
+                        self.page_tokens,
+                        pre_structural_epoch,
+                    );
+                }
+            }
+            if let Some(pre_epoch) = pre_overflow_epoch {
+                if pushed_single_front {
+                    if let Some(tier) = self.overflow.as_mut() {
+                        tier.notify_push_front(
+                            &self.cached,
+                            self.slot_lo,
+                            self.slot_hi,
+                            pre_epoch,
+                            parent_was_reply,
+                        );
+                    }
+                }
+            }
+        } else if !lineage_saved.is_empty() {
             restore_lineage_predecessors(&mut self.cached, &lineage_positions, lineage_saved);
         }
         self.park_policy_victims(&mut victims);
         self.clear_released_entries_caused(victims, "capacity");
         self.clear_released_entries_caused(released, "budget");
+        if let Some(share) = dropped_prefix_share {
+            self.release_leased_pages(share);
+        }
         if self.session_cache {
             self.metrics.session_evictions +=
                 self.prefix_hook.metrics().evictions - evictions_before;
+        }
+        if stored {
+            self.sync_wide_parked_checkpoints_if_dirty();
         }
         stored
     }
@@ -499,13 +674,14 @@ impl Serving {
     ///
     /// `arm` is the arm this request's prefill ran, and the extension stamps
     /// the grown entry with it: the new row is what this request's snapshot
-    /// wrote, so it is only what this arm staged.
+    /// wrote, so it is only what this arm staged (docs/442 §4.3).
     ///
     /// `dense_structural` is true only for a multi-lane prefill that ran the
     /// dense arm (the cohort mask is off); it lets a dense extension re-stamp a
     /// speculative-staged entry so a C4 conversation keeps growing one
     /// checkpoint instead of re-prefilling every turn.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn prefix_finish_hit_session_with_dense(
         &mut self,
         ticket: Option<Ticket>,
@@ -522,6 +698,42 @@ impl Serving {
         arm: StateArm,
         dense_structural: bool,
     ) -> bool {
+        self.prefix_finish_hit_session_with_dense_and_salt(
+            ticket,
+            prefix_len,
+            prefix_slot,
+            snapshot_slot,
+            ids,
+            cache_boundary,
+            session_boundary,
+            pages,
+            lease,
+            reasoning_expected,
+            has_media,
+            arm,
+            dense_structural,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prefix_finish_hit_session_with_dense_and_salt(
+        &mut self,
+        ticket: Option<Ticket>,
+        prefix_len: usize,
+        prefix_slot: i64,
+        snapshot_slot: i64,
+        ids: &[u32],
+        cache_boundary: usize,
+        session_boundary: usize,
+        pages: &[i32],
+        lease: Option<&mut ember_core::PageLease>,
+        reasoning_expected: bool,
+        has_media: bool,
+        arm: StateArm,
+        dense_structural: bool,
+        cache_salt: Option<crate::prefix_cache::CacheSalt>,
+    ) -> bool {
         // Defence in depth: a media request cannot admit a text prefix, but the
         // extension must not become a second store path if that rule is ever
         // bypassed. The session key has no image/audio identity. An MTP hit
@@ -531,7 +743,7 @@ impl Serving {
         let attempted = self.session_cache
             && !has_media
             && cache_boundary > prefix_len
-            && self.snapshot_row_in_ring(snapshot_slot);
+            && self.snapshot_row_storable(snapshot_slot);
         // A hit restored from a reply leaf (`--reply-continue`): once this
         // turn's exact end is its child, the leaf folds into it.
         let continued_reply = self
@@ -568,8 +780,14 @@ impl Serving {
                             // and the old checkpoint cannot stay advertised. A
                             // chain hit always takes a fresh row and adds a
                             // child below.
-                            let key = boot.key(ids[..span].to_vec(), render);
-                            extend_prefix_in_place_with_dense(
+                            let in_place_seq = self
+                                .cached
+                                .iter()
+                                .find(|e| e.slot == prefix_slot)
+                                .map(|e| e.seq);
+                            self.retire_parked_slot_for_eviction_blocking(prefix_slot);
+                            let key = boot.key_with_salt(ids[..span].to_vec(), render, cache_salt);
+                            let out = extend_prefix_in_place_with_dense(
                                 &mut self.cached,
                                 self.page_tokens,
                                 prefix_slot,
@@ -585,7 +803,13 @@ impl Serving {
                                 dense_structural,
                                 &mut self.prefix_seq,
                                 &mut released,
-                            )
+                            );
+                            if out.extended {
+                                if let Some(seq) = in_place_seq {
+                                    self.wide_p2p_hydrated_sources.remove(&seq);
+                                }
+                            }
+                            out
                         } else {
                             // A chain hit with a fresh destination row: add a
                             // child. The parent is the checkpoint this hit
@@ -596,7 +820,7 @@ impl Serving {
                             let parent_pages = prefix_len / page;
                             let stored_pages = span / page;
                             let tail_tokens = span.saturating_sub(prefix_len);
-                            let meta_key = boot.key(Vec::new(), render);
+                            let meta_key = boot.key_with_salt(Vec::new(), render, cache_salt);
                             // A replay can reach a boundary this cache already
                             // advertises (its first play stored it, or a sibling
                             // session sent the same tokens). Inserting a second
@@ -621,8 +845,23 @@ impl Serving {
                                 // its own span.
                                 match pages.get(..stored_pages) {
                                     Some(span_pages) => {
-                                        let key = boot.key(ids[..span].to_vec(), render);
-                                        match insert_checkpoint_releasing_with_victims(
+                                        let key = boot.key_with_salt(
+                                            ids[..span].to_vec(),
+                                            render,
+                                            cache_salt,
+                                        );
+                                        // Admission already hashed the exact prompt for
+                                        // this rank. If the render is gone or busy, or
+                                        // this is a floor checkpoint, extend the parent
+                                        // instead, without waiting on the shared cache.
+                                        let prebuilt_chain = if span == ids.len() {
+                                            self.prompt_tokens.try_lock().ok().and_then(|cache| {
+                                                cache.exact_chain(ids, page, key.domain_digest())
+                                            })
+                                        } else {
+                                            None
+                                        };
+                                        match insert_checkpoint_releasing_with_victims_and_chain(
                                             &mut self.cached,
                                             self.page_tokens,
                                             boot.capacity_pages,
@@ -644,6 +883,7 @@ impl Serving {
                                             &mut self.prefix_hook,
                                             &mut released,
                                             &mut victims,
+                                            prebuilt_chain,
                                         ) {
                                             StoreOutcome::Stored => ExtensionOutcome {
                                                 extended: true,
@@ -663,15 +903,18 @@ impl Serving {
                         self.note_row_releases(&victims);
                         self.note_row_releases(&released);
                         if outcome.extended {
-                            if let Some(link) = self
-                                .cached
-                                .iter_mut()
-                                .find(|entry| entry.slot == snapshot_slot)
-                                .and_then(|entry| entry.link.as_mut())
-                            {
-                                link.stored_alloc = self.ring_alloc_clock;
-                                link.stored_turns = self.turn_clock;
-                            }
+                            let alloc_clock = self.ring_alloc_clock;
+                            let turn_clock = self.turn_clock;
+                            self.cached.mutate_metadata_by_slot(
+                                snapshot_slot,
+                                &mut self.resident_chain_index,
+                                |entry| {
+                                    if let Some(link) = entry.link.as_mut() {
+                                        link.stored_alloc = alloc_clock;
+                                        link.stored_turns = turn_clock;
+                                    }
+                                },
+                            );
                         }
                         let replaced = released.len();
                         self.park_policy_victims(&mut victims);
@@ -725,8 +968,34 @@ impl Serving {
             );
         }
         self.prefix_finish_hit(ticket, prefix_len, prefix_slot, snapshot_slot);
-        if continued_reply && extended {
-            self.fold_continued_reply(prefix_slot);
+        if continued_reply && extended && !self.fold_continued_reply(prefix_slot) {
+            // `insert_checkpoint_releasing_with_victims_and_chain` granted `+1`
+            // budget expecting `fold_continued_reply` to merge `prefix_slot`
+            // into `snapshot_slot` immediately. When `prefix_slot` stayed
+            // pinned by another reader (or forked), re-enforce the exact
+            // branch budget so this branch does not remain at 17 exact
+            // boundaries and cause decode-end `store_reply_row` to skip with
+            // `budget`.
+            let now_ms = self.cache_now_ms();
+            let mut released = Vec::new();
+            cache::enforce_branch_budget(
+                &mut self.cached,
+                snapshot_slot,
+                CHECKPOINTS_PER_CONVERSATION,
+                now_ms,
+                &mut released,
+                &mut self.prefix_hook,
+            );
+            if !released.is_empty() {
+                self.note_row_releases(&released);
+                let replaced = released.len();
+                self.clear_released_entries_caused(released, "budget");
+                self.prefix_hook.invalidated(replaced as u64);
+                self.metrics.session_replaced += replaced as u64;
+            }
+        }
+        if extended {
+            self.sync_wide_parked_checkpoints_if_dirty();
         }
         extended
     }
@@ -755,6 +1024,43 @@ impl Serving {
     /// `reason` names what made the entry unusable in the log line: a page-tag
     /// mismatch, or a restore whose completion row did not report this request's
     /// endpoint (`run_contract`).
+    /// Retire and quarantine the Wide P2P peer source checkpoint that populated
+    /// `refused_slot` after its local restore was refused, while forgetting
+    /// tracking entries for every invalidated member in `entries` so nothing
+    /// leaks. Only `member_slot == refused_slot` is quarantined so healthy
+    /// shared-head ancestors and unrelated sibling conversations in the same
+    /// chain are never falsely quarantined (`c142316`, `rev#10490`).
+    fn quarantine_refused_wide_p2p_sources(
+        &mut self,
+        refused_slot: i64,
+        entries: &[(i64, u64)],
+        reason: &str,
+    ) {
+        if self.wide_p2p_hydrated_sources.is_empty() {
+            return;
+        }
+        let dm = self.rank_world_ref().and_then(|w| w.dual_mode_arc());
+        for &(local_slot, seq) in entries {
+            let Some(src_cid) = self.wide_p2p_hydrated_sources.remove(&seq) else {
+                continue;
+            };
+            if local_slot != refused_slot {
+                continue;
+            }
+            if let Some(dm) = dm.as_ref() {
+                if let Some((owner_rank, owner_row)) = dm.retire_refused_parked_checkpoint(src_cid)
+                {
+                    serve_err!(
+                        "[  warn  ] Wide P2P. rank {} quarantined refused peer checkpoint \
+                         {src_cid} (owner rank {owner_rank}, row {owner_row:?}) after local \
+                         row {local_slot} refused ({reason})",
+                        self.rank
+                    );
+                }
+            }
+        }
+    }
+
     pub(super) fn invalidate_prefix_entry(&mut self, slot: i64, reason: &str) {
         // A live hit may have rewritten this entry's own state row with its
         // split snapshot. Any invalidation of that entry is a row-reuse
@@ -787,10 +1093,22 @@ impl Serving {
         // under the lane.
         if members.iter().any(|&index| self.cached[index].in_use) {
             let mut marked = 0u64;
+            let mut source_keys: Vec<(i64, u64)> = Vec::new();
             for &index in &members {
+                let member_slot = self.cached[index].slot;
+                let member_seq = self.cached[index].seq;
                 self.cached[index].poisoned = true;
+                self.trailing_anchor_gate.forget_slot(member_slot);
+                source_keys.push((member_slot, member_seq));
                 marked += 1;
             }
+            self.prefix_seq = self.prefix_seq.wrapping_add(1);
+            self.quarantine_refused_wide_p2p_sources(slot, &source_keys, reason);
+            // Immediately retire poisoned entries from `DualModeWorldState`'s Wide
+            // P2P lookup (`retain_rank_ids` moves any already-pinned entry to
+            // `pinned_retired` without blocking, so in-flight peer DMA keeps its
+            // pin while no new sibling rank can acquire the poisoned row).
+            self.resync_wide_parked_checkpoints();
             serve_err!(
                 "[  warn  ] Prefix.  deferred {} entr{} in the chain at row {slot} ({reason}): \
                  a live lane still reads the span; the chain is dropped when the last \
@@ -802,6 +1120,8 @@ impl Serving {
         }
         let removed = take_with_descendants(&mut self.cached, |entry| entry.slot == root);
         if !removed.is_empty() {
+            let source_keys: Vec<(i64, u64)> = removed.iter().map(|e| (e.slot, e.seq)).collect();
+            self.quarantine_refused_wide_p2p_sources(slot, &source_keys, reason);
             self.prefix_hook.invalidated(removed.len() as u64);
             serve_err!(
                 "[  warn  ] Prefix.  invalidated {} entr{} in the chain at row {slot}: {reason}",
@@ -809,6 +1129,10 @@ impl Serving {
                 if removed.len() == 1 { "y" } else { "ies" }
             );
         }
+        // Retire every physical snapshot row from `DualModeWorldState` before
+        // dropping KV leases so a sibling rank's BAR1 P2P DMA cannot observe
+        // recycled pages or snapshot state mid-copy.
+        self.retire_p2p_pinned_entries(&removed);
         // Not cleared (the bytes may belong to a new owner), but released.
         self.note_reply_releases(&removed, "invalidated");
         let replies = removed.iter().filter(|entry| entry.is_reply()).count();
@@ -816,5 +1140,809 @@ impl Serving {
             self.prefix_hook.reply_released(replies as u64);
         }
         drop(removed);
+    }
+}
+
+#[cfg(test)]
+mod row5_visibility_tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use ember_core::{EpCodec, EpExpertLayout, PagePool, ParallelismContract};
+
+    use super::*;
+    use crate::dual_mode::p2p_transfer::WidePeerHydrationPolicy;
+    use crate::dual_mode::transfer::{PeerMemoryTable, PeerRankMemory, PeerRowPool};
+    use crate::dual_mode::{DualModeObservation, ExecutionMode};
+    use crate::prefix_cache::CacheSalt;
+    use crate::rank_group::RankWorld;
+    use crate::serve::reply_continue::ReplyTurn;
+    use crate::serve::tests::join_restore_serving;
+    use crate::session::KvPlane;
+    use crate::session_cache::BlockChain;
+
+    const PAGE_TOKENS: usize = 128;
+    const POOL_PAGES: usize = 128;
+    const SNAP_ROWS: usize = 16;
+    const MAX_BATCH: usize = 4;
+
+    fn make_wide_world() -> (Arc<RankWorld>, Arc<PeerMemoryTable>) {
+        let world = RankWorld::with_gate_timeout(vec![0, 1, 2, 3], Duration::from_secs(5))
+            .expect("4-rank world");
+        let contract = ParallelismContract::dp_ep(
+            4,
+            EpCodec::Mxfp8,
+            EpCodec::Mxfp8,
+            EpExpertLayout::Interleaved,
+            false,
+        )
+        .expect("dp4")
+        .with_dp_ep_narrow_lanes(4)
+        .expect("narrow");
+        world.install_parallelism(contract).expect("install");
+        world.init_dp_ep_router(MAX_BATCH, 4096);
+        let dm = world.dual_mode_arc().expect("dual mode");
+        let _ = dm.observe_wave(DualModeObservation {
+            active_lanes: 32,
+            active_fleet_pages: 0,
+            pages_per_rank: POOL_PAGES,
+            min_peer_free_pages: POOL_PAGES,
+            pending_mirror_pages: 0,
+        });
+        assert_eq!(dm.active_mode(), ExecutionMode::Wide);
+        let ranks: Vec<PeerRankMemory> = (0..4)
+            .map(|r| {
+                let base = ((r + 1) as u64) << 40;
+                PeerRankMemory {
+                    rank: r,
+                    context: (r + 1) as u64,
+                    kv_planes: (0..2u64)
+                        .map(|p| KvPlane {
+                            va: base + (p + 1) * 0x0100_0000,
+                            page_bytes: 64,
+                            pages: POOL_PAGES as u64,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    state_pool: PeerRowPool {
+                        base_va: base + 0x2000_0000,
+                        row_stride: 128,
+                        rows: SNAP_ROWS,
+                    },
+                    state_block_rows: 1,
+                    histogram_pool: None,
+                }
+            })
+            .collect();
+        let table = Arc::new(PeerMemoryTable::new(ranks.clone()).expect("peer table"));
+        for rm in ranks {
+            let _ = dm.register_peer_memory(rm).expect("register peer");
+        }
+        (world, table)
+    }
+
+    fn make_rank_serving(rank: usize, world: &Arc<RankWorld>) -> Serving {
+        let mut s = join_restore_serving(PAGE_TOKENS);
+        s.rank = rank;
+        s.test_world = Some(Arc::clone(world));
+        s.max_batch = MAX_BATCH;
+        s.kv_pool = Some(PagePool::new(POOL_PAGES));
+        if let Some(boot) = s.prefix_boot.as_mut() {
+            boot.capacity_pages = Some(POOL_PAGES as u64);
+        }
+        s.mtp = true;
+        s.prefix_cache = true;
+        s.session_cache = true;
+        s.exact_resume = true;
+        s.exact_continue = true;
+        crate::serve::tests::declare_restore_graph(&mut s);
+        s.contracts.model.graphs.push(ember_core::GraphContract {
+            pending_token: Some("request_pending_token".to_string()),
+            name: "resume1".to_string(),
+            kind: crate::contract_stage::kind::RESUME,
+            state_rows_per_request: 1,
+            draft_cursor_lag: None,
+            inputs: Vec::new(),
+        });
+        s.slot_lo = (MAX_BATCH + 1) as i64;
+        s.slot_hi = (SNAP_ROWS - 1) as i64;
+        s.snapshot_row_lo = s.slot_lo;
+        s.next_slot = s.slot_lo;
+        s.snapshot_pages = vec![0..0; SNAP_ROWS];
+        s.kv_planes = (0..2u64)
+            .map(|p| KvPlane {
+                va: (((rank + 1) as u64) << 40) + (p + 1) * 0x0100_0000,
+                page_bytes: 64,
+                pages: POOL_PAGES as u64,
+                ..Default::default()
+            })
+            .collect();
+        s
+    }
+
+    #[test]
+    fn store_prefix_and_session_extension_immediately_publish_to_sibling_wide_p2p() {
+        let (world, _table) = make_wide_world();
+        let mut r0 = make_rank_serving(0, &world);
+        let dm = world.dual_mode_arc().expect("dual mode");
+        let geom = dm.transfer_geometry(PAGE_TOKENS);
+        let policy = WidePeerHydrationPolicy::default();
+        let dm_domain = CacheSalt::dual_mode_domain(None);
+
+        // 1. Store a 16-page (2,048-token) prefix via `store_prefix` on Rank 0
+        //    WITHOUT calling `sync_wide_parked_checkpoints_if_dirty` manually.
+        let base_prefix: Vec<u32> = (0..(16 * PAGE_TOKENS) as u32).map(|i| 10_000 + i).collect();
+        let mut lease0 = Some(r0.kv_pool.as_ref().unwrap().lease(16).expect("lease0"));
+        let pages0: Vec<i32> = lease0
+            .as_ref()
+            .unwrap()
+            .pages()
+            .iter()
+            .map(|&p| p as i32)
+            .collect();
+        assert!(r0.prefix_store_with_dense(
+            &base_prefix,
+            base_prefix.len(),
+            base_prefix.len(),
+            false,
+            6,
+            i64::from(pages0[0]),
+            &pages0,
+            lease0.as_mut(),
+            16,
+            StateArm::Speculative,
+            &[],
+            false,
+            false,
+        ));
+        assert!(
+            dm.has_wide_peer_parked_checkpoints(1),
+            "store_prefix must immediately publish parked checkpoint to sibling ranks"
+        );
+
+        let mut prompt1 = base_prefix.clone();
+        prompt1.extend((0..32u32).map(|i| 500_000 + i));
+        let chain1 = BlockChain::new(PAGE_TOKENS, dm_domain, &prompt1);
+        let pinned1 = dm
+            .acquire_wide_peer_hydration(
+                1,
+                6,
+                chain1.hashes(),
+                prompt1.len(),
+                Some(&prompt1),
+                0,
+                &BTreeSet::new(),
+                POOL_PAGES,
+                geom,
+                policy,
+                false,
+            )
+            .expect("acquire1")
+            .expect("sibling rank 1 must immediately see Rank 0's store_prefix checkpoint");
+        assert_eq!(pinned1.hit_tokens, base_prefix.len());
+        assert_eq!(pinned1.saved_tokens, base_prefix.len());
+        drop(pinned1);
+
+        // 2. Extend Rank 0's prefix via `prefix_finish_hit_session_with_dense`
+        //    to 28 pages (3,584 tokens) WITHOUT manual sync -> Rank 1 must
+        //    immediately discover the deeper 3,584-token checkpoint.
+        let mut deeper_prefix = base_prefix.clone();
+        deeper_prefix.extend((0..(12 * PAGE_TOKENS) as u32).map(|i| 50_000 + i));
+        let mut suffix_lease = Some(
+            r0.kv_pool
+                .as_ref()
+                .unwrap()
+                .lease(12)
+                .expect("suffix lease"),
+        );
+        let mut all_pages = pages0;
+        all_pages.extend(
+            suffix_lease
+                .as_ref()
+                .unwrap()
+                .pages()
+                .iter()
+                .map(|&p| p as i32),
+        );
+        // Simulate admission pinning slot 6 before finishing the extended hit.
+        r0.cached
+            .iter_mut()
+            .find(|e| e.slot == 6)
+            .expect("slot 6")
+            .in_use = true;
+        assert!(r0.prefix_finish_hit_session_with_dense(
+            None,
+            base_prefix.len(),
+            6,
+            7,
+            &deeper_prefix,
+            deeper_prefix.len(),
+            deeper_prefix.len(),
+            &all_pages,
+            suffix_lease.as_mut(),
+            false,
+            false,
+            StateArm::Speculative,
+            false,
+        ));
+
+        let mut prompt2 = deeper_prefix.clone();
+        prompt2.extend((0..32u32).map(|i| 600_000 + i));
+        let chain2 = BlockChain::new(PAGE_TOKENS, dm_domain, &prompt2);
+        let pinned2 = dm
+            .acquire_wide_peer_hydration(
+                1,
+                7,
+                chain2.hashes(),
+                prompt2.len(),
+                Some(&prompt2),
+                base_prefix.len(),
+                &BTreeSet::new(),
+                POOL_PAGES,
+                geom,
+                policy,
+                false,
+            )
+            .expect("acquire2")
+            .expect("sibling rank 1 must immediately see Rank 0's extended session checkpoint");
+        assert_eq!(pinned2.hit_tokens, deeper_prefix.len());
+        assert_eq!(
+            pinned2.saved_tokens,
+            deeper_prefix.len() - base_prefix.len()
+        );
+    }
+
+    #[test]
+    fn invalidate_prefix_entry_while_in_use_immediately_retires_poisoned_row_from_wide_p2p() {
+        let (world, _table) = make_wide_world();
+        let mut r0 = make_rank_serving(0, &world);
+        let dm = world.dual_mode_arc().expect("dual mode");
+        let geom = dm.transfer_geometry(PAGE_TOKENS);
+        let policy = WidePeerHydrationPolicy::default();
+        let dm_domain = CacheSalt::dual_mode_domain(None);
+
+        let prefix: Vec<u32> = (0..(16 * PAGE_TOKENS) as u32).map(|i| 20_000 + i).collect();
+        let mut lease = Some(r0.kv_pool.as_ref().unwrap().lease(16).expect("lease"));
+        let pages: Vec<i32> = lease
+            .as_ref()
+            .unwrap()
+            .pages()
+            .iter()
+            .map(|&p| p as i32)
+            .collect();
+        assert!(r0.prefix_store_with_dense(
+            &prefix,
+            prefix.len(),
+            prefix.len(),
+            false,
+            8,
+            i64::from(pages[0]),
+            &pages,
+            lease.as_mut(),
+            16,
+            StateArm::Speculative,
+            &[],
+            false,
+            false,
+        ));
+        let mut prompt = prefix.clone();
+        prompt.extend((0..32u32).map(|i| 700_000 + i));
+        let chain = BlockChain::new(PAGE_TOKENS, dm_domain, &prompt);
+
+        // Sanity: visible before poisoning, and keep an existing peer P2P pin
+        // live across `invalidate_prefix_entry` to prove non-blocking retirement
+        // (`pinned_retired`) preserves in-flight peer DMA while hiding the row
+        // from any new sibling lookup.
+        let existing_pin = dm
+            .acquire_wide_peer_hydration(
+                1,
+                8,
+                chain.hashes(),
+                prompt.len(),
+                Some(&prompt),
+                0,
+                &BTreeSet::new(),
+                POOL_PAGES,
+                geom,
+                policy,
+                false,
+            )
+            .expect("acquire before poison")
+            .expect("peer 1 pins before poison");
+
+        // Mark `in_use = true` and poison via `invalidate_prefix_entry`: entry
+        // stays deferred locally while its reader drains, MUST NOT deadlock on
+        // `existing_pin`, MUST keep `is_slot_p2p_pinned(8)` true for in-flight
+        // DMA, and MUST disappear immediately from `DualModeWorldState` so new
+        // sibling lookups cannot acquire the poisoned row.
+        r0.cached
+            .iter_mut()
+            .find(|e| e.slot == 8)
+            .expect("slot 8")
+            .in_use = true;
+        r0.invalidate_prefix_entry(8, "test_poison_in_use");
+        assert!(r0.cached.iter().any(|e| e.slot == 8 && e.poisoned));
+        assert!(
+            r0.is_slot_p2p_pinned(8),
+            "in-flight peer P2P pin must remain active until DMA completes"
+        );
+        assert!(
+            dm.acquire_wide_peer_hydration(
+                2,
+                8,
+                chain.hashes(),
+                prompt.len(),
+                Some(&prompt),
+                0,
+                &BTreeSet::new(),
+                POOL_PAGES,
+                geom,
+                policy,
+                false,
+            )
+            .expect("acquire after poison")
+            .is_none(),
+            "poisoned in_use entry must be immediately retired from Wide P2P lookup"
+        );
+        drop(existing_pin);
+        assert!(
+            !r0.is_slot_p2p_pinned(8),
+            "pin must clear once the in-flight peer guard drops"
+        );
+    }
+
+    #[test]
+    fn store_reply_row_immediately_publishes_to_sibling_wide_p2p() {
+        let (world, _table) = make_wide_world();
+        let mut r0 = make_rank_serving(0, &world);
+        let dm = world.dual_mode_arc().expect("dual mode");
+        let geom = dm.transfer_geometry(PAGE_TOKENS);
+        let policy = WidePeerHydrationPolicy::default();
+        let dm_domain = CacheSalt::dual_mode_domain(None);
+
+        // Park parent prompt checkpoint (16 pages = 2,048 tokens) at slot 6.
+        let parent_tokens: Vec<u32> = (0..(16 * PAGE_TOKENS) as u32).map(|i| 30_000 + i).collect();
+        let mut parent_lease = Some(
+            r0.kv_pool
+                .as_ref()
+                .unwrap()
+                .lease(16)
+                .expect("parent lease"),
+        );
+        let parent_pages: Vec<i32> = parent_lease
+            .as_ref()
+            .unwrap()
+            .pages()
+            .iter()
+            .map(|&p| p as i32)
+            .collect();
+        assert!(r0.prefix_store_with_dense(
+            &parent_tokens,
+            parent_tokens.len(),
+            parent_tokens.len(),
+            false,
+            6,
+            i64::from(parent_pages[0]),
+            &parent_pages,
+            parent_lease.as_mut(),
+            16,
+            StateArm::Speculative,
+            &[],
+            false,
+            false,
+        ));
+
+        // Park a 12-page (1,536-token) reply row at slot 9 via `store_reply_row`
+        // WITHOUT calling `sync_wide_parked_checkpoints_if_dirty` manually.
+        let reply_tokens: Vec<u32> = (0..(12 * PAGE_TOKENS) as u32).map(|i| 90_000 + i).collect();
+        let mut full_tokens = parent_tokens.clone();
+        full_tokens.extend_from_slice(&reply_tokens);
+        let mut reply_lease = r0.kv_pool.as_ref().unwrap().lease(12).expect("reply lease");
+        let mut all_pages = parent_pages;
+        all_pages.extend(reply_lease.pages().iter().map(|&p| p as i32));
+        let turn = ReplyTurn {
+            prompt: &parent_tokens,
+            reply: &reply_tokens,
+            reasoning_expected: false,
+            cache_salt: None,
+            page_base: i64::from(all_pages[0]),
+            pages: &all_pages,
+        };
+        let plan = r0
+            .reply_plan(&turn, parent_tokens.len())
+            .expect("reply plan");
+        r0.store_reply_row(9, &turn, plan, Some(&mut reply_lease))
+            .expect("store_reply_row");
+
+        // Sibling Rank 1 receiving the next turn (parent + reply + user suffix)
+        // must immediately match the full 3,584-token reply checkpoint over P2P.
+        let mut next_turn = full_tokens.clone();
+        next_turn.extend((0..32u32).map(|i| 800_000 + i));
+        let chain = BlockChain::new(PAGE_TOKENS, dm_domain, &next_turn);
+        let pinned = dm
+            .acquire_wide_peer_hydration(
+                1,
+                9,
+                chain.hashes(),
+                next_turn.len(),
+                Some(&next_turn),
+                parent_tokens.len(),
+                &BTreeSet::new(),
+                POOL_PAGES,
+                geom,
+                policy,
+                false,
+            )
+            .expect("acquire reply")
+            .expect("sibling rank 1 must immediately see Rank 0's store_reply_row checkpoint");
+        assert_eq!(pinned.hit_tokens, full_tokens.len());
+        assert_eq!(pinned.saved_tokens, reply_tokens.len());
+    }
+
+    #[test]
+    fn invalidate_refused_hydrated_entry_quarantines_peer_source_in_both_deferred_and_immediate_paths(
+    ) {
+        for in_use in [true, false] {
+            let (world, _table) = make_wide_world();
+            let mut r0 = make_rank_serving(0, &world);
+            let mut r1 = make_rank_serving(1, &world);
+            let dm = world.dual_mode_arc().expect("dual mode");
+            let geom = dm.transfer_geometry(PAGE_TOKENS);
+            let policy = WidePeerHydrationPolicy::default();
+            let dm_domain = CacheSalt::dual_mode_domain(None);
+
+            // Rank 0 parks a 16-page prefix at slot 8 (published immediately to
+            // `DualModeWorldState`).
+            let prefix: Vec<u32> = (0..(16 * PAGE_TOKENS) as u32)
+                .map(|i| 50_000 + i + if in_use { 0 } else { 10_000 })
+                .collect();
+            let mut lease0 = Some(r0.kv_pool.as_ref().unwrap().lease(16).expect("lease0"));
+            let pages0: Vec<i32> = lease0
+                .as_ref()
+                .unwrap()
+                .pages()
+                .iter()
+                .map(|&p| p as i32)
+                .collect();
+            assert!(r0.prefix_store_with_dense(
+                &prefix,
+                prefix.len(),
+                prefix.len(),
+                false,
+                8,
+                i64::from(pages0[0]),
+                &pages0,
+                lease0.as_mut(),
+                16,
+                StateArm::Speculative,
+                &[],
+                false,
+                false,
+            ));
+
+            let mut prompt = prefix.clone();
+            prompt.extend((0..32u32).map(|i| 950_000 + i));
+            let chain = BlockChain::new(PAGE_TOKENS, dm_domain, &prompt);
+
+            // Rank 1 acquires Rank 0's checkpoint via Wide P2P and installs a
+            // local hydrated entry at slot 8 stamped with `src_cid`.
+            let acquired = dm
+                .acquire_wide_peer_hydration(
+                    1,
+                    8,
+                    chain.hashes(),
+                    prompt.len(),
+                    Some(&prompt),
+                    0,
+                    &BTreeSet::new(),
+                    POOL_PAGES,
+                    geom,
+                    policy,
+                    false,
+                )
+                .expect("acquire")
+                .expect("Rank 0 source must be visible before refusal");
+            let src_cid = acquired.pin.checkpoint_id();
+            drop(acquired);
+
+            let mut lease1 = Some(r1.kv_pool.as_ref().unwrap().lease(16).expect("lease1"));
+            let pages1: Vec<i32> = lease1
+                .as_ref()
+                .unwrap()
+                .pages()
+                .iter()
+                .map(|&p| p as i32)
+                .collect();
+            assert!(r1.prefix_store_with_dense(
+                &prefix,
+                prefix.len(),
+                prefix.len(),
+                false,
+                8,
+                i64::from(pages1[0]),
+                &pages1,
+                lease1.as_mut(),
+                16,
+                StateArm::Speculative,
+                &[],
+                false,
+                false,
+            ));
+            let local_seq = r1
+                .cached
+                .iter_mut()
+                .find(|e| e.slot == 8)
+                .map(|e| {
+                    e.in_use = in_use;
+                    e.seq
+                })
+                .expect("r1 slot 8");
+            r1.wide_p2p_hydrated_sources.insert(local_seq, src_cid);
+
+            // Simulated `restore1` refusal on Rank 1 invalidates slot 8.
+            r1.invalidate_prefix_entry(8, "restore1 status 3, error 72");
+            assert!(
+                !r1.wide_p2p_hydrated_sources.contains_key(&local_seq),
+                "source tracking entry must be consumed on invalidation (in_use={in_use})"
+            );
+
+            // Even after Rank 0 forces a full resync, neither Rank 1 (Retry #2)
+            // nor Rank 2 may re-hydrate the refused Rank 0 checkpoint.
+            r0.resync_wide_parked_checkpoints();
+            for dst_rank in [1usize, 2usize] {
+                assert!(
+                    dm.acquire_wide_peer_hydration(
+                        dst_rank,
+                        8,
+                        chain.hashes(),
+                        prompt.len(),
+                        Some(&prompt),
+                        0,
+                        &BTreeSet::new(),
+                        POOL_PAGES,
+                        geom,
+                        policy,
+                        false,
+                    )
+                    .expect("retry acquire")
+                    .is_none(),
+                    "refused peer source must stay quarantined after Rank 0 resync \
+                     (dst_rank={dst_rank}, in_use={in_use})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalidate_refused_leaf_does_not_quarantine_healthy_shared_ancestor_peer_source() {
+        let (world, _table) = make_wide_world();
+        let mut r0 = make_rank_serving(0, &world);
+        let mut r1 = make_rank_serving(1, &world);
+        let mut r2 = make_rank_serving(2, &world);
+        let dm = world.dual_mode_arc().expect("dual mode");
+        let geom = dm.transfer_geometry(PAGE_TOKENS);
+        let policy = WidePeerHydrationPolicy::default();
+        let dm_domain = CacheSalt::dual_mode_domain(None);
+
+        // Rank 0 parks a healthy 16-page shared system-prompt head at slot 6.
+        let head_tokens: Vec<u32> = (0..(16 * PAGE_TOKENS) as u32).map(|i| 10_000 + i).collect();
+        let mut head_lease0 = Some(r0.kv_pool.as_ref().unwrap().lease(16).expect("head lease0"));
+        let head_pages0: Vec<i32> = head_lease0
+            .as_ref()
+            .unwrap()
+            .pages()
+            .iter()
+            .map(|&p| p as i32)
+            .collect();
+        assert!(r0.prefix_store_with_dense(
+            &head_tokens,
+            head_tokens.len(),
+            head_tokens.len(),
+            false,
+            6,
+            i64::from(head_pages0[0]),
+            &head_pages0,
+            head_lease0.as_mut(),
+            16,
+            StateArm::Speculative,
+            &[],
+            false,
+            false,
+        ));
+
+        // Rank 2 parks a 28-page leaf extending `head_tokens` at slot 7.
+        let mut leaf_tokens = head_tokens.clone();
+        leaf_tokens.extend((0..(12 * PAGE_TOKENS) as u32).map(|i| 40_000 + i));
+        let mut leaf_lease2 = Some(r2.kv_pool.as_ref().unwrap().lease(28).expect("leaf lease2"));
+        let leaf_pages2: Vec<i32> = leaf_lease2
+            .as_ref()
+            .unwrap()
+            .pages()
+            .iter()
+            .map(|&p| p as i32)
+            .collect();
+        assert!(r2.prefix_store_with_dense(
+            &leaf_tokens,
+            leaf_tokens.len(),
+            leaf_tokens.len(),
+            false,
+            7,
+            i64::from(leaf_pages2[0]),
+            &leaf_pages2,
+            leaf_lease2.as_mut(),
+            28,
+            StateArm::Speculative,
+            &[],
+            false,
+            false,
+        ));
+
+        let mut head_probe = head_tokens.clone();
+        head_probe.extend((0..32u32).map(|i| 900_000 + i));
+        let head_chain = BlockChain::new(PAGE_TOKENS, dm_domain, &head_probe);
+        let head_cid = dm
+            .acquire_wide_peer_hydration(
+                1,
+                6,
+                head_chain.hashes(),
+                head_probe.len(),
+                Some(&head_probe),
+                0,
+                &BTreeSet::new(),
+                POOL_PAGES,
+                geom,
+                policy,
+                false,
+            )
+            .expect("acquire head")
+            .expect("head visible")
+            .pin
+            .checkpoint_id();
+
+        let mut leaf_probe = leaf_tokens.clone();
+        leaf_probe.extend((0..32u32).map(|i| 950_000 + i));
+        let leaf_chain = BlockChain::new(PAGE_TOKENS, dm_domain, &leaf_probe);
+        let leaf_cid = dm
+            .acquire_wide_peer_hydration(
+                1,
+                7,
+                leaf_chain.hashes(),
+                leaf_probe.len(),
+                Some(&leaf_probe),
+                0,
+                &BTreeSet::new(),
+                POOL_PAGES,
+                geom,
+                policy,
+                false,
+            )
+            .expect("acquire leaf")
+            .expect("leaf visible")
+            .pin
+            .checkpoint_id();
+        assert_ne!(head_cid, leaf_cid);
+
+        // Rank 1 holds a chained parent (slot 6, hydrated from Rank 0 `head_cid`)
+        // and child (slot 7, hydrated from Rank 2 `leaf_cid`).
+        let mut r1_lease = Some(r1.kv_pool.as_ref().unwrap().lease(28).expect("r1 lease"));
+        let r1_pages: Vec<i32> = r1_lease
+            .as_ref()
+            .unwrap()
+            .pages()
+            .iter()
+            .map(|&p| p as i32)
+            .collect();
+        assert!(r1.prefix_store_with_dense(
+            &head_tokens,
+            head_tokens.len(),
+            head_tokens.len(),
+            false,
+            6,
+            i64::from(r1_pages[0]),
+            &r1_pages[..16],
+            r1_lease.as_mut(),
+            16,
+            StateArm::Speculative,
+            &[],
+            false,
+            false,
+        ));
+        let head_seq = r1
+            .cached
+            .iter()
+            .find(|e| e.slot == 6)
+            .expect("r1 parent slot 6")
+            .seq;
+        r1.wide_p2p_hydrated_sources.insert(head_seq, head_cid);
+
+        // Add slot 7 as a chain child of slot 6 using the remaining 12 pages.
+        let boot = r1.prefix_boot.clone().expect("boot");
+        let leaf_key = store_key_with_salt(
+            &boot,
+            &leaf_tokens,
+            false,
+            &r1.render,
+            leaf_tokens.len(),
+            None,
+        )
+        .expect("leaf key");
+        let mut released = Vec::new();
+        let mut victims = Vec::new();
+        let outcome = insert_checkpoint_releasing_with_victims_and_chain(
+            &mut r1.cached,
+            PAGE_TOKENS,
+            boot.capacity_pages,
+            1,
+            leaf_key,
+            7,
+            Some(6),
+            i64::from(r1_pages[0]),
+            r1_pages,
+            r1_lease.as_mut(),
+            0,
+            28,
+            StateArm::Speculative,
+            CHECKPOINTS_PER_CONVERSATION,
+            &mut r1.prefix_seq,
+            &mut r1.prefix_hook,
+            &mut released,
+            &mut victims,
+            None,
+        );
+        assert!(matches!(outcome, StoreOutcome::Stored));
+        let leaf_seq = r1
+            .cached
+            .front()
+            .filter(|e| e.slot == 7)
+            .expect("r1 child slot 7")
+            .seq;
+        r1.wide_p2p_hydrated_sources.insert(leaf_seq, leaf_cid);
+
+        // Refusing the child leaf (slot 7) invalidates the local chain on Rank 1
+        // and clears BOTH tracking entries from `wide_p2p_hydrated_sources`, but
+        // MUST quarantine ONLY Rank 2's refused `leaf_cid` while leaving Rank 0's
+        // healthy shared-head `head_cid` live and hydratable for sibling Rank 3.
+        r1.invalidate_prefix_entry(7, "restore1 status 3, error 72");
+        assert!(
+            r1.wide_p2p_hydrated_sources.is_empty(),
+            "all dropped chain members must be removed from wide_p2p_hydrated_sources"
+        );
+        r2.resync_wide_parked_checkpoints();
+        assert!(
+            dm.acquire_wide_peer_hydration(
+                3,
+                7,
+                leaf_chain.hashes(),
+                leaf_probe.len(),
+                Some(&leaf_probe),
+                head_tokens.len(),
+                &BTreeSet::new(),
+                POOL_PAGES,
+                geom,
+                policy,
+                false,
+            )
+            .expect("acquire quarantined leaf")
+            .is_none(),
+            "refused leaf peer source (Rank 2) must be quarantined"
+        );
+        let head_still_live = dm
+            .acquire_wide_peer_hydration(
+                3,
+                6,
+                head_chain.hashes(),
+                head_probe.len(),
+                Some(&head_probe),
+                0,
+                &BTreeSet::new(),
+                POOL_PAGES,
+                geom,
+                policy,
+                false,
+            )
+            .expect("acquire healthy head")
+            .expect("healthy shared-head ancestor (Rank 0) must NOT be falsely quarantined");
+        assert_eq!(head_still_live.pin.checkpoint_id(), head_cid);
     }
 }

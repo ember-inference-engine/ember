@@ -1857,13 +1857,13 @@
   },
   "unknown_asset": {
     "verify": {
-      "err": "manifest: unsupported runtime frontend asset \"vision\"; only tokenizer, chat_template, deepseek_encoder are supported"
+      "err": "manifest: unsupported runtime frontend asset \"vision\"; only tokenizer, chat_template, deepseek_encoder, kindle.nodes, kindle.kernels are supported"
     },
     "assets": {
-      "err": "manifest: unsupported runtime frontend asset \"vision\"; only tokenizer, chat_template, deepseek_encoder are supported"
+      "err": "manifest: unsupported runtime frontend asset \"vision\"; only tokenizer, chat_template, deepseek_encoder, kindle.nodes, kindle.kernels are supported"
     },
     "facts": {
-      "err": "manifest: unsupported runtime frontend asset \"vision\"; only tokenizer, chat_template, deepseek_encoder are supported"
+      "err": "manifest: unsupported runtime frontend asset \"vision\"; only tokenizer, chat_template, deepseek_encoder, kindle.nodes, kindle.kernels are supported"
     },
     "directory": {
       "ok": {

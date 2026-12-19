@@ -91,7 +91,7 @@ fn a_vocabulary_parallel_catalog_routes_filtered_sampling_to_dense() {
     // one-lane cohort keeps the mask's speculative arm, while a filtered one
     // is priced dense before any rung is staged and charges no probe.
     let mut supported = test_live(pair().0);
-    supported.ids = vec![1, 2, 3, 4];
+    supported.ids = vec![1, 2, 3, 4].into();
     supported.budget = 1;
     supported.sampling = fine;
     let report = serving.plan_report(
@@ -112,7 +112,7 @@ fn a_vocabulary_parallel_catalog_routes_filtered_sampling_to_dense() {
     );
 
     let mut filtered = test_live(pair().0);
-    filtered.ids = vec![1, 2, 3, 4];
+    filtered.ids = vec![1, 2, 3, 4].into();
     filtered.budget = 1;
     filtered.sampling = greedy;
     let report = serving.plan_report(
@@ -141,7 +141,7 @@ fn a_vocabulary_parallel_catalog_routes_filtered_sampling_to_dense() {
 fn a_filtered_batch_lane_stages_the_dense_prefill_ladder() {
     let mut serving = vocabulary_parallel_serving(SpecSampler::VocabularyUnfiltered);
     let mut lane = test_live(pair().0);
-    lane.ids = (0..16).collect();
+    lane.ids = (0..16).collect::<Vec<_>>().into();
     lane.budget = 1;
     lane.pages = vec![1, 2, 3, 4];
     lane.sampling = filtered_sampling();
@@ -187,7 +187,7 @@ fn a_filtered_batch_lane_stages_the_dense_prefill_ladder() {
 fn a_logprob_batch_lane_stages_the_dense_prefill_ladder() {
     let mut serving = vocabulary_parallel_serving(SpecSampler::VocabularyUnfiltered);
     let mut lane = test_live(pair().0);
-    lane.ids = (0..16).collect();
+    lane.ids = (0..16).collect::<Vec<_>>().into();
     lane.budget = 1;
     lane.pages = vec![1, 2, 3, 4];
     lane.sampling = unfiltered_sampling();

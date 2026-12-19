@@ -1,3 +1,5 @@
+//! Bounded serving-stream drains on the admission and prefill path (#998,
+//! restore hang).
 //!
 //! `cuStreamSynchronize` has no deadline. A prefill rung parked in a
 //! device-side peer wait (a TP collective, the Engram readiness barrier, a
@@ -8,7 +10,7 @@
 //! - completion inside [`SERVING_STREAM_BOUND`] behaves exactly as before;
 //! - an expired bound is a rank fault. A wedged stream cannot be cancelled in
 //!   process and every later launch queues behind it, so a retryable
-//!   wave-scoped 503 that keeps serving would only move the hang to
+//!   wave-scoped 503 that keeps serving (#1125) would only move the hang to
 //!   the next request. The rank requests a fault stop instead
 //!   ([`super::shutdown::request_fault`]): the world aborts, clients get the
 //!   typed `503 server_shutdown`, `/health` turns 503, and the process exits
@@ -33,6 +35,8 @@ use std::time::{Duration, Instant};
 /// world launch gate and the plan board use the same 30 s.
 pub(crate) const SERVING_STREAM_BOUND: Duration = Duration::from_secs(30);
 
+/// The longest one decode-path driver wait may take (#998, the second half of
+/// the restore hang).
 ///
 /// A decode round is milliseconds, a prefill chunk under a second on every
 /// shipped package, and the first launch after boot adds only the graph
@@ -41,6 +45,12 @@ pub(crate) const SERVING_STREAM_BOUND: Duration = Duration::from_secs(30);
 /// no legitimate decode-path wait reaches it: the largest first rung measured
 /// is a 128k chunk, seconds at worst.
 pub(crate) const DECODE_STREAM_BOUND: Duration = Duration::from_secs(30);
+
+/// The longest one *offline* launch wait may take (a replay or inference
+/// ladder, a checkpoint readback). Not a serving wait, so it ends in a typed
+/// error instead of a fault stop; 300 s leaves room for a cold 128k prefill on
+/// one card without turning a slow run into a false stall.
+pub(crate) const OFFLINE_STREAM_BOUND: Duration = Duration::from_secs(300);
 
 impl super::Serving {
     /// Drain the serving stream within [`SERVING_STREAM_BOUND`]. The bounded
@@ -107,6 +117,11 @@ impl super::Serving {
         let Some((frame, slot)) = record else {
             return;
         };
+        // Post-stall diagnostic read: `self.stream` has just timed out and is
+        // wedged (`CU_STREAM_NON_BLOCKING`), so enqueueing a stream-ordered
+        // readback on `self.stream` would block behind the stalled kernel.
+        // Use the legacy stream-0 synchronous read bounded by the armed stop
+        // deadline instead.
         match crate::session::read_record_header_at(&self.s, frame, slot) {
             Ok(header) => serve_err!(
                 "[  STALL ] Record.  rank {} frame {frame} slot {slot}: {header:?}",
@@ -125,7 +140,7 @@ impl super::Serving {
 //
 // Replacing `cuStreamSynchronize` with the event-query poll would put the
 // poll's 50 µs -> 1 ms sleep quantum inside every decode round. The waits
-// microscope measured that quantum as the size of the whole
+// microscope (docs/1148) measured that quantum as the size of the whole
 // C1/C32 host gap ("a 1 ms poll quantum inside a 6.2 ms round"), and the
 // card's own completion wake is 14 µs. So the decode path keeps the driver's
 // sync — under `CU_CTX_SCHED_AUTO` it spins while contexts <= CPUs — and
@@ -693,6 +708,11 @@ impl super::Serving {
     }
 
     /// Turn a fence's poll end into proof of completion.
+    ///
+    /// `Done` is proof. `Stopped` is not, and the caller keeps the launch's
+    /// staging frames and pages. `Expired` faults the rank and writes the
+    /// #1155 dump from *this* thread — the poll returned, so the completion
+    /// row can be read and named with its header — and is also not proof.
     pub(crate) fn fence_wait_end(
         &self,
         site: &'static str,
@@ -1028,7 +1048,8 @@ fn watch_arm_and_disarm_cost() {
     }
     let elapsed = start.elapsed();
     println!(
-        "watch arm+disarm: {:.1} ns/wait ({N} waits in {elapsed:?})",
+        "watch arm+disarm: {:.1} ns/wait ({N} waits in {elapsed:?}); \
+         docs/1148's poll quantum is 1 ms and the card wake 14 us",
         elapsed.as_nanos() as f64 / f64::from(N)
     );
 }

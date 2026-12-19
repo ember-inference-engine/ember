@@ -30,12 +30,7 @@
 //! arg 8 to each rank's own `device-0 + 0x20`. With `own` (the default) the
 //! official runtime's behaviour is reproduced and a four-rank GPU run measured
 //! 40 of 40 prompt lengths 129..256 answering, twice, against 2 of 40 under
-//! legacy. No policy cuts a final remainder by default.
-//!
-//! `--prefill-avoid-prefill256` restores the old cut for diagnosis only: it
-//! splits a 129..256-token final remainder into 128-token launches when the
-//! package declares a rung of at most 128 tokens. See
-//! [`set_avoid_prefill256_final`].
+//! legacy. No policy cuts a final remainder.
 //!
 //! # Piped rungs
 //!
@@ -52,53 +47,6 @@
 //! It applies to every package, including one without the marker whose chunk is
 //! 8,192: that package's image ladder uses 4,096-token windows where it used
 //! 8,192 before. Text selection on a package without the marker is unchanged.
-
-use std::sync::atomic::{AtomicBool, Ordering};
-
-static AVOID_PREFILL256_FINAL: AtomicBool = AtomicBool::new(false);
-
-/// Enable (or disable) the diagnostic final-chunk cut. Set once at boot from
-/// `--prefill-avoid-prefill256`.
-pub(crate) fn set_avoid_prefill256_final(avoid: bool) {
-    AVOID_PREFILL256_FINAL.store(avoid, Ordering::Relaxed);
-}
-
-#[must_use]
-pub(crate) fn avoid_prefill256_final() -> bool {
-    #[cfg(test)]
-    if let Some(avoid) = AVOID_PREFILL256_FINAL_TEST.with(std::cell::Cell::get) {
-        return avoid;
-    }
-    AVOID_PREFILL256_FINAL.load(Ordering::Relaxed)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Per-thread override for tests that need the diagnostic cut without
-    /// racing the process-wide boot setting.
-    static AVOID_PREFILL256_FINAL_TEST: std::cell::Cell<Option<bool>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// Run `f` with the diagnostic final-chunk cut forced on or off in this thread.
-#[cfg(test)]
-pub(crate) fn with_prefill256_avoidance<R>(avoid: bool, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<bool>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            AVOID_PREFILL256_FINAL_TEST.with(|slot| slot.set(self.0));
-        }
-    }
-    let previous = AVOID_PREFILL256_FINAL_TEST.with(|slot| slot.replace(Some(avoid)));
-    let _restore = Restore(previous);
-    f()
-}
-
-///
-#[must_use]
-pub(crate) fn is_prefill256(capacity: usize, name: &str) -> bool {
-    capacity == 256 || prefill_rung_tail(name).is_some_and(|t| t == "256" || t.starts_with("256-"))
-}
 
 /// A prefill rung's name after its operation prefix: `prefill8192-pipe` ->
 /// `8192-pipe`, `terminal_prefill256-no-mtp` -> `256-no-mtp`. `None` for a
@@ -121,6 +69,123 @@ pub(crate) fn is_piped_prefill(name: &str) -> bool {
     prefill_rung_tail(name)
         .and_then(|rest| rest.split('-').nth(1))
         .is_some_and(|segment| segment == "pipe")
+}
+
+/// Whether a prefill graph name denotes a multi-request packed cohort rung
+/// (`packed_prefill{B}x{P}`, `terminal_packed_prefill{B}x{P}`,
+/// `packed-prefill-b{B}-w{W}-p{P}`, `packed-terminal-prefill-b{B}-w{W}-p{P}`,
+/// and their `-no-mtp` twins).
+///
+/// Packed cohort graphs enforce a tighter per-request query ceiling
+/// (`packed_prefill_max_query_tokens`, e.g. 1,024 on a `32x4096` graph, or
+/// signed `token_capacity` `W` on compact `packed-[terminal-]prefill-b{B}-w{W}-p{P}`)
+/// than single-request rungs of the same total token capacity and must never
+/// be selected by single-lane ladder or fallback-bucket builders (only
+/// [`crate::prefill_batch`] stages served packed graphs).
+#[must_use]
+pub(crate) fn is_packed_prefill(name: &str) -> bool {
+    name.starts_with("packed_prefill")
+        || name.starts_with("terminal_packed_prefill")
+        || name.starts_with("packed-prefill")
+        || name.starts_with("packed-terminal-prefill")
+}
+
+/// Whether a prefill graph name denotes a wide DP-EP co-execution prefill graph
+/// (`coexec_prefill{T}` or `coexec_prefill{T}-no-mtp`, `recipes#196`).
+///
+/// Co-execution prefill graphs run 20 live YOCO encoder layers plus 20 zero-live
+/// EP-helper decoder layers (`FullMainOnly`, single EP strip `ep_num_strips == 1`
+/// on base wire codecs) with `sample = false`. They are non-terminal chunks that
+/// never enter single-lane sampling ladders, logprobs, or grammar contracts, and
+/// are selected exclusively by DP-EP heterogeneous co-execution alongside
+/// sibling `Decode` / `SpecWidthOne` / `SplitVerify` ranks.
+#[must_use]
+pub(crate) fn is_coexec_prefill(name: &str) -> bool {
+    coexec_prefill_capacity(name).is_some()
+}
+
+/// Token capacity `T` of a wide DP-EP co-execution prefill graph
+/// (`coexec_prefill{T}` or `coexec_prefill{T}-no-mtp`), or `None` for any
+/// other graph name (including `narrow-coexec_prefill*`).
+#[must_use]
+pub(crate) fn coexec_prefill_capacity(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("coexec_prefill")?;
+    let rest = rest.strip_suffix("-no-mtp").unwrap_or(rest);
+    if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let cap = rest.parse::<usize>().ok()?;
+    (cap > 0).then_some(cap)
+}
+
+/// Context-parallel group size and total chunk token capacity `(cp_group, T)`
+/// for a wide DP-EP context-parallel prefill graph (`cp4_prefill{T}[-no-mtp]`
+/// or `cp2_prefill{T}[-no-mtp]`, `Refs #2334`), or `None` for any other graph
+/// name (including `narrow-cp*`).
+///
+/// Context-parallel prefill graphs run non-terminal YOCO encoder layers plus
+/// the layer-20 KV boundary (`sample = false`, `kind = "prefill"`) across a
+/// `cp_group`-rank subgroup (`4` for `CP4-EP4`, `2` for `DP2-CP2-EP4`) while
+/// sharing 4-rank EP4 MoE and committing identical KV pages across the group.
+/// They never enter single-lane sampling ladders, logprobs, or terminal chunks.
+#[must_use]
+pub(crate) fn cp_prefill_spec(name: &str) -> Option<(usize, usize)> {
+    let (cp_group, rest) = if let Some(r) = name.strip_prefix("cp4_prefill") {
+        (4usize, r)
+    } else if let Some(r) = name.strip_prefix("cp2_prefill") {
+        (2usize, r)
+    } else {
+        return None;
+    };
+    let rest = rest.strip_suffix("-no-mtp").unwrap_or(rest);
+    if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let cap = rest.parse::<usize>().ok()?;
+    let align = 2 * cp_group;
+    (cap > 0 && cap.is_multiple_of(align)).then_some((cp_group, cap))
+}
+
+/// Whether `name` denotes a wide `CP4-EP4` or `DP2-CP2-EP4` prefill graph.
+#[must_use]
+pub(crate) fn is_cp_prefill(name: &str) -> bool {
+    cp_prefill_spec(name).is_some()
+}
+
+/// Context-parallel group size and logical tail `(cp_group, tail)` for a CP
+/// sharded-KV decode/speculative graph (`cp{2,4}_{decode,speculative,packed-proposal,packed-verify}*`).
+#[must_use]
+#[allow(dead_code)]
+pub(crate) fn cp_decode_spec(name: &str) -> Option<(usize, &str)> {
+    ember_core::strip_cp_decode_graph_prefix(name)
+}
+
+/// Whether `name` denotes a CP sharded-KV decode/speculative graph.
+#[must_use]
+pub(crate) fn is_cp_decode(name: &str) -> bool {
+    ember_core::is_cp_decode_graph_name(name)
+}
+
+/// Token capacity `T` of a wide `cp4_prefill{T}[-no-mtp]` graph.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn cp4_prefill_capacity(name: &str) -> Option<usize> {
+    cp_prefill_spec(name).and_then(|(g, cap)| (g == 4).then_some(cap))
+}
+
+/// Token capacity `T` of a wide `cp2_prefill{T}[-no-mtp]` graph.
+#[must_use]
+pub(crate) fn cp2_prefill_capacity(name: &str) -> Option<usize> {
+    cp_prefill_spec(name).and_then(|(g, cap)| (g == 2).then_some(cap))
+}
+
+/// Whether a prefill graph name denotes a terminal (`FullMainOnly`) prefill
+/// graph (`terminal_prefill*`, `terminal_packed_prefill*`,
+/// `packed-terminal-prefill*`, and their `narrow-*` dual-catalog twins).
+#[must_use]
+pub(crate) fn is_terminal_prefill(name: &str) -> bool {
+    let logical = ember_core::strip_narrow_graph_prefix(name).unwrap_or(name);
+    logical.starts_with("terminal_") || logical.starts_with("packed-terminal-prefill")
 }
 
 thread_local! {
@@ -147,19 +212,8 @@ pub(crate) fn piped_rungs_allowed() -> bool {
     PIPED_RUNGS_ALLOWED.with(std::cell::Cell::get)
 }
 
-/// The narrowest launch the guard may use for the final remainder: the widest
-/// bucket at or under 128. `None` means the package has no 128-or-smaller rung,
-/// so the pre-change selection is left alone.
-fn final_guard_bucket(buckets: &[(usize, String)]) -> Option<(usize, String)> {
-    buckets
-        .iter()
-        .filter(|(capacity, _)| *capacity > 0 && *capacity <= 128)
-        .max_by_key(|(capacity, _)| *capacity)
-        .cloned()
-}
-
 /// Operator choice for how a prompt is cut into prefill launches.
-#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PrefillPolicy {
     /// Keep the package/layout default: 128 on the reference layout, the
     /// package's declared width otherwise, bounded by the widest rung.
@@ -170,6 +224,15 @@ pub(crate) enum PrefillPolicy {
 }
 
 impl PrefillPolicy {
+    /// A wide rung takes minutes to instantiate on the reference layout.
+    pub(crate) fn for_layout(reference_layout: bool) -> Self {
+        if reference_layout {
+            Self::Package
+        } else {
+            Self::Ladder
+        }
+    }
+
     #[must_use]
     pub(crate) fn as_str(self) -> &'static str {
         match self {
@@ -211,10 +274,12 @@ pub(crate) fn effective_chunk(
 
 /// The single bucket rule the dense ladders use.
 ///
-/// * A remaining window wider than the chunk cap takes the widest rung at or
-///   under the cap (the chunk is then repeated until the prompt ends).
-/// * A remainder at or under the cap takes the narrowest rung that holds it,
+/// * A remainder takes the narrowest rung that holds it within the chunk cap,
 ///   so a 1-token tail does not instantiate a 4,096-token graph.
+/// * A remaining window no rung within the cap holds takes the widest rung at
+///   or under the cap (the chunk is then repeated until the prompt ends). A
+///   cap between two rungs therefore cuts like the narrower rung: a 2,048 cap
+///   on a package with no rung in (1,024, 2,048] cuts exactly as 1,024 does.
 /// * A piped rung is used only when the remaining window actually fills it;
 ///   a shorter window or a tail takes the package's serial rungs.
 /// * If no rung fits, the last (widest) bucket is the caller's fallback; a
@@ -229,15 +294,16 @@ pub(crate) fn bucket_for(
         return None;
     }
     let cap = chunk.max(1);
-    let fitting = if remaining > cap {
-        buckets
-            .iter()
-            .filter(|(capacity, _)| *capacity <= cap)
-            .max()
-            .or_else(|| buckets.iter().find(|(capacity, _)| *capacity >= remaining))
-    } else {
-        buckets.iter().find(|(capacity, _)| *capacity >= remaining)
-    };
+    let fitting = buckets
+        .iter()
+        .find(|(capacity, _)| *capacity >= remaining && *capacity <= cap)
+        .or_else(|| {
+            buckets
+                .iter()
+                .filter(|(capacity, _)| *capacity <= cap)
+                .max()
+        })
+        .or_else(|| buckets.iter().find(|(capacity, _)| *capacity >= remaining));
     let bucket = fitting.or_else(|| buckets.last())?;
     if !is_piped_prefill(&bucket.1) || remaining >= bucket.0 {
         return Some(bucket);
@@ -274,17 +340,6 @@ pub(crate) fn chunk_ladder(
     chunk: usize,
     buckets: &[(usize, String)],
 ) -> Vec<Chunk> {
-    chunk_ladder_with(prompt_len, chunk, buckets, avoid_prefill256_final())
-}
-
-/// [`chunk_ladder`] with the final-chunk guard explicit. `avoid_prefill256`
-/// is what the diagnostic switch flips.
-fn chunk_ladder_with(
-    prompt_len: usize,
-    chunk: usize,
-    buckets: &[(usize, String)],
-    avoid_prefill256: bool,
-) -> Vec<Chunk> {
     let mut chunks = Vec::new();
     let mut staged = 0usize;
     while staged < prompt_len {
@@ -293,25 +348,6 @@ fn chunk_ladder_with(
             break;
         };
         let take = (*capacity).max(1).min(remaining);
-        if avoid_prefill256
-            && take == remaining
-            && remaining > 128
-            && is_prefill256(*capacity, name)
-        {
-            // A 129..256-token final remainder would sample from the measured
-            // bad graph. Cut the 128-token rung first; the next iteration then
-            // ends on a 128-token launch (for 129..=256, exactly two).
-            if let Some((guard_capacity, guard_name)) = final_guard_bucket(buckets) {
-                let take = guard_capacity.max(1).min(remaining);
-                chunks.push(Chunk {
-                    name: guard_name,
-                    start: staged,
-                    end: staged + take,
-                });
-                staged += take;
-                continue;
-            }
-        }
         chunks.push(Chunk {
             name: name.clone(),
             start: staged,
@@ -331,6 +367,8 @@ fn chunk_ladder_with(
 mod tests {
     use super::*;
 
+    /// DSV41's dense rung shapes, from `docs/155` and the abi5 inspection: the
+    /// package declares no 32-token bucket and no rung above 4,096.
     fn dsv41_rungs() -> Vec<(usize, String)> {
         [128usize, 256, 512, 1024, 1536, 2048, 2560, 3072, 3584, 4096]
             .into_iter()
@@ -447,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn chunk_selection_across_prompt_lengths() {
+    fn chunk_selection_at_the_ticket_lengths() {
         let rungs = dsv41_rungs();
         let plan = |prompt_len, chunk| chunk_ladder(prompt_len, chunk, &rungs);
 
@@ -520,6 +558,29 @@ mod tests {
         assert_eq!((chunks[1].start, chunks[1].end), (4_096, 4_100));
     }
 
+    /// The 2048 joiner default on a package that ships no rung in
+    /// (1024, 2048] cuts exactly as the old 1024 default did, so such a
+    /// package needs no `--admission-prefill-chunk 1024` to keep its ladder.
+    #[test]
+    fn a_2048_cap_without_a_2048_rung_cuts_like_1024() {
+        let rungs: Vec<(usize, String)> = dsv41_rungs()
+            .into_iter()
+            .filter(|(capacity, _)| *capacity <= 1024 || *capacity > 2048)
+            .collect();
+        for prompt_len in [1usize, 200, 810, 1_024, 1_025, 1_600, 2_048, 2_100, 5_000] {
+            assert_eq!(
+                chunk_ladder(prompt_len, 2048, &rungs),
+                chunk_ladder(prompt_len, 1024, &rungs),
+                "{prompt_len} tokens"
+            );
+        }
+        assert_eq!(
+            names(&chunk_ladder(2_100, 2048, &dsv41_rungs())),
+            ["prefill2048", "prefill128"],
+            "a package with the rung takes it"
+        );
+    }
+
     /// The package's own ladder, including `prefill256`, is used for every
     /// 129..256 remainder now that `own` fixes the recorded-pointer rebase.
     #[test]
@@ -538,63 +599,15 @@ mod tests {
         }
     }
 
-    /// The diagnostic cut still works at every tail length of both the
-    /// continuous joiner's chunk (1024) and the boot chunk (4096). A joined
-    /// lane samples from the last launch of its stored ladder, so with the
-    /// switch on that launch is never `prefill256`. The windows still tile the
-    /// prompt exactly once in order.
     #[test]
-    fn every_tail_length_avoids_prefill256_when_the_diagnostic_is_on() {
+    fn joiner_tail_uses_the_package_final_rung() {
         let rungs = dsv41_rungs();
-        for chunk in [1024usize, 4096] {
-            for prompt_len in 1usize..=16_384 {
-                let chunks = chunk_ladder_with(prompt_len, chunk, &rungs, true);
-                let last = chunks
-                    .last()
-                    .unwrap_or_else(|| panic!("{prompt_len} at {chunk} has no launch"));
-                assert_eq!(last.end, prompt_len, "{prompt_len} at {chunk}");
-                assert!(
-                    last.name != "prefill256" && !last.name.starts_with("prefill256-"),
-                    "{prompt_len} at {chunk} samples from the avoided graph: {:?}",
-                    names(&chunks)
-                );
-                assert_eq!(chunks[0].start, 0, "{prompt_len} at {chunk}");
-                for pair in chunks.windows(2) {
-                    assert_eq!(
-                        pair[0].end, pair[1].start,
-                        "{prompt_len} at {chunk} leaves a gap"
-                    );
-                }
-            }
-        }
         assert_eq!(
             names(&chunk_ladder(200, 1024, &rungs)),
             ["prefill256"],
             "the joiner cap's 200-token tail uses the package's own rung"
         );
-        assert_eq!(
-            names(&chunk_ladder_with(200, 1024, &rungs, true)),
-            ["prefill128", "prefill128"],
-            "the diagnostic cuts the joiner cap's 200-token tail"
-        );
-    }
-
-    #[test]
-    fn the_diagnostic_switch_cuts_the_final_rung() {
-        let rungs = dsv41_rungs();
-        assert!(
-            !avoid_prefill256_final(),
-            "the package ladder is the default"
-        );
-        let default = chunk_ladder(129, 4096, &rungs);
-        assert_eq!(names(&default), ["prefill256"]);
-        let avoided = chunk_ladder_with(129, 4096, &rungs, true);
-        assert_eq!(names(&avoided), ["prefill128", "prefill128"]);
-        assert_eq!(
-            (avoided[1].start, avoided[1].end),
-            (128, 129),
-            "the diagnostic cuts the 128-token rung first"
-        );
+        assert_eq!(names(&chunk_ladder(129, 4096, &rungs)), ["prefill256"]);
     }
 
     #[test]
@@ -606,6 +619,9 @@ mod tests {
             name: "prefill8192".to_string(),
             batch: 8,
             tokens: 8192,
+            max_query_tokens: BatchGraph::default_max_query_tokens(8, 8192),
+            encoder_twin: None,
+            speculation_enabled: None,
         }];
         let lanes = 8usize;
         let per_lane = 512usize;
@@ -627,6 +643,9 @@ mod tests {
                 name,
                 batch: 1,
                 tokens: tokens as u64,
+                max_query_tokens: tokens as u64,
+                encoder_twin: None,
+                speculation_enabled: None,
             })
             .collect();
         assert_eq!(
@@ -640,6 +659,10 @@ mod tests {
 
     #[test]
     fn the_measured_launch_costs_bound_the_whole_prompt_estimate() {
+        // Issue #329's measured table (DSV41, one request at a time, 240 W):
+        // 128: 36 ms, 512: 64, 1024: 89, 2048: 139, 4096: 265. These are the
+        // launch costs the ladder arithmetic may use; there is no 34.35 ms 128
+        // row in `docs/155`, and no eight-joiner scheduler in this branch.
         fn launch_us(name: &str) -> u64 {
             match name {
                 "prefill128" => 36_000,
@@ -682,6 +705,11 @@ mod tests {
             "the 5x target needs a wider rung than 4096; do not round 4.3x up"
         );
 
+        // This branch has no per-boundary joiner: it drains the whole ladder at
+        // admission, so the whole-prompt estimate above is its cost. If PR
+        // #327's one-launch-per-boundary joiner lands, one boundary stalls for
+        // the selected rung's measured cost: 36 ms here, 265 ms under the
+        // widest rung. The operator can lower that with --prefill-chunk.
         let worst = |chunks: &[Chunk]| -> u64 {
             chunks
                 .iter()
@@ -691,5 +719,105 @@ mod tests {
         };
         assert_eq!(worst(&fixed), 36_000);
         assert_eq!(worst(&ladder), 265_000);
+    }
+
+    #[test]
+    fn is_terminal_prefill_matches_wide_and_narrow_legacy_and_compact_spellings() {
+        for terminal in [
+            "terminal_prefill128",
+            "narrow-terminal_prefill128",
+            "terminal_packed_prefill4x4096",
+            "narrow-terminal_packed_prefill4x4096",
+            "packed-terminal-prefill-b4-w128-p512",
+            "packed-terminal-prefill-b16-w128-p2048",
+            "narrow-packed-terminal-prefill-b4-w128-p512",
+            "narrow-packed-terminal-prefill-b16-w128-p2048",
+        ] {
+            assert!(
+                is_terminal_prefill(terminal),
+                "{terminal} must classify as terminal prefill"
+            );
+        }
+        for non_terminal in [
+            "prefill128",
+            "narrow-prefill128",
+            "packed_prefill4x4096",
+            "narrow-packed_prefill4x4096",
+            "packed-prefill-b2-w2048-p4096",
+            "narrow-packed-prefill-b2-w2048-p4096",
+            "decode16",
+            "narrow-narrow-terminal_prefill128",
+            "narrow-narrow-packed-terminal-prefill-b4-w128-p512",
+        ] {
+            assert!(
+                !is_terminal_prefill(non_terminal),
+                "{non_terminal} must not classify as terminal prefill"
+            );
+        }
+        for packed in [
+            "packed_prefill4x4096",
+            "terminal_packed_prefill4x4096",
+            "packed-prefill-b2-w2048-p4096",
+            "packed-terminal-prefill-b2-w2048-p4096",
+        ] {
+            assert!(
+                is_packed_prefill(packed),
+                "{packed} must classify as packed prefill"
+            );
+        }
+        for (name, cap) in [
+            ("coexec_prefill512", Some(512)),
+            ("coexec_prefill1024", Some(1024)),
+            ("coexec_prefill2048", Some(2048)),
+            ("coexec_prefill4096", Some(4096)),
+            ("coexec_prefill2048-no-mtp", Some(2048)),
+            ("narrow-coexec_prefill2048", None),
+            ("coexec_prefill", None),
+            ("coexec_prefill0", None),
+            ("prefill2048", None),
+            ("terminal_prefill2048", None),
+        ] {
+            assert_eq!(coexec_prefill_capacity(name), cap, "capacity({name})");
+            assert_eq!(is_coexec_prefill(name), cap.is_some(), "is_coexec({name})");
+            assert!(
+                !is_terminal_prefill(name) || name == "terminal_prefill2048",
+                "{name} must not classify as terminal_prefill"
+            );
+        }
+        for (name, spec) in [
+            ("cp4_prefill4096", Some((4, 4096))),
+            ("cp4_prefill8192", Some((4, 8192))),
+            ("cp4_prefill16384", Some((4, 16384))),
+            ("cp4_prefill16384-no-mtp", Some((4, 16384))),
+            ("cp2_prefill4096", Some((2, 4096))),
+            ("cp2_prefill8192", Some((2, 8192))),
+            ("cp2_prefill8192-no-mtp", Some((2, 8192))),
+            ("narrow-cp4_prefill16384", None),
+            ("narrow-cp2_prefill8192", None),
+            ("cp4_prefill", None),
+            ("cp4_prefill0", None),
+            ("cp4_prefill04096", None),
+            ("cp4_prefill4092", None),
+            ("cp2_prefill4094", None),
+            ("coexec_prefill2048", None),
+            ("prefill4096", None),
+        ] {
+            assert_eq!(cp_prefill_spec(name), spec, "cp_spec({name})");
+            assert_eq!(is_cp_prefill(name), spec.is_some(), "is_cp({name})");
+            assert_eq!(
+                cp4_prefill_capacity(name),
+                spec.and_then(|(g, cap)| (g == 4).then_some(cap)),
+                "cp4_cap({name})"
+            );
+            assert_eq!(
+                cp2_prefill_capacity(name),
+                spec.and_then(|(g, cap)| (g == 2).then_some(cap)),
+                "cp2_cap({name})"
+            );
+            assert!(
+                !is_terminal_prefill(name),
+                "{name} must not classify as terminal_prefill"
+            );
+        }
     }
 }

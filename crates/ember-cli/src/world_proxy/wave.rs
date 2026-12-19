@@ -566,19 +566,9 @@ pub(super) fn dispatch_wave(mut wave: Vec<Incoming>, ports: &[u16], world: &Rank
     // sees it.
     let mut kept = Vec::with_capacity(wave.len());
     for mut item in wave.drain(..) {
-        match buffer_unrelayed_stream(&item.request) {
-            Ok(Some(request)) => {
-                if let Some(capture) = item.capture.as_mut() {
-                    capture.note_rewrite(&mut item.request, request);
-                } else {
-                    item.request = request;
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                write_json_error(&mut item.stream, 400, "bad_request", &e);
-                continue;
-            }
+        if let Err(e) = prepare_rank_request(&mut item.request, world, item.capture.as_mut()) {
+            write_json_error(&mut item.stream, 400, "bad_request", &e);
+            continue;
         }
         kept.push(item);
     }
@@ -890,19 +880,9 @@ pub(super) fn dispatch_wave_continuous(
     // sees it, exactly as the wave dispatcher does.
     let mut kept = Vec::with_capacity(wave.len());
     for mut item in wave.drain(..) {
-        match buffer_unrelayed_stream(&item.request) {
-            Ok(Some(request)) => {
-                if let Some(capture) = item.capture.as_mut() {
-                    capture.note_rewrite(&mut item.request, request);
-                } else {
-                    item.request = request;
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                write_json_error(&mut item.stream, 400, "bad_request", &e);
-                continue;
-            }
+        if let Err(e) = prepare_rank_request(&mut item.request, world, item.capture.as_mut()) {
+            write_json_error(&mut item.stream, 400, "bad_request", &e);
+            continue;
         }
         kept.push(item);
     }
@@ -1041,6 +1021,14 @@ pub(super) fn dispatch_wave_continuous(
     let any_200 = responses
         .iter()
         .any(|rank_responses| rank_responses.iter().flatten().any(|r| r.status == 200));
+    // The cohort's own completion witness: every rank's record for exactly
+    // these lanes, keyed by the stamp the front put on each lane. A record is
+    // written once at its lane's finalization, so a join finishing another lane
+    // while the front reads cannot advance this cohort's evidence. The read is
+    // answered by each rank's front from the shared witness table, so it does
+    // not wait for a wave-idle boundary; it still reads the frozen records, so
+    // it cannot change what they say. The shared
+    // `/internal/record` table is deliberately not this witness (docs/517 §2).
     let stamps: Option<Vec<&str>> = wave
         .iter()
         .map(|item| request_stamp(&item.request))
@@ -1514,85 +1502,183 @@ pub(super) fn dispatch_stream_wave_continuous(
         let refused_before: Vec<Option<String>> = (0..lane_count)
             .map(|lane| admission.refusal(crate::continuous::LaneKey::new(wave_id, lane)))
             .collect();
-        // Each lane thread owns its client and its public record and borrows
-        // its request without cloning the body. They live on disjoint fields
-        // of each `Incoming`, so split all three in one pass.
-        let mut clients: Vec<Option<&mut ClientStream>> = Vec::with_capacity(lane_count);
-        let mut captures = Vec::with_capacity(lane_count);
-        let mut lane_requests: Vec<&Request> = Vec::with_capacity(lane_count);
-        for item in wave.iter_mut() {
-            let Incoming {
-                stream,
-                request,
-                capture,
-                ..
-            } = item;
-            clients.push(Some(stream));
-            captures.push(capture.as_mut());
-            lane_requests.push(&*request);
-        }
-        // The first abort any lane records. Every lane reads it before it
-        // decides, and again before it publishes, so a lane that finishes
-        // after the world aborted takes the one typed terminal answer.
-        let abort: Arc<Mutex<Option<(&'static str, String)>>> = Arc::new(Mutex::new(None));
-        std::thread::scope(|inner| {
-            let mut handles = Vec::with_capacity(lane_count);
-            for lane in 0..lane_count {
-                let Some(client) = clients[lane].take() else {
-                    continue;
-                };
-                let capture = captures[lane].take();
-                let streams = std::mem::take(&mut lane_streams[lane]);
-                let lane_commit = commits[lane];
-                let publish = refused_before[lane].is_none();
+        #[cfg(unix)]
+        {
+            let publish: Vec<bool> = refused_before.iter().map(Option::is_none).collect();
+            let mut clients: Vec<Option<&mut ClientStream>> = Vec::with_capacity(lane_count);
+            let mut captures = Vec::with_capacity(lane_count);
+            let mut lane_requests: Vec<&Request> = Vec::with_capacity(lane_count);
+            for item in wave.iter_mut() {
+                let Incoming {
+                    stream,
+                    request,
+                    capture,
+                    ..
+                } = item;
+                clients.push(Some(stream));
+                captures.push(capture.as_mut());
+                lane_requests.push(&*request);
+            }
+            // Same-process worlds resolve cohort witnesses in memory without
+            // loopback HTTP I/O, so every lane verdict can run inline on the
+            // multiplexed relay thread with zero extra OS threads. Remote HTTP
+            // initial-cohort witnesses offload onto scoped threads so sibling
+            // lanes keep streaming and requesting witnesses concurrently.
+            let has_local_witness = crate::serve::local_lane_witness_tables(ports).is_some();
+            let abort: Mutex<Option<(&'static str, String)>> = Mutex::new(None);
+            let finish_lane = |lane: usize,
+                               client: &mut ClientStream,
+                               capture: Option<&mut super::client_capture::IncomingCapture>,
+                               mut relay: LaneRelay| {
                 let request = lane_requests[lane];
-                let refused = refused_before[lane].clone();
-                let abort = Arc::clone(&abort);
-                handles.push(inner.spawn(move || {
-                    let mut relay = relay_lane(streams, ports, lane_commit, publish, client);
-                    let verdict = match abort.lock().ok().and_then(|slot| slot.clone()) {
-                        Some((kind, message)) => LaneVerdict::Abort { kind, message },
-                        None => match decide_continuous_lane(
-                            lane,
-                            &relay,
-                            request,
-                            lane_commit,
-                            kind,
-                            ports,
-                            world,
-                            admission,
-                            wave_id,
-                            refused.as_deref(),
-                        ) {
-                            LaneDecision::Verdict(verdict) => verdict,
-                            LaneDecision::Abort { kind, message } => {
-                                if let Ok(mut slot) = abort.lock() {
-                                    if slot.is_none() {
-                                        *slot = Some((kind, message.clone()));
-                                    }
+                let verdict = match abort.lock().ok().and_then(|slot| slot.clone()) {
+                    Some((kind, message)) => LaneVerdict::Abort { kind, message },
+                    None => match decide_continuous_lane(
+                        lane,
+                        &relay,
+                        request,
+                        commits[lane],
+                        kind,
+                        ports,
+                        world,
+                        admission,
+                        wave_id,
+                        refused_before[lane].as_deref(),
+                    ) {
+                        LaneDecision::Verdict(verdict) => verdict,
+                        LaneDecision::Abort { kind, message } => {
+                            if let Ok(mut slot) = abort.lock() {
+                                if slot.is_none() {
+                                    *slot = Some((kind, message.clone()));
                                 }
-                                LaneVerdict::Abort { kind, message }
                             }
-                        },
-                    };
-                    // A commit block is the client's success signal. An abort
-                    // that landed while this lane decided outranks it.
-                    let verdict = match verdict {
-                        LaneVerdict::Commit | LaneVerdict::PublishRaw => {
-                            match abort.lock().ok().and_then(|slot| slot.clone()) {
-                                Some((kind, message)) => LaneVerdict::Abort { kind, message },
-                                None => verdict,
-                            }
+                            LaneVerdict::Abort { kind, message }
                         }
-                        other => other,
+                    },
+                };
+                // A commit block is the client's success signal. An abort
+                // that landed while this lane decided outranks it.
+                let verdict = match verdict {
+                    LaneVerdict::Commit | LaneVerdict::PublishRaw => {
+                        match abort.lock().ok().and_then(|slot| slot.clone()) {
+                            Some((kind, message)) => LaneVerdict::Abort { kind, message },
+                            None => verdict,
+                        }
+                    }
+                    other => other,
+                };
+                apply_lane_verdict(client, request, capture, &mut relay, verdict);
+            };
+            let finish_lane_ref = &finish_lane;
+            std::thread::scope(|inner| {
+                relay_wave_poll_clients(
+                    lane_streams,
+                    ports,
+                    &commits,
+                    &publish,
+                    &mut clients,
+                    |lane, client, relay| {
+                        let capture = captures[lane].take();
+                        let effective_kind = admission.cohort_kind(wave_id).unwrap_or(kind);
+                        let needs_http_witness = !has_local_witness
+                            && lane_count > 1
+                            && effective_kind == crate::continuous::CohortKind::Initial
+                            && !relay.broken
+                            && !relay.failed_frame
+                            && relay.error.is_none()
+                            && relay.responses.len() == ports.len()
+                            && relay.responses.iter().all(|r| r.status == 200);
+                        if needs_http_witness {
+                            inner.spawn(move || finish_lane_ref(lane, client, capture, relay));
+                        } else {
+                            finish_lane_ref(lane, client, capture, relay);
+                        }
+                    },
+                );
+            });
+        }
+        #[cfg(not(unix))]
+        {
+            // Each lane thread owns its client and its public record and borrows
+            // its request without cloning the body. They live on disjoint fields
+            // of each `Incoming`, so split all three in one pass.
+            let mut clients: Vec<Option<&mut ClientStream>> = Vec::with_capacity(lane_count);
+            let mut captures = Vec::with_capacity(lane_count);
+            let mut lane_requests: Vec<&Request> = Vec::with_capacity(lane_count);
+            for item in wave.iter_mut() {
+                let Incoming {
+                    stream,
+                    request,
+                    capture,
+                    ..
+                } = item;
+                clients.push(Some(stream));
+                captures.push(capture.as_mut());
+                lane_requests.push(&*request);
+            }
+            // The first abort any lane records. Every lane reads it before it
+            // decides, and again before it publishes, so a lane that finishes
+            // after the world aborted takes the one typed terminal answer.
+            let abort: Arc<Mutex<Option<(&'static str, String)>>> = Arc::new(Mutex::new(None));
+            std::thread::scope(|inner| {
+                let mut handles = Vec::with_capacity(lane_count);
+                for lane in 0..lane_count {
+                    let Some(client) = clients[lane].take() else {
+                        continue;
                     };
-                    apply_lane_verdict(client, request, capture, &mut relay, verdict);
-                }));
-            }
-            for handle in handles {
-                let _ = handle.join();
-            }
-        });
+                    let capture = captures[lane].take();
+                    let streams = std::mem::take(&mut lane_streams[lane]);
+                    let lane_commit = commits[lane];
+                    let publish = refused_before[lane].is_none();
+                    let request = lane_requests[lane];
+                    let refused = refused_before[lane].clone();
+                    let abort = Arc::clone(&abort);
+                    handles.push(inner.spawn(move || {
+                        let mut relay = relay_lane(streams, ports, lane_commit, publish, client);
+                        let verdict = match abort.lock().ok().and_then(|slot| slot.clone()) {
+                            Some((kind, message)) => LaneVerdict::Abort { kind, message },
+                            None => match decide_continuous_lane(
+                                lane,
+                                &relay,
+                                request,
+                                lane_commit,
+                                kind,
+                                ports,
+                                world,
+                                admission,
+                                wave_id,
+                                refused.as_deref(),
+                            ) {
+                                LaneDecision::Verdict(verdict) => verdict,
+                                LaneDecision::Abort { kind, message } => {
+                                    if let Ok(mut slot) = abort.lock() {
+                                        if slot.is_none() {
+                                            *slot = Some((kind, message.clone()));
+                                        }
+                                    }
+                                    LaneVerdict::Abort { kind, message }
+                                }
+                            },
+                        };
+                        // A commit block is the client's success signal. An abort
+                        // that landed while this lane decided outranks it.
+                        let verdict = match verdict {
+                            LaneVerdict::Commit | LaneVerdict::PublishRaw => {
+                                match abort.lock().ok().and_then(|slot| slot.clone()) {
+                                    Some((kind, message)) => LaneVerdict::Abort { kind, message },
+                                    None => verdict,
+                                }
+                            }
+                            other => other,
+                        };
+                        apply_lane_verdict(client, request, capture, &mut relay, verdict);
+                    }));
+                }
+                for handle in handles {
+                    let _ = handle.join();
+                }
+            });
+        }
         watch.stop();
         if trace {
             serve_err!(
@@ -1759,6 +1845,8 @@ mod cancel_watch_tests {
                 headers: Vec::new(),
                 body: vec![id],
                 stream: false,
+                body_affinity_hash: None,
+                body_content_prefixes: None,
             },
             head_at: now,
             _lane: crate::serve::drain::Lane::untracked(),

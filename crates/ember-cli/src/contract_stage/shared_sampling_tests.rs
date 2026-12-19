@@ -47,7 +47,7 @@ fn lane(temperature: f32, budget: u32) -> BatchLane {
 
 /// The store's own decode contracts bind none of the shared sampling sources -
 /// `sample_enabled`, pages and state rows are per lane - so a batch on them never
-/// trips the refusal. This is the shape every packaged package declares today.
+/// trips the refusal. This is the shape every flarepack package declares today.
 #[test]
 fn a_decode_graph_without_sampling_inputs_has_none() {
     let contract = graph(&[
@@ -137,6 +137,10 @@ fn speculative(name: &str, inputs: &[(&str, u64)]) -> GraphContract {
     }
 }
 
+/// A speculative-only export (`1a828e72`) declares no `decodeN`; its batched
+/// steps run on the speculative graphs, which bind no shared sampling block.
+/// Answering `true` there refused every mixed-settings agent turn at C4 with
+/// `unsupported_mixed_settings` (#998 c51735).
 #[test]
 fn a_speculative_only_package_answers_for_its_speculative_graphs() {
     let per_lane = [("sample_enabled", 6), ("page_tables", 14)];

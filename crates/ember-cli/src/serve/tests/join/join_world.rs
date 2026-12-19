@@ -216,7 +216,7 @@ fn a_settled_lane_votes_the_reduced_cohort_before_the_prefetch() {
     );
 }
 
-/// Open blocker, failing before the fix: `handle_batch_inner`
+/// Review 526's open blocker, failing before the fix: `handle_batch_inner`
 /// runs every decode step with `self.metrics` moved out, and the restored
 /// instance merged only `offline_completions`. G0's `ember_decode_lanes` was
 /// therefore observed into a temporary and dropped, so the histogram read 0
@@ -269,6 +269,53 @@ fn a_wave_keeps_the_decode_lane_sample_its_step_observed() {
     );
 }
 
+/// Rank zero consumes the cache entry prepared on a follower with no local
+/// collectors. Whether its messages survive must depend only on the boot.
+#[test]
+fn follower_batch_prep_retains_payload_for_rank_zero_collectors() {
+    let path = "/v1/chat/completions";
+    let headers = "x-ember-request-stamp: 1.abcdef\n";
+    let body = br#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":2}"#;
+    for keep_payload in [false, true] {
+        let world = crate::rank_group::RankWorld::for_boot(
+            vec![0, 1, 2, 3],
+            std::time::Duration::from_secs(5),
+            keep_payload,
+        )
+        .expect("four-rank world");
+        let mut follower = replay_serving(false, &[], false);
+        follower.world = true;
+        follower.rank = 1;
+        follower.test_world = Some(Arc::clone(&world));
+        pre_prepare_batch_lane_for_cache(&follower, "POST", path, body, headers);
+
+        let crate::rank_group::BatchPrepTicket::Hit(prepared) =
+            world.batch_prep().acquire(("1.abcdef".into(), path.into()))
+        else {
+            panic!("the follower must have published the prepared request");
+        };
+        let mut leader = replay_serving(false, &[], false);
+        leader.world = true;
+        leader.test_world = Some(world);
+        let (mut conn, _client) = pair();
+        let lane = prepare_batch_lane(&mut leader, &mut conn, headers, body, path)
+            .expect("rank zero admits the prepared lane");
+        assert!(Arc::ptr_eq(&lane.req, &prepared.req));
+        if keep_payload {
+            assert_eq!(lane.req["messages"][0]["content"], "hi");
+        } else {
+            assert!(lane.req.get("messages").is_none());
+        }
+        assert_eq!(lane.req["max_tokens"], 2);
+    }
+}
+
+/// The wave admission is the path every `--gpus` request takes, and it used to
+/// construct its `Live` with `session: None`: the single path read
+/// `X-Agent-Replay-Session`, the packed path dropped it, and every live
+/// record logged `session: null` (david/agent-cell#608). One row through
+/// `handle_batch` with the header the agent sends must read the session back
+/// from the JSONL record.
 #[test]
 fn a_wave_lane_records_the_agent_session_header() {
     use std::sync::mpsc;
@@ -296,9 +343,9 @@ fn a_wave_lane_records_the_agent_session_header() {
     let mut serving = replay_serving(false, &tokens, false);
     serving.scripted_decode = true;
     serving.metrics.request_log = Some(std::sync::Arc::new(
-        crate::request_capture::RequestLog::for_test(
+        crate::dogfood::RequestLog::for_test(
             &path,
-            crate::request_capture::REQUEST_LOG_ROTATE_BYTES,
+            crate::dogfood::REQUEST_LOG_ROTATE_BYTES,
             "cpu-wave",
         )
         .expect("open request log"),
@@ -313,7 +360,7 @@ fn a_wave_lane_records_the_agent_session_header() {
                 method: "POST".to_string(),
                 path: "/v1/chat/completions".to_string(),
                 body,
-                headers: "X-Session-Id: example/session-a\r\n".to_string(),
+                headers: "X-Agent-Replay-Session: operator/probe-8e6a\r\n".to_string(),
                 enqueued_at: std::time::Instant::now(),
             }],
             &work,
@@ -329,7 +376,7 @@ fn a_wave_lane_records_the_agent_session_header() {
     assert_eq!(value["schema"], "ember-request-log/2");
     assert_eq!(value["host"], "cpu-wave");
     assert_eq!(
-        value["session"], "example/session-a",
+        value["session"], "operator/probe-8e6a",
         "the wave path must carry the client's session header into the record: {text}"
     );
     // The wave lane records what the row asked for, like the single path.
@@ -396,7 +443,7 @@ fn a_wave_step_emits_one_world_round_line() {
 /// line nor `ember_request_*`; a buffered request also never started the
 /// lane clock, so `ember_time_to_first_token_seconds_count` stayed 0. The
 /// assertions below fail on that body and fail again on a duplicate
-/// publish, which is what makes this the regression for the live run.
+/// publish, which is what makes this the regression for #620's live run.
 #[test]
 fn a_single_row_dispatch_publishes_one_request_line_and_counters() {
     fn fields(line: &str) -> std::collections::BTreeMap<&str, &str> {
@@ -494,9 +541,9 @@ fn the_request_log_records_a_finished_single_path_turn() {
         journal::Journal::open_in(&dir).unwrap(),
     ));
     serving.metrics.request_log = Some(std::sync::Arc::new(
-        crate::request_capture::RequestLog::for_test(
+        crate::dogfood::RequestLog::for_test(
             &path,
-            crate::request_capture::REQUEST_LOG_ROTATE_BYTES,
+            crate::dogfood::REQUEST_LOG_ROTATE_BYTES,
             "cpu-test",
         )
         .expect("open request log"),
@@ -512,7 +559,7 @@ fn the_request_log_records_a_finished_single_path_turn() {
             "POST".to_string(),
             "/v1/chat/completions".to_string(),
             serde_json::to_vec(&body).expect("chat body"),
-            "X-Session-Id: sess-9\r\nAuthorization: Bearer journal-key\r\n".to_string(),
+            "X-Agent-Replay-Session: sess-9\r\nAuthorization: Bearer journal-key\r\n".to_string(),
             Some(std::time::Instant::now()),
         )
         .expect("the single path serves");
@@ -629,8 +676,9 @@ fn a_world_wave_captures_the_replayable_chat_body() {
     let mut serving = replay_serving(false, &tokens, false);
     serving.scripted_decode = true;
     serving.capture = Some(
-        crate::request_capture::RequestCapture::open(&dir, crate::request_capture::CAPTURE_DEFAULT_BYTES)
-            .expect("open capture"),
+        crate::dogfood::RequestCapture::open(&dir, crate::dogfood::CAPTURE_DEFAULT_BYTES)
+            .expect("open capture")
+            .into(),
     );
     serving.begin_wave(1);
     let (server, _client) = pair();
@@ -644,7 +692,7 @@ fn a_world_wave_captures_the_replayable_chat_body() {
                 path: "/v1/chat/completions".to_string(),
                 body,
                 headers: "X-Ember-Wave-Id: 1\r\nX-Ember-Wave-Lane: 0\r\n\
-                          X-Ember-Wave-Lanes: 1\r\nX-Session-Id: session-7\r\n"
+                          X-Ember-Wave-Lanes: 1\r\nX-Agent-Replay-Session: cell-7\r\n"
                     .to_string(),
                 enqueued_at: std::time::Instant::now(),
             }],
@@ -677,9 +725,9 @@ fn a_world_wave_captures_the_replayable_chat_body() {
         "the name replay.py's directory glob loads"
     );
     let trace = trace.expect("one trace");
-    assert_eq!(trace["schema"], "ember-request-trace/1");
+    assert_eq!(trace["schema"], "ember-agent-replay/1");
     assert_eq!(trace["source"]["harness"], "ember-capture");
-    assert_eq!(trace["source"]["session"], "session-7");
+    assert_eq!(trace["source"]["session"], "cell-7");
     assert_eq!(trace["source"]["model"], "replay-model");
     assert_eq!(trace["turns"][0]["max_tokens"], 2);
     assert_eq!(trace["turns"][0]["messages"].as_array().unwrap().len(), 2);
@@ -745,7 +793,7 @@ fn a_world_join_captures_its_own_body() {
                 "POST".to_string(),
                 "/v1/chat/completions".to_string(),
                 join_body,
-                "X-Session-Id: join-9\r\n".to_string(),
+                "X-Agent-Replay-Session: join-9\r\n".to_string(),
             )),
             enqueued_at: std::time::Instant::now(),
             wave: Some(WaveTag {
@@ -771,8 +819,9 @@ fn a_world_join_captures_its_own_body() {
     serving.test_world = Some(world);
     serving.admission_mode = crate::continuous::AdmissionMode::Continuous;
     serving.capture = Some(
-        crate::request_capture::RequestCapture::open(&dir, crate::request_capture::CAPTURE_DEFAULT_BYTES)
-            .expect("open capture"),
+        crate::dogfood::RequestCapture::open(&dir, crate::dogfood::CAPTURE_DEFAULT_BYTES)
+            .expect("open capture")
+            .into(),
     );
     serving.begin_wave(1);
     let ctx = WaveAdmissionContext {
@@ -789,7 +838,7 @@ fn a_world_join_captures_its_own_body() {
                 path: "/v1/chat/completions".to_string(),
                 body: cohort_body,
                 headers: "X-Ember-Wave-Id: 1\r\nX-Ember-Wave-Lane: 0\r\n\
-                          X-Ember-Wave-Lanes: 1\r\nX-Session-Id: session-7\r\n"
+                          X-Ember-Wave-Lanes: 1\r\nX-Agent-Replay-Session: cell-7\r\n"
                     .to_string(),
                 enqueued_at: std::time::Instant::now(),
             }],
@@ -830,9 +879,9 @@ fn a_world_join_captures_its_own_body() {
         .iter()
         .map(|trace| trace["source"]["session"].as_str().unwrap_or(""))
         .collect();
-    assert_eq!(sessions, ["session-7", "join-9"], "one trace per served lane");
+    assert_eq!(sessions, ["cell-7", "join-9"], "one trace per served lane");
     for trace in &traces {
-        assert_eq!(trace["schema"], "ember-request-trace/1");
+        assert_eq!(trace["schema"], "ember-agent-replay/1");
         assert_eq!(trace["source"]["harness"], "ember-capture");
         assert_eq!(trace["source"]["model"], "replay-model");
         assert_eq!(trace["turns"][0]["max_tokens"], BUDGET);
@@ -984,7 +1033,7 @@ fn a_zero_budget_answer_publishes_one_request_line() {
     assert_eq!(serving.metrics.time_to_first_token_seconds.count, 0);
 }
 
-///  part 2-3: one `[ request ]` line and one set of per-request
+/// #559 part 2-3: one `[ request ]` line and one set of per-request
 /// histograms per finished request, built from one record, and four ranks of
 /// the same wave agree on every count they report.
 ///
@@ -1019,7 +1068,7 @@ fn four_ranks_report_the_same_per_request_line_and_counters() {
     );
     let ready = Arc::new(Barrier::new(RANKS));
     // The front stamped every lane 6.6 s before this wave was admitted: the
-    // C8 join-serialization shape is a multi-second queue wait
+    // C8 join-serialization shape (#456 c23189) is a multi-second queue wait
     // under a tens-of-milliseconds lane TTFT, so one fixture makes the two
     // series separable in one scrape.
     let started = std::time::Instant::now();
@@ -1151,9 +1200,9 @@ fn four_ranks_report_the_same_per_request_line_and_counters() {
             "rank {rank}: the TTFT histogram sum {ttft_seconds} is not the line's {}us",
             number("ttft_us")
         );
-        // The C8 shape: a 6.6 s queue wait under a sub-second
+        // The C8 shape (#456 c23189): a 6.6 s queue wait under a sub-second
         // lane TTFT, resolved by the 2.5/10 s queue bounds rather than one
-        // collapsed 5, 20] bucket. A scrape can therefore separate
+        // collapsed (5, 20] bucket. A scrape can therefore separate
         // admission serialization from slow prefill or decode.
         let queue_us = number("queue_us");
         assert_eq!(queue_us, 6_600_000, "rank {rank}: queue wait: {line}");
@@ -1203,6 +1252,18 @@ fn four_ranks_report_the_same_per_request_line_and_counters() {
     }
 }
 
+/// A lane a hold releases into the world's retirement is still an answered
+/// lane: one `[ request ]` record, one sample per per-request histogram and
+/// one `usage` chunk before its typed terminal frame, on every rank.
+///
+/// The lane carries a refused restore, so `finish_lane` returns it **held**
+/// and the next step plan is the authority that releases it: the plan
+/// retires the slot with `WorldRestoreRefused` on every rank, and
+/// `retire_planned_lanes` releases the fact and hands the lane to the
+/// finalizer. Before the failure exit published its answer, these four
+/// clients got a 200 and a terminal frame with no line, no count in
+/// `ember_requests_total`/`time_to_first_token`/`request_cached_tokens` and
+/// no usage (the agent-loop receipt's missing rows: 14/8/10/16 of 25).
 #[test]
 fn four_ranks_record_a_held_lane_the_world_retires() {
     use crate::launch_plan::RetireReason;
@@ -1242,7 +1303,7 @@ fn four_ranks_record_a_held_lane_the_world_retires() {
                 let (conn, client) = pair();
                 let mut lane = test_live(conn);
                 lane.slot = LANE;
-                lane.ids = ids;
+                lane.ids = ids.into();
                 lane.out = out;
                 lane.timing.note(lane.out.len(), std::time::Instant::now());
                 lane.include_usage = true;

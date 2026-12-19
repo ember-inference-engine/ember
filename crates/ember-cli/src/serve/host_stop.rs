@@ -14,7 +14,7 @@ pub(crate) enum HostStopMode {
     /// `/v1/chat/completions` without a native tool parser.
     Chat,
     /// `/v1/chat/completions` with a native tool parser.
-    ChatNative(ember_core::tool_parser::ParserConfig),
+    ChatNative(Arc<ember_core::tool_parser::ParserConfig>),
     /// `/v1/messages`, `/v1/responses`, and Ollama routes.
     Protocol,
 }
@@ -27,7 +27,7 @@ pub(crate) fn lane_host_stops(live: &Live) -> Vec<String> {
     match &live.reply {
         LaneReply::Chat => stop_strings(&live.req),
         LaneReply::Messages { plan, .. } => {
-            let mut stops = without_empty_stops(plan.request.stop_sequences.clone());
+            let mut stops = without_empty_stops(plan.stop_sequences.clone());
             if stops.is_empty() {
                 stops = responses_stop_strings(&live.req);
             }
@@ -49,7 +49,7 @@ pub(crate) struct HostStopScanner {
     stripper: MarkerStripper,
     protocol_base: usize,
     protocol_channel: bool,
-    tool: GrowingNeedles,
+    tool: NativePreambleScan,
     close_split: Option<bool>,
 }
 
@@ -65,7 +65,7 @@ impl HostStopScanner {
         } else if let Some(native) = live.native.as_ref() {
             // Native argument markers and reasoning boundaries have the same
             // meaning on chat and Responses.
-            HostStopMode::ChatNative(native.parser.config().clone())
+            HostStopMode::ChatNative(native.parser.shared_config())
         } else if matches!(live.reply, LaneReply::Chat) {
             HostStopMode::Chat
         } else {
@@ -95,7 +95,7 @@ impl HostStopScanner {
             stripper: MarkerStripper::default(),
             protocol_base: 0,
             protocol_channel: false,
-            tool: GrowingNeedles::default(),
+            tool: NativePreambleScan::default(),
             close_split: None,
         })
     }
@@ -108,12 +108,17 @@ impl HostStopScanner {
         out: &[u32],
         prev_len: usize,
     ) -> Result<Option<usize>> {
+        let provenance = matches!(&self.mode, HostStopMode::ChatNative(config)
+            if super::native::uses_dsml_provenance(config, tokenizer));
         let start = prev_len.min(out.len()) + 1;
         for len in start..=out.len() {
             let prefix = &out[..len];
-            self.visible.ingest(tokenizer, prefix, false)?;
+            if provenance {
+                self.visible.ingest_native(tokenizer, prefix, false)?;
+            } else {
+                self.visible.ingest(tokenizer, prefix, false)?;
+            }
             let text = self.visible.text();
-            let ends = self.visible.ends();
             let matched = match &self.mode {
                 HostStopMode::Raw => self.stops_cursor.cut(text, &self.stops, 0).is_some(),
                 HostStopMode::Chat => {
@@ -140,6 +145,7 @@ impl HostStopScanner {
                         tokenizer,
                         prefix,
                         text,
+                        provenance.then_some(self.visible.added.as_slice()),
                         &self.stops,
                         self.reasoning_expected,
                         false,
@@ -150,9 +156,13 @@ impl HostStopScanner {
                 }
                 HostStopMode::Protocol => {
                     if self.reasoning_expected {
-                        let (source, close) = self
-                            .answer
-                            .update_responses(tokenizer, prefix, text, ends, false)?;
+                        let (source, close) = self.answer.update_responses(
+                            tokenizer,
+                            prefix,
+                            text,
+                            self.visible.ends(),
+                            false,
+                        )?;
                         if !close {
                             false
                         } else {
@@ -221,6 +231,9 @@ pub(crate) fn apply_mtp_host_stop(
     };
     let suppressed = suppressed_usage(publish, prev_len, live.out.len(), keep_len);
     live.out.truncate(keep_len);
+    if let Some(prov) = live.native.as_mut().and_then(|n| n.provenance.as_mut()) {
+        prov.truncate(keep_len);
+    }
     if let Some(sidecar) = live.mtp.as_mut() {
         sidecar.lane.text.truncate(keep_len);
         sidecar.lane.usage = sidecar.lane.usage.saturating_sub(suppressed);

@@ -1,3 +1,4 @@
+//! The `tool_parser` tests, moved out of `tool_parser.rs` unchanged.
     use super::*;
     use crate::tokenizer::{DecodedSegment, Tokenizer};
     use serde_json::Value;
@@ -28,6 +29,299 @@
         }
     }
 
+    #[test]
+    fn dsml_invoke_requires_a_marker_at_first_nonwhitespace_byte() {
+        let in_invoke = || {
+            let mut parser = NativeParser::new(ParserConfig::new(dsml_format(" ")));
+            parser
+                .feed("<｜DSML｜ calls><｜DSML｜ invoke name=\"f\">\u{2003}")
+                .unwrap();
+            parser
+        };
+
+        for separator in [" ", ""] {
+            let mut parser = in_invoke();
+            for (piece, added) in [
+                ("<", false),
+                (DSML_TOKEN, true),
+                (separator, false),
+                ("parameter name=\"n\">1", false),
+                ("</", false),
+                (DSML_TOKEN, true),
+                (" parameter>\n<", false),
+                ("/", false),
+                (DSML_TOKEN, true),
+                (separator, false),
+                ("invoke>", false),
+            ] {
+                parser.feed_kind(piece, added).unwrap();
+            }
+            parser.feed("</｜DSML｜ calls>").unwrap();
+            assert_eq!(parser.finish().unwrap().calls[0].arguments, "{\"n\": 1}");
+        }
+
+        for tail in ["x<", "x</｜DSML｜ invoke>", "<</｜DSML｜ invoke>"] {
+            assert_eq!(
+                in_invoke().feed(tail).unwrap_err(),
+                NativeParseError::emit(AMBIGUOUS)
+            );
+        }
+        for lead in ["<", "</"] {
+            let mut parser = in_invoke();
+            parser.feed_kind(lead, false).unwrap();
+            assert_eq!(
+                parser.feed_kind(DSML_TOKEN, false).unwrap_err(),
+                NativeParseError::emit(AMBIGUOUS)
+            );
+        }
+    }
+
+    fn corpus_rows() -> Vec<Value> {
+        let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/toolcall-conformance/expected-events.json");
+        let text = std::fs::read_to_string(&corpus)
+            .unwrap_or_else(|e| panic!("read {}: {e}", corpus.display()));
+        let document: Value = serde_json::from_str(&text).expect("corpus is JSON");
+        document["rows"].as_array().expect("corpus rows").clone()
+    }
+
+    fn corpus_row(case: &str, family: &str) -> Value {
+        corpus_rows()
+            .into_iter()
+            .find(|row| row["case_id"] == case && row["family"] == family)
+            .unwrap_or_else(|| panic!("missing corpus row {case}/{family}"))
+    }
+
+    fn family_format(family: &str) -> Option<NativeToolFormat> {
+        match family {
+            "qwen38-27b" | "qwen38-flash-next" => Some(NativeToolFormat::QwenCoder {
+                wrapping_newlines: true,
+                terminal_markers: vec!["<tool_call>".to_owned()],
+            }),
+            "glm53-nvfp4" => Some(NativeToolFormat::GlmArgumentTags),
+            "deepseek-v41-x4t" => Some(NativeToolFormat::Dsml {
+                tag_separator: String::new(),
+            }),
+            _ => None,
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum Expected {
+        Calls {
+            content: Option<String>,
+            reasoning: Option<String>,
+            calls: Vec<(String, String)>,
+        },
+        Error {
+            stage: NativeStage,
+            phrase: String,
+        },
+    }
+
+    /// The reference DSML top-level argument form: `", "` between members
+    /// and `": "` after each key, with each value as compact JSON. Used only
+    /// to derive the expected corpus string, never by the parser.
+    fn reference_spaced_arguments(map: &serde_json::Map<String, Value>) -> String {
+        let mut out = String::from("{");
+        for (index, (key, value)) in map.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&serde_json::to_string(key).expect("string key"));
+            out.push_str(": ");
+            out.push_str(&serde_json::to_string(value).expect("json value"));
+        }
+        out.push('}');
+        out
+    }
+
+    fn expected_from_bar(bar: &Value) -> Expected {
+        if bar["kind"] == "error" {
+            let stage = match bar["stage"].as_str() {
+                Some("emit") => NativeStage::Emit,
+                _ => NativeStage::Finish,
+            };
+            return Expected::Error {
+                stage,
+                phrase: bar["message_contains"].as_str().unwrap_or("").to_owned(),
+            };
+        }
+        let message = &bar["message"];
+        let calls = message["tool_calls"]
+            .as_array()
+            .map(|calls| {
+                calls
+                    .iter()
+                    .map(|call| {
+                        (
+                            call["function"]["name"].as_str().unwrap_or("").to_owned(),
+                            call["function"]["arguments"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_owned(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Expected::Calls {
+            content: message["content"].as_str().map(str::to_owned),
+            reasoning: message["reasoning_content"].as_str().map(str::to_owned),
+            calls,
+        }
+    }
+
+    struct Fixture {
+        label: String,
+        config: ParserConfig,
+        text: String,
+        expected: Expected,
+    }
+
+    const TARGET_CASES: [&str; 37] = [
+        "TC-007", "TC-010", "TC-011", "TC-012", "TC-013", "TC-014", "TC-015", "TC-016", "TC-019",
+        "TC-020", "TC-021", "TC-022", "TC-023", "TC-024", "TC-025", "TC-026", "TC-030", "TC-031",
+        "TC-032", "TC-033", "TC-034", "TC-035", "TC-039", "TC-040", "TC-050", "TC-051", "TC-052",
+        "TC-053", "TC-054", "TC-055", "TC-056", "TC-060", "TC-061", "TC-062", "TC-063", "TC-064",
+        "TC-065",
+    ];
+
+    fn fixtures() -> Vec<Fixture> {
+        let mut fixtures = Vec::new();
+        for case in TARGET_CASES {
+            if case == "TC-024" {
+                // Duplicate declarations are rejected before inference; there
+                // is no generated text for the parser to consume.
+                continue;
+            }
+            for family in ["qwen38-27b", "glm53-nvfp4", "deepseek-v41-x4t"] {
+                let row = corpus_row(case, family);
+                let Some(format) = family_format(family) else {
+                    continue;
+                };
+                let mut config = ParserConfig::new(format);
+                config.declared_tools = Some(vec![
+                    "lookup".to_owned(),
+                    "compute".to_owned(),
+                    "echo".to_owned(),
+                ]);
+                let mut expected = expected_from_bar(&row["bar"]);
+                if family == "deepseek-v41-x4t" {
+                    // The frozen corpus records compact argument strings. The
+                    // reference DSML encoder spaces the top level of the
+                    // arguments object. This formatter is independent of
+                    // `dsml_arguments`, the writer under test: it derives the
+                    // expected bytes from the frozen object only.
+                    if let Expected::Calls { calls, .. } = &mut expected {
+                        for (_, arguments) in calls {
+                            if let Ok(Value::Object(map)) = serde_json::from_str(arguments) {
+                                *arguments = reference_spaced_arguments(&map);
+                            }
+                        }
+                    }
+                }
+                let mut text = row["fixture"]["text"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_default();
+
+                match case {
+                    "TC-007" if text.is_empty() => {
+                        text = "<think>why</think>\n\n<｜DSML｜tool_calls>\
+                                <｜DSML｜invoke name=\"lookup\">\
+                                <｜DSML｜parameter name=\"query\" string=\"true\">café\
+                                </｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>"
+                            .to_owned();
+                    }
+                    "TC-023" => {
+                        // The frozen bar records the older official error.
+                        // Official #333 discards the second call instead and
+                        // completes with the first one (`helios/src/server/
+                        // protocol/encode.rs:505-508`).
+                        config.allow_parallel = false;
+                        let arguments = if family == "deepseek-v41-x4t" {
+                            "{\"query\": \"a\"}"
+                        } else {
+                            "{\"query\":\"a\"}"
+                        };
+                        expected = Expected::Calls {
+                            content: None,
+                            reasoning: None,
+                            calls: vec![("lookup".to_owned(), arguments.to_owned())],
+                        };
+                    }
+                    "TC-025" => config.require_call = true,
+                    "TC-026" => config.selected_tool = Some("lookup".to_owned()),
+                    "TC-031" => {
+                        // Ember's rule (docs/1147): under `auto` a complete
+                        // frame naming an undeclared tool is the model's text,
+                        // verbatim, not a call. The reference publishes the
+                        // call; the frozen bar rejects it. Both are overtaken
+                        // because this exact case is the fleet's format-example
+                        // fault.
+                        expected = Expected::Calls {
+                            content: Some(text.clone()),
+                            reasoning: None,
+                            calls: vec![],
+                        };
+                    }
+                    "TC-032" => config.require_call = true,
+                    "TC-033" | "TC-040" => {
+                        // A JSON-looking value that does not parse is kept as
+                        // a string of its raw text, not an error (official
+                        // #359 for DSML, `helios/src/output/dsml.rs:48-61`;
+                        // the API says generated arguments may not be valid
+                        // JSON). The frozen bar predates it.
+                        let spaced = family == "deepseek-v41-x4t";
+                        expected = Expected::Calls {
+                            content: None,
+                            reasoning: None,
+                            calls: vec![(
+                                "lookup".to_owned(),
+                                if spaced {
+                                    "{\"data\": \"{\\\"a\\\":\"}"
+                                } else {
+                                    "{\"data\":\"{\\\"a\\\":\"}"
+                                }
+                                .to_owned(),
+                            )],
+                        };
+                    }
+                    "TC-054" => {
+                        // Cancellation is a serving-layer decision; the parser
+                        // only ever sees a prefix from which no call completes.
+                        expected = Expected::Error {
+                            stage: NativeStage::Finish,
+                            phrase: INCOMPLETE.to_owned(),
+                        };
+                    }
+                    "TC-062" => {
+                        text = text.strip_suffix("DONE").unwrap_or(&text).to_owned();
+                    }
+                    "TC-063" => {
+                        text = text.split("DONE").next().unwrap_or("").to_owned();
+                    }
+                    "TC-065" => {
+                        expected = Expected::Error {
+                            stage: NativeStage::Finish,
+                            phrase: INCOMPLETE.to_owned(),
+                        };
+                    }
+                    _ => {}
+                }
+
+                fixtures.push(Fixture {
+                    label: format!("{case}/{family}"),
+                    config,
+                    text,
+                    expected,
+                });
+            }
+        }
+        fixtures
+    }
+
     fn parse_chunks(
         config: &ParserConfig,
         chunks: &[&str],
@@ -41,6 +335,96 @@
             }
         }
         (events, parser.finish())
+    }
+
+    fn verify(expected: &Expected, result: &Result<ParsedOutput, NativeParseError>, label: &str) {
+        match expected {
+            Expected::Calls {
+                content,
+                reasoning,
+                calls,
+            } => {
+                let output = result
+                    .as_ref()
+                    .unwrap_or_else(|error| panic!("{label}: unexpected error {error:?}"));
+                assert_eq!(&output.content, content, "{label}: content");
+                assert_eq!(&output.reasoning, reasoning, "{label}: reasoning");
+                let observed: Vec<(String, String)> = output
+                    .calls
+                    .iter()
+                    .map(|call| (call.name.clone(), call.arguments.clone()))
+                    .collect();
+                assert_eq!(&observed, calls, "{label}: calls");
+            }
+            Expected::Error { stage, phrase } => {
+                let error = result
+                    .as_ref()
+                    .expect_err(&format!("{label}: expected error {phrase}"));
+                assert_eq!(&error.stage, stage, "{label}: error stage");
+                assert!(
+                    error.message.contains(phrase),
+                    "{label}: {:?} should contain {phrase:?}",
+                    error.message
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn corpus_fixtures_match_at_every_split() {
+        let fixtures = fixtures();
+        assert!(fixtures.len() >= 100, "expected the corpus matrix");
+        for fixture in fixtures {
+            let (baseline_events, baseline_result) =
+                parse_chunks(&fixture.config, &[&fixture.text]);
+            verify(&fixture.expected, &baseline_result, &fixture.label);
+
+            let baseline_output = baseline_result.as_ref().ok().cloned();
+            for split in 1..fixture.text.len() {
+                if !fixture.text.is_char_boundary(split) {
+                    continue;
+                }
+                let label = format!("{}@{split}", fixture.label);
+                let (events, result) = parse_chunks(
+                    &fixture.config,
+                    &[&fixture.text[..split], &fixture.text[split..]],
+                );
+                verify(&fixture.expected, &result, &label);
+                if let Some(expected) = &baseline_output {
+                    assert_eq!(result.as_ref().unwrap(), expected, "{label}: final output");
+                    assert_eq!(events, baseline_events, "{label}: event stream");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn argument_events_concatenate_to_arguments() {
+        for (family, cases) in [
+            ("qwen38-27b", ["TC-010", "TC-011", "TC-013", "TC-014"]),
+            ("glm53-nvfp4", ["TC-010", "TC-011", "TC-013", "TC-014"]),
+            ("deepseek-v41-x4t", ["TC-010", "TC-011", "TC-013", "TC-014"]),
+        ] {
+            let format = family_format(family).unwrap();
+            for case in cases {
+                let row = corpus_row(case, family);
+                let text = row["fixture"]["text"].as_str().unwrap();
+                let (events, result) = parse_chunks(&ParserConfig::new(format.clone()), &[text]);
+                let output = result.unwrap();
+                let mut fragments = vec![String::new(); output.calls.len()];
+                for event in events {
+                    if let NativeEvent::ToolArguments { index, delta } = event {
+                        fragments[index].push_str(&delta);
+                    }
+                }
+                for (index, call) in output.calls.iter().enumerate() {
+                    assert_eq!(
+                        fragments[index], call.arguments,
+                        "{case}/{family}: call {index} argument concatenation"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -224,6 +608,32 @@
         }
     }
 
+    #[test]
+    fn dsml_malformed_invoke_headers_keep_their_original_bytes_at_every_split() {
+        // Exercise a bare example, the opening invoke of a frame, and another
+        // invoke after that frame's opener has already been published as text.
+        let bad = "<｜DSML｜ invoke note='a>b' name='未定' broken></｜DSML｜ invoke>";
+        let example = format!("{bad}<｜DSML｜ calls>\n{bad}\n{bad}</｜DSML｜ calls>");
+        let text = format!("{example}<｜DSML｜ invoke name='run'></｜DSML｜ invoke>");
+        let mut config = ParserConfig::new(dsml_format(" "));
+        config.declared_tools = Some(vec!["run".to_owned()]);
+
+        let (events, result) = parse_chunks(&config, &[&text]);
+        let output = result.unwrap();
+        assert_eq!(output.content.as_deref(), Some(example.as_str()));
+        assert_eq!(output.calls.len(), 1);
+        assert_eq!(output.calls[0].name, "run");
+        assert_eq!(output.anomaly, Some(NativeAnomaly::UndeclaredFrameAsText));
+        for (split, _) in text.char_indices() {
+            let (chunked, result) = parse_chunks(&config, &[&text[..split], &text[split..]]);
+            assert_eq!(result.unwrap(), output, "split {split}");
+            assert_eq!(chunked, events, "split {split}");
+        }
+        let error = parse_native(config, &bad.replace("未定", "run")).unwrap_err();
+        assert_eq!(error.stage, NativeStage::Emit);
+        assert_eq!(error.message, AMBIGUOUS);
+    }
+
     /// A complete frame naming an undeclared tool is text in every native
     /// grammar, with no call and the counter's anomaly.
     #[test]
@@ -259,6 +669,123 @@
                 "{text}"
             );
         }
+    }
+
+    /// CPU replay of the fleet's failure bundles through the rule under test.
+    /// Set `TOOL_FRAME_BUNDLES` to the directory of `failure-*.json.gz`
+    /// files (the builder's `<internal-path>/receipts/fleet-state-20261128/capture`
+    /// or any copy). The bundle's raw completion is text, so this replay cannot
+    /// recover token provenance; it is the upper bound the builder's token-id
+    /// replay can refine. Ignored by default because the bundles stay on the
+    /// builder host.
+    #[test]
+    #[ignore = "replays real failure bundles on CPU; set TOOL_FRAME_BUNDLES"]
+    fn replay_tool_frame_bundles() {
+        use std::io::Read;
+
+        let dir = std::env::var("TOOL_FRAME_BUNDLES")
+            .expect("set TOOL_FRAME_BUNDLES to a failure-bundle directory");
+        let mut paths: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|error| panic!("read {dir}: {error}"))
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("failure-") && name.ends_with(".json.gz"))
+            })
+            .collect();
+        paths.sort();
+        assert!(!paths.is_empty(), "no failure-*.json.gz under {dir}");
+
+        let (mut calls, mut text, mut structural, mut errors, mut other) = (0, 0, 0, 0, 0);
+        for path in paths {
+            let file = std::fs::File::open(&path).expect("bundle");
+            let mut decoder = flate2::read::GzDecoder::new(file);
+            let mut json = String::new();
+            decoder.read_to_string(&mut json).expect("decompress");
+            let trace: Value = serde_json::from_str(&json).expect("trace JSON");
+            let raw = trace["source"]["raw_completion"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{}: no raw completion", path.display()));
+            let request = &trace["request"];
+            let names: Vec<String> = request["tools"]
+                .as_array()
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let choice = request["tool_choice"].as_str().unwrap_or("auto");
+            let mut config = ParserConfig::new(dsml_format(" "));
+            config.declared_tools = Some(names);
+            config.require_call = choice == "required";
+            config.selected_tool = request["tool_choice"]["function"]["name"]
+                .as_str()
+                .map(str::to_owned);
+            config.starts_in_tool_calls = config.require_call || config.selected_tool.is_some();
+            config.max_call_bytes = Some(DSML_MAX_CALL_BYTES);
+            let classify = |output: &ParsedOutput| {
+                if !output.calls.is_empty() {
+                    format!(
+                        "tool_calls {:?}",
+                        output.calls.iter().map(|c| &c.name).collect::<Vec<_>>()
+                    )
+                } else if output.anomaly == Some(NativeAnomaly::UndeclaredFrameAsText) {
+                    "text(undeclared)".to_owned()
+                } else if output.anomaly == Some(NativeAnomaly::UnstructuredFrameAsText) {
+                    "text(structural)".to_owned()
+                } else {
+                    format!("stop content={:?}", output.content.as_deref().map(str::len))
+                }
+            };
+            let mut count = |kind: &str| match kind {
+                kind if kind.starts_with("tool_calls") => calls += 1,
+                "text(undeclared)" => text += 1,
+                "text(structural)" => structural += 1,
+                _ => other += 1,
+            };
+            match parse_native(config.clone(), raw) {
+                Ok(output) => {
+                    let kind = classify(&output);
+                    count(&kind);
+                    // The serving projection starts the parser after the
+                    // shared reasoning close; a tool marker before it is an
+                    // example, not the parse start (`native_view`).
+                    let projected = crate::reasoning::reasoning_close(raw)
+                        .map(|close| &raw[close.end()..])
+                        .unwrap_or(raw);
+                    let projection = if std::ptr::eq(projected, raw) {
+                        None
+                    } else {
+                        parse_native(config, projected)
+                            .ok()
+                            .map(|out| classify(&out))
+                    };
+                    match projection {
+                        Some(projection) => {
+                            println!("{}: {kind} projected: {projection}", path.display())
+                        }
+                        None => println!("{}: {kind}", path.display()),
+                    }
+                }
+                Err(error) => {
+                    errors += 1;
+                    println!(
+                        "{}: error {} {:?}",
+                        path.display(),
+                        error.stage as u8,
+                        error.message
+                    );
+                }
+            }
+        }
+        println!(
+            "SUMMARY bundles={} normal_calls={calls} normal_text_undeclared={text} normal_text_structural={structural} other_normal={other} errors={errors}",
+            calls + text + structural + errors + other
+        );
     }
 
     /// A frame that names a declared tool and then breaks the grammar is still
@@ -443,7 +970,7 @@
         let parameter_end = "</｜DSML｜ parameter>";
 
         // An opener that is not structurally followed by an invoke of a
-        // declared tool is text. No declared list is set,
+        // declared tool is text (round 2 of #1147). No declared list is set,
         // so a complete invoke is a call.
         for text in [
             format!("{open}{close}"),
@@ -508,8 +1035,8 @@
 
     #[test]
     fn qwen_wrapping_newlines_can_be_disabled() {
-        let text = "<tool_call>\n<function=lookup>\n<parameter=query>\ncafé 世界\n\
-        </parameter>\n</function>\n</tool_call>";
+        let row = corpus_row("TC-011", "qwen38-27b");
+        let text = row["fixture"]["text"].as_str().unwrap();
         let wrapped = parse_native(
             ParserConfig::new(NativeToolFormat::QwenCoder {
                 wrapping_newlines: true,
@@ -604,7 +1131,7 @@
             terminal_markers: vec!["<tool_call>".to_owned()],
         });
         config.declared_tools = Some(vec!["compute".to_owned()]);
-        config.schemas = Some(schemas);
+        config.schemas = Some(schemas.into());
         let text = "<tool_call>\n<function=compute>\n<parameter=expr>\n2+3\n</parameter>\n\
                     <parameter=options>\n{\"scale\": 1.5, \"tags\": [\"a\", \"b\"], \
                     \"nullable\": null}\n</parameter>\n</function>\n</tool_call>";
@@ -644,7 +1171,7 @@
                 "properties": {"text": {"type": "string"}}
             }),
         );
-        scalar.schemas = Some(schemas);
+        scalar.schemas = Some(schemas.into());
         let output = parse_native(
             scalar,
             "<tool_call>\n<function=echo>\n<parameter=text>\nnull\n</parameter>\n</function>\n</tool_call>",
@@ -653,7 +1180,7 @@
         assert_eq!(output.calls[0].arguments, r#"{"text":"null"}"#);
     }
 
-    /// A property with no declared `type` (or an empty schema)
+    /// Review 2114 B1: a property with no declared `type` (or an empty schema)
     /// keeps the historical typed-value heuristic. JSON numbers, booleans,
     /// nulls, objects and arrays must not be coerced to their string spelling
     /// just because the request carries a production schema map.
@@ -680,7 +1207,7 @@
             terminal_markers: vec!["<tool_call>".to_owned()],
         });
         config.declared_tools = Some(vec!["lookup".to_owned()]);
-        config.schemas = Some(schemas);
+        config.schemas = Some(schemas.into());
         let text = "<tool_call>\n<function=lookup>\n\
                     <parameter=integer>\n42\n</parameter>\n\
                     <parameter=fraction>\n1.5\n</parameter>\n\
@@ -719,7 +1246,7 @@
         absent.declared_tools = Some(vec!["echo".to_owned()]);
         let mut schemas = serde_json::Map::new();
         schemas.insert("echo".to_owned(), serde_json::json!({"type": "object"}));
-        absent.schemas = Some(schemas);
+        absent.schemas = Some(schemas.into());
         let output = parse_native(
             absent,
             "<tool_call>\n<function=echo>\n<parameter=value>\n42\n</parameter>\n</function>\n</tool_call>",
@@ -730,13 +1257,26 @@
 
     #[test]
     fn typed_values_and_literal_strings() {
-        let text = "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n\
-                    <parameter=n>\n42\n</parameter>\n\
-                    <parameter=flag>\ntrue\n</parameter>\n\
-                    <parameter=nothing>\nnull\n</parameter>\n</function>\n</tool_call>";
-        let format = NativeToolFormat::QwenCoder { wrapping_newlines: true, terminal_markers: vec![] };
-        let output = parse_native(ParserConfig::new(format), text).unwrap();
-        assert_eq!(output.calls[0].arguments, r#"{"query":"x","n":42,"flag":true,"nothing":null}"#);
+        for (family, expected) in [
+            (
+                "qwen38-27b",
+                "{\"query\":\"x\",\"n\":42,\"flag\":true,\"nothing\":null}",
+            ),
+            (
+                "glm53-nvfp4",
+                "{\"query\":\"x\",\"n\":42,\"flag\":true,\"nothing\":null}",
+            ),
+            (
+                "deepseek-v41-x4t",
+                "{\"query\": \"x\", \"n\": 42, \"flag\": true, \"nothing\": null}",
+            ),
+        ] {
+            let row = corpus_row("TC-015", family);
+            let text = row["fixture"]["text"].as_str().unwrap();
+            let output =
+                parse_native(ParserConfig::new(family_format(family).unwrap()), text).unwrap();
+            assert_eq!(output.calls[0].arguments, expected);
+        }
 
         let literal = "<｜DSML｜tool_calls><｜DSML｜invoke name=\"lookup\">\
                        <｜DSML｜parameter name=\"data\" string=\"true\">{\"a\":1}\
@@ -840,7 +1380,7 @@
     }
 
     /// A value's streamed JSON and the buffered argument string are one
-    /// contract. The earlier fixture committed a string at the trailing space
+    /// contract. The review fixture committed a string at the trailing space
     /// (`"42 "`), then close re-parsed the raw bytes as the number 42, so SSE
     /// and buffered disagreed. Scalar whitespace controls cover number, bool,
     /// null and string values in both probe grammars, at every split.
@@ -852,7 +1392,7 @@
         };
         let cases: &[(&str, NativeToolFormat, &str, &str)] = &[
             (
-                "exact",
+                "review-2029 exact",
                 qwen.clone(),
                 "<tool_call>\n<function=lookup>\n<parameter=n>\n42 \n</parameter>\n</function>\n</tool_call>",
                 r#"{"n":"42 "}"#,
@@ -979,22 +1519,21 @@
             wrapping_newlines: true,
             terminal_markers: vec![],
         };
-        let multi = "<tool_call>\n<function=lookup>\n<parameter=query>\na\n</parameter>\n\
-                     </function>\n</tool_call>\n\
-                     <tool_call>\n<function=compute>\n<parameter=expression>\n1+1\n\
-                     </parameter>\n</function>\n</tool_call>";
+        let multi = corpus_row("TC-020", "qwen38-27b");
+        let multi = multi["fixture"]["text"].as_str().unwrap();
         let all = parse_native(ParserConfig::new(format.clone()), multi).expect("parallel calls");
         assert!(all.calls.len() > 1, "the fixture has several calls");
         let mut config = ParserConfig::new(format.clone());
         config.allow_parallel = false;
+        // #333: the second call is discarded and the first one is the result.
         let mut parser = NativeParser::new(config.clone());
         parser.feed(multi).expect("a second call is not an error");
         assert!(parser.is_complete());
         let first = parse_native(config, multi).expect("one call");
         assert_eq!(first.calls, all.calls[..1]);
 
-        let one = "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n\
-        </function>\n</tool_call>";
+        let one = corpus_row("TC-011", "qwen38-27b");
+        let one = one["fixture"]["text"].as_str().unwrap();
         // Auto publishes an undeclared frame as the model's text, not a
         // call; a forced choice still refuses it.
         let mut config = ParserConfig::new(format.clone());
@@ -1008,8 +1547,8 @@
         assert_eq!(error.stage, NativeStage::Finish);
         assert!(error.message.contains("undeclared tool lookup"));
 
-        let compute = "<tool_call>\n<function=compute>\n<parameter=expression>\n1+1\n\
-        </parameter>\n</function>\n</tool_call>";
+        let compute = corpus_row("TC-026", "qwen38-27b");
+        let compute = compute["fixture"]["text"].as_str().unwrap();
         let mut config = ParserConfig::new(format);
         config.selected_tool = Some("lookup".to_owned());
         let error = parse_native(config, compute).unwrap_err();
@@ -1093,6 +1632,8 @@
         }
     }
 
+    /// #359: a `string="false"` value that is not one JSON value is kept as a
+    /// string of its raw text; a valid one keeps its JSON type.
     #[test]
     fn a_non_json_literal_value_is_kept_as_its_text() {
         let call = |value: &str| {
@@ -1112,6 +1653,7 @@
                 .unwrap_or_else(|error| panic!("{value}: {error:?}"));
             assert_eq!(output.calls[0].arguments, expected, "{value}");
         }
+        // #364: a value may nest 126 levels; 127 or more is not a value.
         for (depth, typed) in [(126, true), (127, false), (200, false)] {
             let value = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
             let output = parse_native(forced_dsml(false), &call(&value)).expect("deep value");
@@ -1121,6 +1663,7 @@
         }
     }
 
+    /// #364: the 1 MiB bound covers the name plus the whole argument object.
     #[test]
     fn the_call_bound_counts_the_name_and_the_whole_object() {
         let call = |value: &str| {
@@ -1251,7 +1794,8 @@
 
     #[test]
     fn parse_native_matches_incremental() {
-        let text = "<tool_call>lookup<arg_key>query</arg_key><arg_value>x</arg_value></tool_call>";
+        let row = corpus_row("TC-013", "glm53-nvfp4");
+        let text = row["fixture"]["text"].as_str().unwrap();
         let config = ParserConfig::new(NativeToolFormat::GlmArgumentTags);
         let buffered = parse_native(config.clone(), text).unwrap();
         let (_, incremental) = parse_chunks(&config, &[&text[..5], &text[5..17], &text[17..]]);
@@ -1260,7 +1804,7 @@
 
     /// A deterministic 20,000-case frame fuzz. The same bytes must produce the
     /// same parsed call or typed error whether they arrive whole or split at
-    /// random UTF-8 boundaries; no input may panic. This mirrors the earlier check's
+    /// random UTF-8 boundaries; no input may panic. This mirrors the review's
     /// parser fuzz without a request-time dependency.
     #[test]
     fn random_frame_fuzz_matches_whole_and_chunked_parsers() {
@@ -1451,7 +1995,7 @@
                 terminal_markers: vec![],
             });
             config.declared_tools = Some(vec!["list_files".to_owned()]);
-            config.schemas = Some(schemas);
+            config.schemas = Some(schemas.into());
             config
         }
 
@@ -1813,11 +2357,137 @@
         let mut config = ParserConfig::new(dsml_format(" "));
         config.reject_duplicate_parameters = true;
         let mut parser = NativeParser::new(config.clone());
-        let published = parser.feed_coalesced(prefix).expect("first argument is valid");
+        let mut published = Vec::new();
+        parser.feed_coalesced_into(prefix, &mut published).expect("first argument is valid");
+        assert!(!published.is_empty());
         assert!(!published.iter().any(|event| matches!(event, NativeEvent::ToolEnd { .. })));
-        let failure = parser.feed_coalesced(suffix).expect_err("duplicate argument");
+        let failure = parser.feed_coalesced_into(suffix, &mut published).expect_err("duplicate argument");
+        assert!(published.is_empty(), "a refused feed leaves no publishable events");
         assert!(failure.is_duplicate_parameter());
         assert_eq!(parse_native(config, &format!("{prefix}{suffix}")), Err(failure));
+    }
+
+    #[test]
+    fn dsml_string_flag_keeps_published_text_even_when_the_schema_wants_a_number() {
+        let mut config = ParserConfig::new(dsml_format(" "));
+        config.schemas = Some(
+            serde_json::Map::from_iter([(
+                "lookup".to_owned(),
+                serde_json::json!({"properties":{"id":{"type":"integer"}}}),
+            )])
+            .into(),
+        );
+        let (events, result) = parse_chunks(
+            &config,
+            &[
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"lookup\">\
+                 <｜DSML｜ parameter name=\"id\" string=\"true\">12",
+                "3</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            ],
+        );
+        let expected = r#"{"id": "123"}"#;
+        assert_eq!(result.unwrap().calls[0].arguments, expected);
+        let mut streamed = String::new();
+        for event in events {
+            if let NativeEvent::ToolArguments { delta, .. } = event {
+                streamed.push_str(&delta);
+            }
+        }
+        assert_eq!(streamed, expected);
+    }
+
+    #[test]
+    fn dsml_close_sizes_escaped_arguments_without_reserving_overwritten_bytes() {
+        let body = "行\"\\\n".repeat(128);
+        let parameter = "<｜DSML｜ parameter name=\"src\" string=\"true\">";
+        let close = "</｜DSML｜ parameter>";
+        for overwrite in [false, true] {
+            let mut parser = NativeParser::new(ParserConfig::new(dsml_format(" ")));
+            parser
+                .feed("<｜DSML｜ calls><｜DSML｜ invoke name=\"run\">")
+                .unwrap();
+            parser.feed(&format!("{parameter}{body}{close}")).unwrap();
+            if overwrite {
+                parser.feed(&format!("{parameter}x{close}")).unwrap();
+            }
+            parser
+                .feed("</｜DSML｜ invoke></｜DSML｜ calls>")
+                .unwrap();
+            let output = parser.finish().unwrap();
+            let arguments = &output.calls[0].arguments;
+            let retained = if overwrite { "x" } else { &body };
+            assert_eq!(
+                arguments,
+                &format!("{{\"src\": {}}}", serde_json::to_string(retained).unwrap())
+            );
+            if overwrite {
+                assert!(
+                    arguments.capacity() < body.len(),
+                    "retained allocation for a discarded value"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dsml_quoted_literal_matches_streamed_arguments() {
+        let mut config = ParserConfig::new(dsml_format(" "));
+        config.schemas = Some(
+            serde_json::Map::from_iter([(
+                "lookup".to_owned(),
+                serde_json::json!({"properties": {"city": {"type": ["object", "string"]}}}),
+            )])
+            .into(),
+        );
+        // Identical value bytes: only the DSML flag decides whether the
+        // quotes belong to the city name or delimit a JSON string.
+        for (flag, expected) in [
+            ("true", r#"{"city": "\"東京\""}"#),
+            ("false", r#"{"city": "東京"}"#),
+        ] {
+            let text = OFFICIAL_DSML_ONE
+                .replace("string=\"true\"", &format!("string=\"{flag}\""))
+                .replace("東京", "\"東京\"");
+            let segments = dsml_added_segments(&text);
+            let mut parser = NativeParser::new(config.clone());
+            let mut streamed = String::new();
+            let mut events = Vec::new();
+            for segment in &segments {
+                parser
+                    .feed_coalesced_segments_into(
+                        std::iter::once((segment.text.as_str(), segment.added)),
+                        &mut events,
+                    )
+                    .unwrap();
+                for event in events.drain(..) {
+                    if let NativeEvent::ToolArguments { delta, .. } = event {
+                        streamed.push_str(&delta);
+                    }
+                }
+            }
+            assert_eq!(streamed, expected, "streamed string={flag}");
+            let buffered = parse_native_segments(config.clone(), &segments).unwrap();
+            assert_eq!(
+                buffered.calls[0].arguments, expected,
+                "buffered string={flag}"
+            );
+            // The sampler's mask-only parse charges the same serialized
+            // argument bytes as the buffered call at its size boundary.
+            for (limit, accepted) in [(expected.len(), true), (expected.len() - 1, false)] {
+                let mut bounded = config.clone();
+                bounded.max_arguments_bytes = limit;
+                let mut mask = NativeParser::new_mask_only(bounded.clone());
+                let result = segments.iter().try_for_each(|s| {
+                    mask.feed_kind(&s.text, s.added).map(|_| ())
+                });
+                assert_eq!(result.is_ok(), accepted, "mask string={flag}, limit={limit}");
+                assert_eq!(
+                    parse_native_segments(bounded, &segments).is_ok(),
+                    accepted,
+                    "buffered string={flag}, limit={limit}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1936,3 +2606,345 @@ fn feed_coalesced_matches_feed_and_coalesces_content_and_reasoning() {
         coalesced.finish().expect("finish coalesced")
     );
 }
+
+    /// The publication sink recycles event payload buffers. Reuse must never
+    /// leak, truncate or duplicate a published byte: every chunking of one
+    /// complete DSML turn has to publish the same channels and arguments.
+    #[test]
+    fn recycled_publication_payloads_keep_every_streamed_byte() {
+        let mut config = ParserConfig::new(dsml_format(" "));
+        config.declared_tools = Some(vec!["lookup".into(), "compute".into()]);
+        let marker = "\u{ff5c}\u{200b}DSML\u{ff5c}";
+        let text = format!(
+            "<think>check the repository state</think>\n\
+             Before the calls: prose 東京.\n\
+             <{marker} calls><{marker} invoke name=\"lookup\">\
+             <{marker} parameter name=\"city\" string=\"true\">Tokyo 東京 😀</{marker} parameter>\
+             <{marker} parameter name=\"limit\" string=\"false\">12</{marker} parameter>\
+             </{marker} invoke><{marker} invoke name=\"compute\">\
+             <{marker} parameter name=\"expression\" string=\"true\">1+1</{marker} parameter>\
+             </{marker} invoke></{marker} calls>"
+        );
+        let whole = parse_native(config.clone(), &text).expect("whole DSML turn");
+        for step in [1usize, 5, 17, 128] {
+            let mut parser = NativeParser::new(config.clone());
+            let mut events = Vec::new();
+            let (mut reasoning, mut content) = (String::new(), String::new());
+            let mut names = Vec::new();
+            let mut arguments = std::collections::BTreeMap::<usize, String>::new();
+            let mut offset = 0usize;
+            while offset < text.len() {
+                let mut end = (offset + step).min(text.len());
+                while !text.is_char_boundary(end) {
+                    end += 1;
+                }
+                parser
+                    .feed_coalesced_into(&text[offset..end], &mut events)
+                    .expect("streamed DSML feed");
+                for event in &events {
+                    match event {
+                        NativeEvent::Reasoning(piece) => reasoning.push_str(piece),
+                        NativeEvent::Content(piece) => content.push_str(piece),
+                        NativeEvent::ToolBegin { name, .. } => names.push(name.clone()),
+                        NativeEvent::ToolArguments { index, delta } => {
+                            arguments.entry(*index).or_default().push_str(delta);
+                        }
+                        NativeEvent::ToolEnd { .. } => {}
+                    }
+                }
+                parser.recycle_publication(&mut events);
+                offset = end;
+            }
+            parser
+                .flush_final_text(&mut events)
+                .expect("streamed DSML flush");
+            for event in &events {
+                match event {
+                    NativeEvent::Reasoning(piece) => reasoning.push_str(piece),
+                    NativeEvent::Content(piece) => content.push_str(piece),
+                    NativeEvent::ToolBegin { name, .. } => names.push(name.clone()),
+                    NativeEvent::ToolArguments { index, delta } => {
+                        arguments.entry(*index).or_default().push_str(delta);
+                    }
+                    NativeEvent::ToolEnd { .. } => {}
+                }
+            }
+            parser.recycle_publication(&mut events);
+            let output = parser.finish().expect("streamed DSML finish");
+            assert_eq!(
+                reasoning,
+                output.reasoning.as_deref().unwrap_or_default(),
+                "step {step}: reasoning"
+            );
+            assert_eq!(
+                content,
+                output.content.as_deref().unwrap_or_default(),
+                "step {step}: content"
+            );
+            assert_eq!(
+                names,
+                output
+                    .calls
+                    .iter()
+                    .map(|call| call.name.clone())
+                    .collect::<Vec<_>>(),
+                "step {step}: call names"
+            );
+            for (index, call) in output.calls.iter().enumerate() {
+                assert_eq!(
+                    arguments.get(&index).map(String::as_str).unwrap_or(""),
+                    call.arguments,
+                    "step {step}: call {index} arguments"
+                );
+            }
+            assert_eq!(
+                output,
+                whole,
+                "step {step}: the streamed turn equals a whole parse"
+            );
+        }
+    }
+
+    fn parse_chunked_with_max_buf(
+        config: ParserConfig,
+        text: &str,
+        step: usize,
+    ) -> (Result<ParsedOutput, NativeParseError>, usize) {
+        let mut parser = NativeParser::new(config);
+        let mut max_buf = 0usize;
+        let mut offset = 0usize;
+        while offset < text.len() {
+            let mut end = (offset + step).min(text.len());
+            while !text.is_char_boundary(end) {
+                end += 1;
+            }
+            if let Err(err) = parser.feed(&text[offset..end]) {
+                return (Err(err), max_buf.max(parser.buf.len()));
+            }
+            max_buf = max_buf.max(parser.buf.len());
+            offset = end;
+        }
+        (parser.finish(), max_buf)
+    }
+
+    #[test]
+    fn dsml_text_frame_unterminated_invoke_respects_lookahead_bound_across_splits() {
+        let mut config = ParserConfig::new(dsml_format(" "));
+        config.declared_tools = Some(vec!["lookup".to_owned()]);
+        config.max_call_bytes = Some(96);
+
+        // First undeclared invoke turns the outer frame into `frame_text = true`
+        // (`step_dsml_text_frame`). A subsequent unterminated invoke opener
+        // exceeding `max_call_bytes` must flush boundedly as text and still
+        // close the outer frame so a following real call parses cleanly.
+        let long_junk = "x".repeat(2048);
+        let text = format!(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fake\"></｜DSML｜ invoke>\
+             <｜DSML｜ invoke name=\"nope\" attr=\"{long_junk}</｜DSML｜ calls>\
+             <｜DSML｜ calls><｜DSML｜ invoke name=\"lookup\">\
+             <｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\
+             </｜DSML｜ invoke></｜DSML｜ calls>"
+        );
+        let whole = parse_native(config.clone(), &text).expect("whole text-frame parse");
+        assert_eq!(whole.calls.len(), 1);
+        assert_eq!(whole.calls[0].name, "lookup");
+        assert_eq!(whole.calls[0].arguments, r#"{"city": "Paris"}"#);
+        assert!(whole
+            .content
+            .as_deref()
+            .is_some_and(|c| c.contains(&long_junk)));
+
+        for step in [1usize, 3, 7, 19, 64] {
+            let (res, max_buf) = parse_chunked_with_max_buf(config.clone(), &text, step);
+            let streamed = res.expect("chunked text-frame parse");
+            assert_eq!(streamed, whole, "step {step}: chunk parity");
+            assert!(
+                max_buf <= 96 + step + 32,
+                "step {step}: step_dsml_text_frame must bound buf (got {max_buf})"
+            );
+        }
+    }
+
+    #[test]
+    fn dsml_text_invoke_nested_outer_respects_lookahead_bound_across_splits() {
+        let mut config = ParserConfig::new(dsml_format(" "));
+        config.declared_tools = Some(vec!["lookup".to_owned()]);
+        config.max_call_bytes = Some(96);
+
+        // Inside an undeclared invoke (`Mode::DsmlTextInvoke`), an outer opener
+        // followed by prose (including `<` in Rust code) exceeding
+        // `dsml_lookahead_bound()` must flush boundedly as content without
+        // waiting indefinitely or growing `self.buf` unboundedly.
+        let filler = "Vec<T> && a < b; ".repeat(200);
+        let text = format!(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fake\">\
+             <｜DSML｜ calls>{filler}</｜DSML｜ invoke></｜DSML｜ calls>\
+             <｜DSML｜ calls><｜DSML｜ invoke name=\"lookup\">\
+             <｜DSML｜ parameter name=\"q\" string=\"true\">ok</｜DSML｜ parameter>\
+             </｜DSML｜ invoke></｜DSML｜ calls>"
+        );
+        let whole = parse_native(config.clone(), &text).expect("whole text-invoke parse");
+        assert_eq!(whole.calls.len(), 1);
+        assert_eq!(whole.calls[0].name, "lookup");
+        assert!(whole.content.as_deref().is_some_and(|c| c.contains(&filler)));
+
+        for step in [1usize, 3, 7, 19, 64] {
+            let (res, max_buf) = parse_chunked_with_max_buf(config.clone(), &text, step);
+            let streamed = res.expect("chunked text-invoke parse");
+            assert_eq!(streamed, whole, "step {step}: chunk parity");
+            assert!(
+                max_buf <= 96 + step + 32,
+                "step {step}: step_dsml_text_invoke must bound buf (got {max_buf})"
+            );
+        }
+
+        // Sweep tiny bounds around the opener length and exact marker offset to
+        // verify chunk-boundary invariance at every boundary.
+        let opener = "<｜DSML｜ calls>";
+        let pad = "a".repeat(20);
+        let boundary_text = format!(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"fake\">{opener}{pad}\
+             <｜DSML｜ invoke name=\"lookup\">\
+             <｜DSML｜ parameter name=\"k\" string=\"true\">v</｜DSML｜ parameter>\
+             </｜DSML｜ invoke></｜DSML｜ calls>"
+        );
+        for bound in [
+            0usize,
+            1,
+            opener.len() - 1,
+            opener.len(),
+            opener.len() + 1,
+            opener.len() + pad.len() - 1,
+            opener.len() + pad.len(),
+            opener.len() + pad.len() + 1,
+            128,
+        ] {
+            let mut cfg = config.clone();
+            cfg.max_call_bytes = Some(bound);
+            let whole_b = parse_native(cfg.clone(), &boundary_text);
+            for step in [1usize, 3, 11] {
+                let (streamed_b, _) =
+                    parse_chunked_with_max_buf(cfg.clone(), &boundary_text, step);
+                assert_eq!(
+                    streamed_b, whole_b,
+                    "bound {bound}, step {step}: whole vs chunked parity"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dsml_value_held_inner_header_preserves_exact_bounds_and_parity() {
+        let mut config = ParserConfig::new(dsml_format(" "));
+        config.declared_tools = Some(vec!["write".to_owned()]);
+        config.max_arguments_bytes = 2048;
+
+        // 1) Long inner `<｜DSML｜ parameter ...>` inside a string value
+        //    exercises the `Mode::DsmlValue` `held_until_gt` fast-path and
+        //    still produces bit-exact output across small chunk steps.
+        let inner_attr = "a".repeat(1500);
+        let valid = format!(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"write\">\
+             <｜DSML｜ parameter name=\"body\" string=\"true\">\
+             <｜DSML｜ parameter name=\"{inner_attr}\">nested</｜DSML｜ parameter>\
+             </｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+        );
+        let whole = parse_native(config.clone(), &valid).expect("valid nested dsml value");
+        assert_eq!(whole.calls.len(), 1);
+        for step in [1usize, 4, 17] {
+            let (res, _) = parse_chunked_with_max_buf(config.clone(), &valid, step);
+            assert_eq!(
+                res.expect("chunked nested dsml value"),
+                whole,
+                "step {step}: parity"
+            );
+        }
+
+        // 2) Unterminated inner `<｜DSML｜ invoke ...` exceeding
+        //    `max_arguments_bytes` still fails with `OVER_BOUND` identically in
+        //    whole and chunked parses.
+        let over_attr = "b".repeat(2049);
+        let over = format!(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"write\">\
+             <｜DSML｜ parameter name=\"body\" string=\"true\">\
+             <｜DSML｜ invoke name=\"{over_attr}\
+             </｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+        );
+        let whole_err = parse_native(config.clone(), &over).expect_err("over bound");
+        assert_eq!(whole_err.message, OVER_BOUND);
+        for step in [1usize, 4, 17] {
+            let (res, _) = parse_chunked_with_max_buf(config.clone(), &over, step);
+            let err = res.expect_err("chunked over bound");
+            assert_eq!(err.message, OVER_BOUND, "step {step}: exact OVER_BOUND");
+        }
+    }
+
+    #[test]
+    fn glm_args_malformed_prose_drains_bounded_and_preserves_error_kinds() {
+        let mut config = ParserConfig::new(NativeToolFormat::GlmArgumentTags);
+        config.declared_tools = Some(vec!["lookup".to_owned()]);
+        let prose = "unexpected prose token ".repeat(1500);
+        let prefix = "<tool_call>lookup<arg_key>q</arg_key><arg_value>1</arg_value>";
+
+        for (tail, expected) in [
+            ("</tool_call>", CONTRADICTORY),
+            ("<arg_key>b</arg_key>", AMBIGUOUS),
+            ("</arg_value>", AMBIGUOUS),
+            ("</arg_key>", AMBIGUOUS),
+            ("", INCOMPLETE),
+        ] {
+            let text = format!("{prefix}{prose}{tail}");
+            let whole_err = parse_native(config.clone(), &text).expect_err("malformed glm args");
+            assert_eq!(whole_err.message, expected, "tail {tail:?}: whole error");
+
+            for step in [3usize, 8, 64] {
+                let (res, max_buf) = parse_chunked_with_max_buf(config.clone(), &text, step);
+                let err = res.expect_err("chunked malformed glm args");
+                assert_eq!(err.message, expected, "tail {tail:?} step {step}: error");
+                assert!(
+                    max_buf <= "</tool_call>".len() + step,
+                    "tail {tail:?} step {step}: GlmArgs must keep buf O(1) (got {max_buf})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn qwen_and_dsml_held_headers_preserve_chunk_parity() {
+        let long_name = "x".repeat(512);
+
+        // Qwen: undeclared long function header + trailing declared call with long param name.
+        let mut qcfg = ParserConfig::new(NativeToolFormat::QwenCoder {
+            wrapping_newlines: false,
+            terminal_markers: Vec::new(),
+        });
+        qcfg.declared_tools = Some(vec!["lookup".to_owned()]);
+        let qtext = format!(
+            "<tool_call><function=fake_{long_name}></function>\
+             <function=lookup><parameter=key_{long_name}>val</parameter></function></tool_call>"
+        );
+        let qwhole = parse_native(qcfg.clone(), &qtext).expect("whole qwen");
+        assert_eq!(qwhole.calls.len(), 1);
+        for step in [1usize, 3, 17] {
+            let (res, _) = parse_chunked_with_max_buf(qcfg.clone(), &qtext, step);
+            assert_eq!(res.expect("chunked qwen"), qwhole, "qwen step {step}");
+        }
+
+        // DSML: bare invoke with long attribute list + framed invoke with long attribute list.
+        let mut dcfg = ParserConfig::new(dsml_format(" "));
+        dcfg.declared_tools = Some(vec!["lookup".to_owned()]);
+        let dtext = format!(
+            "<｜DSML｜ invoke extra=\"{long_name}\" name=\"lookup\">\
+             <｜DSML｜ parameter name=\"k\" string=\"true\">1</｜DSML｜ parameter>\
+             </｜DSML｜ invoke>\
+             <｜DSML｜ calls><｜DSML｜ invoke extra=\"{long_name}\" name=\"lookup\">\
+             <｜DSML｜ parameter name=\"k\" string=\"true\">2</｜DSML｜ parameter>\
+             </｜DSML｜ invoke></｜DSML｜ calls>"
+        );
+        let dwhole = parse_native(dcfg.clone(), &dtext).expect("whole dsml");
+        assert_eq!(dwhole.calls.len(), 2);
+        for step in [1usize, 3, 17] {
+            let (res, _) = parse_chunked_with_max_buf(dcfg.clone(), &dtext, step);
+            assert_eq!(res.expect("chunked dsml"), dwhole, "dsml step {step}");
+        }
+    }

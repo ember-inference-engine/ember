@@ -42,7 +42,7 @@ fn the_next_wave_prices_from_the_leaders_pre_idle_observations() {
         report(&mut follower, &lives),
     ]);
     let prices = plan.round_costs.unwrap();
-    assert_eq!(prices, warm);
+    assert_eq!(*prices, warm);
     assert_eq!(prices.width_estimate().cost_samples(8), 3);
     assert_eq!(
         prices
@@ -60,7 +60,7 @@ fn the_next_wave_prices_from_the_leaders_pre_idle_observations() {
     follower.world = false;
     follower.measured_round_costs = warm.clone();
     let local = crate::launch_plan::plan_step(&[report(&mut follower, &[])]);
-    assert_eq!(local.round_costs.as_ref(), Some(&warm));
+    assert_eq!(local.round_costs.as_deref(), Some(&warm));
 }
 
 #[test]
@@ -85,8 +85,79 @@ fn installed_prices_and_new_observations_are_independent() {
     assert_eq!(measured.median_at(now, "challenger"), None);
 }
 
+/// CPU cost of publishing round prices, not the planner or the board wait.
+/// Keep the installed tables alive through the leader's next observation so
+/// this includes the first write to a shared map as well as all its readers.
+#[test]
+#[ignore = "opt-in round-cost publication microbenchmark"]
+fn round_cost_publication_bench() {
+    use crate::mtp_serve::{RoundCosts, RoundKind};
+    use crate::serve::tests::alloc_probe::count_allocations;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let mut names: Vec<_> = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/mtp-catalogue-72a332e7.txt"
+    ))
+    .lines()
+    .filter(|name| name.starts_with("packed-speculative"))
+    .collect();
+    names.sort_by_key(|name| !name.starts_with("packed-speculative1x"));
+    let now = Instant::now();
+    for size in [7, 20, 30] {
+        let mut costs = RoundCosts::new();
+        for &name in &names[..size] {
+            costs.observe_at(now, name, 7_000, 3, RoundKind::Steady);
+        }
+        for publish in [false, true] {
+            let mut round = || {
+                let installed = publish.then(|| {
+                    let report = black_box(costs.clone());
+                    let plan = black_box(report.clone());
+                    std::array::from_fn::<_, 4, _>(|_| black_box(plan.clone()))
+                });
+                costs.observe_at(now, names[0], 7_100, 4, RoundKind::Steady);
+                black_box(installed);
+                black_box(&costs);
+            };
+            for _ in 0..64 {
+                round();
+            }
+            let (count, ()) = count_allocations(&mut round);
+            let start = Instant::now();
+            for _ in 0..4096 {
+                round();
+            }
+            eprintln!(
+                "round-cost shapes={size} publish={publish} ns={} allocations={} bytes={}",
+                start.elapsed().as_nanos() / 4096,
+                count.allocations,
+                count.bytes
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+fn raise_nofile_for_wide_world(min_fds: libc::rlim_t) {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `lim` is a valid out-pointer for `getrlimit`/`setrlimit`.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 && lim.rlim_cur < min_fds {
+            lim.rlim_cur = lim.rlim_max.min(min_fds);
+            let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+        }
+    }
+}
+
 #[test]
 fn mixed_cohorts_agree_across_a_join_and_a_finish_at_16_and_32() {
+    #[cfg(unix)]
+    raise_nofile_for_wide_world(8192);
     // One past `MAX_COHORT_LANES` also exercises the unpriced width-one
     // cover, then crosses back into the priced planner when a lane finishes.
     for n in [16, 32, crate::mtp_serve::MAX_COHORT_LANES + 1] {
@@ -122,10 +193,13 @@ fn replay(rank: usize, world: Arc<RankWorld>, n: usize) {
         (100_000, 100)
     };
     measure(&mut s, pack, x1);
+    let (shared_conn, _shared_peer) = pair();
     let mut lives = Vec::new();
     let mut finisher = None;
     for pos in 0..n {
-        let mut lane = test_live(pair().0);
+        let mut lane = test_live(NetConn::new(
+            shared_conn.stream.try_clone().expect("lane descriptor"),
+        ));
         lane.slot = (n - 1 - pos) as i64;
         lane.resume.generation = 100 + lane.slot;
         lane.streaming = false;

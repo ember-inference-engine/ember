@@ -83,8 +83,6 @@ pub fn preprocess(
     }
     let (dw, dh) = smart_resize(sw, sh, min_pixels, max_pixels);
 
-    let planes = resample_planes(rgb, sw, sh, dw, dh);
-
     // The staged values are (p - 127.5) / 127.5 with p quantised to 0..=255:
     // denormalising a captured buffer returns exact integers.
     let pw = dw / PATCH; // patches across
@@ -92,7 +90,8 @@ pub fn preprocess(
     let num_patches = pw * ph;
     // Patch order: 2x2 groups, row-major over the group grid, then
     // (0,0),(0,1),(1,0),(1,1) inside a group, each channel plane staged twice.
-    let pixel_values = pack_qwen_patches(&planes, dw, dh);
+    // Fused L2 row ring avoids staging full intermediate f64 planes.
+    let pixel_values = resample_and_pack_qwen(rgb, sw, sh, dw, dh);
 
     let mut position_ids = Vec::with_capacity(num_patches * 2);
     let mut interpolation_indices = Vec::with_capacity(num_patches * 4);
@@ -281,17 +280,18 @@ pub fn preprocess_row_major(
         let ratio = usize::try_from(ratio).unwrap_or(usize::MAX);
         sw >= sh.saturating_mul(ratio)
     });
-    let resized = if width_clamped || sw * geometry.height == sh * geometry.width {
-        resample_rgb8(rgb, sw, sh, geometry.width, geometry.height)
-    } else {
-        pad_rgb8(rgb, sw, sh, geometry.width, geometry.height)
-    };
+    let stretch = width_clamped || sw * geometry.height == sh * geometry.width;
     let hp = geometry.height / DS_PATCH;
     let wp = geometry.width / DS_PATCH;
     let live_patches = hp * wp;
     let capacity = geometry.patches;
-    let (pixel_values, position_ids) =
-        pack_row_major_patches(&resized, geometry.width, hp, wp, capacity);
+    let (pixel_values, position_ids) = resample_and_pack_row_major(
+        rgb,
+        sw,
+        sh,
+        (geometry.width, geometry.height),
+        (hp, wp, capacity, stretch),
+    );
     let mut merge_indices = vec![-1i32; capacity];
     for merged_row in 0..geometry.rows {
         for merged_column in 0..geometry.columns {

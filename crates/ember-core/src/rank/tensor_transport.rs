@@ -1315,18 +1315,15 @@ mod tests {
         let tensor = Tensor::f32(vec![elements / 2, 2], values).expect("large f32 tensor");
         let descriptor = TensorDescriptor::from_tensor(&tensor).expect("descriptor");
         let frame_limit = limits(16 * 1024 * 1024);
+        // This checks multi-chunk delivery, not throughput. A sender using the
+        // small fixture deadline can close mid-frame while the receiver waits.
+        let transfer_budget = Duration::from_secs(10);
         let sender = {
             let tensor = tensor.clone();
-            thread::spawn(move || send_tensor(&rank0, 1, &tensor, frame_limit, FIXTURE_BUDGET))
+            thread::spawn(move || send_tensor(&rank0, 1, &tensor, frame_limit, transfer_budget))
         };
-        let received = recv_tensor(
-            &rank1,
-            0,
-            frame_limit,
-            Some(&descriptor),
-            Duration::from_secs(10),
-        )
-        .expect("large frame");
+        let received = recv_tensor(&rank1, 0, frame_limit, Some(&descriptor), transfer_budget)
+            .expect("large frame");
         assert_tensors_identical(&received, &tensor);
         sender
             .join()

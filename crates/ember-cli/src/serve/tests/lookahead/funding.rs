@@ -1,13 +1,14 @@
+//! The `lookahead` funding tests; split out of `lookahead.rs` unchanged.
 use super::*;
 
 /// A pooled speculative lane is funded for its committed tokens plus the
 /// width of its next round, not for its round count.
 ///
 /// `apply_mtp_outcome` advances `steps` once per round while a round commits
-/// up to the catalogue width. The old horizon
+/// up to the catalogue width (`docs/442` §4.3). The old horizon
 /// (`ids.len() + steps + 1`) therefore funded five pages for 64 prompt +
 /// 90 committed tokens and left the round's page-table tail `-1`, which the
-/// device reads as page 0 or refuses.
+/// device reads as page 0 or refuses (#567 review BLOCKER).
 #[test]
 fn a_pooled_mtp_lane_is_funded_for_its_round_width() {
     let page = 16usize;
@@ -25,7 +26,7 @@ fn a_pooled_mtp_lane_is_funded_for_its_round_width() {
         let (conn, _client) = pair();
         let mut lane = test_live(conn);
         lane.slot = 0;
-        lane.ids = vec![1; 64];
+        lane.ids = vec![1; 64].into();
         lane.budget = 512;
         lane.pending = 0;
         lane.streaming = false;
@@ -68,7 +69,7 @@ fn a_pooled_mtp_lane_is_funded_for_its_round_width() {
     );
 }
 
-/// A dense pooled lane keeps the pre- horizon: one page past the token
+/// A dense pooled lane keeps the pre-#567 horizon: one page past the token
 /// its next step writes, not the `generated` count.
 ///
 /// In production a dense lane carries `generated == steps + 1` (the prefill
@@ -76,7 +77,7 @@ fn a_pooled_mtp_lane_is_funded_for_its_round_width() {
 /// `max(steps, generated) + 1` therefore grew one extra page per dense lane
 /// and stopped `pooled_lane_grows_page` refusing the successor prefetch at a
 /// page boundary — a dense-arm behaviour change under a spec-only fix
-/// . The fixture sits exactly on a page edge: 64 prompt
+/// (#567 review NOTE). The fixture sits exactly on a page edge: 64 prompt
 /// tokens + 15 steps + 1 is 80 tokens (5 pages), and one more token would
 /// lease a sixth.
 #[test]
@@ -92,7 +93,7 @@ fn a_dense_pooled_lane_keeps_its_step_horizon() {
     let (conn, _client) = pair();
     let mut lane = test_live(conn);
     lane.slot = 0;
-    lane.ids = vec![1; 64];
+    lane.ids = vec![1; 64].into();
     lane.budget = 512;
     lane.pending = 0;
     lane.streaming = false;

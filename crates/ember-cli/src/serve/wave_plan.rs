@@ -87,6 +87,18 @@ pub(crate) fn spec_wave_sequence(submission: i64, lanes: &[crate::mtp_serve::Ser
 /// **step**, not of the lane: a sidecar lane speculates only while it is the
 /// step's only lane, and a wave with any dense lane runs the whole wave dense.
 ///
+/// The receipt for the rule is the gpu-609 post-merge A/B (`david/ember#609`
+/// comment 27049, run 1's C16 measurement round). That cell's first request
+/// admitted alone at cohort one and kept its sidecar, so `decode16` launched
+/// with **15** lanes — slot 0 absent — and 194 one-lane spec rounds
+/// (`[ batch ] spec round … lanes 1`, 776 rank lines) ran inside the round. The
+/// 15-lane dense step cost **22.12 ms** against **17.34 ms** in the 16-lane
+/// round (rank-0 step median), its prefetch share fell from 482/517 to 294/516
+/// because [`DenseLookaheadFacts::mtp_lane`] refuses the successor for a wave
+/// that holds a sidecar, and the cell lost **−19.84 %**. The same wave cost
+/// 17.29 ms in round 1 and +1.16 % in the reverse run, where no lane
+/// speculated.
+///
 /// Two pure shapes keep their arm: a lone speculative lane (the C1 cell, where
 /// the one-lane price the policy compared holds) and a dense-only wave.
 pub(crate) fn wave_runs_spec<L>(lanes: &[L]) -> bool
@@ -119,6 +131,17 @@ pub(crate) fn lane_committed_tokens(lane: &Live) -> usize {
 /// cohort mask, only a wave holding a lane without a sidecar or with no
 /// width-one graph, [`Serving::cohort_step`]); this settles that lane on the
 /// dense arm permanently:
+///
+/// - the sidecar is dropped. A dense step advances only `steps`, `generated`,
+///   `pending` and `out`, never the sidecar, so keeping it would leave the
+///   speculative state behind the committed prefix. Re-promoting the lane when
+///   its joiners finish would then resume its rounds from a position the dense
+///   steps already moved — the #615 review's second BLOCKER.
+/// - `steps` is rebased from **rounds** to the tokens those rounds committed
+///   past the prompt. The dense launch stages `ids.len() + steps + extra` as
+///   the absolute consumed position; on a speculative lane `steps` counted
+///   rounds (`apply_mtp_outcome`), so leaving it alone would stage the first
+///   dense step at the wrong position — the review's first BLOCKER.
 ///
 /// The lane keeps [`Live::state_arm`]: its cache row was written by the
 /// speculative prefill, so it is still restorable on the same boot even though
@@ -165,6 +188,15 @@ pub(crate) fn mtp_lane_eligible_for(
 
 /// The arm a lane's prefill staged: the speculative publisher ladder or the
 /// dense ladder.
+///
+/// The store and the finalizer stamp the entry a request leaves with this arm,
+/// because the row they advertise is the one this arm's snapshot wrote
+/// (`prefix_store`, `extend_prefix_in_place`; docs/442 §4.3). The fact is
+/// recorded when the prefill is staged ([`Live::state_arm`]), not read off the
+/// current sidecar: a lane that demotes to the dense decode arm for the rest
+/// of its request drops the sidecar but keeps the speculative-staged row its
+/// prefill wrote. A lane whose refused hit re-staged a dense ladder stamps
+/// `Dense` — the row is what the dense ladder wrote.
 pub(crate) fn lane_state_arm(lane: &Live) -> StateArm {
     lane.state_arm
 }

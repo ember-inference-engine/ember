@@ -26,7 +26,7 @@ impl Drop for TempDir {
 }
 
 /// Write a package and its publisher profile, then run the exact loader
-/// used for serving, catching a GPU-stage panic (see
+/// `serve`/`infer` share, catching a GPU-stage panic (see
 /// `catch_gpu_panic`). Returns the loader's error text, or `None` when
 /// the whole loader ran.
 fn run_inner(
@@ -83,7 +83,7 @@ fn run_ranked(dir: &TempDir, container: &[u8], publisher: &[u8], rank: Option<us
     match signed_fixture::catch_gpu_panic(|| {
         prepare_session_with(&pkg, &profile, "ns", 0, true, None, rank)
     }) {
-        Ok(Ok(_)) => panic!("the loader must reject this invalid fixture"),
+        Ok(Ok(_)) => panic!("prepare_session_with must not succeed on a test cell"),
         Ok(Err(e)) => e.to_string(),
         Err(panic) => panic!("a refusal must be an error, not a panic: {panic}"),
     }
@@ -92,7 +92,7 @@ fn run_ranked(dir: &TempDir, container: &[u8], publisher: &[u8], rank: Option<us
 /// The refusal shape: an error message, never a panic and never success.
 fn run(dir: &TempDir, container: &[u8], publisher: &[u8]) -> String {
     match run_inner(dir, container, publisher) {
-        Ok(None) => panic!("the loader must reject this invalid fixture"),
+        Ok(None) => panic!("prepare_session_with must not succeed on a test cell"),
         Ok(Some(err)) => err,
         Err(panic) => panic!("a refusal must be an error, not a panic: {panic}"),
     }
@@ -270,21 +270,73 @@ fn run_boot_loader(
     }
 }
 
-/// Two loopback ports that are free at the same time.
-fn free_pair() -> (std::net::SocketAddr, std::net::SocketAddr) {
-    let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let pair = (first.local_addr().unwrap(), second.local_addr().unwrap());
-    drop(first);
-    drop(second);
-    pair
+/// A fixed loopback address the loader can bind without racing the rest of
+/// the test process: a live listener holds the ephemeral port on `127.0.0.1`,
+/// while the loader binds the same port on the otherwise unused `127.77.0.1`
+/// alias. A bind-close-reuse helper hands the port back to the kernel, so a
+/// concurrent socket test can claim it before the boot binds it. Keep the
+/// holder alive until the boot returns.
+fn reserved_addr() -> (std::net::TcpListener, std::net::SocketAddr) {
+    let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = holder.local_addr().unwrap().port();
+    (holder, std::net::SocketAddr::from(([127, 77, 0, 1], port)))
 }
 
-fn free_addr() -> std::net::SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    addr
+/// `count` distinct reserved addresses; see [`reserved_addr`].
+fn reserved_addrs(count: usize) -> (Vec<std::net::TcpListener>, Vec<std::net::SocketAddr>) {
+    let reserved: Vec<_> = (0..count).map(|_| reserved_addr()).collect();
+    let mut holders = Vec::with_capacity(count);
+    let mut addrs = Vec::with_capacity(count);
+    for (holder, addr) in reserved {
+        holders.push(holder);
+        addrs.push(addr);
+    }
+    (holders, addrs)
+}
+
+#[test]
+fn implicit_tp_uses_only_the_exact_visible_allocation_of_a_signed_world() {
+    let dir = TempDir::new();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    let pkg = fixtures.join("abi5-payload2-content-id-v2.safetensors");
+    let profile = fixtures.join("publisher-abi5-fixture.json");
+    let legacy = signed_fixture::build(Opts {
+        ranks: vec![None, Some(1)],
+        ..Opts::default()
+    });
+    let discovered = implicit_tp_devices(&pkg, &profile, || Ok(2))
+        .unwrap()
+        .expect("the signed two-rank world is discovered");
+    assert_eq!(discovered.devices, vec![0, 1]);
+    // This signed TP fixture declares max_active = 16 per rank, hence C16 fleet.
+    // TP must not acquire the DP-EP-only per-rank batch override.
+    assert_eq!(discovered.declared_rank_slots, None);
+    assert_eq!(discovered.declared_fleet_slots, Some(16));
+    let wrong_degree = fixtures.join("abi5-payload2-content-id-two-rank.safetensors");
+    let err = implicit_tp_devices(&wrong_degree, &profile, || panic!("incoherent degree queried CUDA"))
+        .unwrap_err();
+    assert!(err.to_string().contains("signed cluster declares world 1"));
+    for visible in [0, 1, 4] {
+        let err = implicit_tp_devices(&pkg, &profile, || Ok(visible)).unwrap_err();
+        assert!(err.downcast_ref::<crate::serve::ConfigRefusal>().is_some());
+        assert!(err.to_string().contains("--gpus"));
+    }
+    let foreign = dir.path().join("other-publisher.json");
+    std::fs::write(&foreign, legacy.publisher_profile()).unwrap();
+    assert!(
+        implicit_tp_devices(&pkg, &foreign, || panic!("untrusted degree queried CUDA")).is_err()
+    );
+    let single = fixtures.join("abi5-payload2-content-id.safetensors");
+    assert_eq!(
+        implicit_tp_devices(&single, &profile, || panic!("single-rank queried CUDA")).unwrap(),
+        None
+    );
+    let v4 = dir.path().join("v4.safetensors");
+    std::fs::write(&v4, legacy.container()).unwrap();
+    assert_eq!(
+        implicit_tp_devices(&v4, &foreign, || panic!("format-4 queried CUDA")).unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -370,6 +422,7 @@ fn a_two_rank_serve_with_an_absent_peer_times_out_typed() {
     // one during HELLO is HandshakeTimeout. Neither may fall through to execution.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = silent.local_addr().unwrap();
+    let (_held, bind) = reserved_addr();
     let timeout = std::time::Duration::from_millis(200);
     let err = run_boot_loader(
         &dir,
@@ -377,9 +430,7 @@ fn a_two_rank_serve_with_an_absent_peer_times_out_typed() {
         &f.publisher_profile(),
         0,
         RankBootMode::Required(Some(ember_core::rank::RankBootOptions::two_rank(
-            free_addr(),
-            addr,
-            timeout,
+            bind, addr, timeout,
         ))),
     );
     use ember_core::rank::transport::{HandshakePhase, RendezvousError};
@@ -404,19 +455,6 @@ fn a_two_rank_serve_with_an_absent_peer_times_out_typed() {
         !err.contains("cannot execute a tensor-parallel rank"),
         "the absent peer must be refused before execution: {err}"
     );
-}
-
-/// Four fixed loopback addresses, all free at the same time.
-fn free_addrs(count: usize) -> Vec<std::net::SocketAddr> {
-    let listeners: Vec<std::net::TcpListener> = (0..count)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    let addrs = listeners
-        .iter()
-        .map(|listener| listener.local_addr().unwrap())
-        .collect();
-    drop(listeners);
-    addrs
 }
 
 /// Explicit ranked peers for every rank other than `rank`.
@@ -636,7 +674,7 @@ fn a_degree_four_partial_boot_child() {
         RankBootMode::Required(None),
     );
     serve_out!("CHILD-NO-PEER={no_peer}");
-    let addrs = free_addrs(4);
+    let (_held, addrs) = reserved_addrs(4);
     let partial = run_boot_loader(
         &dir,
         &f.container(),
@@ -664,7 +702,8 @@ fn a_single_rank_package_never_enters_the_peer_boot() {
     std::fs::write(&pkg, f.container()).unwrap();
     let profile = dir.path().join("publisher.json");
     std::fs::write(&profile, f.publisher_profile()).unwrap();
-    let (bind, peer) = free_pair();
+    let (_held, addrs) = reserved_addrs(2);
+    let (bind, peer) = (addrs[0], addrs[1]);
     let outcome = match signed_fixture::catch_gpu_panic(|| {
         prepare_session_with_required(
             &pkg,
@@ -746,6 +785,10 @@ fn the_loader_applies_the_packages_configured_cuda_context() {
         3,
         "the loader must open the device through the configured constructor \
          with the package's context; stopped at: {out:?}"
+    );
+    assert!(
+        last_deferred_stack_limit(),
+        "prepare_session_admitted must defer CU_LIMIT_STACK_SIZE until pre-module ELF64 analysis"
     );
     // Verification must not have refused the package; stopping at the GPU
     // stage on this driverless cell is expected.

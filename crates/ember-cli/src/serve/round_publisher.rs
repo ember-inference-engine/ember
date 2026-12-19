@@ -1,5 +1,5 @@
 //! One hand-off per round from the round thread to the lanes' stream writers
-//!
+//! (#998 HOST TAIL).
 //!
 //! The round thread renders every owed lane's frames into one batch and gives
 //! the whole batch to the publication thread in a single channel send
@@ -20,6 +20,7 @@
 //! so a steady round allocates nothing, and at most [`BATCHES_IN_FLIGHT`]
 //! batches are queued to the publication thread.
 
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::Arc;
@@ -33,10 +34,12 @@ const BATCHES_IN_FLIGHT: usize = 2;
 /// Backing transport for one lane's writer queue.
 #[derive(Clone)]
 pub(crate) enum LaneQueueKind {
+    #[cfg(test)]
     Channel {
         tx: SyncSender<Vec<u8>>,
         failed: Arc<AtomicBool>,
     },
+    Thread(Arc<super::stream::ThreadQueue>),
     #[cfg(target_os = "linux")]
     Mux(Arc<super::stream_mux::MuxQueue>),
 }
@@ -51,17 +54,26 @@ impl LaneQueue {
     /// Queue one frame without waiting. A full queue is a client that cannot
     /// keep up and a closed one is a writer that left: either marks the lane's
     /// writer failed, which the lane's next publication reports. Returns `true`
-    /// when a multiplexed queue needs a post-batch wakeup.
-    fn deliver(&self, frame: Vec<u8>) -> bool {
+    /// when a multiplexed queue needs a post-batch wakeup, appending any newly
+    /// dirty slot token into `dirty_tokens` so the caller flushes
+    /// `StreamMux::dirty_slots` once per round batch instead of once per lane.
+    fn deliver(&self, frame: Vec<u8>, dirty_tokens: &mut Vec<u64>) -> bool {
         match &self.kind {
+            #[cfg(test)]
             LaneQueueKind::Channel { tx, failed } => {
+                let _ = dirty_tokens;
                 if tx.try_send(frame).is_err() {
                     failed.store(true, Ordering::Release);
                 }
                 false
             }
+            LaneQueueKind::Thread(queue) => {
+                let _ = dirty_tokens;
+                queue.deliver_batch(frame);
+                false
+            }
             #[cfg(target_os = "linux")]
-            LaneQueueKind::Mux(queue) => queue.deliver_batch(frame),
+            LaneQueueKind::Mux(queue) => queue.deliver_batch_into(frame, dirty_tokens),
         }
     }
 }
@@ -98,16 +110,18 @@ impl PublicationThread {
         let handle = std::thread::Builder::new()
             .name("ember-publish".to_string())
             .spawn(move || {
+                let mut dirty_tokens: Vec<u64> = Vec::with_capacity(64);
                 for mut batch in rx {
+                    dirty_tokens.clear();
                     let mut wake_mux = false;
                     for (queue, frame) in batch.drain(..) {
-                        if queue.deliver(frame) {
+                        if queue.deliver(frame, &mut dirty_tokens) {
                             wake_mux = true;
                         }
                     }
                     #[cfg(target_os = "linux")]
-                    if wake_mux {
-                        super::stream_mux::wake();
+                    if !dirty_tokens.is_empty() || wake_mux {
+                        super::stream_mux::flush_dirty_and_wake(&mut dirty_tokens, wake_mux);
                     }
                     #[cfg(not(target_os = "linux"))]
                     let _ = wake_mux;
@@ -170,15 +184,16 @@ impl RoundPublisher {
             // The thread is gone (it only exits on a closed channel, so this
             // is a panic): deliver on this thread rather than lose frames.
             Err(std::sync::mpsc::SendError(batch)) => {
+                let mut dirty_tokens: Vec<u64> = Vec::with_capacity(batch.len());
                 let mut wake_mux = false;
                 for (queue, frame) in batch {
-                    if queue.deliver(frame) {
+                    if queue.deliver(frame, &mut dirty_tokens) {
                         wake_mux = true;
                     }
                 }
                 #[cfg(target_os = "linux")]
-                if wake_mux {
-                    super::stream_mux::wake();
+                if !dirty_tokens.is_empty() || wake_mux {
+                    super::stream_mux::flush_dirty_and_wake(&mut dirty_tokens, wake_mux);
                 }
                 #[cfg(not(target_os = "linux"))]
                 let _ = wake_mux;
@@ -271,5 +286,99 @@ mod tests {
             "the other lane did not"
         );
         assert_eq!(fast_rx.try_iter().count(), 4);
+    }
+
+    #[test]
+    fn thread_queue_round_publisher_order_isolation_and_recycle() {
+        use crate::serve::stream::StreamOut;
+        use std::sync::Mutex;
+
+        const LANES: usize = 16;
+        const ROUNDS: usize = 6;
+
+        let mut outs = Vec::with_capacity(LANES);
+        let mut records = Vec::with_capacity(LANES);
+        let mut queues = Vec::with_capacity(LANES);
+        for _ in 0..LANES {
+            let rec = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let rec_writer = Arc::clone(&rec);
+            let out = StreamOut::spawn_with(64, move |frame: &[u8]| {
+                rec_writer.lock().unwrap().extend_from_slice(frame);
+                Ok(())
+            });
+            queues.push(out.queue().expect("open thread queue"));
+            outs.push(out);
+            records.push(rec);
+        }
+
+        let mut publisher = RoundPublisher::default();
+        for round in 0..ROUNDS {
+            for (slot, (out, queue)) in outs.iter_mut().zip(&queues).enumerate() {
+                let mut frame = out.frame();
+                frame.extend_from_slice(format!("r{round}-s{slot};").as_bytes());
+                publisher.stage(queue.clone(), frame);
+            }
+            publisher.hand_off();
+        }
+        publisher.drain();
+        for out in outs {
+            assert!(!out.failed(), "healthy thread queue must not fail");
+            out.drain_blocking();
+        }
+        for (slot, rec) in records.iter().enumerate() {
+            let mut want = Vec::new();
+            for round in 0..ROUNDS {
+                want.extend_from_slice(format!("r{round}-s{slot};").as_bytes());
+            }
+            assert_eq!(*rec.lock().unwrap(), want, "lane {slot} byte mismatch");
+        }
+
+        // Steady single-lane send_frame recycles buffers back to the producer
+        // once the writer has drained the previous frame.
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+        let mut out = StreamOut::spawn_with(64, move |_frame: &[u8]| {
+            let _ = ack_tx.send(());
+            Ok(())
+        });
+        for _ in 0..4 {
+            let mut f = out.frame();
+            f.extend_from_slice(b"data: {\"id\":\"recycle\"}\n\n");
+            out.send_frame(f).expect("warm recycle");
+            ack_rx.recv().expect("writer consumed warm frame");
+        }
+        // Give the writer loop one scheduling turn to return the last batch
+        // into `inner.recycle` before entering steady state.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut reused = 0usize;
+        for _ in 0..32 {
+            let mut f = out.frame();
+            if f.capacity() > 0 {
+                reused += 1;
+            }
+            f.extend_from_slice(b"data: {\"id\":\"recycle\"}\n\n");
+            out.send_frame(f).expect("steady recycle");
+            ack_rx.recv().expect("writer consumed steady frame");
+        }
+        assert!(
+            reused >= 24,
+            "expected recycled buffers in steady state, got {reused}/32"
+        );
+        assert!(!out.failed());
+        out.drain_blocking();
+
+        // Writer error propagates to subsequent sends and failed().
+        let mut failing = StreamOut::spawn_with(8, |_frame: &[u8]| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "synthetic peer reset",
+            ))
+        });
+        let _ = failing.send_frame(b"first".to_vec());
+        failing.wait_until_retired();
+        assert!(failing.failed(), "failed writer must set failed flag");
+        assert!(
+            failing.send_frame(b"second".to_vec()).is_err(),
+            "send after writer failure must fail"
+        );
     }
 }

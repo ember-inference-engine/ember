@@ -27,12 +27,22 @@
 //! records that answer as data (every ordered pair must be true) so the policy
 //! is testable on a machine with no GPU.
 //!
+//! Same-process TP shares one process address space. Each rank owns a disjoint
+//! VA set, maps only its own allocations, and grants every rank's device access
+//! to those mappings (`cuMemSetAccess` with one descriptor per device). A peer
+//! then reads the owner's VA directly. That is why the mapping validates PEER
+//! views by owner VA rather than rewriting them: rewriting would make a rank
+//! read its own copy of another rank's buffer, which is exactly the silent
+//! corruption the ticket forbids.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
-use crate::rank::plan::{find_cross_rank_overlap, DeviceRange, VaRange};
+use crate::rank::plan::{
+    fast_map_with_capacity, fast_set_with_capacity, find_cross_rank_overlap, DeviceRange, FastMap,
+    FastSet, VaRange,
+};
 use crate::rank::schedule::{RankSchedule, ScheduleError, ScheduleStep};
 use crate::rank::RankId;
 
@@ -191,7 +201,6 @@ impl WorldMapping {
         if schedules.is_empty() {
             return Err(MappingError::NoRanks);
         }
-        let mut seen = BTreeSet::new();
         for (index, schedule) in schedules.iter().enumerate() {
             if schedule.rank != index {
                 return Err(MappingError::RankOrder {
@@ -199,34 +208,36 @@ impl WorldMapping {
                     rank: schedule.rank,
                 });
             }
-            if !seen.insert(schedule.rank) {
-                return Err(MappingError::DuplicateRank {
-                    rank: schedule.rank,
-                });
-            }
         }
 
         let mut owned: Vec<(RankId, &DeviceRange)> = Vec::new();
-        let mut owned_names: HashSet<(RankId, &str)> = HashSet::new();
+        let mut owned_counts: Vec<usize> = vec![0; schedules.len()];
+        let mut reserved_counts: Vec<usize> = vec![0; schedules.len()];
+        let mut peer_counts: Vec<usize> = vec![0; schedules.len()];
+        let mut rank_owned_names: FastSet<&str> = fast_set_with_capacity(64);
         let mut reserved: Vec<(RankId, VaRange)> = Vec::new();
         let mut pending: Vec<(RankId, &DeviceRange)> = Vec::new();
         for schedule in schedules {
+            rank_owned_names.clear();
             for step in &schedule.steps {
                 match step {
                     ScheduleStep::Allocate { allocation } => {
-                        if !owned_names.insert((schedule.rank, allocation.name.as_str())) {
+                        if !rank_owned_names.insert(allocation.name.as_str()) {
                             return Err(MappingError::DuplicateOwned {
                                 rank: schedule.rank,
                                 allocation: allocation.name.clone(),
                             });
                         }
                         owned.push((schedule.rank, allocation));
+                        owned_counts[schedule.rank] += 1;
                     }
                     ScheduleStep::MapPeer { allocation } => {
                         pending.push((schedule.rank, allocation));
+                        peer_counts[schedule.rank] += 1;
                     }
                     ScheduleStep::Reserve { range } => {
                         reserved.push((schedule.rank, *range));
+                        reserved_counts[schedule.rank] += 1;
                     }
                     ScheduleStep::View { .. } | ScheduleStep::ViewPayload { .. } => {}
                 }
@@ -263,9 +274,9 @@ impl WorldMapping {
             .iter()
             .map(|schedule| RankMapping {
                 rank: schedule.rank,
-                owned: Vec::new(),
-                peers: Vec::new(),
-                reserved: Vec::new(),
+                owned: Vec::with_capacity(owned_counts[schedule.rank]),
+                peers: Vec::with_capacity(peer_counts[schedule.rank]),
+                reserved: Vec::with_capacity(reserved_counts[schedule.rank]),
             })
             .collect();
         for &(owner, range) in &owned {
@@ -278,8 +289,8 @@ impl WorldMapping {
         if !pending.is_empty() {
             // Index owned allocations by `(va, bytes)` once so peer resolution
             // is O(1) instead of scanning every owned allocation per peer.
-            let mut owned_by_range: HashMap<(u64, u64), Option<usize>> =
-                HashMap::with_capacity(owned.len());
+            let mut owned_by_range: FastMap<(u64, u64), Option<usize>> =
+                fast_map_with_capacity(owned.len());
             for (idx, &(_, range)) in owned.iter().enumerate() {
                 owned_by_range
                     .entry((range.va, range.bytes))
@@ -332,6 +343,154 @@ impl WorldMapping {
         Ok(Self { ranks })
     }
 
+    /// Build a validated [`WorldMapping`] directly from Payload-2 rank views
+    /// that have already passed [`RankSchedule::for_payload2_world`], avoiding
+    /// rescanning tens of thousands of `ScheduleStep::View` no-ops while
+    /// enforcing the exact same cross-rank reservation, owned-VA disjointness,
+    /// and unique non-self PEER ownership invariants as [`Self::from_schedules`]
+    /// followed by [`Self::validate`].
+    fn from_payload2_views_validated(
+        views: &[crate::payload2::Payload2RankView],
+    ) -> Result<Self, MappingError> {
+        if views.is_empty() {
+            return Err(MappingError::NoRanks);
+        }
+        let total_reserved: usize = views.iter().map(|v| v.reservations.len()).sum();
+        let total_allocs: usize = views.iter().map(|v| v.allocations.len()).sum();
+        let mut reserved: Vec<(RankId, VaRange)> = Vec::with_capacity(total_reserved);
+        let mut owned: Vec<(RankId, u64, u64, &crate::payload2::RankAllocationBinding)> =
+            Vec::with_capacity(total_allocs);
+        let mut pending: Vec<(RankId, u64, u64, &crate::payload2::RankAllocationBinding)> =
+            Vec::new();
+        let mut owned_counts: Vec<usize> = vec![0; views.len()];
+        let mut peer_counts: Vec<usize> = vec![0; views.len()];
+
+        for (index, view) in views.iter().enumerate() {
+            let rank = view.rank as RankId;
+            if rank != index {
+                return Err(MappingError::RankOrder {
+                    position: index,
+                    rank,
+                });
+            }
+            for r in &view.reservations {
+                reserved.push((rank, VaRange::new(r.base, r.size)));
+            }
+            for a in &view.allocations {
+                let va = a.address.unwrap_or(0);
+                if a.memory == 2 {
+                    pending.push((rank, va, a.extent, a));
+                    peer_counts[rank] += 1;
+                } else {
+                    owned.push((rank, va, a.extent, a));
+                    owned_counts[rank] += 1;
+                }
+            }
+        }
+
+        check_reservation_disjointness(&reserved)?;
+
+        if let Some(((first_rank, first), (second_rank, second))) =
+            find_cross_rank_overlap(owned.iter().map(|&(owner, va, bytes, binding)| {
+                (va, va.saturating_add(bytes), owner, (va, bytes, binding))
+            }))
+        {
+            return Err(MappingError::Overlap {
+                first_rank,
+                first_name: first.2.name.clone(),
+                first_va: first.0,
+                second_rank,
+                second_name: second.2.name.clone(),
+                second_va: second.0,
+                bytes: first.1.min(second.1),
+            });
+        }
+
+        let mut ranks: Vec<RankMapping> = views
+            .iter()
+            .enumerate()
+            .map(|(rank, view)| RankMapping {
+                rank,
+                owned: Vec::with_capacity(owned_counts[rank]),
+                peers: Vec::with_capacity(peer_counts[rank]),
+                reserved: Vec::with_capacity(view.reservations.len()),
+            })
+            .collect();
+        for &(owner, va, bytes, binding) in &owned {
+            ranks[owner].owned.push(DeviceRange {
+                name: binding.name.clone(),
+                va,
+                bytes,
+                memory: binding.memory,
+            });
+        }
+        for &(rank, range) in &reserved {
+            ranks[rank].reserved.push(range);
+        }
+
+        if !pending.is_empty() {
+            let mut owned_by_range: FastMap<(u64, u64), Option<usize>> =
+                fast_map_with_capacity(owned.len());
+            for (idx, &(_, va, bytes, _)) in owned.iter().enumerate() {
+                owned_by_range
+                    .entry((va, bytes))
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(idx));
+            }
+            for (rank, va, bytes, binding) in pending {
+                let Some(entry) = owned_by_range.get(&(va, bytes)).copied() else {
+                    return Err(MappingError::PeerUnowned {
+                        rank,
+                        allocation: binding.name.clone(),
+                        va,
+                        bytes,
+                    });
+                };
+                let Some(owner_idx) = entry else {
+                    return Err(MappingError::PeerAmbiguous {
+                        rank,
+                        allocation: binding.name.clone(),
+                        va,
+                        bytes,
+                    });
+                };
+                let (owner, _, _, owner_binding) = owned[owner_idx];
+                if owner == rank {
+                    return Err(MappingError::PeerIsSelf {
+                        rank,
+                        allocation: binding.name.clone(),
+                        va,
+                    });
+                }
+                ranks[rank].peers.push(PeerView {
+                    owner,
+                    allocation: binding.name.clone(),
+                    owner_allocation: owner_binding.name.clone(),
+                    va,
+                    bytes,
+                });
+            }
+            for rank in &ranks {
+                if rank.peers.is_empty() {
+                    continue;
+                }
+                let owned_intervals = merged_owned_intervals(&rank.owned);
+                for peer in &rank.peers {
+                    if overlaps_merged(&owned_intervals, peer.va, peer.bytes) {
+                        return Err(MappingError::PeerAliasesOwn {
+                            rank: rank.rank,
+                            allocation: peer.allocation.clone(),
+                            va: peer.va,
+                            bytes: peer.bytes,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(Self { ranks })
+    }
+
     /// Structural re-check of a constructed mapping. Every PEER view must name
     /// an owned allocation of another rank with the same name, VA and extent,
     /// and PEER ranges are never present in the viewing rank's owned set.
@@ -339,19 +498,21 @@ impl WorldMapping {
         if self.ranks.is_empty() {
             return Err(MappingError::NoRanks);
         }
-        let reserved: Vec<(RankId, VaRange)> = self
-            .ranks
-            .iter()
-            .flat_map(|rank| rank.reserved.iter().map(move |range| (rank.rank, *range)))
-            .collect();
+        let total_reserved: usize = self.ranks.iter().map(|r| r.reserved.len()).sum();
+        let mut reserved: Vec<(RankId, VaRange)> = Vec::with_capacity(total_reserved);
+        for rank in &self.ranks {
+            for &range in &rank.reserved {
+                reserved.push((rank.rank, range));
+            }
+        }
         check_reservation_disjointness(&reserved)?;
 
         let any_peers = self.ranks.iter().any(|rank| !rank.peers.is_empty());
-        let owner_counts: Vec<HashMap<(u64, u64), usize>> = if any_peers {
+        let owner_counts: Vec<FastMap<(u64, u64), usize>> = if any_peers {
             self.ranks
                 .iter()
                 .map(|rank| {
-                    let mut counts = HashMap::with_capacity(rank.owned.len());
+                    let mut counts = fast_map_with_capacity(rank.owned.len());
                     for a in &rank.owned {
                         *counts.entry((a.va, a.bytes)).or_insert(0) += 1;
                     }
@@ -419,32 +580,36 @@ impl WorldMapping {
     }
 }
 
-/// Sort and coalesce non-empty half-open owned VA intervals `[va, va.saturating_add(bytes))`.
+/// Sort and coalesce non-empty half-open owned VA intervals `[va, va.saturating_add(bytes))`
+/// in-place without allocating a second vector.
 fn merged_owned_intervals(owned: &[DeviceRange]) -> Vec<(u64, u64)> {
-    let mut intervals: Vec<(u64, u64)> = owned
-        .iter()
-        .filter_map(|a| {
-            let end = a.va.saturating_add(a.bytes);
-            (a.bytes != 0 && a.va < end).then_some((a.va, end))
-        })
-        .collect();
+    let mut intervals: Vec<(u64, u64)> = Vec::with_capacity(owned.len());
+    for a in owned {
+        let end = a.va.saturating_add(a.bytes);
+        if a.bytes != 0 && a.va < end {
+            intervals.push((a.va, end));
+        }
+    }
     if intervals.len() <= 1 {
         return intervals;
     }
-    intervals.sort_unstable_by_key(|&(start, _)| start);
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
-    for (start, end) in intervals {
-        if let Some(last) = merged.last_mut() {
-            if start <= last.1 {
-                if end > last.1 {
-                    last.1 = end;
-                }
-                continue;
-            }
-        }
-        merged.push((start, end));
+    if !intervals.is_sorted_by_key(|&(start, _)| start) {
+        intervals.sort_unstable_by_key(|&(start, _)| start);
     }
-    merged
+    let mut write = 0usize;
+    for read in 1..intervals.len() {
+        let (start, end) = intervals[read];
+        if start <= intervals[write].1 {
+            if end > intervals[write].1 {
+                intervals[write].1 = end;
+            }
+        } else {
+            write += 1;
+            intervals[write] = (start, end);
+        }
+    }
+    intervals.truncate(write + 1);
+    intervals
 }
 
 /// Whether `[va, va.saturating_add(bytes))` overlaps any interval in `merged`.
@@ -492,8 +657,7 @@ pub fn validate_payload2_world(
     views: &[crate::payload2::Payload2RankView],
 ) -> Result<ValidatedWorld, WorldError> {
     let schedules = RankSchedule::for_payload2_world(views)?;
-    let mapping = WorldMapping::from_schedules(&schedules)?;
-    mapping.validate()?;
+    let mapping = WorldMapping::from_payload2_views_validated(views)?;
     Ok(ValidatedWorld { schedules, mapping })
 }
 
@@ -1296,7 +1460,7 @@ mod tests {
         assert_eq!(world.mapping.ranks[1].peers[0].va, 0x1000);
     }
 
-    /// A hostile signed rank view must be refused by the
+    /// Review 2298 finding 2: a hostile signed rank view must be refused by the
     /// world-level pass, which `serve --gpus` runs before `Cuda::new`/mapping.
     /// These views are exactly what `RankSchedule::for_payload2_rank` reads, so
     /// the refusal happens with no device, no context and no allocation.
@@ -1641,5 +1805,442 @@ mod tests {
         assert!(overlaps_merged(&merged, 0x4f00, 0x0200));
         assert!(overlaps_merged(&merged, 0x6f00, 0x1000));
         assert!(overlaps_merged(&merged, u64::MAX - 0x20, 0x20));
+    }
+
+    fn build_dsv41_scale_payload2_views(
+        degree: usize,
+        allocs_per_rank: usize,
+        peers_per_rank: usize,
+        tensors_per_rank: usize,
+    ) -> Vec<crate::payload2::Payload2RankView> {
+        use crate::manifest::Reservation;
+        use crate::rank::plan::{RankTensorView, TensorStorage};
+
+        let mut views = Vec::with_capacity(degree);
+        for rank in 0..degree {
+            let base_va = ((rank as u64) + 1) << 40;
+            let mut reservations = Vec::with_capacity(8);
+            for r in 0..8u64 {
+                reservations.push(Reservation {
+                    base: base_va + (r << 34),
+                    size: 1u64 << 34,
+                });
+            }
+            let mut allocations = Vec::with_capacity(allocs_per_rank + peers_per_rank);
+            for a in 0..allocs_per_rank {
+                let res_idx = (a * 8 / allocs_per_rank.max(1)) as u64;
+                let va = base_va + (res_idx << 34) + ((a as u64) * 0x20_0000);
+                allocations.push(binding(&format!("device-{a:04}"), Some(va), 0x10_0000, 0));
+            }
+            // Add PEER views referencing other ranks' first allocations.
+            for p in 0..peers_per_rank {
+                let owner = (rank + 1 + (p % (degree.saturating_sub(1).max(1)))) % degree;
+                let owner_base = ((owner as u64) + 1) << 40;
+                let owner_alloc = p / (degree.saturating_sub(1).max(1));
+                let res_idx = (owner_alloc * 8 / allocs_per_rank.max(1)) as u64;
+                let va = owner_base + (res_idx << 34) + ((owner_alloc as u64) * 0x20_0000);
+                allocations.push(binding(
+                    &format!("peer-r{owner}-{p:02}"),
+                    Some(va),
+                    0x10_0000,
+                    2,
+                ));
+            }
+            let mut view = crate::payload2::test_rank_view(rank as u32, allocations, reservations);
+            // Tensors grouped by allocation (realistic DeepSeek-V4.1 weight layout:
+            // ~40 tensors per weight allocation).
+            let mut tensors = Vec::with_capacity(tensors_per_rank);
+            for t in 0..tensors_per_rank {
+                let a = t * allocs_per_rank / tensors_per_rank.max(1);
+                let res_idx = (a * 8 / allocs_per_rank.max(1)) as u64;
+                let alloc_va = base_va + (res_idx << 34) + ((a as u64) * 0x20_0000);
+                let off = ((t % 64) as u64) * 0x1000;
+                let bytes = 0x1000u64;
+                tensors.push(RankTensorView {
+                    name: format!("model.layers.{}.experts.{}.w_r{rank}_{t}", t / 400, t % 400),
+                    group: format!("model.layers.{}", t / 400),
+                    dtype: "fp8_e4m3".into(),
+                    bytes,
+                    storage: TensorStorage::Allocation {
+                        allocation: format!("device-{a:04}"),
+                        offset: off,
+                    },
+                    va: Some(VaRange::new(alloc_va + off, bytes)),
+                });
+            }
+            view.tensors = tensors;
+            views.push(view);
+        }
+        views
+    }
+
+    fn build_dsv41_scale_directory(
+        alloc_count: usize,
+        extents_per_alloc: usize,
+        buffer_count: usize,
+    ) -> crate::manifest::Directory {
+        use crate::manifest::{
+            Backing, CudaContext, Device, Directory, Extent, FileRow, Footer, Memory, Reservation,
+            SchedulerBuffer, SchedulerLayout,
+        };
+        let mut reservations = Vec::with_capacity(8);
+        for r in 0..8u64 {
+            reservations.push(Reservation {
+                base: 0x1000_0000_0000u64 + (r << 34),
+                size: 1u64 << 34,
+            });
+        }
+        let mut devices = Vec::with_capacity(alloc_count);
+        let mut files = Vec::with_capacity(alloc_count);
+        let mut payload_off = 0u64;
+        for a in 0..alloc_count {
+            let res_idx = (a * 8 / alloc_count.max(1)) as u64;
+            let va = 0x1000_0000_0000u64 + (res_idx << 34) + ((a as u64) * 0x40_0000);
+            let mut extents = Vec::with_capacity(extents_per_alloc);
+            let mut file_bytes = 0u64;
+            for e in 0..extents_per_alloc {
+                let len = 0x4000u64;
+                extents.push(Extent {
+                    dst_offset: (e as u64) * 0x4000,
+                    length: len,
+                });
+                file_bytes += len;
+            }
+            let storage = format!("storage-{a:04}.bin");
+            files.push(FileRow {
+                name: storage.clone(),
+                size: file_bytes,
+                offset: payload_off,
+            });
+            payload_off += file_bytes;
+            devices.push(Device {
+                name: format!("device-{a:04}"),
+                va,
+                size: 0x20_0000,
+                size2: 0x20_0000,
+                storage,
+                extents,
+                memory: Memory::Device,
+                relocations: 0,
+            });
+        }
+        let mut buffers = Vec::with_capacity(buffer_count);
+        for b in 0..buffer_count {
+            let a = b % alloc_count;
+            let backing = if b % 5 == 0 {
+                Backing::Other {
+                    name: format!("device-{a:04}"),
+                    extra: Vec::new(),
+                }
+            } else {
+                Backing::Device {
+                    device: format!("device-{a:04}"),
+                    offset: 0x1000,
+                }
+            };
+            buffers.push(SchedulerBuffer {
+                name: format!("buf_{b:04}"),
+                capacity: 0x4000,
+                dtype: "bfloat16".into(),
+                shape: vec![128, 64],
+                layout: Vec::new(),
+                backing,
+            });
+        }
+        Directory {
+            magic: Vec::new(),
+            reservations,
+            scheduler: Some(SchedulerLayout {
+                abi_version: 5,
+                concurrency: 256,
+                state_pool_bytes: 0,
+                buffers,
+                graphs: Vec::new(),
+                tuning_graphs: Vec::new(),
+            }),
+            context: CudaContext {
+                flags: 0,
+                cache: 0,
+                limits: Vec::new(),
+            },
+            devices,
+            modules: Vec::new(),
+            catalog: Vec::new(),
+            graphs: Vec::new(),
+            files,
+            table3: Vec::new(),
+            table4: Vec::new(),
+            footer: Footer {
+                total: payload_off,
+                hash: [0u8; 32],
+                external: 0,
+            },
+            reservations_sha: String::new(),
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU release microbenchmark for DeepSeek-V4.1 4-rank cold-boot world validation & load planning"]
+    fn bench_rank_world_validation_and_load_plan_dsv41_scale() {
+        use std::time::Instant;
+        fn run_med(name: &str, mut f: impl FnMut() -> u64) {
+            let mut checksum = f();
+            let mut times = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                let c = f();
+                times.push(t0.elapsed().as_micros());
+                checksum = c;
+            }
+            times.sort_unstable();
+            println!(
+                "{name:36}: median={:7} us  all={:?}  checksum={:#018x}",
+                times[2], times, checksum
+            );
+        }
+
+        let views = build_dsv41_scale_payload2_views(4, 600, 12, 24_000);
+        let dir = build_dsv41_scale_directory(600, 7, 400);
+
+        let mut sections = Vec::with_capacity(4);
+        for (rank, view) in views.iter().enumerate() {
+            let devices = view
+                .allocations
+                .iter()
+                .map(|a| DeviceRange {
+                    name: a.name.clone(),
+                    va: a.address.unwrap_or(0),
+                    bytes: a.extent,
+                    memory: a.memory,
+                })
+                .collect();
+            let tensors = view
+                .tensors
+                .iter()
+                .map(|t| {
+                    let crate::rank::plan::TensorStorage::Allocation { allocation, offset } =
+                        &t.storage
+                    else {
+                        unreachable!()
+                    };
+                    crate::rank::plan::Tensor {
+                        name: t.name.clone(),
+                        dtype: t.dtype.clone(),
+                        bytes: t.bytes,
+                        allocation: allocation.clone(),
+                        offset: *offset,
+                        va: t.va,
+                    }
+                })
+                .collect();
+            sections.push(crate::rank::plan::RankSection {
+                rank,
+                va_ranges: view
+                    .reservations
+                    .iter()
+                    .map(|r| VaRange::new(r.base, r.size))
+                    .collect(),
+                devices,
+                tensors,
+            });
+        }
+        let table = crate::rank::plan::RankTable {
+            declared_tp: 4,
+            sections,
+        };
+
+        run_med("validate_payload2_world(4x24k)", || {
+            let w = validate_payload2_world(&views).unwrap();
+            let mut h = 0u64;
+            for s in &w.schedules {
+                h = h.wrapping_mul(31).wrapping_add(s.steps.len() as u64);
+            }
+            for r in &w.mapping.ranks {
+                h = h
+                    .wrapping_mul(31)
+                    .wrapping_add(r.owned_bytes())
+                    .wrapping_add(r.peers.len() as u64);
+            }
+            h
+        });
+
+        let schedules_once = RankSchedule::for_payload2_world(&views).unwrap();
+        run_med("WorldMapping::from_sched+validate", || {
+            let m = WorldMapping::from_schedules(&schedules_once).unwrap();
+            m.validate().unwrap();
+            m.ranks
+                .iter()
+                .map(|r| r.owned_bytes() ^ (r.peers.len() as u64))
+                .fold(0u64, |a, b| a.wrapping_mul(31).wrapping_add(b))
+        });
+
+        run_med("RankTable::validate(4x24k)", || {
+            table.validate().unwrap();
+            table.sections.iter().map(|s| s.tensors.len() as u64).sum()
+        });
+
+        run_med("LoadPlan::build(600a,400b) x20", || {
+            let mut h = 0u64;
+            for _ in 0..20 {
+                let p = crate::LoadPlan::build(&dir).unwrap();
+                h = h
+                    .wrapping_mul(31)
+                    .wrapping_add(p.stored_bytes ^ p.buffers.len() as u64);
+            }
+            h
+        });
+
+        let plan_once = crate::LoadPlan::build(&dir).unwrap();
+        run_med("LoadSchedule::build(600a,4200e) x20", || {
+            let mut h = 0u64;
+            for _ in 0..20 {
+                let s = crate::LoadSchedule::build(&dir, &plan_once).unwrap();
+                h = h
+                    .wrapping_mul(31)
+                    .wrapping_add(s.bytes ^ s.steps.len() as u64);
+            }
+            h
+        });
+    }
+
+    #[test]
+    fn validate_payload2_world_matches_legacy_from_schedules_and_validate_across_valid_and_hostile_worlds(
+    ) {
+        use crate::manifest::Reservation;
+        use crate::payload2::{Payload2RankView, RankAllocationBinding};
+        use crate::rank::plan::{RankTensorView, TensorStorage};
+
+        let mk_alloc =
+            |name: &str, memory: u64, extent: u64, address: Option<u64>| RankAllocationBinding {
+                name: name.into(),
+                memory,
+                extent,
+                alignment: 4096,
+                address,
+                runtime_sized: false,
+            };
+
+        let legacy_validate = |views: &[Payload2RankView]| -> Result<ValidatedWorld, WorldError> {
+            let schedules = RankSchedule::for_payload2_world(views)?;
+            let mapping = WorldMapping::from_schedules(&schedules)?;
+            mapping.validate()?;
+            Ok(ValidatedWorld { schedules, mapping })
+        };
+
+        // 1. Valid 4-rank world above parallel threshold (>= 1024 tensors) with
+        // PEER views, Payload-backed Engram views, unsorted reservations, and
+        // unaddressed allocations (`address: None`).
+        let mut views = build_dsv41_scale_payload2_views(4, 32, 4, 400);
+        // Reverse reservations on rank 1 to exercise unsorted sweep-line path.
+        views[1].reservations.reverse();
+        // Add a Payload-backed Engram view on rank 2.
+        views[2].tensors.push(RankTensorView {
+            name: "engram.r2.payload".into(),
+            group: "engram".into(),
+            dtype: "BF16".into(),
+            bytes: 4096,
+            storage: TensorStorage::Payload {
+                payload_id: "engram.bin".into(),
+                offset: 128,
+            },
+            va: None,
+        });
+        // Add an unaddressed owned allocation (`address: None`) on rank 3.
+        views[3]
+            .allocations
+            .push(mk_alloc("unaddressed_r3", 0, 4096, None));
+        let fast = validate_payload2_world(&views).expect("valid world fast");
+        let legacy = legacy_validate(&views).expect("valid world legacy");
+        assert_eq!(fast.schedules, legacy.schedules);
+        assert_eq!(fast.mapping, legacy.mapping);
+        // Every schedule emitted by `for_payload2_world` passes full step validation.
+        for s in &fast.schedules {
+            crate::rank::schedule::RankSchedule::validate_steps_for_test(s.rank, &s.steps)
+                .expect("emitted schedule must pass full validate_steps");
+        }
+
+        // 2. Hostile: cross-rank reservation overlap.
+        let mut res_overlap = views.clone();
+        let r0_res_base = res_overlap[0].reservations[0].base;
+        res_overlap[2].reservations.push(Reservation {
+            base: r0_res_base + 0x1000,
+            size: 0x2000,
+        });
+        assert_eq!(
+            validate_payload2_world(&res_overlap).unwrap_err(),
+            legacy_validate(&res_overlap).unwrap_err()
+        );
+
+        // 3. Hostile: cross-rank owned allocation overlap.
+        let mut owned_overlap = views.clone();
+        let r0_addr = owned_overlap[0].allocations[0].address;
+        owned_overlap[2]
+            .allocations
+            .push(mk_alloc("clash_r2", 0, 0x1000, r0_addr));
+        assert_eq!(
+            validate_payload2_world(&owned_overlap).unwrap_err(),
+            legacy_validate(&owned_overlap).unwrap_err()
+        );
+
+        // 4. Hostile: PEER unowned.
+        let mut peer_unowned = views.clone();
+        peer_unowned[1]
+            .allocations
+            .push(mk_alloc("ghost_peer", 2, 0x1000, Some(0x7000_0000_0000)));
+        assert_eq!(
+            validate_payload2_world(&peer_unowned).unwrap_err(),
+            legacy_validate(&peer_unowned).unwrap_err()
+        );
+
+        // 5. Hostile: PEER points to self.
+        let mut peer_self = views.clone();
+        let self_ext = peer_self[0].allocations[0].extent;
+        let self_addr = peer_self[0].allocations[0].address;
+        peer_self[0]
+            .allocations
+            .push(mk_alloc("self_peer", 2, self_ext, self_addr));
+        assert_eq!(
+            validate_payload2_world(&peer_self).unwrap_err(),
+            legacy_validate(&peer_self).unwrap_err()
+        );
+
+        // 6. Hostile: PEER ambiguous (two owned allocations on rank 0 share (va, extent)).
+        let mut peer_ambig = views.clone();
+        let dup_va = peer_ambig[0].allocations[0].address;
+        let dup_ext = peer_ambig[0].allocations[0].extent;
+        peer_ambig[0]
+            .allocations
+            .push(mk_alloc("dup_owned_r0", 0, dup_ext, dup_va));
+        peer_ambig[1]
+            .allocations
+            .push(mk_alloc("ambig_peer_r1", 2, dup_ext, dup_va));
+        assert_eq!(
+            validate_payload2_world(&peer_ambig).unwrap_err(),
+            legacy_validate(&peer_ambig).unwrap_err()
+        );
+
+        // 7. Hostile: multi-rank parallel schedule errors MUST report deterministic
+        // lowest-rank error (rank 1 before rank 3, AND schedule error before mapping error).
+        let mut multi_err = views.clone();
+        let m0_ext = multi_err[0].allocations[0].extent;
+        let m0_addr = multi_err[0].allocations[0].address;
+        multi_err[3]
+            .allocations
+            .push(mk_alloc("", 0, 4096, Some(0x6000_0000_0000)));
+        multi_err[1]
+            .allocations
+            .push(mk_alloc("", 0, 4096, Some(0x6100_0000_0000)));
+        multi_err[0]
+            .allocations
+            .push(mk_alloc("self_peer_shadowed", 2, m0_ext, m0_addr));
+        let err = validate_payload2_world(&multi_err).unwrap_err();
+        assert_eq!(err, legacy_validate(&multi_err).unwrap_err());
+        assert!(
+            matches!(
+                err,
+                WorldError::Schedule(ScheduleError::EmptyAllocationName { rank: 1 })
+            ),
+            "expected deterministic lowest-rank rank-1 schedule error, got {err:?}"
+        );
     }
 }

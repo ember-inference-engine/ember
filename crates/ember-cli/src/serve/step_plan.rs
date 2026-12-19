@@ -1,6 +1,208 @@
 //! Cover/plan report/submit, retirement, restore/demote and begin/vote wave; moved out of `serve.rs` unchanged (wave 0).
 use super::*;
 
+thread_local! {
+    /// Reusable per-thread scratch buffer for collecting and sorting physical
+    /// lane slots across `wave_fingerprint`, `build_planned_cover`,
+    /// `dense_single_cover_width`, and `planned_cover_launches`. Eliminates
+    /// per-step heap allocations for arbitrary cohort widths (`C64..C2048+`)
+    /// with zero `unsafe` and zero stack zero-fill.
+    static SLOT_SCRATCH: std::cell::RefCell<Vec<i64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn fill_lane_slots(buf: &mut Vec<i64>, lives: &[Live], joining: &[Live], sort: bool) {
+    buf.clear();
+    let total = lives.len().saturating_add(joining.len());
+    if buf.capacity() < total {
+        buf.reserve(total - buf.len());
+    }
+    let mut sorted = true;
+    let mut prev = i64::MIN;
+    for lane in lives {
+        let s = lane.slot;
+        if !buf.is_empty() && s < prev {
+            sorted = false;
+        }
+        prev = s;
+        buf.push(s);
+    }
+    for lane in joining {
+        let s = lane.slot;
+        if !buf.is_empty() && s < prev {
+            sorted = false;
+        }
+        prev = s;
+        buf.push(s);
+    }
+    if sort && !sorted {
+        buf.sort_unstable();
+    }
+}
+
+fn with_lane_slots<R>(
+    lives: &[Live],
+    joining: &[Live],
+    sort: bool,
+    f: impl FnOnce(&[i64]) -> R,
+) -> R {
+    const INLINE_SMALL: usize = 32;
+    let total = lives.len().saturating_add(joining.len());
+    if total <= INLINE_SMALL {
+        let mut stack = [0i64; INLINE_SMALL];
+        let mut len = 0usize;
+        let mut sorted = true;
+        let mut prev = i64::MIN;
+        for lane in lives {
+            let s = lane.slot;
+            if len > 0 && s < prev {
+                sorted = false;
+            }
+            prev = s;
+            stack[len] = s;
+            len += 1;
+        }
+        for lane in joining {
+            let s = lane.slot;
+            if len > 0 && s < prev {
+                sorted = false;
+            }
+            prev = s;
+            stack[len] = s;
+            len += 1;
+        }
+        if sort && !sorted {
+            stack[..len].sort_unstable();
+        }
+        return f(&stack[..len]);
+    }
+    SLOT_SCRATCH.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            fill_lane_slots(&mut buf, lives, joining, sort);
+            f(&buf)
+        } else {
+            let mut buf = Vec::new();
+            fill_lane_slots(&mut buf, lives, joining, sort);
+            f(&buf)
+        }
+    })
+}
+
+/// Whether `live` is strictly ascending in physical slot order, matches the
+/// concatenation of `cover`'s non-empty, width-valid groups in exact order,
+/// and also equals `plan_slots` slice-for-slice.
+fn exact_cover_matches_live_and_slots(
+    cover: &[crate::launch_plan::CoverGroup],
+    live: &[Live],
+    plan_slots: &[i64],
+) -> bool {
+    if cover.is_empty() || plan_slots.len() != live.len() {
+        return false;
+    }
+    let mut pos = 0usize;
+    let mut prev = i64::MIN;
+    for group in cover {
+        let g = group.slots.as_slice();
+        let end = pos.saturating_add(g.len());
+        if g.is_empty() || group.width < g.len() || end > live.len() || &plan_slots[pos..end] != g {
+            return false;
+        }
+        for (&planned, lane) in g.iter().zip(&live[pos..end]) {
+            let s = lane.slot;
+            if s != planned || (pos > 0 && s <= prev) {
+                return false;
+            }
+            prev = s;
+            pos += 1;
+        }
+    }
+    pos == live.len()
+}
+
+/// Whether `live` is strictly ascending in physical slot order and matches the
+/// concatenation of `cover`'s non-empty, width-valid groups in exact order.
+fn exact_cover_matches_live(cover: &[crate::launch_plan::CoverGroup], live: &[Live]) -> bool {
+    if cover.is_empty() {
+        return false;
+    }
+    let mut pos = 0usize;
+    let mut prev = i64::MIN;
+    for group in cover {
+        let g = group.slots.as_slice();
+        if g.is_empty() || group.width < g.len() || pos.saturating_add(g.len()) > live.len() {
+            return false;
+        }
+        for (&planned, lane) in g.iter().zip(&live[pos..pos + g.len()]) {
+            let s = lane.slot;
+            if s != planned || (pos > 0 && s <= prev) {
+                return false;
+            }
+            prev = s;
+            pos += 1;
+        }
+    }
+    pos == live.len()
+}
+
+/// Whether `lives` followed by `joining` matches `expected` slot-for-slot,
+/// requiring non-decreasing slot order when `require_sorted` is set.
+fn direct_slots_match(
+    lives: &[Live],
+    joining: &[Live],
+    expected: &[i64],
+    require_sorted: bool,
+) -> bool {
+    if lives.len().saturating_add(joining.len()) != expected.len() {
+        return false;
+    }
+    let mut prev = i64::MIN;
+    let mut first = true;
+    for (&exp, lane) in expected.iter().zip(lives.iter().chain(joining)) {
+        let s = lane.slot;
+        if s != exp || (require_sorted && !first && s < prev) {
+            return false;
+        }
+        prev = s;
+        first = false;
+    }
+    true
+}
+
+/// Whether `prev` (a previously published `DenseFallbackPolicy` with
+/// `require_arm_window == true` and `measured_spec_rate == rate`) matches all
+/// fields of `cur` so its `Arc` can be reused without cloning.
+fn dense_fallback_policy_matches_priced(
+    cur: &crate::mtp_serve::DenseFallbackPolicy,
+    prev: &crate::mtp_serve::DenseFallbackPolicy,
+    rate: Option<f32>,
+) -> bool {
+    let crate::mtp_serve::DenseFallbackPolicy {
+        spec,
+        dense,
+        dense_seeded,
+        margin,
+        measured_spec_rate: _,
+        require_arm_window: _,
+        probe_interval,
+        requests_since_probe,
+        dense_skips,
+        cohort_mask_limit,
+        wide_cohort,
+        c4_policy,
+    } = cur;
+    prev.require_arm_window
+        && prev.measured_spec_rate == rate
+        && prev.dense_seeded == *dense_seeded
+        && prev.margin == *margin
+        && prev.probe_interval == *probe_interval
+        && prev.requests_since_probe == *requests_since_probe
+        && prev.dense_skips == *dense_skips
+        && prev.cohort_mask_limit == *cohort_mask_limit
+        && prev.wide_cohort == *wide_cohort
+        && prev.c4_policy == *c4_policy
+        && prev.spec == *spec
+        && prev.dense == *dense
+}
+
 /// The next step's plan, submitted while the current speculative round is on
 /// the device.
 ///
@@ -102,114 +304,95 @@ impl Serving {
     /// lane count.
     pub(crate) fn wave_fingerprint(&self, lives: &[Live]) -> Result<BatchFingerprint> {
         let lanes = lives.len();
-        const INLINE: usize = 64;
-        // Collect and sort physical slots once on an uninitialized stack
-        // buffer (zero heap allocations and zero stack zero-fill up to 64
-        // lanes) so both cover validation and FNV-1a fingerprinting share the
-        // exact same slice.
-        let mut slot_stack = [std::mem::MaybeUninit::<i64>::uninit(); INLINE];
-        let mut slot_heap: Vec<i64> = Vec::new();
-        let slots: &[i64] = if lanes <= INLINE {
-            let mut sorted = true;
-            let mut prev = i64::MIN;
-            for (i, lane) in lives.iter().enumerate() {
-                let s = lane.slot;
-                if i > 0 && s < prev {
-                    sorted = false;
-                }
-                prev = s;
-                slot_stack[i].write(s);
-            }
-            // SAFETY: `lanes <= INLINE` and every index `0..lanes` was
-            // initialized via `MaybeUninit::write` in the loop above.
-            let init = unsafe {
-                std::slice::from_raw_parts_mut(slot_stack.as_mut_ptr().cast::<i64>(), lanes)
-            };
-            if !sorted {
-                init.sort_unstable();
-            }
-            init
-        } else {
-            slot_heap.reserve(lanes);
-            let mut sorted = true;
-            for (i, lane) in lives.iter().enumerate() {
-                let s = lane.slot;
-                if i > 0 && s < slot_heap[i - 1] {
-                    sorted = false;
-                }
-                slot_heap.push(s);
-            }
-            if !sorted {
-                slot_heap.sort_unstable();
-            }
-            &slot_heap
-        };
-
-        // A per-lane wave launches `decode1` once per lane; vote that shape so
-        // the gate compares the plan the rank will actually run, not the
-        // `decodeN` ladder the batched arm would have used.
-        if self.decode_wave.per_lane() {
-            let mut hasher = ember_cuda::BatchGroupHasher::new();
-            for _ in 0..lanes {
-                hasher.push(1);
-            }
-            return Ok(hasher.finish_with_slots(lanes, slots));
-        }
-
+        // Zero-copy fast path for steady `DecodeWave::Cover` waves: when
+        // `lives` matches the installed plan's strictly-ascending cover and
+        // `plan.lanes` slice in exact order, hash `plan.lanes` directly without
+        // copying slots into scratch memory or re-running `visit_cover_launches`.
         if self.decode_wave.cover() {
             if let Some(plan) = self.current_plan.as_ref() {
-                let mut hasher = ember_cuda::BatchGroupHasher::new();
-                plan.visit_cover_launches(slots, |launch| hasher.push(launch.width))?;
-                if hasher.count() > 0 {
-                    return Ok(hasher.finish_with_slots(lanes, slots));
-                }
-            }
-            // Only a boot with no step plan prices here: the admission vote
-            // before the first plan of a wave, and a single-path request. The
-            // table is the seed table, so this vote is a boot-time constant on
-            // every rank.
-            let plan = self.cover_plan(lanes);
-            let mut hasher = ember_cuda::BatchGroupHasher::new();
-            for launch in plan.as_slice() {
-                hasher.push(launch.width);
-            }
-            return Ok(hasher.finish_with_slots(lanes, slots));
-        }
-
-        if let Some(plan) = self.current_plan.as_ref() {
-            if !plan.cover.is_empty() {
-                if self.decode_wave.padded() {
-                    if plan.cover.len() == 1 {
-                        return Ok(BatchFingerprint::new_with_slots(
-                            lanes,
-                            &[plan.cover[0].width],
-                            slots,
-                        ));
-                    }
-                } else if plan.cover.iter().map(|g| g.width).sum::<usize>() == lanes {
+                let plan_slots = plan.lanes.as_slice();
+                if exact_cover_matches_live_and_slots(plan.cover.as_slice(), lives, plan_slots) {
                     let mut hasher = ember_cuda::BatchGroupHasher::new();
-                    for group in &plan.cover {
+                    for group in plan.cover.as_slice() {
                         hasher.push(group.width);
                     }
-                    return Ok(hasher.finish_with_slots(lanes, slots));
+                    if hasher.count() > 0 {
+                        return Ok(hasher.finish_with_slots(lanes, plan_slots));
+                    }
                 }
             }
         }
+        with_lane_slots(lives, &[], true, |slots| {
+            // A per-lane wave launches `decode1` once per lane; vote that shape so
+            // the gate compares the plan the rank will actually run, not the
+            // `decodeN` ladder the batched arm would have used.
+            if self.decode_wave.per_lane() {
+                let mut hasher = ember_cuda::BatchGroupHasher::new();
+                for _ in 0..lanes {
+                    hasher.push(1);
+                }
+                return Ok(hasher.finish_with_slots(lanes, slots));
+            }
 
-        let groups = decode_graph_groups_with(
-            &self.contracts.model,
-            lanes,
-            self.decode_wave,
-            &self.decode_exclude,
-        );
-        Ok(BatchFingerprint::new_with_slots(lanes, &groups, slots))
+            if self.decode_wave.cover() {
+                if let Some(plan) = self.current_plan.as_ref() {
+                    let mut hasher = ember_cuda::BatchGroupHasher::new();
+                    plan.visit_cover_launches(slots, |launch| hasher.push(launch.width))?;
+                    if hasher.count() > 0 {
+                        return Ok(hasher.finish_with_slots(lanes, slots));
+                    }
+                }
+                // Only a boot with no step plan prices here: the admission vote
+                // before the first plan of a wave, and a single-path request. The
+                // table is the seed table, so this vote is a boot-time constant on
+                // every rank.
+                let plan = self.cover_plan(lanes);
+                let mut hasher = ember_cuda::BatchGroupHasher::new();
+                for launch in plan.as_slice() {
+                    hasher.push(launch.width);
+                }
+                return Ok(hasher.finish_with_slots(lanes, slots));
+            }
+
+            if let Some(plan) = self.current_plan.as_ref() {
+                if !plan.cover.is_empty() {
+                    if self.decode_wave.padded() {
+                        if plan.cover.len() == 1 {
+                            return Ok(BatchFingerprint::new_with_slots(
+                                lanes,
+                                &[plan.cover[0].width],
+                                slots,
+                            ));
+                        }
+                    } else if plan.cover.iter().map(|g| g.width).sum::<usize>() == lanes {
+                        let mut hasher = ember_cuda::BatchGroupHasher::new();
+                        for group in &plan.cover {
+                            hasher.push(group.width);
+                        }
+                        return Ok(hasher.finish_with_slots(lanes, slots));
+                    }
+                }
+            }
+
+            let groups = decode_graph_groups_buf(
+                &self.contracts.model,
+                lanes,
+                self.decode_wave,
+                &self.decode_exclude,
+            );
+            Ok(BatchFingerprint::new_with_slots(
+                lanes,
+                groups.as_slice(),
+                slots,
+            ))
+        })
     }
 
     /// Whether this rank owns the timing-derived inputs of a step.
     ///
     /// Dense/speculative costs and acceptance are measured from launches, and
     /// a launch's wall time is rank-local. Only rank 0 observes; every rank
-    /// receives the leader's table in the step plan.
+    /// receives the leader's table in the step plan (`docs/400`).
     pub(crate) fn is_leader(&self) -> bool {
         self.rank == 0
     }
@@ -232,115 +415,231 @@ impl Serving {
         &self,
         lives: &[Live],
         joining: &[Live],
-    ) -> Vec<crate::launch_plan::CoverGroup> {
-        self.planned_cover_with_reused(lives, joining, None)
+    ) -> crate::launch_plan::SharedSlice<crate::launch_plan::CoverGroup> {
+        self.build_planned_cover(lives, joining, None, None)
     }
 
     fn planned_cover_with_reused(
+        &mut self,
+        lives: &[Live],
+        joining: &[Live],
+        reused_cover: Option<crate::decode_cover::CoverPlan>,
+    ) -> crate::launch_plan::SharedSlice<crate::launch_plan::CoverGroup> {
+        let mut cache = self.cached_single_cover.take();
+        let result = self.build_planned_cover(lives, joining, reused_cover, Some(&mut cache));
+        self.cached_single_cover = cache;
+        result
+    }
+
+    fn build_planned_cover(
         &self,
         lives: &[Live],
         joining: &[Live],
         reused_cover: Option<crate::decode_cover::CoverPlan>,
-    ) -> Vec<crate::launch_plan::CoverGroup> {
-        use crate::launch_plan::CoverGroup;
+        mut single_cache: Option<
+            &mut Option<(
+                usize,
+                crate::launch_plan::SharedSlice<crate::launch_plan::CoverGroup>,
+            )>,
+        >,
+    ) -> crate::launch_plan::SharedSlice<crate::launch_plan::CoverGroup> {
+        use crate::launch_plan::{CoverGroup, SharedSlice};
         if lives.is_empty() && joining.is_empty()
             || !matches!(
                 self.decode_wave,
                 DecodeWave::Batched | DecodeWave::Padded | DecodeWave::Cover
             )
         {
-            return Vec::new();
+            return SharedSlice::empty();
         }
         let include_joining = self.decode_wave.cover();
-        let cap = lives.len() + if include_joining { joining.len() } else { 0 };
-        let mut slots = Vec::with_capacity(cap);
-        let mut sorted = true;
-        let mut prev = i64::MIN;
-        for lane in lives {
-            let s = lane.slot;
-            if !slots.is_empty() && s < prev {
-                sorted = false;
-            }
-            prev = s;
-            slots.push(s);
-        }
-        if include_joining {
-            for lane in joining {
-                let s = lane.slot;
-                if !slots.is_empty() && s < prev {
-                    sorted = false;
+        let joining_slice: &[Live] = if include_joining { joining } else { &[] };
+        let cap = lives.len() + joining_slice.len();
+        let sort_slots = self.decode_wave.padded() || self.decode_wave.cover();
+        let prev_cover = self.current_plan.as_ref().map(|p| &p.cover);
+
+        let finish_single = |width: usize,
+                             cache: &mut Option<&mut Option<(usize, SharedSlice<CoverGroup>)>>|
+         -> SharedSlice<CoverGroup> {
+            // Fast zero-copy check when `lives + joining_slice` already matches
+            // the cached single-group slots in order.
+            if let Some(Some((cached_width, cached_cover))) = cache.as_deref() {
+                if *cached_width == width
+                    && cached_cover.len() == 1
+                    && direct_slots_match(
+                        lives,
+                        joining_slice,
+                        cached_cover[0].slots.as_slice(),
+                        sort_slots,
+                    )
+                {
+                    return cached_cover.clone();
                 }
-                prev = s;
-                slots.push(s);
             }
-        }
-        if !sorted && (self.decode_wave.padded() || self.decode_wave.cover()) {
-            slots.sort_unstable();
-        }
+            with_lane_slots(lives, joining_slice, sort_slots, |slots| {
+                if let Some(Some((cached_width, cached_cover))) = cache.as_deref() {
+                    if *cached_width == width
+                        && cached_cover.len() == 1
+                        && cached_cover[0].slots.as_slice() == slots
+                    {
+                        return cached_cover.clone();
+                    }
+                }
+                let cover = SharedSlice::from([CoverGroup {
+                    slots: SharedSlice::from(slots),
+                    width,
+                }]);
+                if let Some(slot) = cache.as_deref_mut() {
+                    *slot = Some((width, cover.clone()));
+                }
+                cover
+            })
+        };
+
         if self.decode_wave.cover() {
-            let plan = reused_cover.unwrap_or_else(|| self.cover_plan(slots.len()));
+            let plan = reused_cover.unwrap_or_else(|| self.cover_plan(cap));
             if let Some(one) = plan.single() {
-                return if one.live == slots.len() {
-                    vec![CoverGroup {
-                        slots,
-                        width: one.width,
-                    }]
+                return if one.live == cap {
+                    finish_single(one.width, &mut single_cache)
                 } else {
-                    Vec::new()
+                    SharedSlice::empty()
                 };
             }
             let launches = plan.as_slice();
-            if launches.iter().map(|launch| launch.live).sum::<usize>() != slots.len() {
-                return Vec::new();
+            if launches.iter().map(|launch| launch.live).sum::<usize>() != cap {
+                return SharedSlice::empty();
             }
-            let mut cover = Vec::with_capacity(launches.len());
-            let mut start = 0usize;
-            for launch in launches {
-                let end = start.saturating_add(launch.live);
-                cover.push(CoverGroup {
-                    slots: slots[start..end].to_vec(),
-                    width: launch.width,
-                });
-                start = end;
+            // Reuse `current_plan.cover` on steady multi-group waves (C128..C2048)
+            // to avoid allocating one `Arc<[i64]>` per group + `Arc<[CoverGroup]>`
+            // on every step.
+            if let Some(prev) = prev_cover.filter(|c| c.len() == launches.len()) {
+                let mut offset = 0usize;
+                let mut prev_slot = i64::MIN;
+                let mut first = true;
+                let mut direct_hit = true;
+                if joining_slice.is_empty() {
+                    'groups_live: for (group, launch) in prev.iter().zip(launches) {
+                        let g = group.slots.as_slice();
+                        let end = offset.saturating_add(g.len());
+                        if group.width != launch.width
+                            || g.len() != launch.live
+                            || end > lives.len()
+                        {
+                            direct_hit = false;
+                            break;
+                        }
+                        for (&exp, lane) in g.iter().zip(&lives[offset..end]) {
+                            let s = lane.slot;
+                            if s != exp || (!first && s < prev_slot) {
+                                direct_hit = false;
+                                break 'groups_live;
+                            }
+                            prev_slot = s;
+                            first = false;
+                        }
+                        offset = end;
+                    }
+                } else {
+                    'groups_join: for (group, launch) in prev.iter().zip(launches) {
+                        if group.width != launch.width || group.slots.len() != launch.live {
+                            direct_hit = false;
+                            break;
+                        }
+                        for &exp in group.slots.as_slice() {
+                            let s = if offset < lives.len() {
+                                lives[offset].slot
+                            } else {
+                                joining_slice[offset - lives.len()].slot
+                            };
+                            if s != exp || (!first && s < prev_slot) {
+                                direct_hit = false;
+                                break 'groups_join;
+                            }
+                            prev_slot = s;
+                            first = false;
+                            offset += 1;
+                        }
+                    }
+                }
+                if direct_hit {
+                    return prev.clone();
+                }
             }
-            return cover;
+            return with_lane_slots(lives, joining_slice, true, |slots| {
+                if let Some(prev) = prev_cover.filter(|c| c.len() == launches.len()) {
+                    let mut start = 0usize;
+                    let matches = prev.iter().zip(launches).all(|(group, launch)| {
+                        let end = start.saturating_add(launch.live);
+                        let ok = group.width == launch.width
+                            && group.slots.as_slice() == &slots[start..end];
+                        start = end;
+                        ok
+                    });
+                    if matches {
+                        return prev.clone();
+                    }
+                }
+                let mut cover = Vec::with_capacity(launches.len());
+                let mut start = 0usize;
+                for launch in launches {
+                    let end = start.saturating_add(launch.live);
+                    cover.push(CoverGroup {
+                        slots: SharedSlice::from(&slots[start..end]),
+                        width: launch.width,
+                    });
+                    start = end;
+                }
+                SharedSlice::from(cover)
+            });
         }
-        let sizes = decode_graph_groups_with(
+        let sizes = decode_graph_groups_buf(
             &self.contracts.model,
             lives.len(),
             self.decode_wave,
             &self.decode_exclude,
         );
+        let sizes = sizes.as_slice();
         if self.decode_wave.padded() {
             let Some(&width) = sizes.first() else {
-                return Vec::new();
+                return SharedSlice::empty();
             };
-            return vec![CoverGroup { slots, width }];
+            return finish_single(width, &mut single_cache);
         }
-        if let [only] = sizes.as_slice() {
-            return if *only == slots.len() {
-                vec![CoverGroup {
-                    slots,
-                    width: *only,
-                }]
+        if let [only] = sizes {
+            return if *only == cap {
+                finish_single(*only, &mut single_cache)
             } else {
-                Vec::new()
+                SharedSlice::empty()
             };
         }
-        if sizes.iter().sum::<usize>() != slots.len() {
-            return Vec::new();
+        if sizes.iter().sum::<usize>() != cap {
+            return SharedSlice::empty();
         }
-        let mut cover = Vec::with_capacity(sizes.len());
-        let mut start = 0usize;
-        for width in sizes {
-            let end = start.saturating_add(width);
-            cover.push(CoverGroup {
-                slots: slots[start..end].to_vec(),
-                width,
-            });
-            start = end;
-        }
-        cover
+        with_lane_slots(lives, joining_slice, false, |slots| {
+            if let Some(prev) = prev_cover.filter(|c| c.len() == sizes.len()) {
+                let mut start = 0usize;
+                let matches = prev.iter().zip(sizes).all(|(group, &width)| {
+                    let end = start.saturating_add(width);
+                    let ok = group.width == width && group.slots.as_slice() == &slots[start..end];
+                    start = end;
+                    ok
+                });
+                if matches {
+                    return prev.clone();
+                }
+            }
+            let mut cover = Vec::with_capacity(sizes.len());
+            let mut start = 0usize;
+            for &width in sizes {
+                let end = start.saturating_add(width);
+                cover.push(CoverGroup {
+                    slots: SharedSlice::from(&slots[start..end]),
+                    width,
+                });
+                start = end;
+            }
+            SharedSlice::from(cover)
+        })
     }
 
     /// Build this rank's step report. Every field is either a world input the
@@ -372,13 +671,13 @@ impl Serving {
         // A lane this rank cannot fund takes no successor launch and is not
         // prefetched: the plan ends it (on every rank) at this boundary.
         // Gate behind O(1) boot/session preconditions before collecting
-        // eligible lanes (on stack up to 64 lanes), checking lane rules, or
+        // eligible lanes (on stack up to 128 lanes), checking lane rules, or
         // scanning `model.graphs`.
         let mut reused_cover: Option<crate::decode_cover::CoverPlan> = None;
         let (prefetch_allowed, prefetch_graph) = if !lives.is_empty()
             && self.dense_lookahead_boot_possible()
         {
-            const INLINE_ELIGIBLE: usize = 64;
+            const INLINE_ELIGIBLE: usize = 512;
             let mut stack = [std::mem::MaybeUninit::<&Live>::uninit(); INLINE_ELIGIBLE];
             let mut heap: Vec<&Live> = Vec::new();
             let eligible: &[&Live] = if lives.len() <= INLINE_ELIGIBLE {
@@ -415,7 +714,7 @@ impl Serving {
                     if let Some(width) = single_width {
                         if let Some(graph) = decode_graph_name_for(&self.contracts.model, width) {
                             if self.dense_lookahead_graph_possible(eligible.len(), graph, true) {
-                                (true, Some(graph.to_owned()))
+                                (true, Some(graph))
                             } else {
                                 (false, None)
                             }
@@ -442,7 +741,7 @@ impl Serving {
                             graph,
                             self.decode_wave.padded(),
                         ) {
-                            (true, Some(graph.to_owned()))
+                            (true, Some(graph))
                         } else {
                             (false, None)
                         }
@@ -456,6 +755,16 @@ impl Serving {
         } else {
             (false, None)
         };
+        let prefetch_graph = prefetch_graph.map(|graph| {
+            if let Some(cached) = &self.cached_prefetch_graph {
+                if cached.as_ref() == graph {
+                    return std::sync::Arc::clone(cached);
+                }
+            }
+            let arc: std::sync::Arc<str> = std::sync::Arc::from(graph);
+            self.cached_prefetch_graph = Some(std::sync::Arc::clone(&arc));
+            arc
+        });
         let arm_cohort = (lives.len() + joining.len()).max(1);
         // A report that prices a prefill chooses the arm those prefills run:
         // the leader's table, steered by the probe cadence. A report that
@@ -465,7 +774,7 @@ impl Serving {
         // installed, and the speculative rounds read the state block that
         // prefill wrote, so a dense-prefilled lane is `Dense` and a
         // spec-prefilled lane is `Speculative` even when a dense joiner makes
-        // the cohort mixed. No lane may inherit an arm from
+        // the cohort mixed (`docs/440` §0.3). No lane may inherit an arm from
         // the measured tables that its prefill did not write.
         // A cohort whose sampling the catalog's captured speculative sampler
         // cannot run is priced dense before the prefills are staged. Only a
@@ -485,7 +794,7 @@ impl Serving {
             )
         } else if prices_prefill && self.speculative_only() {
             // No dense arm exists to price or probe
-            //
+            // (docs/design/mtp-only-packages.md).
             (
                 Some(crate::mtp_serve::SpecArm::Speculative),
                 Some(crate::mtp_serve::ArmReason::SpeculativeOnly),
@@ -617,76 +926,155 @@ impl Serving {
         } else {
             Vec::new()
         };
-        let mut lanes = crate::launch_plan::SlotMap::with_capacity(lives.len() + joining.len());
         let mut ready_decode = 0usize;
         let mut all_healthy = true;
         let mut restore_refused = std::collections::BTreeSet::new();
         let mut checkpoints_refused = std::collections::BTreeSet::new();
-        for lane in lives {
-            let exhausted = has_exhausted && pool_exhausted.contains(&lane.slot);
-            ready_decode += usize::from(!lane.done && lane.pending >= 0);
-            all_healthy &= !lane.gone && !lane.done && lane.failure.is_none();
-            if lane.sink.holds(LaneFact::RestoreRefused) {
-                restore_refused.insert(lane.slot);
+        let total_lanes_cap = lives.len() + joining.len();
+        let mut lanes = if total_lanes_cap > crate::launch_plan::INLINE_SLOT_MAP_CAP {
+            let mut raw = Vec::with_capacity(total_lanes_cap);
+            let mut prev_slot = i64::MIN;
+            let mut strictly_sorted = true;
+            for (i, lane) in lives.iter().enumerate() {
+                let slot = lane.slot;
+                if i > 0 && slot <= prev_slot {
+                    strictly_sorted = false;
+                }
+                prev_slot = slot;
+                let exhausted = has_exhausted && pool_exhausted.contains(&slot);
+                ready_decode += usize::from(!lane.done && lane.pending >= 0);
+                all_healthy &= !lane.gone && !lane.done && lane.failure.is_none();
+                if lane.sink.holds(LaneFact::RestoreRefused) {
+                    restore_refused.insert(slot);
+                }
+                if lane.sink.holds(LaneFact::CheckpointRefused) {
+                    checkpoints_refused.insert(slot);
+                }
+                raw.push((
+                    slot,
+                    LaneReport {
+                        live: true,
+                        retire: lane.gone,
+                        lost: lane.failure.is_some(),
+                        finished: lane.done,
+                        pool_exhausted: exhausted,
+                        prefix_len: lane_prefix(lane),
+                        prefetch: prefetch_allowed && !exhausted && dense_lane_survives_next(lane),
+                        arm: lane_arm(lane),
+                        cut_span: lane.cut_checkpoint_span(),
+                    },
+                ));
+                if build_wide {
+                    wide_lanes.push(crate::launch_plan::WideLaneReport {
+                        slot,
+                        generation: super::mtp::cohort_generation(lane),
+                        speculable: lane.mtp.is_some(),
+                        width_one: lane
+                            .mtp
+                            .as_ref()
+                            .is_some_and(crate::mtp_serve::ServingLane::width_one_graph),
+                        ceiling: super::mtp::cohort_lane_ceiling(lane, &self.mtp_policy),
+                    });
+                }
             }
-            if lane.sink.holds(LaneFact::CheckpointRefused) {
-                checkpoints_refused.insert(lane.slot);
+            crate::launch_plan::SlotMap::from_vec_last_wins(raw, strictly_sorted)
+        } else {
+            let mut lanes = crate::launch_plan::SlotMap::default();
+            for lane in lives {
+                let slot = lane.slot;
+                let exhausted = has_exhausted && pool_exhausted.contains(&slot);
+                ready_decode += usize::from(!lane.done && lane.pending >= 0);
+                all_healthy &= !lane.gone && !lane.done && lane.failure.is_none();
+                if lane.sink.holds(LaneFact::RestoreRefused) {
+                    restore_refused.insert(slot);
+                }
+                if lane.sink.holds(LaneFact::CheckpointRefused) {
+                    checkpoints_refused.insert(slot);
+                }
+                lanes.insert(
+                    slot,
+                    LaneReport {
+                        live: true,
+                        retire: lane.gone,
+                        lost: lane.failure.is_some(),
+                        finished: lane.done,
+                        pool_exhausted: exhausted,
+                        prefix_len: lane_prefix(lane),
+                        prefetch: prefetch_allowed && !exhausted && dense_lane_survives_next(lane),
+                        arm: lane_arm(lane),
+                        cut_span: lane.cut_checkpoint_span(),
+                    },
+                );
+                if build_wide {
+                    wide_lanes.push(crate::launch_plan::WideLaneReport {
+                        slot,
+                        generation: super::mtp::cohort_generation(lane),
+                        speculable: lane.mtp.is_some(),
+                        width_one: lane
+                            .mtp
+                            .as_ref()
+                            .is_some_and(crate::mtp_serve::ServingLane::width_one_graph),
+                        ceiling: super::mtp::cohort_lane_ceiling(lane, &self.mtp_policy),
+                    });
+                }
             }
-            lanes.insert(
-                lane.slot,
-                LaneReport {
-                    live: true,
-                    retire: lane.gone,
-                    lost: lane.failure.is_some(),
-                    finished: lane.done,
-                    pool_exhausted: exhausted,
-                    prefix_len: lane_prefix(lane),
-                    prefetch: prefetch_allowed && !exhausted && dense_lane_survives_next(lane),
-                    arm: lane_arm(lane),
-                    cut_span: lane.cut_checkpoint_span(),
-                },
-            );
-            if build_wide {
-                wide_lanes.push(crate::launch_plan::WideLaneReport {
-                    slot: lane.slot,
-                    generation: super::mtp::cohort_generation(lane),
-                    speculable: lane.mtp.is_some(),
-                    width_one: lane
-                        .mtp
-                        .as_ref()
-                        .is_some_and(crate::mtp_serve::ServingLane::width_one_graph),
-                    ceiling: super::mtp::cohort_lane_ceiling(lane, &self.mtp_policy),
-                });
-            }
-        }
+            lanes
+        };
         // A joining lane is not in this decode step yet, but its presence (and
         // a disconnect it already observed) must be world-agreed now: the plan
         // either keeps prefilling it on every rank or retires it on every rank.
-        for lane in joining {
-            if lane.sink.holds(LaneFact::RestoreRefused) {
-                restore_refused.insert(lane.slot);
-            }
-            if lane.sink.holds(LaneFact::CheckpointRefused) {
-                checkpoints_refused.insert(lane.slot);
-            }
-            lanes.entry(lane.slot).or_insert(LaneReport {
-                live: true,
-                retire: lane.gone,
-                lost: lane.failure.is_some(),
-                finished: lane.done,
-                // A joining lane is still prefilling on its admission lease;
-                // growth starts at the boundary after it enters the decode set.
-                pool_exhausted: false,
-                prefix_len: lane_prefix(lane),
-                prefetch: false,
-                arm: lane_arm(lane),
-                cut_span: lane.cut_checkpoint_span(),
-            });
+        if !joining.is_empty() {
+            lanes.extend_vacant_unsorted(joining.iter().map(|lane| {
+                if lane.sink.holds(LaneFact::RestoreRefused) {
+                    restore_refused.insert(lane.slot);
+                }
+                if lane.sink.holds(LaneFact::CheckpointRefused) {
+                    checkpoints_refused.insert(lane.slot);
+                }
+                (
+                    lane.slot,
+                    LaneReport {
+                        live: true,
+                        retire: lane.gone,
+                        lost: lane.failure.is_some(),
+                        finished: lane.done,
+                        // A joining lane is still prefilling on its admission lease;
+                        // growth starts at the boundary after it enters the decode set.
+                        pool_exhausted: false,
+                        prefix_len: lane_prefix(lane),
+                        prefetch: false,
+                        arm: lane_arm(lane),
+                        cut_span: lane.cut_checkpoint_span(),
+                    },
+                )
+            }));
         }
         let (costs, round_costs, acceptance) = if self.mtp_catalog.is_some() && reports_prices {
+            let prev_plan = self.current_plan.as_deref();
+            let rate = if self.mtp_round_costs.has_arm_spec_candidate() {
+                self.mtp_round_costs
+                    .arm_spec_rate_at(std::time::Instant::now())
+            } else {
+                None
+            };
+            let costs_arc = match prev_plan.and_then(|p| p.costs.as_ref()) {
+                Some(prev) if dense_fallback_policy_matches_priced(&self.mtp_costs, prev, rate) => {
+                    std::sync::Arc::clone(prev)
+                }
+                _ => {
+                    let mut priced = self.mtp_costs.clone();
+                    priced.measured_spec_rate = rate;
+                    priced.require_arm_window = true;
+                    std::sync::Arc::new(priced)
+                }
+            };
+            let round_costs_arc = match prev_plan.and_then(|p| p.round_costs.as_ref()) {
+                Some(prev) if **prev == self.measured_round_costs => std::sync::Arc::clone(prev),
+                _ => std::sync::Arc::new(self.measured_round_costs.clone()),
+            };
             (
-                Some(self.mtp_costs.with_width_model(&self.mtp_round_costs)),
-                Some(self.measured_round_costs.clone()),
+                Some(costs_arc),
+                Some(round_costs_arc),
                 Some(self.mtp_acceptance),
             )
         } else {
@@ -813,7 +1201,7 @@ impl Serving {
         let cover = if reports_prices {
             self.planned_cover_with_reused(lives, joining, reused_cover)
         } else {
-            Vec::new()
+            crate::launch_plan::SharedSlice::empty()
         };
         StepReport {
             generation: self.generation,
@@ -864,6 +1252,11 @@ impl Serving {
             restore_refused,
             checkpoints_refused,
             prefill,
+            prefill_costs: if reports_prices && !self.deterministic {
+                self.prefill_rung_costs.snapshot()
+            } else {
+                crate::launch_plan::PrefillRungCosts::default()
+            },
         }
     }
 
@@ -1008,11 +1401,13 @@ impl Serving {
         // reused slot.
         let report = self.plan_report(lives, joining, step, prices_prefill, pool_exhausted);
         self.projected_wide = None;
-        self.planned_prefill_slots = if prices_prefill {
-            lives.iter().map(|lane| lane.slot).collect()
-        } else {
-            std::collections::BTreeSet::new()
-        };
+        if prices_prefill {
+            self.planned_prefill_slots.clear();
+            self.planned_prefill_slots
+                .extend(lives.iter().map(|lane| lane.slot));
+        } else if !self.planned_prefill_slots.is_empty() {
+            self.planned_prefill_slots.clear();
+        }
         self.plan_seq = self.plan_seq.wrapping_add(1);
         let key = self.plan_seq;
         let plan = match self.rank_world() {
@@ -1159,10 +1554,14 @@ impl Serving {
     /// Install the world-agreed tables and plan the decode path reads.
     fn install_step_plan(&mut self, plan: &std::sync::Arc<crate::launch_plan::StepPlan>) {
         if let Some(costs) = &plan.costs {
-            self.mtp_costs = costs.clone();
+            if self.mtp_costs != **costs {
+                self.mtp_costs = (**costs).clone();
+            }
         }
-        if let Some(round_costs) = plan.round_costs.clone() {
-            self.mtp_round_costs = round_costs;
+        if let Some(round_costs) = &plan.round_costs {
+            if self.mtp_round_costs != **round_costs {
+                self.mtp_round_costs = (**round_costs).clone();
+            }
         }
         self.spec_round = plan.spec_round.clone();
         // The wide partition is a one-step decision carried by the plan; a
@@ -1257,8 +1656,17 @@ impl Serving {
     ) {
         // Steady-state fast path: when the step plan retires nothing and
         // launches every live lane, skip allocating a replacement `Vec<Live>`
-        // and moving ~55 KiB of `Live` state per rank.
-        if plan.retire.is_empty() && lanes.iter().all(|lane| plan.launches_lane(lane.slot)) {
+        // and moving ~55 KiB of `Live` state per rank. Check the common
+        // exact-order match linearly before falling back to per-lane binary
+        // search.
+        if plan.retire.is_empty()
+            && ((lanes.len() == plan.lanes.len()
+                && lanes
+                    .iter()
+                    .zip(plan.lanes.as_slice())
+                    .all(|(lane, &slot)| lane.slot == slot))
+                || lanes.iter().all(|lane| plan.launches_lane(lane.slot)))
+        {
             return;
         }
         let mut keep = Vec::with_capacity(lanes.len());
@@ -1272,13 +1680,10 @@ impl Serving {
                             // bytes another lease now owns. `finish_lane_inner`
                             // performs this invalidation when it answers the
                             // failure; replacing the failure must not skip it.
-                            if cause.downcast_ref::<PageTagMismatch>().is_some()
-                                && lane.resume.prefix_len > 0
-                            {
-                                self.invalidate_prefix_entry(
-                                    lane.resume.prefix_slot,
-                                    "a page-tag mismatch",
-                                );
+                            if cause.downcast_ref::<PageTagMismatch>().is_some() {
+                                if let Some(slot) = lane.active_prefix_slot() {
+                                    self.invalidate_prefix_entry(slot, "a page-tag mismatch");
+                                }
                             }
                             serve_err!(
                                 "[  warn  ] request: lane slot {} was lost on this rank; the \
@@ -1401,6 +1806,7 @@ impl Serving {
                 // a peer still names it and counts it here, once.
                 let peer_named_it = lane.cache_boundary != 0;
                 lane.cache_boundary = 0;
+                self.release_dual_checkpoint(lane);
                 // A peer refused the split snapshot that may have written this
                 // hit's own row. Mark the entry unusable on this rank too, in
                 // the same step plan, so no admission can select it. The
@@ -1440,9 +1846,69 @@ impl Serving {
                 .filter(|lane| lane.slot == slot)
             {
                 lane.cache_boundary = 0;
+                self.release_dual_checkpoint(lane);
                 lane.sink.release(LaneFact::RestoreRefused);
             }
         }
+    }
+
+    /// Zero-allocation fast check for the steady single-group planned cover.
+    ///
+    /// Returns `Some(width)` when the installed step plan names a single cover
+    /// group covering `live` in exact slot order (matching [`Self::planned_groups`]
+    /// returning a 1-element slice `[width]`). Returns `None` for multi-group
+    /// covers, mismatches, or missing plans so the caller falls through to the
+    /// general path.
+    pub(crate) fn planned_single_width(&self, live: &[Live]) -> Option<usize> {
+        let plan = self.current_plan.as_ref()?;
+        let [group] = plan.cover.as_slice() else {
+            return None;
+        };
+        if group.slots.len() != live.len()
+            || !group
+                .slots
+                .iter()
+                .zip(live)
+                .all(|(&slot, lane)| slot == lane.slot)
+        {
+            return None;
+        }
+        if self.decode_wave.padded() || group.width == live.len() {
+            Some(group.width)
+        } else {
+            None
+        }
+    }
+
+    /// Zero-allocation fast check for a single-launch cover step under
+    /// `DecodeWave::Cover`.
+    ///
+    /// Returns `Ok(Some(width))` when the installed plan (or local boot cover
+    /// table when no plan exists) yields a single launch covering all of `live`,
+    /// `Ok(None)` when multiple launches (or empty) are needed, or `Err` on a
+    /// typed [`crate::launch_plan::CoverFailure`].
+    pub(crate) fn dense_single_cover_width(
+        &self,
+        live: &[Live],
+    ) -> Result<Option<usize>, crate::launch_plan::CoverFailure> {
+        let Some(plan) = self.current_plan.as_ref() else {
+            let cp = self.cover_plan(live.len());
+            return Ok(cp.single().map(|one| one.width));
+        };
+        if exact_cover_matches_live(plan.cover.as_slice(), live) {
+            return Ok((plan.cover.len() == 1).then_some(plan.cover[0].width));
+        }
+        with_lane_slots(live, &[], true, |slots| {
+            let mut count = 0usize;
+            let mut first_width = 0usize;
+            plan.visit_cover_launches(slots, |launch| {
+                if count == 0 {
+                    first_width = launch.width;
+                }
+                count += 1;
+            })?;
+            Ok((count == 1).then_some(first_width))
+        })
     }
 
     /// The plan's cover, when it partitions the current live set in the order
@@ -1478,45 +1944,19 @@ impl Serving {
     ) -> Option<Result<Vec<crate::decode_cover::CoverLaunch>, crate::launch_plan::CoverFailure>>
     {
         let plan = self.current_plan.as_ref()?;
-        const INLINE: usize = 64;
-        let len = live.len();
-        let mut stack = [std::mem::MaybeUninit::<i64>::uninit(); INLINE];
-        let mut heap: Vec<i64> = Vec::new();
-        let slots: &[i64] = if len <= INLINE {
-            let mut sorted = true;
-            let mut prev = i64::MIN;
-            for (i, lane) in live.iter().enumerate() {
-                let s = lane.slot;
-                if i > 0 && s < prev {
-                    sorted = false;
-                }
-                prev = s;
-                stack[i].write(s);
-            }
-            // SAFETY: `len <= INLINE` and every index `0..len` was initialized
-            // via `MaybeUninit::write` in the loop above.
-            let init =
-                unsafe { std::slice::from_raw_parts_mut(stack.as_mut_ptr().cast::<i64>(), len) };
-            if !sorted {
-                init.sort_unstable();
-            }
-            init
-        } else {
-            heap.reserve(len);
-            let mut sorted = true;
-            for (i, lane) in live.iter().enumerate() {
-                let s = lane.slot;
-                if i > 0 && s < heap[i - 1] {
-                    sorted = false;
-                }
-                heap.push(s);
-            }
-            if !sorted {
-                heap.sort_unstable();
-            }
-            &heap
-        };
-        Some(plan.cover_launches(slots))
+        if exact_cover_matches_live(plan.cover.as_slice(), live) {
+            return Some(Ok(plan
+                .cover
+                .iter()
+                .map(|group| crate::decode_cover::CoverLaunch {
+                    width: group.width,
+                    live: group.slots.len(),
+                })
+                .collect()));
+        }
+        Some(with_lane_slots(live, &[], true, |slots| {
+            plan.cover_launches(slots)
+        }))
     }
 
     /// The cover launches the dense decode path stages for `live`.
@@ -1542,11 +1982,15 @@ impl Serving {
     /// before. The test seam exists because a four-rank serving test cannot
     /// install that singleton without changing every other test in the binary.
     pub(crate) fn rank_world(&self) -> Option<std::sync::Arc<crate::rank_group::RankWorld>> {
+        self.rank_world_ref().cloned()
+    }
+
+    pub(super) fn rank_world_ref(&self) -> Option<&std::sync::Arc<crate::rank_group::RankWorld>> {
         #[cfg(test)]
         if let Some(world) = &self.test_world {
-            return Some(Arc::clone(world));
+            return Some(world);
         }
-        crate::rank_group::installed()
+        crate::rank_group::installed_ref()
     }
 
     /// Publish this rank's liveness at a plan-boundary-visible seam.
@@ -1586,7 +2030,7 @@ impl Serving {
     ///   and reports the lane. The next step plan suppresses the checkpoint on
     ///   every rank before the lane's finalizer, so `prefix_store` cannot
     ///   publish an entry a peer refused; the ladder continues and the turn
-    ///   loses its checkpoint, not its answer. The entry a
+    ///   loses its checkpoint, not its answer (docs/405 §1.6). The entry a
     ///   reuse hit moved is poisoned, but its lease is held: the lane may
     ///   still decode from its pages, and the entry is dropped only when the
     ///   lane's release retires it.
@@ -1602,7 +2046,9 @@ impl Serving {
         kind: u64,
         refusal: Option<StateTransferRefusal>,
     ) -> Result<TransferDecision> {
-        let cross_rank = self.rank_world().is_some_and(|world| world.degree() > 1);
+        let cross_rank = self
+            .rank_world()
+            .is_some_and(|world| world.degree() > 1 && !world.parallelism().is_dp_ep());
         if let Some(refusal) = refusal {
             if !self.world || !cross_rank {
                 let action = self.refuse_batch_state_transfer(live, report, kind, refusal)?;
@@ -1623,6 +2069,7 @@ impl Serving {
                     // `prefix_store` nor the hit extension can name the row.
                     // A later accepted snapshot may set a fresh boundary.
                     live.cache_boundary = 0;
+                    self.release_dual_checkpoint(live);
                     // A reuse hit's split snapshot may have rewritten the
                     // entry's own row. Mark the entry unusable now, but do not
                     // release its pages: the lane keeps decoding from its
@@ -1659,25 +2106,32 @@ impl Serving {
                 // (the sink's hold gates every route), and let the next step
                 // plan retire the lane on every rank.
                 if live.sink.hold(LaneFact::RestoreRefused) {
+                    let logged_restore =
+                        kind == crate::contract_stage::kind::RESTORE && live.resume.prefix_len > 0;
                     if live.resume.prefix_len > 0 {
                         self.metrics.prefix_refused_restores += 1;
+                        if logged_restore {
+                            self.note_wide_restore_refusal(live, &report.graph, false, &refusal);
+                        }
                         self.invalidate_prefix_entry(
                             live.resume.prefix_slot,
                             "refused restore completion record",
                         );
                     }
-                    let what = if kind == crate::contract_stage::kind::INIT {
-                        "init"
-                    } else {
-                        "restore"
-                    };
-                    serve_err!(
-                        "[  warn  ] Prefix.  lane {} refused a {what} state transfer: \
-                         {refusal}; the next step plan retires the lane on every rank \
-                         (ember_prefix_refused_restores_total={})",
-                        live.slot,
-                        self.metrics.prefix_refused_restores
-                    );
+                    if !logged_restore {
+                        let what = if kind == crate::contract_stage::kind::INIT {
+                            "init"
+                        } else {
+                            "restore"
+                        };
+                        serve_err!(
+                            "[  warn  ] Prefix.  lane {} refused a {what} state transfer: \
+                             {refusal}; the next step plan retires the lane on every rank \
+                             (ember_prefix_refused_restores_total={})",
+                            live.slot,
+                            self.metrics.prefix_refused_restores
+                        );
+                    }
                 }
                 return Ok(TransferDecision::Continue);
             }
@@ -1694,6 +2148,17 @@ impl Serving {
 
     /// Count one world miss: a join's reserved hit this rank demoted to a full
     /// prefill because the world did not agree on the span.
+    ///
+    /// This is the session cache's silent performance cliff. It is a
+    /// transition, counted where the demotion actually runs
+    /// ([`Self::demote_wave_hit`] and [`Self::apply_planned_restage`] after a
+    /// successful [`Self::restage_demoted_join`]), not where a plan names it: a
+    /// lane a rank never named is retired `Lost` and never prefills, and a
+    /// re-stage deferred by the in-flight dense step keeps the same decision on
+    /// two boundaries. Counting the plan would count both twice (#475 review
+    /// 3286). One boot-log line every [`SESSION_WORLD_MISS_LOG_EVERY`]
+    /// occurrences keeps the default log quiet while a one-shot replay still
+    /// reports the total.
     pub(crate) fn note_world_miss(&mut self, slot: i64) {
         let before = self.metrics.session_world_misses;
         self.metrics.session_world_misses = before.saturating_add(1);
@@ -1801,7 +2266,7 @@ impl Serving {
     /// The fresh admission is keyed by the lane's **physical slot** (`lane.slot`),
     /// not by its position in `lives`: retirement leaves holes, and the epoch
     /// this admission issues must advance the row the device gates, never a
-    /// sibling's.
+    /// sibling's (docs/384).
     pub(crate) fn demote_wave_hit(
         &mut self,
         mut lane: Live,
@@ -1845,11 +2310,7 @@ impl Serving {
         lane.pool_lease = None;
         if self.kv_pool.is_none() {
             let ceiling = self.lane_page_ceiling(slot);
-            let ids = std::mem::take(&mut lane.ids);
-            let leased =
-                self.lease_admission(siblings, &ids, lane.budget, &mut lane.resume, ceiling);
-            lane.ids = ids;
-            leased?;
+            self.lease_admission(siblings, &lane.ids, lane.budget, &mut lane.resume, ceiling)?;
         }
         self.note_world_miss(lane.slot);
         Ok(lane)
@@ -1921,6 +2382,10 @@ impl Serving {
     /// `IdentityMismatch` at the next barrier. Outside a world the gate is
     /// absent and this is a no-op.
     pub(crate) fn vote_wave(&mut self, fingerprint: BatchFingerprint) -> Result<()> {
+        // A cohort no front tagged has no peers in the world's ordered launch
+        // stream: its vote can never pair, and the gate parks until the
+        // deadline and poisons every rank (replay 6, #464). Refuse before any
+        // entry, on every boot, so the decision is testable without a device.
         if let Some(refusal) =
             untagged_cohort_refusal(self.rank_world().as_deref(), self.generation)
         {
@@ -1994,7 +2459,7 @@ mod step_plan_opt_tests {
                 let (conn, _client) = tests::pair();
                 let mut lane = tests::test_live(conn);
                 lane.slot = slot;
-                lane.ids = vec![1];
+                lane.ids = Arc::new(vec![1]);
                 lane.steps = 0;
                 lane.budget = 4096;
                 lane.pending = 0;
@@ -2128,5 +2593,295 @@ mod step_plan_opt_tests {
                 live: 4
             }]))
         );
+    }
+
+    #[test]
+    fn single_width_fast_paths_and_cached_plan_report_match_full_paths() {
+        let mut serving = tests::replay_serving(false, &[], false);
+        serving.decode_wave = DecodeWave::Cover;
+        serving.contracts.model = tests::lookahead_model();
+        let mut lanes = dense_wave_lanes(4);
+        let empty = std::collections::BTreeSet::new();
+
+        // Repeated steady plan_report calls reuse the cached single-group
+        // cover Arc and prefetch graph Arc.
+        let r1 = serving.plan_report(&lanes, &[], 1, false, &empty);
+        let r2 = serving.plan_report(&lanes, &[], 2, false, &empty);
+        assert!(
+            r1.cover.ptr_eq(&r2.cover),
+            "steady leader plan_report must reuse cached single-group cover Arc"
+        );
+        let plan = std::sync::Arc::new(plan_step(&[r1]));
+        serving.current_plan = Some(plan);
+
+        // Single-group exact match: zero-alloc single-width helpers match full paths.
+        assert_eq!(serving.planned_single_width(&lanes), Some(4));
+        assert_eq!(serving.planned_groups(&lanes), Some(vec![4]));
+        assert_eq!(serving.dense_single_cover_width(&lanes).unwrap(), Some(4));
+        assert_eq!(
+            serving.dense_cover_launches(&lanes).unwrap(),
+            vec![crate::decode_cover::CoverLaunch { width: 4, live: 4 }]
+        );
+
+        // Reversed admission order: planned_single_width returns None just like
+        // planned_groups, while dense_single_cover_width sorts slots and still matches.
+        lanes.reverse();
+        assert_eq!(serving.planned_single_width(&lanes), None);
+        assert_eq!(serving.planned_groups(&lanes), None);
+        assert_eq!(serving.dense_single_cover_width(&lanes).unwrap(), Some(4));
+        assert_eq!(
+            serving.dense_cover_launches(&lanes).unwrap(),
+            vec![crate::decode_cover::CoverLaunch { width: 4, live: 4 }]
+        );
+
+        // Multi-group cover: both single-width helpers return None so callers
+        // fall through to the multi-group path.
+        lanes.reverse();
+        let multi_plan = std::sync::Arc::new(crate::launch_plan::StepPlan {
+            cover: vec![
+                crate::launch_plan::CoverGroup {
+                    slots: vec![0, 1].into(),
+                    width: 2,
+                },
+                crate::launch_plan::CoverGroup {
+                    slots: vec![2, 3].into(),
+                    width: 2,
+                },
+            ]
+            .into(),
+            ..crate::launch_plan::StepPlan::default()
+        });
+        serving.current_plan = Some(multi_plan);
+        assert_eq!(serving.planned_single_width(&lanes), None);
+        assert_eq!(serving.planned_groups(&lanes), Some(vec![2, 2]));
+        assert_eq!(serving.dense_single_cover_width(&lanes).unwrap(), None);
+        assert_eq!(
+            serving.dense_cover_launches(&lanes).unwrap(),
+            vec![
+                crate::decode_cover::CoverLaunch { width: 2, live: 2 },
+                crate::decode_cover::CoverLaunch { width: 2, live: 2 },
+            ]
+        );
+    }
+
+    #[test]
+    fn slot_map_from_unsorted_and_extend_vacant_match_btree_oracle() {
+        use crate::launch_plan::{SlotMap, INLINE_SLOT_MAP_CAP};
+        use std::collections::BTreeMap;
+
+        let mut x: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_u64 = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+
+        // 1. Sizes across empty, inline (<=32), spill (33), C512 (128), C2048 (512), >1024 (1100)
+        //    under sorted, reversed, churned, duplicate, and extreme-i64 patterns.
+        let patterns: Vec<(Vec<(i64, usize)>, Vec<(i64, usize)>)> = vec![
+            (vec![], vec![]),
+            (vec![], vec![(5, 1), (2, 2), (5, 3), (2, 4)]),
+            (
+                vec![(i64::MIN, 1), (0, 2), (i64::MAX, 3)],
+                vec![(i64::MIN, 9), (-1, 4), (i64::MAX, 8)],
+            ),
+            (
+                (0..INLINE_SLOT_MAP_CAP as i64)
+                    .rev()
+                    .map(|k| (k, k as usize))
+                    .collect(),
+                vec![],
+            ),
+            (
+                (0..=INLINE_SLOT_MAP_CAP as i64)
+                    .rev()
+                    .map(|k| (k, k as usize * 3))
+                    .collect(),
+                (20..40).map(|k| (k, 9999)).collect(),
+            ),
+            (
+                (0..512i64)
+                    .map(|i| (((i * 197 + 13) % 512), i as usize))
+                    .collect(),
+                (480..544i64)
+                    .map(|i| (((i * 37) % 600), 10_000 + i as usize))
+                    .collect(),
+            ),
+            // Exceeds UNIQUE_BITS (1024) + contains duplicates in both live & joining.
+            (
+                (0..1100usize)
+                    .map(|i| ((next_u64() % 1050) as i64 - 10, i))
+                    .collect(),
+                (0..200usize)
+                    .map(|i| ((next_u64() % 1150) as i64 - 20, 50_000 + i))
+                    .collect(),
+            ),
+            // Strictly ascending live + strictly ascending higher joining fast path.
+            (
+                (0..128i64).map(|k| (k, k as usize)).collect(),
+                (128..160i64).map(|k| (k, k as usize + 1000)).collect(),
+            ),
+        ];
+
+        for (live_entries, join_entries) in patterns {
+            let mut oracle: BTreeMap<i64, usize> = BTreeMap::new();
+            for &(k, v) in &live_entries {
+                oracle.insert(k, v);
+            }
+            for &(k, v) in &join_entries {
+                oracle.entry(k).or_insert(v);
+            }
+
+            let cap = live_entries.len() + join_entries.len();
+            let mut map = SlotMap::from_unsorted_with_capacity(cap, live_entries.iter().copied());
+            if cap <= INLINE_SLOT_MAP_CAP {
+                assert!(map.is_inline(), "cap {cap} should stay inline");
+            }
+            map.extend_vacant_unsorted(join_entries.iter().copied());
+
+            let got: Vec<(i64, usize)> = map.iter().map(|(&k, &v)| (k, v)).collect();
+            let exp: Vec<(i64, usize)> = oracle.into_iter().collect();
+            assert_eq!(got, exp);
+            assert!(got.windows(2).all(|w| w[0].0 < w[1].0));
+        }
+    }
+
+    #[test]
+    fn wide_multi_group_cover_reuse_and_validation_match_reference() {
+        let mut serving = tests::replay_serving(false, &[], false);
+        serving.world = true;
+        serving.rank = 0;
+        serving.decode_wave = DecodeWave::Cover;
+        serving.contracts.model = tests::lookahead_model();
+        serving.test_lookahead_session = Some((2, true));
+
+        let empty = std::collections::BTreeSet::new();
+        // L = 128 exceeds the old INLINE=64 cliff and uses multi-group cover on lookahead_model.
+        let mut lanes = dense_wave_lanes(128);
+        let r1 = serving.plan_report(&lanes, &[], 1, false, &empty);
+        let p1 = std::sync::Arc::new(plan_step(std::slice::from_ref(&r1)));
+        serving.install_step_plan(&p1);
+
+        let r2 = serving.plan_report(&lanes, &[], 2, false, &empty);
+        assert!(
+            r1.cover.ptr_eq(&r2.cover),
+            "steady multi-group leader plan_report must reuse current_plan.cover Arc"
+        );
+        let fp_sorted = serving.wave_fingerprint(&lanes).unwrap();
+        let single_sorted = serving.dense_single_cover_width(&lanes).unwrap();
+        let launches_sorted = serving.planned_cover_launches(&lanes).unwrap().unwrap();
+        assert_eq!(
+            single_sorted,
+            (launches_sorted.len() == 1).then(|| launches_sorted[0].width)
+        );
+        assert_eq!(
+            launches_sorted.iter().map(|l| l.live).sum::<usize>(),
+            lanes.len()
+        );
+
+        // Churned admission order must produce identical cover Arc, fingerprint, and launches.
+        lanes.reverse();
+        let r3 = serving.plan_report(&lanes, &[], 3, false, &empty);
+        assert!(
+            r1.cover.ptr_eq(&r3.cover),
+            "churned multi-group leader plan_report with same slot set must reuse cover Arc"
+        );
+        assert_eq!(serving.wave_fingerprint(&lanes).unwrap(), fp_sorted);
+        assert_eq!(
+            serving.dense_single_cover_width(&lanes).unwrap(),
+            single_sorted
+        );
+        assert_eq!(
+            serving.planned_cover_launches(&lanes).unwrap().unwrap(),
+            launches_sorted
+        );
+
+        // Trimmed subset (retiring one lane) must still validate via fallback path.
+        lanes.pop();
+        let trimmed = serving.planned_cover_launches(&lanes).unwrap().unwrap();
+        assert_eq!(trimmed.iter().map(|l| l.live).sum::<usize>(), 127);
+
+        // Unplanned slot must still fail closed with CoverFailure::UnplannedRow.
+        lanes[0].slot = 9999;
+        assert_eq!(
+            serving.dense_single_cover_width(&lanes),
+            Err(crate::launch_plan::CoverFailure::UnplannedRow { slot: 9999 })
+        );
+    }
+
+    #[test]
+    fn mtp_costs_and_round_costs_reuse_arc_until_mutated() {
+        let mut leader = tests::replay_serving(false, &[], false);
+        leader.world = true;
+        leader.rank = 0;
+        leader.decode_wave = DecodeWave::Cover;
+        leader.contracts.model = tests::lookahead_model();
+        leader.mtp_catalog = Some(crate::serve::sim4::SimWideSpec::rehearsal().catalogue);
+        leader
+            .mtp_costs
+            .observe_dense(4, 2_500, crate::mtp_serve::RoundKind::Steady);
+
+        let mut follower = tests::replay_serving(false, &[], false);
+        follower.world = true;
+        follower.rank = 1;
+        follower.decode_wave = DecodeWave::Cover;
+        follower.contracts.model = tests::lookahead_model();
+        follower.mtp_catalog = Some(crate::serve::sim4::SimWideSpec::rehearsal().catalogue);
+
+        let lanes = dense_wave_lanes(4);
+        let empty = std::collections::BTreeSet::new();
+
+        let rl1 = leader.plan_report(&lanes, &[], 1, false, &empty);
+        let rf1 = follower.plan_report(&lanes, &[], 1, false, &empty);
+        let p1 = std::sync::Arc::new(plan_step(&[rl1, rf1]));
+        leader.install_step_plan(&p1);
+        follower.install_step_plan(&p1);
+
+        // Steady step 2: nothing changed -> both Arcs must be pointer-identical.
+        let rl2 = leader.plan_report(&lanes, &[], 2, false, &empty);
+        assert!(std::sync::Arc::ptr_eq(
+            rl2.costs.as_ref().unwrap(),
+            p1.costs.as_ref().unwrap()
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            rl2.round_costs.as_ref().unwrap(),
+            p1.round_costs.as_ref().unwrap()
+        ));
+        let rf2 = follower.plan_report(&lanes, &[], 2, false, &empty);
+        let p2 = std::sync::Arc::new(plan_step(&[rl2, rf2]));
+        leader.install_step_plan(&p2);
+        follower.install_step_plan(&p2);
+        assert_eq!(follower.mtp_costs, leader.mtp_costs);
+        assert_eq!(follower.mtp_round_costs, leader.mtp_round_costs);
+
+        // Mutate leader's mtp_costs and measured_round_costs -> fresh Arcs must be published.
+        leader
+            .mtp_costs
+            .observe_dense(8, 3_000, crate::mtp_serve::RoundKind::Steady);
+        leader.measured_round_costs.rounds += 1;
+        let rl3 = leader.plan_report(&lanes, &[], 3, false, &empty);
+        assert!(!std::sync::Arc::ptr_eq(
+            rl3.costs.as_ref().unwrap(),
+            p2.costs.as_ref().unwrap()
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            rl3.round_costs.as_ref().unwrap(),
+            p2.round_costs.as_ref().unwrap()
+        ));
+        assert_eq!(
+            **rl3.costs.as_ref().unwrap(),
+            leader.mtp_costs.with_width_model(&leader.mtp_round_costs)
+        );
+        assert_eq!(
+            **rl3.round_costs.as_ref().unwrap(),
+            leader.measured_round_costs
+        );
+        let rf3 = follower.plan_report(&lanes, &[], 3, false, &empty);
+        let p3 = std::sync::Arc::new(plan_step(&[rl3, rf3]));
+        leader.install_step_plan(&p3);
+        follower.install_step_plan(&p3);
+        assert_eq!(follower.mtp_costs, leader.mtp_costs);
+        assert_eq!(follower.mtp_round_costs, leader.mtp_round_costs);
     }
 }

@@ -1,3 +1,4 @@
+//! Transactional speculative wave commit (MTP-B1/B2, `docs/55` §4, `docs/69` §3).
 //!
 //! `SpeculativeCatalog::plan` selects one captured `speculative{B}x{W}` graph
 //! and reserves every live lane's own `QUERY_LENGTH`; this module owns the next
@@ -9,6 +10,21 @@
 //!
 //! Two rules shape the API:
 //!
+//! - **Records are addressed by `(frame, physical request slot)`.** A lane's
+//!   physical serving slot is its completion row; the compact submission
+//!   position is not (`docs/39`, `docs/72`). The launch maps submission
+//!   positions through `row_slot_ids`, whose value is that physical slot
+//!   (`helios/src/model/packing.rs:542`). The caller supplies one [`WaveLane`]
+//!   per lane, in lane order, and the adapter reads the row at that binding; a
+//!   duplicate, missing, out-of-table or unsubmitted-lane binding is a typed
+//!   refusal, never a fallback to row 0.
+//! - **Validate first, publish once per lane.** Plan and binding checks precede
+//!   each per-lane transaction. Only the atomic `commit_wave` stages the
+//!   entire wave. A stale, malformed, wrong-generation/sequence,
+//!   over-budget/context, width-one or device-failing record leaves the lane's
+//!   text, counters, grammar cursor, pending token and snapshot point unchanged.
+//!   No raw record value is ever published: the returned [`CommitOutcome`]s are
+//!   the only values serving may append.
 //!
 //! Grammar steps are a staged input, not a callback into live state. The caller
 //! computes them from its own grammar cursor (for example on a scratch copy of
@@ -371,27 +387,46 @@ pub fn commit_lanes(
     records: &WaveRecords<'_>,
 ) -> Result<Vec<LaneCommit>, WaveRefusal> {
     validate_plan(plan, lanes)?;
-    commit_validated(plan, lanes, wave, records)
+    if wave.len() != lanes.len() {
+        return Err(plan_refusal(
+            None,
+            format!("{} binding(s) for {} lane(s)", wave.len(), lanes.len()),
+        ));
+    }
+    Ok(commit_validated(plan, lanes, records, |index, _| {
+        wave[index]
+    }))
 }
 
-/// Stack-backed duplicate-slot tracker for one speculative wave.
-///
-/// Every entry inserted into this set shares `wave_frame`'s single frame
-/// (mixed-frame bindings are rejected before insertion), so slots below `128`
-/// resolve in O(1) via a two-word bitset without heap allocation.
-struct SeenSlots {
-    bits: [u64; 2],
-    lanes: [u16; 128],
+/// Thread-local generation-stamped O(1) duplicate-slot tracker for wide waves
+/// (`slot < 512`), eliminating both per-wave `256 B` stack zeroing (`C2..C128`)
+/// and per-wave `Box<WideSeenSlots>` heap allocations (`C129..C512`).
+const SEEN_SLOTS_SMALL: usize = 8;
+const SEEN_SLOTS_WIDE: usize = 512;
+
+struct WideSeenScratch {
+    gen: u32,
+    slot_gen: [u32; SEEN_SLOTS_WIDE],
+    slot_lane: [u16; SEEN_SLOTS_WIDE],
     overflow: Vec<(PhysicalSlot, usize)>,
 }
 
-impl SeenSlots {
-    fn new() -> Self {
-        Self {
-            bits: [0; 2],
-            lanes: [0; 128],
-            overflow: Vec::new(),
+impl WideSeenScratch {
+    const EMPTY: Self = Self {
+        gen: 0,
+        slot_gen: [0; SEEN_SLOTS_WIDE],
+        slot_lane: [0; SEEN_SLOTS_WIDE],
+        overflow: Vec::new(),
+    };
+
+    #[inline]
+    fn begin_wave(&mut self) {
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            self.slot_gen.fill(0);
+            self.gen = 1;
         }
+        self.overflow.clear();
     }
 
     #[inline]
@@ -400,12 +435,14 @@ impl SeenSlots {
         if frame != at.frame {
             return None;
         }
-        if at.slot < 128 {
-            let word = at.slot >> 6;
-            let mask = 1u64 << (at.slot & 63);
-            if self.bits[word] & mask != 0 {
-                return Some(usize::from(self.lanes[at.slot]));
+        if at.slot < SEEN_SLOTS_WIDE {
+            if self.slot_gen[at.slot] == self.gen {
+                return Some(usize::from(self.slot_lane[at.slot]));
             }
+            return None;
+        }
+        if self.overflow.is_empty() {
+            return None;
         }
         self.overflow
             .iter()
@@ -415,10 +452,10 @@ impl SeenSlots {
 
     #[inline]
     fn insert(&mut self, at: PhysicalSlot, lane_index: usize) {
-        if at.slot < 128 {
+        if at.slot < SEEN_SLOTS_WIDE {
             if let Ok(lane_u16) = u16::try_from(lane_index) {
-                self.bits[at.slot >> 6] |= 1u64 << (at.slot & 63);
-                self.lanes[at.slot] = lane_u16;
+                self.slot_gen[at.slot] = self.gen;
+                self.slot_lane[at.slot] = lane_u16;
                 return;
             }
         }
@@ -426,170 +463,278 @@ impl SeenSlots {
     }
 }
 
-fn commit_validated(
+thread_local! {
+    static WIDE_SEEN_SCRATCH: std::cell::RefCell<WideSeenScratch> =
+        const { std::cell::RefCell::new(WideSeenScratch::EMPTY) };
+    static COMMIT_RECORD_SCRATCH: std::cell::RefCell<Record> =
+        std::cell::RefCell::new(Record::with_token_capacity(0));
+}
+
+/// Zero-allocation duplicate-slot tracker for one speculative wave:
+/// - `Single` (`lane_count <= 1`): no-op.
+/// - `Small` (`lane_count <= 8`): inline 8-entry scan with zero stack-bitset
+///   zeroing and zero TLS access.
+/// - `Wide` (`lane_count > 8`): O(1) generation-stamped lookup over slots
+///   `0..512` (backed by TLS [`WIDE_SEEN_SCRATCH`], zero heap allocation).
+enum SeenSlots<'a> {
+    Single,
+    Small {
+        len: usize,
+        entries: [(usize, u16); SEEN_SLOTS_SMALL],
+    },
+    Wide(&'a mut WideSeenScratch),
+}
+
+impl SeenSlots<'_> {
+    #[inline]
+    fn find(&self, wave_frame: Option<(usize, usize)>, at: PhysicalSlot) -> Option<usize> {
+        match self {
+            Self::Single => None,
+            Self::Small { len, entries } => {
+                let (frame, _) = wave_frame?;
+                if frame != at.frame {
+                    return None;
+                }
+                for &(slot, lane) in &entries[..*len] {
+                    if slot == at.slot {
+                        return Some(usize::from(lane));
+                    }
+                }
+                None
+            }
+            Self::Wide(wide) => wide.find(wave_frame, at),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, at: PhysicalSlot, lane_index: usize) {
+        match self {
+            Self::Single => {}
+            Self::Small { len, entries } => {
+                debug_assert!(*len < SEEN_SLOTS_SMALL);
+                entries[*len] = (at.slot, lane_index as u16);
+                *len += 1;
+            }
+            Self::Wide(wide) => wide.insert(at, lane_index),
+        }
+    }
+}
+
+fn with_seen_slots<R>(lane_count: usize, f: impl FnOnce(&mut SeenSlots<'_>) -> R) -> R {
+    if lane_count <= 1 {
+        let mut seen = SeenSlots::Single;
+        f(&mut seen)
+    } else if lane_count <= SEEN_SLOTS_SMALL {
+        let mut seen = SeenSlots::Small {
+            len: 0,
+            entries: [(0, 0); SEEN_SLOTS_SMALL],
+        };
+        f(&mut seen)
+    } else {
+        WIDE_SEEN_SCRATCH.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                guard.begin_wave();
+                let mut seen = SeenSlots::Wide(&mut guard);
+                f(&mut seen)
+            } else {
+                let mut fallback = Box::new(WideSeenScratch::EMPTY);
+                fallback.begin_wave();
+                let mut seen = SeenSlots::Wide(&mut fallback);
+                f(&mut seen)
+            }
+        })
+    }
+}
+
+fn with_commit_record<R>(token_cap: usize, f: impl FnOnce(&mut Record) -> R) -> R {
+    COMMIT_RECORD_SCRATCH.with(|cell| {
+        if let Ok(mut record) = cell.try_borrow_mut() {
+            f(&mut record)
+        } else {
+            let mut fallback = Record::with_token_capacity(token_cap);
+            f(&mut fallback)
+        }
+    })
+}
+
+fn commit_validated<'a>(
     plan: &RoundPlan,
     lanes: &mut [ServingLane],
-    wave: &[WaveLane<'_>],
     records: &WaveRecords<'_>,
-) -> Result<Vec<LaneCommit>, WaveRefusal> {
-    if wave.len() != lanes.len() {
-        return Err(plan_refusal(
-            None,
-            format!("{} binding(s) for {} lane(s)", wave.len(), lanes.len()),
-        ));
-    }
-
+    binding_for: impl Fn(usize, bool) -> WaveLane<'a>,
+) -> Vec<LaneCommit> {
     let mut outcomes: Vec<LaneCommit> = Vec::with_capacity(lanes.len());
-    // A single-lane wave cannot have a duplicate physical slot; avoid zeroing
-    // the 256-byte inline `SeenSlots` table on every C=1 round.
-    let mut seen = (lanes.len() > 1).then(SeenSlots::new);
-    let mut wave_frame: Option<(usize, usize)> = None;
-    let mut record = Record::with_token_capacity(records.layout.token_capacity().unwrap_or(0));
-
-    for (lane_index, (lane, binding)) in lanes.iter_mut().zip(wave).enumerate() {
-        let Some(planned) = plan.lengths.get(lane_index).copied().flatten() else {
-            if binding.slot.is_some() {
-                outcomes.push(LaneCommit::Refused(WaveRefusal::Slot {
-                    lane: lane_index,
-                    at: binding.slot,
-                    fault: SlotFault::Unsubmitted,
-                }));
-            } else if binding.grammar.is_some() {
-                outcomes.push(LaneCommit::Refused(WaveRefusal::Grammar {
-                    lane: lane_index,
-                    at: None,
-                    detail: "grammar steps were supplied for an unconstrained lane".to_string(),
-                }));
-            } else {
-                outcomes.push(LaneCommit::Idle);
-            }
-            continue;
-        };
-        let Some(at) = binding.slot else {
-            outcomes.push(LaneCommit::Refused(WaveRefusal::Slot {
-                lane: lane_index,
-                at: None,
-                fault: SlotFault::Missing,
-            }));
-            continue;
-        };
-        if at.frame >= records.layout.frames() || at.slot >= records.layout.lanes() {
-            outcomes.push(LaneCommit::Refused(WaveRefusal::Slot {
-                lane: lane_index,
-                at: Some(at),
-                fault: SlotFault::OutsideTable,
-            }));
-            continue;
-        }
-        if let Some(other) = seen.as_ref().and_then(|s| s.find(wave_frame, at)) {
-            outcomes.push(LaneCommit::Refused(WaveRefusal::Slot {
-                lane: lane_index,
-                at: Some(at),
-                fault: SlotFault::Duplicate { other },
-            }));
-            continue;
-        }
-        match wave_frame {
-            None => wave_frame = Some((at.frame, lane_index)),
-            Some((frame, other)) if frame != at.frame => {
-                outcomes.push(LaneCommit::Refused(WaveRefusal::Slot {
-                    lane: lane_index,
-                    at: Some(at),
-                    fault: SlotFault::MixedFrame { frame, other },
-                }));
-                continue;
-            }
-            Some(_) => {}
-        }
-        let invalid_pending = binding.pending < -1
-            || binding.pending > i64::from(u32::MAX)
-            || u32::try_from(binding.pending).is_ok_and(|token| token >= lane.limits.vocab);
-        if invalid_pending {
-            outcomes.push(LaneCommit::Refused(WaveRefusal::Slot {
-                lane: lane_index,
-                at: Some(at),
-                fault: SlotFault::InvalidPending,
-            }));
-            continue;
-        }
-        if lane.lane.grammar && binding.grammar.is_none() {
-            outcomes.push(LaneCommit::Refused(WaveRefusal::Grammar {
-                lane: lane_index,
-                at: Some(at),
-                detail: "a grammar lane requires staged grammar steps".to_string(),
-            }));
-            continue;
-        }
-        if !lane.lane.grammar && binding.grammar.is_some() {
-            outcomes.push(LaneCommit::Refused(WaveRefusal::Grammar {
-                lane: lane_index,
-                at: Some(at),
-                detail: "grammar steps were supplied for an unconstrained lane".to_string(),
-            }));
-            continue;
-        }
-        if let Some(s) = seen.as_mut() {
-            s.insert(at, lane_index);
-        }
-
-        match records.read_into(at, &mut record) {
-            Ok(()) => {}
-            Err(ReadFault::NoRow { .. }) => {
-                outcomes.push(LaneCommit::Refused(WaveRefusal::Slot {
-                    lane: lane_index,
-                    at: Some(at),
-                    fault: SlotFault::OutsideTable,
-                }));
-                continue;
-            }
-            Err(fault) => {
-                outcomes.push(LaneCommit::Refused(WaveRefusal::Record {
-                    lane: lane_index,
-                    at,
-                    fault,
-                }));
-                continue;
-            }
-        }
-        let outcome = match binding.grammar {
-            Some(steps) => {
-                // Single-pass commit with O(1) rollback when `stop_strings` is
-                // empty: avoids both the `O(T)` `Lane::text` probe clone and
-                // running `mtp::commit_round` twice.
-                let completes_grammar = matches!(steps.last(), Some(GrammarStep::Complete));
-                match lane.commit_validated_grammar_steps(
-                    &plan.named.graph,
-                    planned,
-                    &record,
-                    binding.pending,
-                    completes_grammar,
-                    |published| validate_grammar_steps(lane_index, at, steps, published),
-                    |fault| WaveRefusal::Round {
+    let token_cap = records.layout.token_capacity().unwrap_or(0);
+    with_seen_slots(lanes.len(), |seen| {
+        with_commit_record(token_cap, |record| {
+            let mut wave_frame: Option<(usize, usize)> = None;
+            for (lane_index, (lane, &planned)) in lanes.iter_mut().zip(&plan.lengths).enumerate() {
+                let binding = binding_for(lane_index, planned.is_some());
+                let Some(planned) = planned else {
+                    if binding.slot.is_some() {
+                        outcomes.push(LaneCommit::Refused(WaveRefusal::Slot {
+                            lane: lane_index,
+                            at: binding.slot,
+                            fault: SlotFault::Unsubmitted,
+                        }));
+                    } else if binding.grammar.is_some() {
+                        outcomes.push(LaneCommit::Refused(WaveRefusal::Grammar {
+                            lane: lane_index,
+                            at: None,
+                            detail: "grammar steps were supplied for an unconstrained lane"
+                                .to_string(),
+                        }));
+                    } else {
+                        outcomes.push(LaneCommit::Idle);
+                    }
+                    continue;
+                };
+                let Some(at) = binding.slot else {
+                    outcomes.push(LaneCommit::Refused(WaveRefusal::Slot {
                         lane: lane_index,
-                        at,
-                        fault,
+                        at: None,
+                        fault: SlotFault::Missing,
+                    }));
+                    continue;
+                };
+                if at.frame >= records.layout.frames() || at.slot >= records.layout.lanes() {
+                    outcomes.push(LaneCommit::Refused(WaveRefusal::Slot {
+                        lane: lane_index,
+                        at: Some(at),
+                        fault: SlotFault::OutsideTable,
+                    }));
+                    continue;
+                }
+                if let Some(other) = seen.find(wave_frame, at) {
+                    outcomes.push(LaneCommit::Refused(WaveRefusal::Slot {
+                        lane: lane_index,
+                        at: Some(at),
+                        fault: SlotFault::Duplicate { other },
+                    }));
+                    continue;
+                }
+                match wave_frame {
+                    None => wave_frame = Some((at.frame, lane_index)),
+                    Some((frame, other)) if frame != at.frame => {
+                        outcomes.push(LaneCommit::Refused(WaveRefusal::Slot {
+                            lane: lane_index,
+                            at: Some(at),
+                            fault: SlotFault::MixedFrame { frame, other },
+                        }));
+                        continue;
+                    }
+                    Some(_) => {}
+                }
+                let invalid_pending = binding.pending < -1
+                    || binding.pending > i64::from(u32::MAX)
+                    || u32::try_from(binding.pending).is_ok_and(|token| token >= lane.limits.vocab);
+                if invalid_pending {
+                    outcomes.push(LaneCommit::Refused(WaveRefusal::Slot {
+                        lane: lane_index,
+                        at: Some(at),
+                        fault: SlotFault::InvalidPending,
+                    }));
+                    continue;
+                }
+                if lane.lane.grammar && binding.grammar.is_none() {
+                    outcomes.push(LaneCommit::Refused(WaveRefusal::Grammar {
+                        lane: lane_index,
+                        at: Some(at),
+                        detail: "a grammar lane requires staged grammar steps".to_string(),
+                    }));
+                    continue;
+                }
+                if !lane.lane.grammar && binding.grammar.is_some() {
+                    outcomes.push(LaneCommit::Refused(WaveRefusal::Grammar {
+                        lane: lane_index,
+                        at: Some(at),
+                        detail: "grammar steps were supplied for an unconstrained lane".to_string(),
+                    }));
+                    continue;
+                }
+                seen.insert(at, lane_index);
+
+                match records.read_into(at, record) {
+                    Ok(()) => {}
+                    Err(ReadFault::NoRow { .. }) => {
+                        outcomes.push(LaneCommit::Refused(WaveRefusal::Slot {
+                            lane: lane_index,
+                            at: Some(at),
+                            fault: SlotFault::OutsideTable,
+                        }));
+                        continue;
+                    }
+                    Err(fault) => {
+                        outcomes.push(LaneCommit::Refused(WaveRefusal::Record {
+                            lane: lane_index,
+                            at,
+                            fault,
+                        }));
+                        continue;
+                    }
+                }
+                let outcome = match binding.grammar {
+                    Some(steps) => {
+                        // Single-pass commit with O(1) rollback when `stop_strings` is
+                        // empty: avoids both the `O(T)` `Lane::text` probe clone and
+                        // running `mtp::commit_round` twice.
+                        let completes_grammar = matches!(steps.last(), Some(GrammarStep::Complete));
+                        match lane.commit_validated_grammar_steps(
+                            &plan.named.graph,
+                            planned,
+                            record,
+                            binding.pending,
+                            completes_grammar,
+                            |published| validate_grammar_steps(lane_index, at, steps, published),
+                            |fault| WaveRefusal::Round {
+                                lane: lane_index,
+                                at,
+                                fault,
+                            },
+                        ) {
+                            Ok(outcome) => LaneCommit::Committed(outcome),
+                            Err(refusal) => LaneCommit::Refused(refusal),
+                        }
+                    }
+                    None => match lane.commit_plain_typed(
+                        &plan.named.graph,
+                        planned,
+                        record,
+                        binding.pending,
+                    ) {
+                        Ok(outcome) => LaneCommit::Committed(outcome),
+                        Err(fault) => LaneCommit::Refused(WaveRefusal::Round {
+                            lane: lane_index,
+                            at,
+                            fault,
+                        }),
                     },
-                ) {
-                    Ok(outcome) => LaneCommit::Committed(outcome),
-                    Err(refusal) => LaneCommit::Refused(refusal),
-                }
+                };
+                outcomes.push(outcome);
             }
-            None => {
-                match lane.commit_plain_typed(&plan.named.graph, planned, &record, binding.pending)
-                {
-                    Ok(outcome) => LaneCommit::Committed(outcome),
-                    Err(fault) => LaneCommit::Refused(WaveRefusal::Round {
-                        lane: lane_index,
-                        at,
-                        fault,
-                    }),
-                }
-            }
-        };
-        outcomes.push(outcome);
-    }
+        });
+    });
 
-    Ok(outcomes)
+    outcomes
+}
+
+/// Both launch adapters validate slot and pending cardinality before commit.
+/// Bind the physical row and pending word only as that lane is consumed.
+fn commit_readback(
+    plan: &RoundPlan,
+    lanes: &mut [ServingLane],
+    records: &WaveRecords<'_>,
+    frame: usize,
+    slots: &[usize],
+    pending: &[i64],
+) -> Vec<LaneCommit> {
+    commit_validated(plan, lanes, records, |index, submitted| {
+        if submitted {
+            WaveLane::submitted(frame, slots[index], pending[index])
+        } else {
+            WaveLane::finished()
+        }
+    })
 }
 
 /// Where one wave's wall clock went. The serving trace prints the split so the
@@ -790,32 +935,8 @@ where
         );
     }
     let records = WaveRecords::new(layout, table);
-    const INLINE_WAVE_LANES: usize = 64;
-    let mut wave_stack = [WaveLane::finished(); INLINE_WAVE_LANES];
-    let wave_heap: Vec<WaveLane<'_>>;
-    let wave: &[WaveLane<'_>] = if slots.len() <= INLINE_WAVE_LANES {
-        for (lane, (&slot, dst)) in slots.iter().zip(wave_stack.iter_mut()).enumerate() {
-            if plan.lengths[lane].is_some() {
-                *dst = WaveLane::submitted(frame, slot, pending[lane]);
-            }
-        }
-        &wave_stack[..slots.len()]
-    } else {
-        wave_heap = slots
-            .iter()
-            .enumerate()
-            .map(|(lane, &slot)| {
-                if plan.lengths[lane].is_some() {
-                    WaveLane::submitted(frame, slot, pending[lane])
-                } else {
-                    WaveLane::finished()
-                }
-            })
-            .collect();
-        &wave_heap
-    };
     let commit_began = std::time::Instant::now();
-    let commits = commit_validated(plan, lanes, wave, &records)?;
+    let commits = commit_readback(plan, lanes, &records, frame, slots, pending);
     timings.commit_us = std::time::Instant::now()
         .duration_since(commit_began)
         .as_micros()
@@ -880,32 +1001,8 @@ where
             .apply_commit_lag(&mut lanes[index].limits);
     }
     let records = WaveRecords::new(layout, table);
-    const INLINE_WAVE_LANES: usize = 64;
-    let mut wave_stack = [WaveLane::finished(); INLINE_WAVE_LANES];
-    let wave_heap: Vec<WaveLane<'_>>;
-    let wave: &[WaveLane<'_>] = if slots.len() <= INLINE_WAVE_LANES {
-        for (lane, (&slot, dst)) in slots.iter().zip(wave_stack.iter_mut()).enumerate() {
-            if executed_plan.lengths[lane].is_some() {
-                *dst = WaveLane::submitted(frame, slot, pending[lane]);
-            }
-        }
-        &wave_stack[..slots.len()]
-    } else {
-        wave_heap = slots
-            .iter()
-            .enumerate()
-            .map(|(lane, &slot)| {
-                if executed_plan.lengths[lane].is_some() {
-                    WaveLane::submitted(frame, slot, pending[lane])
-                } else {
-                    WaveLane::finished()
-                }
-            })
-            .collect();
-        &wave_heap
-    };
     let commit_began = std::time::Instant::now();
-    let commits = commit_validated(&executed_plan, lanes, wave, &records)?;
+    let commits = commit_readback(&executed_plan, lanes, &records, frame, slots, pending);
     timings.commit_us = std::time::Instant::now()
         .duration_since(commit_began)
         .as_micros()
@@ -1240,87 +1337,89 @@ fn validate_bindings(
             format!("{} binding(s) for {} lane(s)", wave.len(), lanes.len()),
         ));
     }
-    let mut seen = SeenSlots::new();
-    let mut wave_frame: Option<(usize, usize)> = None;
-    for (index, binding) in wave.iter().enumerate() {
-        let Some(lane) = lanes.get(index) else {
-            return Err(invariant(format!("lane {index} is outside the lane list")));
-        };
-        let submitted = plan.lengths.get(index).copied().flatten().is_some();
-        match (submitted, binding.slot) {
-            (true, None) => {
-                return Err(WaveRefusal::Slot {
-                    lane: index,
-                    at: None,
-                    fault: SlotFault::Missing,
-                });
-            }
-            (false, Some(at)) => {
-                return Err(WaveRefusal::Slot {
-                    lane: index,
-                    at: Some(at),
-                    fault: SlotFault::Unsubmitted,
-                });
-            }
-            (true, Some(at)) => {
-                if at.frame >= records.layout.frames() || at.slot >= records.layout.lanes() {
+    with_seen_slots(lanes.len(), |seen| {
+        let mut wave_frame: Option<(usize, usize)> = None;
+        for (index, binding) in wave.iter().enumerate() {
+            let Some(lane) = lanes.get(index) else {
+                return Err(invariant(format!("lane {index} is outside the lane list")));
+            };
+            let submitted = plan.lengths.get(index).copied().flatten().is_some();
+            match (submitted, binding.slot) {
+                (true, None) => {
+                    return Err(WaveRefusal::Slot {
+                        lane: index,
+                        at: None,
+                        fault: SlotFault::Missing,
+                    });
+                }
+                (false, Some(at)) => {
                     return Err(WaveRefusal::Slot {
                         lane: index,
                         at: Some(at),
-                        fault: SlotFault::OutsideTable,
+                        fault: SlotFault::Unsubmitted,
                     });
                 }
-                if let Some(other) = seen.find(wave_frame, at) {
-                    return Err(WaveRefusal::Slot {
-                        lane: index,
-                        at: Some(at),
-                        fault: SlotFault::Duplicate { other },
-                    });
-                }
-                match wave_frame {
-                    None => wave_frame = Some((at.frame, index)),
-                    Some((frame, other)) if frame != at.frame => {
+                (true, Some(at)) => {
+                    if at.frame >= records.layout.frames() || at.slot >= records.layout.lanes() {
                         return Err(WaveRefusal::Slot {
                             lane: index,
                             at: Some(at),
-                            fault: SlotFault::MixedFrame { frame, other },
+                            fault: SlotFault::OutsideTable,
                         });
                     }
-                    Some(_) => {}
+                    if let Some(other) = seen.find(wave_frame, at) {
+                        return Err(WaveRefusal::Slot {
+                            lane: index,
+                            at: Some(at),
+                            fault: SlotFault::Duplicate { other },
+                        });
+                    }
+                    match wave_frame {
+                        None => wave_frame = Some((at.frame, index)),
+                        Some((frame, other)) if frame != at.frame => {
+                            return Err(WaveRefusal::Slot {
+                                lane: index,
+                                at: Some(at),
+                                fault: SlotFault::MixedFrame { frame, other },
+                            });
+                        }
+                        Some(_) => {}
+                    }
+                    let invalid_pending = binding.pending < -1
+                        || binding.pending > i64::from(u32::MAX)
+                        || u32::try_from(binding.pending)
+                            .is_ok_and(|token| token >= lane.limits.vocab);
+                    if invalid_pending {
+                        return Err(WaveRefusal::Slot {
+                            lane: index,
+                            at: Some(at),
+                            fault: SlotFault::InvalidPending,
+                        });
+                    }
+                    seen.insert(at, index);
                 }
-                let invalid_pending = binding.pending < -1
-                    || binding.pending > i64::from(u32::MAX)
-                    || u32::try_from(binding.pending).is_ok_and(|token| token >= lane.limits.vocab);
-                if invalid_pending {
-                    return Err(WaveRefusal::Slot {
+                (false, None) => {}
+            }
+            match (lane.lane.grammar, binding.grammar) {
+                (true, None) if submitted => {
+                    return Err(WaveRefusal::Grammar {
                         lane: index,
-                        at: Some(at),
-                        fault: SlotFault::InvalidPending,
+                        at: binding.slot,
+                        detail: "a grammar lane requires staged grammar steps".to_string(),
                     });
                 }
-                seen.insert(at, index);
+                (false, Some(_)) => {
+                    return Err(WaveRefusal::Grammar {
+                        lane: index,
+                        at: binding.slot,
+                        detail: "grammar steps were supplied for an unconstrained lane".to_string(),
+                    });
+                }
+                _ => {}
             }
-            (false, None) => {}
         }
-        match (lane.lane.grammar, binding.grammar) {
-            (true, None) if submitted => {
-                return Err(WaveRefusal::Grammar {
-                    lane: index,
-                    at: binding.slot,
-                    detail: "a grammar lane requires staged grammar steps".to_string(),
-                });
-            }
-            (false, Some(_)) => {
-                return Err(WaveRefusal::Grammar {
-                    lane: index,
-                    at: binding.slot,
-                    detail: "grammar steps were supplied for an unconstrained lane".to_string(),
-                });
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// The staged steps must describe exactly the tokens the committed record
@@ -2199,8 +2298,9 @@ impl RoundStager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mtp_serve::SpeculativeCatalog;
+    use crate::mtp_serve::{PackageEligibility, SpecPackageFacts, SpeculativeCatalog};
     use ember_core::mtp::{DeviceLane, End, RecordFault, SpecGraph};
+    use ember_core::{LoadPlan, Metadata};
 
     const EOS: u32 = 248044;
     const VOCAB: u32 = 248320;
@@ -2431,16 +2531,58 @@ mod tests {
         }
     }
 
+    /// The measured gb202 catalog: real graph selection and real per-lane
+    /// planning from `SpeculativeCatalog::plan`, not a hand-built wave.
     fn catalog() -> SpeculativeCatalog {
-        crate::mtp_serve::packed_catalog(&[
-            "speculative1x1", "speculative1x2", "speculative1x3", "speculative1x5",
-            "speculative2x1", "speculative2x2", "speculative2x3", "speculative4x1",
-            "speculative4x3", "speculative4x4",
-        ])
+        let raw: &'static [u8] = include_bytes!("../../../fixtures/gb202-manifest.bin");
+        let meta = Metadata::parse(raw, u64::MAX).expect("gb202 manifest");
+        let model = meta.model_contract().expect("model contract");
+        let dir = meta.directory().expect("directory");
+        let plan = LoadPlan::build(&dir).expect("load plan");
+        let facts = SpecPackageFacts::from_metadata(&meta, VOCAB);
+        match SpeculativeCatalog::validate_package(&model, &plan, &facts)
+            .expect("the measured gb202 surface validates")
+        {
+            PackageEligibility::Eligible(catalog) => catalog,
+            other => panic!("gb202 must be eligible, got {other:?}"),
+        }
     }
 
+    /// The measured gb202 surface with its four-row graph renamed to the
+    /// ABI-6 packed four-by-eight shape: the cohort this test commits is the
+    /// one the GPU pass ran, at the width the record must carry.
     fn packed_four_lane_catalog() -> SpeculativeCatalog {
-        crate::mtp_serve::packed_device_catalog(&["packed-speculative4x8-drafts7-tokens32"])
+        let raw: &'static [u8] = include_bytes!("../../../fixtures/gb202-manifest.bin");
+        let meta = Metadata::parse(raw, u64::MAX).expect("gb202 manifest");
+        let mut model = meta.model_contract().expect("model contract");
+        let mut graph = model
+            .graphs
+            .iter()
+            .find(|graph| graph.name == "speculative4x4")
+            .expect("the measured four-row graph")
+            .clone();
+        graph.name = "packed-speculative4x8-drafts7-tokens32".to_string();
+        graph.inputs.retain(|input| {
+            matches!(input.source, 15 | 2 | 3 | 4 | 5 | 6 | 29)
+                || (input.source == 14 && input.name == "page_tables")
+        });
+        for input in &mut graph.inputs {
+            if input.name == "query_lengths" {
+                input.name = ember_core::contract::SPECULATIVE_PREFIX_LIMIT_BUFFER.to_string();
+                input.source = ember_core::contract::SPECULATIVE_PREFIX_LIMIT;
+            }
+        }
+        graph.state_rows_per_request = 8;
+        model.graphs = vec![graph];
+        model
+            .cache
+            .page_tables
+            .retain(|view| view.buffer == "page_tables");
+        model.cache.regions = 1;
+        match SpeculativeCatalog::classify(&model) {
+            PackageEligibility::Eligible(catalog) => catalog,
+            other => panic!("the packed four-lane catalog must be eligible: {other:?}"),
+        }
     }
 
     fn plan_for(catalog: &SpeculativeCatalog, lanes: &[ServingLane], width: usize) -> RoundPlan {
@@ -4510,7 +4652,6 @@ mod tests {
 
     #[test]
     fn seen_slots_tracks_inline_and_overflow_slots_per_frame() {
-        let mut seen = SeenSlots::new();
         let f0 = Some((0usize, 0usize));
         let f1 = Some((1usize, 0usize));
         let s3 = PhysicalSlot { frame: 0, slot: 3 };
@@ -4518,20 +4659,80 @@ mod tests {
             frame: 0,
             slot: 127,
         };
-        let s130 = PhysicalSlot {
+        let s128 = PhysicalSlot {
             frame: 0,
-            slot: 130,
+            slot: 128,
         };
-        assert_eq!(seen.find(None, s3), None);
-        seen.insert(s3, 0);
-        seen.insert(s127, 1);
-        seen.insert(s130, 2);
-        assert_eq!(seen.find(f0, s3), Some(0));
-        assert_eq!(seen.find(f0, s127), Some(1));
-        assert_eq!(seen.find(f0, s130), Some(2));
-        assert_eq!(seen.find(f0, PhysicalSlot { frame: 0, slot: 4 }), None);
-        assert_eq!(seen.find(f0, PhysicalSlot { frame: 1, slot: 3 }), None);
-        assert_eq!(seen.find(f1, s3), None);
+        let s511 = PhysicalSlot {
+            frame: 0,
+            slot: 511,
+        };
+        let s512 = PhysicalSlot {
+            frame: 0,
+            slot: 512,
+        };
+        // 1. Small inline mode (`<= 8` lanes): works for arbitrary slot ids without TLS.
+        with_seen_slots(4, |seen| {
+            assert!(matches!(seen, SeenSlots::Small { .. }));
+            assert_eq!(seen.find(None, s3), None);
+            seen.insert(s3, 0);
+            seen.insert(s512, 1);
+            assert_eq!(seen.find(f0, s3), Some(0));
+            assert_eq!(seen.find(f0, s512), Some(1));
+            assert_eq!(seen.find(f1, s3), None);
+        });
+        // 2. Wide generation-stamped TLS mode (`> 8` lanes): O(1) for `0..512`, overflow `>= 512`,
+        //    and generation bump isolates consecutive waves cleanly including u32::MAX wraparound.
+        with_seen_slots(256, |seen| {
+            assert!(matches!(seen, SeenSlots::Wide(_)));
+            assert_eq!(seen.find(None, s3), None);
+            seen.insert(s3, 0);
+            seen.insert(s127, 1);
+            seen.insert(s128, 2);
+            seen.insert(s511, 3);
+            if let SeenSlots::Wide(w) = seen {
+                assert!(
+                    w.overflow.is_empty(),
+                    "slots 0..512 stay in O(1) generation-stamped table"
+                );
+            }
+            seen.insert(s512, 4);
+            assert_eq!(seen.find(f0, s3), Some(0));
+            assert_eq!(seen.find(f0, s127), Some(1));
+            assert_eq!(seen.find(f0, s128), Some(2));
+            assert_eq!(seen.find(f0, s511), Some(3));
+            assert_eq!(seen.find(f0, s512), Some(4));
+            assert_eq!(seen.find(f0, PhysicalSlot { frame: 0, slot: 4 }), None);
+            assert_eq!(
+                seen.find(
+                    f0,
+                    PhysicalSlot {
+                        frame: 0,
+                        slot: 256
+                    }
+                ),
+                None
+            );
+            assert_eq!(seen.find(f0, PhysicalSlot { frame: 1, slot: 3 }), None);
+            assert_eq!(seen.find(f1, s3), None);
+            assert_eq!(seen.find(f1, s511), None);
+        });
+        // Next wave must not observe previous wave's slots.
+        with_seen_slots(256, |seen| {
+            assert_eq!(seen.find(f0, s3), None);
+            assert_eq!(seen.find(f0, s511), None);
+            assert_eq!(seen.find(f0, s512), None);
+        });
+        // Generation wraparound (`u32::MAX -> 0 -> 1`) resets `slot_gen` cleanly.
+        let mut wrap = WideSeenScratch::EMPTY;
+        wrap.gen = u32::MAX - 1;
+        wrap.begin_wave();
+        assert_eq!(wrap.gen, u32::MAX);
+        wrap.insert(s3, 7);
+        assert_eq!(wrap.find(f0, s3), Some(7));
+        wrap.begin_wave();
+        assert_eq!(wrap.gen, 1);
+        assert_eq!(wrap.find(f0, s3), None);
     }
 
     #[test]
@@ -4591,6 +4792,48 @@ mod tests {
             pending_ptr,
             "pending buffer must not reallocate"
         );
+    }
+
+    #[test]
+    fn readback_binds_sparse_lanes_by_physical_slot_and_isolates_refusals() {
+        let catalog = catalog();
+        let (a, mut dev_a) = lane(7, 53, 900, 6, 512).unwrap();
+        let (b, _) = lane(8, 17, 800, 6, 512).unwrap();
+        let mut lanes = vec![a, b];
+        let mut plan = plan_for(&catalog, &lanes, 2);
+        let rec = dev_a.round(&plan.named.graph, &lanes[0].limits, &[10], 1, 12);
+        let last_length = plan.lengths.pop().unwrap();
+        plan.lengths.resize(64, None);
+        plan.lengths.push(last_length);
+        plan.submitted[1] = 64;
+        lanes.resize(65, lanes[1].clone());
+        let layout = layout();
+        let mut slots = vec![7; lanes.len()];
+        slots[64] = 2;
+        let mut pending = vec![rec.sampled; lanes.len()];
+        pending[64] = -2;
+        let mut table = record_table(&layout, &[(0, 7, rec)]);
+        let (commits, _) = run_wave_with_plan_reuse(
+            &mut lanes,
+            &slots,
+            &plan,
+            &mut table,
+            &mut pending,
+            |_, _, _, _| Ok((layout, 0)),
+        )
+        .unwrap();
+        assert_eq!(lanes[0].lane.text, [900, 10, 12]);
+        assert!(matches!(commits[0], LaneCommit::Committed(_)));
+        assert!(commits[1..64].iter().all(|c| matches!(c, LaneCommit::Idle)));
+        assert!(matches!(
+            commits[64],
+            LaneCommit::Refused(WaveRefusal::Slot {
+                lane: 64,
+                at: Some(PhysicalSlot { frame: 0, slot: 2 }),
+                fault: SlotFault::InvalidPending,
+            })
+        ));
+        assert!(lanes[1..].iter().all(|lane| lane.lane.text == [800]));
     }
 
     #[test]

@@ -5,6 +5,10 @@ pub(crate) const SPECULATIVE_KIND: u64 = 8;
 
 /// A typed refusal from the speculative package surface.
 ///
+/// Every variant is a boot-time refusal: the server must stop before CUDA work
+/// and must not fall back to the dense ladder. The only dense fallback is
+/// [`PackageEligibility::NoSpeculativeGraphs`], which is not a refusal. The
+/// variants are the M1 validation matrix in `docs/92-mtp-acceptance.md`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpecRefusal {
     /// The complete operation does not bind a draft page view, or the package
@@ -257,6 +261,24 @@ pub(crate) enum SpecSampler {
     VocabularyFiltered,
 }
 
+impl SpecSampler {
+    /// Whether this sampler class can execute `sampling` over `vocabulary`
+    /// without dropping a client filter.
+    #[must_use]
+    pub(crate) fn supports_sampling(
+        self,
+        sampling: &ember_core::stage::Sampling,
+        vocabulary: u64,
+    ) -> bool {
+        if self != Self::VocabularyUnfiltered {
+            return true;
+        }
+        let keeps_every_token = sampling.top_k <= 0
+            || u64::try_from(sampling.top_k).is_ok_and(|top_k| top_k >= vocabulary);
+        keeps_every_token && sampling.top_p == 1.0 && sampling.min_p == 0.0
+    }
+}
+
 /// Exact compiled-function names of the vocabulary-parallel verifier.
 ///
 /// The target-specific pair is `_score_tiles` (the sharded vocabulary tile
@@ -268,6 +290,186 @@ pub(crate) enum SpecSampler {
 const VOCABULARY_PARALLEL_TILES: &str = "_score_tiles";
 pub(crate) const VOCABULARY_PARALLEL_COMPLETE: &str = "_complete_block";
 pub(crate) const VOCABULARY_FILTER_CUTOFF: &str = "_vocabulary_filter_cutoff";
+
+const SPEC_TAG_INVALID: u8 = 0;
+const SPEC_TAG_OTHER: u8 = 1;
+const SPEC_TAG_TILES: u8 = 2;
+const SPEC_TAG_COMPLETE: u8 = 3;
+const SPEC_TAG_CUTOFF: u8 = 4;
+
+/// Compact per-catalogue-row lookup table built once from the verified rank-0
+/// executable catalogue for zero-allocation streaming frame classification.
+pub(crate) struct SpecCatalogTags {
+    tags: Vec<u8>,
+}
+
+impl SpecCatalogTags {
+    pub(crate) fn from_catalog(catalog: &[ember_core::CatalogRow]) -> Self {
+        let tags = catalog
+            .iter()
+            .map(|row| {
+                if row.function.is_empty() {
+                    SPEC_TAG_INVALID
+                } else {
+                    match row.function.as_str() {
+                        VOCABULARY_PARALLEL_TILES => SPEC_TAG_TILES,
+                        VOCABULARY_PARALLEL_COMPLETE => SPEC_TAG_COMPLETE,
+                        VOCABULARY_FILTER_CUTOFF => SPEC_TAG_CUTOFF,
+                        _ => SPEC_TAG_OTHER,
+                    }
+                }
+            })
+            .collect();
+        Self { tags }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.tags.len()
+    }
+}
+
+/// Zero-allocation streaming equivalent of `Graph::parse(blob)` + record-count
+/// verification + [`spec_sampler_from_frame`].
+///
+/// Preserves exact error precedence: framing/protobuf errors from the graph
+/// blob surface first, followed by a signed record-count mismatch, followed by
+/// the first out-of-range or empty catalogue index, then empty-kernel and
+/// orphan-cutoff checks.
+#[must_use = "a verifier classification must be applied to the catalogue"]
+pub(crate) fn spec_sampler_from_blob(
+    blob: &[u8],
+    graph_name: &str,
+    declared_records: u64,
+    tags: &SpecCatalogTags,
+) -> Result<SpecSampler> {
+    let mut tiles = false;
+    let mut complete = false;
+    let mut cutoff = false;
+    let mut kernels = 0usize;
+    let mut first_oob: Option<u64> = None;
+    let record_count = ember_core::Graph::scan_kernel_catalogs(blob, |catalog_idx| {
+        if first_oob.is_some() {
+            return;
+        }
+        let Ok(index) = usize::try_from(catalog_idx) else {
+            first_oob = Some(catalog_idx);
+            return;
+        };
+        let tag = tags.tags.get(index).copied().unwrap_or(SPEC_TAG_INVALID);
+        if tag == SPEC_TAG_INVALID {
+            first_oob = Some(catalog_idx);
+            return;
+        }
+        kernels += 1;
+        match tag {
+            SPEC_TAG_TILES => tiles = true,
+            SPEC_TAG_COMPLETE => complete = true,
+            SPEC_TAG_CUTOFF => cutoff = true,
+            _ => {}
+        }
+    })
+    .with_context(|| {
+        format!("reading the verified rank-0 speculative graph {graph_name} for its sampler")
+    })?;
+    if declared_records != 0 && record_count as u64 != declared_records {
+        bail!(
+            "the verified rank-0 frame {graph_name} has {record_count} record(s) but its signed \
+             row declares {declared_records}; the frame and catalogue cannot be matched"
+        );
+    }
+    (|| -> Result<SpecSampler> {
+        if let Some(bad) = first_oob {
+            let index = usize::try_from(bad).map_err(|_| {
+                anyhow::anyhow!("kernel catalogue index {bad} does not fit the host address space")
+            })?;
+            bail!(
+                "kernel catalogue index {index} is outside the verified rank catalogue ({} rows)",
+                tags.len()
+            );
+        }
+        if kernels == 0 {
+            bail!("the selected speculative graph has no kernel nodes");
+        }
+        match (tiles && complete, cutoff) {
+            (true, true) => Ok(SpecSampler::VocabularyFiltered),
+            (true, false) => Ok(SpecSampler::VocabularyUnfiltered),
+            (false, false) => Ok(SpecSampler::GatheredLogits),
+            (false, true) => bail!("vocabulary filter cutoff launched without its target verifier"),
+        }
+    })()
+    .with_context(|| {
+        format!("resolving the verified rank-0 frame {graph_name} against its catalogue")
+    })
+}
+
+/// Classify a batch of decoded speculative graph blobs in parallel using
+/// [`spec_sampler_from_blob`], returning per-slot results in exact input order.
+pub(crate) fn scan_spec_sampler_blobs_parallel(
+    items: Vec<(&str, u64, ember_core::Result<Vec<u8>>)>,
+    tags: &SpecCatalogTags,
+) -> Vec<Result<SpecSampler>> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let scan_one = |(name, declared, blob_res): (&str, u64, ember_core::Result<Vec<u8>>)| {
+        let blob = blob_res.with_context(|| {
+            format!("reading the verified rank-0 speculative graph {name} for its sampler")
+        })?;
+        spec_sampler_from_blob(&blob, name, declared, tags)
+    };
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let workers = cpus.clamp(1, 16).min(items.len());
+    if workers <= 1 {
+        return items.into_iter().map(scan_one).collect();
+    }
+    let chunk_len = items.len().div_ceil(workers);
+    let mut chunks: Vec<std::sync::Mutex<Option<Vec<(&str, u64, ember_core::Result<Vec<u8>>)>>>> =
+        Vec::with_capacity(workers);
+    let mut iter = items.into_iter();
+    while iter.len() > 0 {
+        let part: Vec<_> = iter.by_ref().take(chunk_len).collect();
+        chunks.push(std::sync::Mutex::new(Some(part)));
+    }
+    let chunk_count = chunks.len();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(chunk_count);
+        let mut buckets: Vec<Option<Vec<Result<SpecSampler>>>> =
+            (0..chunk_count).map(|_| None).collect();
+        for (worker_idx, cell) in chunks.iter().enumerate() {
+            let run_cell = move || -> Vec<Result<SpecSampler>> {
+                let chunk = cell
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .unwrap_or_default();
+                chunk.into_iter().map(scan_one).collect()
+            };
+            let part_len = cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .map_or(0, Vec::len);
+            match std::thread::Builder::new().spawn_scoped(scope, run_cell) {
+                Ok(handle) => handles.push((worker_idx, part_len, handle)),
+                Err(_) => {
+                    // Spawn failed under transient OS pressure; run inline on this thread.
+                    buckets[worker_idx] = Some(run_cell());
+                }
+            }
+        }
+        for (worker_idx, part_len, handle) in handles {
+            let chunk_res = handle.join().unwrap_or_else(|_| {
+                (0..part_len)
+                    .map(|_| Err(anyhow::anyhow!("spec sampler scan worker panicked")))
+                    .collect()
+            });
+            buckets[worker_idx] = Some(chunk_res);
+        }
+        buckets.into_iter().flatten().flatten().collect()
+    })
+}
 
 /// Classify one speculative frame by its launches in the verified rank-0
 /// executable catalogue.
@@ -284,6 +486,7 @@ pub(crate) const VOCABULARY_FILTER_CUTOFF: &str = "_vocabulary_filter_cutoff";
 /// Every kernel node's catalogue index is resolved against the same verified
 /// rank catalogue the frame was read with. A graph body that names a row
 /// outside that catalogue is an error, never a silent "gathered" answer.
+#[cfg(test)]
 #[must_use = "a verifier classification must be applied to the catalogue"]
 pub(crate) fn spec_sampler_from_frame(
     graph: &ember_core::Graph,
@@ -329,17 +532,473 @@ pub(crate) fn spec_sampler_from_frame(
     }
 }
 
+/// Lightweight zero-clone handle into an immutable [`SpecGraphRows`] slice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SpecGraphRef {
+    rows: std::sync::Arc<[NamedSpecGraph]>,
+    index: usize,
+}
+
+impl std::ops::Deref for SpecGraphRef {
+    type Target = NamedSpecGraph;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.rows[self.index]
+    }
+}
+
+/// Zero-allocation owned subslice of boot-indexed [`NamedSpecGraph`] rows
+/// (e.g. a split proposal's Phase-2 verifiers in `[min_packed, max_packed]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SpecGraphSlice {
+    rows: std::sync::Arc<[NamedSpecGraph]>,
+    start: usize,
+    end: usize,
+}
+
+impl SpecGraphSlice {
+    /// Return a zero-clone [`SpecGraphRef`] for the first entry matching
+    /// `packed` inside this subslice.
+    #[inline]
+    pub(crate) fn ref_by_packed(&self, packed: usize) -> Option<SpecGraphRef> {
+        let rel = self.rows[self.start..self.end]
+            .iter()
+            .position(|g| g.graph.packed == packed)?;
+        Some(SpecGraphRef {
+            rows: std::sync::Arc::clone(&self.rows),
+            index: self.start + rel,
+        })
+    }
+}
+
+impl std::ops::Deref for SpecGraphSlice {
+    type Target = [NamedSpecGraph];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.rows[self.start..self.end]
+    }
+}
+
+#[inline]
+fn fast_name_hash(s: &str) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    let bytes = s.as_bytes();
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+        h = (h ^ word).wrapping_mul(0x517cc1b727220a95);
+    }
+    for &b in chunks.remainder() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+    }
+    h ^ (h >> 32)
+}
+
+#[inline]
+fn fast_shape_hash(batch: usize, width: usize, drafts: usize) -> u64 {
+    let mut h = (batch as u64).wrapping_mul(0x9e3779b97f4a7c15);
+    h = (h ^ (width as u64)).wrapping_mul(0x517cc1b727220a95);
+    h = (h ^ (drafts as u64)).wrapping_mul(0x9e3779b97f4a7c15);
+    h ^ (h >> 32)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShapeGraphGroup {
+    key: (usize, usize, usize),
+    first_row_idx: usize,
+    rows: std::sync::Arc<[NamedSpecGraph]>,
+    packed_sorted: bool,
+    all_device_prefix: bool,
+}
+
+/// Immutable graph rows and the ABI-6 state block they require. Keep the
+/// maximum with the rows so replacing a family cannot leave a stale stride.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SpecGraphRows {
+    rows: std::sync::Arc<[NamedSpecGraph]>,
+    /// Power-of-two flat open-addressed name index `(hash, row_idx)` (`u32::MAX` = empty).
+    name_table: std::sync::Arc<[(u64, u32)]>,
+    /// Distinct `(batch, width, drafts)` groups in original order.
+    shape_groups: std::sync::Arc<[ShapeGraphGroup]>,
+    /// Power-of-two flat open-addressed shape index `(hash, group_idx)` (`u32::MAX` = empty).
+    shape_table: std::sync::Arc<[(u64, u32)]>,
+    /// Zero when this family has no ABI-6 graph (including an empty family).
+    abi6_rows: u64,
+    /// DP owner demand uses the last widest row and, when it cannot draft,
+    /// the first draft-capable row. Both indices belong to these immutable rows.
+    widest: usize,
+    alternate: Option<usize>,
+}
+
+impl SpecGraphRows {
+    #[inline]
+    pub(crate) fn get_by_name(&self, name: &str) -> Option<SpecGraphRef> {
+        if self.name_table.is_empty() {
+            return None;
+        }
+        self.get_by_name_hashed(name, fast_name_hash(name))
+    }
+
+    #[inline]
+    fn get_by_name_hashed(&self, name: &str, h: u64) -> Option<SpecGraphRef> {
+        let len = self.name_table.len();
+        if len == 0 {
+            return None;
+        }
+        let mask = len - 1;
+        let mut slot = (h as usize) & mask;
+        loop {
+            let (sh, idx) = self.name_table[slot];
+            if idx == u32::MAX {
+                return None;
+            }
+            if sh == h && self.rows[idx as usize].name == name {
+                return Some(SpecGraphRef {
+                    rows: std::sync::Arc::clone(&self.rows),
+                    index: idx as usize,
+                });
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn shape_group(&self, batch: usize, width: usize, drafts: usize) -> Option<&ShapeGraphGroup> {
+        let len = self.shape_table.len();
+        if len == 0 {
+            return None;
+        }
+        let h = fast_shape_hash(batch, width, drafts);
+        let mask = len - 1;
+        let mut slot = (h as usize) & mask;
+        loop {
+            let (sh, idx) = self.shape_table[slot];
+            if idx == u32::MAX {
+                return None;
+            }
+            let group = &self.shape_groups[idx as usize];
+            if sh == h && group.key == (batch, width, drafts) {
+                return Some(group);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn first_by_shape(
+        &self,
+        batch: usize,
+        width: usize,
+        drafts: usize,
+    ) -> Option<&NamedSpecGraph> {
+        let group = self.shape_group(batch, width, drafts)?;
+        self.rows.get(group.first_row_idx)
+    }
+
+    /// Fallback O(|shape_groups|) lookup matching `(batch, drafts)` when a
+    /// Phase-2 SA-extended verifier (`width = drafts + 1 + sa_ext_d`) resolves
+    /// its paired Phase-1 proposal (`width = drafts + 1 <= max_width`).
+    #[inline]
+    pub(crate) fn first_by_batch_drafts_upto(
+        &self,
+        batch: usize,
+        max_width: usize,
+        drafts: usize,
+    ) -> Option<&NamedSpecGraph> {
+        let group = self.shape_groups.iter().find(|group| {
+            let (g_batch, g_width, g_drafts) = group.key;
+            g_batch == batch && g_drafts == drafts && g_width <= max_width
+        })?;
+        self.rows.get(group.first_row_idx)
+    }
+
+    #[inline]
+    fn shape_group_for_proposal(
+        &self,
+        batch: usize,
+        prop_width: usize,
+        drafts: usize,
+    ) -> Option<&ShapeGraphGroup> {
+        if let Some(group) = self.shape_group(batch, prop_width, drafts) {
+            return Some(group);
+        }
+        if prop_width != drafts + 1 {
+            return None;
+        }
+        self.shape_groups.iter().find(|group| {
+            let (g_batch, g_width, g_drafts) = group.key;
+            g_batch == batch && g_drafts == drafts && g_width > prop_width
+        })
+    }
+
+    /// Return a zero-clone slice of graphs matching `(batch, width, drafts)`
+    /// (or an SA-extended verifier group matching `(batch, drafts)` with
+    /// `verify.width > prop_width == drafts + 1`) whose `packed` lies in
+    /// `[min_packed, max_packed]` (`max_packed == 0` means unbounded),
+    /// together with whether every entry in the returned slice has
+    /// `device_prefix == true`.
+    #[inline]
+    pub(crate) fn shape_packed_range(
+        &self,
+        batch: usize,
+        width: usize,
+        drafts: usize,
+        min_packed: usize,
+        max_packed: usize,
+    ) -> Option<(SpecGraphSlice, bool)> {
+        let group = self.shape_group_for_proposal(batch, width, drafts)?;
+        if group.packed_sorted {
+            let start = group.rows.partition_point(|v| v.graph.packed < min_packed);
+            let end = if max_packed == 0 {
+                group.rows.len()
+            } else {
+                group.rows.partition_point(|v| v.graph.packed <= max_packed)
+            }
+            .max(start);
+            let slice = SpecGraphSlice {
+                rows: std::sync::Arc::clone(&group.rows),
+                start,
+                end,
+            };
+            let all_device_prefix =
+                group.all_device_prefix || slice.iter().all(|v| v.device_prefix);
+            return Some((slice, all_device_prefix));
+        }
+        let filtered: Vec<NamedSpecGraph> = group
+            .rows
+            .iter()
+            .filter(|v| {
+                v.graph.packed >= min_packed && (max_packed == 0 || v.graph.packed <= max_packed)
+            })
+            .cloned()
+            .collect();
+        let all_device_prefix = filtered.iter().all(|v| v.device_prefix);
+        let end = filtered.len();
+        Some((
+            SpecGraphSlice {
+                rows: filtered.into(),
+                start: 0,
+                end,
+            },
+            all_device_prefix,
+        ))
+    }
+}
+
+impl From<Vec<NamedSpecGraph>> for SpecGraphRows {
+    fn from(rows: Vec<NamedSpecGraph>) -> Self {
+        let mut abi6_rows = 0;
+        let mut widest = 0;
+        let mut widest_key = (0, 0, 0);
+        let mut first_draft = None;
+        let name_cap = if rows.is_empty() {
+            0
+        } else {
+            (rows.len() * 2).next_power_of_two().max(4)
+        };
+        let mut name_table = vec![(0u64, u32::MAX); name_cap];
+        let mut shape_buckets: Vec<((usize, usize, usize), usize, Vec<NamedSpecGraph>)> =
+            Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            if !row.draft_bindings {
+                abi6_rows = abi6_rows.max(row.state_rows_per_request.max(1));
+            }
+            let g = &row.graph;
+            let key = (g.width, g.packed, g.batch);
+            if key >= widest_key {
+                widest = i;
+                widest_key = key;
+            }
+            if first_draft.is_none() && g.lane_limit() > 1 {
+                first_draft = Some(i);
+            }
+            if name_cap > 0 {
+                let h = fast_name_hash(&row.name);
+                let mask = name_cap - 1;
+                let mut slot = (h as usize) & mask;
+                loop {
+                    let (sh, existing) = name_table[slot];
+                    if existing == u32::MAX {
+                        name_table[slot] = (h, i as u32);
+                        break;
+                    }
+                    if sh == h && rows[existing as usize].name == row.name {
+                        // Preserve first-occurrence semantics matching `.iter().find(...)`.
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+            let shape_key = (g.batch, g.width, g.drafts);
+            if let Some(bucket) = shape_buckets.iter_mut().find(|b| b.0 == shape_key) {
+                bucket.2.push(row.clone());
+            } else {
+                shape_buckets.push((shape_key, i, vec![row.clone()]));
+            }
+        }
+        let shape_groups: Vec<ShapeGraphGroup> = shape_buckets
+            .into_iter()
+            .map(|(key, first_row_idx, bucket)| {
+                let packed_sorted = bucket
+                    .windows(2)
+                    .all(|w| w[0].graph.packed <= w[1].graph.packed);
+                let all_device_prefix = bucket.iter().all(|g| g.device_prefix);
+                ShapeGraphGroup {
+                    key,
+                    first_row_idx,
+                    rows: bucket.into(),
+                    packed_sorted,
+                    all_device_prefix,
+                }
+            })
+            .collect();
+        let shape_cap = if shape_groups.is_empty() {
+            0
+        } else {
+            (shape_groups.len() * 2).next_power_of_two().max(4)
+        };
+        let mut shape_table = vec![(0u64, u32::MAX); shape_cap];
+        if shape_cap > 0 {
+            let mask = shape_cap - 1;
+            for (gi, group) in shape_groups.iter().enumerate() {
+                let (b, w, d) = group.key;
+                let h = fast_shape_hash(b, w, d);
+                let mut slot = (h as usize) & mask;
+                while shape_table[slot].1 != u32::MAX {
+                    slot = (slot + 1) & mask;
+                }
+                shape_table[slot] = (h, gi as u32);
+            }
+        }
+        let alternate = first_draft.filter(|_| rows[widest].graph.lane_limit() <= 1);
+        Self {
+            rows: rows.into(),
+            name_table: name_table.into(),
+            shape_groups: shape_groups.into(),
+            shape_table: shape_table.into(),
+            abi6_rows,
+            widest,
+            alternate,
+        }
+    }
+}
+
+#[cfg(test)]
+impl FromIterator<NamedSpecGraph> for SpecGraphRows {
+    fn from_iter<T: IntoIterator<Item = NamedSpecGraph>>(rows: T) -> Self {
+        rows.into_iter().collect::<Vec<_>>().into()
+    }
+}
+
+impl std::ops::Deref for SpecGraphRows {
+    type Target = [NamedSpecGraph];
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+#[test]
+fn cached_execution_stride_follows_replaced_fused_and_split_families() {
+    let graph = |draft_bindings, state_rows_per_request| NamedSpecGraph {
+        name: "speculative1x1".into(),
+        graph: SpecGraph::from_name("speculative1x1").unwrap(),
+        device_prefix: false,
+        draft_bindings,
+        state_rows_per_request,
+        draft_cursor_lag: None,
+    };
+    let mut catalog = SpeculativeCatalog {
+        graphs: SpecGraphRows::default(),
+        split: SplitSpecFamily::default(),
+        host_staged_engram: false,
+        sampler: SpecSampler::default(),
+    };
+    assert!(!catalog.abi6());
+    assert_eq!(catalog.execution_rows(), 1);
+    catalog.graphs = vec![graph(true, 16), graph(false, 0)].into();
+    assert!(catalog.abi6());
+    assert_eq!(catalog.execution_rows(), 1);
+    assert_eq!(catalog.execution_rows_for(&catalog.graphs[0]), 16);
+    catalog.split.proposals = vec![graph(false, 4)].into();
+    catalog.split.verifiers = vec![graph(false, 8)].into();
+    assert_eq!(catalog.execution_rows_for(&catalog.graphs[1]), 8);
+    let saved = catalog.clone();
+    catalog.split.verifiers = SpecGraphRows::default();
+    assert_eq!(catalog.execution_rows(), 4);
+    assert_eq!(saved.execution_rows(), 8);
+}
+
+#[test]
+fn max_width_matches_all_graphs_across_family_replacements() {
+    let family = |widths: &[usize]| -> SpecGraphRows {
+        widths
+            .iter()
+            .map(|&width| NamedSpecGraph {
+                name: format!("speculative1x{width}"),
+                graph: SpecGraph {
+                    batch: 1,
+                    drafts: width.saturating_sub(1),
+                    width,
+                    packed: width,
+                },
+                device_prefix: false,
+                draft_bindings: false,
+                state_rows_per_request: 1,
+                draft_cursor_lag: None,
+            })
+            .collect()
+    };
+    // An all-zero synthetic family is not empty: only an empty catalog gets 1.
+    let families = [
+        family(&[]),
+        family(&[0]),
+        family(&[8, 1, 8]),
+        family(&[2, 16, 4]),
+    ];
+    let mut catalog = SpeculativeCatalog {
+        graphs: SpecGraphRows::default(),
+        split: SplitSpecFamily::default(),
+        host_staged_engram: false,
+        sampler: SpecSampler::default(),
+    };
+    for fused in &families {
+        catalog.graphs = fused.clone();
+        for proposal in &families {
+            catalog.split.proposals = proposal.clone();
+            for verifier in &families {
+                catalog.split.verifiers = verifier.clone();
+                assert_eq!(
+                    catalog.max_width(),
+                    catalog
+                        .all_graphs()
+                        .map(|g| g.graph.width)
+                        .max()
+                        .unwrap_or(1)
+                );
+            }
+        }
+    }
+}
+
 /// Two-phase split speculative graphs (`packed-proposal{B}x{W}-drafts{D}` +
 /// `packed-verify{B}x{W}-drafts{D}-tokens{P}`) validated as paired families.
 /// Empty on fused-only packages.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SplitSpecFamily {
-    pub(crate) proposals: std::sync::Arc<[NamedSpecGraph]>,
-    pub(crate) verifiers: std::sync::Arc<[NamedSpecGraph]>,
+    pub(crate) proposals: SpecGraphRows,
+    pub(crate) verifiers: SpecGraphRows,
     /// Planning view for split-only packages (width-one continuations from
-    /// `graphs` plus one widest verify anchor per `(B, W, D)`), kept empty
+    /// `graphs` plus every paired verifier rung), kept empty
     /// whenever the package already ships fused draft-bearing graphs.
     pub(crate) split_only_planning: std::sync::Arc<[NamedSpecGraph]>,
+    /// Validated SA tail extension depth derived from paired `(proposal, verify)`
+    /// graphs (`verify.width - proposal.width` when `proposal.width == drafts + 1`
+    /// and `verify.width > proposal.width`), `0` for all standard non-SA split
+    /// catalogs (including legacy/synthetic pairs where both share `W > D + 1`).
+    pub(crate) sa_extension_depth: usize,
 }
 
 /// The usable speculative catalog declared by one package.
@@ -347,10 +1006,16 @@ pub(crate) struct SplitSpecFamily {
 pub struct SpeculativeCatalog {
     // Dispatch holds a catalogue across mutable serving calls. Share the
     // boot-classified rows rather than copying every graph name each round.
-    pub(crate) graphs: std::sync::Arc<[NamedSpecGraph]>,
+    pub(crate) graphs: SpecGraphRows,
     /// Validated two-phase split proposal/verify graph pairs, if the package
     /// exports them (`--split-speculative`).
     split: SplitSpecFamily,
+    /// This package's token-mapped Engram rows are host-staged and it exposes
+    /// no `engram_<layer>_requests` mailbox. A wide multi-lane packed round
+    /// cannot place the draft positions (they are device-generated) and the
+    /// pending positions are only a host-known compact layout at width one, so
+    /// the planner keeps multi-lane waves on a width-one continuation until the
+    /// mailbox handshake exists (`docs/190` §5.1, `docs/191` §3).
     host_staged_engram: bool,
     /// The compiled verifier the captured graphs launch. Detected once at boot
     /// from the verified rank-0 frame's launch records and the catalogue those
@@ -479,17 +1144,22 @@ pub(crate) const REQUIRED_INPUTS: [SpecInput; 15] = [
 /// that also declares the grammar-mask pair (35/36) is ABI-4's surface.
 pub(crate) const ABI6_COPY_SOURCES: [u64; 4] = [31, 32, 33, 34];
 
-impl SpeculativeCatalog {
-    #[cfg(test)]
-    pub(crate) fn for_tests(graphs: Vec<NamedSpecGraph>) -> Self {
-        Self {
-            graphs: graphs.into(),
-            split: SplitSpecFamily::default(),
-            host_staged_engram: false,
-            sampler: SpecSampler::GatheredLogits,
-        }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CatalogScope {
+    Wide,
+    Narrow,
+    CpDecode(usize),
+}
 
+impl SpeculativeCatalog {
+    /// Classify the complete `SPECULATIVE` operations this serving slice knows
+    /// how to stage. A graph outside every served name family is skipped: the
+    /// package loads, the boot lists it as present/not used, and no ladder
+    /// selects it. A separate proposal/verification graph *inside* a served
+    /// family is refused rather than ignored: ABI-4 drafts, verifies, accepts
+    /// and commits inside one captured operation (`docs/55` §3.2), so a
+    /// package that asks for a second launch is a different ABI this build
+    /// cannot execute.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn classify(model: &ModelContract) -> PackageEligibility {
         match Self::classify_typed(model) {
@@ -498,17 +1168,78 @@ impl SpeculativeCatalog {
         }
     }
 
+    /// Classify the embedded `narrow-*` (`TP-Attention + EP-MoE`) speculative
+    /// graphs declared by a dual-mode DP-EP package.
+    ///
+    /// Preserves the full `narrow-*` launch names on [`NamedSpecGraph::name`]
+    /// while stripping [`ember_core::NARROW_GRAPH_PREFIX`] to parse and validate
+    /// the split proposal/verify and width-1 shapes identically to
+    /// [`Self::classify`].
+    pub fn classify_narrow(model: &ModelContract) -> PackageEligibility {
+        match Self::classify_typed_with(model, CatalogScope::Narrow) {
+            Ok(eligibility) => eligibility,
+            Err(refusal) => PackageEligibility::Unusable(refusal),
+        }
+    }
+
+    /// Classify embedded `cp{G}_*` sharded-KV decode speculative graphs
+    /// (`cp4_speculative*`, `cp4_packed-proposal*`, `cp4_packed-verify*`)
+    /// declared by a `--dp-ep-cp-sharded-kv-decode` package.
+    ///
+    /// When `cp{G}_packed-verify*` graphs are exported without dedicated
+    /// `cp{G}_packed-proposal*` twins, pairs them against matching
+    /// `narrow-packed-proposal*` graphs of identical `(B, D)`.
+    pub fn classify_cp_decode(model: &ModelContract, cp_group: usize) -> PackageEligibility {
+        match Self::classify_typed_with(model, CatalogScope::CpDecode(cp_group)) {
+            Ok(eligibility) => eligibility,
+            Err(refusal) => PackageEligibility::Unusable(refusal),
+        }
+    }
+
     fn classify_typed(
         model: &ModelContract,
+    ) -> std::result::Result<PackageEligibility, SpecRefusal> {
+        Self::classify_typed_with(model, CatalogScope::Wide)
+    }
+
+    fn classify_typed_with(
+        model: &ModelContract,
+        scope: CatalogScope,
     ) -> std::result::Result<PackageEligibility, SpecRefusal> {
         let mut graphs = Vec::new();
         let mut split_proposals = Vec::new();
         let mut split_verifiers = Vec::new();
         let mut seen_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for contract in &model.graphs {
-            if !ember_core::is_served_graph_name(&contract.name) {
-                continue;
-            }
+            let logical_name = match scope {
+                CatalogScope::Narrow => {
+                    let Some(tail) = ember_core::strip_narrow_graph_prefix(&contract.name) else {
+                        continue;
+                    };
+                    tail
+                }
+                CatalogScope::CpDecode(group) => {
+                    let Some((g, tail)) = ember_core::strip_cp_decode_graph_prefix(&contract.name)
+                    else {
+                        continue;
+                    };
+                    if g != group {
+                        continue;
+                    }
+                    tail
+                }
+                CatalogScope::Wide => {
+                    if ember_core::is_narrow_graph_name(&contract.name)
+                        || ember_core::is_cp_decode_graph_name(&contract.name)
+                    {
+                        continue;
+                    }
+                    if !ember_core::is_served_graph_name(&contract.name) {
+                        continue;
+                    }
+                    contract.name.as_str()
+                }
+            };
             if contract.kind == 10 || contract.kind == 11 {
                 return Err(SpecRefusal::UnsupportedAbi {
                     detail: format!(
@@ -519,7 +1250,7 @@ impl SpeculativeCatalog {
                 });
             }
             if contract.kind != SPECULATIVE_KIND {
-                if ember_core::mtp::is_any_speculative_name(&contract.name) {
+                if ember_core::mtp::is_any_speculative_name(logical_name) {
                     return Err(SpecRefusal::CorruptGraph {
                         graph: contract.name.clone(),
                         detail: format!(
@@ -536,8 +1267,14 @@ impl SpeculativeCatalog {
                     graph: contract.name.clone(),
                 });
             }
-            if ember_core::mtp::is_split_speculative_name(&contract.name) {
-                let split = parse_split_graph_name(&contract.name)?;
+            if ember_core::mtp::is_split_speculative_name(logical_name) {
+                let split = parse_split_graph_name(logical_name).map_err(|err| match err {
+                    SpecRefusal::CorruptGraph { detail, .. } => SpecRefusal::CorruptGraph {
+                        graph: contract.name.clone(),
+                        detail,
+                    },
+                    other => other,
+                })?;
                 let (device_prefix, draft_bindings) = usable_contract(model, contract)?;
                 if !device_prefix || draft_bindings {
                     return Err(SpecRefusal::CorruptGraph {
@@ -561,7 +1298,13 @@ impl SpeculativeCatalog {
                 }
                 continue;
             }
-            let graph = parse_graph_name(&contract.name)?;
+            let graph = parse_graph_name(logical_name).map_err(|err| match err {
+                SpecRefusal::CorruptGraph { detail, .. } => SpecRefusal::CorruptGraph {
+                    graph: contract.name.clone(),
+                    detail,
+                },
+                other => other,
+            })?;
             let (device_prefix, draft_bindings) = usable_contract(model, contract)?;
             graphs.push(NamedSpecGraph {
                 name: contract.name.clone(),
@@ -572,35 +1315,86 @@ impl SpeculativeCatalog {
                 draft_cursor_lag: contract.draft_cursor_lag,
             });
         }
+        // `CatalogScope::CpDecode(G)` requires dedicated `cp{G}_packed-proposal*`
+        // graphs (matching `up-hyperflare-recipes#245`: `PreparedParallelDraftRound`
+        // binds `sharded_world=G, shard_rank` even for `proposal_only=True`).
+        // Never fall back to unsharded `narrow-packed-proposal*` (`sharded_world=1`),
+        // which would fail GPU `PreparedBatch` validation against `1/W` sharded
+        // page tables; fail closed below when `cp{G}_packed-proposal*` is missing.
         if graphs.is_empty() && split_proposals.is_empty() && split_verifiers.is_empty() {
             return Ok(PackageEligibility::NoSpeculativeGraphs);
         }
         // Validate strict pairing between split proposals and split verifiers:
-        // every verifier must name an exported proposal of identical (B, W, D),
-        // and every proposal must have at least one matching verifier.
+        // every verifier must name an exported proposal of identical (B, D) and
+        // either identical width (standard split) or SA-extended width
+        // (`proposal.width == D + 1 < verifier.width`), and every proposal must
+        // have at least one matching verifier with one consistent SA extension
+        // depth across the catalog.
+        let split_pair_matches = |proposal: &NamedSpecGraph, verifier: &NamedSpecGraph| -> bool {
+            proposal.graph.batch == verifier.graph.batch
+                && proposal.graph.drafts == verifier.graph.drafts
+                && (verifier.graph.width == proposal.graph.width
+                    || (proposal.graph.width == proposal.graph.drafts + 1
+                        && verifier.graph.width > proposal.graph.width))
+        };
+        let mut catalog_sa_ext_depth: Option<usize> = None;
         for verifier in &split_verifiers {
-            let has_proposal = split_proposals.iter().any(|proposal| {
-                proposal.graph.batch == verifier.graph.batch
-                    && proposal.graph.width == verifier.graph.width
-                    && proposal.graph.drafts == verifier.graph.drafts
-            });
-            if !has_proposal {
+            let matching_proposal = split_proposals
+                .iter()
+                .find(|proposal| split_pair_matches(proposal, verifier));
+            let Some(proposal) = matching_proposal else {
+                let expected_prop_width = verifier
+                    .graph
+                    .drafts
+                    .saturating_add(1)
+                    .min(verifier.graph.width);
                 return Err(SpecRefusal::CorruptGraph {
                     graph: verifier.name.clone(),
                     detail: format!(
                         "split verify graph has no matching packed-proposal{}x{}-drafts{} graph",
-                        verifier.graph.batch, verifier.graph.width, verifier.graph.drafts
+                        verifier.graph.batch, expected_prop_width, verifier.graph.drafts
                     ),
                 });
+            };
+            let sa_ext_d = verifier.sa_extension_depth_for(proposal);
+            if sa_ext_d > 0 {
+                if let Some(prev) = catalog_sa_ext_depth {
+                    if prev != sa_ext_d {
+                        return Err(SpecRefusal::CorruptGraph {
+                            graph: verifier.name.clone(),
+                            detail: format!(
+                                "split verify graph declares SA extension depth {sa_ext_d}, \
+                                 conflicting with earlier SA extension depth {prev}"
+                            ),
+                        });
+                    }
+                } else {
+                    catalog_sa_ext_depth = Some(sa_ext_d);
+                }
             }
         }
         for proposal in &split_proposals {
-            let has_verifier = split_verifiers.iter().any(|verifier| {
-                verifier.graph.batch == proposal.graph.batch
-                    && verifier.graph.width == proposal.graph.width
-                    && verifier.graph.drafts == proposal.graph.drafts
-            });
-            if !has_verifier {
+            let mut verify_width: Option<usize> = None;
+            for verifier in &split_verifiers {
+                if !split_pair_matches(proposal, verifier) {
+                    continue;
+                }
+                if let Some(prev_w) = verify_width {
+                    if prev_w != verifier.graph.width {
+                        return Err(SpecRefusal::CorruptGraph {
+                            graph: verifier.name.clone(),
+                            detail: format!(
+                                "split proposal {} pairs with conflicting verify widths \
+                                 {prev_w} and {}",
+                                proposal.name, verifier.graph.width
+                            ),
+                        });
+                    }
+                } else {
+                    verify_width = Some(verifier.graph.width);
+                }
+            }
+            if verify_width.is_none() {
                 return Err(SpecRefusal::CorruptGraph {
                     graph: proposal.name.clone(),
                     detail: format!(
@@ -618,20 +1412,9 @@ impl SpeculativeCatalog {
             .iter()
             .any(|g| g.graph.width > 1 && g.graph.drafts > 0);
         let split_only_planning = if !split_proposals.is_empty() && !has_fused_draft {
-            let mut planning = graphs.clone();
-            for proposal in &split_proposals {
-                if let Some(widest) = split_verifiers
-                    .iter()
-                    .filter(|v| {
-                        v.graph.batch == proposal.graph.batch
-                            && v.graph.width == proposal.graph.width
-                            && v.graph.drafts == proposal.graph.drafts
-                    })
-                    .max_by_key(|v| v.graph.packed)
-                {
-                    planning.push(widest.clone());
-                }
-            }
+            let mut planning = Vec::with_capacity(graphs.len() + split_verifiers.len());
+            planning.extend_from_slice(&graphs);
+            planning.extend_from_slice(&split_verifiers);
             planning.sort_by_key(|g| (g.graph.batch, g.graph.width));
             planning.into()
         } else {
@@ -643,6 +1426,7 @@ impl SpeculativeCatalog {
                 proposals: split_proposals.into(),
                 verifiers: split_verifiers.into(),
                 split_only_planning,
+                sa_extension_depth: catalog_sa_ext_depth.unwrap_or(0),
             },
             host_staged_engram: false,
             sampler: SpecSampler::default(),
@@ -662,16 +1446,51 @@ impl SpeculativeCatalog {
         plan: &LoadPlan,
         facts: &SpecPackageFacts,
     ) -> std::result::Result<PackageEligibility, SpecRefusal> {
-        let eligibility = Self::classify_typed(model)?;
+        Self::validate_package_scoped(model, plan, facts, CatalogScope::Wide)
+    }
+
+    /// Validate embedded `narrow-*` (`TP-Attention + EP-MoE`) speculative
+    /// graphs declared by a dual-mode package against the same signed ABI-6,
+    /// completion-table, and width invariants as [`Self::validate_package`].
+    pub fn validate_package_narrow(
+        model: &ModelContract,
+        plan: &LoadPlan,
+        facts: &SpecPackageFacts,
+    ) -> std::result::Result<PackageEligibility, SpecRefusal> {
+        Self::validate_package_scoped(model, plan, facts, CatalogScope::Narrow)
+    }
+
+    /// Validate embedded `cp{G}_*` sharded-KV decode speculative graphs
+    /// declared by a `--dp-ep-cp-sharded-kv-decode` package against the same
+    /// signed ABI-6, completion-table, and width invariants as
+    /// [`Self::validate_package`].
+    pub fn validate_package_cp_decode(
+        model: &ModelContract,
+        plan: &LoadPlan,
+        facts: &SpecPackageFacts,
+        cp_group: usize,
+    ) -> std::result::Result<PackageEligibility, SpecRefusal> {
+        Self::validate_package_scoped(model, plan, facts, CatalogScope::CpDecode(cp_group))
+    }
+
+    fn validate_package_scoped(
+        model: &ModelContract,
+        plan: &LoadPlan,
+        facts: &SpecPackageFacts,
+        scope: CatalogScope,
+    ) -> std::result::Result<PackageEligibility, SpecRefusal> {
+        let eligibility = Self::classify_typed_with(model, scope)?;
         let PackageEligibility::Eligible(catalog) = eligibility else {
-            if let Some(declared) = facts.declared_speculation(model) {
-                return Err(SpecRefusal::CorruptGraph {
-                    graph: declared.clone(),
-                    detail: format!(
-                        "the package declares {declared} but captures no complete SPECULATIVE (8) \
-                         operation; refusing the speculative boot instead of running dense"
-                    ),
-                });
+            if scope == CatalogScope::Wide {
+                if let Some(declared) = facts.declared_speculation(model) {
+                    return Err(SpecRefusal::CorruptGraph {
+                        graph: declared.clone(),
+                        detail: format!(
+                            "the package declares {declared} but captures no complete SPECULATIVE (8) \
+                             operation; refusing the speculative boot instead of running dense"
+                        ),
+                    });
+                }
             }
             return Ok(eligibility);
         };
@@ -847,6 +1666,14 @@ impl SpeculativeCatalog {
         &self.graphs
     }
 
+    pub(crate) fn dp_ep_demand_graphs(&self) -> Option<(&SpecGraph, Option<&SpecGraph>)> {
+        let rows = &self.graphs;
+        Some((
+            &rows.get(rows.widest)?.graph,
+            rows.alternate.map(|i| &rows[i].graph),
+        ))
+    }
+
     /// Whether this package declares validated two-phase split proposal and
     /// verification graphs (`packed-proposal*` + `packed-verify*`).
     #[must_use]
@@ -875,19 +1702,37 @@ impl SpeculativeCatalog {
         &self.split.verifiers
     }
 
+    /// Share the attested ladder with the DP-EP step board without copying
+    /// graph descriptors or names into each masked owner's report.
+    pub(crate) fn dp_ep_verifier_rows(&self) -> std::sync::Arc<[NamedSpecGraph]> {
+        std::sync::Arc::clone(&self.split.verifiers.rows)
+    }
+
+    pub(crate) fn dp_ep_proposal_rows(&self) -> std::sync::Arc<[NamedSpecGraph]> {
+        std::sync::Arc::clone(&self.split.proposals.rows)
+    }
+
     /// Every served speculative graph declared by this package (complete
     /// graphs plus split proposal and verify graphs).
     pub fn all_graphs(&self) -> impl Iterator<Item = &NamedSpecGraph> {
-        self.graphs
-            .iter()
-            .chain(self.split.proposals.iter())
-            .chain(self.split.verifiers.iter())
+        self.boot_graphs(true)
+    }
+
+    /// Keep complete graphs (including fused fallbacks) on both boot modes.
+    /// Only split execution can launch a proposal or verifier.
+    pub(crate) fn boot_graphs(&self, split_enabled: bool) -> impl Iterator<Item = &NamedSpecGraph> {
+        let (proposals, verifiers) = if split_enabled {
+            (self.split_proposals(), self.split_verifiers())
+        } else {
+            (&[][..], &[][..])
+        };
+        self.graphs.iter().chain(proposals).chain(verifiers)
     }
 
     /// Graphs visible to the pre-round batch/width planners. On fused-only and
-    /// A/B packages this is `self.graphs`; on split-only packages it adds one
-    /// widest verify anchor per `(B, W, D)` so batch planning still selects
-    /// draft-bearing waves.
+    /// A/B packages this is `self.graphs`; split-only packages use their
+    /// paired verifier rungs as planning anchors, never the proposal graphs.
+    /// Execution resolves each selected anchor to its proposal before launch.
     #[must_use]
     pub(crate) fn planning_graphs(&self) -> &[NamedSpecGraph] {
         if self.split.split_only_planning.is_empty() {
@@ -898,7 +1743,9 @@ impl SpeculativeCatalog {
     }
 
     /// Find the phase-1 split proposal matching a planned packed round's
-    /// `(batch, width, drafts)`.
+    /// `(batch, width, drafts)` in O(1) via the boot-indexed shape table,
+    /// falling back to `(batch, drafts)` with `proposal.width <= width` for
+    /// SA-extended split verifiers (`packed-verify{B}x{D+1+E}-drafts{D}`).
     #[must_use]
     pub fn split_proposal_for(
         &self,
@@ -908,8 +1755,80 @@ impl SpeculativeCatalog {
     ) -> Option<&NamedSpecGraph> {
         self.split
             .proposals
-            .iter()
-            .find(|p| p.graph.batch == batch && p.graph.width == width && p.graph.drafts == drafts)
+            .first_by_shape(batch, width, drafts)
+            .or_else(|| {
+                self.split
+                    .proposals
+                    .first_by_batch_drafts_upto(batch, width, drafts)
+            })
+    }
+
+    /// Maximum SA tail extension depth declared by paired split `(proposal,
+    /// verify)` graphs in this catalog (`0` for all non-SA packages, including
+    /// legacy/synthetic split pairs where both proposal and verifier share
+    /// `W > D + 1`).
+    #[must_use]
+    pub fn sa_extension_depth(&self) -> usize {
+        self.split.sa_extension_depth
+    }
+
+    /// SA tail extension depth for `verifier` relative to its paired Phase-1
+    /// proposal in this catalog (`0` for all fused graphs, proposals, and
+    /// standard non-SA split verifiers whose paired proposal shares `width`).
+    #[must_use]
+    pub fn verifier_sa_extension_depth(&self, verifier: &NamedSpecGraph) -> usize {
+        if self.split.sa_extension_depth == 0 {
+            return 0;
+        }
+        self.split_proposal_for(
+            verifier.graph.batch,
+            verifier.graph.width,
+            verifier.graph.drafts,
+        )
+        .map_or(0, |proposal| verifier.sa_extension_depth_for(proposal))
+    }
+
+    /// O(1) zero-clone lookup across all served speculative graphs (complete,
+    /// split proposal, and split verify, matching [`Self::all_graphs`] order).
+    #[must_use]
+    pub(crate) fn graph_ref_by_name(&self, name: &str) -> Option<SpecGraphRef> {
+        let h = fast_name_hash(name);
+        self.graphs
+            .get_by_name_hashed(name, h)
+            .or_else(|| self.split.proposals.get_by_name_hashed(name, h))
+            .or_else(|| self.split.verifiers.get_by_name_hashed(name, h))
+    }
+
+    /// O(1) zero-clone lookup for a Phase-1 split proposal by graph name.
+    #[must_use]
+    pub(crate) fn split_proposal_ref_by_name(&self, name: &str) -> Option<SpecGraphRef> {
+        self.split.proposals.get_by_name(name)
+    }
+
+    /// O(1) zero-clone lookup for a Phase-2 split verify graph by graph name.
+    #[must_use]
+    pub(crate) fn split_verifier_ref_by_name(&self, name: &str) -> Option<SpecGraphRef> {
+        self.split.verifiers.get_by_name(name)
+    }
+
+    /// Zero-allocation slice of Phase-2 split verify graphs matching `proposal`
+    /// with `packed` in `[min_packed, max_packed]` (`max_packed == 0` means
+    /// unbounded), together with whether every returned verifier sets
+    /// `device_prefix == true`.
+    #[must_use]
+    pub(crate) fn split_verifiers_slice_for(
+        &self,
+        proposal: &NamedSpecGraph,
+        min_packed: usize,
+        max_packed: usize,
+    ) -> Option<(SpecGraphSlice, bool)> {
+        self.split.verifiers.shape_packed_range(
+            proposal.graph.batch,
+            proposal.graph.width,
+            proposal.graph.drafts,
+            min_packed,
+            max_packed,
+        )
     }
 
     /// All phase-2 split verify graphs matching `proposal` whose `packed`
@@ -927,8 +1846,10 @@ impl SpeculativeCatalog {
             .iter()
             .filter(|v| {
                 v.graph.batch == proposal.graph.batch
-                    && v.graph.width == proposal.graph.width
                     && v.graph.drafts == proposal.graph.drafts
+                    && (v.graph.width == proposal.graph.width
+                        || (proposal.graph.width == proposal.graph.drafts + 1
+                            && v.graph.width > proposal.graph.width))
                     && v.graph.packed >= min_packed
                     && (max_packed == 0 || v.graph.packed <= max_packed)
             })
@@ -944,14 +1865,11 @@ impl SpeculativeCatalog {
         self
     }
 
-    /// Prefer a positive-draft packed frame: on packages with a whole-vocabulary
-    /// verifier that one read establishes the restriction. Filter support, unlike
-    /// a restriction, needs concordant evidence from every reachable graph,
-    /// including width-one continuations.
-    pub(crate) fn classify_sampler(
-        &self,
-        mut frame: impl FnMut(&str) -> Result<SpecSampler>,
-    ) -> Result<SpecSampler> {
+    /// Return the ordered target graph names for [`Self::classify_sampler`]:
+    /// the preferred first frame (which establishes `VocabularyUnfiltered` in
+    /// one read when unfiltered) followed by every remaining reachable target
+    /// frame in deterministic catalogue order.
+    pub(crate) fn classify_sampler_targets(&self) -> Result<(&str, Vec<&str>)> {
         // Only target frames establish filter support; a split proposal runs Q.
         let graphs = self.graphs().iter().chain(self.split_verifiers());
         let first = graphs
@@ -960,13 +1878,75 @@ impl SpeculativeCatalog {
             .or_else(|| graphs.clone().find(|g| g.graph.drafts > 0))
             .or_else(|| graphs.clone().next())
             .context("the eligible speculative catalogue declares no graph to classify")?;
-        let mut sampler = frame(&first.name)?;
-        for graph in graphs {
+        let rest = graphs
+            .filter(|g| !std::ptr::eq(*g, first))
+            .map(|g| g.name.as_str())
+            .collect();
+        Ok((first.name.as_str(), rest))
+    }
+
+    /// Prefer a positive-draft packed frame: on packages with a whole-vocabulary
+    /// verifier that one read establishes the restriction. Filter support, unlike
+    /// a restriction, needs concordant evidence from every reachable graph,
+    /// including width-one continuations.
+    #[cfg(test)]
+    pub(crate) fn classify_sampler(
+        &self,
+        mut frame: impl FnMut(&str) -> Result<SpecSampler>,
+    ) -> Result<SpecSampler> {
+        let (first, rest) = self.classify_sampler_targets()?;
+        let mut sampler = frame(first)?;
+        for graph_name in rest {
             if sampler == SpecSampler::VocabularyUnfiltered {
                 break;
             }
-            if !std::ptr::eq(graph, first) && frame(&graph.name)? != sampler {
+            if frame(graph_name)? != sampler {
                 sampler = SpecSampler::VocabularyUnfiltered;
+            }
+        }
+        Ok(sampler)
+    }
+
+    /// Batched equivalent of [`Self::classify_sampler`]: classifies the
+    /// preferred first frame alone (preserving the one-read short-circuit on
+    /// unfiltered packages), then fetches remaining target frames in chunks of
+    /// `batch_size` while preserving exact sequential reduction order, early
+    /// exit on `VocabularyUnfiltered`, and lowest-index error precedence.
+    pub(crate) fn classify_sampler_batched(
+        &self,
+        batch_size: usize,
+        mut fetch_batch: impl FnMut(&[&str]) -> Result<Vec<Result<SpecSampler>>>,
+    ) -> Result<SpecSampler> {
+        let (first, rest) = self.classify_sampler_targets()?;
+        let first_res = fetch_batch(&[first])?
+            .into_iter()
+            .next()
+            .context("batch classifier returned no result for the primary frame")?;
+        let mut sampler = first_res?;
+        if sampler == SpecSampler::VocabularyUnfiltered || rest.is_empty() {
+            return Ok(sampler);
+        }
+        let step = batch_size.max(1);
+        for chunk in rest.chunks(step) {
+            let results = fetch_batch(chunk)?;
+            let mut processed = 0usize;
+            for res in results {
+                if sampler == SpecSampler::VocabularyUnfiltered {
+                    break;
+                }
+                if res? != sampler {
+                    sampler = SpecSampler::VocabularyUnfiltered;
+                }
+                processed += 1;
+            }
+            if sampler == SpecSampler::VocabularyUnfiltered {
+                break;
+            }
+            if processed < chunk.len() {
+                bail!(
+                    "batch classifier returned {processed} result(s) for a {}-graph chunk",
+                    chunk.len()
+                );
             }
         }
         Ok(sampler)
@@ -1001,12 +1981,13 @@ impl SpeculativeCatalog {
         sampling: &ember_core::stage::Sampling,
         vocabulary: u64,
     ) -> bool {
-        if self.sampler != SpecSampler::VocabularyUnfiltered {
-            return true;
-        }
-        let keeps_every_token = sampling.top_k <= 0
-            || u64::try_from(sampling.top_k).is_ok_and(|top_k| top_k >= vocabulary);
-        keeps_every_token && sampling.top_p == 1.0 && sampling.min_p == 0.0
+        self.sampler.supports_sampling(sampling, vocabulary)
+    }
+
+    /// Sampling capability shared by the speculative graphs a request can reach.
+    #[must_use]
+    pub(crate) fn sampler(&self) -> SpecSampler {
+        self.sampler
     }
 
     /// Whether this package stages its Engram rows on the host. A wide packed
@@ -1021,7 +2002,14 @@ impl SpeculativeCatalog {
     }
 
     pub fn max_width(&self) -> usize {
-        self.all_graphs().map(|g| g.graph.width).max().unwrap_or(1)
+        // Page funding asks once per pooled speculative lane at every boundary.
+        // Each immutable family's `widest` is ordered by width first.
+        [&self.graphs, &self.split.proposals, &self.split.verifiers]
+            .into_iter()
+            .filter_map(|family| family.get(family.widest))
+            .map(|row| row.graph.width)
+            .max()
+            .unwrap_or(1)
     }
 
     /// The largest live cohort this signed catalogue can verify with drafts
@@ -1070,7 +2058,14 @@ impl SpeculativeCatalog {
     /// fifteen-input operation binds the draft view and answers `false`.
     #[must_use]
     pub fn abi6(&self) -> bool {
-        self.all_graphs().any(|graph| !graph.draft_bindings)
+        self.abi6_rows() != 0
+    }
+
+    fn abi6_rows(&self) -> u64 {
+        self.graphs
+            .abi6_rows
+            .max(self.split.proposals.abi6_rows)
+            .max(self.split.verifiers.abi6_rows)
     }
 
     /// State rows one request of this catalogue occupies.
@@ -1084,11 +2079,7 @@ impl SpeculativeCatalog {
     /// its `state_slot = 1 + slot` layout is unchanged.
     #[must_use]
     pub fn execution_rows(&self) -> u64 {
-        self.all_graphs()
-            .filter(|graph| !graph.draft_bindings)
-            .map(|graph| graph.state_rows_per_request.max(1))
-            .max()
-            .unwrap_or(1)
+        self.abi6_rows().max(1)
     }
 
     /// The execution block one selected graph stages.
@@ -1116,14 +2107,49 @@ impl NamedSpecGraph {
             limits.lag_tokens = Some(usize::try_from(lag).unwrap_or(usize::MAX));
         }
     }
+
+    /// Additional host-staged deterministic SA tail draft positions beyond the
+    /// learned DSpark proposal depth on a two-phase split verifier relative to
+    /// its paired Phase-1 `proposal`: `self.graph.width - proposal.graph.width`
+    /// iff both share `(batch, drafts)`, `proposal.graph.width == drafts + 1`,
+    /// and `self.graph.width > proposal.graph.width`.
+    ///
+    /// Returns `0` for all fused graphs, proposals, standard non-SA split
+    /// verifiers (`verify.width == proposal.width`, even when `W > D + 1`),
+    /// and mismatched pairs.
+    #[must_use]
+    #[inline]
+    pub fn sa_extension_depth_for(&self, proposal: &NamedSpecGraph) -> usize {
+        let logical = ember_core::strip_logical_decode_graph_prefix(&self.name);
+        if logical.starts_with("packed-verify")
+            && proposal.graph.batch == self.graph.batch
+            && proposal.graph.drafts == self.graph.drafts
+            && proposal.graph.drafts > 0
+            && proposal.graph.width == proposal.graph.drafts + 1
+            && self.graph.width > proposal.graph.width
+        {
+            self.graph.width - proposal.graph.width
+        } else {
+            0
+        }
+    }
 }
 
 impl SpeculativeCatalog {
-    /// Captured draft depth: the deepest proposal block any graph performs.
+    /// Captured draft depth: the deepest proposal block any graph performs
+    /// (including host-staged SA tail extension positions on SA-extended split
+    /// verifiers so boot policy width caps include the full verified width).
     /// A requested depth above this is a ceiling, never a graph invented at
     /// runtime.
     pub fn max_drafts(&self) -> usize {
-        self.all_graphs().map(|g| g.graph.drafts).max().unwrap_or(0)
+        self.all_graphs()
+            .map(|g| {
+                g.graph
+                    .with_sa_extension_depth(self.verifier_sa_extension_depth(g))
+                    .drafts
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     /// The batch a serving wave should group under `policy` so a draft-bearing
@@ -1318,6 +2344,7 @@ impl SpeculativeCatalog {
             host_staged_engram: self.host_staged_engram,
             prior_packed: ROUND_COST_PRIOR_PACKED,
             decision_id: None,
+            sa_extension_depth: self.sa_extension_depth(),
         };
         if crate::planner_ledger::enabled() && !crate::planner_ledger::select::trace_suppressed() {
             let width_one = lanes.iter().any(ServingLane::width_one);
@@ -1607,6 +2634,17 @@ pub(crate) fn usable_contract(
         .any(|input| input.name.to_ascii_lowercase().contains("draft"));
     // Three shapes are complete on their own:
     //
+    // * fifteen inputs — ABI-4's complete operation binds target + draft page
+    //   views and the six copy rows;
+    // * twelve inputs — upstream ABI 6's packed round on a recipe that wires
+    //   the Helios copy-proposal buffers (recipes #48) binds the eight ABI-6
+    //   forward inputs plus exactly the four copy sources 31..=34. The host
+    //   stages "no proposals" into them, so the captured program sees the same
+    //   round an eight-input graph does;
+    // * eight inputs — upstream ABI-6's continuation (`speculative{B}x1`) and
+    //   packed DSpark round bind one target view and exactly one length row.
+    //   DSpark proposals and their confidence live inside the captured program,
+    //   so there is no draft view and no copy row to stage.
     //
     // The copy grammar pair (35/36) is ABI-4's surface: the DSV4.1 recipe
     // appends only the four proposal rows, so a graph that declares the pair
@@ -1967,6 +3005,74 @@ pub(crate) fn validate_load_plan(
             });
         }
     }
+    let sa_ext_d = catalog.sa_extension_depth();
+    if sa_ext_d > 0 {
+        let mut max_sa_batch = 0u64;
+        let mut sa_prop_drafts = 0u64;
+        let mut sample_graph = String::new();
+        for graph in catalog.split_verifiers() {
+            if catalog.verifier_sa_extension_depth(graph) > 0 {
+                if sample_graph.is_empty() {
+                    sample_graph = graph.name.clone();
+                }
+                max_sa_batch = max_sa_batch.max(graph.graph.batch as u64);
+                sa_prop_drafts = sa_prop_drafts.max(graph.graph.drafts as u64);
+            }
+        }
+        let check_int32_buf =
+            |name: &str, expected_cols: Option<u64>| -> std::result::Result<(), SpecRefusal> {
+                let Some(&buf) = plan_buffers.get(name) else {
+                    return Err(SpecRefusal::CorruptGraph {
+                        graph: sample_graph.clone(),
+                        detail: format!(
+                            "SA-extended split verifier declares sa_extension_depth={sa_ext_d} \
+                             but load plan has no {name} buffer"
+                        ),
+                    });
+                };
+                if buf.dtype != "int32" {
+                    return Err(SpecRefusal::CorruptGraph {
+                        graph: sample_graph.clone(),
+                        detail: format!("{name} is {}, expected int32", buf.dtype),
+                    });
+                }
+                let (rows, cols) = match (expected_cols, buf.shape.as_slice()) {
+                    (Some(exp_cols), &[rows, cols]) if cols == exp_cols => (rows, cols),
+                    (None, &[rows]) => (rows, 1),
+                    _ => {
+                        return Err(SpecRefusal::CorruptGraph {
+                            graph: sample_graph.clone(),
+                            detail: format!(
+                                "{name} has shape {:?}; expected {}",
+                                buf.shape,
+                                match expected_cols {
+                                    Some(c) => format!("[>={max_sa_batch}, {c}]"),
+                                    None => format!("[>={max_sa_batch}]"),
+                                }
+                            ),
+                        });
+                    }
+                };
+                let min_bytes = rows
+                    .checked_mul(cols)
+                    .and_then(|n| n.checked_mul(4))
+                    .unwrap_or(u64::MAX);
+                if rows < max_sa_batch || buf.capacity < min_bytes {
+                    return Err(SpecRefusal::CorruptGraph {
+                        graph: sample_graph.clone(),
+                        detail: format!(
+                            "{name} covers {rows}x{cols} ({} B); SA-extended verifiers require \
+                             at least {max_sa_batch}x{cols} ({min_bytes} B)",
+                            buf.capacity
+                        ),
+                    });
+                }
+                Ok(())
+            };
+        check_int32_buf("sa_extension_drafts", Some(sa_ext_d as u64))?;
+        check_int32_buf("sa_extension_lengths", None)?;
+        check_int32_buf("packed_grammar_drafts", Some(sa_prop_drafts))?;
+    }
     Ok(())
 }
 
@@ -1976,7 +3082,7 @@ pub(crate) fn validate_load_plan(
 ///
 /// A declared width above eight is a ceiling no served graph can use: every
 /// served speculative name is still parsed with `W` in 1..=8, and a wider graph
-/// is present/not used. Recipes the package declares the union of the MTP widths and
+/// is present/not used. Recipes #49 declares the union of the MTP widths and
 /// its copy-round widths here, so the declaration is tolerated rather than
 /// refused; a zero width is not a catalogue entry and stays a refusal.
 pub(crate) fn validate_widths(
@@ -2044,6 +3150,14 @@ pub(crate) fn validate_widths_abi5(
 /// layouts; a row that does not match it is refused by name rather than read
 /// at the wrong stride.
 ///
+/// `T` may exceed eight when the package also declares a graph this build does
+/// not serve: recipes #49's `copy-speculative` rounds are W=16/24, so the
+/// package-level capacity is 24 while every *served* graph still verifies at
+/// most eight tokens. `RecordLayout` reads the declared stride and the ABI-4
+/// 24-word prefix, so a wider row is a legal layout, not a misread. A served
+/// graph wider than the declared capacity is still refused by
+/// [`SpeculativeCatalog::validate_package`]. Kept separate from the `anyhow`
+/// wrapper so boot validation can name the matrix row.
 pub(crate) fn completion_layout(
     plan: &LoadPlan,
     capacity: u64,
@@ -2203,7 +3317,7 @@ pub(crate) fn validate_confidence(
 /// ABI-4 and ABI-5 write 24 words; ABI-6 declares `16 + T` through the plan's
 /// own row width. The capacity is read from the declared row rather than from
 /// `token_capacity()` (which clamps to the served maximum of eight): recipes
-/// the package declares a 40-word row because of its unserved copy-only graphs, and
+/// #49 declares a 40-word row because of its unserved copy-only graphs, and
 /// this gate must accept that package while still leaving the signed
 /// declaration to `validate_package`. The signed declaration was already
 /// checked there; this after-verification gate only has the mapped plan.
@@ -2370,4 +3484,828 @@ mod validate_load_plan_index_tests {
             "unexpected refusal: {err:?}"
         );
     }
+
+    #[test]
+    fn classify_narrow_keeps_narrow_launch_names_isolated_from_wide_catalog() {
+        let mut abi6_inputs: Vec<ContractInput> = REQUIRED_INPUTS
+            .iter()
+            .filter(|r| {
+                !matches!(
+                    r.buffer,
+                    "query_lengths"
+                        | "draft_page_tables"
+                        | "copy_grammar_mask"
+                        | "copy_grammar_mask_count"
+                )
+            })
+            .map(|r| ContractInput {
+                name: r.buffer.to_string(),
+                source: r.source,
+                indexing: r.indexing,
+                value_offset: 0,
+                padding: r.padding,
+                tensor: None,
+            })
+            .collect();
+        abi6_inputs.push(ContractInput {
+            name: "speculative_prefix_limits".into(),
+            source: 40,
+            indexing: 2,
+            value_offset: 0,
+            padding: 0,
+            tensor: None,
+        });
+
+        let mk = |name: &str| GraphContract {
+            name: name.into(),
+            kind: SPECULATIVE_KIND,
+            state_rows_per_request: 8,
+            draft_cursor_lag: None,
+            pending_token: None,
+            inputs: abi6_inputs.clone(),
+        };
+        let model = ModelContract {
+            version: 6,
+            vocabulary: 129_280,
+            vision: VisionCapacity::default(),
+            cache: CacheContract {
+                page_tokens: 128,
+                page_tables: vec![PageTableView {
+                    buffer: "page_tables".into(),
+                    page_offset: 0,
+                }],
+                regions: 1,
+            },
+            frontend: FrontendContract::default(),
+            audio: None,
+            graphs: vec![
+                mk("packed-proposal64x8-drafts7"),
+                mk("packed-verify64x8-drafts7-tokens256"),
+                mk("narrow-packed-proposal1x8-drafts7"),
+                mk("narrow-packed-verify1x8-drafts7-tokens8"),
+                mk("narrow-packed-proposal24x8-drafts7"),
+                mk("narrow-packed-verify24x8-drafts7-tokens96"),
+            ],
+        };
+
+        // Wide classifier sees ONLY wide graphs.
+        let wide = match SpeculativeCatalog::classify(&model) {
+            PackageEligibility::Eligible(c) => c,
+            other => panic!("expected wide eligible catalog, got {other:?}"),
+        };
+        assert_eq!(wide.split_proposals().len(), 1);
+        assert_eq!(
+            wide.split_proposals()[0].name,
+            "packed-proposal64x8-drafts7"
+        );
+        assert_eq!(wide.split_verifiers().len(), 1);
+
+        // Narrow classifier sees ONLY narrow-* graphs and preserves full launch names.
+        let narrow = match SpeculativeCatalog::classify_narrow(&model) {
+            PackageEligibility::Eligible(c) => c,
+            other => panic!("expected narrow eligible catalog, got {other:?}"),
+        };
+        assert_eq!(narrow.split_proposals().len(), 2);
+        assert_eq!(
+            narrow.split_proposals()[0].name,
+            "narrow-packed-proposal1x8-drafts7"
+        );
+        assert_eq!(
+            narrow.split_proposals()[1].name,
+            "narrow-packed-proposal24x8-drafts7"
+        );
+        assert_eq!(narrow.split_verifiers().len(), 2);
+        assert_eq!(
+            narrow.split_verifiers()[0].name,
+            "narrow-packed-verify1x8-drafts7-tokens8"
+        );
+    }
+
+    #[test]
+    fn boot_indexed_lookups_match_linear_scans_across_split_and_fused_families() {
+        let mk_named = |name: &str,
+                        batch: usize,
+                        width: usize,
+                        drafts: usize,
+                        packed: usize,
+                        device_prefix: bool| NamedSpecGraph {
+            name: name.to_string(),
+            graph: SpecGraph {
+                batch,
+                width,
+                drafts,
+                packed,
+            },
+            device_prefix,
+            draft_bindings: false,
+            state_rows_per_request: 1,
+            draft_cursor_lag: Some(0),
+        };
+        let fused = vec![
+            mk_named("narrow-speculative1x1", 1, 1, 0, 1, true),
+            mk_named("narrow-speculative32x1", 32, 1, 0, 32, true),
+        ];
+        let proposals = vec![
+            mk_named("narrow-packed-proposal4x8-drafts7", 4, 8, 7, 4, true),
+            mk_named("narrow-packed-proposal16x8-drafts7", 16, 8, 7, 16, true),
+            mk_named("narrow-packed-proposal32x8-drafts7", 32, 8, 7, 32, true),
+        ];
+        let verifiers = vec![
+            mk_named("narrow-packed-verify4x8-drafts7-tokens8", 4, 8, 7, 8, true),
+            mk_named(
+                "narrow-packed-verify4x8-drafts7-tokens16",
+                4,
+                8,
+                7,
+                16,
+                true,
+            ),
+            mk_named(
+                "narrow-packed-verify4x8-drafts7-tokens32",
+                4,
+                8,
+                7,
+                32,
+                true,
+            ),
+            mk_named(
+                "narrow-packed-verify16x8-drafts7-tokens32",
+                16,
+                8,
+                7,
+                32,
+                true,
+            ),
+            mk_named(
+                "narrow-packed-verify16x8-drafts7-tokens64",
+                16,
+                8,
+                7,
+                64,
+                false,
+            ),
+            mk_named(
+                "narrow-packed-verify16x8-drafts7-tokens128",
+                16,
+                8,
+                7,
+                128,
+                true,
+            ),
+            mk_named(
+                "narrow-packed-verify32x8-drafts7-tokens64",
+                32,
+                8,
+                7,
+                64,
+                true,
+            ),
+            mk_named(
+                "narrow-packed-verify32x8-drafts7-tokens128",
+                32,
+                8,
+                7,
+                128,
+                true,
+            ),
+            mk_named(
+                "narrow-packed-verify32x8-drafts7-tokens256",
+                32,
+                8,
+                7,
+                256,
+                true,
+            ),
+        ];
+        let mut catalog = SpeculativeCatalog {
+            graphs: fused.into(),
+            split: SplitSpecFamily {
+                proposals: proposals.into(),
+                verifiers: verifiers.into(),
+                split_only_planning: std::sync::Arc::from([]),
+                sa_extension_depth: 0,
+            },
+            host_staged_engram: false,
+            sampler: SpecSampler::default(),
+        };
+
+        for g in catalog.all_graphs() {
+            let found = catalog.graph_ref_by_name(&g.name).expect("indexed hit");
+            assert_eq!(&*found, g);
+        }
+        assert!(catalog.graph_ref_by_name("nonexistent-graph").is_none());
+
+        for prop in catalog.split_proposals() {
+            assert_eq!(
+                catalog.split_proposal_ref_by_name(&prop.name).as_deref(),
+                Some(prop)
+            );
+            assert!(std::ptr::eq(
+                catalog
+                    .split_proposal_for(prop.graph.batch, prop.graph.width, prop.graph.drafts)
+                    .expect("proposal by shape"),
+                prop,
+            ));
+            for (min_p, max_p) in [(1, 0), (1, 16), (1, 32), (16, 64), (32, 128), (200, 256)] {
+                let expected = catalog.split_verifiers_for(prop, min_p, max_p);
+                let (slice, all_dp) = catalog
+                    .split_verifiers_slice_for(prop, min_p, max_p)
+                    .expect("shape group");
+                let actual: Vec<&NamedSpecGraph> = slice.iter().collect();
+                assert_eq!(
+                    actual, expected,
+                    "range [{min_p}, {max_p}] for {}",
+                    prop.name
+                );
+                assert_eq!(all_dp, expected.iter().all(|v| v.device_prefix));
+                for v in &expected {
+                    let href = slice.ref_by_packed(v.graph.packed).expect("ref_by_packed");
+                    assert_eq!(&*href, *v);
+                }
+            }
+        }
+
+        // Unsorted synthetic verifiers must still preserve exact filter order.
+        catalog.split.verifiers = vec![
+            mk_named(
+                "narrow-packed-verify4x8-drafts7-tokens32",
+                4,
+                8,
+                7,
+                32,
+                true,
+            ),
+            mk_named("narrow-packed-verify4x8-drafts7-tokens8", 4, 8, 7, 8, true),
+            mk_named(
+                "narrow-packed-verify4x8-drafts7-tokens16",
+                4,
+                8,
+                7,
+                16,
+                true,
+            ),
+        ]
+        .into();
+        let prop = &catalog.split_proposals()[0];
+        let expected = catalog.split_verifiers_for(prop, 10, 32);
+        let (slice, all_dp) = catalog
+            .split_verifiers_slice_for(prop, 10, 32)
+            .expect("unsorted shape group");
+        assert_eq!(slice.iter().collect::<Vec<_>>(), expected);
+        assert!(all_dp);
+    }
+
+    pub(super) fn make_abi6_split_inputs() -> Vec<ContractInput> {
+        let mut inputs: Vec<ContractInput> = REQUIRED_INPUTS
+            .iter()
+            .filter(|r| {
+                !matches!(
+                    r.buffer,
+                    "query_lengths"
+                        | "draft_page_tables"
+                        | "copy_grammar_mask"
+                        | "copy_grammar_mask_count"
+                )
+            })
+            .map(|r| ContractInput {
+                name: r.buffer.to_string(),
+                source: r.source,
+                indexing: r.indexing,
+                value_offset: 0,
+                padding: r.padding,
+                tensor: None,
+            })
+            .collect();
+        inputs.push(ContractInput {
+            name: "speculative_prefix_limits".into(),
+            source: 40,
+            indexing: 2,
+            value_offset: 0,
+            padding: 0,
+            tensor: None,
+        });
+        inputs
+    }
+
+    fn make_abi6_plan_for_widths(
+        slots: u64,
+        state_row_width: u64,
+        completion_capacity: u64,
+        confidence_depth: u64,
+        max_batch: u64,
+    ) -> LoadPlan {
+        let mut buffers = Vec::new();
+        let push_buf = |buffers: &mut Vec<ember_core::plan::BufferBinding>,
+                        name: &str,
+                        shape: &[u64],
+                        dtype: &str| {
+            let width = if dtype == "int64" { 8 } else { 4 };
+            buffers.push(ember_core::plan::BufferBinding {
+                name: name.to_string(),
+                capacity: shape.iter().product::<u64>() * width,
+                dtype: dtype.to_string(),
+                shape: shape.to_vec(),
+                device: None,
+                offset: None,
+                arena_selector: None,
+            });
+        };
+        push_buf(
+            &mut buffers,
+            "request_state_rows",
+            &[slots, state_row_width],
+            "int64",
+        );
+        push_buf(&mut buffers, "row_slot_ids", &[max_batch], "int32");
+        push_buf(&mut buffers, "row_generations", &[max_batch], "int32");
+        push_buf(&mut buffers, "live_rows", &[1], "int32");
+        push_buf(&mut buffers, "sample_enabled", &[max_batch], "int32");
+        push_buf(&mut buffers, "sampling_grammar_mask", &[slots, 16], "int32");
+        push_buf(&mut buffers, "page_tables", &[slots, 16], "int32");
+        push_buf(
+            &mut buffers,
+            "speculative_prefix_limits",
+            &[max_batch],
+            "int32",
+        );
+        push_buf(&mut buffers, "copy_token_ids", &[slots, 8], "int32");
+        push_buf(&mut buffers, "copy_token_count", &[slots], "int32");
+        push_buf(&mut buffers, "copy_expected_consumed", &[slots], "int32");
+        push_buf(&mut buffers, "copy_generation", &[slots], "int32");
+        push_buf(
+            &mut buffers,
+            "completion_records",
+            &[2, slots, 16 + completion_capacity],
+            "int64",
+        );
+        push_buf(
+            &mut buffers,
+            "proposal_confidence",
+            &[2, slots, confidence_depth],
+            "float32",
+        );
+        LoadPlan {
+            reservations: Vec::new(),
+            allocations: Vec::new(),
+            model_bytes: 0,
+            stored_bytes: 0,
+            modules: 0,
+            kernels: 0,
+            graphs: 0,
+            concurrency: slots,
+            state_pool_bytes: 0,
+            scheduler_buffers: 0,
+            buffers,
+            violations: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    fn make_abi6_facts(declared_widths: Vec<u64>, completion_capacity: u64) -> SpecPackageFacts {
+        SpecPackageFacts {
+            manifest_version: 2,
+            execution_abi: Some(6),
+            contract_version: Some(3),
+            package_identity: "dsv41-export2-test".into(),
+            serving_identity: "a".repeat(64),
+            serving_model_id: "deepseek-v4.1".into(),
+            tokenizer_id_space: 129_280,
+            eos_ids: vec![1],
+            declared_widths,
+            fixed_width: None,
+            token_capacity: 0,
+            completion_capacity,
+            proposal_source: "mtp".into(),
+            history_drafts: false,
+            state_rows: 4096,
+            pages: 8192,
+            page_tokens: 128,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn export2_d5_w6_pure_split_contract_validates_indexes_and_refuses_mismatches() {
+        let inputs = make_abi6_split_inputs();
+        let mk = |name: &str, state_rows_per_request: u64| GraphContract {
+            name: name.into(),
+            kind: SPECULATIVE_KIND,
+            state_rows_per_request,
+            draft_cursor_lag: Some(0),
+            pending_token: None,
+            inputs: inputs.clone(),
+        };
+        let model = ModelContract {
+            version: 6,
+            vocabulary: 129_280,
+            vision: VisionCapacity::default(),
+            cache: CacheContract {
+                page_tokens: 128,
+                page_tables: vec![PageTableView {
+                    buffer: "page_tables".into(),
+                    page_offset: 0,
+                }],
+                regions: 1,
+            },
+            frontend: FrontendContract::default(),
+            audio: None,
+            graphs: vec![
+                mk("speculative1x1", 1),
+                mk("speculative64x1", 1),
+                mk("packed-proposal64x6-drafts5", 6),
+                mk("packed-verify64x6-drafts5-tokens128", 6),
+                mk("packed-verify64x6-drafts5-tokens192", 6),
+                mk("packed-verify64x6-drafts5-tokens256", 6),
+                mk("packed-verify64x6-drafts5-tokens384", 6),
+                mk("packed-proposal256x6-drafts5", 6),
+                mk("packed-verify256x6-drafts5-tokens384", 6),
+                mk("packed-verify256x6-drafts5-tokens512", 6),
+                mk("packed-verify256x6-drafts5-tokens768", 6),
+                mk("packed-verify256x6-drafts5-tokens1024", 6),
+                mk("narrow-speculative1x1", 1),
+                mk("narrow-packed-proposal24x6-drafts5", 6),
+                mk("narrow-packed-verify24x6-drafts5-tokens48", 6),
+                mk("narrow-packed-verify24x6-drafts5-tokens96", 6),
+                mk("narrow-packed-verify24x6-drafts5-tokens144", 6),
+            ],
+        };
+        let plan = make_abi6_plan_for_widths(256, 6, 6, 5, 256);
+        let facts = make_abi6_facts(vec![1, 6], 6);
+
+        let wide = match SpeculativeCatalog::validate_package(&model, &plan, &facts) {
+            Ok(PackageEligibility::Eligible(c)) => c,
+            other => panic!("expected wide D=5/W=6 eligible catalog, got {other:?}"),
+        };
+        assert!(wide.has_split());
+        assert!(!wide.has_fused_draft());
+        assert_eq!(wide.max_width(), 6);
+        assert_eq!(wide.execution_rows(), 6);
+        assert_eq!(wide.split_proposals().len(), 2);
+        assert_eq!(wide.split_verifiers().len(), 8);
+        assert_eq!(wide.planning_graphs().len(), 2 + 8);
+        let prop256 = wide
+            .split_proposal_for(256, 6, 5)
+            .expect("indexed B=256 W=6 D=5 proposal");
+        assert_eq!(prop256.name, "packed-proposal256x6-drafts5");
+        let (slice, all_dp) = wide
+            .split_verifiers_slice_for(prop256, 384, 768)
+            .expect("indexed W=6 D=5 verifier slice");
+        assert!(all_dp);
+        let packeds: Vec<usize> = slice.iter().map(|g| g.graph.packed).collect();
+        assert_eq!(packeds, vec![384, 512, 768]);
+
+        let narrow = match SpeculativeCatalog::validate_package_narrow(&model, &plan, &facts) {
+            Ok(PackageEligibility::Eligible(c)) => c,
+            other => panic!("expected narrow D=5/W=6 eligible catalog, got {other:?}"),
+        };
+        assert!(narrow.has_split());
+        assert_eq!(narrow.max_width(), 6);
+        assert_eq!(narrow.execution_rows(), 6);
+        assert_eq!(narrow.split_proposals().len(), 1);
+        assert_eq!(
+            narrow.split_proposals()[0].name,
+            "narrow-packed-proposal24x6-drafts5"
+        );
+        assert_eq!(narrow.split_verifiers().len(), 3);
+
+        // Fail-closed: completion_token_capacity = 5 cannot carry W=6 tokens.
+        let narrow_completion_facts = make_abi6_facts(vec![1, 6], 5);
+        let narrow_completion_plan = make_abi6_plan_for_widths(256, 6, 5, 4, 256);
+        assert!(matches!(
+            SpeculativeCatalog::validate_package(
+                &model,
+                &narrow_completion_plan,
+                &narrow_completion_facts
+            ),
+            Err(SpecRefusal::WrongWidth { width: 6, .. })
+        ));
+
+        // Fail-closed: proposal_confidence depth 4 < device_drafts 5.
+        let shallow_conf_plan = make_abi6_plan_for_widths(256, 6, 6, 4, 256);
+        assert!(matches!(
+            SpeculativeCatalog::validate_package(&model, &shallow_conf_plan, &facts),
+            Err(SpecRefusal::MalformedConfidenceFrame { .. })
+        ));
+
+        // Fail-closed: request_state_rows width 5 < execution_rows 6.
+        let narrow_state_plan = make_abi6_plan_for_widths(256, 5, 6, 5, 256);
+        assert!(matches!(
+            SpeculativeCatalog::validate_package(&model, &narrow_state_plan, &facts),
+            Err(SpecRefusal::CorruptGraph { .. })
+        ));
+
+        // Fail-closed: signed widths omitting 6 must refuse W=6 graphs.
+        let wrong_widths_facts = make_abi6_facts(vec![1, 8], 8);
+        let w8_plan = make_abi6_plan_for_widths(256, 8, 8, 7, 256);
+        assert!(matches!(
+            SpeculativeCatalog::validate_package(&model, &w8_plan, &wrong_widths_facts),
+            Err(SpecRefusal::WrongWidth { width: 6, .. })
+        ));
+
+        // Fail-closed: unpaired W=6/D=5 verifier without matching proposal refuses.
+        let mut unpaired_model = model;
+        unpaired_model
+            .graphs
+            .retain(|g| g.name != "packed-proposal64x6-drafts5");
+        assert!(matches!(
+            SpeculativeCatalog::validate_package(&unpaired_model, &plan, &facts),
+            Err(SpecRefusal::CorruptGraph { .. })
+        ));
+    }
+
+    #[test]
+    fn mixed_multi_width_w4_w6_w8_split_catalog_validates_isolates_shapes_and_wave_batch() {
+        let inputs = make_abi6_split_inputs();
+        let mk = |name: &str, state_rows_per_request: u64| GraphContract {
+            name: name.into(),
+            kind: SPECULATIVE_KIND,
+            state_rows_per_request,
+            draft_cursor_lag: Some(0),
+            pending_token: None,
+            inputs: inputs.clone(),
+        };
+        let model = ModelContract {
+            version: 6,
+            vocabulary: 129_280,
+            vision: VisionCapacity::default(),
+            cache: CacheContract {
+                page_tokens: 128,
+                page_tables: vec![PageTableView {
+                    buffer: "page_tables".into(),
+                    page_offset: 0,
+                }],
+                regions: 1,
+            },
+            frontend: FrontendContract::default(),
+            audio: None,
+            graphs: vec![
+                mk("speculative1x1", 1),
+                mk("packed-proposal128x6-drafts5", 6),
+                mk("packed-verify128x6-drafts5-tokens256", 6),
+                mk("packed-verify128x6-drafts5-tokens512", 6),
+                mk("packed-verify128x6-drafts5-tokens768", 6),
+                mk("packed-proposal512x4-drafts3", 4),
+                mk("packed-verify512x4-drafts3-tokens768", 4),
+                mk("packed-verify512x4-drafts3-tokens1024", 4),
+                mk("packed-verify512x4-drafts3-tokens1536", 4),
+                mk("packed-verify512x4-drafts3-tokens2048", 4),
+                mk("narrow-speculative1x1", 1),
+                mk("narrow-packed-proposal24x8-drafts7", 8),
+                mk("narrow-packed-verify24x8-drafts7-tokens48", 8),
+                mk("narrow-packed-verify24x8-drafts7-tokens96", 8),
+                mk("narrow-packed-verify24x8-drafts7-tokens192", 8),
+            ],
+        };
+        let plan = make_abi6_plan_for_widths(512, 8, 8, 7, 512);
+        let facts = make_abi6_facts(vec![1, 4, 6, 8], 8);
+
+        let wide = match SpeculativeCatalog::validate_package(&model, &plan, &facts) {
+            Ok(PackageEligibility::Eligible(c)) => c,
+            other => panic!("expected mixed wide W=6/W=4 eligible catalog, got {other:?}"),
+        };
+        let narrow = match SpeculativeCatalog::validate_package_narrow(&model, &plan, &facts) {
+            Ok(PackageEligibility::Eligible(c)) => c,
+            other => panic!("expected narrow W=8 eligible catalog, got {other:?}"),
+        };
+
+        assert_eq!(wide.execution_rows(), 6);
+        assert_eq!(narrow.execution_rows(), 8);
+        assert_eq!(wide.max_width(), 6);
+        assert_eq!(narrow.max_width(), 8);
+
+        // Shape index strictly separates (128, 6, 5) from (512, 4, 3).
+        let p_w6 = wide
+            .split_proposal_for(128, 6, 5)
+            .expect("W=6/D=5 proposal");
+        let p_w4 = wide
+            .split_proposal_for(512, 4, 3)
+            .expect("W=4/D=3 proposal");
+        assert!(wide.split_proposal_for(128, 4, 3).is_none());
+        assert!(wide.split_proposal_for(512, 6, 5).is_none());
+
+        for prop in [p_w6, p_w4] {
+            for (lo, hi) in [(1, 0), (256, 768), (768, 1536), (1024, 2048)] {
+                let expected = wide.split_verifiers_for(prop, lo, hi);
+                let (slice, all_dp) = wide
+                    .split_verifiers_slice_for(prop, lo, hi)
+                    .expect("shape group");
+                assert_eq!(slice.iter().collect::<Vec<_>>(), expected);
+                assert!(all_dp);
+            }
+        }
+
+        // wave_batch respects both draft_tokens ceiling and max_verification_tokens budget.
+        let d3_policy = VerificationPolicy {
+            draft_tokens: 3,
+            adaptive: true,
+            max_verification_tokens: 0,
+            alpha: 1.0,
+        };
+        assert_eq!(wide.wave_batch(&d3_policy), 512);
+        let d5_tight_budget = VerificationPolicy {
+            draft_tokens: 5,
+            adaptive: true,
+            max_verification_tokens: 512,
+            alpha: 1.0,
+        };
+        assert_eq!(wide.wave_batch(&d5_tight_budget), 128);
+        let d5_wide_budget = VerificationPolicy {
+            draft_tokens: 5,
+            adaptive: true,
+            max_verification_tokens: 768,
+            alpha: 1.0,
+        };
+        assert_eq!(wide.wave_batch(&d5_wide_budget), 512);
+    }
+
+    #[test]
+    fn sa_extended_split_catalog_wide_and_narrow_validate_and_fail_closed() {
+        let inputs = make_abi6_split_inputs();
+        let mk = |name: &str, state_rows: u64| GraphContract {
+            pending_token: None,
+            name: name.into(),
+            kind: SPECULATIVE_KIND,
+            state_rows_per_request: state_rows,
+            draft_cursor_lag: Some(0),
+            inputs: inputs.clone(),
+        };
+        let model = ModelContract {
+            version: 6,
+            vocabulary: 129_280,
+            vision: VisionCapacity::default(),
+            cache: CacheContract {
+                page_tokens: 128,
+                page_tables: vec![PageTableView {
+                    buffer: "page_tables".into(),
+                    page_offset: 0,
+                }],
+                regions: 1,
+            },
+            frontend: FrontendContract::default(),
+            audio: None,
+            graphs: vec![
+                mk("speculative1x1", 1),
+                mk("packed-proposal1x6-drafts5", 6),
+                mk("packed-verify1x16-drafts5-tokens2", 16),
+                mk("packed-verify1x16-drafts5-tokens6", 16),
+                mk("packed-verify1x16-drafts5-tokens16", 16),
+                mk("packed-proposal256x6-drafts5", 6),
+                mk("packed-verify256x16-drafts5-tokens512", 16),
+                mk("packed-verify256x16-drafts5-tokens1024", 16),
+                mk("narrow-speculative1x1", 1),
+                mk("narrow-packed-proposal32x6-drafts5", 6),
+                mk("narrow-packed-verify32x16-drafts5-tokens192", 16),
+                mk("narrow-packed-verify32x16-drafts5-tokens512", 16),
+            ],
+        };
+        let mut plan = make_abi6_plan_for_widths(256, 16, 16, 5, 256);
+        let push_i32 = |plan: &mut LoadPlan, name: &str, shape: &[u64]| {
+            let cap = shape.iter().product::<u64>() * 4;
+            plan.buffers.push(ember_core::plan::BufferBinding {
+                name: name.to_string(),
+                capacity: cap,
+                dtype: "int32".to_string(),
+                shape: shape.to_vec(),
+                device: None,
+                offset: None,
+                arena_selector: None,
+            });
+        };
+        push_i32(&mut plan, "sa_extension_drafts", &[256, 10]);
+        push_i32(&mut plan, "sa_extension_lengths", &[256]);
+        push_i32(&mut plan, "packed_grammar_drafts", &[256, 5]);
+        let facts = make_abi6_facts(vec![1, 6, 16], 16);
+
+        let wide = match SpeculativeCatalog::validate_package(&model, &plan, &facts) {
+            Ok(PackageEligibility::Eligible(c)) => c,
+            other => panic!("expected SA-extended wide catalog eligible, got {other:?}"),
+        };
+        let narrow = match SpeculativeCatalog::validate_package_narrow(&model, &plan, &facts) {
+            Ok(PackageEligibility::Eligible(c)) => c,
+            other => panic!("expected SA-extended narrow catalog eligible, got {other:?}"),
+        };
+
+        assert_eq!(wide.sa_extension_depth(), 10);
+        assert_eq!(wide.max_width(), 16);
+        assert_eq!(wide.max_drafts(), 15);
+        assert_eq!(VerificationPolicy::for_catalog(&wide).draft_tokens, 15);
+        assert_eq!(narrow.sa_extension_depth(), 10);
+        assert_eq!(narrow.max_width(), 16);
+        assert_eq!(narrow.max_drafts(), 15);
+
+        // `split_proposal_for` resolves the W=6 proposal from a W=16 verifier shape.
+        let p256 = wide
+            .split_proposal_for(256, 16, 5)
+            .expect("SA verifier must resolve W=6 proposal");
+        assert_eq!(p256.name, "packed-proposal256x6-drafts5");
+        let v256 = wide.split_verifiers_for(p256, 1, 0);
+        assert_eq!(v256.len(), 2);
+        let (v256_slice, all_dp) = wide
+            .split_verifiers_slice_for(p256, 1, 0)
+            .expect("SA verifiers slice");
+        assert!(all_dp);
+        assert_eq!(v256_slice.iter().collect::<Vec<_>>(), v256);
+
+        // Narrow catalog resolves identical pairing.
+        let np32 = narrow
+            .split_proposal_for(32, 16, 5)
+            .expect("narrow SA verifier must resolve W=6 proposal");
+        assert_eq!(np32.name, "narrow-packed-proposal32x6-drafts5");
+        assert_eq!(narrow.split_verifiers_for(np32, 1, 0).len(), 2);
+
+        // Fail-closed: missing each required SA buffer refuses boot.
+        for missing in [
+            "sa_extension_drafts",
+            "sa_extension_lengths",
+            "packed_grammar_drafts",
+        ] {
+            let mut bad_plan = plan.clone();
+            bad_plan.buffers.retain(|b| b.name != missing);
+            let err = SpeculativeCatalog::validate_package(&model, &bad_plan, &facts)
+                .expect_err("missing SA buffer must refuse");
+            assert!(
+                matches!(err, SpecRefusal::CorruptGraph { ref detail, .. } if detail.contains(missing)),
+                "unexpected refusal for missing {missing}: {err:?}"
+            );
+        }
+
+        // Fail-closed: wrong ext_depth in sa_extension_drafts refuses boot.
+        let mut wrong_ext = plan.clone();
+        let sa_buf = wrong_ext
+            .buffers
+            .iter_mut()
+            .find(|b| b.name == "sa_extension_drafts")
+            .unwrap();
+        sa_buf.shape = vec![256, 8];
+        sa_buf.capacity = 256 * 8 * 4;
+        assert!(matches!(
+            SpeculativeCatalog::validate_package(&model, &wrong_ext, &facts),
+            Err(SpecRefusal::CorruptGraph { .. })
+        ));
+
+        // Fail-closed: conflicting SA widths on the same proposal refuse boot.
+        let mut mixed_model = model.clone();
+        mixed_model
+            .graphs
+            .push(mk("packed-verify1x6-drafts5-tokens4", 6));
+        assert!(matches!(
+            SpeculativeCatalog::classify(&mixed_model),
+            PackageEligibility::Unusable(SpecRefusal::CorruptGraph { .. })
+        ));
+    }
+
+    #[test]
+    fn legacy_standard_split_pair_with_width_above_drafts_plus_one_is_not_treated_as_sa() {
+        let inputs = make_abi6_split_inputs();
+        let mk = |name: &str, state_rows: u64| GraphContract {
+            pending_token: None,
+            name: name.into(),
+            kind: SPECULATIVE_KIND,
+            state_rows_per_request: state_rows,
+            draft_cursor_lag: Some(0),
+            inputs: inputs.clone(),
+        };
+        let model = ModelContract {
+            version: 6,
+            vocabulary: 129_280,
+            vision: VisionCapacity::default(),
+            cache: CacheContract {
+                page_tokens: 128,
+                page_tables: vec![PageTableView {
+                    buffer: "page_tables".into(),
+                    page_offset: 0,
+                }],
+                regions: 1,
+            },
+            frontend: FrontendContract::default(),
+            audio: None,
+            graphs: vec![
+                mk("speculative4x1", 1),
+                mk("packed-proposal4x7-drafts5", 7),
+                mk("packed-verify4x7-drafts5-tokens8", 7),
+            ],
+        };
+        // Non-SA load plan: zero `sa_extension_*` or `packed_grammar_drafts` buffers.
+        let plan = make_abi6_plan_for_widths(4, 7, 8, 5, 4);
+        let facts = make_abi6_facts(vec![1, 7], 8);
+        let catalog = match SpeculativeCatalog::validate_package(&model, &plan, &facts) {
+            Ok(PackageEligibility::Eligible(c)) => c,
+            other => {
+                panic!("non-SA 4x7-drafts5 pair must validate without SA buffers, got {other:?}")
+            }
+        };
+        assert_eq!(catalog.sa_extension_depth(), 0);
+        assert_eq!(catalog.max_drafts(), 5);
+        assert_eq!(VerificationPolicy::for_catalog(&catalog).draft_tokens, 5);
+        let prop = catalog
+            .split_proposal_for(4, 7, 5)
+            .expect("4x7-drafts5 proposal");
+        let verify = catalog.split_verifiers_for(prop, 1, 0)[0];
+        assert_eq!(verify.sa_extension_depth_for(prop), 0);
+        assert_eq!(catalog.verifier_sa_extension_depth(verify), 0);
+    }
 }
+
+#[cfg(test)]
+#[path = "spec_loader_tests.rs"]
+mod spec_loader_tests;

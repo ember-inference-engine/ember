@@ -1,0 +1,41 @@
+{
+  "provenance": "Client-control rows over the #412 golden request set. `expected.json` stays the NVIDIA runtime's 18b16e17 output, byte for byte; this file declares where Ember deliberately diverges from that baseline to follow the model vendor's Chat Completions contract or later official hyperflare-inference protocol normalization (708be5b64e). Each row names the golden case whose recorded expectation Ember must reproduce, so the expectation is not duplicated.",
+  "controls": {
+    "thinking_type_disabled": {
+      "request": "POST /v1/chat/completions, messages=[user: Hello], thinking={\"type\":\"disabled\"}",
+      "equals": "thinking_disabled_enable_thinking_false",
+      "reason": "DeepSeek's hosted Chat Completions API documents the top-level `thinking` object as the thinking switch: nullable, `type` is `enabled` or `disabled`, and `type` takes precedence over `reasoning_effort` for selecting the mode. The model's reference encoder takes the same switch as `thinking_mode` (`chat` vs `thinking`). Hyperflare's Chat decoder reads the field only for Messages, so expected.json records the thinking-on prompt for this case; that is the baseline's gap, not the model contract. The fleet clients send `thinking:{type:disabled}` for reasoning off when the model is DeepSeek-identified. The `equals` row is the same conversation with the already-recognised `enable_thinking: false`; the object alone must render the identical prompt (the extra control repeats the same value, so it does not conflict).",
+      "sources": [
+        "https://api-docs.deepseek.com/api/create-chat-completion (thinking: object, nullable; type: enabled|disabled; takes precedence over reasoning_effort)",
+        "https://api-docs.deepseek.com/guides/thinking_mode (thinking mode is enabled by default; the OpenAI-format toggle is {\"thinking\":{\"type\":\"enabled/disabled\"}})",
+        "vendor/deepseek-encoder/encoding.py:810-851 (encode_messages takes thinking_mode, required; chat vs thinking) and :734-740 (the generation header opens <think> only in thinking mode, else closes it)",
+        "helios/src/server/protocol/decode.rs:501-510 (pinned 18b16e17: top-level thinking is read only for Protocol::Messages)",
+        "omp 18.14.2 (pi-ai deepseek model): openai-shared.ts:1127-1146 and 1206-1275; pi 1.4.0: pi-ai/dist/api/openai-completions.js:672-682; dsh 0.2.2-rc.2: adapter.ts:149-163 with compat.thinkingFormat=deepseek"
+      ]
+    },
+    "effort_none": {
+      "request": "POST /v1/chat/completions, messages=[system: Policy, user: Hello], reasoning_effort=\"none\"",
+      "equals": "chat_template_kwargs_enable_thinking",
+      "reason": "Hyperflare 708be5b64e added protocol-layer Chat reasoning_effort normalization after the 18b16e17 golden snapshot: top-level `reasoning_effort: \"none\"` sets `enable_thinking = false` (unless explicitly overridden) and withholds `reasoning_effort` from the DSML encoder. Real coding clients (including aider no-thinking runs) send `reasoning_effort: \"none\"`.",
+      "sources": [
+        "hyperflare-inference commit 708be5b64e (helios/src/server/protocol/decode.rs:807-825,872-891,3065-3067)"
+      ]
+    },
+    "effort_minimal": {
+      "request": "POST /v1/chat/completions, messages=[system: Policy, user: Hello], reasoning_effort=\"minimal\"",
+      "equals": "effort_low",
+      "reason": "Hyperflare 708be5b64e normalizes top-level Chat `reasoning_effort: \"minimal\"` via `Effort::Minimal` (`&[\"minimal\", \"low\"]`) to `\"low\"` (`Reasoning Effort: 50`) on DeepSeek V4.1.",
+      "sources": [
+        "hyperflare-inference commit 708be5b64e (helios/src/server/protocol/decode.rs:815,872-891,3068-3070; helios/src/server/request.rs:679-694)"
+      ]
+    },
+    "effort_medium": {
+      "request": "POST /v1/chat/completions, messages=[system: Policy, user: Hello], reasoning_effort=\"medium\"",
+      "equals": "effort_high",
+      "reason": "Hyperflare 708be5b64e normalizes top-level Chat `reasoning_effort: \"medium\"` via `Effort::Medium` (`&[\"medium\", \"high\"]`) to `\"high\"` (`Reasoning Effort: 75`) on DeepSeek V4.1.",
+      "sources": [
+        "hyperflare-inference commit 708be5b64e (helios/src/server/protocol/decode.rs:817-820,872-891,3072-3075; helios/src/server/request.rs:679-694)"
+      ]
+    }
+  }
+}

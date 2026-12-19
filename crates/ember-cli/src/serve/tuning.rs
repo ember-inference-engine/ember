@@ -1,5 +1,14 @@
 //! Startup tuning: launch every referenced tuning graph before serving.
 //!
+//! A package whose serving graphs read `tuned_bindings` ships the startup
+//! producers that write those persistent buffers (Wave-6's gb202 TP4 package
+//! carries 163 `collective-tuning-N` graphs). Flare runs each referenced
+//! producer once, in manifest order, on every rank before the first serving
+//! launch (`helios/src/execution/transport.rs` `run_tuning_graph`): write -1
+//! into the producer's `int32[1]` status buffer, launch it on the model
+//! stream, wait up to 120 s for it to complete, read the status back and
+//! require 0. This is the same sequence.
+//!
 //! The 120 s deadline covers the launch-to-completion wait only; graph
 //! instantiation and the world launch gate keep their own bounds. Inside a
 //! same-process `--gpus` world the wait also polls the world's abort reason,
@@ -32,6 +41,7 @@ impl Serving {
             return Ok(());
         }
         let started = std::time::Instant::now();
+        let free_before = self.s.cuda.mem_info().ok().map(|(free, _total)| free);
         let event = self.s.cuda.event_create_disable_timing()?;
         let result = producers
             .iter()
@@ -39,6 +49,15 @@ impl Serving {
         let destroyed = self.s.cuda.event_destroy(event);
         result?;
         destroyed?;
+        let degree = self.rank_world_ref().map_or(1, |w| w.degree());
+        crate::vram_ledger::trim_and_log_graph_stage(
+            &self.s.cuda,
+            self.rank,
+            degree,
+            "startup-tuning",
+            &format!("{} graph(s) run & destroyed", producers.len()),
+            free_before,
+        );
         serve_out!(
             "[    OK    ] Startup tuning.  {} graph(s) reached status 0, {:.1}s",
             producers.len(),
@@ -62,6 +81,8 @@ impl Serving {
             .ok_or_else(|| {
                 anyhow::anyhow!("tuning graph {name}: status allocation {device} is not mapped")
             })?;
+        // A producer runs once; its executable is released after the status
+        // read, so the 163 Wave-6 producers do not stay resident.
         let exec = build_graphs(&mut self.s, &[name], self.namespace)?
             .remove(name)
             .ok_or_else(|| anyhow::anyhow!("tuning graph {name} was not instantiated"))?;

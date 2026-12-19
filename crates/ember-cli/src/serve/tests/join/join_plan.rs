@@ -2,7 +2,7 @@
 //! prefetch lease and the lookahead ladders the rank stages.
 use super::*;
 
-/// Blocker 1: `retire_planned_lanes` used to run only when
+/// Blocker 1 of review 400: `retire_planned_lanes` used to run only when
 /// `dense_inflight` was `None`, but a prefetch is in flight on every
 /// steady-state step. A lane one rank lost therefore stayed live on its
 /// peers, the plan's cover was rejected, the decode fell back to the
@@ -79,7 +79,7 @@ fn a_planned_retirement_applies_with_a_prefetch_in_flight() {
     assert!(error.downcast_ref::<LaneRetired>().is_some(), "{error:#}");
 }
 
-/// The rebase: the cover's choice of launch shape is a launch
+/// The #391 rebase: the cover's choice of launch shape is a launch
 /// decision. `planned_cover` reports it on every rank and the decode path
 /// stages the plan's list, so a follower whose own table would decompose
 /// the cohort still runs the leader's padded launch. There is no fallback
@@ -106,7 +106,7 @@ fn the_decode_path_stages_the_plans_cover_not_its_own_table() {
         serving.planned_cover(&lives, &[]),
         (0..5i64)
             .map(|slot| CoverGroup {
-                slots: vec![slot],
+                slots: vec![slot].into(),
                 width: 1,
             })
             .collect::<Vec<_>>()
@@ -117,7 +117,8 @@ fn the_decode_path_stages_the_plans_cover_not_its_own_table() {
         cover: vec![CoverGroup {
             slots: (0..5i64).collect(),
             width: 16,
-        }],
+        }]
+        .into(),
         ..StepPlan::default()
     };
     serving.current_plan = Some(Arc::new(plan));
@@ -168,7 +169,7 @@ fn the_decode_path_stages_the_plans_cover_not_its_own_table() {
     );
 }
 
-/// Blocker 3: the admission plan decides the restore the
+/// Blocker 3 of review 400: the admission plan decides the restore the
 /// ranks execute. A lane whose local prefix checks refused reports the miss
 /// it reserved, and a lane the world refuses after a local hit is demoted
 /// before any prefill launch. The demotion returns the source pin and the
@@ -211,12 +212,12 @@ fn a_world_demotes_a_reserved_hit_before_the_prefill() {
 
     let (conn, _client) = pair();
     let mut input = chat_input_of(ember_core::stage::Sampling::default(), 4);
-    input.ids = ids.clone();
+    input.ids = ids.clone().into();
     let candidates = vec![WaveCandidate {
         stamp: RequestStamp::now(),
         session: None,
         conn,
-        req: serde_json::json!({}),
+        req: serde_json::json!({}).into(),
         reply: LaneReply::Chat,
         input,
         ownership: PrefixOwnership::Batch {
@@ -764,7 +765,7 @@ fn a_prefetch_reserves_the_budget_for_both_steps() {
     sidecar.lane.consumed = 4; // one prompt token + three committed
     sidecar.lane.generated = 4;
     lane.mtp = Some(sidecar);
-    lane.ids = vec![1];
+    lane.ids = vec![1].into();
     assert!(
         !dense_lane_survives_next(&lane),
         "the committed position reaches the budget, not the round count"
@@ -918,7 +919,7 @@ fn a_completed_lane_the_plan_names_as_waiting_stays_joining() {
 }
 
 /// A planned window the rank did not stage is a typed step failure: the
-/// plan's `[start, end` is the shape every rank must launch, so a local
+/// plan's `[start, end)` is the shape every rank must launch, so a local
 /// rung that moved since the report cannot be launched under its name.
 #[test]
 fn a_planned_window_the_rank_did_not_stage_fails_the_step() {
@@ -979,7 +980,7 @@ fn a_plan_ordered_prefill_removes_finished_lanes_without_panicking() {
 /// `whole_ladder` before the launch. That selects the deferred lookahead: the
 /// decode step in this boundary cannot take over the single-tenant device
 /// plane, because the next rung's rows stay in a host buffer until its own
-/// launch.
+/// launch (`docs/492` §7).
 #[test]
 fn a_chunk_stepped_join_clears_the_lookahead_before_its_rung() {
     let mut serving = replay_serving(false, &[], false);

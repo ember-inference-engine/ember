@@ -47,6 +47,11 @@ pub(crate) fn note_lane_failure(
     note_failure(conn, metrics, err, *context_dead);
 }
 
+/// A streamed lane that fails after its 200/SSE header must name the failure in
+/// a terminal data frame. Closing the socket after a partial role or tool frame
+/// is indistinguishable from a truncated success. The OpenAI routes (chat and
+/// legacy completions) share this `data: {error}` shape from docs/73: one typed
+/// error frame, no `[DONE]`.
 pub(crate) fn stream_failure_frame(
     protocol: WireProtocol,
     err: &anyhow::Error,

@@ -1,6 +1,6 @@
 //! The stop path's deadlines, enforced by a thread that only sleeps and exits.
 //!
-//! A stop has three bounds:
+//! A stop has three bounds (david/ember#998, `docs/1045-stop-deadline.md`):
 //!
 //! - [`Kind::Stop`]: [`super::BOUND`] from the first stop request (SIGINT, a
 //!   drain's end, a second SIGTERM's predecessor), forced exit 130;
@@ -9,7 +9,12 @@
 //! - [`Kind::Flush`]: the profiler-safe flush bound from the start of the
 //!   normal `exit(0)`, forced exit 0. While it is armed it replaces the other
 //!   two: the drain already finished inside its bound, and the flush owns the
-//!   rest of the process's life.
+//!   rest of the process's life;
+//! - [`Kind::Abort`]: [`super::ABORT_BOUND`] from the first non-shutdown
+//!   runtime world abort (`FAILED_HEALTH_HOLD` + [`super::BOUND`]), forced
+//!   exit 1. Whenever multiple non-flush deadlines are armed, the earliest
+//!   expiration wins (ties favor `Stop`/`Drain` over `Abort`), so a late
+//!   SIGINT/SIGTERM cannot extend a hung abort teardown past `ABORT_BOUND`.
 //!
 //! Every bound is armed with lock-free stores before the first operation of
 //! its path that can block, and is enforced by one `stop-deadline` thread. On
@@ -34,6 +39,7 @@ pub(crate) enum Kind {
     Stop,
     Drain,
     Flush,
+    Abort,
 }
 
 impl Kind {
@@ -42,15 +48,18 @@ impl Kind {
             Kind::Stop => &STOP,
             Kind::Drain => &DRAIN,
             Kind::Flush => &FLUSH,
+            Kind::Abort => &ABORT,
         }
     }
 
     /// The forced exit's status. A flush that overruns ends a stop that
-    /// already drained, so it keeps the clean stop's 0.
+    /// already drained, so it keeps the clean stop's 0; a world abort keeps
+    /// its runtime failure status 1.
     fn exit_code(self) -> i32 {
         match self {
             Kind::Stop | Kind::Drain => super::EXIT_CODE,
             Kind::Flush => 0,
+            Kind::Abort => 1,
         }
     }
 }
@@ -89,6 +98,7 @@ impl Slot {
 static STOP: Slot = Slot::new();
 static DRAIN: Slot = Slot::new();
 static FLUSH: Slot = Slot::new();
+static ABORT: Slot = Slot::new();
 
 /// The deadline thread, set by the thread itself before its first check.
 static THREAD: OnceLock<Thread> = OnceLock::new();
@@ -148,6 +158,16 @@ pub(crate) fn arm(kind: Kind, bound: Duration) -> bool {
     true
 }
 
+/// Disarm an armed `Kind::Abort` deadline (used if a `ConfigRefusal` wins a
+/// boot race so exit status 2 can never be preempted by `_exit(1)`). Lock-free.
+pub(crate) fn disarm_abort() {
+    ABORT.at.store(0, Ordering::Release);
+    fence(Ordering::SeqCst);
+    if let Some(thread) = THREAD.get() {
+        thread.unpark();
+    }
+}
+
 /// The time since `kind` was armed, or `None` when it is not.
 pub(crate) fn since(kind: Kind) -> Option<Duration> {
     let slot = kind.slot();
@@ -194,15 +214,27 @@ fn run() {
         let now = now_ns();
         let (kind, at) = match FLUSH.at() {
             Some(at) => (Kind::Flush, at),
-            None => match (STOP.at(), DRAIN.at()) {
-                (Some(stop), Some(drain)) if drain < stop => (Kind::Drain, drain),
-                (Some(stop), _) => (Kind::Stop, stop),
-                (None, Some(drain)) => (Kind::Drain, drain),
-                (None, None) => {
-                    std::thread::park();
-                    continue;
+            None => {
+                let mut next: Option<(Kind, u64)> = None;
+                for (kind, slot) in [
+                    (Kind::Stop, &STOP),
+                    (Kind::Drain, &DRAIN),
+                    (Kind::Abort, &ABORT),
+                ] {
+                    if let Some(at) = slot.at() {
+                        if next.is_none_or(|(_, best)| at < best) {
+                            next = Some((kind, at));
+                        }
+                    }
                 }
-            },
+                match next {
+                    Some(pair) => pair,
+                    None => {
+                        std::thread::park();
+                        continue;
+                    }
+                }
+            }
         };
         if now >= at {
             #[cfg(test)]
@@ -282,6 +314,17 @@ fn expire(kind: Kind) -> ! {
                 kind.exit_code()
             ),
         ),
+        Kind::Abort => {
+            let bound = Duration::from_nanos(ABORT.bound.load(Ordering::Relaxed));
+            format_line(
+                &mut line,
+                format_args!(
+                    "[  FAIL  ] World abort.  abort teardown exceeded {} s; forcing exit {}",
+                    bound.as_secs(),
+                    kind.exit_code()
+                ),
+            )
+        }
     };
     say(&line[..len]);
     // SAFETY: `_exit` is async-signal-safe, takes no userspace lock, runs no

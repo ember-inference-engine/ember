@@ -14,10 +14,16 @@
 //! never classifies a request.
 
 use super::Request;
-use crate::serve::journal::{payload_fields, wire_fields, write_record, Journal, Row};
+use crate::serve::journal::wire::{
+    push_bool, push_envelope_head, push_headers_pairs, push_json_str, push_opt_json_str,
+    push_opt_u16, push_payload_pair, push_u64,
+};
+use crate::serve::journal::{
+    response_status, wire_is_encoded, Journal, JournalWriter, Row, SCHEMA,
+};
+#[cfg(test)]
 use serde::Serialize;
-use std::fs::File;
-use std::io::{self, BufWriter};
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -62,9 +68,14 @@ impl WireBytes {
     }
 }
 
-/// One public request's identity, the client body when the dispatcher
-/// rewrote it before sending (a `stream: true` Responses/Ollama request is
-/// buffered whole), and the transport's terminal verdict.
+pub(super) struct PublicBody {
+    pub(super) headers: Vec<(String, String)>,
+    pub(super) bytes: Vec<u8>,
+    pub(super) stream: bool,
+}
+
+/// The public request's identity, original representation if rewritten,
+/// and terminal verdict.
 pub(super) struct IncomingCapture {
     pub(super) journal: Arc<Journal>,
     pub(super) capture_id: String,
@@ -83,7 +94,7 @@ pub(super) struct IncomingCapture {
     /// Chat and single-path completions use `request_id`; a Messages or
     /// Responses batch lane's rank summary carries this one.
     pub(super) lane_id: Option<String>,
-    pub(super) rewritten: Option<(bool, Vec<u8>)>,
+    pub(super) rewritten: Option<PublicBody>,
     path_for_prefix: String,
     /// The public transport's own terminal verdict. `None` means the dispatch
     /// never reached a terminal branch.
@@ -124,13 +135,15 @@ impl IncomingCapture {
         }
     }
 
-    /// Adopt the dispatcher's replacement and keep the exact original body for
-    /// replay. Callers invoke this only for a real buffering rewrite
-    /// (`buffer_unrelayed_stream` returned `Some`), so there is no full-body
-    /// comparison on the serving path.
+    /// Keep the first public representation even if decoding is followed by
+    /// an Ollama buffering rewrite. Its headers describe its original bytes.
     pub(super) fn note_rewrite(&mut self, request: &mut Request, replacement: Request) {
         let old = std::mem::replace(request, replacement);
-        self.rewritten = Some((old.stream, old.body));
+        self.rewritten.get_or_insert(PublicBody {
+            headers: old.headers,
+            bytes: old.body,
+            stream: old.stream,
+        });
     }
 
     /// Record the transport's terminal answer. The first explicit verdict wins;
@@ -181,16 +194,25 @@ pub(super) fn authenticated(world: &super::RankWorld, request: &Request) -> bool
     // `protocols::authorize` (x-api-key or bearer, route-specific).
     let canonical =
         crate::serve::canonical_route(request.path.split('?').next().unwrap_or(&request.path));
+    // Match both rank auth readers: the first occurrence wins, even if a
+    // later field contains a different credential.
+    let first = |name: &str| {
+        request
+            .headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    };
     if matches!(canonical, "/v1/chat/completions" | "/v1/completions") {
-        let presented = header_value(&request.headers, "authorization")
-            .and_then(|value| value.strip_prefix("Bearer ").map(str::trim));
+        let presented =
+            first("authorization").and_then(|v| v.strip_prefix("Bearer ").map(str::trim));
         presented.and_then(|token| keys.check(token)).is_some()
     } else {
         crate::protocols::authorize(
             protocol,
             Some(&keys),
-            header_value(&request.headers, "authorization"),
-            header_value(&request.headers, "x-api-key"),
+            first("authorization"),
+            first("x-api-key"),
         )
         .is_ok()
     }
@@ -198,10 +220,11 @@ pub(super) fn authenticated(world: &super::RankWorld, request: &Request) -> bool
 
 /// The replay-relevant client headers. Authorization, cookies and arbitrary
 /// client metadata are deliberately absent.
-const SAFE_HEADERS: &[&str] = &[
+const SAFE_HEADERS: [&str; 9] = [
     "content-type",
     "accept",
     "user-agent",
+    "x-agent-replay-session",
     "x-session-id",
     "x-request-id",
     "anthropic-version",
@@ -209,14 +232,15 @@ const SAFE_HEADERS: &[&str] = &[
     "content-encoding",
 ];
 
+#[cfg(test)]
 #[derive(Serialize)]
-struct BodyEvent {
+struct BodyEvent<'a> {
     plane: &'static str,
-    request_id: String,
-    lane_id: Option<String>,
-    capture_id: String,
-    stamp: Option<String>,
-    x_request_id: Option<String>,
+    request_id: &'a str,
+    lane_id: Option<&'a str>,
+    capture_id: &'a str,
+    stamp: Option<&'a str>,
+    x_request_id: Option<&'a str>,
     api: &'static str,
     method: String,
     path: String,
@@ -228,6 +252,7 @@ struct BodyEvent {
     body_base64: Option<String>,
 }
 
+#[cfg(test)]
 #[derive(Serialize)]
 struct ReplyEvent {
     plane: &'static str,
@@ -285,7 +310,7 @@ impl Row for Record {
         self.ts_us
     }
 
-    fn write(self: Box<Self>, out: &mut BufWriter<File>) -> io::Result<()> {
+    fn write(self: Box<Self>, out: &mut JournalWriter) -> io::Result<()> {
         let Self {
             ts_us,
             request_id,
@@ -299,7 +324,9 @@ impl Row for Record {
             complete,
             wire,
         } = *self;
-        let (status, wire, wire_base64, wire_bytes) = wire_fields(wire);
+        let wire_bytes = wire.len() as u64;
+        let status = response_status(&wire);
+        let wire_encoded = wire_is_encoded(&wire);
         if let Some(body) = body {
             if status != Some(401) && status != Some(403) {
                 let BodyRecord {
@@ -312,52 +339,78 @@ impl Row for Record {
                     body,
                 } = body;
                 let body_bytes = body.as_ref().map_or(0, |bytes| bytes.len()) as u64;
-                let (body, body_base64) = payload_fields(body, encoded_body);
-                write_record(
-                    out,
-                    ts_us,
-                    "body",
-                    BodyEvent {
-                        plane: "public",
-                        request_id: request_id.clone(),
-                        lane_id: lane_id.clone(),
-                        capture_id: capture_id.clone(),
-                        stamp: stamp.clone(),
-                        x_request_id: x_request_id.clone(),
-                        api,
-                        method,
-                        path,
-                        session,
-                        stream,
-                        body_bytes,
-                        headers,
-                        body,
-                        body_base64,
-                    },
-                )?;
+                out.write_line_with(|buf| {
+                    push_envelope_head(buf, SCHEMA, ts_us, "body");
+                    buf.extend_from_slice(b"{\"plane\":\"public\",\"request_id\":");
+                    push_json_str(buf, &request_id);
+                    buf.extend_from_slice(b",\"lane_id\":");
+                    push_opt_json_str(buf, lane_id.as_deref());
+                    buf.extend_from_slice(b",\"capture_id\":");
+                    push_json_str(buf, &capture_id);
+                    buf.extend_from_slice(b",\"stamp\":");
+                    push_opt_json_str(buf, stamp.as_deref());
+                    buf.extend_from_slice(b",\"x_request_id\":");
+                    push_opt_json_str(buf, x_request_id.as_deref());
+                    buf.extend_from_slice(b",\"api\":");
+                    push_json_str(buf, api);
+                    buf.extend_from_slice(b",\"method\":");
+                    push_json_str(buf, &method);
+                    buf.extend_from_slice(b",\"path\":");
+                    push_json_str(buf, &path);
+                    buf.extend_from_slice(b",\"session\":");
+                    push_opt_json_str(buf, session.as_deref());
+                    buf.extend_from_slice(b",\"stream\":");
+                    push_bool(buf, stream);
+                    buf.extend_from_slice(b",\"body_bytes\":");
+                    push_u64(buf, body_bytes);
+                    buf.extend_from_slice(b",\"headers\":");
+                    push_headers_pairs(buf, &headers);
+                    push_payload_pair(
+                        buf,
+                        b",\"body\":",
+                        b",\"body_base64\":",
+                        body.as_deref(),
+                        encoded_body,
+                    );
+                    buf.extend_from_slice(b"}}");
+                    Ok(())
+                })?;
             }
         }
-        write_record(
-            out,
-            ts_us,
-            "reply",
-            ReplyEvent {
-                plane: "public",
-                request_id,
-                lane_id,
-                capture_id,
-                stamp,
-                x_request_id,
-                api,
-                status,
-                end,
-                started: status.is_some(),
-                complete,
-                wire_bytes,
-                wire,
-                wire_base64,
-            },
-        )
+        out.write_line_with(|buf| {
+            push_envelope_head(buf, SCHEMA, ts_us, "reply");
+            buf.extend_from_slice(b"{\"plane\":\"public\",\"request_id\":");
+            push_json_str(buf, &request_id);
+            buf.extend_from_slice(b",\"lane_id\":");
+            push_opt_json_str(buf, lane_id.as_deref());
+            buf.extend_from_slice(b",\"capture_id\":");
+            push_json_str(buf, &capture_id);
+            buf.extend_from_slice(b",\"stamp\":");
+            push_opt_json_str(buf, stamp.as_deref());
+            buf.extend_from_slice(b",\"x_request_id\":");
+            push_opt_json_str(buf, x_request_id.as_deref());
+            buf.extend_from_slice(b",\"api\":");
+            push_json_str(buf, api);
+            buf.extend_from_slice(b",\"status\":");
+            push_opt_u16(buf, status);
+            buf.extend_from_slice(b",\"end\":");
+            push_json_str(buf, end);
+            buf.extend_from_slice(b",\"started\":");
+            push_bool(buf, status.is_some());
+            buf.extend_from_slice(b",\"complete\":");
+            push_bool(buf, complete);
+            buf.extend_from_slice(b",\"wire_bytes\":");
+            push_u64(buf, wire_bytes);
+            push_payload_pair(
+                buf,
+                b",\"wire\":",
+                b",\"wire_base64\":",
+                Some(&wire),
+                wire_encoded,
+            );
+            buf.extend_from_slice(b"}}");
+            Ok(())
+        })
     }
 }
 
@@ -371,7 +424,7 @@ pub(super) fn finish(
     journal: &Journal,
     capture_id: &str,
     request: &mut Request,
-    body_and_stream: Option<(bool, Vec<u8>)>,
+    original: Option<PublicBody>,
     request_id: Option<&str>,
     lane_id: Option<&str>,
     stamp: Option<&str>,
@@ -383,17 +436,13 @@ pub(super) fn finish(
     let (bytes, failed) = captured;
     let end = if failed { "client_gone" } else { end };
     let complete = complete && !failed;
-    let (body, stream) = match body_and_stream {
-        Some((stream, body)) => (Some(body), stream),
-        None => {
-            let body = if request.body.is_empty() {
-                None
-            } else {
-                Some(std::mem::take(&mut request.body))
-            };
-            (body, request.stream)
-        }
-    };
+    if let Some(original) = original {
+        request.headers = original.headers;
+        request.body = original.bytes;
+        request.stream = original.stream;
+    }
+    let stream = request.stream;
+    let body = (!request.body.is_empty()).then(|| std::mem::take(&mut request.body));
     let x_request_id = header_value(&request.headers, "x-request-id").map(str::to_owned);
     let api = crate::serve_log::api_name(&request.path);
     let request_id = request_id
@@ -405,24 +454,27 @@ pub(super) fn finish(
     // writer, which reads it from the same wire bytes; no prompt is scanned on
     // this thread.
     let body = authenticated.then(|| {
-        let encoded_body = header_value(&request.headers, "content-encoding")
-            .is_some_and(|encoding| !encoding.eq_ignore_ascii_case("identity"));
-        let session = header_value(&request.headers, "x-session-id")
+        let encoded_body = request.content_coding().is_some();
+        let session = header_value(&request.headers, "x-agent-replay-session")
+            .or_else(|| header_value(&request.headers, "x-session-id"))
             .map(str::to_owned);
         let safe_headers = request
             .headers
-            .iter()
-            .filter_map(|(name, value)| {
-                let lower = name.to_ascii_lowercase();
+            .drain(..)
+            .filter_map(|(mut name, value)| {
+                name.make_ascii_lowercase();
                 SAFE_HEADERS
-                    .contains(&lower.as_str())
-                    .then(|| (lower, value.clone()))
+                    .contains(&name.as_str())
+                    .then_some((name, value))
             })
             .collect::<Vec<_>>();
-        let path = request.path.split('?').next().unwrap_or(&request.path);
+        let path = match request.path.split_once('?') {
+            Some((path, _)) => path.to_owned(),
+            None => std::mem::take(&mut request.path),
+        };
         BodyRecord {
-            method: request.method.clone(),
-            path: path.to_string(),
+            method: std::mem::take(&mut request.method),
+            path,
             session,
             stream,
             headers: safe_headers,
@@ -471,7 +523,7 @@ fn prefix_for_path(path: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::serve::journal::Journal;
+    use crate::serve::journal::{wire_fields, Journal};
     use std::path::PathBuf;
 
     struct Temp(PathBuf);
@@ -505,6 +557,8 @@ mod tests {
                 .collect(),
             body: serde_json::to_vec(&body).unwrap(),
             stream: body.get("stream").and_then(serde_json::Value::as_bool) == Some(true),
+            body_affinity_hash: None,
+            body_content_prefixes: None,
         }
     }
 
@@ -527,7 +581,7 @@ mod tests {
         let temp = Temp::new();
         let journal = Journal::open_in(&temp.0).unwrap();
         let body = serde_json::json!({
-            "model": "model-alias",
+            "model": "cell-alias",
             "messages": [{"role": "user", "content": "what is 2+2?"}],
             "tools": [{"type": "function", "function": {"name": "bash"}}],
             "stop": ["DONE"],
@@ -536,10 +590,12 @@ mod tests {
         let mut request = request(
             body,
             vec![
-                ("Authorization", "Bearer example-bearer-token"),
-                ("X-Session-Id", "client-1/session-2"),
+                ("Authorization", "Bearer super-secret-token"),
+                ("X-Agent-Replay-Session", "cell-1/session-2"),
                 ("x-request-id", "client-id-7"),
                 ("anthropic-version", "2023-06-01"),
+                ("X-ReQuEsT-Id", "last-id"),
+                ("X-Sessiön-Id", "private-custom-value"),
             ],
         );
         let wire = concat!(
@@ -563,25 +619,48 @@ mod tests {
             (wire.as_bytes().to_vec(), false),
         );
         let events = events(&temp, journal);
-        let body = events.iter().find(|e| e["kind"] == "body").unwrap();
+        let [body, reply] = events.as_slice() else {
+            panic!("expected exactly one public body and reply");
+        };
+        assert_eq!(body["kind"], "body");
+        assert_eq!(reply["kind"], "reply");
+        assert!(body["ts_us"].is_u64());
+        assert_eq!(body["ts_us"], reply["ts_us"]);
+        for key in [
+            "request_id",
+            "lane_id",
+            "capture_id",
+            "stamp",
+            "x_request_id",
+        ] {
+            assert_eq!(body["data"][key], reply["data"][key], "{key}");
+        }
+        assert_eq!(body["data"]["lane_id"], "chatcmpl-ember-00112233");
+        assert_eq!(body["data"]["capture_id"], "wire-1");
         assert_eq!(body["data"]["request_id"], "chatcmpl-ember-00112233");
         assert_eq!(body["data"]["stamp"], "1a2b.00112233");
-        assert_eq!(body["data"]["session"], "client-1/session-2");
-        assert_eq!(body["data"]["x_request_id"], "client-id-7");
+        assert_eq!(body["data"]["session"], "cell-1/session-2");
+        assert_eq!(body["data"]["x_request_id"], "last-id");
         assert!(body["data"]["body"]
             .as_str()
             .unwrap()
             .contains("what is 2+2?"));
-        assert!(body["data"]["headers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|h| !h[0].as_str().unwrap().eq_ignore_ascii_case("authorization")));
+        assert_eq!(
+            body["data"]["headers"],
+            serde_json::json!([
+                ["x-agent-replay-session", "cell-1/session-2"],
+                ["x-request-id", "client-id-7"],
+                ["anthropic-version", "2023-06-01"],
+                ["x-request-id", "last-id"]
+            ])
+        );
         assert!(!events
             .iter()
-            .any(|e| e.to_string().contains("example-bearer-token")));
+            .any(|e| e.to_string().contains("private-custom-value")));
+        assert!(!events
+            .iter()
+            .any(|e| e.to_string().contains("super-secret-token")));
 
-        let reply = events.iter().find(|e| e["kind"] == "reply").unwrap();
         assert_eq!(reply["data"]["plane"], "public");
         assert_eq!(reply["data"]["status"], 200);
         assert_eq!(reply["data"]["request_id"], "chatcmpl-ember-00112233");
@@ -703,36 +782,105 @@ mod tests {
     }
 
     #[test]
-    fn a_compressed_body_is_kept_as_base64_and_the_query_is_stripped() {
-        let temp = Temp::new();
-        let journal = Journal::open_in(&temp.0).unwrap();
+    fn coded_streams_keep_the_public_wire_across_rank_rewrites() {
+        use base64::Engine;
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write as _;
+
+        let world = crate::rank_group::RankWorld::new(vec![0, 1, 2, 3]).unwrap();
+        world.install_request_auth(None);
+        for (path, live) in [("/v1/chat/completions", true), ("/api/chat", false)] {
+            let temp = Temp::new();
+            let journal = Arc::new(Journal::open_in(&temp.0).unwrap());
+            let mut request = request(
+                serde_json::json!({"messages": [{"role":"user","content":"x"}], "stream":true}),
+                vec![
+                    ("Content-Encoding", "gzip"),
+                    ("Content-Encoding", "identity"),
+                ],
+            );
+            let plain = request.body.clone();
+            let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+            gz.write_all(&plain).unwrap();
+            let wire = gz.finish().unwrap();
+            request.body = wire.clone();
+            request.stream = false; // The compressed bytes did not expose the stream field.
+            request.path = format!("{path}?api_key=secret");
+            let mut capture = IncomingCapture::new(journal.clone(), true, &request.path);
+            super::super::wire::prepare_rank_request(&mut request, &world, Some(&mut capture))
+                .unwrap();
+            assert_eq!(request.relays_stream(), live);
+            assert!(request.content_coding().is_none());
+            if live {
+                assert_eq!(request.body, plain);
+            } else {
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()["stream"],
+                    false
+                );
+            }
+            finish(
+                &journal,
+                "wire-4",
+                &mut request,
+                capture.rewritten.take(),
+                None,
+                None,
+                None,
+                true,
+                "complete",
+                true,
+                (Vec::new(), false),
+            );
+            drop(capture);
+            let events = events(&temp, Arc::try_unwrap(journal).ok().unwrap());
+            let body = &events.iter().find(|e| e["kind"] == "body").unwrap()["data"];
+            assert_eq!(body["path"], path);
+            assert_eq!(body["stream"], true);
+            assert_eq!(
+                body["body_base64"],
+                base64::engine::general_purpose::STANDARD.encode(&wire)
+            );
+            assert_eq!(
+                body["headers"][0],
+                serde_json::json!(["content-encoding", "gzip"])
+            );
+            assert!(!body.to_string().contains("api_key=secret"));
+        }
+    }
+
+    #[test]
+    fn refused_coded_requests_stay_on_the_rank_error_path() {
+        let world = crate::rank_group::RankWorld::new(vec![0, 1, 2, 3]).unwrap();
         let mut request = request(
-            serde_json::json!({"messages": [{"role": "user", "content": "x"}]}),
-            vec![
-                ("Content-Encoding", "gzip"),
-                ("Content-Type", "application/json"),
-            ],
+            serde_json::json!({"stream": true}),
+            vec![("Content-Encoding", "zstd")],
         );
-        request.path = "/v1/chat/completions?api_key=secret".into();
-        finish(
-            &journal,
-            "wire-4",
-            &mut request,
-            None,
-            Some("chatcmpl-ember-77"),
-            None,
-            Some("1a2b.77"),
-            true,
-            "complete",
-            true,
-            (Vec::new(), false),
-        );
-        let events = events(&temp, journal);
-        let body = events.iter().find(|e| e["kind"] == "body").unwrap();
-        assert_eq!(body["data"]["path"], "/v1/chat/completions");
-        assert!(body["data"]["body"].is_null(), "{body:?}");
-        assert!(body["data"]["body_base64"].is_string(), "{body:?}");
-        assert!(!body.to_string().contains("api_key=secret"));
+        let wire = zstd::encode_all(request.body.as_slice(), 1).unwrap();
+        request.body = wire.clone();
+        request.stream = false;
+        // The world has not installed its auth policy: fail closed.
+        super::super::wire::prepare_rank_request(&mut request, &world, None).unwrap();
+        assert_eq!(request.body, wire);
+        assert_eq!(request.content_coding(), Some("zstd"));
+        let guarded = crate::rank_group::RankWorld::new(vec![0, 1, 2, 3]).unwrap();
+        guarded.install_request_auth(Some(std::sync::Arc::new(
+            crate::serve::api_keys::ApiKeys::from_plain("test-only"),
+        )));
+        request.headers.extend([
+            ("Authorization".into(), "Bearer other".into()),
+            ("Authorization".into(), "Bearer test-only".into()),
+        ]);
+        super::super::wire::prepare_rank_request(&mut request, &guarded, None).unwrap();
+        assert_eq!(request.body, wire);
+        assert!(!request.stream);
+
+        world.install_request_auth(None);
+        request.body = b"invalid frame".to_vec();
+        super::super::wire::prepare_rank_request(&mut request, &world, None).unwrap();
+        assert_eq!(request.body, b"invalid frame");
+        assert_eq!(request.content_coding(), Some("zstd"));
+        assert!(!request.stream);
     }
 
     #[test]
@@ -781,6 +929,140 @@ mod tests {
         let reply = events.iter().find(|e| e["kind"] == "reply").unwrap();
         assert_eq!(reply["data"]["status"], 401);
         assert!(!events.iter().any(|e| e.to_string().contains("secret")));
+    }
+
+    #[test]
+    fn public_record_wire_matches_serde_byte_for_byte() {
+        use crate::serve::journal::{payload_fields, wire_fields, JournalWriter};
+        #[derive(Serialize)]
+        struct RefLine<T> {
+            schema: &'static str,
+            ts_us: u64,
+            kind: &'static str,
+            data: T,
+        }
+        let cases: Vec<(Option<(&[u8], bool)>, &[u8], Option<&str>, Option<&str>)> =
+            vec![
+            (
+                Some((br#"{"messages":[{"role":"user","content":"hi\n\"there\""}]}"#, false)),
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\ndata: {\"x\":1}\n\n",
+                Some("chatcmpl-ember-1"),
+                Some("1a2b.1"),
+            ),
+            (
+                Some((b"gzip-raw-bytes\xff", true)),
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n\x1f\x8b",
+                None,
+                None,
+            ),
+            (
+                Some((b"secret", false)),
+                b"HTTP/1.1 401 Unauthorized\r\n\r\n{\"error\":\"denied\"}",
+                None,
+                None,
+            ),
+        ];
+        for (idx, (body_opt, wire, lane_id, stamp)) in cases.into_iter().enumerate() {
+            let ts_us = 987_654_321 + idx as u64;
+            let request_id = format!("req-pub-{idx}");
+            let capture_id = format!("wire-cap-{idx}");
+            let x_request_id = (idx == 0).then(|| "x-req-42".to_string());
+            let headers = vec![("content-type".to_string(), "application/json".to_string())];
+            let dir = std::env::temp_dir().join(format!(
+                "ember-public-wire-parity-{}-{idx}.jsonl",
+                std::process::id()
+            ));
+            {
+                let file = std::fs::File::create(&dir).unwrap();
+                let mut writer = JournalWriter::new(file);
+                Box::new(Record {
+                    ts_us,
+                    request_id: request_id.clone(),
+                    lane_id: lane_id.map(str::to_string),
+                    capture_id: capture_id.clone(),
+                    stamp: stamp.map(str::to_string),
+                    x_request_id: x_request_id.clone(),
+                    api: "chat_completions",
+                    body: body_opt.map(|(b, encoded)| BodyRecord {
+                        method: "POST".to_string(),
+                        path: "/v1/chat/completions".to_string(),
+                        session: (idx == 0).then(|| "sess-1".to_string()),
+                        stream: idx == 0,
+                        headers: headers.clone(),
+                        encoded_body: encoded,
+                        body: Some(b.to_vec()),
+                    }),
+                    end: "complete",
+                    complete: idx == 0,
+                    wire: wire.to_vec(),
+                })
+                .write(&mut writer)
+                .unwrap();
+                writer.flush().unwrap();
+            }
+            let got = std::fs::read(&dir).unwrap();
+            let _ = std::fs::remove_file(&dir);
+
+            let (status, wire_text, wire_base64, wire_bytes) = wire_fields(wire.to_vec());
+            let mut expected = Vec::new();
+            if let Some((b, encoded)) = body_opt {
+                if status != Some(401) && status != Some(403) {
+                    let (body_text, body_base64) = payload_fields(Some(b.to_vec()), encoded);
+                    expected.extend_from_slice(
+                        &serde_json::to_vec(&RefLine {
+                            schema: SCHEMA,
+                            ts_us,
+                            kind: "body",
+                            data: BodyEvent {
+                                plane: "public",
+                                request_id: &request_id,
+                                lane_id,
+                                capture_id: &capture_id,
+                                stamp,
+                                x_request_id: x_request_id.as_deref(),
+                                api: "chat_completions",
+                                method: "POST".to_string(),
+                                path: "/v1/chat/completions".to_string(),
+                                session: (idx == 0).then(|| "sess-1".to_string()),
+                                stream: idx == 0,
+                                body_bytes: b.len() as u64,
+                                headers,
+                                body: body_text,
+                                body_base64,
+                            },
+                        })
+                        .unwrap(),
+                    );
+                    expected.push(b'\n');
+                }
+            }
+            expected.extend_from_slice(
+                &serde_json::to_vec(&RefLine {
+                    schema: SCHEMA,
+                    ts_us,
+                    kind: "reply",
+                    data: ReplyEvent {
+                        plane: "public",
+                        request_id,
+                        lane_id: lane_id.map(str::to_string),
+                        capture_id,
+                        stamp: stamp.map(str::to_string),
+                        x_request_id,
+                        api: "chat_completions",
+                        status,
+                        end: "complete",
+                        started: status.is_some(),
+                        complete: idx == 0,
+                        wire_bytes,
+                        wire: wire_text,
+                        wire_base64,
+                    },
+                })
+                .unwrap(),
+            );
+            expected.push(b'\n');
+            assert_eq!(got, expected, "public case {idx}");
+        }
     }
 
     #[test]

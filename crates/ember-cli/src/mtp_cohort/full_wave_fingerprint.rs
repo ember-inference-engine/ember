@@ -1,5 +1,13 @@
 //! Frozen differential for the production full-wave selector.
 //!
+//! The 8,192 seeded boundaries below are the exact generator the pre-switch
+//! equivalence test ran against the legacy `plan_wide_round`. That run is the
+//! source of [`LEGACY_FINGERPRINT`]: a stable fold over every refusal, plan
+//! price bit, group kind, graph index, mask, staged length, surplus bit and
+//! launch wall. The production selector now lives in
+//! [`super::full_wave_choice::choose`], so this test does not compare the
+//! selector with itself: it pins the aggregate to the decisions a genuinely
+//! separate legacy build produced on the same inputs.
 use super::full_wave_choice::choose;
 use super::round::{GroupKind, WaveInput, WaveLane, WavePlan, WaveShape};
 
@@ -67,7 +75,7 @@ fn fold_plan(state: &mut u64, plan: Option<&WavePlan>) {
         };
         fold(state, kind);
         fold_opt_usize(state, group.shape);
-        fold(state, group.mask);
+        fold(state, group.mask.low_u64());
         fold_usize(state, group.lengths.len());
         for &length in &group.lengths {
             fold_usize(state, length);

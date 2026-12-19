@@ -1,3 +1,4 @@
+//! The `completion` session tests; split out of `completion.rs` unchanged.
 use super::*;
 
 #[test]
@@ -325,6 +326,7 @@ fn a_failed_restore_is_never_a_hit_or_completed_work() {
     assert_eq!(metrics.reused_pages, 0);
     assert_eq!(metrics.open_tickets, 0);
 
+    // The same ticket cannot be confirmed after release.
     assert!(hook.hit(ticket, 32, 16).is_err());
     assert_eq!(hook.metrics().hits, 0);
     assert_eq!(hook.metrics().hook_faults, 1);

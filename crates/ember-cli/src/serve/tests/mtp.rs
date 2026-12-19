@@ -1,3 +1,4 @@
+//! The `mtp` serve tests; moved out of `serve.rs` unchanged (wave 3).
 use super::protocol::status_line;
 use super::*;
 #[rustfmt::skip]
@@ -8,10 +9,10 @@ mod lifecycle;
 mod spec_rounds;
 
 /// Run one `#[ignore]` child of this test binary in its own process, with
-/// SIGINT inherited as `SIG_IGN` and the production handler installed by
-/// the child itself.
+/// SIGINT inherited as `SIG_IGN` (the replay-7 launcher's disposition) and
+/// the production handler installed by the child itself.
 ///
-/// The scenarios need the process-global stop flag set by a *real*
+/// The #563 scenarios need the process-global stop flag set by a *real*
 /// signal, and a child keeps that from leaking into every later test. Each
 /// child raises its own SIGINT at the point its scenario needs, so this
 /// helper only collects the transcript and enforces the drain bound: a
@@ -35,7 +36,7 @@ pub(crate) fn run_sigint_child(
     // SAFETY: `pre_exec` runs in the forked child before exec; the only
     // operation is `signal(2)`, which is async-signal-safe. It reproduces
     // the inherited SIG_IGN a background job of a non-interactive shell
-    // receives, the launch condition.
+    // receives, the #500 launch condition.
     unsafe {
         use std::os::unix::process::CommandExt;
         command.pre_exec(|| {
@@ -163,6 +164,8 @@ pub(crate) fn wire_resume(prefix_len: usize) -> crate::contract_stage::Resume {
     }
 }
 
+/// The measured gb202 catalog, for the MTP serving-seam tests. This is the
+/// same fixture the package matrix and staging tests use.
 pub(crate) fn mtp_seam_catalog() -> crate::mtp_serve::SpeculativeCatalog {
     seam_catalog().clone()
 }
@@ -174,43 +177,17 @@ fn seam_catalog() -> &'static crate::mtp_serve::SpeculativeCatalog {
 }
 
 fn load_seam_catalog() -> crate::mtp_serve::SpeculativeCatalog {
-    use crate::mtp_serve::{NamedSpecGraph, SpeculativeCatalog};
-    use ember_core::mtp::SpecGraph;
-
-    const NAMES: [&str; 19] = [
-        "speculative4x4",
-        "speculative8x2",
-        "speculative16x1",
-        "speculative2x6",
-        "speculative4x3",
-        "speculative2x5",
-        "speculative2x4",
-        "speculative4x2",
-        "speculative8x1",
-        "speculative1x6",
-        "speculative2x3",
-        "speculative1x5",
-        "speculative1x4",
-        "speculative2x2",
-        "speculative4x1",
-        "speculative1x3",
-        "speculative1x2",
-        "speculative2x1",
-        "speculative1x1",
-    ];
-    let mut graphs: Vec<NamedSpecGraph> = NAMES
-        .into_iter()
-        .map(|name| NamedSpecGraph {
-            name: name.to_string(),
-            graph: SpecGraph::from_name(name).expect("a captured speculative name"),
-            device_prefix: false,
-            draft_bindings: true,
-            state_rows_per_request: 1,
-            draft_cursor_lag: None,
-        })
-        .collect();
-    graphs.sort_by_key(|named| (named.graph.batch, named.graph.width));
-    SpeculativeCatalog::for_tests(graphs)
+    use crate::mtp_serve::{PackageEligibility, SpecPackageFacts, SpeculativeCatalog};
+    const RAW: &[u8] = include_bytes!("../../../../../fixtures/gb202-manifest.bin");
+    let meta = ember_core::Metadata::parse(RAW, u64::MAX).expect("gb202 manifest");
+    let model = meta.model_contract().expect("model contract");
+    let dir = meta.directory().expect("directory");
+    let plan = ember_core::LoadPlan::build(&dir).expect("load plan");
+    let facts = SpecPackageFacts::from_metadata(&meta, 248320);
+    match SpeculativeCatalog::validate_package(&model, &plan, &facts).expect("gb202 validates") {
+        PackageEligibility::Eligible(catalog) => catalog,
+        other => panic!("gb202 must be eligible, got {other:?}"),
+    }
 }
 
 pub(crate) fn mtp_seam_policy(
@@ -311,7 +288,7 @@ pub(crate) fn mtp_advanced_live(
         .expect("the measured catalog plans one lane");
     let limits = host.limits.clone();
     let mut live = test_live(pair().0);
-    live.ids = vec![1; prompt];
+    live.ids = vec![1; prompt].into();
     live.budget = budget as u32;
     live.out = host.lane.text.clone();
     live.pending = host.lane.pending.map(i64::from).unwrap_or(-1);

@@ -4,7 +4,7 @@
 //! ```text
 //! Manifest { u32 version=1; bytes hash_a=2; bytes hash_b=3;
 //!            Section sections=4 (ids 1..3); Section section4=5 (payload dir) }
-//! Section { u32 id=1; bytes payload=2; bytes signature=3 }
+//! Section  { u32 id=1; bytes payload=2; bytes signature=3 }
 //! ```
 //!
 //! `hash_a` is the package id, `hash_b` is SHA-256 of the publisher's Ed25519
@@ -545,7 +545,7 @@ pub struct Facts {
     pub source: String,
     pub hashes: Vec<String>,
     pub info: Info,
-    /// Section-1 field 12: the package's structured-output claim.
+    /// Section-1 field 12: the package's structured-output claim (docs/67).
     pub grammar: Option<GrammarCapability>,
     /// The exact section-1 payload. The signed bytes are the source of truth
     /// for declarations (contracts, content identity) so a caller never has to
@@ -554,7 +554,7 @@ pub struct Facts {
     pub raw: Vec<u8>,
 }
 
-/// The package's grammar-mask capability claim.
+/// The package's grammar-mask capability claim (`Facts.f12`, docs/67).
 ///
 /// Absent means no claim and the package is grammar-incapable; present means the
 /// sampler must apply `sampling_grammar_mask`, the full buffer trio must exist,
@@ -677,8 +677,18 @@ impl Asset {
     /// the DeepSeek V4.1 checkpoint ships its prompt encoder as an external
     /// asset that never lands in the snapshot, and a package that wants to
     /// serve DSML chat must be able to carry the (vendored or official)
-    /// encoder document alongside its template. Other names are rejected.
-    pub const SUPPORTED_NAMES: [&'static str; 3] = ["tokenizer", "chat_template", "deepseek_encoder"];
+    /// encoder document alongside its template. The two signed kindle overlay
+    /// assets (`kindle.nodes`, `kindle.kernels`) are also accepted so a
+    /// package can carry the node patch without rewriting its graphs. An
+    /// asset with an unknown name is still a publisher/runtime contract
+    /// mismatch, not data the runtime can safely ignore.
+    pub const SUPPORTED_NAMES: [&'static str; 5] = [
+        "tokenizer",
+        "chat_template",
+        "deepseek_encoder",
+        "kindle.nodes",
+        "kindle.kernels",
+    ];
 
     fn parse(m: Message<'_>) -> Result<Self> {
         let name = m.string(1);
@@ -945,7 +955,7 @@ impl Sampling {
 ///
 /// `/v1/models` publishes these as `flare.sampling_defaults` and the ranges
 /// separately as `flare.sampling_ranges`; serializing [`Sampling`] directly
-/// duplicated the ranges inside the defaults block.
+/// duplicated the ranges inside the defaults block (review 416 N3).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct SamplingDefaults {
     pub seed: u64,
@@ -1395,7 +1405,7 @@ impl Backing {
     /// `Backing::Device{offset: 0}`. Collapsing the two loses
     /// `arena_selector`, and a runtime-sized KV allocation (`nbytes == 0`)
     /// is then sized by its 2 MiB declared fallback instead of the scheduler
-    /// capacity row.
+    /// capacity row (docs/142).
     ///
     /// This is the legacy manifest reader's rule. The payload-2 adapter uses
     /// the same `kv-*` classification but keeps its historical
@@ -1436,7 +1446,7 @@ pub struct TunedBinding {
 #[derive(Debug, Clone, Serialize)]
 pub struct ExecutionGraphRow {
     pub name: String,
-    /// The wire kind string (`decode`, `prefill`,...). Not used for dispatch.
+    /// The wire kind string (`decode`, `prefill`, ...). Not used for dispatch.
     pub kind: String,
     pub sampling_mode: String,
     pub batch_capacity: u64,
@@ -2151,6 +2161,16 @@ impl Directory {
     /// File table lookup: `graph-28.bin` → payload offset and size.
     pub fn file(&self, name: &str) -> Option<&FileRow> {
         self.files.iter().find(|f| f.name == name)
+    }
+
+    /// Index a borrowed directory for repeated file lookups. As in [`Self::file`],
+    /// the first row wins if a name occurs more than once.
+    pub fn files_by_name(&self) -> std::collections::HashMap<&str, &FileRow> {
+        let mut files = std::collections::HashMap::with_capacity(self.files.len());
+        for file in &self.files {
+            files.entry(file.name.as_str()).or_insert(file);
+        }
+        files
     }
 
     pub fn graph(&self, name: &str) -> Option<&GraphRow> {

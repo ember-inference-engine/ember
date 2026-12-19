@@ -1,8 +1,26 @@
+//! `--reply-continue` (david/ember#998, PR #1049, docs/1049-reply-continue.md):
+//! carry the reply forward. A turn's next prompt is its own prompt P, the
+//! reply G the model generated as the template re-renders it from the
+//! client's history, and the new messages. `--exact-continue` checkpoints P;
+//! this ticket also keeps the decode end (P + G − 1, the terminal EOS is
+//! never fed) as a chain reply leaf under that checkpoint, and normalises
+//! replayed assistant tool-call replies in the production `chat_input` so the
+//! next turn's render reproduces what the model emitted.
+//!
+//! The recorded replies come from the committed trace pool through the
+//! production gate (`chat_input`), with G reconstructed the way the divergence
+//! report does (`reply_divergence.rs`); the cache side runs on synthetic
+//! tokens at the same geometry `exact_continue.rs` uses, storing through the
+//! production `reply_plan`/`reply_row`/`store_reply_row` the finalizer calls.
+
+use super::exact_continue_ladder::{trace_inputs, trace_reply_streams};
 use super::exact_resume::{admit, declare_resume_graph, spans};
 use super::*;
+use crate::serve::agent_conformance::trace_serving_at_dsv41;
 use crate::serve::reply_continue::normalise_replayed_replies;
 use serde_json::json;
 
+/// The production page (`cached_tokens` in the receipts is a multiple of it).
 const PAGE: usize = 128;
 const BUDGET: u32 = 8;
 /// Ring rows: one per stored turn plus the reply leaves and the hits'
@@ -34,6 +52,19 @@ pub(super) fn reply_continue_serving() -> Serving {
     serving.exact_resume = true;
     serving.exact_continue = true;
     serving.reply_continue = true;
+    serving
+}
+
+/// The trace boot: the DSV41 fixture frontend and tokenizer, with the reply
+/// flags on (`on`) or only `--exact-continue` (`off`).
+fn reply_trace_serving(on: bool) -> Serving {
+    let (mut serving, _) = trace_serving_at_dsv41(PAGE);
+    declare_restore_graph(&mut serving);
+    declare_resume_graph(&mut serving);
+    serving.exact_resume = true;
+    serving.exact_continue = true;
+    serving.mtp = true;
+    serving.reply_continue = on;
     serving
 }
 
@@ -162,36 +193,72 @@ pub(super) fn publish_reply(
         prompt,
         reply,
         reasoning_expected: false,
+        cache_salt: None,
         page_base: 0,
         pages: lane_pages,
     };
     let plan = serving
-        .reply_plan(&turn)
+        .reply_plan(&turn, prompt.len())
         .expect("the exact-P entry parents the reply row");
-    // `ReplyPlan` keeps its facts private; the parent is the resident
-    // speculative chain checkpoint at the prompt's span, the entry
-    // `reply_plan` just matched.
-    let parent = serving
-        .cached
-        .iter()
-        .find(|entry| {
-            entry.in_chain()
-                && !entry.poisoned
-                && entry.lease.is_some()
-                && entry.arm == StateArm::Speculative
-                && entry.key.span() == prompt.len()
-        })
-        .expect("the exact-P parent is resident")
-        .slot;
-    let stale = crate::serve::reply_continue::stale_reply_leaves(&serving.cached, parent);
+    let stale = crate::serve::reply_continue::stale_reply_leaves(&serving.cached, plan.parent);
     serving.retire_reply_slots(&stale, "superseded");
-    let row = serving.reply_row().expect("a ring row for the reply leaf");
+    let row = serving
+        .reply_row(Some(plan.parent))
+        .expect("a ring row for the reply leaf");
     serving
         .store_reply_row(row, &turn, plan, Some(lease))
         .unwrap_or_else(|reason| panic!("the reply leaf stores: {reason}"));
     row
 }
 
+#[test]
+fn cold_shared_head_needs_render_evidence_and_its_own_checkpoint() {
+    let mut serving = reply_continue_serving();
+    let (conn, _client) = pair();
+    let mut lane = test_live(conn);
+    lane.ids = prompt(300).into();
+    lane.session_boundary = PAGE;
+    lane.cache_boundary = PAGE;
+    lane.state_arm = StateArm::Speculative;
+    let mut sidecar = mtp_test_sidecar();
+    sidecar.lane.end = Some(ember_core::mtp::End::Length);
+    sidecar.lane.consumed = 350;
+    sidecar.lane.text = vec![7; 50];
+    lane.mtp = Some(sidecar);
+    // Same resident head and same length, but no evidence about the render.
+    let (head, _) = store_chain_entry(&mut serving, &lane.ids[..PAGE], None, 16);
+    serving.publish_lane_reply(&mut lane);
+    assert_eq!(
+        serving
+            .metrics
+            .reply_skips_by_reason
+            .get("no_render_evidence"),
+        Some(&1)
+    );
+    assert_eq!(serving.metrics.reply_rows_stored, 0);
+    lane.cold_reply_head = true;
+    assert_eq!(serving.reply_endpoint(&lane), Ok((350, PAGE)));
+    lane.cache_boundary = 0;
+    assert_eq!(serving.reply_endpoint(&lane), Err("no_render_evidence"));
+    // A shorter row of the same token lineage is insufficient: only the
+    // immutable head, not another conversation's turn boundary, can parent
+    // a cold reply.
+    store_chain_entry(&mut serving, &lane.ids[..2 * PAGE], Some(head), 16);
+    let turn = crate::serve::reply_continue::ReplyTurn {
+        prompt: &lane.ids,
+        reply: &[7; 50],
+        reasoning_expected: false,
+        cache_salt: None,
+        page_base: 0,
+        pages: &[],
+    };
+    assert!(serving.reply_plan(&turn, 2 * PAGE).is_err());
+    assert_eq!(serving.reply_plan(&turn, PAGE).unwrap().parent, head);
+}
+
+/// omp's placeholder and Ember's kept separator, once each and only on
+/// assistant turns that carry calls: a replayed reply re-renders as the model
+/// emitted it, and nothing else moves.
 #[test]
 fn replayed_tool_call_replies_normalise_exactly_once() {
     let message = |role: &str, content: &str, calls: usize| ember_core::Message {
@@ -247,6 +314,71 @@ fn replayed_tool_call_replies_normalise_exactly_once() {
         messages[4].content, "done.",
         "the recorded double separator"
     );
+}
+
+/// The production gate: with `--reply-continue` on, every recorded next turn's
+/// prompt opens with P followed by the generated reply short of its terminal
+/// EOS, so the decode-end row's span is a prefix of the render; with the flag
+/// off no recorded reply re-renders byte-exactly (the first difference sits
+/// inside the reply, at the `"."` placeholder or the doubled `"\n\n"`
+/// separator the recording kept).
+#[test]
+fn the_next_prompt_opens_with_the_generated_reply_only_when_normalised() {
+    let ids = ["real-01", "real-03", "real-05"];
+    for on in [true, false] {
+        let serving = reply_trace_serving(on);
+        assert_eq!(
+            serving.reply_continue_allowed(),
+            on,
+            "the boot keeps decode-end rows exactly on the flag"
+        );
+        let turns: Vec<Vec<ChatInput>> = ids.iter().map(|id| trace_inputs(&serving, id)).collect();
+        // The flag-on boot's `chat_input` normalises the recorded replies
+        // itself, so the reconstruction renders the recorded content; the
+        // flag-off boot needs the recording-side rewrite inverted by hand.
+        let replies = trace_reply_streams(&serving, &ids, &turns, !on);
+        let mut pairs = 0;
+        for (trace, record) in turns.iter().enumerate() {
+            let id = ids[trace];
+            for turn in 0..record.len() - 1 {
+                let Some(g) = &replies[trace][turn] else {
+                    continue;
+                };
+                pairs += 1;
+                let p = &record[turn].ids;
+                let next = &record[turn + 1].ids;
+                let mut endpoint = p.to_vec();
+                endpoint.extend_from_slice(g);
+                if on {
+                    let at = next
+                        .iter()
+                        .zip(&endpoint)
+                        .position(|(left, right)| left != right);
+                    assert!(
+                        next.starts_with(&endpoint),
+                        "{id} turn {turn}: the normalised render carries P + G − 1 (difference \
+                         {at:?} of P + G − 1 at {}..{}, |N| {})",
+                        p.len(),
+                        endpoint.len(),
+                        next.len()
+                    );
+                } else {
+                    let difference = next
+                        .iter()
+                        .zip(&endpoint)
+                        .position(|(left, right)| left != right);
+                    assert!(
+                        difference.is_some_and(|at| at >= p.len() && at < endpoint.len()),
+                        "{id} turn {turn}: the as-recorded re-render diverges inside the reply \
+                         (difference {difference:?} of G at {}..{})",
+                        p.len(),
+                        endpoint.len()
+                    );
+                }
+            }
+        }
+        assert!(pairs > 0, "the sample traces carry recorded replies");
+    }
 }
 
 /// The store cycle: after a speculative turn stores its exact prompt end P,
@@ -1016,11 +1148,16 @@ fn a_reply_never_displaces_an_exact_checkpoint() {
         prompt: &branch,
         reply: &reply,
         reasoning_expected: false,
+        cache_salt: None,
         page_base: 0,
         pages: &lane_pages,
     };
-    let plan = serving.reply_plan(&turn).expect("the exact-P parent");
-    let row = serving.reply_row().expect("a free ring row");
+    let plan = serving
+        .reply_plan(&turn, branch.len())
+        .expect("the exact-P parent");
+    let row = serving
+        .reply_row(Some(plan.parent))
+        .expect("a free ring row");
     assert_eq!(
         serving.store_reply_row(row, &turn, plan, Some(&mut leaf_lease)),
         Err("page_capacity")
@@ -1118,6 +1255,13 @@ fn stale_reply_leaves_stay_inside_their_own_conversation() {
     );
 }
 
+/// The invariant (docs/1049-reply-continue.md §3): a reply row never
+/// displaces a prefix row that has been hit. Two production paths can: the
+/// takeover would merge a hit exact-P parent into its continued leaf (a
+/// re-send of turn k then restores the leaf and prefills turn k's new
+/// messages), and a reply store on an over-budget branch would retire an
+/// exact entry to fund the leaf. Both refuse instead; the finish-time fold is
+/// the fallback and the displacement counter never moves.
 #[test]
 fn a_reply_row_never_displaces_a_prefix_row_that_has_been_hit() {
     // A re-send of turn k restored P exactly, so P carries a hit.
@@ -1240,11 +1384,16 @@ fn a_reply_row_never_displaces_a_prefix_row_that_has_been_hit() {
         prompt: &tokens,
         reply: &reply,
         reasoning_expected: false,
+        cache_salt: None,
         page_base: 0,
         pages: &lane_pages,
     };
-    let plan = serving.reply_plan(&turn).expect("the exact parent plans");
-    let row = serving.reply_row().expect("a free ring row");
+    let plan = serving
+        .reply_plan(&turn, tokens.len())
+        .expect("the exact parent plans");
+    let row = serving
+        .reply_row(Some(plan.parent))
+        .expect("a free ring row");
     assert_eq!(
         serving.store_reply_row(row, &turn, plan, Some(&mut lease)),
         Err("budget"),
@@ -1281,13 +1430,13 @@ fn a_length_capped_reply_keeps_the_span_its_state_row_holds() {
     assert_eq!(
         reply_row_span(410, 300, 111, PAGE),
         Ok(110),
-        "the pending last sample is clipped to the state row"
+        "the pending last sample is clipped to the exact snapshotted cursor"
     );
     assert_eq!(reply_row_span(410, 300, 110, PAGE), Ok(110));
     assert_eq!(
         reply_row_span(410, 300, 109, PAGE),
-        Ok(109),
-        "a draft accepted past the text keeps the valid prefix"
+        Err("snapshot_boundary"),
+        "restore* requires strict endpoint == consumed (even in the same page)"
     );
     assert_eq!(
         reply_row_span(520, 300, 200, PAGE),
@@ -1296,8 +1445,13 @@ fn a_length_capped_reply_keeps_the_span_its_state_row_holds() {
     );
     assert_eq!(
         reply_row_span(520, 300, 212, PAGE),
-        Ok(212),
-        "a page-aligned prefix needs no partial page"
+        Err("snapshot_boundary"),
+        "restore* checks endpoint == consumed unconditionally, even for page-aligned spans"
+    );
+    assert_eq!(
+        reply_row_span(305, 300, 0, PAGE),
+        Err("snapshot_boundary"),
+        "empty published text behind a non-zero fed cursor cannot restore"
     );
     assert_eq!(
         reply_row_span(300, 300, 1, PAGE),
@@ -1310,13 +1464,16 @@ fn a_length_capped_reply_keeps_the_span_its_state_row_holds() {
     );
 }
 
-/// A row whose span is short of the device cursor still restores its
-/// published prefix: the next turn re-sends three drafts the verification
-/// round accepted past the terminal, restores the 100 tokens the row holds,
-/// and prefills only those three plus the new message. Before the row was
-/// keyed at the cursor, the whole reply was re-prefilled.
+/// When a verification round commits drafts past the published text
+/// (`consumed > prompt + text.len()`), `reply_row_span` refuses to store an
+/// unrestorable reply leaf whose `key.span() < Consumed[row]` (which GPU
+/// `restore*` rejects with `status 3, error 72`). Turn 2 instead falls back
+/// cleanly to the exact-P parent checkpoint without triggering a device
+/// refusal or dual-mode world abort.
 #[test]
-fn a_row_short_of_the_device_cursor_restores_its_published_prefix() {
+fn a_row_short_of_the_device_cursor_is_skipped_and_next_turn_uses_parent() {
+    use crate::serve::reply_continue::reply_row_span;
+
     let mut serving = reply_continue_serving();
     let p_len = 300;
     let p = prompt(p_len);
@@ -1345,38 +1502,823 @@ fn a_row_short_of_the_device_cursor_restores_its_published_prefix() {
     );
 
     // The device cursor is three tokens past the reply the client received:
-    // a verification round accepted drafts after the terminal.
+    // snapshotting at `p_len + cursor` and keying at `p_len + published` would
+    // fail `restore*`'s strict `endpoint == Consumed[row]` check (error 72).
     let published = 100;
     let cursor = 103;
-    let g: Vec<u32> = (1_000_000..1_000_000 + cursor as u32).collect();
-    let row = publish_reply(&mut serving, &p, &g[..published], &lane_pages, &mut lane);
     assert_eq!(
-        serving
-            .cached
-            .iter()
-            .find(|entry| entry.slot == row)
-            .expect("the reply leaf")
-            .key
-            .span(),
-        p_len + published,
-        "the row is keyed at the published prefix, not the cursor"
+        reply_row_span(p_len + cursor, p_len, published, PAGE),
+        Err("snapshot_boundary"),
+        "short published text behind device cursor must be skipped before snapshot"
     );
 
-    // The next turn re-sends the reply's full generated stream: the row
-    // restores its prefix, and only the accepted-past-EOS tail plus the new
-    // message are prefilled.
+    // End-to-end `reply_endpoint` gate (shared by single-lane `publish_lane_reply`
+    // and batched `publish_lane_replies`): rejects both same-page and page-aligned
+    // `text < fed` mismatches while accepting exact `text == fed` and budget-capped
+    // `text == fed + 1`.
+    let (conn, _client) = pair();
+    let mut live = test_live(conn);
+    live.ids = p.clone().into();
+    live.exact_end_ok = true;
+    live.state_arm = StateArm::Speculative;
+    let mut sidecar = mtp_test_sidecar();
+    sidecar.lane.end = Some(ember_core::mtp::End::Length);
+    sidecar.lane.consumed = p_len + cursor;
+    sidecar.lane.text = vec![7; published];
+    live.mtp = Some(sidecar);
+    assert_eq!(
+        serving.reply_endpoint(&live),
+        Err("snapshot_boundary"),
+        "same-page text < fed must be rejected before snapshot1"
+    );
+    // Page-aligned `prompt + text == 384 < consumed == 403` must also be rejected.
+    live.mtp.as_mut().unwrap().lane.text = vec![7; 84];
+    assert_eq!(
+        serving.reply_endpoint(&live),
+        Err("snapshot_boundary"),
+        "page-aligned text < fed must also be rejected before snapshot1"
+    );
+    // Exact `text == fed` and length-capped `text == fed + 1` still store cleanly.
+    live.mtp.as_mut().unwrap().lane.text = vec![7; cursor];
+    assert_eq!(serving.reply_endpoint(&live), Ok((p_len + cursor, p_len)));
+    live.mtp.as_mut().unwrap().lane.text = vec![7; cursor + 1];
+    assert_eq!(serving.reply_endpoint(&live), Ok((p_len + cursor, p_len)));
+
+    assert_eq!(
+        serving.cached.len(),
+        1,
+        "only the valid exact-P parent checkpoint stays resident"
+    );
+
+    // The next turn hits the intact exact-P parent (`p_len`) cleanly with zero
+    // refused restore risk.
+    let g: Vec<u32> = (1_000_000..1_000_000 + cursor as u32).collect();
     let mut next = p.clone();
     next.extend_from_slice(&g);
     next.extend(2_000_000..2_000_040);
     let admission = admit(&mut serving, &next);
     assert_eq!(
-        admission.resume.prefix_len,
-        p_len + published,
-        "the row restores its published prefix"
+        admission.resume.prefix_len, p_len,
+        "next turn restores the intact exact-P parent cleanly"
+    );
+}
+
+#[test]
+fn reply_continue_gate_backs_off_when_unhit_and_recovers_immediately_on_hit() {
+    use crate::serve::reply_continue::ReplyContinueGate;
+
+    let mut gate = ReplyContinueGate::new();
+    // Initial full-store window: all 32 turns store.
+    for i in 0..ReplyContinueGate::FULL_WINDOW {
+        assert_eq!(gate.probe_stride(), 1, "turn {i} stays in full window");
+        assert!(gate.should_store());
+        gate.record_store();
+    }
+    assert_eq!(gate.stored_since_hit(), ReplyContinueGate::FULL_WINDOW);
+
+    // Tier 1 (8 probes at 1/8 stride): 64 eligible turns -> 8 stores.
+    assert_eq!(gate.probe_stride(), 8);
+    let mut tier1_stores = 0u64;
+    for _ in 0..64 {
+        if gate.should_store() {
+            gate.record_store();
+            tier1_stores += 1;
+        }
+    }
+    assert_eq!(tier1_stores, 8);
+
+    // Tier 2 (8 probes at 1/32 stride): 256 eligible turns -> 8 stores.
+    assert_eq!(gate.probe_stride(), 32);
+    let mut tier2_stores = 0u64;
+    for _ in 0..256 {
+        if gate.should_store() {
+            gate.record_store();
+            tier2_stores += 1;
+        }
+    }
+    assert_eq!(tier2_stores, 8);
+
+    // Steady-state Tier 3 (1/64 stride): 640 eligible turns -> 10 stores.
+    assert_eq!(gate.probe_stride(), 64);
+    let mut tier3_stores = 0u64;
+    for _ in 0..640 {
+        if gate.should_store() {
+            gate.record_store();
+            tier3_stores += 1;
+        }
+    }
+    assert_eq!(tier3_stores, 10);
+
+    // A single reply-row hit resets immediately to 100% storage.
+    gate.note_hit();
+    assert_eq!(gate.stored_since_hit(), 0);
+    assert_eq!(gate.probe_stride(), 1);
+    for _ in 0..ReplyContinueGate::FULL_WINDOW {
+        assert!(gate.should_store());
+        gate.record_store();
+    }
+}
+
+#[test]
+fn reply_continue_admission_hit_resets_serving_gate_and_deterministic_bypasses() {
+    let mut serving = reply_continue_serving();
+    let p_len = 2 * PAGE + 20;
+    let p = prompt(p_len);
+    let session = synthetic_span(p_len, PAGE);
+    let total = window_pages(p_len);
+    let mut lane = lease(&serving, total);
+    let lane_pages: Vec<i32> = lane.pages().iter().map(|page| *page as i32).collect();
+    assert!(serving.prefix_store(
+        &p,
+        p_len,
+        session,
+        false,
+        1,
+        0,
+        &lane_pages,
+        Some(&mut lane),
+        total,
+        StateArm::Speculative,
+        &[],
+        false,
+    ));
+    // Push the gate deep into backoff as if 48 consecutive unhit turns had stored.
+    for _ in 0..48 {
+        serving.reply_continue_gate.record_store();
+    }
+    assert_eq!(serving.reply_continue_gate.probe_stride(), 64);
+
+    // Deterministic mode bypasses backoff when `keep_lane_reply` runs.
+    let g: Vec<u32> = (1_000_000..1_000_100).collect();
+    let row = publish_reply(&mut serving, &p, &g, &lane_pages, &mut lane);
+    assert!(serving
+        .cached
+        .iter()
+        .any(|entry| entry.slot == row && entry.is_reply()));
+    assert_eq!(serving.reply_continue_gate.probe_stride(), 64);
+
+    // Admitting a next turn that hits that reply row immediately resets the gate to 100%.
+    let mut next = p.clone();
+    next.extend_from_slice(&g);
+    next.extend(2_000_000..2_000_040);
+    let admission = admit(&mut serving, &next);
+    assert_eq!(admission.resume.prefix_len, p_len + g.len());
+    assert_eq!(serving.reply_continue_gate.stored_since_hit(), 0);
+    assert_eq!(serving.reply_continue_gate.probe_stride(), 1);
+}
+
+#[test]
+fn publish_lane_reply_skips_quietly_under_unused_backoff_and_deterministic_bypasses() {
+    let mut serving = reply_continue_serving();
+    let p_len = 2 * PAGE + 20;
+    let p = prompt(p_len);
+    let (conn, _client) = pair();
+    let mut lane = test_live(conn);
+    lane.ids = p.clone().into();
+    lane.exact_end_ok = true;
+    lane.state_arm = StateArm::Speculative;
+    let mut sidecar = mtp_test_sidecar();
+    sidecar.lane.end = Some(ember_core::mtp::End::Length);
+    sidecar.lane.consumed = p_len + 50;
+    sidecar.lane.text = vec![7; 50];
+    lane.mtp = Some(sidecar);
+
+    for _ in 0..48 {
+        serving.reply_continue_gate.record_store();
+    }
+    assert_eq!(serving.reply_continue_gate.probe_stride(), 64);
+
+    // Non-deterministic: skipped before planning/launch with reason `"unused_backoff"`.
+    serving.publish_lane_reply(&mut lane);
+    assert_eq!(
+        serving.metrics.reply_skips_by_reason.get("unused_backoff"),
+        Some(&1)
+    );
+    assert_eq!(serving.metrics.reply_rows_stored, 0);
+
+    // Deterministic: bypasses the adaptive gate and proceeds to reply planning
+    // (here failing at `"no_exact_parent"` since no parent row was installed).
+    serving.deterministic = true;
+    let (conn2, _client2) = pair();
+    lane.sink = crate::serve::LaneSink::new(conn2);
+    serving.publish_lane_reply(&mut lane);
+    assert_eq!(
+        serving.metrics.reply_skips_by_reason.get("unused_backoff"),
+        Some(&1),
+        "deterministic mode must not trip unused_backoff"
     );
     assert_eq!(
-        next.len() - admission.resume.prefix_len,
-        (cursor - published) + 40,
-        "the three past-EOS drafts and the new message are the only prefill"
+        serving.metrics.reply_skips_by_reason.get("no_exact_parent"),
+        Some(&1),
+        "deterministic mode proceeds past the gate into reply_plan"
+    );
+}
+
+#[test]
+fn reply_continue_gate_device_credit_steers_unproven_replies_to_host_and_promotes_hot_workloads() {
+    let mut gate = crate::serve::reply_continue::ReplyContinueGate::new();
+    // Fresh server grants one initial GPU device-row credit so single-turn
+    // and immediate-hit workloads keep their first reply row on device.
+    assert_eq!(gate.device_credit(), 1);
+    assert!(!gate.prefers_host_overflow());
+
+    // After the first unhit store, unproven replies steer to pinned host overflow.
+    gate.record_store();
+    assert_eq!(gate.device_credit(), 0);
+    assert!(gate.prefers_host_overflow());
+
+    // Deep backoff (40 unhit stores) + one isolated stray hit grants only 1
+    // credit so sporadic 1-3% fold hits cannot fill GPU device overflow rows.
+    for _ in 0..40 {
+        gate.record_store();
+    }
+    assert!(gate.prefers_host_overflow());
+    gate.note_hit();
+    assert_eq!(gate.device_credit(), 1);
+    assert!(!gate.prefers_host_overflow());
+    gate.record_store();
+    assert_eq!(gate.device_credit(), 0);
+    assert!(gate.prefers_host_overflow());
+
+    // A genuinely hot workload hitting within HOT_HIT_WINDOW (< 8 stores)
+    // rapidly ramps credit up to MAX_DEVICE_CREDIT (128), sustaining full
+    // GPU device placement across 128-lane concurrent bursts.
+    for _ in 0..40 {
+        gate.note_hit();
+    }
+    assert_eq!(gate.device_credit(), 128);
+    assert!(!gate.prefers_host_overflow());
+    for _ in 0..127 {
+        gate.record_store();
+        assert!(
+            !gate.prefers_host_overflow(),
+            "hot burst must stay in device overflow while credit > 0"
+        );
+    }
+    gate.record_store();
+    assert!(gate.prefers_host_overflow());
+}
+
+/// Dogfood 2026-12-12 (`c118889`): when a 16-turn linear conversation hits its
+/// reply leaf `R_16` while another reader also pins `R_16` (`shared_reads`),
+/// `prefix_finish_hit_session` inserts Turn 17 (`P_17`) with `effective_budget
+/// = 17` expecting `fold_continued_reply(R_16)` to collapse `17 -> 16`. Because
+/// `R_16` stayed pinned, `fold_continued_reply` could not merge it. Re-enforcing
+/// `CHECKPOINTS_PER_CONVERSATION` immediately retires the oldest unpinned
+/// interior (`17 -> 16`) so Turn 17's decode-end `store_reply_row` succeeds
+/// instead of skipping with `Err("budget")`.
+#[test]
+fn pinned_unfolded_continued_reply_re_enforces_budget_so_decode_end_reply_stores() {
+    let mut serving = reply_continue_serving();
+    // Build a full 16-checkpoint linear branch below `head`: `P_1 .. P_16`.
+    let head_tokens = prompt(2 * PAGE);
+    let (head, _) = store_chain_entry(&mut serving, &head_tokens, None, 16);
+    let mut tokens = head_tokens;
+    let mut parent = head;
+    let mut branch_slots = Vec::new();
+    for turn in 0..16u32 {
+        let base = 6_000_000 + turn * 1_000;
+        tokens.extend(base..base + PAGE as u32);
+        let (slot, retired) = store_chain_entry(&mut serving, &tokens, Some(parent), 16);
+        assert!(
+            retired.is_empty(),
+            "turn {turn} fits the 16-checkpoint budget"
+        );
+        branch_slots.push(slot);
+        parent = slot;
+    }
+    assert_eq!(
+        cache::chain_branch_members(&serving.cached, branch_slots[0]).len(),
+        16
+    );
+
+    // Store decode-end reply leaf `R_16` under `P_16` (`16 + 1 = 17` entries).
+    let reply16: Vec<u32> = (7_000_000..7_000_000 + PAGE as u32 + 24).collect();
+    let mut leaf_lease = lease(&serving, 3);
+    let mut lane_pages = serving
+        .cached
+        .iter()
+        .find(|e| e.slot == parent)
+        .unwrap()
+        .pages
+        .clone();
+    lane_pages.extend(leaf_lease.pages().iter().map(|&p| p as i32));
+    let leaf16 = publish_reply(
+        &mut serving,
+        &tokens,
+        &reply16,
+        &lane_pages,
+        &mut leaf_lease,
+    );
+    assert_eq!(
+        cache::chain_branch_members(&serving.cached, branch_slots[0]).len(),
+        17
+    );
+
+    // Turn 17 continues `R_16` with a new user suffix.
+    let mut turn17_prompt = tokens.clone();
+    turn17_prompt.extend_from_slice(&reply16);
+    turn17_prompt.extend(8_000_000..8_000_000 + PAGE as u32 + 17);
+    let admission = admit(&mut serving, &turn17_prompt);
+    assert_eq!(
+        admission.resume.prefix_slot, leaf16,
+        "Turn 17 must restore reply leaf R_16"
+    );
+
+    // Simulate a concurrent shared reader pinning `R_16` (`shared_readers == 1`),
+    // preventing `fold_continued_reply(leaf16)` from merging `R_16` into `P_17`.
+    serving
+        .cached
+        .iter_mut()
+        .find(|e| e.slot == leaf16)
+        .expect("R_16 is resident")
+        .claim_reader();
+
+    // Finish Turn 17's prefill hit through production `prefix_finish_hit_session`.
+    let whole17 = turn17_prompt.len() / PAGE;
+    let leaf16_pages = serving
+        .cached
+        .iter()
+        .find(|e| e.slot == leaf16)
+        .unwrap()
+        .pages
+        .clone();
+    let delta_pages = whole17 - leaf16_pages.len();
+    let mut suffix17 = lease(&serving, delta_pages + 2);
+    let mut pages17 = leaf16_pages;
+    pages17.extend(suffix17.pages().iter().map(|&p| p as i32));
+    let snap17 = admission.resume.snapshot_slot;
+    let extended = serving.prefix_finish_hit_session(
+        admission.ticket,
+        admission.resume.prefix_len,
+        leaf16,
+        snap17,
+        &turn17_prompt,
+        turn17_prompt.len(),
+        0,
+        &pages17,
+        Some(&mut suffix17),
+        false,
+        false,
+        StateArm::Speculative,
+    );
+    assert!(extended, "Turn 17 must extend the cache chain");
+    assert_eq!(
+        serving.metrics.reply_rows_folded, 0,
+        "pinned R_16 must not fold while another reader holds it"
+    );
+    let leaf16_entry = serving
+        .cached
+        .iter()
+        .find(|e| e.slot == leaf16)
+        .expect("pinned R_16 stays resident");
+    assert!(leaf16_entry.in_use, "second reader still pins R_16");
+    assert!(!leaf16_entry.is_reply(), "continued R_16 is now exact");
+    assert_eq!(
+        cache::chain_branch_members(&serving.cached, branch_slots[0]).len(),
+        16,
+        "unfolded continued reply must re-enforce the 16-checkpoint exact budget"
+    );
+    assert!(
+        serving.metrics.session_replaced >= 1,
+        "oldest unpinned interior was merged to restore the 16-checkpoint budget"
+    );
+
+    // Turn 17 finishes decode and stores its decode-end reply leaf `R_17`:
+    // before the fix, this returned `Err("budget")` and threw away the reply.
+    let reply17: Vec<u32> = (9_000_000..9_000_000 + PAGE as u32 + 40).collect();
+    let mut lease17 = lease(&serving, 4);
+    let mut reply_pages17 = serving
+        .cached
+        .iter()
+        .find(|e| e.slot == snap17)
+        .expect("P_17 is resident")
+        .pages
+        .clone();
+    reply_pages17.extend(lease17.pages().iter().map(|&p| p as i32));
+    let turn17 = crate::serve::reply_continue::ReplyTurn {
+        prompt: &turn17_prompt,
+        reply: &reply17,
+        reasoning_expected: false,
+        cache_salt: None,
+        page_base: 0,
+        pages: &reply_pages17,
+    };
+    let plan17 = serving
+        .reply_plan(&turn17, turn17_prompt.len())
+        .expect("P_17 plans reply leaf R_17");
+    let row17 = serving.reply_row(Some(plan17.parent)).expect("free row");
+    assert_eq!(
+        serving.store_reply_row(row17, &turn17, plan17, Some(&mut lease17)),
+        Ok(()),
+        "Turn 17 decode-end reply leaf must store cleanly instead of budget-skipping"
+    );
+    assert_eq!(
+        cache::chain_branch_members(&serving.cached, branch_slots[0]).len(),
+        17
+    );
+    // Releasing the second reader leaves the branch intact.
+    serving.release_prefix(leaf16);
+    assert!(
+        !serving
+            .cached
+            .iter()
+            .find(|e| e.slot == leaf16)
+            .unwrap()
+            .in_use
+    );
+}
+
+/// Regression for `#2186 rev=8471` Note 1: `store_reply_row` inserts a *reply*
+/// row (`is_reply() == true`), which does not add an exact child under
+/// `plan.parent`. In an over-budget exact branch (`17 > 16`, with no reply
+/// victim), storing a reply under a non-root interior node that has only 1
+/// exact child + grandchild (or 2 exact leaf children with no grandchild) must
+/// still return `Err("budget")` instead of skipping the budget refusal and
+/// retiring an exact interior checkpoint. By contrast, when `plan.parent`
+/// already has `had_child = true` and `>= 2` exact children with a grandchild
+/// (so flipping `shared_or_forked = true` promotes `plan.parent` to a genuine
+/// non-root shared head), `store_reply_row` succeeds without retiring any exact
+/// checkpoint.
+#[test]
+fn reply_store_under_non_shared_parent_in_over_budget_branch_returns_budget_and_preserves_exact() {
+    // Case A: non-root interior parent with 1 exact child + grandchild in an
+    // over-budget 17-exact-entry branch -> must return `Err("budget")` and keep
+    // all 17 exact entries intact.
+    {
+        let mut serving = reply_continue_serving();
+        let head_tokens = prompt(2 * PAGE);
+        let (head, _) = store_chain_entry(&mut serving, &head_tokens, None, 32);
+        let mut tokens = head_tokens;
+        let mut parent = head;
+        let mut prompts = Vec::new();
+        let mut slots = Vec::new();
+        for turn in 0..17u32 {
+            let base = 11_000_000 + turn * 1_000;
+            tokens.extend(base..base + PAGE as u32);
+            let (slot, _) = store_chain_entry(&mut serving, &tokens, Some(parent), 32);
+            prompts.push(tokens.clone());
+            slots.push(slot);
+            parent = slot;
+        }
+        // `slots[14]` (turn 15) has `had_child = true`, `shared_or_forked = false`,
+        // 1 exact child (`slots[15]`), and grandchild (`slots[16]`).
+        let interior_idx = 14;
+        let interior_slot = slots[interior_idx];
+        let interior_prompt = &prompts[interior_idx];
+        let before_exact = serving.cached.iter().filter(|e| !e.is_reply()).count();
+        assert_eq!(before_exact, 18); // head + 17 branch entries
+
+        let reply: Vec<u32> = (12_000_000..12_000_000 + PAGE as u32 + 12).collect();
+        let mut lease_a = lease(&serving, 3);
+        let mut pages_a = serving
+            .cached
+            .iter()
+            .find(|e| e.slot == interior_slot)
+            .unwrap()
+            .pages
+            .clone();
+        pages_a.extend(lease_a.pages().iter().map(|&p| p as i32));
+        let turn_a = crate::serve::reply_continue::ReplyTurn {
+            prompt: interior_prompt,
+            reply: &reply,
+            reasoning_expected: false,
+            cache_salt: None,
+            page_base: 0,
+            pages: &pages_a,
+        };
+        let plan_a = serving
+            .reply_plan(&turn_a, interior_prompt.len())
+            .expect("interior node plans reply");
+        assert_eq!(plan_a.parent, interior_slot);
+        let row_a = serving.reply_row(Some(plan_a.parent)).expect("free row");
+        assert_eq!(
+            serving.store_reply_row(row_a, &turn_a, plan_a, Some(&mut lease_a)),
+            Err("budget"),
+            "1 exact child + grandchild cannot become a shared head from a reply row"
+        );
+        assert_eq!(
+            serving.cached.iter().filter(|e| !e.is_reply()).count(),
+            before_exact,
+            "refusing the reply must not retire any exact checkpoint"
+        );
+    }
+
+    // Case B: non-root parent with 2 exact *leaf* children (no grandchild) in
+    // an over-budget 17-exact-entry branch -> must return `Err("budget")` and
+    // preserve all exact checkpoints.
+    {
+        let mut serving = reply_continue_serving();
+        let head_tokens = prompt(2 * PAGE);
+        let (head, _) = store_chain_entry(&mut serving, &head_tokens, None, 32);
+        let mut tokens = head_tokens;
+        let mut parent = head;
+        let mut fork_prompt = Vec::new();
+        let mut fork_slot = -1;
+        for turn in 0..15u32 {
+            let base = 13_000_000 + turn * 1_000;
+            tokens.extend(base..base + PAGE as u32);
+            let (slot, _) = store_chain_entry(&mut serving, &tokens, Some(parent), 32);
+            if turn == 14 {
+                fork_prompt = tokens.clone();
+                fork_slot = slot;
+            }
+            parent = slot;
+        }
+        // Attach 2 exact leaf children directly under `fork_slot` (`15 + 2 = 17`
+        // exact entries in the branch) and clear `shared_or_forked` on `fork_slot`
+        // while keeping `had_child = true` to test the exact pre-fork boundary.
+        let mut leaf_a = fork_prompt.clone();
+        leaf_a.extend(14_000_000..14_000_000 + PAGE as u32);
+        let (leaf_a_slot, _) = store_chain_entry(&mut serving, &leaf_a, Some(fork_slot), 32);
+        let mut leaf_b = fork_prompt.clone();
+        leaf_b.extend(14_100_000..14_100_000 + PAGE as u32);
+        store_chain_entry(&mut serving, &leaf_b, Some(fork_slot), 32);
+        serving
+            .cached
+            .iter_mut()
+            .find(|e| e.slot == fork_slot)
+            .unwrap()
+            .link
+            .as_mut()
+            .unwrap()
+            .shared_or_forked = false;
+        let before_exact = serving.cached.iter().filter(|e| !e.is_reply()).count();
+        assert_eq!(before_exact, 18);
+
+        let reply: Vec<u32> = (14_500_000..14_500_000 + PAGE as u32 + 12).collect();
+        let mut lease_b = lease(&serving, 3);
+        let mut pages_b = serving
+            .cached
+            .iter()
+            .find(|e| e.slot == fork_slot)
+            .unwrap()
+            .pages
+            .clone();
+        pages_b.extend(lease_b.pages().iter().map(|&p| p as i32));
+        let turn_b = crate::serve::reply_continue::ReplyTurn {
+            prompt: &fork_prompt,
+            reply: &reply,
+            reasoning_expected: false,
+            cache_salt: None,
+            page_base: 0,
+            pages: &pages_b,
+        };
+        let plan_b = serving
+            .reply_plan(&turn_b, fork_prompt.len())
+            .expect("2-leaf parent plans reply");
+        assert_eq!(plan_b.parent, fork_slot);
+        let row_b = serving.reply_row(Some(plan_b.parent)).expect("free row");
+        assert_eq!(
+            serving.store_reply_row(row_b, &turn_b, plan_b, Some(&mut lease_b)),
+            Err("budget"),
+            "2 exact leaf children without a grandchild cannot become a shared head from a reply row"
+        );
+        assert_eq!(
+            serving.cached.iter().filter(|e| !e.is_reply()).count(),
+            before_exact,
+            "refusing the reply must preserve all 17 exact entries"
+        );
+
+        // Positive control: adding 1 grandchild under `leaf_a` makes `fork_slot`
+        // have `exact_children == 2 && exact_child_has_child == true`. Reset
+        // `shared_or_forked = false` so the reply store itself flips it and
+        // promotes `fork_slot` to a shared head: `store_reply_row` now succeeds
+        // cleanly without retiring any exact entry!
+        let mut grand = leaf_a;
+        grand.extend(14_200_000..14_200_000 + PAGE as u32);
+        store_chain_entry(&mut serving, &grand, Some(leaf_a_slot), 32);
+        serving
+            .cached
+            .iter_mut()
+            .find(|e| e.slot == fork_slot)
+            .unwrap()
+            .link
+            .as_mut()
+            .unwrap()
+            .shared_or_forked = false;
+        let before_pos = serving.cached.iter().filter(|e| !e.is_reply()).count();
+        let mut lease_c = lease(&serving, 3);
+        let mut pages_c = serving
+            .cached
+            .iter()
+            .find(|e| e.slot == fork_slot)
+            .unwrap()
+            .pages
+            .clone();
+        pages_c.extend(lease_c.pages().iter().map(|&p| p as i32));
+        let turn_c = crate::serve::reply_continue::ReplyTurn {
+            prompt: &fork_prompt,
+            reply: &reply,
+            reasoning_expected: false,
+            cache_salt: None,
+            page_base: 0,
+            pages: &pages_c,
+        };
+        let plan_c = serving
+            .reply_plan(&turn_c, fork_prompt.len())
+            .expect("2-child+grandchild parent plans reply");
+        let row_c = serving.reply_row(Some(plan_c.parent)).expect("free row");
+        assert_eq!(
+            serving.store_reply_row(row_c, &turn_c, plan_c, Some(&mut lease_c)),
+            Ok(()),
+            "2 exact children + grandchild genuinely becomes a shared head on reply fork"
+        );
+        assert_eq!(
+            serving.cached.iter().filter(|e| !e.is_reply()).count(),
+            before_pos,
+            "promoting parent to shared head must keep all exact entries intact"
+        );
+    }
+}
+
+#[test]
+fn cache_salt_isolates_reply_continue_leaves() {
+    use crate::prefix_cache::CacheSalt;
+
+    let salt_a = CacheSalt::from_raw("tenant-a").expect("salt a");
+    let salt_b = CacheSalt::from_raw("tenant-b").expect("salt b");
+    let mut serving = reply_continue_serving();
+
+    let p_len = 300;
+    let p = prompt(p_len);
+    let session = synthetic_span(p_len, PAGE);
+    let total = window_pages(p_len);
+    let mut lane = lease(&serving, total);
+    let lane_pages: Vec<i32> = lane.pages().iter().map(|page| *page as i32).collect();
+
+    assert!(serving.prefix_store_with_dense_and_salt(
+        &p,
+        p_len,
+        session,
+        false,
+        1,
+        0,
+        &lane_pages,
+        Some(&mut lane),
+        total,
+        StateArm::Speculative,
+        &[],
+        false,
+        false,
+        Some(salt_a),
+    ));
+
+    let g: Vec<u32> = (1_000_000..1_000_040u32).collect();
+    // ReplyTurn with wrong salt or unsalted cannot plan under salt A's parent.
+    let turn_b = crate::serve::reply_continue::ReplyTurn {
+        prompt: &p,
+        reply: &g,
+        reasoning_expected: false,
+        cache_salt: Some(salt_b),
+        page_base: 0,
+        pages: &lane_pages,
+    };
+    assert!(serving.reply_plan(&turn_b, p_len).is_err());
+
+    let turn_a = crate::serve::reply_continue::ReplyTurn {
+        prompt: &p,
+        reply: &g,
+        reasoning_expected: false,
+        cache_salt: Some(salt_a),
+        page_base: 0,
+        pages: &lane_pages,
+    };
+    let plan_a = serving
+        .reply_plan(&turn_a, p_len)
+        .expect("matching salt A plans reply leaf");
+    let row_a = serving.reply_row(Some(plan_a.parent)).expect("free row");
+    assert_eq!(
+        serving.store_reply_row(row_a, &turn_a, plan_a, Some(&mut lane)),
+        Ok(())
+    );
+
+    // Turn 2 continues P + G: salt A hits P + G; salt B and unsalted miss completely.
+    let mut next_turn = p.clone();
+    next_turn.extend_from_slice(&g);
+    next_turn.extend_from_slice(&[9991, 9992, 9993]);
+    let sampling = ember_core::stage::Sampling::default();
+
+    let hit_a = serving
+        .prefix_admit_single_with_salt(
+            PrefixRoute::ChatCompletions,
+            &next_turn,
+            8,
+            false,
+            false,
+            &[],
+            false,
+            false,
+            false,
+            PrefixOwnership::Single,
+            true,
+            TestControls::default(),
+            &sampling,
+            Some(salt_a),
+        )
+        .expect("admit salt A reply continuation");
+    assert_eq!(hit_a.resume.prefix_len, p_len + g.len());
+    serving.prefix_abandon(
+        hit_a.ticket,
+        hit_a.resume.prefix_slot,
+        hit_a.resume.snapshot_slot,
+    );
+
+    for other in [Some(salt_b), None] {
+        let miss = serving
+            .prefix_admit_single_with_salt(
+                PrefixRoute::ChatCompletions,
+                &next_turn,
+                8,
+                false,
+                false,
+                &[],
+                false,
+                false,
+                false,
+                PrefixOwnership::Single,
+                true,
+                TestControls::default(),
+                &sampling,
+                other,
+            )
+            .expect("admit isolated reply continuation");
+        assert_eq!(
+            miss.resume.prefix_len, 0,
+            "salt A reply leaf must never hit for {other:?}"
+        );
+        serving.prefix_abandon(
+            miss.ticket,
+            miss.resume.prefix_slot,
+            miss.resume.snapshot_slot,
+        );
+    }
+}
+
+#[test]
+fn expected_endpoint_skips_suppress_repeat_logs_while_preserving_exact_metrics() {
+    let mut serving = reply_continue_serving();
+    assert!(Serving::reply_skip_is_expected("no_render_evidence"));
+    assert!(Serving::reply_skip_is_expected("host_stop"));
+    assert!(Serving::reply_skip_is_expected("ended_early"));
+    assert!(!Serving::reply_skip_is_expected("pipeline_busy"));
+    assert!(!Serving::reply_skip_is_expected("no_ring"));
+    assert!(!Serving::reply_skip_is_expected("device"));
+
+    // First expected skip emits one diagnostic line; repeats stay quiet
+    // while keeping exact counter totals.
+    assert!(serving.reply_skip_endpoint(0, "no_render_evidence"));
+    for slot in 1..64i64 {
+        assert!(!serving.reply_skip_endpoint(slot, "no_render_evidence"));
+    }
+    assert_eq!(
+        serving
+            .metrics
+            .reply_skips_by_reason
+            .get("no_render_evidence"),
+        Some(&64)
+    );
+    assert_eq!(serving.metrics.reply_rows_skipped, 64);
+
+    // Unexpected runtime skips always emit a warning.
+    assert!(serving.reply_skip_endpoint(0, "pipeline_busy"));
+    assert!(serving.reply_skip_endpoint(1, "pipeline_busy"));
+    assert_eq!(
+        serving.metrics.reply_skips_by_reason.get("pipeline_busy"),
+        Some(&2)
+    );
+    assert_eq!(serving.metrics.reply_rows_skipped, 66);
+}
+
+#[test]
+fn burst_skips_thinking_lanes_without_render_evidence_and_preserves_clocks_and_metrics() {
+    let mut serving = reply_continue_serving();
+    let mut lanes: Vec<Live> = (0..4)
+        .map(|slot| {
+            let (conn, _client) = pair();
+            let mut lane = test_live(conn);
+            lane.slot = slot;
+            lane.ids = prompt(300).into();
+            lane.state_arm = StateArm::Speculative;
+            lane.exact_end_ok = false;
+            let mut sidecar = mtp_test_sidecar();
+            sidecar.lane.end = Some(ember_core::mtp::End::Length);
+            sidecar.lane.consumed = 350;
+            sidecar.lane.text = vec![7; 50];
+            lane.mtp = Some(sidecar);
+            lane
+        })
+        .collect();
+    let clock_before = serving.turn_clock;
+    serving.publish_lane_replies_batch(&mut lanes);
+    assert_eq!(serving.turn_clock, clock_before + 4);
+    assert_eq!(serving.metrics.reply_rows_stored, 0);
+    assert_eq!(serving.metrics.reply_rows_skipped, 4);
+    assert_eq!(
+        serving
+            .metrics
+            .reply_skips_by_reason
+            .get("no_render_evidence"),
+        Some(&4)
     );
 }

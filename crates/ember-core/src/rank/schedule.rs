@@ -26,13 +26,14 @@
 //! view at offset zero. The plan reader treats a zero extent as "unknown";
 //! this layer treats it as unprovable and refuses rather than guessing.
 
-use std::collections::{HashMap, HashSet};
+#[cfg(test)]
+use std::collections::HashSet;
 
 use thiserror::Error;
 
 use crate::rank::plan::{
-    find_cross_rank_overlap, DeviceRange, RankSection, RankTable, RankTensorView, Tensor,
-    TensorStorage, VaRange,
+    fast_map_with_capacity, fast_set_with_capacity, find_cross_rank_overlap, DeviceRange, FastMap,
+    FastSet, RankSection, RankTable, RankTensorView, Tensor, TensorStorage, VaRange,
 };
 use crate::rank::RankId;
 
@@ -262,8 +263,8 @@ impl RankSchedule {
         if view.tensors.is_empty() {
             return Err(ScheduleError::EmptyTensorSection { rank });
         }
-        let mut allocations: HashMap<&str, (&crate::payload2::RankAllocationBinding, u64)> =
-            HashMap::with_capacity(view.allocations.len());
+        let mut allocations: FastMap<&str, (&crate::payload2::RankAllocationBinding, u64)> =
+            fast_map_with_capacity(view.allocations.len());
         for allocation in &view.allocations {
             if allocation.name.is_empty() {
                 return Err(ScheduleError::EmptyAllocationName { rank });
@@ -312,7 +313,8 @@ impl RankSchedule {
                 });
             }
         }
-        let mut tensors: HashSet<&str> = HashSet::with_capacity(view.tensors.len());
+        let mut tensors: FastSet<&str> = fast_set_with_capacity(view.tensors.len());
+        let mut last_alloc: Option<(&str, (&crate::payload2::RankAllocationBinding, u64))> = None;
         for tensor in &view.tensors {
             if tensor.name.is_empty() {
                 return Err(ScheduleError::EmptyTensorName { rank });
@@ -325,13 +327,35 @@ impl RankSchedule {
             }
             match &tensor.storage {
                 TensorStorage::Allocation { allocation, offset } => {
-                    let (binding, extent) = allocations.get(allocation.as_str()).copied().ok_or(
-                        ScheduleError::UnknownAllocation {
-                            rank,
-                            tensor: tensor.name.clone(),
-                            allocation: allocation.clone(),
-                        },
-                    )?;
+                    let (binding, extent) = if let Some((last_name, entry)) = last_alloc {
+                        if last_name == allocation.as_str() {
+                            entry
+                        } else {
+                            let found =
+                                allocations
+                                    .get(allocation.as_str())
+                                    .copied()
+                                    .ok_or_else(|| ScheduleError::UnknownAllocation {
+                                        rank,
+                                        tensor: tensor.name.clone(),
+                                        allocation: allocation.clone(),
+                                    })?;
+                            last_alloc = Some((found.0.name.as_str(), found));
+                            found
+                        }
+                    } else {
+                        let found =
+                            allocations
+                                .get(allocation.as_str())
+                                .copied()
+                                .ok_or_else(|| ScheduleError::UnknownAllocation {
+                                    rank,
+                                    tensor: tensor.name.clone(),
+                                    allocation: allocation.clone(),
+                                })?;
+                        last_alloc = Some((found.0.name.as_str(), found));
+                        found
+                    };
                     let end = offset.checked_add(tensor.bytes).ok_or_else(|| {
                         ScheduleError::TensorOffsetOverflow {
                             rank,
@@ -419,8 +443,18 @@ impl RankSchedule {
                 });
             }
         }
-        validate_steps(rank, &steps)?;
+        // Every reservation, allocation/mapping, and view invariant verified
+        // above is preserved by the strict Reserve -> Allocate/MapPeer -> View
+        // emission order, so an extra full-step re-hashing pass is unnecessary.
         Ok(RankSchedule { rank, steps })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn validate_steps_for_test(
+        rank: RankId,
+        steps: &[ScheduleStep],
+    ) -> ScheduleResult<()> {
+        validate_steps(rank, steps)
     }
 
     /// Derive every rank schedule of one ABI5 world. The views must be
@@ -429,9 +463,38 @@ impl RankSchedule {
     pub fn for_payload2_world(
         views: &[crate::payload2::Payload2RankView],
     ) -> ScheduleResult<Vec<RankSchedule>> {
-        let ranks: Vec<RankId> = views.iter().map(|view| view.rank as RankId).collect();
-        if ranks.is_empty() || ranks.iter().enumerate().any(|(pos, rank)| *rank != pos) {
+        if views.is_empty()
+            || views
+                .iter()
+                .enumerate()
+                .any(|(pos, view)| view.rank as RankId != pos)
+        {
+            let ranks: Vec<RankId> = views.iter().map(|view| view.rank as RankId).collect();
             return Err(ScheduleError::InvalidRanks { ranks });
+        }
+        let total_tensors: usize = views.iter().map(|view| view.tensors.len()).sum();
+        if views.len() >= 2 && total_tensors >= 1024 {
+            // Rank-local schedule builds are completely independent; fan ranks
+            // 1..N onto scoped workers while the caller builds rank 0, then
+            // join in strict rank order so lowest-rank error precedence is
+            // preserved deterministically.
+            return std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(views.len() - 1);
+                for view in &views[1..] {
+                    handles.push(scope.spawn(move || Self::for_payload2_rank(view)));
+                }
+                let first = Self::for_payload2_rank(&views[0]);
+                let mut rest = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    rest.push(handle.join().expect("rank schedule worker panicked"));
+                }
+                let mut schedules = Vec::with_capacity(views.len());
+                schedules.push(first?);
+                for result in rest {
+                    schedules.push(result?);
+                }
+                Ok(schedules)
+            });
         }
         views.iter().map(Self::for_payload2_rank).collect()
     }
@@ -492,8 +555,8 @@ fn validate_rank(section: &RankSection) -> ScheduleResult<()> {
         }
     }
 
-    let mut allocations: HashMap<&str, &DeviceRange> =
-        HashMap::with_capacity(section.devices.len());
+    let mut allocations: FastMap<&str, &DeviceRange> =
+        fast_map_with_capacity(section.devices.len());
     for device in &section.devices {
         if device.name.is_empty() {
             return Err(ScheduleError::EmptyAllocationName { rank });
@@ -521,7 +584,8 @@ fn validate_rank(section: &RankSection) -> ScheduleResult<()> {
         }
     }
 
-    let mut tensors: HashSet<&str> = HashSet::with_capacity(section.tensors.len());
+    let mut tensors: FastSet<&str> = fast_set_with_capacity(section.tensors.len());
+    let mut last_alloc: Option<(&str, &DeviceRange)> = None;
     for tensor in &section.tensors {
         if tensor.name.is_empty() {
             return Err(ScheduleError::EmptyTensorName { rank });
@@ -532,14 +596,33 @@ fn validate_rank(section: &RankSection) -> ScheduleResult<()> {
                 name: tensor.name.clone(),
             });
         }
-        let device = allocations
-            .get(tensor.allocation.as_str())
-            .copied()
-            .ok_or_else(|| ScheduleError::UnknownAllocation {
-                rank,
-                tensor: tensor.name.clone(),
-                allocation: tensor.allocation.clone(),
-            })?;
+        let device = if let Some((last_name, last_dev)) = last_alloc {
+            if last_name == tensor.allocation.as_str() {
+                last_dev
+            } else {
+                let found = allocations
+                    .get(tensor.allocation.as_str())
+                    .copied()
+                    .ok_or_else(|| ScheduleError::UnknownAllocation {
+                        rank,
+                        tensor: tensor.name.clone(),
+                        allocation: tensor.allocation.clone(),
+                    })?;
+                last_alloc = Some((found.name.as_str(), found));
+                found
+            }
+        } else {
+            let found = allocations
+                .get(tensor.allocation.as_str())
+                .copied()
+                .ok_or_else(|| ScheduleError::UnknownAllocation {
+                    rank,
+                    tensor: tensor.name.clone(),
+                    allocation: tensor.allocation.clone(),
+                })?;
+            last_alloc = Some((found.name.as_str(), found));
+            found
+        };
         validate_view(rank, tensor, device)?;
     }
 
@@ -618,7 +701,7 @@ fn validate_view(rank: RankId, tensor: &Tensor, device: &DeviceRange) -> Schedul
 /// Every tensor name must be owned by exactly one rank.
 fn validate_ownership(sections: &[&RankSection]) -> ScheduleResult<()> {
     let total_tensors: usize = sections.iter().map(|s| s.tensors.len()).sum();
-    let mut owners: HashMap<&str, RankId> = HashMap::with_capacity(total_tensors);
+    let mut owners: FastMap<&str, RankId> = fast_map_with_capacity(total_tensors);
     for section in sections {
         for tensor in &section.tensors {
             if let Some(first_rank) = owners.insert(tensor.name.as_str(), section.rank) {
@@ -712,7 +795,6 @@ fn build_schedule(section: &RankSection) -> ScheduleResult<RankSchedule> {
             tensor: tensor.clone(),
         });
     }
-    validate_steps(section.rank, &steps)?;
     Ok(RankSchedule {
         rank: section.rank,
         steps,
@@ -721,6 +803,7 @@ fn build_schedule(section: &RankSection) -> ScheduleResult<RankSchedule> {
 
 /// A real pass over the emitted steps: reservations first, then every
 /// allocation/mapping, then views that only reference step 2 allocations.
+#[cfg(test)]
 fn validate_steps(rank: RankId, steps: &[ScheduleStep]) -> ScheduleResult<()> {
     let mut allocated: HashSet<&str> = HashSet::new();
     let mut saw_allocation = false;

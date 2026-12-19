@@ -1,4 +1,4 @@
-//! `--reply-continue`.
+//! `--reply-continue` (david/ember#998, "carry the reply forward").
 //!
 //! A turn's next prompt is its own prompt, the reply the model generated as
 //! the template re-renders it, and the new messages. `--exact-continue` keeps
@@ -9,9 +9,144 @@
 //! does not continue the reply entry's tokens and falls back to the exact-P
 //! entry, exactly as without the flag.
 //!
-//! Two parts:
+//! Two parts (docs/1049-reply-continue.md):
+//!
+//! - [`normalise_replayed_replies`]: the stateless render rule that makes the
+//!   re-render equal to what the model emitted for the two recorded
+//!   divergence classes (omp's `"."` placeholder, Ember's kept `"\n\n"`
+//!   separator).
+//! - [`Serving::publish_lane_reply`]: one `snapshot` launch of the finished
+//!   speculative lane's live state row into a fresh ring row, stored as a
+//!   `reply` leaf under the turn's exact-P entry.
 use super::*;
 
+mod burst;
+
+pub(crate) struct ReplyContinueGate {
+    stored_since_hit: u64,
+    deferred_since_probe: u64,
+    /// Remaining GPU device overflow credits for speculative reply rows.
+    /// Starts at `INITIAL_DEVICE_CREDIT` (`1`) so single-turn and hot
+    /// `--reply-continue` workloads place their first reply row on device;
+    /// each unhit store spends 1 credit and once depleted (`0`), subsequent
+    /// speculative reply rows steer to pinned host overflow so hot exact
+    /// prompt-boundary checkpoints keep GPU device overflow rows.
+    device_credit: u64,
+}
+
+impl Default for ReplyContinueGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReplyContinueGate {
+    /// Store every eligible reply row until this many consecutive stores have
+    /// occurred with zero reply-row admission hits.
+    pub(crate) const FULL_WINDOW: u64 = 32;
+    const PROBE_TIER1_END: u64 = Self::FULL_WINDOW + 8;
+    const PROBE_TIER2_END: u64 = Self::PROBE_TIER1_END + 8;
+    const PROBE_STRIDE_1: u64 = 8;
+    const PROBE_STRIDE_2: u64 = 32;
+    const PROBE_STRIDE_3: u64 = 64;
+    const INITIAL_DEVICE_CREDIT: u64 = 1;
+    const HOT_HIT_WINDOW: u64 = 8;
+    const HOT_HIT_CREDIT: u64 = 4;
+    const ISOLATED_HIT_CREDIT: u64 = 1;
+    const MAX_DEVICE_CREDIT: u64 = 128;
+
+    pub(crate) const fn new() -> Self {
+        Self {
+            stored_since_hit: 0,
+            deferred_since_probe: 0,
+            device_credit: Self::INITIAL_DEVICE_CREDIT,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn probe_stride(&self) -> u64 {
+        if self.stored_since_hit < Self::FULL_WINDOW {
+            1
+        } else if self.stored_since_hit < Self::PROBE_TIER1_END {
+            Self::PROBE_STRIDE_1
+        } else if self.stored_since_hit < Self::PROBE_TIER2_END {
+            Self::PROBE_STRIDE_2
+        } else {
+            Self::PROBE_STRIDE_3
+        }
+    }
+
+    /// Whether speculative reply rows should prefer pinned host overflow over
+    /// GPU device overflow rows to keep device capacity free for hot exact
+    /// checkpoints, accounting for `pending` already-queued reply rows in an
+    /// unflushed sub-burst whose `record_store()` has not yet run.
+    #[inline]
+    pub(crate) fn prefers_host_overflow_with_pending(&self, pending: u64) -> bool {
+        self.device_credit <= pending
+    }
+
+    /// Whether speculative reply rows should prefer pinned host overflow over
+    /// GPU device overflow rows (`pending == 0`).
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn prefers_host_overflow(&self) -> bool {
+        self.prefers_host_overflow_with_pending(0)
+    }
+
+    /// Decide whether the current eligible turn should spend a decode-end
+    /// `snapshot` + overflow copy to store a reply row.
+    pub(crate) fn should_store(&mut self) -> bool {
+        let stride = self.probe_stride();
+        if stride <= 1 {
+            return true;
+        }
+        self.deferred_since_probe = self.deferred_since_probe.saturating_add(1);
+        if self.deferred_since_probe >= stride {
+            self.deferred_since_probe = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Record that a reply row was actually stored in the prefix cache.
+    pub(crate) fn record_store(&mut self) {
+        self.stored_since_hit = self.stored_since_hit.saturating_add(1);
+        self.deferred_since_probe = 0;
+        self.device_credit = self.device_credit.saturating_sub(1);
+    }
+
+    /// Record an admission hit against a stored reply row: immediately restore
+    /// full 100% storage and grant GPU device overflow credit (larger grant
+    /// when hits recur within `HOT_HIT_WINDOW` stores).
+    pub(crate) fn note_hit(&mut self) {
+        let grant = if self.stored_since_hit < Self::HOT_HIT_WINDOW {
+            Self::HOT_HIT_CREDIT
+        } else {
+            Self::ISOLATED_HIT_CREDIT
+        };
+        self.device_credit = self
+            .device_credit
+            .saturating_add(grant)
+            .min(Self::MAX_DEVICE_CREDIT);
+        self.stored_since_hit = 0;
+        self.deferred_since_probe = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stored_since_hit(&self) -> u64 {
+        self.stored_since_hit
+    }
+
+    #[cfg(test)]
+    pub(crate) fn device_credit(&self) -> u64 {
+        self.device_credit
+    }
+}
+
+/// The content omp substitutes for whitespace-only text when an assistant
+/// message carries tool calls (`requiresAssistantContentForToolCalls`). The
+/// model emitted no text there, only the calls separator.
 const TOOL_CALL_PLACEHOLDER: &str = ".";
 
 /// The separator the DSML encoder writes between an assistant message's
@@ -23,7 +158,13 @@ const CALLS_SEPARATOR: &str = "\n\n";
 ///
 /// The model emits `content` + `"\n\n"` + the DSML calls block. Two recorded
 /// rewrites of that content break a byte-exact re-render (506/506 recorded
-/// replies):
+/// replies, docs/1049-reply-continue.md §1):
+///
+/// - content exactly `"."`: omp's placeholder for an empty text part. The
+///   model emitted no text, so it renders as empty.
+/// - content ending in `"\n\n"`: Ember's native parser keeps the model's
+///   separator in `content` and the encoder writes it again. One trailing
+///   separator is dropped, so the encoder's own is the only one.
 ///
 /// Only assistant messages with tool calls change; a message without calls
 /// has no separator to double and no placeholder.
@@ -66,30 +207,274 @@ pub(crate) fn only_child_is_reply(
 /// Whether any cached entry names `slot` as its chain parent.
 #[inline]
 fn slot_has_child(cached: &std::collections::VecDeque<CachedPrefix>, slot: i64) -> bool {
-    cached.iter().any(|entry| entry.parent_slot() == Some(slot))
+    let (s0, s1) = cached.as_slices();
+    s0.iter()
+        .chain(s1.iter())
+        .any(|entry| entry.parent_slot() == Some(slot))
 }
 
-/// Sorted, deduplicated `(slot, first_index)` lookup table preserving the
-/// first-occurrence semantics of `HashMap::entry(slot).or_insert(...)`.
-fn build_first_slot_index(cached: &std::collections::VecDeque<CachedPrefix>) -> Vec<(i64, usize)> {
-    let mut index: Vec<(i64, usize)> = cached
-        .iter()
-        .enumerate()
-        .map(|(i, entry)| (entry.slot, i))
-        .collect();
-    index.sort_unstable();
-    index.dedup_by_key(|(slot, _)| *slot);
-    index
+/// Dense slot-index cap (`0..32_768`) shared with [`crate::serve::cache::DENSE_SLOT_LIMIT`],
+/// covering C64–C2048 snapshot rings plus device/host virtual overflow slots without
+/// per-call heap allocation or sorting.
+const REPLY_DENSE_SLOT_LIMIT: usize = crate::serve::cache::DENSE_SLOT_LIMIT;
+
+/// Maximum retained capacity on auxiliary thread-local scratch vectors after
+/// transient high-water spikes.
+const REPLY_SCRATCH_RETAIN_AUX: usize = 4_096;
+/// Steady-state retained dense-slot table length (`4,096 × 16 B = 64 KiB` per
+/// thread; transient C2048 spikes up to `32,768 × 16 B = 512 KiB` shrink back
+/// after `REPLY_SCRATCH_SHRINK_STREAK` consecutive small-span calls), sharing
+/// the exact hysteresis policy of [`crate::serve::cache::DENSE_RETAIN_SLOTS`].
+const REPLY_SCRATCH_RETAIN_SLOTS: usize = crate::serve::cache::DENSE_RETAIN_SLOTS;
+const REPLY_SCRATCH_SHRINK_STREAK: u32 = crate::serve::cache::DENSE_SHRINK_STREAK;
+
+/// Per-process seeded SplitMix64 hasher for sparse fallback slot maps/sets
+/// when synthetic fixtures or wide ranges exceed `0..REPLY_DENSE_SLOT_LIMIT`.
+struct SeededSlotHasher {
+    state: u64,
 }
 
-/// Sorted, deduplicated list of parent slots referenced by `cached`.
-fn build_sorted_parents(cached: &std::collections::VecDeque<CachedPrefix>) -> Vec<i64> {
-    let mut parents: Vec<i64> = cached
-        .iter()
-        .filter_map(CachedPrefix::parent_slot)
-        .collect();
-    parents.sort_unstable();
-    parents.dedup();
+impl SeededSlotHasher {
+    #[inline]
+    fn process_seed() -> u64 {
+        static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *SEED.get_or_init(|| {
+            use std::collections::hash_map::RandomState;
+            use std::hash::{BuildHasher, Hasher};
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(0x9e37_79b9_7f4a_7c15);
+            h.finish()
+        })
+    }
+
+    #[inline]
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    #[inline]
+    fn mix64(mut z: u64) -> u64 {
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
+impl std::hash::Hasher for SeededSlotHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.state;
+        for &b in bytes {
+            h = Self::mix64(h.rotate_left(13) ^ u64::from(b).wrapping_add(0x9e37_79b9_7f4a_7c15));
+        }
+        self.state = h;
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.state = Self::mix64(self.state ^ i.wrapping_add(0x9e37_79b9_7f4a_7c15));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SeededSlotBuildHasher {
+    seed: u64,
+}
+
+impl Default for SeededSlotBuildHasher {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            seed: SeededSlotHasher::process_seed(),
+        }
+    }
+}
+
+impl std::hash::BuildHasher for SeededSlotBuildHasher {
+    type Hasher = SeededSlotHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        SeededSlotHasher::new(self.seed)
+    }
+}
+
+type SeededSlotMap<V> = std::collections::HashMap<i64, V, SeededSlotBuildHasher>;
+type SeededSlotSet = std::collections::HashSet<i64, SeededSlotBuildHasher>;
+
+#[derive(Clone, Copy, Default)]
+struct ReplyDenseSlot {
+    first_gen: u32,
+    first_idx: u32,
+    child_gen: u32,
+    path_gen: u32,
+}
+
+/// Lazily sized, generation-stamped per-thread scratch for O(N) zero-allocation
+/// reply-leaf topology checks (`stale_reply_leaves`, `spare_reply_leaf_pages`,
+/// `reply_leaf_victim_iter`, and multi-slot `retire_reply_slots`).
+///
+/// Per-thread `slots` retention budget:
+/// - Small-span workloads (`last_peak_slot <= REPLY_SCRATCH_RETAIN_SLOTS` = `4,096`):
+///   `slots` shrinks back to `4,096 × 16 B = 64 KiB` per thread after
+///   `REPLY_SCRATCH_SHRINK_STREAK` (`64`) consecutive small-span calls.
+/// - Sustained C1024/C2048 virtual-overflow spans (`~10.8k–21k` slots, where
+///   `last_peak_slot > 4,096` on every call): `slots` stays resident at
+///   `32,768 × 16 B = 512 KiB` per serving thread (matching
+///   `serve::cache::index::DenseScratch`) until spans drop to `<= 4,096` for
+///   `64` consecutive calls.
+struct ReplyScratch {
+    gen: u32,
+    small_streak: u32,
+    last_peak_slot: usize,
+    slots: Vec<ReplyDenseSlot>,
+    reply_cands: Vec<(i64, i64)>,
+    spare_cands: Vec<(i64, u64)>,
+    victim_indices: Vec<usize>,
+    /// Lazily reused overflow candidate buffer for out-of-range slots in
+    /// `spare_reply_leaf_pages`; stays empty (`0 B`) for in-range `0..32,768` slots.
+    overflow_cands: Vec<(i64, u64)>,
+    /// Lazily initialized/reused seeded set for out-of-range parent slots in
+    /// `spare_reply_leaf_pages`; stays `None` for in-range `0..32,768` slots.
+    overflow_parents: Option<SeededSlotSet>,
+}
+
+impl ReplyScratch {
+    const fn new() -> Self {
+        Self {
+            gen: 0,
+            small_streak: 0,
+            last_peak_slot: 0,
+            slots: Vec::new(),
+            reply_cands: Vec::new(),
+            spare_cands: Vec::new(),
+            victim_indices: Vec::new(),
+            overflow_cands: Vec::new(),
+            overflow_parents: None,
+        }
+    }
+
+    #[inline]
+    fn next_gen(&mut self) -> u32 {
+        self.last_peak_slot = 0;
+        crate::serve::cache::advance_dense_gen(&mut self.gen, || {
+            for slot in &mut self.slots {
+                slot.first_gen = 0;
+                slot.child_gen = 0;
+                slot.path_gen = 0;
+            }
+        })
+    }
+
+    #[inline]
+    fn ensure_slot(&mut self, slot: usize) -> &mut ReplyDenseSlot {
+        if slot >= self.last_peak_slot {
+            self.last_peak_slot = slot + 1;
+        }
+        if slot >= self.slots.len() {
+            let new_len = crate::serve::cache::dense_grown_len(slot);
+            self.slots.resize(new_len, ReplyDenseSlot::default());
+        }
+        &mut self.slots[slot]
+    }
+
+    #[inline]
+    fn trim_aux(&mut self) {
+        self.reply_cands.clear();
+        if self.reply_cands.capacity() > REPLY_SCRATCH_RETAIN_AUX {
+            self.reply_cands.shrink_to(REPLY_SCRATCH_RETAIN_AUX);
+        }
+        self.spare_cands.clear();
+        if self.spare_cands.capacity() > REPLY_SCRATCH_RETAIN_AUX {
+            self.spare_cands.shrink_to(REPLY_SCRATCH_RETAIN_AUX);
+        }
+        self.victim_indices.clear();
+        if self.victim_indices.capacity() > REPLY_SCRATCH_RETAIN_AUX {
+            self.victim_indices.shrink_to(REPLY_SCRATCH_RETAIN_AUX);
+        }
+        self.overflow_cands.clear();
+        if self.overflow_cands.capacity() > REPLY_SCRATCH_RETAIN_AUX {
+            self.overflow_cands.shrink_to(REPLY_SCRATCH_RETAIN_AUX);
+        }
+        if let Some(parents) = self.overflow_parents.as_mut() {
+            parents.clear();
+            if parents.capacity() > REPLY_SCRATCH_RETAIN_AUX {
+                parents.shrink_to(REPLY_SCRATCH_RETAIN_AUX);
+            }
+        }
+        if self.slots.len() > REPLY_SCRATCH_RETAIN_SLOTS
+            && self.last_peak_slot <= REPLY_SCRATCH_RETAIN_SLOTS
+        {
+            self.small_streak = self.small_streak.saturating_add(1);
+            if self.small_streak >= REPLY_SCRATCH_SHRINK_STREAK {
+                self.slots.truncate(REPLY_SCRATCH_RETAIN_SLOTS);
+                self.slots.shrink_to_fit();
+                self.small_streak = 0;
+            }
+        } else {
+            self.small_streak = 0;
+        }
+    }
+}
+
+thread_local! {
+    static REPLY_SCRATCH: std::cell::RefCell<ReplyScratch> =
+        const { std::cell::RefCell::new(ReplyScratch::new()) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static RETIRE_FRONT_COMPACTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RETIRE_BACK_COMPACTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_reply_scratch() {
+    let _ = REPLY_SCRATCH.try_with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            scratch.gen = 0;
+            scratch.small_streak = 0;
+            scratch.last_peak_slot = 0;
+            scratch.slots = Vec::new();
+            scratch.reply_cands = Vec::new();
+            scratch.spare_cands = Vec::new();
+            scratch.victim_indices = Vec::new();
+        }
+    });
+}
+
+fn with_reply_scratch<R>(f: impl FnOnce(&mut ReplyScratch) -> R) -> Option<R> {
+    REPLY_SCRATCH
+        .try_with(|cell| {
+            cell.try_borrow_mut().ok().map(|mut scratch| {
+                let out = f(&mut scratch);
+                scratch.trim_aux();
+                out
+            })
+        })
+        .ok()
+        .flatten()
+}
+
+fn build_parent_set(cached: &std::collections::VecDeque<CachedPrefix>) -> SeededSlotSet {
+    let (s0, s1) = cached.as_slices();
+    let mut parents =
+        SeededSlotSet::with_capacity_and_hasher(cached.len(), SeededSlotBuildHasher::default());
+    for entry in s0.iter().chain(s1.iter()) {
+        if let Some(p) = entry.parent_slot() {
+            parents.insert(p);
+        }
+    }
     parents
 }
 
@@ -98,8 +483,9 @@ fn build_sorted_parents(cached: &std::collections::VecDeque<CachedPrefix>) -> Ve
 /// retirement, ahead of any exact checkpoint.
 ///
 /// Prunes against the running minimum `(last_used, seq, slot)` before checking
-/// `protect` or children, avoiding any `HashSet` allocation on typical caches
-/// while lazily switching to a sorted parent vector on deep adversarial runs.
+/// `protect` or children, avoiding any scratch touch on typical caches while
+/// lazily switching to an O(N) zero-allocation generation-stamped dense parent
+/// table (with seeded `HashSet` fallback for out-of-range slots) on deep runs.
 pub(crate) fn reply_leaf_victim_iter(
     cached: &std::collections::VecDeque<CachedPrefix>,
     members: impl IntoIterator<Item = usize>,
@@ -108,35 +494,67 @@ pub(crate) fn reply_leaf_victim_iter(
     const LINEAR_CHILD_BUDGET: usize = 4;
     let mut best: Option<(usize, (u64, u64, i64))> = None;
     let mut child_checks = 0usize;
-    let mut sorted_parents: Option<Vec<i64>> = None;
-    for index in members {
-        let entry = &cached[index];
-        if !entry.is_reply() || entry.in_use {
-            continue;
-        }
-        let key = (entry.last_used, entry.seq, entry.slot);
-        if let Some((_, best_key)) = best {
-            if key >= best_key {
+    let mut sparse_parents: Option<SeededSlotSet> = None;
+
+    let mut iter = members.into_iter();
+    let mut run_loop = |mut scratch: Option<&mut ReplyScratch>| {
+        let mut dense_gen: Option<u32> = None;
+        for index in &mut iter {
+            let entry = &cached[index];
+            if !entry.is_reply() || entry.in_use {
                 continue;
             }
+            let key = (entry.last_used, entry.seq, entry.slot);
+            if let Some((_, best_key)) = best {
+                if key >= best_key {
+                    continue;
+                }
+            }
+            if protect.contains(&entry.slot) {
+                continue;
+            }
+            let has_child = if child_checks < LINEAR_CHILD_BUDGET || cached.len() <= 64 {
+                child_checks += 1;
+                slot_has_child(cached, entry.slot)
+            } else {
+                match (
+                    usize::try_from(entry.slot)
+                        .ok()
+                        .filter(|&u| u < REPLY_DENSE_SLOT_LIMIT),
+                    scratch.as_deref_mut(),
+                ) {
+                    (Some(slot_u), Some(sc)) => {
+                        let g = *dense_gen.get_or_insert_with(|| {
+                            let g = sc.next_gen();
+                            let (s0, s1) = cached.as_slices();
+                            for other in s0.iter().chain(s1.iter()) {
+                                if let Some(p) = other.parent_slot() {
+                                    if let Ok(pu) = usize::try_from(p) {
+                                        if pu < REPLY_DENSE_SLOT_LIMIT {
+                                            sc.ensure_slot(pu).child_gen = g;
+                                        }
+                                    }
+                                }
+                            }
+                            g
+                        });
+                        slot_u < sc.slots.len() && sc.slots[slot_u].child_gen == g
+                    }
+                    _ => {
+                        let parents =
+                            sparse_parents.get_or_insert_with(|| build_parent_set(cached));
+                        parents.contains(&entry.slot)
+                    }
+                }
+            };
+            if !has_child {
+                best = Some((index, key));
+            }
         }
-        if protect.contains(&entry.slot) {
-            continue;
-        }
-        let has_child = if let Some(parents) = sorted_parents.as_ref() {
-            parents.binary_search(&entry.slot).is_ok()
-        } else if child_checks < LINEAR_CHILD_BUDGET || cached.len() <= 64 {
-            child_checks += 1;
-            slot_has_child(cached, entry.slot)
-        } else {
-            let parents = build_sorted_parents(cached);
-            let found = parents.binary_search(&entry.slot).is_ok();
-            sorted_parents = Some(parents);
-            found
-        };
-        if !has_child {
-            best = Some((index, key));
-        }
+    };
+
+    if with_reply_scratch(|sc| run_loop(Some(sc))).is_none() {
+        run_loop(None);
     }
     best.map(|(index, _)| index)
 }
@@ -154,11 +572,77 @@ pub(crate) fn reply_leaf_victim(
 
 /// Pages currently held by unpinned childless reply leaves (the spare room
 /// reply eviction can free without touching any exact checkpoint).
+///
+/// Keeps in-range slots (`0..REPLY_DENSE_SLOT_LIMIT`) on the O(N) dense table
+/// even when mixed fixtures include out-of-range reply or parent slots, routing
+/// only out-of-range entries into a lazily allocated seeded set.
 fn spare_reply_leaf_pages(cached: &std::collections::VecDeque<CachedPrefix>, page: usize) -> u64 {
+    if cached.is_empty() {
+        return 0;
+    }
+    if let Some(spare) = with_reply_scratch(|scratch| {
+        let g = scratch.next_gen();
+        scratch.spare_cands.clear();
+        scratch.overflow_cands.clear();
+        if let Some(parents) = scratch.overflow_parents.as_mut() {
+            parents.clear();
+        }
+        let (s0, s1) = cached.as_slices();
+        for entry in s0.iter().chain(s1.iter()) {
+            if entry.is_reply() && !entry.in_use {
+                let slot = entry.slot;
+                if usize::try_from(slot).is_ok_and(|u| u < REPLY_DENSE_SLOT_LIMIT) {
+                    scratch.spare_cands.push((slot, entry.pages(page)));
+                } else {
+                    scratch.overflow_cands.push((slot, entry.pages(page)));
+                }
+            }
+            if let Some(p) = entry.parent_slot() {
+                if let Ok(pu) = usize::try_from(p) {
+                    if pu < REPLY_DENSE_SLOT_LIMIT {
+                        scratch.ensure_slot(pu).child_gen = g;
+                        continue;
+                    }
+                }
+                scratch
+                    .overflow_parents
+                    .get_or_insert_with(|| {
+                        SeededSlotSet::with_hasher(SeededSlotBuildHasher::default())
+                    })
+                    .insert(p);
+            }
+        }
+        let mut spare = 0u64;
+        let slots = &scratch.slots;
+        for &(slot, pages) in &scratch.spare_cands {
+            let u = slot as usize;
+            if u >= slots.len() || slots[u].child_gen != g {
+                spare += pages;
+            }
+        }
+        if !scratch.overflow_cands.is_empty() {
+            if let Some(parents) = scratch.overflow_parents.as_ref() {
+                for &(slot, pages) in &scratch.overflow_cands {
+                    if !parents.contains(&slot) {
+                        spare += pages;
+                    }
+                }
+            } else {
+                for &(_, pages) in &scratch.overflow_cands {
+                    spare += pages;
+                }
+            }
+        }
+        spare
+    }) {
+        return spare;
+    }
+
+    let (s0, s1) = cached.as_slices();
     let mut stack_cands = [(0i64, 0u64); 32];
     let mut stack_len = 0usize;
     let mut heap_cands: Vec<(i64, u64)> = Vec::new();
-    for entry in cached {
+    for entry in s0.iter().chain(s1.iter()) {
         if entry.is_reply() && !entry.in_use {
             let item = (entry.slot, entry.pages(page));
             if heap_cands.is_empty() && stack_len < stack_cands.len() {
@@ -177,7 +661,7 @@ fn spare_reply_leaf_pages(cached: &std::collections::VecDeque<CachedPrefix>, pag
     }
     if heap_cands.is_empty() {
         let mut has_child_mask = 0u32;
-        for entry in cached {
+        for entry in s0.iter().chain(s1.iter()) {
             if let Some(p) = entry.parent_slot() {
                 for (i, &(slot, _)) in stack_cands[..stack_len].iter().enumerate() {
                     if slot == p {
@@ -194,10 +678,10 @@ fn spare_reply_leaf_pages(cached: &std::collections::VecDeque<CachedPrefix>, pag
         }
         return spare;
     }
-    let parents = build_sorted_parents(cached);
+    let parents = build_parent_set(cached);
     heap_cands
         .into_iter()
-        .filter(|(slot, _)| parents.binary_search(slot).is_err())
+        .filter(|(slot, _)| !parents.contains(slot))
         .map(|(_, pages)| pages)
         .sum()
 }
@@ -213,120 +697,420 @@ pub(crate) fn stale_reply_leaves(
     cached: &std::collections::VecDeque<CachedPrefix>,
     parent: i64,
 ) -> Vec<i64> {
-    const LINEAR_WALK_BUDGET: usize = 16;
-    let mut any_unpinned_reply = false;
-    let mut first_parent: Option<(bool, Option<i64>)> = None;
-    for entry in cached {
-        if entry.is_reply() && !entry.in_use {
-            any_unpinned_reply = true;
-        }
-        if first_parent.is_none() && entry.slot == parent {
-            first_parent = Some((entry.is_head(), entry.parent_slot()));
-        }
-    }
-    if !any_unpinned_reply {
+    if cached.is_empty() {
         return Vec::new();
     }
-    let Some((parent_is_head, mut current)) = first_parent else {
+    if cached.len() < u32::MAX as usize {
+        if let Some(Some(result)) = with_reply_scratch(|scratch| {
+            let g = scratch.next_gen();
+            scratch.reply_cands.clear();
+            let (s0, s1) = cached.as_slices();
+            for (idx, entry) in s0.iter().chain(s1.iter()).enumerate() {
+                let Ok(slot_u) = usize::try_from(entry.slot) else {
+                    return None;
+                };
+                if slot_u >= REPLY_DENSE_SLOT_LIMIT {
+                    return None;
+                }
+                let cell = scratch.ensure_slot(slot_u);
+                if cell.first_gen != g {
+                    cell.first_gen = g;
+                    cell.first_idx = idx as u32;
+                }
+                if let Some(p) = entry.parent_slot() {
+                    if entry.is_reply() && !entry.in_use {
+                        scratch.reply_cands.push((entry.slot, p));
+                    }
+                    if let Ok(pu) = usize::try_from(p) {
+                        if pu < REPLY_DENSE_SLOT_LIMIT {
+                            scratch.ensure_slot(pu).child_gen = g;
+                        }
+                    }
+                }
+            }
+            if scratch.reply_cands.is_empty() {
+                return Some(Vec::new());
+            }
+            let Ok(parent_u) = usize::try_from(parent) else {
+                return Some(Vec::new());
+            };
+            if parent_u >= scratch.slots.len() || scratch.slots[parent_u].first_gen != g {
+                return Some(Vec::new());
+            }
+            let parent_entry = &cached[scratch.slots[parent_u].first_idx as usize];
+            if parent_entry.is_head() {
+                return Some(Vec::new());
+            }
+            scratch.slots[parent_u].path_gen = g;
+            let mut current = parent_entry.parent_slot();
+            for _ in 1..=cached.len() {
+                let Some(slot) = current else {
+                    break;
+                };
+                let Ok(slot_u) = usize::try_from(slot) else {
+                    break;
+                };
+                if slot_u >= scratch.slots.len() || scratch.slots[slot_u].first_gen != g {
+                    break;
+                }
+                let entry = &cached[scratch.slots[slot_u].first_idx as usize];
+                if entry.is_head() || scratch.slots[slot_u].path_gen == g {
+                    break;
+                }
+                scratch.slots[slot_u].path_gen = g;
+                current = entry.parent_slot();
+            }
+            let slots = &scratch.slots;
+            let mut stale = Vec::new();
+            for &(cand_slot, cand_parent) in &scratch.reply_cands {
+                let in_path = usize::try_from(cand_parent)
+                    .ok()
+                    .is_some_and(|pu| pu < slots.len() && slots[pu].path_gen == g);
+                if in_path && slots[cand_slot as usize].child_gen != g {
+                    stale.push(cand_slot);
+                }
+            }
+            Some(stale)
+        }) {
+            return result;
+        }
+    }
+
+    // Sparse fallback for negative or >= REPLY_DENSE_SLOT_LIMIT slot ids.
+    let (s0, s1) = cached.as_slices();
+    let mut first_slot: SeededSlotMap<usize> =
+        SeededSlotMap::with_capacity_and_hasher(cached.len(), SeededSlotBuildHasher::default());
+    let mut parents: SeededSlotSet =
+        SeededSlotSet::with_capacity_and_hasher(cached.len(), SeededSlotBuildHasher::default());
+    let mut reply_cands: Vec<(i64, i64)> = Vec::new();
+    for (idx, entry) in s0.iter().chain(s1.iter()).enumerate() {
+        first_slot.entry(entry.slot).or_insert(idx);
+        if let Some(p) = entry.parent_slot() {
+            parents.insert(p);
+            if entry.is_reply() && !entry.in_use {
+                reply_cands.push((entry.slot, p));
+            }
+        }
+    }
+    if reply_cands.is_empty() {
+        return Vec::new();
+    }
+    let Some(&parent_idx) = first_slot.get(&parent) else {
         return Vec::new();
     };
-    if parent_is_head {
+    let parent_entry = &cached[parent_idx];
+    if parent_entry.is_head() {
         return Vec::new();
     }
-
-    let mut path_stack = [0i64; 32];
-    path_stack[0] = parent;
-    let mut path_len = 1usize;
-    let mut path_overflow: Option<std::collections::HashSet<i64>> = None;
-    let mut sorted_index: Option<Vec<(i64, usize)>> = None;
-
-    for step in 1..=cached.len() {
+    let mut path: SeededSlotSet =
+        SeededSlotSet::with_capacity_and_hasher(32, SeededSlotBuildHasher::default());
+    path.insert(parent);
+    let mut current = parent_entry.parent_slot();
+    for _ in 1..=cached.len() {
         let Some(slot) = current else {
             break;
         };
-        let found = if let Some(index) = sorted_index.as_ref() {
-            index
-                .binary_search_by_key(&slot, |(s, _)| *s)
-                .ok()
-                .map(|pos| &cached[index[pos].1])
-        } else if step < LINEAR_WALK_BUDGET || cached.len() <= 64 {
-            cached.iter().find(|entry| entry.slot == slot)
-        } else {
-            let index = build_first_slot_index(cached);
-            let entry = index
-                .binary_search_by_key(&slot, |(s, _)| *s)
-                .ok()
-                .map(|pos| &cached[index[pos].1]);
-            sorted_index = Some(index);
-            entry
-        };
-        let Some(entry) = found else {
+        let Some(&entry_idx) = first_slot.get(&slot) else {
             break;
         };
-        if entry.is_head() {
+        let entry = &cached[entry_idx];
+        if entry.is_head() || !path.insert(slot) {
             break;
-        }
-        if let Some(set) = path_overflow.as_mut() {
-            if !set.insert(slot) {
-                break;
-            }
-        } else if path_stack[..path_len].contains(&slot) {
-            break;
-        } else if path_len < path_stack.len() {
-            path_stack[path_len] = slot;
-            path_len += 1;
-        } else {
-            let mut set = std::collections::HashSet::with_capacity(path_len * 2);
-            set.extend(path_stack[..path_len].iter().copied());
-            set.insert(slot);
-            path_overflow = Some(set);
         }
         current = entry.parent_slot();
     }
-
-    let in_path = |slot: i64| match path_overflow.as_ref() {
-        Some(set) => set.contains(&slot),
-        None => path_stack[..path_len].contains(&slot),
-    };
     let mut stale = Vec::new();
-    for entry in cached {
-        if entry.is_reply() && !entry.in_use && entry.parent_slot().is_some_and(&in_path) {
-            stale.push(entry.slot);
+    for (cand_slot, cand_parent) in reply_cands {
+        if path.contains(&cand_parent) && !parents.contains(&cand_slot) {
+            stale.push(cand_slot);
         }
     }
-    if stale.is_empty() {
-        return stale;
-    }
-    if stale.len() == 1 {
-        if slot_has_child(cached, stale[0]) {
-            stale.clear();
+    stale
+}
+
+/// Fused single-pass check computing both:
+/// 1. `parent_will_fork_as_shared_head`: whether inserting reply `row` under
+///    `parent` turns `parent` into a non-root shared-head boundary
+///    (`had_child && (exact_children >= 3 || (exact_children == 2 && exact_child_has_child))`).
+/// 2. `parent_branch_state`: the first entry matching `parent` when its span
+///    equals `prompt_len`, preserving `(had_child, shared_or_forked)`.
+///
+/// Only when `exact_children == 2` does a second early-exit pass check whether
+/// either of the two exact child slots has a grandchild; for `exact_children >= 3`
+/// the predicate is already `true` and exits early without scanning grandchildren.
+pub(crate) fn parent_fork_and_branch_state(
+    cached: &std::collections::VecDeque<CachedPrefix>,
+    parent: i64,
+    row: i64,
+    prompt_len: usize,
+) -> (bool, Option<(bool, bool)>) {
+    let (s0, s1) = cached.as_slices();
+    let mut parent_had_child = false;
+    let mut first_parent_seen = false;
+    let mut parent_branch_state: Option<(bool, bool)> = None;
+    let mut exact_children = 0usize;
+    let mut exact_child_slots = [0i64; 2];
+
+    for entry in s0.iter().chain(s1.iter()) {
+        if entry.slot == parent {
+            if !first_parent_seen {
+                first_parent_seen = true;
+                if entry.key.span() == prompt_len {
+                    parent_branch_state = entry
+                        .link
+                        .map(|link| (link.had_child, link.shared_or_forked));
+                }
+            }
+            if !parent_had_child && entry.link.is_some_and(|link| link.had_child) {
+                parent_had_child = true;
+            }
         }
-        return stale;
+        if exact_children < 3
+            && entry.parent_slot() == Some(parent)
+            && entry.slot != row
+            && !entry.is_reply()
+        {
+            if exact_children < 2 {
+                exact_child_slots[exact_children] = entry.slot;
+            }
+            exact_children += 1;
+        }
+        if first_parent_seen && parent_had_child && exact_children >= 3 {
+            break;
+        }
     }
-    if stale.len() <= 64 {
-        let mut has_child_mask = 0u64;
-        for entry in cached {
-            if let Some(p) = entry.parent_slot() {
-                for (i, &cand) in stale.iter().enumerate() {
-                    if cand == p {
-                        has_child_mask |= 1u64 << i;
+
+    let parent_will_fork_as_shared_head = if !parent_had_child {
+        false
+    } else if exact_children >= 3 {
+        true
+    } else if exact_children == 2 {
+        let [c0, c1] = exact_child_slots;
+        s0.iter()
+            .chain(s1.iter())
+            .any(|grand| matches!(grand.parent_slot(), Some(p) if p == c0 || p == c1))
+    } else {
+        false
+    };
+    (parent_will_fork_as_shared_head, parent_branch_state)
+}
+
+/// Remove the first matching resident entry for each unique slot in `slots`
+/// in-place without reallocating `cached`, pushing extracted entries into
+/// `released` in exact `slots` order and preserving surviving deque order.
+pub(crate) fn extract_reply_slots_in_place(
+    cached: &mut std::collections::VecDeque<CachedPrefix>,
+    slots: &[i64],
+    released: &mut Vec<CachedPrefix>,
+) {
+    if slots.is_empty() || cached.is_empty() {
+        return;
+    }
+    if slots.len() == 1 {
+        let slot = slots[0];
+        let (s0, s1) = cached.as_slices();
+        if let Some(index) = s0
+            .iter()
+            .chain(s1.iter())
+            .position(|entry| entry.slot == slot)
+        {
+            released.extend(cached.remove(index));
+        }
+        return;
+    }
+
+    /// Two-ended minimal-shift in-place compaction over `cached` for strictly
+    /// ascending `victim_indices` (`len >= 2`), shifting only the shorter end
+    /// (`0..=max_idx` toward front or `min_idx..len` toward back) and yielding
+    /// every removed entry to `on_popped`.
+    fn compact_victims_in_place(
+        cached: &mut std::collections::VecDeque<CachedPrefix>,
+        victim_indices: &[usize],
+        mut on_popped: impl FnMut(CachedPrefix),
+    ) {
+        let k = victim_indices.len();
+        debug_assert!(k >= 2);
+        let len = cached.len();
+        let min_idx = victim_indices[0];
+        let max_idx = victim_indices[k - 1];
+        if max_idx < len - min_idx {
+            #[cfg(test)]
+            RETIRE_FRONT_COMPACTIONS.with(|c| c.set(c.get() + 1));
+            let mut write = max_idx + 1;
+            let mut p = k;
+            for read in (0..=max_idx).rev() {
+                if p > 0 && read == victim_indices[p - 1] {
+                    p -= 1;
+                } else {
+                    write -= 1;
+                    if write != read {
+                        cached.swap(write, read);
+                    }
+                }
+            }
+            debug_assert_eq!(write, k);
+            for _ in 0..k {
+                on_popped(
+                    cached
+                        .pop_front()
+                        .expect("compacted victim present at front"),
+                );
+            }
+        } else {
+            #[cfg(test)]
+            RETIRE_BACK_COMPACTIONS.with(|c| c.set(c.get() + 1));
+            let mut write = min_idx;
+            let mut p = 0usize;
+            for read in min_idx..len {
+                if p < k && read == victim_indices[p] {
+                    p += 1;
+                } else {
+                    if write != read {
+                        cached.swap(write, read);
+                    }
+                    write += 1;
+                }
+            }
+            debug_assert_eq!(write, len - k);
+            for _ in 0..k {
+                on_popped(cached.pop_back().expect("compacted victim present at back"));
+            }
+        }
+    }
+
+    if slots.len() <= 16 {
+        let mut unique_slots = 0usize;
+        for (i, &s) in slots.iter().enumerate() {
+            if !slots[..i].contains(&s) {
+                unique_slots += 1;
+            }
+        }
+        let mut matched_mask = 0u16;
+        let mut victim_indices = [0usize; 16];
+        let mut k = 0usize;
+        let (s0, s1) = cached.as_slices();
+        for (idx, entry) in s0.iter().chain(s1.iter()).enumerate() {
+            if let Some(pos) = slots.iter().position(|&slot| slot == entry.slot) {
+                let bit = 1u16 << pos;
+                if (matched_mask & bit) == 0 {
+                    matched_mask |= bit;
+                    victim_indices[k] = idx;
+                    k += 1;
+                    if k == unique_slots {
+                        break;
                     }
                 }
             }
         }
-        if has_child_mask != 0 {
-            let mut i = 0usize;
-            stale.retain(|_| {
-                let keep = (has_child_mask & (1u64 << i)) == 0;
-                i += 1;
-                keep
-            });
+        if k == 0 {
+            return;
         }
-        return stale;
+        if k == 1 {
+            released.extend(cached.remove(victim_indices[0]));
+            return;
+        }
+        let mut extracted: [Option<CachedPrefix>; 16] = std::array::from_fn(|_| None);
+        compact_victims_in_place(cached, &victim_indices[..k], |entry| {
+            let pos = slots
+                .iter()
+                .position(|&slot| slot == entry.slot)
+                .expect("compacted entry matches requested slot");
+            extracted[pos] = Some(entry);
+        });
+        released.extend(extracted.into_iter().take(slots.len()).flatten());
+        return;
     }
-    let parents = build_sorted_parents(cached);
-    stale.retain(|slot| parents.binary_search(slot).is_err());
-    stale
+
+    // Large batch (`slots.len() > 16`): zero-allocation dense path when all
+    // requested slots fit in `0..REPLY_DENSE_SLOT_LIMIT`, falling back to a
+    // seeded SplitMix64 map for negative/out-of-range slots.
+    if slots.len() < u32::MAX as usize
+        && slots
+            .iter()
+            .all(|&s| usize::try_from(s).is_ok_and(|u| u < REPLY_DENSE_SLOT_LIMIT))
+        && with_reply_scratch(|scratch| {
+            let g = scratch.next_gen();
+            let mut unique_slots = 0usize;
+            for (pos, &s) in slots.iter().enumerate() {
+                let cell = scratch.ensure_slot(s as usize);
+                if cell.first_gen != g {
+                    cell.first_gen = g;
+                    cell.first_idx = pos as u32;
+                    unique_slots += 1;
+                }
+            }
+            scratch.victim_indices.clear();
+            let (s0, s1) = cached.as_slices();
+            for (idx, entry) in s0.iter().chain(s1.iter()).enumerate() {
+                if let Ok(u) = usize::try_from(entry.slot) {
+                    if u < scratch.slots.len() {
+                        let cell = &mut scratch.slots[u];
+                        if cell.first_gen == g && cell.child_gen != g {
+                            cell.child_gen = g;
+                            scratch.victim_indices.push(idx);
+                            if scratch.victim_indices.len() == unique_slots {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let k = scratch.victim_indices.len();
+            if k == 0 {
+                return;
+            }
+            if k == 1 {
+                released.extend(cached.remove(scratch.victim_indices[0]));
+                return;
+            }
+            let mut ordered: Vec<(usize, CachedPrefix)> = Vec::with_capacity(k);
+            let slot_table = &scratch.slots;
+            compact_victims_in_place(cached, &scratch.victim_indices, |entry| {
+                let pos = slot_table[entry.slot as usize].first_idx as usize;
+                ordered.push((pos, entry));
+            });
+            ordered.sort_unstable_by_key(|(pos, _)| *pos);
+            released.extend(ordered.into_iter().map(|(_, entry)| entry));
+        })
+        .is_some()
+    {
+        return;
+    }
+
+    let mut order: SeededSlotMap<usize> =
+        SeededSlotMap::with_capacity_and_hasher(slots.len(), SeededSlotBuildHasher::default());
+    for (pos, &slot) in slots.iter().enumerate() {
+        order.entry(slot).or_insert(pos);
+    }
+    let unique_slots = order.len();
+    let mut matched = vec![false; slots.len()];
+    let mut victim_indices = Vec::with_capacity(unique_slots.min(cached.len()));
+    let (s0, s1) = cached.as_slices();
+    for (idx, entry) in s0.iter().chain(s1.iter()).enumerate() {
+        if let Some(&pos) = order.get(&entry.slot) {
+            if !matched[pos] {
+                matched[pos] = true;
+                victim_indices.push(idx);
+                if victim_indices.len() == unique_slots {
+                    break;
+                }
+            }
+        }
+    }
+    if victim_indices.is_empty() {
+        return;
+    }
+    if victim_indices.len() == 1 {
+        released.extend(cached.remove(victim_indices[0]));
+        return;
+    }
+    let mut ordered: Vec<(usize, CachedPrefix)> = Vec::with_capacity(victim_indices.len());
+    compact_victims_in_place(cached, &victim_indices, |entry| {
+        let pos = order[&entry.slot];
+        ordered.push((pos, entry));
+    });
+    ordered.sort_unstable_by_key(|(pos, _)| *pos);
+    released.extend(ordered.into_iter().map(|(_, entry)| entry));
 }
 
 /// Where the reply row's tail starts inside the lane's lease.
@@ -361,15 +1145,16 @@ pub(crate) struct ReplyTurn<'a> {
     /// never the pending terminal (G − 1).
     pub(crate) reply: &'a [u32],
     pub(crate) reasoning_expected: bool,
+    pub(crate) cache_salt: Option<crate::prefix_cache::CacheSalt>,
     pub(crate) page_base: i64,
     /// The lane's whole page list, prompt and decode.
     pub(crate) pages: &'a [i32],
 }
 
-/// The checks a reply store passed: its key and its exact-P parent.
+/// The checks a reply store passed: its key and its resident parent.
 pub(crate) struct ReplyPlan {
     key: PackageIdentity,
-    parent: i64,
+    pub(super) parent: i64,
     parent_pages: usize,
 }
 
@@ -392,39 +1177,38 @@ pub(crate) fn reply_end_keeps_row(end: Option<ember_core::mtp::End>, pending_is_
     }
 }
 
-/// The reply tokens a row at `consumed` holds: the published reply's prefix
-/// up to the state row's span.
+/// The reply tokens a row at `consumed` holds: the exact fed prefix matching
+/// the state row's snapshotted cursor (`prompt + reply == consumed`).
 ///
-/// The two ends can differ by a token or a few:
+/// The device state-transfer validator (`ignition/components/state_transfer.py`
+/// `_validate`) enforces strict equality `endpoint == Consumed[source]` on
+/// every `restore*` (both aligned and unaligned spans). Because the decode-end
+/// `snapshot*` stamps `Consumed[row] = consumed`:
 ///
-/// - a spent budget leaves the last sample pending, so the row's cursor is
-///   one token *behind* the published text;
-/// - a verification round can accept drafts *past* the terminal, so the
-///   cursor is ahead of it. `Lane::text` already stops at the terminal, and
-///   the KV for positions before it is unchanged, so the prefix is valid.
-///
-/// A short prefix inside the page the cursor already left is the one shape
-/// this row cannot serve: the snapshot wrote its partial page for the later
-/// endpoint, and a restore at the shorter span would read the wrong page slot
-/// (`snapshot_boundary`). A page-aligned prefix needs no partial page.
+/// - a spent budget leaves the last sample pending, so `text > fed` (the row's
+///   cursor is one token *behind* the published text): keying the row at
+///   `prompt + fed == consumed` is valid and restorable;
+/// - a verification round that committed drafts *past* the published text
+///   (`text < fed`, so `prompt + text < consumed`) cannot be restored at the
+///   shorter published span — `restore*` would fail with `status 3, error 72`
+///   (`error 3` in `_validate`). Skip storing the reply leaf
+///   (`snapshot_boundary`) so the lane falls back cleanly to its exact-P parent.
 pub(crate) fn reply_row_span(
     consumed: usize,
     prompt: usize,
     text: usize,
-    page: usize,
+    _page: usize,
 ) -> Result<usize, ReplySkip> {
     let fed = consumed
         .checked_sub(prompt)
         .ok_or("text_is_not_the_fed_reply")?;
-    if fed == 0 || text == 0 {
+    if fed == 0 {
         return Ok(0);
     }
-    let reply = text.min(fed);
-    let at = prompt + reply;
-    if reply < fed && !at.is_multiple_of(page) && at / page != consumed / page {
+    if text < fed {
         return Err("snapshot_boundary");
     }
-    Ok(reply)
+    Ok(fed)
 }
 
 impl Serving {
@@ -454,7 +1238,7 @@ impl Serving {
         // The answer is complete and queued: end a close-delimited response
         // now, so neither the client nor the world front (which publishes a
         // lane only once every rank's socket reached EOF) waits for the
-        // snapshot below.
+        // snapshot below (docs/1049-reply-continue.md §2, "C1 cost").
         lane.sink.end_response();
         let started = std::time::Instant::now();
         // One finished speculative turn: the row account's second age clock.
@@ -466,20 +1250,36 @@ impl Serving {
             .saturating_add(started.elapsed().as_micros() as u64);
     }
 
+    /// Whether a refused decode-end reply snapshot must still be stored
+    /// unverified for a cross-rank TP restore check. Under DP-EP (or single
+    /// rank) the refusal is rank-local and must be discarded immediately.
+    pub(crate) fn reply_snapshot_refusal_waits_for_world(&self) -> bool {
+        self.world
+            && self
+                .rank_world()
+                .is_some_and(|world| world.degree() > 1 && !world.parallelism().is_dp_ep())
+    }
+
     fn keep_lane_reply(&mut self, lane: &mut Live) {
-        let consumed = match self.reply_endpoint(lane) {
-            Ok(consumed) => consumed,
-            Err(reason) => return self.reply_skip(lane.slot, reason),
+        let (consumed, parent_span) = match self.reply_endpoint(lane) {
+            Ok(endpoint) => endpoint,
+            Err(reason) => {
+                let _ = self.reply_skip_endpoint(lane.slot, reason);
+                return;
+            }
         };
+        if !self.deterministic && !self.reply_continue_gate.should_store() {
+            return self.reply_skip_quiet("unused_backoff");
+        }
         let text = match lane.mtp.as_ref() {
             Some(sidecar) => sidecar.lane.text.clone(),
             None => return,
         };
-        // The row holds the published reply's prefix: a budget-capped lane
-        // can publish one token beyond the committed cursor, and a
-        // speculative round can accept drafts past the terminal, leaving the
-        // cursor *past* the published text. Both key the row at the valid
-        // prefix (`reply_row_span`), which the next render can carry.
+        // The row holds the exact fed reply up to `consumed`: a budget-capped
+        // lane can publish one token beyond the committed cursor (`text > fed`),
+        // which clips cleanly to `fed` (`prompt + fed == consumed`). If the
+        // device cursor advanced past the published text (`text < fed`), skip
+        // storing because `restore*` requires strict `endpoint == consumed`.
         let fed = match reply_row_span(
             consumed,
             lane.ids.len(),
@@ -494,16 +1294,17 @@ impl Serving {
             prompt: &lane.ids,
             reply,
             reasoning_expected: lane.reasoning_expected,
+            cache_salt: lane.cache_salt,
             page_base: lane.resume.page_base,
             pages: &lane.pages,
         };
-        let plan = match self.reply_plan(&turn) {
+        let plan = match self.reply_plan(&turn, parent_span) {
             Ok(plan) => plan,
             Err(reason) => return self.reply_skip(lane.slot, reason),
         };
         let stale = stale_reply_leaves(&self.cached, plan.parent);
         self.retire_reply_slots(&stale, "superseded");
-        let Some(row) = self.reply_row() else {
+        let Some(row) = self.reply_row(Some(plan.parent)) else {
             return self.reply_skip(lane.slot, "no_free_row");
         };
         // A virtual Ember row stages through a package transfer row: the
@@ -517,8 +1318,7 @@ impl Serving {
         let verified = match self.launch_reply_snapshot(lane, row, scratch, consumed) {
             Ok(None) => true,
             Ok(Some(refusal)) => {
-                let world = self.world && self.rank_world().is_some_and(|world| world.degree() > 1);
-                if !world {
+                if !self.reply_snapshot_refusal_waits_for_world() {
                     self.reserved_snapshots.remove(&row);
                     self.metrics.reply_rows_refused += 1;
                     serve_err!(
@@ -566,13 +1366,23 @@ impl Serving {
         }
     }
 
-    /// The committed endpoint a finished lane's state row holds, when it is
-    /// exactly the prompt followed by the published reply.
-    pub(crate) fn reply_endpoint(&self, lane: &Live) -> Result<usize, ReplySkip> {
+    /// The committed device cursor and the resident parent span this render
+    /// can extend. The parent is normally P. A cold first turn can instead
+    /// have deliberately checkpointed the shared head without losing the
+    /// renderer's evidence that the next turn reproduces P.
+    pub(crate) fn reply_endpoint(&self, lane: &Live) -> Result<(usize, usize), ReplySkip> {
         let sidecar = lane.mtp.as_ref().ok_or("dense")?;
-        if !lane.exact_end_ok {
+        let parent_span = if lane.exact_end_ok {
+            lane.ids.len()
+        } else if lane.cold_reply_head
+            && lane.session_boundary > 0
+            && lane.session_boundary < lane.ids.len()
+            && lane.cache_boundary == lane.session_boundary
+        {
+            lane.session_boundary
+        } else {
             return Err("no_render_evidence");
-        }
+        };
         if lane.failure.is_some() || lane.gone {
             return Err("ended_early");
         }
@@ -617,23 +1427,29 @@ impl Serving {
         {
             return Err("pipeline_busy");
         }
-        // The published reply need not end at the committed cursor: a pending
-        // last sample, or drafts a verification round accepted past the
-        // terminal. The row is keyed at the valid prefix; a short prefix in a
-        // page the cursor already left cannot be restored from this row
-        // (`snapshot_boundary`).
+        // A budget-capped lane may have one pending published token beyond
+        // `consumed` (`text > fed`), which clips cleanly to `prompt + fed ==
+        // consumed`. If `consumed` advanced past the published text (`text <
+        // fed`), `restore*` refuses any shorter endpoint with `status 3, error
+        // 72`, so reject with `snapshot_boundary` instead of storing a poisoned
+        // reply leaf.
         reply_row_span(
             consumed,
             prompt,
             sidecar.lane.text.len(),
             self.page_tokens.max(1),
         )?;
-        Ok(consumed)
+        Ok((consumed, parent_span))
     }
 
-    /// The reply row's key and its exact-P parent: a resident speculative
-    /// chain checkpoint of this conversation whose span is the prompt.
-    pub(crate) fn reply_plan(&self, turn: &ReplyTurn<'_>) -> Result<ReplyPlan, ReplySkip> {
+    /// Key the complete fed endpoint, even when a cold first turn checkpointed
+    /// the shared head instead of P. Only an immutable head of the same
+    /// lineage may parent such a row: no arbitrary shorter-boundary fallback.
+    pub(crate) fn reply_plan(
+        &self,
+        turn: &ReplyTurn<'_>,
+        parent_span: usize,
+    ) -> Result<ReplyPlan, ReplySkip> {
         let boot = self.prefix_boot.as_ref().ok_or("no_boot")?;
         let span = turn.prompt.len() + turn.reply.len();
         if boot.unknown_reason().is_some() || span == 0 {
@@ -642,7 +1458,11 @@ impl Serving {
         let mut fed = Vec::with_capacity(span);
         fed.extend_from_slice(turn.prompt);
         fed.extend_from_slice(turn.reply);
-        let key = boot.key(fed, prefix_render(turn.reasoning_expected, &self.render));
+        let key = boot.key_with_salt(
+            fed,
+            prefix_render(turn.reasoning_expected, &self.render),
+            turn.cache_salt,
+        );
         let fed_slice = key.prefix.tokens.as_slice();
         let parent = self
             .cached
@@ -652,7 +1472,9 @@ impl Serving {
                     && !entry.poisoned
                     && entry.lease.is_some()
                     && entry.arm == StateArm::Speculative
-                    && entry.key.span() == turn.prompt.len()
+                    && entry.key.span() == parent_span
+                    && (parent_span == turn.prompt.len()
+                        || (parent_span < turn.prompt.len() && entry.is_head()))
                     && same_session_lineage(entry, &key, fed_slice)
             })
             .ok_or("no_exact_parent")?;
@@ -706,24 +1528,34 @@ impl Serving {
         // would make the budget retire an exact entry for a reply row, which
         // the invariant forbids unless the retirement finds a reply leaf of
         // its own; refuse the store instead and let the lane run without one.
-        if let Some(branch) = crate::serve::cache::chain_branch_root(&self.cached, plan.parent) {
-            let members = crate::serve::cache::chain_branch_members(&self.cached, branch);
-            if members.len() + 1 > CHECKPOINTS_PER_CONVERSATION + 1
-                && reply_leaf_victim(&self.cached, &members, &[]).is_none()
-            {
-                return Err("budget");
+        // A new reply row can flip `plan.parent.link.shared_or_forked` from
+        // `false` to `true` when `plan.parent.link.had_child` is already set,
+        // turning `plan.parent` into a non-root shared-head boundary so the
+        // reply starts a fresh 1-entry branch. Because the incoming row is
+        // itself a reply (`is_reply() == true`), it does NOT increment
+        // `exact_children` or add a child under any exact child of
+        // `plan.parent`, so the post-insert shared-head rule matches
+        // `cache.rs::is_shared_head` / `index.rs::dense_is_shared_boundary`:
+        // `exact_children >= 3 || (exact_children >= 2 && exact_child_has_child)`.
+        let (parent_will_fork_as_shared_head, parent_branch_state) =
+            parent_fork_and_branch_state(&self.cached, plan.parent, row, turn.prompt.len());
+        if !parent_will_fork_as_shared_head
+            && !cache::branch_fits_budget(&self.cached, plan.parent, CHECKPOINTS_PER_CONVERSATION)
+        {
+            if let Some(branch) = cache::chain_branch_root(&self.cached, plan.parent) {
+                let members = cache::chain_branch_members(&self.cached, branch);
+                if members.len() + 1 > CHECKPOINTS_PER_CONVERSATION + 1
+                    && reply_leaf_victim(&self.cached, &members, &[]).is_none()
+                {
+                    return Err("budget");
+                }
             }
         }
-        let parent_branch_state = self
-            .cached
-            .iter()
-            .find(|entry| entry.slot == plan.parent)
-            .and_then(|entry| entry.link)
-            .map(|link| (link.had_child, link.shared_or_forked));
         let now_ms = self.cache_now_ms();
         let mut released = Vec::new();
         let mut victims = Vec::new();
-        let outcome = insert_checkpoint_releasing_with_victims(
+        let mut dropped_prefix_share: Option<ember_core::PageLease> = None;
+        let outcome = insert_checkpoint_releasing_with_victims_chain_and_share(
             &mut self.cached,
             self.page_tokens,
             capacity_pages,
@@ -744,19 +1576,23 @@ impl Serving {
             &mut self.prefix_hook,
             &mut released,
             &mut victims,
+            None,
+            Some(&mut dropped_prefix_share),
         );
-        // Attaching a speculative reply leaf under a turn prompt is not a
-        // conversation fork: keep the parent's exact-branch flags as they were.
+        // A reply under its own turn prompt isn't a fork. Directly under a
+        // cold shared head it *is* a new conversation branch: keep the
+        // insertion's flags, including when a second such branch arrives.
         if let Some((had_child, shared_or_forked)) = parent_branch_state {
-            if let Some(link) = self
-                .cached
-                .iter_mut()
-                .find(|entry| entry.slot == plan.parent)
-                .and_then(|entry| entry.link.as_mut())
-            {
-                link.had_child = had_child;
-                link.shared_or_forked = shared_or_forked;
-            }
+            self.cached.mutate_metadata_by_slot(
+                plan.parent,
+                &mut self.resident_chain_index,
+                |entry| {
+                    if let Some(link) = entry.link.as_mut() {
+                        link.had_child = had_child;
+                        link.shared_or_forked = shared_or_forked;
+                    }
+                },
+            );
         }
         // A reply store's releases are reply-driven: they are the account's
         // reply rows and, if any exact or head row with a hit ever left here,
@@ -769,6 +1605,9 @@ impl Serving {
         self.park_policy_victims(&mut victims);
         self.clear_released_entries_caused(victims, "reply_budget");
         self.clear_released_entries_caused(released, "reply_budget");
+        if let Some(share) = dropped_prefix_share {
+            self.release_leased_pages(share);
+        }
         if outcome != StoreOutcome::Stored {
             return Err(outcome.code());
         }
@@ -785,16 +1624,68 @@ impl Serving {
         }
         self.metrics.reply_rows_stored += 1;
         self.metrics.reply_tokens_stored += turn.reply.len() as u64;
+        self.reply_continue_gate.record_store();
+        self.sync_wide_parked_checkpoints_if_dirty();
         Ok(())
     }
 
-    fn reply_skip(&mut self, slot: i64, reason: ReplySkip) {
+    /// Structurally expected endpoint skip reasons (e.g. thinking-mode turns
+    /// without exact-end render evidence, client disconnects, host stop
+    /// strings, or dense lanes) that should not spam synchronous stderr
+    /// `[  warn  ]` lines on every finished request while still being counted
+    /// accurately in `ember_reply_rows_skipped_by_reason_total`.
+    pub(super) fn reply_skip_is_expected(reason: ReplySkip) -> bool {
+        matches!(
+            reason,
+            "no_render_evidence"
+                | "ended_early"
+                | "dense"
+                | "dense_arm"
+                | "host_stop"
+                | "not_a_terminal_stop"
+                | "eos_policy"
+        )
+    }
+
+    /// Record a `reply_endpoint` skip, suppressing repeat synchronous stderr
+    /// warning lines after the first occurrence for structurally expected
+    /// non-error reasons (`Refs #2334`). Returns whether a log line was emitted.
+    pub(super) fn reply_skip_endpoint(&mut self, slot: i64, reason: ReplySkip) -> bool {
+        let prev = self
+            .metrics
+            .reply_skips_by_reason
+            .get(reason)
+            .copied()
+            .unwrap_or(0);
+        self.reply_skip_quiet(reason);
+        if Self::reply_skip_is_expected(reason) {
+            if prev == 0 {
+                serve_err!(
+                    "[  info  ] Reply.   lane {slot} keeps no decode-end row: {reason} \
+                     (suppressing repeat logs; tracked in ember_reply_rows_skipped_by_reason_total)"
+                );
+                return true;
+            }
+            return false;
+        }
+        serve_err!(
+            "[  warn  ] Reply.   lane {slot} keeps no decode-end row: {reason} ({} skipped)",
+            self.metrics.reply_rows_skipped
+        );
+        true
+    }
+
+    pub(super) fn reply_skip_quiet(&mut self, reason: ReplySkip) {
         self.metrics.reply_rows_skipped += 1;
         *self
             .metrics
             .reply_skips_by_reason
             .entry(reason)
             .or_insert(0) += 1;
+    }
+
+    fn reply_skip(&mut self, slot: i64, reason: ReplySkip) {
+        self.reply_skip_quiet(reason);
         serve_err!(
             "[  warn  ] Reply.   lane {slot} keeps no decode-end row: {reason} ({} skipped)",
             self.metrics.reply_rows_skipped
@@ -817,6 +1708,7 @@ impl Serving {
     /// Ownership invalidations that merely overwrite bytes do not call this.
     pub(crate) fn note_row_releases(&mut self, entries: &[CachedPrefix]) {
         for entry in entries {
+            self.trailing_anchor_gate.forget_slot(entry.slot);
             let Some(kind) = entry.row_kind() else {
                 continue;
             };
@@ -853,54 +1745,10 @@ impl Serving {
             return;
         }
         let mut released = Vec::with_capacity(slots.len());
-        if slots.len() == 1 {
-            let slot = slots[0];
-            if let Some(index) = self.cached.iter().position(|entry| entry.slot == slot) {
-                released.extend(self.cached.remove(index));
-                self.prefix_hook.evicted();
-                self.prefix_hook.reply_evicted(reason);
-            }
-        } else if slots.len() <= 16 {
-            let mut extracted: [Option<CachedPrefix>; 16] = std::array::from_fn(|_| None);
-            let old = std::mem::take(&mut self.cached);
-            self.cached.reserve(old.len().saturating_sub(slots.len()));
-            for entry in old {
-                if let Some(pos) = slots.iter().position(|&slot| slot == entry.slot) {
-                    if extracted[pos].is_none() {
-                        extracted[pos] = Some(entry);
-                        continue;
-                    }
-                }
-                self.cached.push_back(entry);
-            }
-            for entry in extracted.into_iter().take(slots.len()).flatten() {
-                released.push(entry);
-                self.prefix_hook.evicted();
-                self.prefix_hook.reply_evicted(reason);
-            }
-        } else {
-            let mut order: std::collections::HashMap<i64, usize> =
-                std::collections::HashMap::with_capacity(slots.len());
-            for (pos, &slot) in slots.iter().enumerate() {
-                order.entry(slot).or_insert(pos);
-            }
-            let mut extracted: Vec<Option<CachedPrefix>> = (0..slots.len()).map(|_| None).collect();
-            let old = std::mem::take(&mut self.cached);
-            self.cached.reserve(old.len().saturating_sub(slots.len()));
-            for entry in old {
-                if let Some(&pos) = order.get(&entry.slot) {
-                    if extracted[pos].is_none() {
-                        extracted[pos] = Some(entry);
-                        continue;
-                    }
-                }
-                self.cached.push_back(entry);
-            }
-            for entry in extracted.into_iter().flatten() {
-                released.push(entry);
-                self.prefix_hook.evicted();
-                self.prefix_hook.reply_evicted(reason);
-            }
+        extract_reply_slots_in_place(&mut self.cached, slots, &mut released);
+        for _ in 0..released.len() {
+            self.prefix_hook.evicted();
+            self.prefix_hook.reply_evicted(reason);
         }
         self.note_row_releases(&released);
         // A superseded reply is intentionally forgotten, not under pressure.
@@ -998,13 +1846,13 @@ impl Serving {
     /// of the per-conversation budget once the turn ends; a replay of either
     /// turn still restores its exact end. A leaf with a reader or a second
     /// child stays an ordinary boundary.
-    pub(crate) fn fold_continued_reply(&mut self, slot: i64) {
+    pub(crate) fn fold_continued_reply(&mut self, slot: i64) -> bool {
         if !self
             .cached
             .iter()
             .any(|entry| entry.slot == slot && !entry.in_use && entry.shared_readers == 0)
         {
-            return;
+            return false;
         }
         let mut released = Vec::new();
         let merged = merge_interior_slot(&mut self.cached, slot, &mut released);
@@ -1023,6 +1871,7 @@ impl Serving {
             }
         }
         self.clear_released_entries_caused(released, "reply_fold");
+        merged
     }
 }
 
@@ -1230,9 +2079,17 @@ impl Serving {
     /// With `--snapshot-overflow` on, the row is a virtual Ember row
     /// ([`Serving::overflow_reply_row`], which may also take a demoted exact
     /// leaf never hit) and the package ring is not consulted.
-    pub(crate) fn reply_row(&mut self) -> Option<i64> {
+    pub(crate) fn reply_row(&mut self, parent: Option<i64>) -> Option<i64> {
+        self.reply_row_with_pending(parent, 0)
+    }
+
+    pub(crate) fn reply_row_with_pending(
+        &mut self,
+        parent: Option<i64>,
+        pending: u64,
+    ) -> Option<i64> {
         if self.overflow.is_some() {
-            let row = self.overflow_reply_row()?;
+            let row = self.overflow_reply_row_with_pending(parent, pending)?;
             // One virtual row handed out: the row account's allocation clock
             // ticks once per reserved row, exact or virtual, so a leaf
             // stored into it ages from a defined point.
@@ -1251,7 +2108,7 @@ impl Serving {
             };
             return Some(row);
         }
-        let victim = reply_leaf_victim_iter(&self.cached, 0..self.cached.len(), &[])?;
+        let victim = reply_leaf_victim_iter(&self.cached, 0..self.cached.len(), parent.as_slice())?;
         let row = self.cached[victim].slot;
         if self.reserved_snapshots.contains(&row) || self.snapshot_alias(row).is_some() {
             return None;
@@ -1263,8 +2120,9 @@ impl Serving {
 
     /// Drain an armed `prefill_upload` after a pre-launch failure so the pinned
     /// arena is not left stuck unsynced; if shutdown was requested or the drain
-    /// fails, keep the arena unsynced and raise `abandoned_launch`.
+    /// fails, keep the arena unsynced and raise `abandoned_launch` (#563).
     fn recover_unsynced_prefill_upload(&mut self, site: &'static str) {
+        self.wave_resident.invalidate();
         if !self.prefill_upload.is_unsynced() {
             return;
         }
@@ -1317,56 +2175,34 @@ impl Serving {
             .as_ref()
             .map_or(1, crate::mtp_serve::SpeculativeCatalog::execution_rows);
         let sequence = next_wave_sequence(self.submission, sidecar.lane.last_sequence);
-        // The ladder validates the page window for the prompt plus one token;
+        // The snapshot validates the page window for the prompt plus one token;
         // the lane's list is longer and the page-table row below names all of it.
-        let (frame, reports) = crate::contract_stage::ladder_at_sequence(
-            &self.contracts,
-            self.load_plan(),
-            &[graph.as_str()],
-            &lane.ids,
-            Some(resume),
-            1,
-            &lane.sampling,
-            &[Some((consumed, consumed))],
-            crate::contract_stage::Placement {
-                slot: lane.slot,
-                state_slot: lane.state_slot,
-                execution_rows,
-                page_base: lane.resume.page_base,
-                pages: lane.pages.clone(),
-                backed_pages: self.backed_pages(),
-                feature_slot: -1,
-                audio_feature_slot: -1,
-                eos_count: None,
-            },
+        let staged = self.stage_reply_snapshot_local(
+            &graph,
+            lane,
+            resume,
+            consumed,
+            execution_rows,
             sequence,
+            sidecar.lane.generated,
         )?;
         self.submission = sequence;
-        let report = reports
-            .first()
-            .context("the reply snapshot ladder staged no launch")?;
-        let (kind, facts) = state_transfer_facts(
-            &self.contracts.model.graphs,
-            report,
-            &resume,
-            sidecar.lane.generated,
-        )
-        .context("the reply snapshot is not a state transfer")?;
+        let (kind, facts) = (staged.kind, staged.facts);
         let row_header = if self.s.session.is_some() {
-            crate::session::write_page_table_row(
-                &mut self.s,
-                lane.slot.max(0) as usize,
-                &lane.pages,
-            )?;
             let state_override = state_word_override(&self.s, &graph);
-            let staged_zeros =
-                self.enqueue_prefill_frame(&frame, 0, state_override, "reply snapshot staging")?;
+            self.enqueue_local_stage_writes_with_page_table(
+                &staged.writes,
+                Some((lane.slot.max(0) as usize, lane.pages.as_slice())),
+                state_override,
+                "reply snapshot staging",
+            )?;
             if super::state_write_enabled() {
                 self.sync_stream_watched(
                     "reply snapshot state override",
                     super::stall::RoundShape::prefill(None),
                 )?;
                 self.prefill_upload.synced();
+                self.wave_resident.invalidate();
                 crate::session::apply_state_writes(&mut self.s)?;
             }
             let exec = match self.ensure_built(&graph, false, None, None) {
@@ -1383,10 +2219,20 @@ impl Serving {
                     return Err(error);
                 }
             };
+            // Enqueue the 64-byte `CompletionHeader` D2H directly behind the
+            // snapshot graph on `self.stream` so the single stream sync covers
+            // the graph, any overflow D2D copy, and the header readback without
+            // a post-sync legacy stream-0 synchronous copy.
+            let _ = self.wave_ahead.enqueue_transfer_header(
+                &self.s,
+                self.stream,
+                staged.frame_idx,
+                lane.slot,
+            );
             // Enqueue the overflow D2D copy (`--snapshot-overflow`) immediately
             // behind the snapshot graph on `self.stream` and fence both with
             // one `sync_stream_watched` call (-50% stream syncs per turn).
-            let shape = super::stall::RoundShape::prefill(Some((report.frame, lane.slot)));
+            let shape = super::stall::RoundShape::prefill(Some((staged.frame_idx, lane.slot)));
             let stream_outcome = finish_reply_snapshot_stream(
                 self,
                 scratch.is_some(),
@@ -1399,21 +2245,47 @@ impl Serving {
                 |this| this.sync_stream_watched("reply snapshot", shape),
                 |this| {
                     this.prefill_upload.synced();
+                    this.wave_resident.commit_admission_synced();
+                    this.wave_ahead.transfer_header_passed(true);
                 },
                 |this| this.finish_engram_delivery(),
             );
-            drop(staged_zeros);
             drop(ticket);
             match stream_outcome {
                 ReplySnapshotStreamOutcome::Ok => {}
-                ReplySnapshotStreamOutcome::ErrSynced(error) => return Err(error),
+                ReplySnapshotStreamOutcome::ErrSynced(error) => {
+                    self.wave_resident.invalidate();
+                    return Err(error);
+                }
                 ReplySnapshotStreamOutcome::ErrAbandoned(error) => {
+                    self.wave_resident.invalidate();
+                    self.wave_ahead.leak_transfer_header_if_inflight();
                     self.abandoned_launch = true;
                     return Err(error);
                 }
             }
-            let read = || crate::session::read_record_header_at(&self.s, report.frame, lane.slot);
-            settle_state_transfer_row(kind, &resume, facts, read(), read)?
+            let allow_recovery = std::cell::Cell::new(self.stream != 0);
+            let first = crate::session::readback::read_record_header_on_stream_or_ahead(
+                &self.s,
+                staged.frame_idx,
+                lane.slot,
+                self.rank,
+                self.stream,
+                &allow_recovery,
+                self.wave_ahead.take_transfer_header(),
+            );
+            let reread = || {
+                crate::session::readback::read_record_header_on_stream_or_ahead(
+                    &self.s,
+                    staged.frame_idx,
+                    lane.slot,
+                    self.rank,
+                    self.stream,
+                    &allow_recovery,
+                    None,
+                )
+            };
+            settle_state_transfer_row(kind, &resume, facts, first, reread)?
         } else {
             // A CPU replay has no session, so its rows read as the launch would
             // have published them; still run `overflow_copy` so `row_copy_probe`
@@ -1494,6 +2366,7 @@ mod tests {
                 stored_turns: seq,
                 had_child: false,
                 shared_or_forked: false,
+                reused: false,
             }),
         }
     }
@@ -1986,5 +2859,562 @@ mod tests {
         serving.retire_reply_slots(&[13, 11, 11, 99], "superseded");
         let kept: Vec<i64> = serving.cached.iter().map(|entry| entry.slot).collect();
         assert_eq!(kept, vec![10, 12, 11, 14]);
+    }
+
+    #[test]
+    fn dp_ep_refused_reply_snapshot_is_rank_local_not_stored_unverified() {
+        let tp_world = crate::rank_group::RankWorld::new(vec![0, 1, 2, 3]).unwrap();
+        let dp_world = crate::rank_group::RankWorld::new(vec![0, 1, 2, 3]).unwrap();
+        dp_world
+            .install_parallelism(
+                ember_core::ParallelismContract::dp_ep(
+                    4,
+                    ember_core::EpCodec::Mxfp8,
+                    ember_core::EpCodec::Mxfp8,
+                    ember_core::EpExpertLayout::Interleaved,
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        let mut serving = crate::serve::tests::continuation_hit_serving(128, 16);
+        serving.world = false;
+        serving.test_world = None;
+        assert!(
+            !serving.reply_snapshot_refusal_waits_for_world(),
+            "single-rank serving must discard refused reply snapshots"
+        );
+
+        serving.world = true;
+        serving.test_world = Some(tp_world);
+        assert!(
+            serving.reply_snapshot_refusal_waits_for_world(),
+            "TP4 serving must retain refused reply snapshots for world restore voting"
+        );
+
+        serving.test_world = Some(dp_world);
+        assert!(
+            !serving.reply_snapshot_refusal_waits_for_world(),
+            "DP4-EP4 serving has rank-local KV/snapshots and must discard refused reply snapshots"
+        );
+    }
+
+    #[test]
+    fn reply_helpers_differential_parity_dense_boundary_sparse_and_cycles() {
+        fn oracle_parent_fork_and_branch_state(
+            cached: &std::collections::VecDeque<CachedPrefix>,
+            parent: i64,
+            row: i64,
+            prompt_len: usize,
+        ) -> (bool, Option<(bool, bool)>) {
+            let parent_will_fork = cached
+                .iter()
+                .any(|entry| entry.slot == parent && entry.link.is_some_and(|link| link.had_child))
+                && {
+                    let mut exact_children = 0usize;
+                    let mut exact_child_has_child = false;
+                    for entry in cached {
+                        if entry.parent_slot() == Some(parent)
+                            && entry.slot != row
+                            && !entry.is_reply()
+                        {
+                            exact_children += 1;
+                            if !exact_child_has_child
+                                && cached
+                                    .iter()
+                                    .any(|grand| grand.parent_slot() == Some(entry.slot))
+                            {
+                                exact_child_has_child = true;
+                            }
+                        }
+                    }
+                    exact_children >= 3 || (exact_children >= 2 && exact_child_has_child)
+                };
+            let parent_branch_state = cached
+                .iter()
+                .find(|entry| entry.slot == parent)
+                .filter(|entry| entry.key.span() == prompt_len)
+                .and_then(|entry| entry.link)
+                .map(|link| (link.had_child, link.shared_or_forked));
+            (parent_will_fork, parent_branch_state)
+        }
+
+        fn oracle_extract_reply_slots(
+            cached: &mut std::collections::VecDeque<CachedPrefix>,
+            slots: &[i64],
+        ) -> Vec<i64> {
+            let mut order: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+            for (pos, &s) in slots.iter().enumerate() {
+                order.entry(s).or_insert(pos);
+            }
+            let mut extracted: Vec<Option<CachedPrefix>> = (0..slots.len()).map(|_| None).collect();
+            let old = std::mem::take(cached);
+            for entry in old {
+                if let Some(&pos) = order.get(&entry.slot) {
+                    if extracted[pos].is_none() {
+                        extracted[pos] = Some(entry);
+                        continue;
+                    }
+                }
+                cached.push_back(entry);
+            }
+            extracted
+                .into_iter()
+                .flatten()
+                .map(|entry| entry.slot)
+                .collect()
+        }
+
+        struct Lcg(u64);
+        impl Lcg {
+            fn next(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                self.0
+            }
+            fn usize(&mut self, n: usize) -> usize {
+                (self.next() >> 16) as usize % n
+            }
+        }
+
+        reset_reply_scratch();
+        // Exercise dense (`0`), C2048 virtual-overflow (`20_000`), boundary straddling
+        // `DENSE_SLOT_LIMIT = 32_768` (`32_740`), high sparse (`50_000`), and negative (`-24`).
+        let base_offsets = [0i64, 20_000, 32_740, 50_000, -24];
+        for (o_idx, &base) in base_offsets.iter().enumerate() {
+            for seed in 1u64..=12 {
+                let mut rng = Lcg((seed * 131) ^ ((o_idx as u64 + 1) * 0x9e37_79b9));
+                let count = 72 + rng.usize(48);
+                let mut specs: Vec<(i64, Option<i64>, bool, bool, u64, u64, bool, bool)> =
+                    Vec::with_capacity(count);
+                for i in 0..count {
+                    let slot = if i > 8 && rng.usize(19) == 0 {
+                        // Inject duplicate slot id.
+                        base + rng.usize(i) as i64
+                    } else {
+                        base + i as i64
+                    };
+                    let parent = if i == 0 || rng.usize(9) == 0 {
+                        None
+                    } else if rng.usize(17) == 0 {
+                        // Occasional forward/cyclic parent reference.
+                        Some(base + rng.usize(count) as i64)
+                    } else {
+                        Some(base + rng.usize(i) as i64)
+                    };
+                    let reply = parent.is_some() && rng.usize(3) == 0;
+                    let in_use = rng.usize(7) == 0;
+                    let seq = 1 + rng.usize(40) as u64;
+                    let last_used = 1 + rng.usize(25) as u64;
+                    let had_child = rng.usize(2) == 0;
+                    let shared = rng.usize(3) == 0;
+                    specs.push((
+                        slot, parent, reply, in_use, seq, last_used, had_child, shared,
+                    ));
+                }
+                let build_ring = || {
+                    let mut q = std::collections::VecDeque::with_capacity(specs.len() + 1);
+                    // Rotate underlying ring buffer so `as_slices()` spans two slices.
+                    q.push_back(mk_entry(base, None, false, false, 0, 0));
+                    q.pop_front();
+                    for &(slot, parent, reply, in_use, seq, last_used, had_child, shared) in &specs
+                    {
+                        let mut entry = mk_entry(slot, parent, reply, in_use, seq, last_used);
+                        if let Some(link) = entry.link.as_mut() {
+                            link.had_child = had_child;
+                            link.shared_or_forked = shared;
+                        }
+                        q.push_back(entry);
+                    }
+                    q
+                };
+                let cached = build_ring();
+
+                // 1. spare_reply_leaf_pages parity
+                assert_eq!(
+                    spare_reply_leaf_pages(&cached, 128),
+                    oracle_spare_reply_leaf_pages(&cached, 128),
+                    "spare_reply_leaf_pages base={base} seed={seed}"
+                );
+
+                // 2. stale_reply_leaves parity across multiple probes
+                for _ in 0..8 {
+                    let probe = if rng.usize(6) == 0 {
+                        base + 99_999
+                    } else {
+                        base + rng.usize(count) as i64
+                    };
+                    assert_eq!(
+                        stale_reply_leaves(&cached, probe),
+                        oracle_stale_reply_leaves(&cached, probe),
+                        "stale_reply_leaves base={base} seed={seed} probe={probe}"
+                    );
+                }
+
+                // 3. reply_leaf_victim parity (including reverse-recency member order)
+                let rev_members: Vec<usize> = (0..cached.len()).rev().collect();
+                let protect = [
+                    base + rng.usize(count) as i64,
+                    base + rng.usize(count) as i64,
+                ];
+                assert_eq!(
+                    reply_leaf_victim(&cached, &rev_members, &protect),
+                    oracle_reply_leaf_victim(&cached, &rev_members, &protect),
+                    "reply_leaf_victim base={base} seed={seed}"
+                );
+
+                // 4. parent_fork_and_branch_state parity
+                for _ in 0..6 {
+                    let p = base + rng.usize(count) as i64;
+                    let row = base + rng.usize(count) as i64;
+                    let prompt_len = if rng.usize(2) == 0 { 256 } else { 128 };
+                    assert_eq!(
+                        parent_fork_and_branch_state(&cached, p, row, prompt_len),
+                        oracle_parent_fork_and_branch_state(&cached, p, row, prompt_len),
+                        "parent_fork_and_branch_state base={base} seed={seed} p={p}"
+                    );
+                }
+
+                // 5. extract_reply_slots_in_place parity across sizes 1, 2..=16, and > 16
+                for batch_len in [1usize, 5, 16, 24] {
+                    let mut slots = Vec::with_capacity(batch_len);
+                    for _ in 0..batch_len {
+                        let s = if rng.usize(8) == 0 {
+                            base + 77_777 // missing slot
+                        } else {
+                            base + rng.usize(count) as i64
+                        };
+                        slots.push(s);
+                    }
+                    let mut actual_cached = build_ring();
+                    let mut oracle_cached = build_ring();
+                    let mut actual_released = Vec::new();
+                    extract_reply_slots_in_place(&mut actual_cached, &slots, &mut actual_released);
+                    let actual_rel_slots: Vec<i64> =
+                        actual_released.iter().map(|e| e.slot).collect();
+                    let oracle_rel_slots = oracle_extract_reply_slots(&mut oracle_cached, &slots);
+                    assert_eq!(
+                        actual_rel_slots, oracle_rel_slots,
+                        "extract released base={base} seed={seed} batch={batch_len}"
+                    );
+                    let actual_kept: Vec<(i64, u64)> =
+                        actual_cached.iter().map(|e| (e.slot, e.seq)).collect();
+                    let oracle_kept: Vec<(i64, u64)> =
+                        oracle_cached.iter().map(|e| (e.slot, e.seq)).collect();
+                    assert_eq!(
+                        actual_kept, oracle_kept,
+                        "extract kept base={base} seed={seed} batch={batch_len}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extract_reply_slots_exercises_both_front_and_back_compaction_arms_and_bounds_scratch() {
+        let make_ring = |n: usize| -> std::collections::VecDeque<CachedPrefix> {
+            let mut q = std::collections::VecDeque::with_capacity(n);
+            for i in 0..n {
+                q.push_back(mk_entry(i as i64, Some(0), true, false, i as u64, i as u64));
+            }
+            q
+        };
+
+        // Front-clustered victims (indices 1, 2, 4 of 64) -> front compaction arm.
+        let front_before = RETIRE_FRONT_COMPACTIONS.with(std::cell::Cell::get);
+        let mut q_front = make_ring(64);
+        let mut rel = Vec::new();
+        extract_reply_slots_in_place(&mut q_front, &[4, 1, 2], &mut rel);
+        assert_eq!(
+            rel.iter().map(|e| e.slot).collect::<Vec<_>>(),
+            vec![4, 1, 2]
+        );
+        assert_eq!(q_front.len(), 61);
+        assert!(
+            RETIRE_FRONT_COMPACTIONS.with(std::cell::Cell::get) > front_before,
+            "front-clustered victims must hit the front compaction arm"
+        );
+
+        // Back-clustered victims (indices 59, 61, 63 of 64) -> back compaction arm.
+        let back_before = RETIRE_BACK_COMPACTIONS.with(std::cell::Cell::get);
+        let mut q_back = make_ring(64);
+        rel.clear();
+        extract_reply_slots_in_place(&mut q_back, &[63, 59, 61], &mut rel);
+        assert_eq!(
+            rel.iter().map(|e| e.slot).collect::<Vec<_>>(),
+            vec![63, 59, 61]
+        );
+        assert_eq!(q_back.len(), 61);
+        assert!(
+            RETIRE_BACK_COMPACTIONS.with(std::cell::Cell::get) > back_before,
+            "back-clustered victims must hit the back compaction arm"
+        );
+
+        // Auxiliary scratch vectors shrink back to REPLY_SCRATCH_RETAIN_AUX after a > 2x spike
+        // (`9,000` reply leaves -> un-shrunk doubling capacity `16,384 > 8,192`, proving
+        // `trim_aux`'s `shrink_to(REPLY_SCRATCH_RETAIN_AUX)` actually ran).
+        reset_reply_scratch();
+        let mut spike = std::collections::VecDeque::with_capacity(9_001);
+        spike.push_back(mk_entry(0, None, false, false, 1, 1));
+        for i in 1..=9_000i64 {
+            spike.push_back(mk_entry(i, Some(0), true, false, i as u64, i as u64));
+        }
+        assert!(spare_reply_leaf_pages(&spike, 128) > 0);
+        REPLY_SCRATCH.with(|cell| {
+            let sc = cell.borrow();
+            assert!(
+                sc.spare_cands.capacity() > 0
+                    && sc.spare_cands.capacity() <= REPLY_SCRATCH_RETAIN_AUX,
+                "spare_cands capacity {} must shrink to <= {} after 9,000-entry spike",
+                sc.spare_cands.capacity(),
+                REPLY_SCRATCH_RETAIN_AUX
+            );
+            assert_eq!(
+                sc.overflow_cands.capacity(),
+                0,
+                "pure in-range calls must not allocate overflow_cands"
+            );
+            assert!(
+                sc.overflow_parents.is_none(),
+                "pure in-range calls must not allocate overflow_parents"
+            );
+        });
+
+        // `ReplyScratch.slots` grows to C2048 scale (32,768) on spike and shrinks back
+        // to `REPLY_SCRATCH_RETAIN_SLOTS` (4,096) after `REPLY_SCRATCH_SHRINK_STREAK`
+        // consecutive small-span calls.
+        let mut high = std::collections::VecDeque::new();
+        high.push_back(mk_entry(24_000, None, false, false, 1, 1));
+        high.push_back(mk_entry(24_001, Some(24_000), true, false, 2, 2));
+        assert!(spare_reply_leaf_pages(&high, 128) > 0);
+        REPLY_SCRATCH.with(|cell| {
+            assert_eq!(cell.borrow().slots.len(), REPLY_DENSE_SLOT_LIMIT);
+        });
+        let mut small = std::collections::VecDeque::new();
+        small.push_back(mk_entry(1, None, false, false, 1, 1));
+        small.push_back(mk_entry(2, Some(1), true, false, 2, 2));
+        for _ in 0..REPLY_SCRATCH_SHRINK_STREAK {
+            assert!(spare_reply_leaf_pages(&small, 128) > 0);
+        }
+        REPLY_SCRATCH.with(|cell| {
+            assert!(
+                cell.borrow().slots.len() <= REPLY_SCRATCH_RETAIN_SLOTS,
+                "ReplyScratch.slots len {} exceeded retain bound {}",
+                cell.borrow().slots.len(),
+                REPLY_SCRATCH_RETAIN_SLOTS
+            );
+        });
+
+        // Mixed in-range + out-of-range unpinned reply leaves stay on the dense table
+        // for in-range slots while matching the exact parent-set sum for all slots.
+        let mut mixed = std::collections::VecDeque::new();
+        mixed.push_back(mk_entry(0, None, false, false, 1, 1));
+        for i in 1..64i64 {
+            mixed.push_back(mk_entry(i, Some(0), true, false, i as u64 + 1, i as u64));
+        }
+        // Attach child to in-range reply leaf 5 (no longer a leaf).
+        mixed.push_back(mk_entry(70, Some(5), false, false, 100, 100));
+        // Out-of-range childless reply leaves (-12 and 60_000) + out-of-range parented reply leaf (60_001).
+        mixed.push_back(mk_entry(-12, Some(0), true, false, 101, 101));
+        mixed.push_back(mk_entry(60_000, Some(0), true, false, 102, 102));
+        mixed.push_back(mk_entry(60_001, Some(0), true, false, 103, 103));
+        mixed.push_back(mk_entry(60_002, Some(60_001), false, false, 104, 104));
+        // Expected childless unpinned reply leaves: 62 in-range + 2 out-of-range = 64 leaves, 1 page each.
+        let expected_spare: u64 = mixed
+            .iter()
+            .filter(|e| {
+                e.is_reply() && !e.in_use && !mixed.iter().any(|c| c.parent_slot() == Some(e.slot))
+            })
+            .map(|e| e.pages(128))
+            .sum();
+        assert_eq!(spare_reply_leaf_pages(&mixed, 128), expected_spare);
+        let (ov_cands_cap, ov_parents_cap) = REPLY_SCRATCH.with(|cell| {
+            let sc = cell.borrow();
+            assert!(sc.overflow_cands.is_empty());
+            let pc = sc
+                .overflow_parents
+                .as_ref()
+                .expect("out-of-range parent must initialize reusable overflow_parents");
+            assert!(pc.is_empty());
+            (sc.overflow_cands.capacity(), pc.capacity())
+        });
+        assert!(ov_cands_cap > 0 && ov_parents_cap > 0);
+        // Second identical mixed-range call reuses the TLS overflow buffers without growing them.
+        assert_eq!(spare_reply_leaf_pages(&mixed, 128), expected_spare);
+        REPLY_SCRATCH.with(|cell| {
+            let sc = cell.borrow();
+            assert_eq!(sc.overflow_cands.capacity(), ov_cands_cap);
+            assert_eq!(
+                sc.overflow_parents.as_ref().unwrap().capacity(),
+                ov_parents_cap
+            );
+        });
+        reset_reply_scratch();
+    }
+
+    #[test]
+    #[ignore = "CPU release A/B microbenchmark for reply_continue C256-C2048 hot paths"]
+    fn bench_reply_continue_c256_to_c2048() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        for (label, conversations, turns_per_conv, iters) in [
+            ("C256", 64usize, 4usize, 2_000usize),
+            ("C1024", 256usize, 4usize, 600usize),
+            ("C2048", 512usize, 4usize, 300usize),
+        ] {
+            let build_bench_cached = || {
+                let mut q = std::collections::VecDeque::with_capacity(
+                    1 + conversations * turns_per_conv * 2,
+                );
+                q.push_back(mk_entry(0, None, false, false, 1, 1));
+                let mut next_slot = 1i64;
+                let mut seq = 2u64;
+                for _ in 0..conversations {
+                    let mut parent = 0i64;
+                    for t in 0..turns_per_conv {
+                        let exact = next_slot;
+                        next_slot += 1;
+                        let mut e = mk_entry(exact, Some(parent), false, false, seq, seq);
+                        if let Some(link) = e.link.as_mut() {
+                            link.had_child = t + 1 < turns_per_conv;
+                        }
+                        q.push_back(e);
+                        seq += 1;
+                        let rep = next_slot;
+                        next_slot += 1;
+                        let last_used = 1_000_000u64.saturating_sub(seq);
+                        q.push_back(mk_entry(rep, Some(exact), true, false, seq, last_used));
+                        seq += 1;
+                        parent = exact;
+                    }
+                }
+                q
+            };
+            let mut cached = std::collections::VecDeque::new();
+            cached.push_back(mk_entry(0, None, false, false, 1, 1));
+            let mut next_slot = 1i64;
+            let mut seq = 2u64;
+            let mut probe_parents = Vec::with_capacity(conversations);
+            let mut retire_batches_small: Vec<Vec<i64>> = Vec::new();
+            let mut retire_batches_wide: Vec<Vec<i64>> = Vec::new();
+            let mut cur_wide = Vec::new();
+            for c in 0..conversations {
+                let mut parent = 0i64;
+                let mut conv_replies = Vec::new();
+                for t in 0..turns_per_conv {
+                    let exact = next_slot;
+                    next_slot += 1;
+                    let mut e = mk_entry(exact, Some(parent), false, false, seq, seq);
+                    if let Some(link) = e.link.as_mut() {
+                        link.had_child = t + 1 < turns_per_conv;
+                    }
+                    cached.push_back(e);
+                    seq += 1;
+                    // Attach an unpinned reply leaf off each turn boundary (descending last_used
+                    // to stress `reply_leaf_victim` pruning + parent lookup).
+                    let rep = next_slot;
+                    next_slot += 1;
+                    let last_used = 1_000_000u64.saturating_sub(seq);
+                    cached.push_back(mk_entry(rep, Some(exact), true, false, seq, last_used));
+                    seq += 1;
+                    conv_replies.push(rep);
+                    if cur_wide.len() < 24 {
+                        cur_wide.push(rep);
+                    }
+                    parent = exact;
+                }
+                probe_parents.push(parent);
+                if c % 4 == 0 {
+                    retire_batches_small.push(conv_replies);
+                }
+                if cur_wide.len() == 24 {
+                    retire_batches_wide.push(std::mem::take(&mut cur_wide));
+                }
+            }
+            let all_members: Vec<usize> = (0..cached.len()).collect();
+            let protect = [probe_parents[0], probe_parents[1]];
+
+            // 1. stale_reply_leaves
+            let t0 = Instant::now();
+            let mut chk_stale = 0u64;
+            for i in 0..iters {
+                let p = probe_parents[i % probe_parents.len()];
+                let stale = stale_reply_leaves(black_box(&cached), black_box(p));
+                for &s in &stale {
+                    chk_stale = chk_stale
+                        .wrapping_mul(1_099_511_628_211)
+                        .wrapping_add(s as u64);
+                }
+            }
+            let stale_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            // 2. spare_reply_leaf_pages
+            let t1 = Instant::now();
+            let mut chk_spare = 0u64;
+            for _ in 0..iters {
+                chk_spare = chk_spare.wrapping_add(spare_reply_leaf_pages(black_box(&cached), 128));
+            }
+            let spare_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            // 3. reply_leaf_victim_iter
+            let t2 = Instant::now();
+            let mut chk_victim = 0u64;
+            for _ in 0..iters {
+                let v = reply_leaf_victim_iter(
+                    black_box(&cached),
+                    all_members.iter().copied(),
+                    black_box(&protect),
+                );
+                chk_victim = chk_victim
+                    .wrapping_mul(131)
+                    .wrapping_add(v.unwrap_or(usize::MAX) as u64);
+            }
+            let victim_us = t2.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            // 4. Serving::retire_reply_slots (small=4 and wide=24, timed exclusively around retire)
+            let mut serving = crate::serve::tests::continuation_hit_serving(128, 16);
+            let retire_iters = (iters / 6).max(32);
+            let mut retire_small_dur = Duration::ZERO;
+            let mut chk_retire = 0u64;
+            for i in 0..retire_iters {
+                *serving.cached = build_bench_cached();
+                let batch = &retire_batches_small[i % retire_batches_small.len()];
+                let ts = Instant::now();
+                serving.retire_reply_slots(black_box(batch), "superseded");
+                retire_small_dur += ts.elapsed();
+                chk_retire = chk_retire
+                    .wrapping_mul(131)
+                    .wrapping_add(serving.cached.len() as u64)
+                    .wrapping_add(serving.cached.front().map_or(0, |e| e.slot as u64))
+                    .wrapping_add(serving.cached.back().map_or(0, |e| e.slot as u64));
+            }
+            let retire_small_us = retire_small_dur.as_secs_f64() * 1e6 / retire_iters as f64;
+
+            let mut retire_wide_dur = Duration::ZERO;
+            for i in 0..retire_iters {
+                *serving.cached = build_bench_cached();
+                let batch = &retire_batches_wide[i % retire_batches_wide.len()];
+                let ts = Instant::now();
+                serving.retire_reply_slots(black_box(batch), "superseded");
+                retire_wide_dur += ts.elapsed();
+                chk_retire = chk_retire
+                    .wrapping_mul(131)
+                    .wrapping_add(serving.cached.len() as u64)
+                    .wrapping_add(serving.cached.front().map_or(0, |e| e.slot as u64))
+                    .wrapping_add(serving.cached.back().map_or(0, |e| e.slot as u64));
+            }
+            let retire_wide_us = retire_wide_dur.as_secs_f64() * 1e6 / retire_iters as f64;
+
+            let chk =
+                chk_stale ^ chk_spare.rotate_left(17) ^ chk_victim.rotate_left(33) ^ chk_retire;
+            println!(
+                "BENCH_REPLY_CONTINUE {label} entries={} stale_us={stale_us:.2} spare_us={spare_us:.2} victim_us={victim_us:.2} retire4_us={retire_small_us:.2} retire24_us={retire_wide_us:.2} chk={chk:#018x}",
+                cached.len()
+            );
+        }
     }
 }

@@ -553,3 +553,398 @@ fn vectorized_fill_with_and_unlanded_words_match_scalar_reference() {
         );
     }
 }
+
+#[test]
+fn ahead_batch_layout_packs_disjoint_aligned_windows_and_skips_invalid_lengths() {
+    let specs = [
+        Some((Site::CompletionTable, 0x1000, 100, 98_304)),
+        Some((Site::PendingWords, 0x2000, 0, 4096)),
+        Some((Site::FeedbackFrame, 0x3000, CHUNK + 1, 0)),
+        Some((Site::FeedbackFrame, 0x4000, 12, 0)),
+    ];
+    let (offsets, cap) = ahead_batch_layout(&specs);
+    assert_eq!(offsets[0], Some(0));
+    assert_eq!(offsets[1], None);
+    assert_eq!(offsets[2], None);
+    let off3 = offsets[3].expect("fourth span is eligible");
+    assert_eq!(off3 % AHEAD_SLAB_ALIGN, 0);
+    assert!(off3 >= 2 * 100, "disjoint from span 0 double-half window");
+    // Floor comes from 2 * 98_304 + align_up(24, 64) -> next_pow2 = 256 KiB.
+    assert_eq!(cap, 256 << 10);
+
+    let (empty_offsets, empty_cap) = ahead_batch_layout(&[None, None]);
+    assert_eq!(empty_offsets, [None, None]);
+    assert_eq!(empty_cap, 0);
+}
+
+#[test]
+fn ahead_batch_recopy_isolates_siblings_and_leaks_slab_on_recopy_failure() {
+    struct PartialBatchOps {
+        batches: Vec<Vec<(usize, u64, usize)>>,
+    }
+    impl PinnedD2hOps for PartialBatchOps {
+        fn copy_dtoh_async(&mut self, _stream: u64, _dst: &mut [u8], _src: u64) -> Result<()> {
+            unreachable!()
+        }
+        fn copy_dtoh_batch_async(
+            &mut self,
+            _stream: u64,
+            dst: &mut [u8],
+            copies: &[(usize, u64, usize)],
+        ) -> Result<()> {
+            let pass = self.batches.len();
+            self.batches.push(copies.to_vec());
+            for &(offset, src, len) in copies {
+                // Verify pre-filled alternating sentinel words before writing.
+                let expected_sentinel = SENTINELS[pass].to_le_bytes();
+                assert_eq!(&dst[offset..offset + 4], &expected_sentinel);
+                // Corrupt Pass 1 of src 0x2000 so it disagrees with Pass 0 and
+                // forces a recopy during `settle_ahead_slot_at`.
+                let byte = if src == 0x2000 && pass == 1 {
+                    0xEE
+                } else {
+                    (src >> 12) as u8
+                };
+                dst[offset..offset + len].fill(byte);
+            }
+            Ok(())
+        }
+        fn event_record(&mut self, _event: u64, _stream: u64) -> Result<()> {
+            unreachable!()
+        }
+        fn event_sync(&mut self, _event: u64) -> Result<()> {
+            unreachable!()
+        }
+        fn stream_sync(&mut self, _stream: u64) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    let mut slab = None;
+    let mut ops = PartialBatchOps {
+        batches: Vec::new(),
+    };
+    let specs = [
+        Some((Site::CompletionTable, 0x1000, 64, 0)),
+        Some((Site::PendingWords, 0x2000, 32, 0)),
+        Some((Site::FeedbackFrame, 0x3000, 48, 0)),
+    ];
+    let [a0, a1, a2] = enqueue_ahead_batch_with(&mut ops, 9, &mut slab, &specs).unwrap();
+    let (a0, a1, a2) = (a0.unwrap(), a1.unwrap(), a2.unwrap());
+    assert_eq!(ops.batches.len(), 2);
+    assert_eq!(ops.batches[0].len(), 3);
+    assert_eq!(ops.batches[1].len(), 2);
+
+    // Span 1 disagreed between Pass 0 (0x02) and Pass 1 (0xEE), so it recopies
+    // synchronously twice into its own window without disturbing span 0 or 2.
+    let mut recopies = 0usize;
+    let acc1 = settle_ahead_slot_at(a1.site(), &mut slab, a1.offset(), a1.len(), |slot| {
+        recopies += 1;
+        slot.fill(0x02);
+        Ok(())
+    })
+    .unwrap();
+    assert!(recopies >= 1);
+    assert!(slab.as_ref().unwrap().as_slice()[acc1..acc1 + a1.len()]
+        .iter()
+        .all(|&b| b == 0x02));
+
+    // Sibling spans 0 and 2 settle cleanly with zero recopies and intact bytes.
+    let acc0 = settle_ahead_slot_at(a0.site(), &mut slab, a0.offset(), a0.len(), |_| {
+        anyhow::bail!("span 0 should not recopy")
+    })
+    .unwrap();
+    assert!(slab.as_ref().unwrap().as_slice()[acc0..acc0 + a0.len()]
+        .iter()
+        .all(|&b| b == 0x01));
+    let acc2 = settle_ahead_slot_at(a2.site(), &mut slab, a2.offset(), a2.len(), |_| {
+        anyhow::bail!("span 2 should not recopy")
+    })
+    .unwrap();
+    assert!(slab.as_ref().unwrap().as_slice()[acc2..acc2 + a2.len()]
+        .iter()
+        .all(|&b| b == 0x03));
+
+    // If a recopy fails mid-flight, `settle_ahead_slot_at` detaches & forgets
+    // the shared slab (`#563`) so callers fall back cleanly.
+    let mut ops2 = PartialBatchOps {
+        batches: Vec::new(),
+    };
+    let [_, b1, _] = enqueue_ahead_batch_with(&mut ops2, 9, &mut slab, &specs).unwrap();
+    let b1 = b1.unwrap();
+    let err = settle_ahead_slot_at(b1.site(), &mut slab, b1.offset(), b1.len(), |_| {
+        anyhow::bail!("simulated recopy transport error")
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("simulated recopy transport error"));
+    assert!(slab.is_none(), "unproven slab must be leaked and detached");
+}
+
+/// Dogfood 2026-12-12 (`c118889`): every `[readback]` event occurred on
+/// `Site::CompletionHeader` with `16/1`, `17/2`, or `114/8` unlanded words when
+/// recopies dropped back to legacy stream 0 (`Via::Sync`). Verify
+/// `settle_stream_with` keeps every initial copy and every recopy strictly on
+/// the producer stream (`copy_dtoh_async(stream)` + `stream_sync(stream)`) and
+/// surfaces the exact typed `Unsettled` error matching
+/// `diagnose::completion_unlanded` on exhaustion.
+#[test]
+fn completion_header_stream_settle_keeps_every_recopy_on_producer_stream() {
+    #[cfg(feature = "cuda")]
+    let cuda = match ember_cuda::Cuda::new(0) {
+        Ok(cuda) => cuda,
+        Err(_) => return,
+    };
+
+    const PRODUCER_STREAM: u64 = 0xDEAD_BEEF_1234;
+    const HEADER_VA: u64 = 0x7000_0040;
+    const HEADER_BYTES: usize = 64;
+
+    struct StreamHeaderOps {
+        streams: Vec<u64>,
+        sync_streams: Vec<u64>,
+        landed_bytes_per_attempt: Vec<usize>,
+        payload: [u8; HEADER_BYTES],
+    }
+
+    impl PinnedD2hOps for StreamHeaderOps {
+        fn copy_dtoh_async(&mut self, stream: u64, dst: &mut [u8], src: u64) -> Result<()> {
+            assert_eq!(src, HEADER_VA);
+            assert_eq!(dst.len(), HEADER_BYTES);
+            let attempt = self.streams.len();
+            self.streams.push(stream);
+            let landed = self
+                .landed_bytes_per_attempt
+                .get(attempt)
+                .copied()
+                .unwrap_or(HEADER_BYTES);
+            dst[..landed].copy_from_slice(&self.payload[..landed]);
+            Ok(())
+        }
+        fn event_record(&mut self, _event: u64, _stream: u64) -> Result<()> {
+            unreachable!()
+        }
+        fn event_sync(&mut self, _event: u64) -> Result<()> {
+            unreachable!()
+        }
+        fn stream_sync(&mut self, stream: u64) -> Result<()> {
+            self.sync_streams.push(stream);
+            Ok(())
+        }
+    }
+
+    let payload: [u8; HEADER_BYTES] = [614i64, 1, 22_000, 0, -1, 2, 0, 0]
+        .map(i64::to_le_bytes)
+        .as_flattened()
+        .try_into()
+        .unwrap();
+
+    // Case A (8/15 dogfood events): copy 0 wholly unlanded (16 words), recopy 1 lands.
+    let mut arena = Some(ember_cuda::Pinned::new(2 * HEADER_BYTES).unwrap());
+    let mut ops = StreamHeaderOps {
+        streams: Vec::new(),
+        sync_streams: Vec::new(),
+        landed_bytes_per_attempt: vec![0, HEADER_BYTES],
+        payload,
+    };
+    let acc = settle_stream_with(
+        &mut ops,
+        Site::CompletionHeader,
+        PRODUCER_STREAM,
+        &mut arena,
+        HEADER_BYTES,
+        HEADER_VA,
+    )
+    .expect("recopy 1 on producer stream must settle");
+    assert_eq!(ops.streams, vec![PRODUCER_STREAM; 2]);
+    assert_eq!(ops.sync_streams, vec![PRODUCER_STREAM; 2]);
+    assert_eq!(
+        &arena.as_ref().unwrap().as_slice()[acc..acc + HEADER_BYTES],
+        &payload
+    );
+
+    // Case B (2/15 dogfood events): 16 + 1 = 17 unlanded words across 2 copies, copy 2 lands.
+    let mut ops = StreamHeaderOps {
+        streams: Vec::new(),
+        sync_streams: Vec::new(),
+        landed_bytes_per_attempt: vec![0, HEADER_BYTES - 4, HEADER_BYTES],
+        payload,
+    };
+    let acc = settle_stream_with(
+        &mut ops,
+        Site::CompletionHeader,
+        PRODUCER_STREAM,
+        &mut arena,
+        HEADER_BYTES,
+        HEADER_VA,
+    )
+    .expect("recopy 2 on producer stream must settle");
+    assert_eq!(ops.streams, vec![PRODUCER_STREAM; 3]);
+    assert_eq!(ops.sync_streams, vec![PRODUCER_STREAM; 3]);
+    assert_eq!(
+        &arena.as_ref().unwrap().as_slice()[acc..acc + HEADER_BYTES],
+        &payload
+    );
+
+    // Case C (rank 2 wave 614 crash pattern): 6 * 13 + 3 * 12 = 114 unlanded across 9 copies.
+    let mut ops = StreamHeaderOps {
+        streams: Vec::new(),
+        sync_streams: Vec::new(),
+        landed_bytes_per_attempt: vec![12, 12, 12, 12, 12, 12, 16, 16, 16],
+        payload,
+    };
+    let err = settle_stream_with(
+        &mut ops,
+        Site::CompletionHeader,
+        PRODUCER_STREAM,
+        &mut arena,
+        HEADER_BYTES,
+        HEADER_VA,
+    )
+    .expect_err("9 partly unlanded copies must fail closed");
+    assert_eq!(ops.streams, vec![PRODUCER_STREAM; 9]);
+    assert_eq!(ops.sync_streams, vec![PRODUCER_STREAM; 9]);
+    let fault = err.downcast_ref::<Unsettled>().expect("typed Unsettled");
+    assert_eq!(
+        (
+            fault.site,
+            fault.copies,
+            fault.unlanded,
+            fault.disagreements
+        ),
+        (Site::CompletionHeader, 9, 114, 0)
+    );
+    assert!(diagnose::completion_unlanded(&err));
+
+    // Live CUDA hardware check: real CU_STREAM_NON_BLOCKING `read_on_or_ahead`
+    // and `read_on` (including fault-injected recopies on `stream`).
+    #[cfg(feature = "cuda")]
+    {
+        let stream = cuda.stream_create().expect("non-blocking stream");
+        let dev = ember_cuda::DeviceBuffer::new(HEADER_BYTES).expect("device header buffer");
+        let mut src_pinned = ember_cuda::Pinned::new(HEADER_BYTES).expect("pinned src");
+        src_pinned.as_mut_slice().copy_from_slice(&payload);
+        cuda.copy_htod_async(stream, dev.as_ptr(), src_pinned.as_slice())
+            .expect("htod header");
+        let staging = Staging::default();
+        let mut ahead_arena = None;
+        let ahead = Device::new(&cuda, &staging)
+            .enqueue_ahead(
+                Site::CompletionHeader,
+                stream,
+                &mut ahead_arena,
+                dev.as_ptr(),
+                HEADER_BYTES,
+            )
+            .expect("enqueue_ahead")
+            .expect("ahead token");
+        cuda.stream_sync(stream).expect("stream_sync");
+
+        // Healthy ahead hit + fault-injected 2-recopy stream settlement.
+        let mut dst = [0u8; HEADER_BYTES];
+        let _fault = install(plan(Site::CompletionHeader, Kind::Unlanded, 1, 2));
+        Device::new(&cuda, &staging)
+            .read_on_or_ahead(
+                Site::CompletionHeader,
+                Some(stream),
+                Some((ahead, &mut ahead_arena)),
+                &mut dst,
+                dev.as_ptr(),
+            )
+            .expect("live CUDA stream-ordered ahead + 2 recopies must settle");
+        assert_eq!(dst, payload);
+
+        // No-ahead `read_on` (`settle_stream_with`) directly on the producer stream.
+        let mut dst2 = [0u8; HEADER_BYTES];
+        Device::new(&cuda, &staging)
+            .read_on(
+                Site::CompletionHeader,
+                Some(stream),
+                &mut dst2,
+                dev.as_ptr(),
+            )
+            .expect("live CUDA read_on(Some(stream)) must settle");
+        assert_eq!(dst2, payload);
+
+        cuda.stream_destroy(stream).expect("stream_destroy");
+    }
+}
+
+/// Bounded one-shot writer-stream recovery for both 64 B state-transfer headers
+/// and 192 B MTP admission rows: once `allow_recovery` is spent on a
+/// `completion_unlanded` exhaustion, a second exhausted read does not re-run
+/// recovery, and any single unlanded 32-bit word in the fresh buffer still
+/// fails closed without mutating `dst`.
+#[test]
+fn completion_header_writer_stream_recovery_budget_fires_at_most_once() {
+    for row_bytes in [64usize, 192usize] {
+        let allow_recovery = std::cell::Cell::new(true);
+        let mut recovery_calls = 0usize;
+        let fresh_good = vec![0x2Au8; row_bytes];
+        let mut fresh_partial = fresh_good.clone();
+        fresh_partial[row_bytes - 4..].copy_from_slice(&RESTORE_HEADER_SENTINEL.to_le_bytes());
+
+        let exhausted = || -> Result<()> {
+            Err(Unsettled {
+                site: Site::CompletionHeader,
+                copies: 9,
+                unlanded: 114,
+                disagreements: 0,
+            }
+            .into())
+        };
+
+        // First attempt: partial writer-stream copy must still fail closed and
+        // leave `dst` untouched, while consuming the single-shot budget.
+        let mut dst = vec![0x77u8; row_bytes];
+        let err = if allow_recovery.get() {
+            read_mtp_restore_header(
+                &mut dst,
+                |_| exhausted(),
+                |buf| {
+                    allow_recovery.set(false);
+                    recovery_calls += 1;
+                    copy_landed_restore_header(buf, &fresh_partial)
+                },
+            )
+        } else {
+            exhausted()
+        }
+        .expect_err("a single unlanded 32-bit word must refuse recovery");
+        assert!(diagnose::completion_unlanded(&err));
+        assert_eq!(recovery_calls, 1);
+        assert!(!allow_recovery.get());
+        assert!(dst.iter().all(|&b| b == 0x77));
+
+        // Second attempt with the spent `allow_recovery` cell must NOT re-enter recovery.
+        let err2 = if allow_recovery.get() {
+            read_mtp_restore_header(
+                &mut dst,
+                |_| exhausted(),
+                |buf| {
+                    recovery_calls += 1;
+                    copy_landed_restore_header(buf, &fresh_good)
+                },
+            )
+        } else {
+            exhausted()
+        }
+        .expect_err("spent recovery budget must stay failed");
+        assert!(diagnose::completion_unlanded(&err2));
+        assert_eq!(recovery_calls, 1);
+
+        // Fresh budget with a completely landed copy succeeds for both 64 B and 192 B rows.
+        allow_recovery.set(true);
+        read_mtp_restore_header(
+            &mut dst,
+            |_| exhausted(),
+            |buf| {
+                allow_recovery.set(false);
+                recovery_calls += 1;
+                copy_landed_restore_header(buf, &fresh_good)
+            },
+        )
+        .expect("fully landed fresh copy must recover");
+        assert_eq!(recovery_calls, 2);
+        assert_eq!(dst, fresh_good);
+    }
+}

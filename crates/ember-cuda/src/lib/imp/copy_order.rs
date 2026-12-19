@@ -119,9 +119,26 @@ fn device_ranges_overlap(a: u64, len_a: usize, b: u64, len_b: usize) -> bool {
     a < end_b && b < end_a
 }
 
+static HTOD_BATCH_AVAILABLE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    // SAFETY: a live Cuda has already loaded the process-wide driver.
+    // Probe the *versioned* symbol before cudarc's infallible lazy lookup;
+    // the CUDA 12 unversioned ABI has an additional failIdx parameter.
+    unsafe {
+        let mut version = 0;
+        sys::cuDriverGetVersion(&mut version) == sys::CUresult::CUDA_SUCCESS
+            && version >= 13000
+            && sys::culib()
+                .get::<*const std::ffi::c_void>(b"cuMemcpyBatchAsync_v2\0")
+                .is_ok()
+    }
+});
+
 #[derive(Default)]
 pub(super) struct CopyOrder {
-    pub(super) execs: RefCell<HashSet<u64>>,
+    execs: RefCell<HashSet<u64>>,
+    has_peer_execs: Cell<bool>,
+    last_exec: Cell<(u64, bool)>,
+    last_launch_peer_drained: Cell<bool>,
     pending: RefCell<Vec<u64>>,
     kernel: Cell<Option<Function>>,
     pair_kernel: Cell<Option<Function>>,
@@ -130,6 +147,43 @@ pub(super) struct CopyOrder {
 }
 
 impl CopyOrder {
+    #[inline]
+    fn insert_peer_exec(&self, exec: u64) {
+        self.execs.borrow_mut().insert(exec);
+        self.has_peer_execs.set(true);
+        if exec != 0 {
+            self.last_exec.set((exec, true));
+        }
+    }
+
+    #[inline]
+    fn remove_exec(&self, exec: u64) {
+        let mut execs = self.execs.borrow_mut();
+        execs.remove(&exec);
+        self.has_peer_execs.set(!execs.is_empty());
+        if self.last_exec.get().0 == exec {
+            self.last_exec.set((0, false));
+        }
+    }
+
+    /// O(1) peer-copy exec membership check avoiding `RefCell` borrows and
+    /// `HashSet` hashing on steady-state decode launches.
+    #[inline]
+    fn is_peer_exec(&self, exec: u64) -> bool {
+        if !self.has_peer_execs.get() {
+            return false;
+        }
+        let (cached, is_peer) = self.last_exec.get();
+        if exec != 0 && cached == exec {
+            return is_peer;
+        }
+        let found = self.execs.borrow().contains(&exec);
+        if exec != 0 {
+            self.last_exec.set((exec, found));
+        }
+        found
+    }
+
     /// Resolve a `Pinned::new_mapped` host pointer to its device alias through
     /// the per-context `RefCell<MailboxAliasCache>`.
     fn resolve_mailbox_alias_with<E, Q>(
@@ -162,10 +216,30 @@ impl CopyOrder {
 }
 
 impl Cuda {
+    /// Whether the most recent graph launch on this context was synchronously
+    /// drained on the device by [`LaunchGate::launch`] as a peer-copy epoch.
+    ///
+    /// Callers that enqueue overlapped host-tier shadow transfers immediately
+    /// after a graph launch check this flag so a peer-drained launch (whose
+    /// stream is already idle) never triggers unoverlapped background D2H
+    /// pre-parks or oversized shadow H2D slices on the decode critical path.
+    #[inline]
+    pub fn last_launch_peer_drained(&self) -> bool {
+        self.copy_order.last_launch_peer_drained.get()
+    }
+
+    /// Whether `exec` was registered with peer bindings (`peer_bind == true`),
+    /// meaning [`LaunchGate::launch`] will enforce a synchronous `#1236`
+    /// `drain_graph()` epoch around it.
+    #[inline]
+    pub fn is_peer_copy_graph(&self, exec: u64) -> bool {
+        self.copy_order.is_peer_exec(exec)
+    }
+
     pub fn register_copy_graph(&self, exec: u64, name: &str, peer: bool, complete: bool) {
         if let (Some(gate), Some(rank)) = (&self.launch_gate, self.launch_rank) {
             if peer {
-                self.copy_order.execs.borrow_mut().insert(exec);
+                self.copy_order.insert_peer_exec(exec);
             }
             if peer || complete {
                 gate.note_copy_graph(rank, name, peer);
@@ -525,6 +599,69 @@ impl Cuda {
         }
     }
 
+    /// Enqueue `(destination, source offset, byte count)` writes in input order.
+    /// As with `copy_htod_async`, keep the pinned source alive and unchanged
+    /// until the stream completes, including if a later submission fails.
+    pub fn copy_htod_batch_async(
+        &self,
+        stream: u64,
+        src: &[u8],
+        copies: &[(u64, usize, usize)],
+    ) -> anyhow::Result<()> {
+        use crate::htod_batch::{submit_runs, MAX_ENTRIES};
+        use std::mem::MaybeUninit;
+
+        // Both NULL and CU_STREAM_LEGACY name the legacy default stream,
+        // which the batch API explicitly excludes.
+        let native = copies.len() > 1 && stream > 1 && *HTOD_BATCH_AVAILABLE;
+        submit_runs(src.len(), copies, native, |run| {
+            if let &[(dst, offset, len)] = run {
+                return self.copy_htod_async(stream, dst, &src[offset..offset + len]);
+            }
+
+            self.note_host_copy(stream)?;
+            let mut dsts = [MaybeUninit::uninit(); MAX_ENTRIES];
+            let mut srcs = [MaybeUninit::uninit(); MAX_ENTRIES];
+            let mut sizes = [MaybeUninit::uninit(); MAX_ENTRIES];
+            for (i, &(dst, offset, len)) in run.iter().enumerate() {
+                dsts[i].write(dst);
+                srcs[i].write(src.as_ptr().wrapping_add(offset) as sys::CUdeviceptr);
+                sizes[i].write(len);
+            }
+            let no_hint = sys::CUmemLocation {
+                type_: sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_INVALID,
+                __bindgen_anon_1: sys::CUmemLocation_st__bindgen_ty_1 { id: 0 },
+            };
+            let mut attrs = sys::CUmemcpyAttributes {
+                srcAccessOrder: sys::CUmemcpySrcAccessOrder::CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
+                srcLocHint: no_hint,
+                dstLocHint: no_hint,
+                flags: 0,
+            };
+            let mut first = 0;
+            // SAFETY: the first run.len() entries in each array are initialized. One
+            // attribute set starts at index zero and covers the entire batch.
+            // submit_runs checked the source bounds and disjoint destinations;
+            // the arrays are consumed at submit, not by the asynchronous DMA.
+            // Never retry: an error need not mean no copies were enqueued.
+            unsafe {
+                check(
+                    "cuMemcpyBatchAsync_v2",
+                    sys::cuMemcpyBatchAsync_v2(
+                        dsts.as_mut_ptr().cast(),
+                        srcs.as_mut_ptr().cast(),
+                        sizes.as_mut_ptr().cast(),
+                        run.len(),
+                        &mut attrs,
+                        &mut first,
+                        1,
+                        stream as sys::CUstream,
+                    ),
+                )
+            }
+        })
+    }
+
     /// `cuMemcpyHtoDAsync` from a raw host pointer.
     ///
     /// The Engram mailbox worker fills a pinned staging plane while this
@@ -643,6 +780,72 @@ impl Cuda {
             )
         }
     }
+    /// Enqueue `(destination offset, source device VA, byte count)` DtoH reads
+    /// in input order into a pinned host slice. As with `copy_dtoh_async`,
+    /// keep the pinned destination alive and untouched until the stream
+    /// completes, including if a later submission fails.
+    pub fn copy_dtoh_batch_async(
+        &self,
+        stream: u64,
+        dst: &mut [u8],
+        copies: &[(usize, u64, usize)],
+    ) -> anyhow::Result<()> {
+        use crate::htod_batch::{submit_dtoh_runs, MAX_ENTRIES};
+        use std::mem::MaybeUninit;
+
+        // Both NULL and CU_STREAM_LEGACY name the legacy default stream,
+        // which the batch API explicitly excludes.
+        let native = copies.len() > 1 && stream > 1 && *HTOD_BATCH_AVAILABLE;
+        submit_dtoh_runs(dst.len(), copies, native, |run| {
+            if let &[(offset, src, len)] = run {
+                return self.copy_dtoh_async(stream, &mut dst[offset..offset + len], src);
+            }
+
+            self.note_host_copy(stream)?;
+            let mut dsts = [MaybeUninit::uninit(); MAX_ENTRIES];
+            let mut srcs = [MaybeUninit::uninit(); MAX_ENTRIES];
+            let mut sizes = [MaybeUninit::uninit(); MAX_ENTRIES];
+            let base = dst.as_mut_ptr();
+            for (i, &(offset, src, len)) in run.iter().enumerate() {
+                dsts[i].write(base.wrapping_add(offset) as sys::CUdeviceptr);
+                srcs[i].write(src as sys::CUdeviceptr);
+                sizes[i].write(len);
+            }
+            let no_hint = sys::CUmemLocation {
+                type_: sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_INVALID,
+                __bindgen_anon_1: sys::CUmemLocation_st__bindgen_ty_1 { id: 0 },
+            };
+            let mut attrs = sys::CUmemcpyAttributes {
+                srcAccessOrder: sys::CUmemcpySrcAccessOrder::CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
+                srcLocHint: no_hint,
+                dstLocHint: no_hint,
+                flags: 0,
+            };
+            let mut first = 0;
+            // SAFETY: the first run.len() entries in each array are initialized.
+            // One attribute set starts at index zero and covers the entire
+            // batch. submit_dtoh_runs checked the destination bounds and
+            // disjoint host offsets; the arrays are consumed at submit, not by
+            // the asynchronous DMA. Never retry: an error need not mean no
+            // copies were enqueued.
+            unsafe {
+                check(
+                    "cuMemcpyBatchAsync_v2",
+                    sys::cuMemcpyBatchAsync_v2(
+                        dsts.as_mut_ptr().cast(),
+                        srcs.as_mut_ptr().cast(),
+                        sizes.as_mut_ptr().cast(),
+                        run.len(),
+                        &mut attrs,
+                        &mut first,
+                        1,
+                        stream as sys::CUstream,
+                    ),
+                )
+            }
+        })
+    }
+
     /// `cuMemcpyDtoHAsync` into a raw host pointer: a row of an allocation
     /// the caller owns for longer than any one borrow (the snapshot overflow
     /// tier's pinned host rows), so no `&mut [u8]` is live across the copy.
@@ -675,15 +878,8 @@ impl Cuda {
     /// one graph per record, so without this the driver would accumulate
     /// thousands of live executables.
     pub fn graph_exec_destroy(&self, exec: u64) -> anyhow::Result<()> {
-        // SAFETY: `exec` is a handle from `cuGraphInstantiateWithFlags` that
-        // has not been destroyed; the call releases it and takes no pointer.
-        unsafe {
-            check(
-                "cuGraphExecDestroy",
-                sys::cuGraphExecDestroy(exec as sys::CUgraphExec),
-            )?;
-        }
-        self.copy_order.execs.borrow_mut().remove(&exec);
+        graph_exec_destroy_raw(exec)?;
+        self.copy_order.remove_exec(exec);
         Ok(())
     }
     /// [`Self::graph_launch_shaped`] with an optional event pair recorded
@@ -734,16 +930,23 @@ impl Cuda {
             events_ok &= end.is_none_or(|e| self.event_record(e, stream).is_ok());
             Ok((gate_ns, events_ok))
         };
+        self.copy_order.last_launch_peer_drained.set(false);
         let result = if let (Some(gate), Some(rank)) = (&self.launch_gate, self.launch_rank) {
-            gate.launch(
+            let mut peer_drained = false;
+            let res = gate.launch(
                 rank,
                 self.next_launch_identity(graph),
                 fingerprint,
-                self.copy_order.execs.borrow().contains(&exec),
+                self.copy_order.is_peer_exec(exec),
                 || self.drain_host_copies(gate),
                 submit,
-                || self.wait_copy_stream(stream, gate),
-            )?
+                || {
+                    peer_drained = true;
+                    self.wait_copy_stream(stream, gate)
+                },
+            )?;
+            self.copy_order.last_launch_peer_drained.set(peer_drained);
+            res
         } else {
             submit()?
         };
@@ -751,6 +954,44 @@ impl Cuda {
             capture.after_launch(self, stream);
         }
         Ok(result)
+    }
+
+    /// Launch a strictly rank-local graph `exec` on `stream` without entering
+    /// the multi-rank [`LaunchGate`].
+    ///
+    /// Used under DP-Attention + EP-MoE for rank-local maintenance and resume
+    /// rungs (`init*`, `restore*`, `snapshot*`, `resume*`) that carry
+    /// `runtime=None` and touch no peer VRAM or cross-rank collective. Refuses
+    /// fail-closed if `exec` was registered with peer bindings (`is_peer_exec`).
+    pub fn graph_launch_local_observed(
+        &self,
+        exec: u64,
+        stream: u64,
+        begin: Option<u64>,
+        end: Option<u64>,
+    ) -> anyhow::Result<(u64, bool)> {
+        anyhow::ensure!(
+            !self.copy_order.is_peer_exec(exec),
+            "rank-local graph launch refused for peer-copy graph exec"
+        );
+        self.copy_order.last_launch_peer_drained.set(false);
+        if let Some(capture) = &self.capture {
+            capture.before_launch(self, exec, stream);
+        }
+        let mut events_ok = begin.is_none_or(|e| self.event_record(e, stream).is_ok());
+        // SAFETY: both handles are live in this context, and `!is_peer_exec`
+        // guarantees this graph binds no peer memory and enters no collective.
+        unsafe {
+            check(
+                "cuGraphLaunch",
+                sys::cuGraphLaunch(exec as sys::CUgraphExec, stream as sys::CUstream),
+            )?;
+        }
+        events_ok &= end.is_none_or(|e| self.event_record(e, stream).is_ok());
+        if let Some(capture) = &self.capture {
+            capture.after_launch(self, stream);
+        }
+        Ok((0, events_ok))
     }
 }
 
@@ -796,6 +1037,54 @@ mod tests {
     }
 
     #[test]
+    fn copy_order_peer_exec_guard_distinguishes_peer_and_local_execs() {
+        let order = CopyOrder::default();
+        let peer_exec = 0x1001u64;
+        let local_exec = 0x2002u64;
+        assert!(!order.is_peer_exec(peer_exec));
+        assert!(!order.is_peer_exec(local_exec));
+        order.insert_peer_exec(peer_exec);
+        assert!(
+            order.is_peer_exec(peer_exec),
+            "peer-copy exec must be rejected by graph_launch_local_observed"
+        );
+        assert!(
+            !order.is_peer_exec(local_exec),
+            "strictly rank-local exec must remain permitted for graph_launch_local_observed"
+        );
+        order.remove_exec(peer_exec);
+        assert!(!order.is_peer_exec(peer_exec));
+
+        // Exercise the fail-closed `ensure!` inside `Cuda::graph_launch_local_observed`
+        // directly: a registered peer-copy exec must error before touching CUDA.
+        let cuda = std::mem::ManuallyDrop::new(Cuda {
+            device: 0,
+            ctx: std::ptr::null_mut(),
+            index: 0,
+            instance_id: 0,
+            owned: false,
+            peer_devices: Vec::new(),
+            launch_gate: None,
+            copy_order: CopyOrder::default(),
+            launch_rank: None,
+            launch_generation: std::cell::Cell::new(0),
+            launch_ordinal: std::cell::Cell::new(0),
+            capture: None,
+            param_widths: Mutex::new(std::collections::HashMap::new()),
+            serial_build: Mutex::new(None),
+        });
+        cuda.copy_order.insert_peer_exec(peer_exec);
+        let err = cuda
+            .graph_launch_local_observed(peer_exec, 0, None, None)
+            .expect_err("peer-copy exec must be refused by graph_launch_local_observed");
+        assert!(
+            err.to_string()
+                .contains("rank-local graph launch refused for peer-copy graph exec"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
     fn mailbox_alias_cache_hits_evicts_and_invalidates_on_epoch_bump() {
         let mut cache = MailboxAliasCache::default();
         // Fill all 16 slots at even epoch 0 (covers 2 tables x 2 frames x 2 planes + prefetch).
@@ -835,20 +1124,28 @@ mod tests {
         // without re-borrowing `alias_cache` (regression test for edition-2021
         // `if let` scrutinee drop order).
         let a1 = order
-            .resolve_mailbox_alias_with(0x1000_0000, || epoch.get(), || {
-                queries.set(queries.get() + 1);
-                Ok(0x2000_0000)
-            })
+            .resolve_mailbox_alias_with(
+                0x1000_0000,
+                || epoch.get(),
+                || {
+                    queries.set(queries.get() + 1);
+                    Ok(0x2000_0000)
+                },
+            )
             .expect("first miss resolves");
         assert_eq!(a1, 0x2000_0000);
         assert_eq!(queries.get(), 1);
 
         // Second call at same epoch hits cache without invoking query.
         let a2 = order
-            .resolve_mailbox_alias_with(0x1000_0000, || epoch.get(), || {
-                queries.set(queries.get() + 1);
-                Ok(0x9999_9999)
-            })
+            .resolve_mailbox_alias_with(
+                0x1000_0000,
+                || epoch.get(),
+                || {
+                    queries.set(queries.get() + 1);
+                    Ok(0x9999_9999)
+                },
+            )
             .expect("cached hit resolves");
         assert_eq!(a2, 0x2000_0000);
         assert_eq!(queries.get(), 1);
@@ -856,10 +1153,14 @@ mod tests {
         // Odd epoch (mid-drop) bypasses cache and does not insert.
         epoch.set(1);
         let a3 = order
-            .resolve_mailbox_alias_with(0x1000_0000, || epoch.get(), || {
-                queries.set(queries.get() + 1);
-                Ok(0x3000_0000)
-            })
+            .resolve_mailbox_alias_with(
+                0x1000_0000,
+                || epoch.get(),
+                || {
+                    queries.set(queries.get() + 1);
+                    Ok(0x3000_0000)
+                },
+            )
             .expect("odd epoch queries");
         assert_eq!(a3, 0x3000_0000);
         assert_eq!(queries.get(), 2);
@@ -867,30 +1168,42 @@ mod tests {
         // Epoch changing mid-query returns the queried value without caching it.
         epoch.set(2);
         let a4 = order
-            .resolve_mailbox_alias_with(0x1000_0000, || epoch.get(), || {
-                queries.set(queries.get() + 1);
-                epoch.set(4);
-                Ok(0x4000_0000)
-            })
+            .resolve_mailbox_alias_with(
+                0x1000_0000,
+                || epoch.get(),
+                || {
+                    queries.set(queries.get() + 1);
+                    epoch.set(4);
+                    Ok(0x4000_0000)
+                },
+            )
             .expect("raced query resolves");
         assert_eq!(a4, 0x4000_0000);
         assert_eq!(queries.get(), 3);
 
         // Next lookup at epoch 4 misses and caches the fresh mapping.
         let a5 = order
-            .resolve_mailbox_alias_with(0x1000_0000, || epoch.get(), || {
-                queries.set(queries.get() + 1);
-                Ok(0x5000_0000)
-            })
+            .resolve_mailbox_alias_with(
+                0x1000_0000,
+                || epoch.get(),
+                || {
+                    queries.set(queries.get() + 1);
+                    Ok(0x5000_0000)
+                },
+            )
             .expect("fresh epoch resolves");
         assert_eq!(a5, 0x5000_0000);
         assert_eq!(queries.get(), 4);
 
         let a6 = order
-            .resolve_mailbox_alias_with(0x1000_0000, || epoch.get(), || {
-                queries.set(queries.get() + 1);
-                Ok(0x9999_9999)
-            })
+            .resolve_mailbox_alias_with(
+                0x1000_0000,
+                || epoch.get(),
+                || {
+                    queries.set(queries.get() + 1);
+                    Ok(0x9999_9999)
+                },
+            )
             .expect("fresh epoch hits");
         assert_eq!(a6, 0x5000_0000);
         assert_eq!(queries.get(), 4);
@@ -1170,5 +1483,80 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn copy_order_peer_exec_fast_cache_tracks_insert_hit_and_destroy() {
+        let order = CopyOrder::default();
+        assert!(!order.is_peer_exec(0x100));
+        assert!(!order.is_peer_exec(0x200));
+
+        // Insert peer exec: hit on peer, negative cache hit on non-peer.
+        order.insert_peer_exec(0x100);
+        assert!(order.is_peer_exec(0x100));
+        assert!(order.is_peer_exec(0x100));
+        assert!(!order.is_peer_exec(0x200));
+        assert!(!order.is_peer_exec(0x200));
+
+        // Insert previously negative-cached exec: cache must immediately flip to true.
+        order.insert_peer_exec(0x200);
+        assert!(order.is_peer_exec(0x200));
+        assert!(order.is_peer_exec(0x100));
+
+        // Destroy one exec: removed exec returns false while remaining stays true.
+        order.remove_exec(0x100);
+        assert!(!order.is_peer_exec(0x100));
+        assert!(order.is_peer_exec(0x200));
+
+        // Destroy last exec: empty fast flag clears.
+        order.remove_exec(0x200);
+        assert!(!order.is_peer_exec(0x200));
+        assert!(!order.has_peer_execs.get());
+    }
+
+    #[test]
+    fn copy_order_tracks_peer_drained_flag_and_gates_copy_streams_after_fault() {
+        let gate = crate::LaunchGate::new(2, std::time::Duration::from_secs(5));
+        let cuda = std::mem::ManuallyDrop::new(Cuda {
+            device: 0,
+            ctx: std::ptr::null_mut(),
+            index: 0,
+            instance_id: 0,
+            owned: false,
+            peer_devices: Vec::new(),
+            launch_gate: Some(std::sync::Arc::clone(&gate)),
+            copy_order: CopyOrder::default(),
+            launch_rank: Some(0),
+            launch_generation: std::cell::Cell::new(0),
+            launch_ordinal: std::cell::Cell::new(0),
+            capture: None,
+            param_widths: Mutex::new(std::collections::HashMap::new()),
+            serial_build: Mutex::new(None),
+        });
+        assert!(!cuda.last_launch_peer_drained());
+        cuda.copy_order.last_launch_peer_drained.set(true);
+        assert!(cuda.last_launch_peer_drained());
+        cuda.copy_order.last_launch_peer_drained.set(false);
+        assert!(!cuda.last_launch_peer_drained());
+
+        // Healthy gate records Copy Engine streams (including dual-mode
+        // `p2p_stream` via `copy_peer_async`) once without duplicates.
+        cuda.note_host_copy(0x500).expect("healthy stream noted");
+        cuda.note_host_copy(0x500).expect("duplicate stream deduped");
+        assert_eq!(*cuda.copy_order.pending.borrow(), vec![0x500]);
+
+        // Once the gate records a peer-copy fault, both `allow_host_copy` and
+        // `note_host_copy` fail closed without recording new streams.
+        gate.fail_copy("injected peer-copy fault".into());
+        assert!(cuda.allow_host_copy().is_err());
+        let err = cuda
+            .note_host_copy(0x600)
+            .expect_err("faulted gate must refuse further Copy Engine streams");
+        assert!(
+            err.to_string()
+                .contains("host DMA refused after a failed peer-copy epoch"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(*cuda.copy_order.pending.borrow(), vec![0x500]);
     }
 }

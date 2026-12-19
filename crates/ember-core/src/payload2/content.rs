@@ -70,17 +70,17 @@ impl ContentItem<'_> {
             } => sources
                 .for_each_slice_chunk(&source.slice, descriptors, locations, |chunk| sink(chunk)),
             ContentItem::Asset { plan, descriptors } => {
-                let mut hasher = Sha256::new();
+                let mut hasher = crate::crypto::FastSha256::new();
                 sources.for_each_slice_chunk(
                     &plan.source.slice,
                     descriptors,
                     locations,
                     |chunk| {
-                    hasher.update(chunk);
-                    sink(chunk)
+                        hasher.update(chunk);
+                        sink(chunk)
                     },
                 )?;
-                let actual: [u8; 32] = hasher.finalize().into();
+                let actual: [u8; 32] = hasher.finalize();
                 if actual != plan.sha256 {
                     return Err(Error::Container(format!(
                         "content identity: asset {}: sha256 mismatch (expected {}, got {})",
@@ -193,11 +193,8 @@ impl Payload2 {
         // well as graphs, kernels and assets), so a changed weight payload
         // digest cannot share an identity.
         let (digest, bytes_hashed) = self.derived_content_id_v2()?;
-        let derived = crate::DerivedContentIdentity::new(
-            crate::content::VERSION_V2,
-            digest,
-            bytes_hashed,
-        );
+        let derived =
+            crate::DerivedContentIdentity::new(crate::content::VERSION_V2, digest, bytes_hashed);
         *cache = Some(derived.clone());
         Ok(derived)
     }
@@ -246,7 +243,10 @@ impl Payload2 {
             ("id".to_string(), (view.rank as u64).to_le_bytes().to_vec()),
             ("world".to_string(), (world as u64).to_le_bytes().to_vec()),
         ];
-        bytes_hashed += rank_items.iter().map(|(_, data)| data.len() as u64).sum::<u64>();
+        bytes_hashed += rank_items
+            .iter()
+            .map(|(_, data)| data.len() as u64)
+            .sum::<u64>();
         let (graphs, graph_bytes) = Self::derived_resource_section(&view.body.graphs, &view.body)?;
         bytes_hashed += graph_bytes;
         let (kernels, kernel_bytes) = Self::derived_module_section(&view.body.modules, &view.body)?;
@@ -263,7 +263,10 @@ impl Payload2 {
     }
 
     /// The `graphs` section items for one signed rank body.
-    pub(super) fn derived_resource_section(graphs: &[Graph], body: &Rank) -> Result<DerivedSection> {
+    pub(super) fn derived_resource_section(
+        graphs: &[Graph],
+        body: &Rank,
+    ) -> Result<DerivedSection> {
         let mut out = Vec::with_capacity(graphs.len());
         let mut bytes = 0u64;
         for graph in graphs {
@@ -281,7 +284,10 @@ impl Payload2 {
     }
 
     /// The `kernels` section items for one signed rank body.
-    pub(super) fn derived_module_section(modules: &[Module], body: &Rank) -> Result<DerivedSection> {
+    pub(super) fn derived_module_section(
+        modules: &[Module],
+        body: &Rank,
+    ) -> Result<DerivedSection> {
         let mut out = Vec::with_capacity(modules.len());
         let mut bytes = 0u64;
         for module in modules {
@@ -346,7 +352,10 @@ impl Payload2 {
     /// storage slice it materializes (initializers, module globals and Engram
     /// planes). A byte flip in any rank's weights therefore changes the
     /// package-wide digest, unlike v1 which covers rank 0 only.
-    pub(super) fn content_id_v2_over_sources(&self, sources: &mut Sources) -> Result<([u8; 32], u64)> {
+    pub(super) fn content_id_v2_over_sources(
+        &self,
+        sources: &mut Sources,
+    ) -> Result<([u8; 32], u64)> {
         let plan = crate::content::canonical_plan_bytes(&self.contract_raw)?;
         let mut bytes_hashed = plan.len() as u64;
         let world = self.rank_views.len();
@@ -775,13 +784,7 @@ impl Payload2 {
                 _ => None,
             })
             .collect();
-        let records = self.v21_storage_records(
-            view,
-            &slice_steps,
-            sources,
-            table,
-            rank_workers,
-        )?;
+        let records = self.v21_storage_records(view, &slice_steps, sources, table, rank_workers)?;
         let mut storage = Vec::with_capacity(records.len());
         for ((name, _), record) in slice_steps.iter().zip(&records) {
             storage.push((
@@ -918,33 +921,34 @@ impl Payload2 {
         if self.asset_plans.is_empty() {
             return Ok(Vec::new());
         }
-        let one_asset = |reader: &mut Sources, orig_index: usize| -> Result<crate::ContentIdentityItem> {
-            let asset = &self.asset_plans[orig_index];
-            let record = self.v21_slice_record(
-                reader,
-                &self.descriptors,
-                RecordKey {
-                    section: "assets",
-                    rank: crate::content::ASSET_RANK,
-                    name: asset.name.as_str(),
-                },
-                &asset.source,
-                table,
-            )?;
-            // The asset carries an independent signed SHA-256. The v2 path
-            // checks it while streaming; the v2.1 record must agree with it in
-            // both the table and full modes, or a valid table would silently
-            // drop that check.
-            if record.digest != asset.sha256 {
-                return Err(Error::Crypto(format!(
-                    "content identity: asset {}: sha256 mismatch (expected {}, got {})",
-                    asset.name,
-                    hex::encode(asset.sha256),
-                    hex::encode(record.digest)
-                )));
-            }
-            Ok(record)
-        };
+        let one_asset =
+            |reader: &mut Sources, orig_index: usize| -> Result<crate::ContentIdentityItem> {
+                let asset = &self.asset_plans[orig_index];
+                let record = self.v21_slice_record(
+                    reader,
+                    &self.descriptors,
+                    RecordKey {
+                        section: "assets",
+                        rank: crate::content::ASSET_RANK,
+                        name: asset.name.as_str(),
+                    },
+                    &asset.source,
+                    table,
+                )?;
+                // The asset carries an independent signed SHA-256. The v2 path
+                // checks it while streaming; the v2.1 record must agree with it in
+                // both the table and full modes, or a valid table would silently
+                // drop that check.
+                if record.digest != asset.sha256 {
+                    return Err(Error::Crypto(format!(
+                        "content identity: asset {}: sha256 mismatch (expected {}, got {})",
+                        asset.name,
+                        hex::encode(asset.sha256),
+                        hex::encode(record.digest)
+                    )));
+                }
+                Ok(record)
+            };
         let workers = if sources.pacing.is_some() || self.asset_plans.len() < 2 {
             1
         } else if table.is_some() {
@@ -959,11 +963,7 @@ impl Payload2 {
                 self.asset_plans.iter().map(|a| &a.source.slice),
                 &self.descriptors,
             );
-            let total_bytes: u64 = self
-                .asset_plans
-                .iter()
-                .map(|a| a.source.slice.nbytes)
-                .sum();
+            let total_bytes: u64 = self.asset_plans.iter().map(|a| a.source.slice.nbytes).sum();
             if uncached >= 2 && (total_bytes >= FULL_PARALLEL_MIN_BYTES || uncached >= 4) {
                 self.pass_workers(uncached)
             } else {
@@ -1157,7 +1157,7 @@ impl Payload2 {
                     (digest, witness)
                 }
                 None => {
-                    let mut hasher = Sha256::new();
+                    let mut hasher = crate::crypto::FastSha256::new();
                     let mut witness = WitnessRing::new();
                     sources.for_each_slice_chunk(
                         &source.slice,
@@ -1169,7 +1169,7 @@ impl Payload2 {
                             Ok(())
                         },
                     )?;
-                    let digest: [u8; 32] = hasher.finalize().into();
+                    let digest: [u8; 32] = hasher.finalize();
                     let pair = witness.finish_with_digest(digest);
                     (digest, pair)
                 }
@@ -1224,7 +1224,13 @@ impl Payload2 {
         buf: &mut [u8],
     ) -> Result<[u8; 32]> {
         if !buf.is_empty() {
-            sources.copy_slice_range_buffered(slice, descriptors, &self.locations, relative, buf)?;
+            sources.copy_slice_range_buffered(
+                slice,
+                descriptors,
+                &self.locations,
+                relative,
+                buf,
+            )?;
         }
         Ok(sha256(buf))
     }
@@ -1712,7 +1718,10 @@ impl Payload2 {
         Ok((stream.finish(), bytes_hashed))
     }
 
-    pub(super) fn verify_declared_content(&self, sources: &mut Sources) -> Result<crate::ContentVerification> {
+    pub(super) fn verify_declared_content(
+        &self,
+        sources: &mut Sources,
+    ) -> Result<crate::ContentVerification> {
         let Some(declared) = self.content.clone() else {
             return Ok(crate::ContentVerification {
                 declared: None,

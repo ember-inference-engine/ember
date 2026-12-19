@@ -1,4 +1,5 @@
 //! Boot config enums, attention/decode-shape choices and their inline tests; moved out of `serve.rs` unchanged (wave 0).
+#[cfg(test)]
 use super::*;
 
 /// A boot-time configuration refusal: a flag, environment value, package,
@@ -131,11 +132,28 @@ pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 32 << 20;
 /// 32 is the replay-7 shape: the continuous arm booted `--max-batch 32` and
 /// served 1,034/1,034 requests at 271.20 output tok/s against hyperflare's
 /// 198.24, with hit TTFT p50 0.42 s against 10.08 s and latency p50 10.83 s
-/// against 19.36 s.
+/// against 19.36 s (`david/ember#360` comment 2026-11-14T15:58Z; `docs/491`).
+///
+/// It is a ceiling, not a target, and it is the **multi-rank `--gpus` world
+/// default**; a one-device boot keeps the pre-flip single-lane 1 (docs/491).
+/// Replay 6's wave arm measured 76 cohorts with the width histogram
+/// `1:22 2:17 3:2 7:1 8:1 9:20 10:5 12:5 13:2 15:1` (15-lane maximum, 5.37
+/// mean; `david/ember#360` comment 18808), `docs/379` §1 measures 8-16 under
+/// the same 2 ms gather, and replay 7's exact live widths were 1..20 with p50
+/// about 14-15 (max 20; comment 19591). A default at the mean would cap those
+/// waves; 32 leaves every measured cohort intact and is the width the recorded
+/// acceptance boot named explicitly.
 pub(crate) const DEFAULT_MAX_BATCH: usize = 32;
 
 /// The multi-rank `--gpus` world's default admission queue depth
 /// (`--max-queue`).
+///
+/// 64 is the value replay 7 booted with and a **sizing model**, not a measured
+/// bound: 32 closed-loop clients plus the 32-lane cohort ceiling. The arm
+/// completed 1,034/1,034 requests with 0 failed rows; the receipt has no front
+/// 429 counter, so no 429 was observed, but its live-lane histogram (exact
+/// widths 1..20, max 20) shows the queue was never filled and no 32+32 shape
+/// ran (`david/ember#360` comment 19591; `docs/481` §2, `docs/491`).
 ///
 /// The continuous front's collector parks at `inflight >= max_queue`, so the
 /// default must cover the client count, not just the cohort width. The derived
@@ -158,7 +176,7 @@ pub(crate) fn continuous_world_refusal(
     (mode.is_continuous() && !world_installed).then(|| {
         "--admission continuous needs a world front: pass --gpus <devices> (one device \
          runs the continuous single-rank front), or --admission wave for the single-rank \
-         pre-wave path"
+         pre-wave path (docs/481)"
             .to_string()
     })
 }
@@ -169,9 +187,10 @@ pub(crate) fn continuous_world_refusal(
 /// query head of the K/V head) when the package's shape is one it covers;
 /// `package` keeps the catalog's `attn_split_kernel` and the split count the
 /// publisher baked, and is the paired A/B control.
-#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DecodeAttn {
     Auto,
+    #[cfg(test)]
     Package,
 }
 
@@ -184,6 +203,18 @@ pub(crate) enum DecodeAttn {
 /// chooses the same cover. On the measured DSV41 ladder
 /// that is one launch for every cohort from 3 to 32 lanes; a decomposition only
 /// wins when it is more than 5 % cheaper.
+///
+/// `serial` is #272's one-request-per-wave path (the accuracy baseline);
+/// `batched` stages one `decodeN` launch per exact-width group (the row-0
+/// experiment, docs/162/169); `per-lane` keeps the wide wave but decomposes
+/// each decode step into one `decode1` launch per lane, which is the launch
+/// shape official Flare's dense arm uses. The pre-fix arm lost answers once a
+/// second lane was admitted (docs/177, history); the prefill fix landed and
+/// docs/180 measures 95.54 % (1,178/1,233) on the full C32 set, so `per-lane`
+/// is the measured reference arm. `padded` is Flare's steady-state cohort
+/// policy: one launch per step for the live cohort, the smallest captured width
+/// covering it, ascending slot order, dead rows staged with the package's
+/// padding values.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum DecodeWave {
     /// The cheapest cover per cohort: one padded launch of the next captured
@@ -195,6 +226,11 @@ pub(crate) enum DecodeWave {
     /// Up to `--max-batch` lanes in one `decodeN` launch, split into the
     /// package's exact captured widths.
     Batched,
+    /// Up to `--max-batch` lanes, one `decode1` launch per lane. Opt-in. The
+    /// pre-fix DSV41 gb202 arm was not answer-safe with a second lane admitted
+    /// (docs/177); the prefill fix in docs/180 makes 4/8/32 lanes match their
+    /// serial runs and the full C32 set 95.54 % (1,178/1,233). `cover` is the
+    /// default; this arm is opt-in.
     PerLane,
     /// Up to `--max-batch` lanes in ONE `decodeN` launch: the smallest captured
     /// width that covers the live cohort, with the trailing rows staged as the
@@ -220,6 +256,7 @@ pub(crate) struct DecodeExclusions {
 impl DecodeExclusions {
     /// Parse a comma- or space-separated width list; `none`, `-` and the empty
     /// string select no exclusion.
+    #[cfg(test)]
     pub(crate) fn parse(list: &str) -> Result<Self> {
         let trimmed = list.trim();
         if trimmed.is_empty() || trimmed == "-" || trimmed.eq_ignore_ascii_case("none") {
@@ -246,11 +283,13 @@ impl DecodeExclusions {
         self.widths.contains(&width)
     }
 
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.widths.is_empty()
     }
 
     /// Canonical CLI spelling, for the boot receipt and the wave fingerprint.
+    #[cfg(test)]
     pub(crate) fn as_list(&self) -> String {
         if self.widths.is_empty() {
             return "none".to_string();
@@ -264,9 +303,29 @@ impl DecodeExclusions {
 }
 
 /// The short-wave bound `--deterministic` uses in place of the admission hold.
+///
+/// The flag removes the clocked *admission* wait, but a rank's tagged-wave gate
+/// uses the hold as its bound for the rest of the cohort the world front
+/// announced. The front writes every lane of a wave to every rank before it
+/// reads any response, and the measured handoff spread is 0.35-2.1 ms; forcing
+/// the hold to 0 collapses the gate to `hold.max(1 ms)` and aborts a cohort the
+/// front did form. With `settle == 0` `Queue::next` still takes immediately, so
+/// this bound changes no admission decision. Five seconds is far above the
+/// handoff spread and well below the world's request deadline. `#371` replaces
+/// the hold with the front's own lane-delivery count; this bound is the fix on
+/// the base rule and becomes inert when that lands.
 pub(crate) const DETERMINISTIC_HOLD_US: u64 = 5_000_000;
 
 /// Resolve the exclusion set from the CLI spelling and the wave.
+///
+/// There is no default exclusion: an unset flag selects the plain ladder on
+/// every policy, so a captured width is never removed because of #297. An
+/// explicit list is the diagnostic switch and always wins, including
+/// `none`/`-`/empty. The wave is still part of the signature because the boot
+/// receipt scopes an explicit list to the width-grouping policies (`cover`,
+/// `batched`); keeping the resolver pure is what lets that precedence be tested
+/// without a package or a GPU.
+#[cfg(test)]
 pub(crate) fn resolve_decode_exclusions(
     explicit: Option<&str>,
     _wave: DecodeWave,
@@ -278,6 +337,7 @@ pub(crate) fn resolve_decode_exclusions(
 }
 
 /// One boot line describing the exclusion switch.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DecodeExclusionBoot {
     /// The switch applies; printed as `[    OK    ]`.
@@ -294,6 +354,7 @@ pub(crate) enum DecodeExclusionBoot {
 /// width: an explicit list may be shared between packages, and the greedy
 /// ladder simply never sees the width. Refusing every captured width is fatal
 /// because the boot could not honour the operator's request at all.
+#[cfg(test)]
 pub(crate) fn decode_exclusion_boot(
     excluded: &DecodeExclusions,
     declared: &[usize],
@@ -411,6 +472,7 @@ impl DecodeAttn {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            #[cfg(test)]
             Self::Package => "package",
         }
     }

@@ -1,11 +1,12 @@
 //! Width-one cover for a package with no dense decode graphs.
 //!
-//! A package exported for speculative decoding only declares
+//! A package exported speculative-only (`ignition export --mtp-only`) declares
 //! no `decode`/`decodeN` graph. Every step the scheduler would have run dense
 //! (a lane past the cohort mask, a lane without a sidecar, a boundary that
 //! carried no wide plan, the legacy/wide planners' dense groups) reaches
 //! [`Serving::decode_dense_wave`]; on such a package that entry runs the lanes
-//! through `speculative{B}x1` instead.
+//! through the reference's `speculative{B}x1` instead, the mechanism upstream
+//! helios uses for an mtp-only catalog (`docs/design/mtp-only-packages.md`).
 //! A host-stop lane is not pinned to this cover: it speculates at full width
 //! on the priced wide round (`!ServingLane::width_one_graph`).
 use super::*;

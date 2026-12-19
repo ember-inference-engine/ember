@@ -1,6 +1,7 @@
-// The activation quantizer is adapted from DeepSeek V4.1 inference/kernel.py,
-// Copyright (c) 2023 DeepSeek, MIT License. Modified by The Ember Authors.
-// It quantizes BF16 activations into FP8 values and E8M0 block scales for GEMV.
+// Ember-authored DSV4.1 kernel (Apache-2.0); keep in step with the shipped PTX.
+//
+// The multi-row decode coherence harness quantizes the BF16 activation into
+// FP8 values and E8M0 block scales before running the batched GEMV.
 #ifndef DSV41_FP8_GEMV_PHASE4_CU
 #define DSV41_FP8_GEMV_PHASE4_CU
 

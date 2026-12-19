@@ -30,6 +30,7 @@ pub mod logprobs;
 pub mod manifest;
 pub mod mtp;
 pub mod page_pool;
+pub mod parallelism;
 pub mod payload;
 pub mod payload2;
 pub mod pb;
@@ -41,8 +42,10 @@ pub mod rank_launch;
 pub mod rank_transport;
 pub mod reasoning;
 pub mod sampling;
+pub mod stack_limit;
 pub mod stage;
 pub mod stage_contract;
+pub mod suffix_draft;
 pub mod tiebreak;
 pub mod tokenizer;
 pub mod tool_parser;
@@ -89,13 +92,22 @@ pub use manifest::{
     SchedulerBuffer, SchedulerLayout, Section, Tokens, TunedBinding, TuningGraphRow,
 };
 pub use page_pool::{
-    KvPoolExhausted, PageLease, PagePool, PagePoolError, PagePoolStats, PageTagCheck,
-    PageTagMismatch,
+    KvPoolExhausted, PageAllocPolicy, PageLease, PagePool, PagePoolError, PagePoolStats,
+    PagePoolTierStats, PageTagCheck, PageTagMismatch, PageTier,
+};
+pub use parallelism::{
+    AttentionParallel, CpPrefillContract, CpShardedKvDecodeContract, EpCodec, EpExpertLayout,
+    EpShadowContract, EpShadowSelection, ExpertParallel, NarrowModeContract, ParallelismContract,
+    CP_GROUP_BIT_2, CP_GROUP_BIT_4, MAX_CP_SHARDED_KV_DECODE_BATCH, MAX_DP_EP_NARROW_LANES,
+    MAX_EP_CP_PREFILL_TOKENS, MAX_EP_SHADOW_EXPERTS,
 };
 pub use payload::{Metadata, Package, PayloadIndex};
 pub use payload2::{
-    is_served_graph_name, unserved_graphs, LoadIoStats, Payload2, PayloadReader, SemanticContract,
-    SemanticGraph, StoredPiece, StoredReadPlan, StoredReadPlanOptions, StoredRun, UnservedGraph,
+    is_cp_decode_graph_name, is_narrow_graph_name, is_served_graph_name,
+    strip_cp_decode_graph_prefix, strip_logical_decode_graph_prefix, strip_narrow_graph_prefix,
+    unserved_graphs, LoadIoStats, Payload2, PayloadReader, SemanticContract, SemanticGraph,
+    StoredPiece, StoredReadPlan, StoredReadPlanOptions, StoredRun, UnservedGraph,
+    NARROW_GRAPH_PREFIX,
 };
 pub use plan::{kv_tokens_for, LoadPlan};
 pub use ple::PleTable;
@@ -104,6 +116,19 @@ pub use stage::{
     synthesize, token_layout, RequestFrame, StageWrite, SynthSpec, TokenLayout, IMAGE_TOKEN,
 };
 pub use stage_contract::{plan_graph, Planned, StageCtx};
+pub use suffix_draft::{
+    build_tree_ancestor_masks, query_batch_multi_source_inline_consistent,
+    query_dual_source_after_dspark_inline, query_dual_source_after_dspark_inline_consistent,
+    query_multi_source_after_dspark_inline_consistent, sa_match_len_bucket,
+    verify_hybrid_dspark_sa_step, verify_tree_speculation_step, BatchSaQuery, BatchSaSource,
+    HybridVerifyOutcome, InlineSuffixExtension, LaneHazardResidual, MatchLenHazardTable,
+    PromptSelfSuffixAutomaton, SaHazardRegime, SharedPrefixSaCache, SuffixExtension,
+    SuffixHazardEstimator, TreeBranchProposal, TreeVerifyNode, DEFAULT_MAX_QUERY_CONTEXT,
+    DEFAULT_MAX_WINDOW_TOKENS, DEFAULT_MIN_MATCH_LEN, DEFAULT_SHARED_HEAD_PREFIX_TOKENS,
+    DEFAULT_SHARED_PREFIX_SA_ENTRIES, DEFAULT_SHARED_PREFIX_SA_MAX_TOKENS, HEAD_FALLBACK_MATCH_LEN,
+    MAX_INLINE_SUFFIX_EXT, SA_HAZARD_REGIMES, SA_IMMEDIATE_RECENCY_TOKENS, SA_MATCH_LEN_BUCKETS,
+    SUFFIX_AGREE_SINGLE,
+};
 pub use tokenizer::{AddedToken, DeclaredControl, Tokenizer};
 pub use trust::{TrustEntry, TrustRoot, TRUST_ROOT_SCHEMA};
 pub use vision::{

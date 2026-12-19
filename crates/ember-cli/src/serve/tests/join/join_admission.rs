@@ -137,6 +137,13 @@ fn a_non_consuming_rung_leaves_the_admission_arm_for_the_first_prefill() {
     );
 }
 
+/// A speculative lane reports the ladder it actually ran.
+///
+/// Every `--mtp` turn printed `prefill_us 0` (`docs/559`): `prefill_step`
+/// returned straight into `mtp_prefill_step`, and only the dense branch
+/// started `per_request.prefill_started` and wrote `per_request.prefill_us`
+/// when the ladder emptied. The stamp is what lets a receipt separate a
+/// speculative prefill from its queue.
 #[test]
 fn an_mtp_lane_reports_the_prefill_ladder_it_ran() {
     let mut serving = replay_serving(false, &[], false);
@@ -183,7 +190,7 @@ fn an_mtp_lane_reports_the_prefill_ladder_it_ran() {
 /// launch. `prefill_joiner_turns` clears the MTP ladder's `whole_ladder`
 /// exactly as it clears the dense one; arming across the decode steps would
 /// hand the package's single staging frame to the wrong launch
-/// .
+/// (`docs/492` §7).
 #[test]
 fn a_chunk_stepped_mtp_join_clears_the_lookahead_before_its_rung() {
     let mut serving = replay_serving(false, &[], false);
@@ -313,7 +320,7 @@ fn four_ranks_a_chunk_stepped_join_takes_the_deferred_arm_and_its_tokens() {
 ///
 /// A CPU replay has no CUDA delivery to copy rows, so the arm's device
 /// half is pinned by the `engram_delivery` tests and by the GPU confirm in
-/// this test pins the decision the boot takes and rank
+/// `docs/564`; this test pins the decision the boot takes and rank
 /// agreement on the published tokens.
 #[test]
 fn four_ranks_take_the_default_lookahead_on_a_whole_ladder() {
@@ -407,7 +414,7 @@ fn four_ranks_execute_the_same_planned_prefill_turns() {
                     let mut lane = test_live(pair().0);
                     lane.slot = slot;
                     lane.streaming = false;
-                    lane.ids = vec![7; prompt_len];
+                    lane.ids = vec![7; prompt_len].into();
                     lane.resume.prefix_len = prefix_len;
                     lane.prefill = Some(Box::new(pending_prefill_ladder(start, end)));
                     joining.push(lane);
@@ -723,6 +730,11 @@ fn a_prepared_join_whose_slot_was_reused_falls_back_to_synchronous_admission() {
     );
 }
 
+/// A client that disconnects after its lane was prepared leaves a canceled
+/// proposal behind. The stale-boundary seam must return that proposal's
+/// prefix ticket, cache pin and snapshot row through the same release a
+/// canceled held job uses; dropping the lane leaks all three (review 3537,
+/// blocker 1).
 #[test]
 fn a_canceled_prepared_join_releases_its_prefix_and_snapshot() {
     const PAGE: usize = 16;
@@ -834,7 +846,7 @@ fn a_canceled_prepared_join_releases_its_prefix_and_snapshot() {
 /// closed with zero bytes, so the front read an empty rank answer for a
 /// lane it did not record as canceled. Every retired proposal answers with
 /// a status instead, and the sibling lane of the same refused cohort is
-/// answered once on its own socket.
+/// answered once on its own socket (review 3641, blocker 1).
 #[test]
 fn a_refused_prepared_join_answers_its_lane_in_a_buffered_cohort() {
     const PAGE: usize = 16;
@@ -969,8 +981,8 @@ fn a_refused_prepared_join_answers_its_lane_in_a_buffered_cohort() {
 /// two reserved words must therefore be copied at the launch, not at
 /// prebuild: a stale `frame_index` makes the graph publish the init/restore
 /// row into a frame the host is not reading, and the state-transfer read
-/// then finds a row no request wrote
-/// . A write that spans a whole shared buffer is the same class —
+/// then finds a row no request wrote (`generation 0 is not positive`,
+/// #570). A write that spans a whole shared buffer is the same class —
 /// `live_rows`, the one-lane submission arrays and the command rows — while
 /// a partial write into a lane-scoped buffer stays prebuilt.
 #[test]

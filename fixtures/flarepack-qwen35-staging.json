@@ -1,0 +1,694 @@
+{
+ "init1": [
+  {
+   "buffer": "admission_count",
+   "source": 4,
+   "indexing": 1,
+   "dtype": "int32",
+   "capacity": 4,
+   "shape": [
+    1
+   ],
+   "len": 4
+  },
+  {
+   "buffer": "admission_eos_count",
+   "source": 27,
+   "indexing": 5,
+   "dtype": "int32",
+   "capacity": 64,
+   "shape": [
+    16
+   ],
+   "len": 4
+  },
+  {
+   "buffer": "admission_eos_token_ids",
+   "source": 26,
+   "indexing": 5,
+   "dtype": "int64",
+   "capacity": 1024,
+   "shape": [
+    16,
+    8
+   ],
+   "len": 64
+  },
+  {
+   "buffer": "admission_generations",
+   "source": 3,
+   "indexing": 2,
+   "dtype": "int64",
+   "capacity": 128,
+   "shape": [
+    16
+   ],
+   "len": 128
+  },
+  {
+   "buffer": "admission_grammar_enabled",
+   "source": 30,
+   "indexing": 5,
+   "dtype": "int32",
+   "capacity": 64,
+   "shape": [
+    16
+   ],
+   "len": 4
+  },
+  {
+   "buffer": "admission_grammar_mask",
+   "source": 29,
+   "indexing": 5,
+   "dtype": "int32",
+   "capacity": 496640,
+   "shape": [
+    16,
+    7760
+   ],
+   "len": 31040
+  },
+  {
+   "buffer": "admission_histogram",
+   "source": 28,
+   "indexing": 5,
+   "dtype": "int32",
+   "capacity": 15892480,
+   "shape": [
+    16,
+    248320
+   ],
+   "len": 993280
+  },
+  {
+   "buffer": "admission_max_new_tokens",
+   "source": 25,
+   "indexing": 5,
+   "dtype": "int64",
+   "capacity": 128,
+   "shape": [
+    16
+   ],
+   "len": 8
+  },
+  {
+   "buffer": "admission_parameters",
+   "source": 23,
+   "indexing": 5,
+   "dtype": "float32",
+   "capacity": 384,
+   "shape": [
+    16,
+    6
+   ],
+   "len": 24
+  },
+  {
+   "buffer": "admission_seed_bits",
+   "source": 22,
+   "indexing": 5,
+   "dtype": "int64",
+   "capacity": 128,
+   "shape": [
+    16
+   ],
+   "len": 8
+  },
+  {
+   "buffer": "admission_slots",
+   "source": 2,
+   "indexing": 2,
+   "dtype": "int32",
+   "capacity": 64,
+   "shape": [
+    16
+   ],
+   "len": 64
+  },
+  {
+   "buffer": "admission_top_k",
+   "source": 24,
+   "indexing": 5,
+   "dtype": "int32",
+   "capacity": 64,
+   "shape": [
+    16
+   ],
+   "len": 4
+  },
+  {
+   "buffer": "request_state_rows",
+   "source": 15,
+   "indexing": 3,
+   "dtype": "int64",
+   "capacity": 1024,
+   "shape": [
+    16,
+    8
+   ],
+   "len": 64
+  },
+  {
+   "buffer": "row_generations",
+   "source": 3,
+   "indexing": 2,
+   "dtype": "int64",
+   "capacity": 128,
+   "shape": [
+    16
+   ],
+   "len": 128
+  },
+  {
+   "buffer": "state_accepted_tokens",
+   "source": 1,
+   "indexing": 2,
+   "dtype": "int32",
+   "capacity": 64,
+   "shape": [
+    16
+   ],
+   "len": 64
+  },
+  {
+   "buffer": "state_destination_slots",
+   "source": 16,
+   "indexing": 2,
+   "dtype": "int64",
+   "capacity": 128,
+   "shape": [
+    16
+   ],
+   "len": 128
+  },
+  {
+   "buffer": "state_expected_consumed",
+   "source": 19,
+   "indexing": 2,
+   "dtype": "int64",
+   "capacity": 128,
+   "shape": [
+    16
+   ],
+   "len": 128
+  },
+  {
+   "buffer": "state_num_ops",
+   "source": 4,
+   "indexing": 1,
+   "dtype": "int32",
+   "capacity": 4,
+   "shape": [
+    1
+   ],
+   "len": 4
+  },
+  {
+   "buffer": "state_operation",
+   "source": 1,
+   "indexing": 2,
+   "dtype": "int32",
+   "capacity": 64,
+   "shape": [
+    16
+   ],
+   "len": 64
+  },
+  {
+   "buffer": "state_qsa_slots",
+   "source": 2,
+   "indexing": 2,
+   "dtype": "int64",
+   "capacity": 128,
+   "shape": [
+    16
+   ],
+   "len": 128
+  },
+  {
+   "buffer": "state_request_slots",
+   "source": 2,
+   "indexing": 2,
+   "dtype": "int64",
+   "capacity": 128,
+   "shape": [
+    16
+   ],
+   "len": 128
+  },
+  {
+   "buffer": "state_source_slots",
+   "source": 16,
+   "indexing": 2,
+   "dtype": "int64",
+   "capacity": 128,
+   "shape": [
+    16
+   ],
+   "len": 128
+  }
+ ],
+ "prefill128": [
+  {
+   "buffer": "image_right_context",
+   "source": 13,
+   "indexing": 4,
+   "dtype": "int64",
+   "capacity": 32768,
+   "shape": [
+    4096
+   ],
+   "len": 136
+  },
+  {
+   "buffer": "live_rows",
+   "source": 4,
+   "indexing": 1,
+   "dtype": "int32",
+   "capacity": 4,
+   "shape": [
+    1
+   ],
+   "len": 4
+  },
+  {
+   "buffer": "page_tables",
+   "source": 14,
+   "indexing": 3,
+   "dtype": "int32",
+   "capacity": 262144,
+   "shape": [
+    16,
+    4096
+   ],
+   "len": 8
+  },
+  {
+   "buffer": "prefill_positions",
+   "source": 10,
+   "indexing": 4,
+   "dtype": "int64",
+   "capacity": 98304,
+   "shape": [
+    4096,
+    3
+   ],
+   "len": 408
+  },
+  {
+   "buffer": "query_lengths",
+   "source": 5,
+   "indexing": 2,
+   "dtype": "int32",
+   "capacity": 64,
+   "shape": [
+    16
+   ],
+   "len": 64
+  },
+  {
+   "buffer": "request_state_rows",
+   "source": 15,
+   "indexing": 3,
+   "dtype": "int64",
+   "capacity": 1024,
+   "shape": [
+    16,
+    8
+   ],
+   "len": 64
+  },
+  {
+   "buffer": "row_generations",
+   "source": 3,
+   "indexing": 2,
+   "dtype": "int64",
+   "capacity": 128,
+   "shape": [
+    16
+   ],
+   "len": 128
+  },
+  {
+   "buffer": "row_slot_ids",
+   "source": 2,
+   "indexing": 2,
+   "dtype": "int32",
+   "capacity": 64,
+   "shape": [
+    16
+   ],
+   "len": 64
+  },
+  {
+   "buffer": "sample_enabled",
+   "source": 6,
+   "indexing": 2,
+   "dtype": "int32",
+   "capacity": 64,
+   "shape": [
+    16
+   ],
+   "len": 64
+  },
+  {
+   "buffer": "sampling_grammar_mask",
+   "source": 29,
+   "indexing": 3,
+   "dtype": "int32",
+   "capacity": 496640,
+   "shape": [
+    16,
+    7760
+   ],
+   "len": 31040
+  },
+  {
+   "buffer": "state_row",
+   "source": 16,
+   "indexing": 2,
+   "dtype": "int64",
+   "capacity": 128,
+   "shape": [
+    16
+   ],
+   "len": 128
+  },
+  {
+   "buffer": "token_ids",
+   "source": 7,
+   "indexing": 4,
+   "dtype": "int64",
+   "capacity": 32768,
+   "shape": [
+    4096
+   ],
+   "len": 136
+  },
+  {
+   "buffer": "vision_token_indices",
+   "source": 11,
+   "indexing": 4,
+   "dtype": "int32",
+   "capacity": 16384,
+   "shape": [
+    4096
+   ],
+   "len": 68
+  }
+ ],
+ "snapshot1": [
+  {
+   "buffer": "live_rows",
+   "source": 4,
+   "indexing": 1,
+   "dtype": "int32",
+   "capacity": 4,
+   "shape": [
+    1
+   ],
+   "len": 4
+  },
+  {
+   "buffer": "prefill_row",
+   "source": 4,
+   "indexing": 1,
+   "dtype": "int32",
+   "capacity": 4,
+   "shape": [
+    1
+   ],
+   "len": 4
+  },
+  {
+   "buffer": "query_lengths",
+   "source": 5,
+   "indexing": 2,
+   "dtype": "int32",
+   "capacity": 64,
+   "shape": [
+    16
+   ],
+   "len": 64
+  },
+  {
+   "buffer": "request_state_rows",
+   "source": 15,
+   "indexing": 3,
+   "dtype": "int64",
+   "capacity": 1024,
+   "shape": [
+    16,
+    8
+   ],
+   "len": 64
+  },
+  {
+   "buffer": "row_generations",
+   "source": 3,
+   "indexing": 2,
+   "dtype": "int64",
+   "capacity": 128,
+   "shape": [
+    16
+   ],
+   "len": 128
+  },
+  {
+   "buffer": "row_slot_ids",
+   "source": 2,
+   "indexing": 2,
+   "dtype": "int32",
+   "capacity": 64,
+   "shape": [
+    16
+   ],
+   "len": 64
+  },
+  {
+   "buffer": "sample_enabled",
+   "source": 6,
+   "indexing": 2,
+   "dtype": "int32",
+   "capacity": 64,
+   "shape": [
+    16
+   ],
+   "len": 64
+  },
+  {
+   "buffer": "sampling_grammar_mask",
+   "source": 29,
+   "indexing": 3,
+   "dtype": "int32",
+   "capacity": 496640,
+   "shape": [
+    16,
+    7760
+   ],
+   "len": 31040
+  },
+  {
+   "buffer": "state_accepted_tokens",
+   "source": 1,
+   "indexing": 2,
+   "dtype": "int32",
+   "capacity": 64,
+   "shape": [
+    16
+   ],
+   "len": 64
+  },
+  {
+   "buffer": "state_destination_slots",
+   "source": 18,
+   "indexing": 2,
+   "dtype": "int64",
+   "capacity": 128,
+   "shape": [
+    16
+   ],
+   "len": 128
+  },
+  {
+   "buffer": "state_expected_consumed",
+   "source": 20,
+   "indexing": 2,
+   "dtype": "int64",
+   "capacity": 128,
+   "shape": [
+    16
+   ],
+   "len": 128
+  },
+  {
+   "buffer": "state_num_ops",
+   "source": 4,
+   "indexing": 1,
+   "dtype": "int32",
+   "capacity": 4,
+   "shape": [
+    1
+   ],
+   "len": 4
+  },
+  {
+   "buffer": "state_operation",
+   "source": 1,
+   "indexing": 2,
+   "dtype": "int32",
+   "capacity": 64,
+   "shape": [
+    16
+   ],
+   "len": 64
+  },
+  {
+   "buffer": "state_qsa_slots",
+   "source": 2,
+   "indexing": 2,
+   "dtype": "int64",
+   "capacity": 128,
+   "shape": [
+    16
+   ],
+   "len": 128
+  },
+  {
+   "buffer": "state_request_slots",
+   "source": 2,
+   "indexing": 2,
+   "dtype": "int64",
+   "capacity": 128,
+   "shape": [
+    16
+   ],
+   "len": 128
+  },
+  {
+   "buffer": "state_source_slots",
+   "source": 16,
+   "indexing": 2,
+   "dtype": "int64",
+   "capacity": 128,
+   "shape": [
+    16
+   ],
+   "len": 128
+  }
+ ],
+ "decode1": [
+  {
+   "buffer": "consumed_tokens",
+   "source": 19,
+   "indexing": 2,
+   "dtype": "int64",
+   "capacity": 128,
+   "shape": [
+    16
+   ],
+   "len": 128
+  },
+  {
+   "buffer": "live_rows",
+   "source": 4,
+   "indexing": 1,
+   "dtype": "int32",
+   "capacity": 4,
+   "shape": [
+    1
+   ],
+   "len": 4
+  },
+  {
+   "buffer": "pending_token_ids",
+   "source": 9,
+   "indexing": 4,
+   "dtype": "int64",
+   "capacity": 128,
+   "shape": [
+    16
+   ],
+   "len": 8
+  },
+  {
+   "buffer": "query_lengths",
+   "source": 5,
+   "indexing": 2,
+   "dtype": "int32",
+   "capacity": 64,
+   "shape": [
+    16
+   ],
+   "len": 64
+  },
+  {
+   "buffer": "request_state_rows",
+   "source": 15,
+   "indexing": 3,
+   "dtype": "int64",
+   "capacity": 1024,
+   "shape": [
+    16,
+    8
+   ],
+   "len": 64
+  },
+  {
+   "buffer": "row_generations",
+   "source": 3,
+   "indexing": 2,
+   "dtype": "int64",
+   "capacity": 128,
+   "shape": [
+    16
+   ],
+   "len": 128
+  },
+  {
+   "buffer": "row_slot_ids",
+   "source": 2,
+   "indexing": 2,
+   "dtype": "int32",
+   "capacity": 64,
+   "shape": [
+    16
+   ],
+   "len": 64
+  },
+  {
+   "buffer": "sample_enabled",
+   "source": 6,
+   "indexing": 2,
+   "dtype": "int32",
+   "capacity": 64,
+   "shape": [
+    16
+   ],
+   "len": 64
+  },
+  {
+   "buffer": "sampling_grammar_mask",
+   "source": 29,
+   "indexing": 3,
+   "dtype": "int32",
+   "capacity": 496640,
+   "shape": [
+    16,
+    7760
+   ],
+   "len": 31040
+  },
+  {
+   "buffer": "state_row",
+   "source": 16,
+   "indexing": 2,
+   "dtype": "int64",
+   "capacity": 128,
+   "shape": [
+    16
+   ],
+   "len": 128
+  }
+ ]
+}

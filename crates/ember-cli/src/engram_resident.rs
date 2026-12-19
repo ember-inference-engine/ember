@@ -26,11 +26,11 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ember_core::engram::resident::{
-    NodeMemory, PageLock, RehomeLedger, ResidentSnapshot, WarmState,
+    NodeMemory, PageLock, RehomeBudget, RehomeLedger, ResidentSnapshot, WarmState,
 };
 use ember_core::engram::{EngramResidentWarm, WarmPlan};
 
-/// Where the warm runs under `EMBER_ENGRAM_PLACEMENT=cards`: the cards' NUMA
+/// Where the warm runs under Engram NUMA placement: the cards' common NUMA
 /// node and that node's CPUs this process may use (never empty).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EngramTarget {
@@ -41,20 +41,20 @@ pub(crate) struct EngramTarget {
 }
 
 /// The placement every pass of this process applies, set once at boot before
-/// any rank calls [`start`]. Unset (the switch off) and `None` (the switch on
-/// but no single node resolved) both leave the warm thread where it is.
-static TARGET: OnceLock<Option<EngramTarget>> = OnceLock::new();
+/// any rank calls [`start`]. Explicitly disabling placement or failing to
+/// resolve a single node leaves the warm thread where it is.
+static TARGET: OnceLock<Option<(EngramTarget, RehomeBudget)>> = OnceLock::new();
 
 /// Record the boot's Engram placement. The first call wins: a `--gpus` world
 /// resolves it once for every card, and the ranks' own boots must not
 /// replace it with a one-card view.
-pub(crate) fn set_placement(target: Option<EngramTarget>) {
+pub(crate) fn set_placement(target: Option<(EngramTarget, RehomeBudget)>) {
     let _ = TARGET.set(target);
 }
 
-/// Whether `EMBER_ENGRAM_PLACEMENT=cards` resolved a target. The overflow
-/// host rows pin after the warm only then: with no target the warm reads
-/// pages wherever they are, so deferring the pin would buy nothing.
+/// Whether Engram NUMA placement resolved a target. The overflow host rows pin
+/// after the warm only then: with no target the warm reads pages wherever they
+/// are, so deferring the pin would buy nothing.
 pub(crate) fn placement_active() -> bool {
     TARGET.get().is_some_and(Option::is_some)
 }
@@ -292,7 +292,7 @@ pub(crate) fn hold_next_pass() -> impl FnOnce() {
 /// `target.node`. Each step that fails is one warning and leaves the rest of
 /// the pass as it is today: an unpinned thread skips the re-home, since a page
 /// dropped and re-read off-node would land no closer.
-fn place(worker: &EngramResidentWarm, target: &EngramTarget) {
+fn place(worker: &EngramResidentWarm, target: &EngramTarget, budget: RehomeBudget) {
     let node = target.node;
     if let Err(error) = crate::serve::placement::set_affinity(0, &target.cpus) {
         serve_err!(
@@ -309,22 +309,22 @@ fn place(worker: &EngramResidentWarm, target: &EngramTarget) {
         );
         return;
     }
-    let ledger = match LEDGER.get_or_init(|| NodeMemory::read(node).map(RehomeLedger::new)) {
-        Ok(ledger) => ledger,
-        Err(error) => {
-            serve_err!("[  warn  ] Engram placement.  no re-home onto node {node}: {error}");
-            return;
-        }
-    };
+    let ledger =
+        match LEDGER.get_or_init(|| NodeMemory::read(node).map(|m| RehomeLedger::new(m, budget))) {
+            Ok(ledger) => ledger,
+            Err(error) => {
+                serve_err!("[  warn  ] Engram placement.  no re-home onto node {node}: {error}");
+                return;
+            }
+        };
     match worker.rehome(ledger) {
         Ok(report) => {
             let gib = ember_core::LoadPlan::gib;
             serve_out!(
                 "[    OK    ] Engram placement.  re-home onto node {node}: {:.2} GiB cached \
                  ({:.2} on node, {:.2} off); dropped {:.2} GiB in {}/{} window(s) holding \
-                 {:.2} GiB off-node; budget {:.2} GiB left of {:.2} GiB, {:.2} GiB spent \
-                 over all passes (MemFree {:.2} GiB, reserve {:.0} GiB, zone_reclaim_mode \
-                 {}); {:.1} s",
+                 {:.2} GiB off-node; {budget:?} pass allowance {:.2} GiB, {:.2} GiB \
+                 charged over all passes (MemFree {:.2} GiB, zone_reclaim_mode {}); {:.1} s",
                 gib(report.cached_bytes),
                 gib(report.on_node_bytes),
                 gib(report.off_node_bytes),
@@ -333,10 +333,8 @@ fn place(worker: &EngramResidentWarm, target: &EngramTarget) {
                 report.windows,
                 gib(report.selected_off_node_bytes),
                 gib(report.budget_bytes),
-                gib(ledger.budget_bytes()),
                 gib(report.ledger_spent_bytes),
                 gib(report.mem_free),
-                gib(ember_core::engram::resident::REHOME_RESERVE_BYTES),
                 report.zone_reclaim_mode,
                 report.elapsed.as_secs_f64()
             );
@@ -364,8 +362,8 @@ fn spawn_pass(warm: &Arc<EngramResidentWarm>) -> bool {
                     return; // The probing test unwound.
                 }
             }
-            if let Some(target) = TARGET.get().and_then(Option::as_ref) {
-                place(&worker, target);
+            if let Some((target, budget)) = TARGET.get().and_then(Option::as_ref) {
+                place(&worker, target, *budget);
             }
             let report = worker.run(|snapshot| {
                 if snapshot.state != WarmState::Running {
@@ -451,6 +449,12 @@ pub(crate) fn counters() -> EngramResidentCounters {
 
 /// The pass's counters for `/health`, from the last published sample.
 ///
+/// A liveness probe is answered on the poll front's own thread, so it must not
+/// walk a mapped plane's page tables: the dispatch thread's catalogue seed
+/// maps and instantiates graphs in the same process, and under that work the
+/// walk stalled `/health` for 16.369 s during the deferred pass
+/// (`MTPFIRSTTOK GPU 4`, david/ember#603 c33254). `state` stays live because
+/// the pass stores it; only `resident_bytes` is as of the last report.
 pub(crate) fn published_counters() -> EngramResidentCounters {
     INSTALLED
         .get()
@@ -525,53 +529,75 @@ pub(crate) fn append_text(body: &mut String, resident: EngramResidentCounters) {
     if !resident.active {
         return;
     }
-    let done = u8::from(resident.state == "done");
-    body.push_str(&format!(
+    use crate::protocols::{push_f64_fixed6_str, push_u64_str};
+    body.reserve(1024);
+    body.push_str(
         "# HELP ember_engram_resident_bytes Bytes of the mapped Engram weight planes the page cache holds.\n\
          # TYPE ember_engram_resident_bytes gauge\n\
-         ember_engram_resident_bytes {}\n\
-         # HELP ember_engram_resident_fraction Resident bytes over covered bytes, 0 when nothing is covered.\n\
+         ember_engram_resident_bytes ",
+    );
+    push_u64_str(body, resident.resident_bytes);
+    body.push_str(
+        "\n# HELP ember_engram_resident_fraction Resident bytes over covered bytes, 0 when nothing is covered.\n\
          # TYPE ember_engram_resident_fraction gauge\n\
-         ember_engram_resident_fraction {:.6}\n\
-         # HELP ember_engram_resident_total_bytes Bytes the boot's warm pass covers.\n\
+         ember_engram_resident_fraction ",
+    );
+    push_f64_fixed6_str(body, fraction(resident));
+    body.push_str(
+        "\n# HELP ember_engram_resident_total_bytes Bytes the boot's warm pass covers.\n\
          # TYPE ember_engram_resident_total_bytes gauge\n\
-         ember_engram_resident_total_bytes {}\n\
-         # HELP ember_engram_resident_warmed_bytes_total Bytes the pass has read.\n\
+         ember_engram_resident_total_bytes ",
+    );
+    push_u64_str(body, resident.total_bytes);
+    body.push_str(
+        "\n# HELP ember_engram_resident_warmed_bytes_total Bytes the pass has read.\n\
          # TYPE ember_engram_resident_warmed_bytes_total counter\n\
-         ember_engram_resident_warmed_bytes_total {}\n\
-         # HELP ember_engram_resident_locked_bytes Bytes `mlock` holds.\n\
+         ember_engram_resident_warmed_bytes_total ",
+    );
+    push_u64_str(body, resident.warmed_bytes);
+    body.push_str(
+        "\n# HELP ember_engram_resident_locked_bytes Bytes `mlock` holds.\n\
          # TYPE ember_engram_resident_locked_bytes gauge\n\
-         ember_engram_resident_locked_bytes {}\n\
-         # HELP ember_engram_resident_settle_rounds Settle-gate rounds that re-populated an evicted window before done.\n\
+         ember_engram_resident_locked_bytes ",
+    );
+    push_u64_str(body, resident.locked_bytes);
+    body.push_str(
+        "\n# HELP ember_engram_resident_settle_rounds Settle-gate rounds that re-populated an evicted window before done.\n\
          # TYPE ember_engram_resident_settle_rounds gauge\n\
-         ember_engram_resident_settle_rounds {}\n\
-         # HELP ember_engram_resident_rewarmed_bytes_total Bytes the settle gate re-populated before done.\n\
+         ember_engram_resident_settle_rounds ",
+    );
+    push_u64_str(body, resident.settle_rounds);
+    body.push_str(
+        "\n# HELP ember_engram_resident_rewarmed_bytes_total Bytes the settle gate re-populated before done.\n\
          # TYPE ember_engram_resident_rewarmed_bytes_total counter\n\
-         ember_engram_resident_rewarmed_bytes_total {}\n\
-         # HELP ember_engram_resident_unsettled_bytes Bytes of plane windows still holding an evicted page after the settle gate.\n\
+         ember_engram_resident_rewarmed_bytes_total ",
+    );
+    push_u64_str(body, resident.rewarmed_bytes);
+    body.push_str(
+        "\n# HELP ember_engram_resident_unsettled_bytes Bytes of plane windows still holding an evicted page after the settle gate.\n\
          # TYPE ember_engram_resident_unsettled_bytes gauge\n\
-         ember_engram_resident_unsettled_bytes {}\n\
-         # HELP ember_engram_resident_done Whether every pass finished with every page resident (1) or not (0).\n\
+         ember_engram_resident_unsettled_bytes ",
+    );
+    push_u64_str(body, resident.unsettled_bytes);
+    body.push_str(
+        "\n# HELP ember_engram_resident_done Whether every pass finished with every page resident (1) or not (0).\n\
          # TYPE ember_engram_resident_done gauge\n\
-         ember_engram_resident_done {}\n\
-         # HELP ember_engram_resident_state The pass's state, one series per state.\n\
+         ember_engram_resident_done ",
+    );
+    body.push(if resident.state == "done" { '1' } else { '0' });
+    body.push_str(
+        "\n# HELP ember_engram_resident_state The pass's state, one series per state.\n\
          # TYPE ember_engram_resident_state gauge\n\
-         ember_engram_resident_state{{state=\"{}\"}} 1\n\
-         # HELP ember_engram_warm The `/health` Engram warm state, one series per state.\n\
+         ember_engram_resident_state{state=\"",
+    );
+    body.push_str(resident.state);
+    body.push_str(
+        "\"} 1\n# HELP ember_engram_warm The `/health` Engram warm state, one series per state.\n\
          # TYPE ember_engram_warm gauge\n\
-         ember_engram_warm{{state=\"{}\"}} 1\n",
-        resident.resident_bytes,
-        fraction(resident),
-        resident.total_bytes,
-        resident.warmed_bytes,
-        resident.locked_bytes,
-        resident.settle_rounds,
-        resident.rewarmed_bytes,
-        resident.unsettled_bytes,
-        done,
-        resident.state,
-        health_state(resident)
-    ));
+         ember_engram_warm{state=\"",
+    );
+    body.push_str(health_state(resident));
+    body.push_str("\"} 1\n");
 }
 
 /// Append the residency series directly onto a compact JSON object buffer
@@ -583,40 +609,37 @@ pub(crate) fn append_json_fields(
     has_existing_fields: bool,
     resident: EngramResidentCounters,
 ) {
-    use std::fmt::Write as _;
     if !resident.active {
         return;
     }
+    use crate::protocols::{push_json_f64_str, push_json_str_body, push_u64_str};
+    out.reserve(512);
     if has_existing_fields {
         out.push(',');
     }
-    let fraction_json = serde_json::to_string(&fraction(resident))
-        .expect("a finite resident fraction serialises as JSON");
-    let _ = write!(
-        out,
-        "\"ember_engram_resident_bytes\":{},\
-         \"ember_engram_resident_fraction\":{},\
-         \"ember_engram_resident_total_bytes\":{},\
-         \"ember_engram_resident_warmed_bytes_total\":{},\
-         \"ember_engram_resident_locked_bytes\":{},\
-         \"ember_engram_resident_settle_rounds\":{},\
-         \"ember_engram_resident_rewarmed_bytes_total\":{},\
-         \"ember_engram_resident_unsettled_bytes\":{},\
-         \"ember_engram_resident_done\":{},\
-         \"ember_engram_resident_state{{state=\\\"{}\\\"}}\":1,\
-         \"ember_engram_warm{{state=\\\"{}\\\"}}\":1",
-        resident.resident_bytes,
-        fraction_json,
-        resident.total_bytes,
-        resident.warmed_bytes,
-        resident.locked_bytes,
-        resident.settle_rounds,
-        resident.rewarmed_bytes,
-        resident.unsettled_bytes,
-        u8::from(resident.state == "done"),
-        resident.state,
-        health_state(resident),
-    );
+    out.push_str("\"ember_engram_resident_bytes\":");
+    push_u64_str(out, resident.resident_bytes);
+    out.push_str(",\"ember_engram_resident_fraction\":");
+    push_json_f64_str(out, fraction(resident));
+    out.push_str(",\"ember_engram_resident_total_bytes\":");
+    push_u64_str(out, resident.total_bytes);
+    out.push_str(",\"ember_engram_resident_warmed_bytes_total\":");
+    push_u64_str(out, resident.warmed_bytes);
+    out.push_str(",\"ember_engram_resident_locked_bytes\":");
+    push_u64_str(out, resident.locked_bytes);
+    out.push_str(",\"ember_engram_resident_settle_rounds\":");
+    push_u64_str(out, resident.settle_rounds);
+    out.push_str(",\"ember_engram_resident_rewarmed_bytes_total\":");
+    push_u64_str(out, resident.rewarmed_bytes);
+    out.push_str(",\"ember_engram_resident_unsettled_bytes\":");
+    push_u64_str(out, resident.unsettled_bytes);
+    out.push_str(",\"ember_engram_resident_done\":");
+    out.push(if resident.state == "done" { '1' } else { '0' });
+    out.push_str(",\"ember_engram_resident_state{state=\\\"");
+    push_json_str_body(out, resident.state);
+    out.push_str("\\\"}\":1,\"ember_engram_warm{state=\\\"");
+    push_json_str_body(out, health_state(resident));
+    out.push_str("\\\"}\":1");
 }
 
 /// Insert the residency series into a JSON `/metrics` document.
@@ -654,16 +677,13 @@ fn fraction(resident: EngramResidentCounters) -> f64 {
 
 /// Why a skipped warm was skipped, as the `/metrics` state token.
 ///
-/// The reasons are `ember_core::engram::resident::plan`'s: `off` (the
-/// environment turned the warm off), `mbps` (`EMBER_ENGRAM_WARM_MBPS` is not
-/// a usable MiB/s count), `direct` (a plane is read with `O_DIRECT`, where
-/// page-cache pages cannot help), `memory` (`MemAvailable` cannot hold the
-/// planes plus the reserve). Anything else — including the `no-tables` token —
-/// means the boot had nothing to warm.
+/// The reasons are `ember_core::engram::resident::plan`'s: `direct` (all
+/// weight planes are on direct disk I/O, where page-cache pages cannot help),
+/// `memory` (`MemAvailable` cannot hold the planes plus the reserve), or
+/// `spawn-failed`. Anything else — including the `no-tables` token — means the
+/// boot had nothing to warm.
 fn skipped_state(reason: &'static str) -> &'static str {
     match reason {
-        "off" => "skipped-off",
-        "mbps" => "skipped-mbps",
         "direct" => "skipped-direct",
         "memory" => "skipped-memory",
         "spawn-failed" => "skipped-spawn-failed",
@@ -674,11 +694,9 @@ fn skipped_state(reason: &'static str) -> &'static str {
 /// The boot-log sentence behind a skipped warm's reason.
 fn skipped_sentence(reason: &'static str) -> &'static str {
     match reason {
-        "off" => "EMBER_ENGRAM_WARM is off",
-        "mbps" => "EMBER_ENGRAM_WARM_MBPS is not a MiB/s value the pass can use",
         "direct" => {
-            "a weight plane is on the direct path, which bypasses the page cache \
-                     (an explicit switch or a failed mapping)"
+            "weight planes are on the direct path, which bypasses the page cache \
+                     (disk-placed or failed mapping)"
         }
         "memory" => "MemAvailable cannot hold the planes plus the warm's reserve",
         "spawn-failed" => "the warm thread could not be started",
@@ -869,6 +887,12 @@ mod tests {
         assert_eq!(world(&[Failed, Done, Running, Unsettled]), "running");
     }
 
+    /// `/health` must answer from the pass's last published sample: a probe is
+    /// a liveness check on the front thread, and the sample walks a page table
+    /// per 1 MiB window of every mapped plane (up to 4,096 per plane). The
+    /// dispatch thread's catalogue seed maps and instantiates graphs in the
+    /// same process, which is exactly when that walk stalled GPU 4's `/health`
+    /// for 16.369 s (`MTPFIRSTTOK GPU 4`, david/ember#603 c33254).
     ///
     /// The completed pass publishes zero for a sparse mapping. After filling
     /// the file, install a second pass over it that has never sampled: its

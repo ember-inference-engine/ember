@@ -1,72 +1,23 @@
+//! A package with no dense decode graphs (david/ember#998, official DSV4.1
+//! `1a828e72`, exported `--mtp-only`).
+//!
+//! Each shape below reaches a dense decision on a package that has dense
+//! graphs; on this package that decision must become width-one rounds on the
+//! speculative catalog (upstream helios's `speculative{B}x1` cover), and what
+//! only a dense graph could serve must be refused, typed, at boot or at
+//! admission. The catalog is the real gb202 one (`fixtures/gb202-manifest.bin`)
+//! with its `decode`/`decodeN` graphs removed.
 use super::*;
 use crate::logprobs_claim::SurfaceError;
 use crate::mtp_serve::{ArmReason, SpecArm};
 use crate::serve::mtp::{CohortKind, CohortPlan, CohortStep};
 use crate::serve::speculative_only::{boot_refusal, request_refusal, BootFacts};
-fn dense_serving() -> Serving {
-    let mut serving = replay_serving(false, &[], false);
-    set_dense_test_widths(&mut serving);
-    serving.max_tokens = 32_768;
-    serving.page_tokens = 128;
-    serving.prefill_chunk = 4096;
-    // The reference boot leaves `--prefill-split` at its 0 default, so its
-    // MTP ladder has one prompt-end checkpoint, not a mid-prompt one.
-    serving.prefill_split = 0;
-    serving.max_batch = 32;
-    serving.decode_wave = DecodeWave::Batched;
-    // The reference package exports no `attn_prefill_kernel`; the boot
-    // line says so and the selector takes the paged kernel.
-    serving.lane_attn_available = false;
-    // The admission check reads the graph contracts, not the planner's
-    // catalogue. Build both from the same speculative family.
-    let model = &mut serving.contracts.model;
-    model.version = 4;
-    model.cache = ember_core::CacheContract {
-        page_tokens: 128,
-        regions: 2,
-        page_tables: ["page_tables", "draft_page_tables"]
-            .into_iter()
-            .enumerate()
-            .map(|(offset, buffer)| ember_core::PageTableView {
-                buffer: buffer.into(),
-                page_offset: offset as u64,
-            })
-            .collect(),
-    };
-    for named in mtp_seam_catalog().graphs() {
-        model.graphs.push(ember_core::GraphContract {
-            name: named.name.clone(),
-            kind: crate::contract_stage::kind::SPECULATIVE,
-            state_rows_per_request: named.state_rows_per_request,
-            draft_cursor_lag: named.draft_cursor_lag,
-            pending_token: None,
-            inputs: crate::mtp_serve::REQUIRED_INPUTS
-                .iter()
-                .map(|input| ember_core::ContractInput {
-                    name: input.buffer.into(),
-                    source: input.source,
-                    indexing: input.indexing,
-                    value_offset: 0,
-                    padding: input.padding,
-                    tensor: None,
-                })
-                .collect(),
-        });
-    }
-    let catalog = match crate::mtp_serve::SpeculativeCatalog::classify(model) {
-        crate::mtp_serve::PackageEligibility::Eligible(catalog) => catalog,
-        other => panic!("the synthetic speculative family must be eligible: {other:?}"),
-    };
-    serving.mtp = true;
-    serving.mtp_policy = mtp_seam_policy(&catalog);
-    serving.mtp_catalog = Some(catalog);
-    serving
-}
+use crate::serve::tests::catalogue::catalogue_serving;
 
 /// The reference serving with every dense decode graph removed, decided the
 /// way the boot decides it: from the graph contracts.
 fn no_dense_serving() -> Serving {
-    let mut serving = dense_serving();
+    let mut serving = catalogue_serving(true);
     assert!(
         crate::serve::decode_graph_for(&serving.contracts.model, 1).is_some(),
         "the reference fixture declares dense decode graphs"
@@ -157,6 +108,7 @@ fn a_pinned_tool_call_lane_steps_at_width_one() {
     assert_width_one_cover(&plan, 3);
 }
 
+/// The `cover=` reasons a C32 receipt counts, in the wide gate's order.
 #[test]
 fn the_cover_names_why_the_wave_was_not_planned_wide() {
     use crate::serve::mtp::width_one_cover::cover_reason;
@@ -172,12 +124,16 @@ fn the_cover_names_why_the_wave_was_not_planned_wide() {
     assert_eq!(cover_reason(&mixed, 4, 5), "no_sidecar");
 }
 
+/// The red-disc smoke shape (#998 c51878): an image request on a package with
+/// no dense decode graph answered `500 internal_error` in 18 ms, because the
+/// image was routed to the dense one-request ladder this package does not
+/// have. It is now MTP-eligible here, and still dense on a dense package.
 #[test]
 fn an_image_request_is_speculative_without_dense_graphs() {
     let sampling = ember_core::stage::Sampling::default();
     let test = Default::default();
     assert!(no_dense_serving().mtp_request_eligible(1, false, test, &sampling));
-    assert!(!dense_serving().mtp_request_eligible(1, false, test, &sampling));
+    assert!(!catalogue_serving(true).mtp_request_eligible(1, false, test, &sampling));
 }
 
 /// The production handler serves the smoke's image request on a speculative
@@ -205,7 +161,7 @@ fn the_image_smoke_request_is_served_speculatively() {
     });
     serving.dense_decode = false;
     assert!(serving.speculative_only());
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/api/quad64.png");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/quad64.png");
     let image = base64::engine::general_purpose::STANDARD.encode(std::fs::read(path).unwrap());
     let reply = run_handle_request(
         &mut serving,
@@ -368,7 +324,7 @@ fn a_failed_width_one_cover_keeps_every_client_and_lease_for_wave_abort() {
 /// sidecar and its dense arm in an unplanned world.
 #[test]
 fn a_dense_package_keeps_its_dense_step() {
-    let mut serving = dense_serving();
+    let mut serving = catalogue_serving(true);
     assert!(serving.dense_decode && !serving.speculative_only());
     let mut live = sidecar_lanes(3);
     live[1].mtp = None;
@@ -392,7 +348,7 @@ fn a_dense_package_keeps_its_dense_step() {
 fn speculative_boot_refusals_do_not_advise_a_retired_flag() {
     let serving = no_dense_serving();
     assert_eq!(serving.speculation(true), Speculation::Only);
-    let dense = dense_serving();
+    let dense = catalogue_serving(true);
     assert_eq!(dense.speculation(true), Speculation::On);
     assert_eq!(dense.speculation(false), Speculation::Off);
 
@@ -460,6 +416,10 @@ fn logprobs_requests_are_refused_typed() {
     .is_none());
 }
 
+/// Agent turns differ in `max_tokens`; with no `decodeN` the mixed-settings
+/// gate must read the speculative graphs that batch, which on the real gb202
+/// catalog stage sampling per lane (#998 c51735: 3,616 C4 turns refused
+/// `unsupported_mixed_settings`).
 #[test]
 fn mixed_settings_are_admitted_without_dense_graphs() {
     let serving = no_dense_serving();

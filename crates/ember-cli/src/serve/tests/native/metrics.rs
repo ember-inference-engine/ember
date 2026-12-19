@@ -121,8 +121,8 @@ fn admission_waves_are_exported_in_both_metrics_formats() {
 }
 
 /// The epoch witness is one admission series, so a reader of either
-/// `/metrics` form sees it under the same name
-/// .
+/// `/metrics` form sees it under the same name (review 385 note 1;
+/// `docs/85` records the format contract).
 #[test]
 fn the_epoch_regression_witness_is_exported_in_both_metrics_formats() {
     let metrics = Metrics {
@@ -185,7 +185,7 @@ fn front_metrics_are_exported_in_both_formats() {
     );
 }
 
-/// The four G0 metrics are present in both
+/// The four G0 metrics (`docs/520`, FLIPCHECK risk 12) are present in both
 /// `/metrics` documents from the first scrape and name the source they
 /// measure. The class series is emitted for all three classes even when a
 /// boot never formed one: a replay reads a delta, and a missing series is
@@ -261,7 +261,7 @@ fn g0_metrics_are_exported_in_both_formats() {
     assert_eq!(json["ember_step_stall_us_sum"], serde_json::json!(1_500.0));
 }
 
-/// the per-request series are present from the first scrape in both
+/// #559's per-request series are present from the first scrape in both
 /// formats, take one observation from one `RequestRecord`, and carry the
 /// numbers that record's line prints. The TTFT series is the existing one.
 #[test]
@@ -319,6 +319,8 @@ fn per_request_series_are_exported_in_both_formats() {
              prefill_us 100000 queue_us 2000 ttft_us 150000 out 51 decode_us 500000 \
              widths 4-8 finish stop join_runnable 3"
     );
+    // A degraded request appends its count and last reason as two more
+    // pairs; `tools/request-metrics.py` tolerates unknown keys.
     let degraded = crate::serve_log::RequestRecord {
         gate_degrades: 2,
         gate_degrade_reason: Some(crate::rank_group::DegradeReason::PipelineSplit),
@@ -491,7 +493,7 @@ fn the_gate_degrade_counter_renders_in_both_formats_and_survives_the_step_merge(
 
 /// The wave driver moves `self.metrics` out before a step, so a sampled
 /// step's observations land on the temporary instance. The merge is the
-/// only thing that keeps them in `/metrics`.
+/// only thing that keeps them in `/metrics` (the #526/#3402 contract).
 #[test]
 fn the_wave_merge_keeps_the_sampled_step_series() {
     let mut persistent = Metrics::default();

@@ -119,8 +119,64 @@ const SENTINELS: [u32; 2] = [0xA5C3_5A3C, 0x3C5A_C3A5];
 /// plane) is settled piece by piece through an arena of twice this.
 const CHUNK: usize = 1 << 20;
 
-/// The smallest arena allocated, so small reads never reallocate.
+/// The smallest synchronous staging arena allocated (`Staging`).
 const MIN_ARENA: usize = 4096;
+
+/// Minimum pinned arena size for stream read-ahead slots (`WaveAhead`),
+/// covering full C64 feedback/pending/header frames on first allocation so
+/// batch ramps avoid mid-serve `cuMemHostAlloc` global CUDA sync stalls.
+const AHEAD_MIN_ARENA: usize = 64 << 10;
+
+/// Byte alignment for each span's double-half slice inside a shared
+/// read-ahead slab ([`Device::enqueue_ahead_batch`]).
+pub(crate) const AHEAD_SLAB_ALIGN: usize = 64;
+
+/// One span in a coalesced [`Device::enqueue_ahead_batch`] submission:
+/// `(site, device_src, len, min_bytes)`.
+pub(crate) type AheadBatchSpec = (Site, u64, usize, usize);
+
+/// Target pinned arena byte size for an ahead read of `len` bytes with a
+/// per-slot single-copy floor `min_bytes` (e.g. a table's full `frame_bytes()`).
+pub(crate) fn ahead_arena_bytes(len: usize, min_bytes: usize) -> usize {
+    let target_len = len.max(min_bytes.min(CHUNK));
+    (2 * target_len).max(AHEAD_MIN_ARENA).next_power_of_two()
+}
+
+/// Compute per-span starting offsets and required pinned slab capacity for a
+/// coalesced read-ahead batch.
+///
+/// Each eligible span (`1..=CHUNK`) reserves `2 * len` bytes (two alternating
+/// `settle` halves) at a [`AHEAD_SLAB_ALIGN`]-aligned offset so every span's
+/// read and recopy window is strictly disjoint. `min_bytes` acts as a per-span
+/// single-copy floor when sizing the slab so batch ramps avoid mid-serve
+/// `cuMemHostAlloc` global CUDA sync stalls.
+pub(crate) fn ahead_batch_layout<const N: usize>(
+    specs: &[Option<AheadBatchSpec>; N],
+) -> ([Option<usize>; N], usize) {
+    let mut offsets = [None; N];
+    let mut cursor = 0usize;
+    let mut floor_total = 0usize;
+    let align_up =
+        |n: usize| -> usize { n.saturating_add(AHEAD_SLAB_ALIGN - 1) & !(AHEAD_SLAB_ALIGN - 1) };
+    for (i, spec) in specs.iter().enumerate() {
+        let Some(&(_, _, len, min_bytes)) = spec.as_ref() else {
+            continue;
+        };
+        if len == 0 || len > CHUNK {
+            continue;
+        }
+        offsets[i] = Some(cursor);
+        cursor = cursor.saturating_add(align_up(len.saturating_mul(2)));
+        let floor_len = len.max(min_bytes.min(CHUNK));
+        floor_total = floor_total.saturating_add(align_up(floor_len.saturating_mul(2)));
+    }
+    if cursor == 0 {
+        return (offsets, 0);
+    }
+    let want = cursor.max(floor_total).max(AHEAD_MIN_ARENA);
+    let cap = want.checked_next_power_of_two().unwrap_or(want);
+    (offsets, cap)
+}
 
 /// A read whose copies never settled within [`RECOPY_LIMIT`].
 #[derive(Debug, thiserror::Error)]
@@ -153,6 +209,14 @@ fn completion_header_unlanded(error: &anyhow::Error, len: usize) -> bool {
 /// One completion-header read, re-read once through `reread` when every copy
 /// exhausted its staging sentinel.
 ///
+/// A device-to-host copy that reports success while writing nothing leaves the
+/// whole header in sentinel words (`c82801-C-2`, rank 1: 9 copies x 16 words,
+/// 0 disagreements). The row is the launch's own and no other launch runs
+/// before it is validated, so a second independent read is the same row; a
+/// read that lands the row is usable, and the caller still validates its
+/// generation/sequence/counters. `reread` binds this rank's context, so a
+/// thread whose current context drifted from the rank cannot repeat the empty
+/// copy. The retry is bounded to one and never relaxes the sentinel check.
 pub(crate) fn read_completion_header(
     dst: &mut [u8],
     mut read: impl FnMut(&mut [u8]) -> Result<()>,
@@ -189,6 +253,68 @@ pub(crate) fn read_mtp_restore_header(
     }
 }
 
+/// Read a staged completion-header row (`frame`, `slot`) keeping both initial
+/// fallback copies and recopies stream-ordered on `stream` (`Via::Stream` when
+/// `stream != 0`), avoiding legacy stream-0 `cuMemcpyDtoH_v2` against
+/// non-blocking producer streams.
+///
+/// If the guarded copies still exhaust with wholly or partly unlanded sentinel
+/// words (`diagnose::completion_unlanded`, e.g. `114/144` or `144/144` with
+/// `disagreements == 0`), take at most one bounded independent fresh-`Pinned`
+/// copy on `stream` (`writer_stream::recover_header`), gated by
+/// `allow_recovery` and per-rank [`writer_stream::RecoverySlot`]. Never
+/// relaxes sentinel or semantic validation.
+pub(crate) fn read_record_header_on_stream_or_ahead(
+    s: &crate::Session,
+    frame: usize,
+    slot: i64,
+    rank: usize,
+    stream: u64,
+    allow_recovery: &std::cell::Cell<bool>,
+    mut ahead: Option<(Ahead, &mut Option<Pinned>)>,
+) -> Result<ember_core::completion::RecordHeader> {
+    super::read_record_header_with(s, Some(frame), slot, |va, dst| {
+        if stream == 0 {
+            return read_completion_header(
+                dst,
+                |dst| {
+                    s.readback()
+                        .read_or_ahead(Site::CompletionHeader, ahead.take(), dst, va)
+                },
+                |dst| {
+                    s.readback().read_in_context(
+                        Site::CompletionHeader,
+                        s.cuda.context_handle(),
+                        dst,
+                        va,
+                    )
+                },
+            );
+        }
+        let first = s.readback().read_on_or_ahead(
+            Site::CompletionHeader,
+            Some(stream),
+            ahead.take(),
+            dst,
+            va,
+        );
+        if first.is_ok() || !allow_recovery.get() {
+            return first;
+        }
+        let Some(permit) = writer_stream::RecoverySlot::claim(rank) else {
+            return first;
+        };
+        read_mtp_restore_header(
+            dst,
+            |_| first,
+            |dst| {
+                allow_recovery.set(false);
+                writer_stream::recover_header(s, permit, stream, va, dst)
+            },
+        )
+    })
+}
+
 pub(crate) const RESTORE_HEADER_SENTINEL: u32 = 0x5A11_EDC0;
 
 /// The independent copy has no preceding half: any remaining sentinel word
@@ -198,8 +324,8 @@ pub(crate) fn copy_landed_restore_header(dst: &mut [u8], fresh: &[u8]) -> Result
         dst.len() == fresh.len(),
         "restore header copy length mismatch"
     );
-    let unlanded = unlanded_words(fresh, &RESTORE_HEADER_SENTINEL.to_le_bytes(), None);
-    if unlanded != 0 {
+    if has_unlanded_word(fresh, &RESTORE_HEADER_SENTINEL.to_le_bytes()) {
+        let unlanded = unlanded_words(fresh, &RESTORE_HEADER_SENTINEL.to_le_bytes(), None);
         return Err(Unsettled {
             site: Site::CompletionHeader,
             copies: 1,
@@ -296,22 +422,32 @@ impl<'a> Device<'a> {
         if let Some(len) = arena_growth(arena.as_ref().map(Pinned::len), dst.len()) {
             *arena = Some(Pinned::new(len)?);
         }
-        let Some(arena) = arena.as_mut() else {
-            anyhow::bail!("the readback arena was not allocated");
-        };
         for (index, piece) in dst.chunks_mut(CHUNK).enumerate() {
             let len = piece.len();
             let at = src + (index * CHUNK) as u64;
-            let halves = &mut arena.as_mut_slice()[..2 * len];
-            let accepted = settle(site, halves, len, |slot| match via {
-                #[allow(clippy::disallowed_methods)] // the guarded primitive
-                Via::Sync => self.cuda.copy_dtoh(slot, at),
-                #[allow(clippy::disallowed_methods)] // the guarded primitive
-                Via::Stream(stream) => self.cuda.copy_dtoh_on(Some(stream), slot, at),
-                #[allow(clippy::disallowed_methods)] // the guarded primitive
-                Via::Context(context) => self.cuda.copy_dtoh_in_context(context, slot, at),
-            })?;
-            piece.copy_from_slice(&halves[accepted..accepted + len]);
+            let accepted = match via {
+                Via::Stream(stream) => {
+                    let mut ops = self.cuda;
+                    settle_stream_with(&mut ops, site, stream, &mut arena, len, at)?
+                }
+                Via::Sync | Via::Context(_) => {
+                    let Some(pinned) = arena.as_mut() else {
+                        anyhow::bail!("the readback arena was not allocated");
+                    };
+                    let halves = &mut pinned.as_mut_slice()[..2 * len];
+                    settle(site, halves, len, |slot| match via {
+                        #[allow(clippy::disallowed_methods)] // the guarded primitive
+                        Via::Sync => self.cuda.copy_dtoh(slot, at),
+                        #[allow(clippy::disallowed_methods)] // the guarded primitive
+                        Via::Context(context) => self.cuda.copy_dtoh_in_context(context, slot, at),
+                        Via::Stream(_) => unreachable!(),
+                    })?
+                }
+            };
+            let Some(pinned) = arena.as_ref() else {
+                anyhow::bail!("the readback arena was not allocated");
+            };
+            piece.copy_from_slice(&pinned.as_slice()[accepted..accepted + len]);
         }
         Ok(())
     }
@@ -340,12 +476,28 @@ impl<'a> Device<'a> {
         src: u64,
         len: usize,
     ) -> Result<Option<Ahead>> {
+        self.enqueue_ahead_with_min_bytes(site, stream, arena, src, len, 0)
+    }
+
+    /// [`Self::enqueue_ahead`] with a per-slot single-copy capacity floor
+    /// `min_bytes` (e.g. a completion table's full `frame_bytes()`) so the
+    /// slot's pinned arena allocates once at its full-batch size instead of
+    /// triggering `cuMemHostAlloc` global CUDA syncs as concurrency ramps.
+    pub(crate) fn enqueue_ahead_with_min_bytes(
+        self,
+        site: Site,
+        stream: u64,
+        arena: &mut Option<Pinned>,
+        src: u64,
+        len: usize,
+        min_bytes: usize,
+    ) -> Result<Option<Ahead>> {
         if len == 0 || len > CHUNK {
             return Ok(None);
         }
-        let want = (2 * len).max(MIN_ARENA);
+        let want = ahead_arena_bytes(len, min_bytes);
         if arena.as_ref().is_none_or(|arena| arena.len() < want) {
-            *arena = Some(Pinned::new(want.next_power_of_two())?);
+            *arena = Some(Pinned::new(want)?);
         }
         let Some(arena) = arena.as_mut() else {
             anyhow::bail!("the read-ahead arena was not allocated");
@@ -360,13 +512,106 @@ impl<'a> Device<'a> {
             #[allow(clippy::disallowed_methods)] // the guarded split-phase primitive
             self.cuda.copy_dtoh_async(stream, slot, src)?;
         }
-        Ok(Some(Ahead { site, src, len }))
+        Ok(Some(Ahead {
+            site,
+            src,
+            len,
+            offset: 0,
+        }))
+    }
+
+    /// Enqueue up to `N` read-ahead spans into one shared pinned `slab` using
+    /// at most two batched D2H submissions (`cuMemcpyBatchAsync_v2`) on
+    /// `stream`: Pass 0 copies every active span's first half and Pass 1 copies
+    /// every [`Witness::Agree`] span's second half in strict stream order
+    /// behind Pass 0.
+    pub(crate) fn enqueue_ahead_batch<const N: usize>(
+        self,
+        stream: u64,
+        slab: &mut Option<Pinned>,
+        specs: &[Option<AheadBatchSpec>; N],
+    ) -> Result<[Option<Ahead>; N]> {
+        let mut ops = self.cuda;
+        enqueue_ahead_batch_with(&mut ops, stream, slab, specs)
     }
 }
 
+/// [`Device::enqueue_ahead_batch`] generic over [`PinnedD2hOps`] so CPU tests
+/// exercise the exact same layout, sentinel pre-fill, and two-pass batch
+/// submission contract as production CUDA runs.
+pub(crate) fn enqueue_ahead_batch_with<D: PinnedD2hOps, const N: usize>(
+    ops: &mut D,
+    stream: u64,
+    slab: &mut Option<Pinned>,
+    specs: &[Option<AheadBatchSpec>; N],
+) -> Result<[Option<Ahead>; N]> {
+    let mut out: [Option<Ahead>; N] = std::array::from_fn(|_| None);
+    let (offsets, want) = ahead_batch_layout(specs);
+    if want == 0 {
+        return Ok(out);
+    }
+    if slab.as_ref().is_none_or(|arena| arena.len() < want) {
+        *slab = Some(Pinned::new(want)?);
+    }
+    let Some(arena) = slab.as_mut() else {
+        anyhow::bail!("the read-ahead slab was not allocated");
+    };
+    let buf = arena.as_mut_slice();
+    let mut pass0 = [(0usize, 0u64, 0usize); N];
+    let mut pass0_len = 0usize;
+    let mut pass1 = [(0usize, 0u64, 0usize); N];
+    let mut pass1_len = 0usize;
+    for i in 0..N {
+        let (Some((site, src, len, _)), Some(offset)) = (specs[i], offsets[i]) else {
+            continue;
+        };
+        fill_with(&mut buf[offset..offset + len], &SENTINELS[0].to_le_bytes());
+        pass0[pass0_len] = (offset, src, len);
+        pass0_len += 1;
+        if witness_copies(site) > 1 {
+            fill_with(
+                &mut buf[offset + len..offset + 2 * len],
+                &SENTINELS[1].to_le_bytes(),
+            );
+            pass1[pass1_len] = (offset + len, src, len);
+            pass1_len += 1;
+        }
+        out[i] = Some(Ahead {
+            site,
+            src,
+            len,
+            offset,
+        });
+    }
+    if pass0_len > 0 {
+        ops.copy_dtoh_batch_async(stream, buf, &pass0[..pass0_len])?;
+    }
+    if pass1_len > 0 {
+        ops.copy_dtoh_batch_async(stream, buf, &pass1[..pass1_len])?;
+    }
+    Ok(out)
+}
+
+/// Settle pre-enqueued copies in `arena_slot` starting at byte offset `0`.
+#[cfg(test)]
 pub(crate) fn settle_ahead_slot(
     site: Site,
     arena_slot: &mut Option<Pinned>,
+    len: usize,
+    recopy: impl FnMut(&mut [u8]) -> Result<()>,
+) -> Result<usize> {
+    settle_ahead_slot_at(site, arena_slot, 0, len, recopy)
+}
+
+/// Settle pre-enqueued copies at `offset..offset + 2 * len` inside `arena_slot`,
+/// returning the accepted half's absolute byte offset inside the arena. Detaches
+/// and forgets the pinned allocation if a recopy fails mid-flight so no caller
+/// (even one that discards the error) can free or reuse an unproven DMA target
+/// (#563).
+pub(crate) fn settle_ahead_slot_at(
+    site: Site,
+    arena_slot: &mut Option<Pinned>,
+    offset: usize,
     len: usize,
     mut recopy: impl FnMut(&mut [u8]) -> Result<()>,
 ) -> Result<usize> {
@@ -375,12 +620,21 @@ pub(crate) fn settle_ahead_slot(
         let arena = arena_slot
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("the read-ahead arena was not allocated"))?;
-        let halves = &mut arena.as_mut_slice()[..2 * len];
+        let end = offset
+            .checked_add(len.saturating_mul(2))
+            .ok_or_else(|| anyhow::anyhow!("read-ahead arena slice overflow"))?;
+        anyhow::ensure!(
+            arena.len() >= end,
+            "read-ahead arena too small: need {end} B, have {} B",
+            arena.len()
+        );
+        let halves = &mut arena.as_mut_slice()[offset..end];
         let ready = u32::try_from(witness_copies(site)).unwrap_or(u32::MAX);
         settle_from(site, halves, len, ready, |slot| {
             recopied = true;
             recopy(slot)
         })
+        .map(|accepted| offset + accepted)
     };
     match settled {
         Ok(accepted) => Ok(accepted),
@@ -424,28 +678,30 @@ impl Device<'_> {
         src: u64,
     ) -> Result<()> {
         let len = dst.len();
-        let Some((_, arena_slot)) = ahead.filter(|(ahead, arena_slot)| {
+        let Some((ahead, arena_slot)) = ahead.filter(|(ahead, arena_slot)| {
             ahead.site == site
                 && ahead.src == src
                 && ahead.len == len
-                && arena_slot
-                    .as_ref()
-                    .is_some_and(|arena| arena.len() >= 2 * len)
+                && ahead
+                    .offset
+                    .checked_add(len.saturating_mul(2))
+                    .is_some_and(|end| arena_slot.as_ref().is_some_and(|arena| arena.len() >= end))
         }) else {
             return self.read_on(site, side, dst, src);
         };
         let via = side.map_or(Via::Sync, Via::Stream);
-        let accepted = settle_ahead_slot(site, arena_slot, len, |slot| match via {
-            #[allow(clippy::disallowed_methods)] // the guarded primitive
-            Via::Sync => self.cuda.copy_dtoh(slot, src),
-            #[allow(clippy::disallowed_methods)] // the guarded primitive
-            Via::Stream(stream) => self.cuda.copy_dtoh_on(Some(stream), slot, src),
-            #[allow(clippy::disallowed_methods)] // the guarded primitive
-            Via::Context(context) => self.cuda.copy_dtoh_in_context(context, slot, src),
-        })?;
+        let accepted =
+            settle_ahead_slot_at(site, arena_slot, ahead.offset, len, |slot| match via {
+                #[allow(clippy::disallowed_methods)] // the guarded primitive
+                Via::Sync => self.cuda.copy_dtoh(slot, src),
+                #[allow(clippy::disallowed_methods)] // the guarded primitive
+                Via::Stream(stream) => self.cuda.copy_dtoh_on(Some(stream), slot, src),
+                #[allow(clippy::disallowed_methods)] // the guarded primitive
+                Via::Context(context) => self.cuda.copy_dtoh_in_context(context, slot, src),
+            })?;
         let arena = arena_slot
             .as_ref()
-            .expect("arena_slot stays populated when settle_ahead_slot succeeds");
+            .expect("arena_slot stays populated when settle_ahead_slot_at succeeds");
         dst.copy_from_slice(&arena.as_slice()[accepted..accepted + len]);
         Ok(())
     }
@@ -478,26 +734,28 @@ impl Device<'_> {
         if len == 0 {
             return f(&[]);
         }
-        if let Some((_, arena_slot)) = ahead.filter(|(ahead, arena_slot)| {
+        if let Some((ahead, arena_slot)) = ahead.filter(|(ahead, arena_slot)| {
             ahead.site == site
                 && ahead.src == src
                 && ahead.len == len
-                && arena_slot
-                    .as_ref()
-                    .is_some_and(|arena| arena.len() >= 2 * len)
+                && ahead
+                    .offset
+                    .checked_add(len.saturating_mul(2))
+                    .is_some_and(|end| arena_slot.as_ref().is_some_and(|arena| arena.len() >= end))
         }) {
             let via = side.map_or(Via::Sync, Via::Stream);
-            let accepted = settle_ahead_slot(site, arena_slot, len, |slot| match via {
-                #[allow(clippy::disallowed_methods)] // the guarded primitive
-                Via::Sync => self.cuda.copy_dtoh(slot, src),
-                #[allow(clippy::disallowed_methods)] // the guarded primitive
-                Via::Stream(stream) => self.cuda.copy_dtoh_on(Some(stream), slot, src),
-                #[allow(clippy::disallowed_methods)] // the guarded primitive
-                Via::Context(context) => self.cuda.copy_dtoh_in_context(context, slot, src),
-            })?;
+            let accepted =
+                settle_ahead_slot_at(site, arena_slot, ahead.offset, len, |slot| match via {
+                    #[allow(clippy::disallowed_methods)] // the guarded primitive
+                    Via::Sync => self.cuda.copy_dtoh(slot, src),
+                    #[allow(clippy::disallowed_methods)] // the guarded primitive
+                    Via::Stream(stream) => self.cuda.copy_dtoh_on(Some(stream), slot, src),
+                    #[allow(clippy::disallowed_methods)] // the guarded primitive
+                    Via::Context(context) => self.cuda.copy_dtoh_in_context(context, slot, src),
+                })?;
             let arena = arena_slot
                 .as_ref()
-                .expect("arena_slot stays populated when settle_ahead_slot succeeds");
+                .expect("arena_slot stays populated when settle_ahead_slot_at succeeds");
             return f(&arena.as_slice()[accepted..accepted + len]);
         }
         self.read_on_with(site, side, len, src, f)
@@ -549,19 +807,29 @@ impl Device<'_> {
             if let Some(grow) = arena_growth(arena.as_ref().map(Pinned::len), len) {
                 *arena = Some(Pinned::new(grow)?);
             }
-            let Some(arena) = arena.as_mut() else {
+            let accepted = match via {
+                Via::Stream(stream) => {
+                    let mut ops = self.cuda;
+                    settle_stream_with(&mut ops, site, stream, &mut arena, len, src)?
+                }
+                Via::Sync | Via::Context(_) => {
+                    let Some(pinned) = arena.as_mut() else {
+                        anyhow::bail!("the readback arena was not allocated");
+                    };
+                    let halves = &mut pinned.as_mut_slice()[..2 * len];
+                    settle(site, halves, len, |slot| match via {
+                        #[allow(clippy::disallowed_methods)] // the guarded primitive
+                        Via::Sync => self.cuda.copy_dtoh(slot, src),
+                        #[allow(clippy::disallowed_methods)] // the guarded primitive
+                        Via::Context(context) => self.cuda.copy_dtoh_in_context(context, slot, src),
+                        Via::Stream(_) => unreachable!(),
+                    })?
+                }
+            };
+            let Some(pinned) = arena.as_ref() else {
                 anyhow::bail!("the readback arena was not allocated");
             };
-            let halves = &mut arena.as_mut_slice()[..2 * len];
-            let accepted = settle(site, halves, len, |slot| match via {
-                #[allow(clippy::disallowed_methods)] // the guarded primitive
-                Via::Sync => self.cuda.copy_dtoh(slot, src),
-                #[allow(clippy::disallowed_methods)] // the guarded primitive
-                Via::Stream(stream) => self.cuda.copy_dtoh_on(Some(stream), slot, src),
-                #[allow(clippy::disallowed_methods)] // the guarded primitive
-                Via::Context(context) => self.cuda.copy_dtoh_in_context(context, slot, src),
-            })?;
-            return f(&halves[accepted..accepted + len]);
+            return f(&pinned.as_slice()[accepted..accepted + len]);
         }
         let mut raw = vec![0u8; len];
         self.read_on(site, side, &mut raw, src)?;
@@ -569,14 +837,16 @@ impl Device<'_> {
     }
 }
 
-/// A read whose first copies [`Device::enqueue_ahead`] put on a stream behind
-/// the work that writes its bytes. It names what was copied, so a reader can
-/// tell it is reading the bytes it asked for.
+/// A read whose first copies [`Device::enqueue_ahead`] or
+/// [`Device::enqueue_ahead_batch`] put on a stream behind the work that writes
+/// its bytes. It names what was copied and its byte offset inside the pinned
+/// arena/slab, so a reader can tell it is reading the bytes it asked for.
 #[derive(Debug)]
 pub(crate) struct Ahead {
     site: Site,
     src: u64,
     len: usize,
+    offset: usize,
 }
 
 impl Ahead {
@@ -585,8 +855,23 @@ impl Ahead {
     }
 
     #[cfg(test)]
+    pub(crate) fn site(&self) -> Site {
+        self.site
+    }
+
+    #[cfg(test)]
+    pub(crate) fn offset(&self) -> usize {
+        self.offset
+    }
+
+    #[cfg(test)]
     pub(crate) fn for_test(site: Site, src: u64, len: usize) -> Self {
-        Self { site, src, len }
+        Self {
+            site,
+            src,
+            len,
+            offset: 0,
+        }
     }
 }
 
@@ -619,10 +904,120 @@ pub(crate) fn settle(
     settle_from(site, halves, len, 0, copy)
 }
 
+/// Settle a stream-ordered D2H read into `arena_slot`, fusing both initial
+/// copies of a [`Witness::Agree`] site behind one `stream_sync` (`2 -> 1`
+/// stream sync round-trips on the healthy path, hitting the single-pass
+/// [`slices_agree_and_landed`] check) while preserving identical recopy,
+/// fault-injection, and unproven-DMA arena leak safety (#563).
+pub(crate) fn settle_stream_with<D: PinnedD2hOps>(
+    ops: &mut D,
+    site: Site,
+    stream: u64,
+    arena_slot: &mut Option<Pinned>,
+    len: usize,
+    src: u64,
+) -> Result<usize> {
+    if len == 0 {
+        return Ok(0);
+    }
+    let initial = witness_copies(site);
+    let mut in_flight = false;
+    let mut drain_failed = false;
+    let settled = {
+        let arena = arena_slot
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("the readback arena was not allocated"))?;
+        if arena.len() < len.saturating_mul(2) {
+            anyhow::bail!(
+                "a {len} B settled stream read needs {} B of pinned staging, not {} B",
+                len.saturating_mul(2),
+                arena.len()
+            );
+        }
+        let halves = &mut arena.as_mut_slice()[..2 * len];
+        let pre = (|| -> Result<()> {
+            let (low, high) = halves.split_at_mut(len);
+            for (half, slot) in [low, high].into_iter().take(initial).enumerate() {
+                fill_with(slot, &SENTINELS[half].to_le_bytes());
+                in_flight = true;
+                if let Err(error) = ops.copy_dtoh_async(stream, slot, src) {
+                    if ops.stream_sync(stream).is_ok() {
+                        in_flight = false;
+                    } else {
+                        drain_failed = true;
+                    }
+                    return Err(error);
+                }
+            }
+            match ops.stream_sync(stream) {
+                Ok(()) => {
+                    in_flight = false;
+                    Ok(())
+                }
+                Err(error) => {
+                    if ops.stream_sync(stream).is_ok() {
+                        in_flight = false;
+                    } else {
+                        drain_failed = true;
+                    }
+                    Err(error)
+                }
+            }
+        })();
+        match pre {
+            Ok(()) => settle_from(site, halves, len, initial as u32, |slot| {
+                in_flight = true;
+                if let Err(error) = ops.copy_dtoh_async(stream, slot, src) {
+                    if ops.stream_sync(stream).is_ok() {
+                        in_flight = false;
+                    } else {
+                        drain_failed = true;
+                    }
+                    return Err(error);
+                }
+                match ops.stream_sync(stream) {
+                    Ok(()) => {
+                        in_flight = false;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        if ops.stream_sync(stream).is_ok() {
+                            in_flight = false;
+                        } else {
+                            drain_failed = true;
+                        }
+                        Err(error)
+                    }
+                }
+            }),
+            Err(error) => Err(error),
+        }
+    };
+    if settled.is_err() && (in_flight || drain_failed) {
+        if let Some(unproven) = arena_slot.take() {
+            std::mem::forget(unproven);
+        }
+    }
+    settled
+}
+
 /// Low-level asynchronous D2H stream/event operations for settled pinned
 /// transfers ([`settle_pinned_with`], [`gather_plane_batches_pinned`]).
 pub(crate) trait PinnedD2hOps {
     fn copy_dtoh_async(&mut self, stream: u64, dst: &mut [u8], src: u64) -> Result<()>;
+    fn copy_dtoh_batch_async(
+        &mut self,
+        stream: u64,
+        dst: &mut [u8],
+        copies: &[(usize, u64, usize)],
+    ) -> Result<()> {
+        for &(offset, src, len) in copies {
+            if len > 0 {
+                self.copy_dtoh_async(stream, &mut dst[offset..offset + len], src)?;
+            }
+        }
+        Ok(())
+    }
     fn event_record(&mut self, event: u64, stream: u64) -> Result<()>;
     fn event_sync(&mut self, event: u64) -> Result<()>;
     fn stream_sync(&mut self, stream: u64) -> Result<()>;
@@ -632,6 +1027,16 @@ impl PinnedD2hOps for &Cuda {
     fn copy_dtoh_async(&mut self, stream: u64, dst: &mut [u8], src: u64) -> Result<()> {
         #[allow(clippy::disallowed_methods)] // the guarded primitive
         Cuda::copy_dtoh_async(self, stream, dst, src)
+    }
+
+    fn copy_dtoh_batch_async(
+        &mut self,
+        stream: u64,
+        dst: &mut [u8],
+        copies: &[(usize, u64, usize)],
+    ) -> Result<()> {
+        #[allow(clippy::disallowed_methods)] // the guarded primitive
+        Cuda::copy_dtoh_batch_async(self, stream, dst, copies)
     }
 
     fn event_record(&mut self, event: u64, stream: u64) -> Result<()> {
@@ -836,6 +1241,17 @@ pub(crate) enum BatchConsumerEvent<'a> {
 /// batch while overlapping PCIe D2H DMA with host sentinel scans, hashing, and
 /// payload copies.
 ///
+/// On the healthy word-aligned path, sentinel verification and `Chunk`
+/// consumption run fused in 64 KiB L1/L2-resident tiles so each batch streams
+/// through DRAM once rather than three times. If any piece retains a sentinel
+/// word (or receives an injected fault), `Rollback` resets the current batch's
+/// partial output, the pre-enqueued batch `b + 1` is fenced and canceled so the
+/// opposite half is free, only the unlanded piece(s) run the full
+/// alternating-sentinel [`RECOPY_LIMIT`] loop (`settle_two_slices_from`), and
+/// the settled batch is emitted cleanly before batch `b + 1` is re-enqueued.
+/// Any error while DMA is in flight drains `stream` once and reports
+/// `*quiesced` so callers poison/leak the staging window if the drain fails
+/// (#563).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gather_plane_batches_pinned<D: PinnedD2hOps>(
     ops: &mut D,
@@ -864,10 +1280,12 @@ pub(crate) fn gather_plane_batches_pinned<D: PinnedD2hOps>(
                          event: u64,
                          half_buf: &mut [u8],
                          batch: &[D2hBatchPiece],
-                         pending_flag: &mut bool|
+                         pending_flag: &mut bool,
+                         copy_specs: &mut Vec<(usize, u64, usize)>|
      -> Result<usize> {
         let mut total = 0usize;
         let mut all_word_aligned = true;
+        copy_specs.clear();
         for p in batch {
             if p.offset != total {
                 anyhow::bail!(
@@ -884,6 +1302,9 @@ pub(crate) fn gather_plane_batches_pinned<D: PinnedD2hOps>(
             if !p.len.is_multiple_of(4) {
                 all_word_aligned = false;
             }
+            if p.len > 0 {
+                copy_specs.push((p.offset, p.va, p.len));
+            }
             total = next_total;
         }
         if all_word_aligned {
@@ -893,11 +1314,11 @@ pub(crate) fn gather_plane_batches_pinned<D: PinnedD2hOps>(
                 fill_with(&mut half_buf[p.offset..p.offset + p.len], &s0);
             }
         }
+        // Mark this half pending before the first async enqueue so any error
+        // triggers a stream drain (#563).
         *pending_flag = true;
-        for p in batch {
-            if p.len > 0 {
-                ops.copy_dtoh_async(stream, &mut half_buf[p.offset..p.offset + p.len], p.va)?;
-            }
+        if !copy_specs.is_empty() {
+            ops.copy_dtoh_batch_async(stream, &mut half_buf[..total], copy_specs)?;
         }
         ops.event_record(event, stream)?;
         Ok(total)
@@ -905,9 +1326,17 @@ pub(crate) fn gather_plane_batches_pinned<D: PinnedD2hOps>(
 
     let (half0, rest) = buf.split_at_mut(chunk);
     let half1 = &mut rest[..chunk];
+    let mut copy_specs: Vec<(usize, u64, usize)> = Vec::new();
     let run = (|| -> Result<()> {
         let mut batch_bytes = [0usize; 2];
-        batch_bytes[0] = enqueue_batch(ops, events[0], half0, batches[0], &mut read_pending[0])?;
+        batch_bytes[0] = enqueue_batch(
+            ops,
+            events[0],
+            half0,
+            batches[0],
+            &mut read_pending[0],
+            &mut copy_specs,
+        )?;
         for b in 0..batches.len() {
             let cur = b & 1;
             let next = 1 - cur;
@@ -919,6 +1348,7 @@ pub(crate) fn gather_plane_batches_pinned<D: PinnedD2hOps>(
                     cur_buf,
                     batches[b],
                     &mut read_pending[cur],
+                    &mut copy_specs,
                 )?;
             }
             if b + 1 < batches.len() && !read_pending[next] {
@@ -929,6 +1359,7 @@ pub(crate) fn gather_plane_batches_pinned<D: PinnedD2hOps>(
                     next_buf,
                     batches[b + 1],
                     &mut read_pending[next],
+                    &mut copy_specs,
                 )?;
             }
             ops.event_sync(events[cur])?;
@@ -1034,6 +1465,372 @@ pub(crate) fn gather_plane_batches_pinned<D: PinnedD2hOps>(
     }
 }
 
+/// Enqueue one [`Site::ParkPlane`] batch onto `stream` into the first `chunk`
+/// bytes of `buf` (`half0`), pre-filling with `SENTINELS[0]` and recording
+/// `event` without calling `event_sync`.
+///
+/// Paired with [`complete_plane_batch_pinned`] for shadow-overlapped D2H
+/// pre-parking behind GPU decode waves. On enqueue failure, drains `stream`
+/// once and sets `*quiesced` (#563).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn enqueue_plane_batch_pinned<D: PinnedD2hOps>(
+    ops: &mut D,
+    stream: u64,
+    event: u64,
+    buf: &mut [u8],
+    chunk: usize,
+    batch: &[D2hBatchPiece],
+    pending_flag: &mut bool,
+    quiesced: &mut bool,
+) -> Result<usize> {
+    *quiesced = true;
+    if batch.is_empty() {
+        return Ok(0);
+    }
+    if chunk == 0 || buf.len() < chunk.saturating_mul(2) {
+        anyhow::bail!(
+            "batched D2H gather needs {} B of pinned staging for {chunk} B halves, not {} B",
+            chunk.saturating_mul(2),
+            buf.len()
+        );
+    }
+    let s0 = SENTINELS[0].to_le_bytes();
+    let half0 = &mut buf[..chunk];
+    let mut total = 0usize;
+    let mut all_word_aligned = true;
+    let mut copy_specs: Vec<(usize, u64, usize)> = Vec::with_capacity(batch.len());
+    for p in batch {
+        if p.offset != total {
+            anyhow::bail!(
+                "batched D2H piece offset {} is not contiguous with {total}",
+                p.offset
+            );
+        }
+        let next_total = total
+            .checked_add(p.len)
+            .ok_or_else(|| anyhow::anyhow!("batched D2H byte count overflows"))?;
+        if next_total > chunk {
+            anyhow::bail!("batched D2H length {next_total} B exceeds {chunk} B staging half");
+        }
+        if !p.len.is_multiple_of(4) {
+            all_word_aligned = false;
+        }
+        if p.len > 0 {
+            copy_specs.push((p.offset, p.va, p.len));
+        }
+        total = next_total;
+    }
+    if all_word_aligned {
+        fill_with(&mut half0[..total], &s0);
+    } else {
+        for p in batch {
+            fill_with(&mut half0[p.offset..p.offset + p.len], &s0);
+        }
+    }
+    *pending_flag = true;
+    let enq = (|| -> Result<()> {
+        if !copy_specs.is_empty() {
+            ops.copy_dtoh_batch_async(stream, &mut half0[..total], &copy_specs)?;
+        }
+        ops.event_record(event, stream)?;
+        Ok(())
+    })();
+    match enq {
+        Ok(()) => Ok(total),
+        Err(error) => {
+            if ops.stream_sync(stream).is_ok() {
+                *pending_flag = false;
+                *quiesced = true;
+            } else {
+                *quiesced = false;
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Synchronize and consume one [`Site::ParkPlane`] batch previously submitted
+/// by [`enqueue_plane_batch_pinned`], preserving the exact fused 64 KiB
+/// sentinel verification and `Site::ParkPlane` recopy path of
+/// [`gather_plane_batches_pinned`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn complete_plane_batch_pinned<D: PinnedD2hOps>(
+    ops: &mut D,
+    stream: u64,
+    event: u64,
+    buf: &mut [u8],
+    chunk: usize,
+    batch: &[D2hBatchPiece],
+    total_len: usize,
+    read_pending: &mut [bool; 2],
+    quiesced: &mut bool,
+    mut on_event: impl FnMut(BatchConsumerEvent<'_>) -> Result<()>,
+) -> Result<()> {
+    *quiesced = true;
+    if batch.is_empty() || total_len == 0 {
+        read_pending[0] = false;
+        return Ok(());
+    }
+    if chunk == 0 || buf.len() < chunk.saturating_mul(2) {
+        anyhow::bail!(
+            "batched D2H gather needs {} B of pinned staging for {chunk} B halves, not {} B",
+            chunk.saturating_mul(2),
+            buf.len()
+        );
+    }
+    let s0 = SENTINELS[0].to_le_bytes();
+    let (half0, rest) = buf.split_at_mut(chunk);
+    let half1 = &mut rest[..chunk];
+    let run = (|| -> Result<()> {
+        ops.event_sync(event)?;
+        read_pending[0] = false;
+
+        let all_word_aligned = batch.iter().all(|p| p.len.is_multiple_of(4));
+        #[cfg(test)]
+        for p in batch {
+            if p.len > 0 {
+                let slice = &mut half0[p.offset..p.offset + p.len];
+                fault::inject(Site::ParkPlane, slice, |slot| fill_with(slot, &s0));
+            }
+        }
+
+        on_event(BatchConsumerEvent::Begin(0))?;
+        let mut any_unlanded = false;
+        if all_word_aligned {
+            for tile in half0[..total_len].chunks(CONSUME_TILE_BYTES) {
+                if has_unlanded_word(tile, &s0) {
+                    any_unlanded = true;
+                    break;
+                }
+                on_event(BatchConsumerEvent::Chunk(tile))?;
+            }
+        } else {
+            for p in batch {
+                if p.len == 0 {
+                    continue;
+                }
+                let slice = &half0[p.offset..p.offset + p.len];
+                if has_unlanded_word(slice, &s0) {
+                    any_unlanded = true;
+                    break;
+                }
+                on_event(BatchConsumerEvent::Chunk(slice))?;
+            }
+        }
+
+        if any_unlanded {
+            on_event(BatchConsumerEvent::Rollback)?;
+            for p in batch {
+                if p.len == 0 {
+                    continue;
+                }
+                let piece_slice = &mut half0[p.offset..p.offset + p.len];
+                if !has_unlanded_word(piece_slice, &s0) {
+                    continue;
+                }
+                let recopy_slot = &mut half1[..p.len];
+                let accepted = settle_two_slices_from(
+                    Site::ParkPlane,
+                    piece_slice,
+                    recopy_slot,
+                    1,
+                    1,
+                    |slot| {
+                        read_pending[0] = true;
+                        read_pending[1] = true;
+                        ops.copy_dtoh_async(stream, slot, p.va)?;
+                        ops.event_record(event, stream)?;
+                        ops.event_sync(event)?;
+                        read_pending[0] = false;
+                        read_pending[1] = false;
+                        Ok(())
+                    },
+                )?;
+                if accepted == 1 {
+                    piece_slice.copy_from_slice(&recopy_slot[..p.len]);
+                }
+            }
+            for tile in half0[..total_len].chunks(CONSUME_TILE_BYTES) {
+                on_event(BatchConsumerEvent::Chunk(tile))?;
+            }
+        }
+        Ok(())
+    })();
+    match run {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if read_pending[0] || read_pending[1] {
+                if ops.stream_sync(stream).is_ok() {
+                    *read_pending = [false; 2];
+                    *quiesced = true;
+                } else {
+                    *quiesced = false;
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Enqueue the initial `witness_copies(site)` settled copies into `buf[..2*len]`
+/// behind one `event_record`, returning without waiting so the PCIe D2H copies
+/// overlap with GPU compute on another stream.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn enqueue_settled_pinned_with<D: PinnedD2hOps>(
+    ops: &mut D,
+    site: Site,
+    stream: u64,
+    event: u64,
+    buf: &mut [u8],
+    len: usize,
+    src: u64,
+    read_pending: &mut [bool; 2],
+    quiesced: &mut bool,
+) -> Result<()> {
+    *quiesced = true;
+    if len == 0 {
+        return Ok(());
+    }
+    if buf.len() < len.saturating_mul(2) {
+        anyhow::bail!(
+            "a {len} B settled read needs {} B of pinned staging, not {} B",
+            len.saturating_mul(2),
+            buf.len()
+        );
+    }
+    let initial = witness_copies(site);
+    let halves = &mut buf[..2 * len];
+    let (low, high) = halves.split_at_mut(len);
+    let enq = (|| -> Result<()> {
+        for (half, slot) in [low, high].into_iter().take(initial).enumerate() {
+            fill_with(slot, &SENTINELS[half].to_le_bytes());
+            read_pending[half] = true;
+            ops.copy_dtoh_async(stream, slot, src)?;
+        }
+        ops.event_record(event, stream)?;
+        Ok(())
+    })();
+    match enq {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if read_pending[0] || read_pending[1] {
+                if ops.stream_sync(stream).is_ok() {
+                    *read_pending = [false; 2];
+                    *quiesced = true;
+                } else {
+                    *quiesced = false;
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Synchronize and verify a settled copy previously submitted by
+/// [`enqueue_settled_pinned_with`], applying the exact `settle_from` witness
+/// comparison and recopy loop of [`settle_pinned_with`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn complete_settled_pinned_with<'a, D: PinnedD2hOps>(
+    ops: &mut D,
+    site: Site,
+    stream: u64,
+    event: u64,
+    buf: &'a mut [u8],
+    len: usize,
+    src: u64,
+    read_pending: &mut [bool; 2],
+    quiesced: &mut bool,
+) -> Result<&'a [u8]> {
+    *quiesced = true;
+    if len == 0 {
+        *read_pending = [false; 2];
+        return Ok(&[]);
+    }
+    if buf.len() < len.saturating_mul(2) {
+        anyhow::bail!(
+            "a {len} B settled read needs {} B of pinned staging, not {} B",
+            len.saturating_mul(2),
+            buf.len()
+        );
+    }
+    let initial = witness_copies(site);
+    let mut in_flight = read_pending[0] || read_pending[1];
+    let mut drain_failed = false;
+    let result = {
+        let halves = &mut buf[..2 * len];
+        let sync = match ops.event_sync(event) {
+            Ok(()) => {
+                *read_pending = [false; 2];
+                in_flight = false;
+                Ok(())
+            }
+            Err(error) => {
+                if ops.stream_sync(stream).is_ok() {
+                    *read_pending = [false; 2];
+                    in_flight = false;
+                } else {
+                    drain_failed = true;
+                }
+                Err(error)
+            }
+        };
+        match sync {
+            Ok(()) => settle_from(site, halves, len, initial as u32, |slot| {
+                read_pending[0] = true;
+                read_pending[1] = true;
+                in_flight = true;
+                if let Err(error) = ops.copy_dtoh_async(stream, slot, src) {
+                    if ops.stream_sync(stream).is_ok() {
+                        *read_pending = [false; 2];
+                        in_flight = false;
+                    } else {
+                        drain_failed = true;
+                    }
+                    return Err(error);
+                }
+                if let Err(error) = ops.event_record(event, stream) {
+                    if ops.stream_sync(stream).is_ok() {
+                        *read_pending = [false; 2];
+                        in_flight = false;
+                    } else {
+                        drain_failed = true;
+                    }
+                    return Err(error);
+                }
+                match ops.event_sync(event) {
+                    Ok(()) => {
+                        *read_pending = [false; 2];
+                        in_flight = false;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        if ops.stream_sync(stream).is_ok() {
+                            *read_pending = [false; 2];
+                            in_flight = false;
+                        } else {
+                            drain_failed = true;
+                        }
+                        Err(error)
+                    }
+                }
+            }),
+            Err(error) => Err(error),
+        }
+    };
+    match result {
+        Ok(accepted) => Ok(&buf[accepted..accepted + len]),
+        Err(error) => {
+            if in_flight {
+                *quiesced = !drain_failed && ops.stream_sync(stream).is_ok();
+                if *quiesced {
+                    *read_pending = [false; 2];
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
 /// [`settle`] whose first `ready` copies are already in their halves, each
 /// pre-filled with its sentinel before an asynchronous copy landed there
 /// ([`Device::enqueue_ahead`]). They are judged exactly as copies `settle`
@@ -1065,6 +1862,19 @@ fn settle_two_slices_from(
 ) -> Result<usize> {
     debug_assert_eq!(low.len(), high.len());
     let witness = site.witness();
+    // Fast path for the healthy `Witness::Landed` read-ahead case (`ready >= 1`
+    // copy already landed and fenced on the stream, no fault double active):
+    // scan `low` once with AVX2 early-exit `has_unlanded_word`, skipping the
+    // scalar counting pass. Any sentinel match or test fault falls through to
+    // the exact full alternating-sentinel loop.
+    if witness == Witness::Landed
+        && ready >= 1
+        && already_fault_observed == 0
+        && !fault::is_active()
+        && !has_unlanded_word(low, &SENTINELS[0].to_le_bytes())
+    {
+        return Ok(0);
+    }
     // Fast path for the healthy `Witness::Agree` read-ahead case (`ready >= 2`
     // copies already landed and fenced on the stream, no fault double active):
     // verify `low == high` and `!has_sentinel(low, SENTINELS[0])` in ONE fused
@@ -1101,8 +1911,23 @@ fn settle_two_slices_from(
         }
         let previous = (copies > 0).then_some(other);
         copies += 1;
-        let missing = unlanded_words(current, &sentinel, previous);
-        if missing > 0 {
+        // Healthy `Witness::Agree` once the previous half landed: byte-for-byte
+        // equality `previous == current` algebraically implies zero unlanded
+        // words against `previous` (even when real payload bytes collide with
+        // `sentinel`), avoiding a redundant full scan before `==`.
+        if witness == Witness::Agree && previous_landed && previous == Some(&*current) {
+            if unlanded > 0 || disagreements > 0 {
+                log(site, copies, unlanded, disagreements, true);
+            }
+            return Ok(half);
+        }
+        let has_missing = match previous {
+            None => has_unlanded_word(current, &sentinel),
+            Some(prev) => has_unlanded_word_with_prev(current, &sentinel, prev),
+        };
+        if has_missing {
+            let missing = unlanded_words(current, &sentinel, previous);
+            debug_assert!(missing > 0);
             unlanded += missing;
             previous_landed = false;
             continue;
@@ -1148,6 +1973,24 @@ fn log(site: Site, copies: u32, unlanded: usize, disagreements: u32, settled: bo
     );
 }
 
+/// Cached runtime detection of x86_64 AVX2 (Zen 3+ safe, no AVX-512).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2_readback() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    // 0 = uninitialized, 1 = absent, 2 = present
+    static AVX2_STATE: AtomicU8 = AtomicU8::new(0);
+    match AVX2_STATE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let detected = std::arch::is_x86_feature_detected!("avx2");
+            AVX2_STATE.store(if detected { 2 } else { 1 }, Ordering::Relaxed);
+            detected
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn fill_u32_avx2(slot: &mut [u8], p4: [u8; 4]) {
@@ -1184,9 +2027,14 @@ unsafe fn fill_u32_avx2(slot: &mut [u8], p4: [u8; 4]) {
 fn fill_with(slot: &mut [u8], pattern: &[u8]) {
     if pattern.len() == 4 {
         let p4 = [pattern[0], pattern[1], pattern[2], pattern[3]];
+        // Keep the AVX2 fill crossover at 128 B: for 32..127 B, LLVM lowers
+        // the inlined 64-byte `p64` block store below to SSE2 `movups` without
+        // a non-inlined `#[target_feature(enable = "avx2")]` call or `vzeroupper`
+        // transition (~6.0 ns vs ~9.2 ns at 64 B), whereas scan/compare helpers
+        // win 2.3x-5.6x starting at 32 B.
         #[cfg(target_arch = "x86_64")]
-        if slot.len() >= 128 && std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: `is_x86_feature_detected!("avx2")` verified AVX2 support.
+        if slot.len() >= 128 && has_avx2_readback() {
+            // SAFETY: `has_avx2_readback()` verified AVX2 support at runtime.
             unsafe { fill_u32_avx2(slot, p4) };
             return;
         }
@@ -1260,11 +2108,102 @@ unsafe fn has_unlanded_word_avx2(current: &[u8], sentinel: &[u8; 4]) -> bool {
 /// Fast early-exit check equivalent to `unlanded_words(current, sentinel, None) > 0`.
 fn has_unlanded_word(current: &[u8], sentinel: &[u8; 4]) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if current.len() >= 128 && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: `is_x86_feature_detected!("avx2")` verified AVX2 support.
+    if current.len() >= 32 && has_avx2_readback() {
+        // SAFETY: `has_avx2_readback()` verified AVX2 support at runtime.
         return unsafe { has_unlanded_word_avx2(current, sentinel) };
     }
     unlanded_words(current, sentinel, None) > 0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn has_unlanded_word_with_prev_avx2(
+    current: &[u8],
+    sentinel: &[u8; 4],
+    previous: &[u8],
+) -> bool {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(current.len(), previous.len());
+    let target = u32::from_ne_bytes(*sentinel);
+    let vec = _mm256_set1_epi32(target as i32);
+    let mut cp = current.as_ptr();
+    let mut pp = previous.as_ptr();
+    let mut left = current.len();
+    while left >= 128 {
+        // SAFETY: `left >= 128` ensures 128-byte unaligned loads from both
+        // `current` and `previous` stay in bounds.
+        let b0 = _mm256_andnot_si256(
+            _mm256_cmpeq_epi32(_mm256_loadu_si256(pp.cast::<__m256i>()), vec),
+            _mm256_cmpeq_epi32(_mm256_loadu_si256(cp.cast::<__m256i>()), vec),
+        );
+        let b1 = _mm256_andnot_si256(
+            _mm256_cmpeq_epi32(_mm256_loadu_si256(pp.add(32).cast::<__m256i>()), vec),
+            _mm256_cmpeq_epi32(_mm256_loadu_si256(cp.add(32).cast::<__m256i>()), vec),
+        );
+        let b2 = _mm256_andnot_si256(
+            _mm256_cmpeq_epi32(_mm256_loadu_si256(pp.add(64).cast::<__m256i>()), vec),
+            _mm256_cmpeq_epi32(_mm256_loadu_si256(cp.add(64).cast::<__m256i>()), vec),
+        );
+        let b3 = _mm256_andnot_si256(
+            _mm256_cmpeq_epi32(_mm256_loadu_si256(pp.add(96).cast::<__m256i>()), vec),
+            _mm256_cmpeq_epi32(_mm256_loadu_si256(cp.add(96).cast::<__m256i>()), vec),
+        );
+        let any = _mm256_or_si256(_mm256_or_si256(b0, b1), _mm256_or_si256(b2, b3));
+        if _mm256_testz_si256(any, any) == 0 {
+            return true;
+        }
+        cp = cp.add(128);
+        pp = pp.add(128);
+        left -= 128;
+    }
+    while left >= 32 {
+        // SAFETY: `left >= 32` ensures 32-byte unaligned loads from both slices stay in bounds.
+        let bad = _mm256_andnot_si256(
+            _mm256_cmpeq_epi32(_mm256_loadu_si256(pp.cast::<__m256i>()), vec),
+            _mm256_cmpeq_epi32(_mm256_loadu_si256(cp.cast::<__m256i>()), vec),
+        );
+        if _mm256_testz_si256(bad, bad) == 0 {
+            return true;
+        }
+        cp = cp.add(32);
+        pp = pp.add(32);
+        left -= 32;
+    }
+    if left == 0 {
+        return false;
+    }
+    let ctail = std::slice::from_raw_parts(cp, left);
+    let ptail = std::slice::from_raw_parts(pp, left);
+    let (cchunks, crem) = ctail.as_chunks::<4>();
+    let (pchunks, prem) = ptail.as_chunks::<4>();
+    for (c, p) in cchunks.iter().zip(pchunks.iter()) {
+        if u32::from_ne_bytes(*c) == target && u32::from_ne_bytes(*p) != target {
+            return true;
+        }
+    }
+    !crem.is_empty() && crem == &sentinel[..crem.len()] && prem != crem
+}
+
+/// Fast early-exit check equivalent to `unlanded_words(current, sentinel, Some(previous)) > 0`.
+fn has_unlanded_word_with_prev(current: &[u8], sentinel: &[u8; 4], previous: &[u8]) -> bool {
+    if current.len() == previous.len() {
+        #[cfg(target_arch = "x86_64")]
+        if current.len() >= 32 && has_avx2_readback() {
+            // SAFETY: `has_avx2_readback()` verified AVX2 support at runtime
+            // and `current.len() == previous.len()`.
+            return unsafe { has_unlanded_word_with_prev_avx2(current, sentinel, previous) };
+        }
+        let target = u32::from_ne_bytes(*sentinel);
+        let (cchunks, crem) = current.as_chunks::<4>();
+        let (pchunks, prem) = previous.as_chunks::<4>();
+        for (c, p) in cchunks.iter().zip(pchunks.iter()) {
+            if u32::from_ne_bytes(*c) == target && u32::from_ne_bytes(*p) != target {
+                return true;
+            }
+        }
+        return !crem.is_empty() && crem == &sentinel[..crem.len()] && prem != crem;
+    }
+    unlanded_words(current, sentinel, Some(previous)) > 0
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1343,8 +2282,8 @@ unsafe fn slices_agree_and_landed_avx2(low: &[u8], high: &[u8], sentinel: &[u8; 
 fn slices_agree_and_landed(low: &[u8], high: &[u8], sentinel: &[u8; 4]) -> bool {
     debug_assert_eq!(low.len(), high.len());
     #[cfg(target_arch = "x86_64")]
-    if low.len() >= 128 && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: `is_x86_feature_detected!("avx2")` verified AVX2 support.
+    if low.len() >= 32 && has_avx2_readback() {
+        // SAFETY: `has_avx2_readback()` verified AVX2 support at runtime.
         return unsafe { slices_agree_and_landed_avx2(low, high, sentinel) };
     }
     let target = u32::from_ne_bytes(*sentinel);
@@ -1966,6 +2905,509 @@ mod batched_d2h_unit_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn settle_stream_with_fuses_agree_copies_into_single_sync_and_preserves_fault_and_leak_safety()
+    {
+        struct FakeStreamOps {
+            payload: Vec<u8>,
+            copies: usize,
+            syncs: usize,
+            fail_sync_at: Option<usize>,
+        }
+        impl PinnedD2hOps for FakeStreamOps {
+            fn copy_dtoh_async(&mut self, _stream: u64, dst: &mut [u8], _src: u64) -> Result<()> {
+                self.copies += 1;
+                dst.copy_from_slice(&self.payload[..dst.len()]);
+                Ok(())
+            }
+            fn event_record(&mut self, _event: u64, _stream: u64) -> Result<()> {
+                Ok(())
+            }
+            fn event_sync(&mut self, _event: u64) -> Result<()> {
+                Ok(())
+            }
+            fn stream_sync(&mut self, _stream: u64) -> Result<()> {
+                self.syncs += 1;
+                if self.fail_sync_at.is_some_and(|at| self.syncs >= at) {
+                    anyhow::bail!("injected stream_sync failure");
+                }
+                Ok(())
+            }
+        }
+
+        let payload: Vec<u8> = (0..1024).map(|i| ((i * 37) ^ 0x5A) as u8).collect();
+        let mut arena = Some(Pinned::new(4096).unwrap());
+
+        // 1. Healthy `Witness::Agree`: 2 async copies fused behind ONE `stream_sync`.
+        let mut ops = FakeStreamOps {
+            payload: payload.clone(),
+            copies: 0,
+            syncs: 0,
+            fail_sync_at: None,
+        };
+        let accepted = settle_stream_with(
+            &mut ops,
+            Site::FeedbackFrame,
+            7,
+            &mut arena,
+            payload.len(),
+            0x1000,
+        )
+        .unwrap();
+        assert_eq!(ops.copies, 2, "Agree site must enqueue two copies");
+        assert_eq!(
+            ops.syncs, 1,
+            "Agree site must fuse both initial copies behind one stream_sync"
+        );
+        assert_eq!(
+            &arena.as_ref().unwrap().as_slice()[accepted..accepted + payload.len()],
+            payload.as_slice()
+        );
+
+        // 2. Healthy `Witness::Landed`: 1 async copy behind ONE `stream_sync`.
+        let mut landed_ops = FakeStreamOps {
+            payload: payload.clone(),
+            copies: 0,
+            syncs: 0,
+            fail_sync_at: None,
+        };
+        let accepted_landed = settle_stream_with(
+            &mut landed_ops,
+            Site::CompletionTable,
+            7,
+            &mut arena,
+            payload.len(),
+            0x2000,
+        )
+        .unwrap();
+        assert_eq!((landed_ops.copies, landed_ops.syncs), (1, 1));
+        assert_eq!(
+            &arena.as_ref().unwrap().as_slice()[accepted_landed..accepted_landed + payload.len()],
+            payload.as_slice()
+        );
+
+        // 3. Fault injection triggers recopy and still settles exact bytes.
+        let plan = fault::Plan::parse("feedback-frame:zeros:1:1").unwrap();
+        let guard = fault::install(plan);
+        let mut fault_ops = FakeStreamOps {
+            payload: payload.clone(),
+            copies: 0,
+            syncs: 0,
+            fail_sync_at: None,
+        };
+        let recovered = settle_stream_with(
+            &mut fault_ops,
+            Site::FeedbackFrame,
+            7,
+            &mut arena,
+            payload.len(),
+            0x1000,
+        )
+        .unwrap();
+        assert_eq!(guard.injected(), 1);
+        assert!(
+            fault_ops.copies >= 3,
+            "fault must trigger at least one recopy"
+        );
+        assert!(fault_ops.syncs >= 2);
+        assert_eq!(
+            &arena.as_ref().unwrap().as_slice()[recovered..recovered + payload.len()],
+            payload.as_slice()
+        );
+        drop(guard);
+
+        // 4. Persistent `stream_sync` failure detaches and leaks the unproven arena (#563).
+        let mut err_ops = FakeStreamOps {
+            payload: payload.clone(),
+            copies: 0,
+            syncs: 0,
+            fail_sync_at: Some(1),
+        };
+        let err = settle_stream_with(
+            &mut err_ops,
+            Site::FeedbackFrame,
+            7,
+            &mut arena,
+            payload.len(),
+            0x1000,
+        );
+        assert!(err.is_err());
+        assert!(
+            arena.is_none(),
+            "unproven in-flight arena must be detached and leaked on failed drain"
+        );
+    }
+
+    #[test]
+    fn ahead_arena_bytes_pre_sizes_full_frame_without_mid_ramp_reallocation() {
+        // C1 -> C16 -> C64 -> C512 ramp with full 512-lane frame_bytes = 98,304 B:
+        // first allocation picks 256 KiB and never reallocates as rows grow.
+        let full_frame = 512 * 192;
+        let first = ahead_arena_bytes(192, full_frame);
+        assert_eq!(first, 256 << 10);
+        for active_bytes in [192usize, 16 * 192, 64 * 192, 256 * 192, full_frame] {
+            let want = ahead_arena_bytes(active_bytes, full_frame);
+            assert!(
+                want <= first,
+                "active_bytes={active_bytes} wanted {want} > {first}"
+            );
+        }
+        // Small feedback/pending/header slots get AHEAD_MIN_ARENA (64 KiB) immediately.
+        assert_eq!(ahead_arena_bytes(64, 0), AHEAD_MIN_ARENA);
+        assert_eq!(ahead_arena_bytes(16 << 10, 0), AHEAD_MIN_ARENA);
+    }
+
+    #[test]
+    fn avx2_readback_fastpaths_match_scalar_across_lengths_and_faults() {
+        let s0 = SENTINELS[0].to_le_bytes();
+        let s1 = SENTINELS[1].to_le_bytes();
+
+        // 1) Exhaustive length sweep (0..=260, covering <32, 32..128, 128, >128, tails).
+        for len in 0..=260usize {
+            let mut cur: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(29) ^ 0x13) & 0x7F) as u8)
+                .collect();
+            let mut prev = cur.clone();
+
+            assert_eq!(
+                has_unlanded_word(&cur, &s0),
+                unlanded_words(&cur, &s0, None) > 0,
+                "clean none len={len}"
+            );
+            assert_eq!(
+                has_unlanded_word_with_prev(&cur, &s1, &prev),
+                unlanded_words(&cur, &s1, Some(&prev)) > 0,
+                "clean prev len={len}"
+            );
+            assert_eq!(
+                slices_agree_and_landed(&cur, &prev, &s0),
+                unlanded_words(&cur, &s0, None) == 0 && cur == prev,
+                "clean agree len={len}"
+            );
+
+            // Inject sentinel at every 4-byte word boundary on short/medium lengths
+            // and at strategic boundaries on longer lengths.
+            let words = len / 4;
+            let probes: Vec<usize> = if words <= 34 {
+                (0..words).collect()
+            } else {
+                vec![0, 1, 7, 8, 15, 16, 31, 32, words - 2, words - 1]
+            };
+            for w in probes {
+                let off = w * 4;
+                // Only `cur` has s1 -> unlanded!
+                cur[off..off + 4].copy_from_slice(&s1);
+                assert!(
+                    has_unlanded_word(&cur, &s1),
+                    "single s1 none len={len} w={w}"
+                );
+                assert!(
+                    has_unlanded_word_with_prev(&cur, &s1, &prev),
+                    "single s1 prev!=s1 len={len} w={w}"
+                );
+                // Both `cur` and `prev` hold s1 -> legitimate data, NOT unlanded!
+                prev[off..off + 4].copy_from_slice(&s1);
+                assert!(
+                    !has_unlanded_word_with_prev(&cur, &s1, &prev),
+                    "shared s1 data len={len} w={w}"
+                );
+                assert_eq!(unlanded_words(&cur, &s1, Some(&prev)), 0);
+                // Restore.
+                cur[off..off + 4].fill(0x21);
+                prev[off..off + 4].fill(0x21);
+            }
+
+            // Trailing partial-word (<4 B) sentinel parity with and without prev match.
+            let rem = len % 4;
+            if rem > 0 {
+                cur[len - rem..].copy_from_slice(&s1[..rem]);
+                prev[len - rem..].fill(0x11);
+                assert!(
+                    has_unlanded_word_with_prev(&cur, &s1, &prev),
+                    "partial tail unlanded len={len}"
+                );
+                prev[len - rem..].copy_from_slice(&s1[..rem]);
+                assert!(
+                    !has_unlanded_word_with_prev(&cur, &s1, &prev),
+                    "partial tail shared data len={len}"
+                );
+            }
+        }
+
+        // 2) Mismatched-length fallback parity for `has_unlanded_word_with_prev`.
+        let mut short_cur = vec![0x22u8; 64];
+        short_cur[60..64].copy_from_slice(&s1);
+        assert!(has_unlanded_word_with_prev(&short_cur, &s1, &[0x22u8; 32]));
+        let mut long_prev = vec![0x22u8; 72];
+        long_prev[60..64].copy_from_slice(&s1);
+        assert!(!has_unlanded_word_with_prev(&short_cur, &s1, &long_prev));
+
+        // 3) `Witness::Landed` read-ahead (`ready=1`) and synchronous (`ready=0`) fast paths.
+        for len in [32usize, 48, 64, 96, 128, 192, 4096] {
+            let payload: Vec<u8> = (0..len).map(|i| ((i * 17 + 3) & 0x7F) as u8).collect();
+            let mut low = payload.clone();
+            let mut high = vec![0u8; len];
+            let mut copies = 0usize;
+            let accepted =
+                settle_two_slices_from(Site::CompletionHeader, &mut low, &mut high, 1, 0, |_| {
+                    copies += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(accepted, 0);
+            assert_eq!(copies, 0, "ready=1 Landed fast path must take 0 copies");
+
+            // Non-ahead `Witness::Landed` (`ready=0`): 1 copy.
+            let mut low2 = vec![0u8; len];
+            let mut high2 = vec![0u8; len];
+            let mut copies2 = 0usize;
+            let accepted2 = settle_two_slices_from(
+                Site::CompletionTable,
+                &mut low2,
+                &mut high2,
+                0,
+                0,
+                |slot| {
+                    copies2 += 1;
+                    slot.copy_from_slice(&payload);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(accepted2, 0);
+            assert_eq!(copies2, 1);
+            assert_eq!(low2, payload);
+
+            // Non-ahead `Witness::Agree` (`ready=0`): 2 copies, including payload
+            // that legitimately contains BOTH `SENTINELS[0]` and `SENTINELS[1]`.
+            let mut tricky = payload.clone();
+            tricky[0..4].copy_from_slice(&s0);
+            tricky[len - 4..len].copy_from_slice(&s1);
+            let mut low3 = vec![0u8; len];
+            let mut high3 = vec![0u8; len];
+            let mut copies3 = 0usize;
+            let accepted3 =
+                settle_two_slices_from(Site::FeedbackFrame, &mut low3, &mut high3, 0, 0, |slot| {
+                    copies3 += 1;
+                    slot.copy_from_slice(&tricky);
+                    Ok(())
+                })
+                .unwrap();
+            // Copy 0 (low, s0) sees s0 -> unlanded; Copy 1 (high, s1) sees s1 also in low -> landed;
+            // Copy 2 (low, s0) agrees with high -> accepted half 0!
+            assert_eq!(accepted3, 0);
+            assert_eq!(copies3, 3);
+            assert_eq!(low3, tricky);
+
+            // Clean non-ahead `Witness::Agree`: exactly 2 copies, accepted half 1.
+            let mut low4 = vec![0u8; len];
+            let mut high4 = vec![0u8; len];
+            let mut copies4 = 0usize;
+            let accepted4 =
+                settle_two_slices_from(Site::FeedbackFrame, &mut low4, &mut high4, 0, 0, |slot| {
+                    copies4 += 1;
+                    slot.copy_from_slice(&payload);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(accepted4, 1);
+            assert_eq!(copies4, 2);
+            assert_eq!(high4, payload);
+        }
+
+        // 4) `copy_landed_restore_header` healthy + exact unlanded count.
+        let mut dst = vec![0u8; 64];
+        let clean = vec![0x33u8; 64];
+        copy_landed_restore_header(&mut dst, &clean).unwrap();
+        assert_eq!(dst, clean);
+        let mut bad = clean.clone();
+        bad[8..12].copy_from_slice(&RESTORE_HEADER_SENTINEL.to_le_bytes());
+        bad[60..64].copy_from_slice(&RESTORE_HEADER_SENTINEL.to_le_bytes());
+        let err = copy_landed_restore_header(&mut dst, &bad).unwrap_err();
+        let unsettled = err.downcast_ref::<Unsettled>().unwrap();
+        assert_eq!(unsettled.unlanded, 2);
+        assert_eq!(unsettled.copies, 1);
+        assert_eq!(unsettled.disagreements, 0);
+    }
+
+    #[test]
+    #[ignore = "CPU A/B microbenchmark for readback AVX2 Landed/Agree and 32B-threshold fast paths"]
+    fn bench_readback_avx2_fastpaths() {
+        let s0 = SENTINELS[0].to_le_bytes();
+        let s1 = SENTINELS[1].to_le_bytes();
+
+        // Scalar baseline helper mirroring pre-PR behavior for `< 128 B`.
+        fn old_slices_agree_scalar(low: &[u8], high: &[u8], sentinel: &[u8; 4]) -> bool {
+            let target = u32::from_ne_bytes(*sentinel);
+            let (lc, lt) = low.as_chunks::<4>();
+            let (hc, ht) = high.as_chunks::<4>();
+            for (l, h) in lc.iter().zip(hc.iter()) {
+                let lw = u32::from_ne_bytes(*l);
+                let hw = u32::from_ne_bytes(*h);
+                if lw != hw || lw == target {
+                    return false;
+                }
+            }
+            lt == ht && (lt.is_empty() || lt != &sentinel[..lt.len()])
+        }
+
+        // 1) 64 B CompletionHeader (`Witness::Landed` scan): AVX2 `has_unlanded_word`
+        // (>= 32 B) vs scalar `unlanded_words` (apples-to-apples, excluding
+        // `#[cfg(test)]`-only `fault::is_active()` TLS overhead).
+        let hdr_iters = 400_000u32;
+        let hdr_low = [0x33u8; 64];
+        let mut hdr_new_ns = 0.0f64;
+        let mut hdr_old_ns = 0.0f64;
+        for _ in 0..20 {
+            let t0 = std::time::Instant::now();
+            for _ in 0..(hdr_iters / 20) {
+                let miss = has_unlanded_word(std::hint::black_box(&hdr_low), &s0);
+                std::hint::black_box(miss);
+            }
+            hdr_new_ns += t0.elapsed().as_secs_f64() * 1e9;
+
+            let t1 = std::time::Instant::now();
+            for _ in 0..(hdr_iters / 20) {
+                let miss = unlanded_words(std::hint::black_box(&hdr_low), &s0, None) > 0;
+                std::hint::black_box(miss);
+            }
+            hdr_old_ns += t1.elapsed().as_secs_f64() * 1e9;
+        }
+        let hdr_new_ns = hdr_new_ns / f64::from(hdr_iters);
+        let hdr_old_ns = hdr_old_ns / f64::from(hdr_iters);
+
+        // 2) 64 B FeedbackFrame (`Witness::Agree` ready=2).
+        let fb_iters = 400_000u32;
+        let fb_low = [0x2Au8; 64];
+        let fb_high = [0x2Au8; 64];
+        let mut fb_new_ns = 0.0f64;
+        let mut fb_old_ns = 0.0f64;
+        for _ in 0..20 {
+            let t0 = std::time::Instant::now();
+            for _ in 0..(fb_iters / 20) {
+                std::hint::black_box(slices_agree_and_landed(
+                    std::hint::black_box(&fb_low),
+                    std::hint::black_box(&fb_high),
+                    &s0,
+                ));
+            }
+            fb_new_ns += t0.elapsed().as_secs_f64() * 1e9;
+
+            let t1 = std::time::Instant::now();
+            for _ in 0..(fb_iters / 20) {
+                std::hint::black_box(old_slices_agree_scalar(
+                    std::hint::black_box(&fb_low),
+                    std::hint::black_box(&fb_high),
+                    &s0,
+                ));
+            }
+            fb_old_ns += t1.elapsed().as_secs_f64() * 1e9;
+        }
+        let fb_new_ns = fb_new_ns / f64::from(fb_iters);
+        let fb_old_ns = fb_old_ns / f64::from(fb_iters);
+
+        // 3) 16 KiB `CompletionTable` (`Witness::Landed` ready=1): AVX2 vs scalar unlanded_words.
+        let tbl_iters = 40_000u32;
+        let mut tbl_low = vec![0x55u8; 16 * 1024];
+        let mut tbl_high = vec![0x55u8; 16 * 1024];
+        let mut tbl_new_ns = 0.0f64;
+        let mut tbl_old_ns = 0.0f64;
+        for _ in 0..20 {
+            let t0 = std::time::Instant::now();
+            for _ in 0..(tbl_iters / 20) {
+                let ok = settle_two_slices_from(
+                    Site::CompletionTable,
+                    std::hint::black_box(&mut tbl_low),
+                    std::hint::black_box(&mut tbl_high),
+                    1,
+                    0,
+                    |_| unreachable!(),
+                )
+                .unwrap();
+                std::hint::black_box(ok);
+            }
+            tbl_new_ns += t0.elapsed().as_secs_f64() * 1e9;
+
+            let t1 = std::time::Instant::now();
+            for _ in 0..(tbl_iters / 20) {
+                let miss = unlanded_words(std::hint::black_box(&tbl_low), &s0, None);
+                std::hint::black_box(miss);
+            }
+            tbl_old_ns += t1.elapsed().as_secs_f64() * 1e9;
+        }
+        let tbl_new_ns = tbl_new_ns / f64::from(tbl_iters);
+        let tbl_old_ns = tbl_old_ns / f64::from(tbl_iters);
+
+        // 4) 16 KiB `has_unlanded_word_with_prev` + non-ahead `Witness::Agree` copy-1 check.
+        let prev_iters = 40_000u32;
+        let mut prev_new_ns = 0.0f64;
+        let mut prev_old_ns = 0.0f64;
+        for _ in 0..20 {
+            let t0 = std::time::Instant::now();
+            for _ in 0..(prev_iters / 20) {
+                let miss = has_unlanded_word_with_prev(
+                    std::hint::black_box(&tbl_high),
+                    &s1,
+                    std::hint::black_box(&tbl_low),
+                );
+                std::hint::black_box(miss);
+            }
+            prev_new_ns += t0.elapsed().as_secs_f64() * 1e9;
+
+            let t1 = std::time::Instant::now();
+            for _ in 0..(prev_iters / 20) {
+                let miss = unlanded_words(
+                    std::hint::black_box(&tbl_high),
+                    &s1,
+                    Some(std::hint::black_box(&tbl_low)),
+                ) > 0;
+                std::hint::black_box(miss);
+            }
+            prev_old_ns += t1.elapsed().as_secs_f64() * 1e9;
+        }
+        let prev_new_ns = prev_new_ns / f64::from(prev_iters);
+        let prev_old_ns = prev_old_ns / f64::from(prev_iters);
+
+        // 5) 16 KiB non-ahead `Witness::Agree` (`ready=0`, copy-0 + copy-1 overhead excluding DMA).
+        let agree_iters = 20_000u32;
+        let mut agree_new_ns = 0.0f64;
+        let mut agree_old_ns = 0.0f64;
+        for _ in 0..20 {
+            let t0 = std::time::Instant::now();
+            for _ in 0..(agree_iters / 20) {
+                // Copy 0: AVX2 check; Copy 1: single-pass equality short-circuit.
+                let c0 = has_unlanded_word(std::hint::black_box(&tbl_low), &s0);
+                let c1 = std::hint::black_box(&tbl_low) == std::hint::black_box(&tbl_high);
+                std::hint::black_box((c0, c1));
+            }
+            agree_new_ns += t0.elapsed().as_secs_f64() * 1e9;
+
+            let t1 = std::time::Instant::now();
+            for _ in 0..(agree_iters / 20) {
+                let m0 = unlanded_words(std::hint::black_box(&tbl_low), &s0, None);
+                let m1 = unlanded_words(
+                    std::hint::black_box(&tbl_high),
+                    &s1,
+                    Some(std::hint::black_box(&tbl_low)),
+                );
+                let eq = std::hint::black_box(&tbl_low) == std::hint::black_box(&tbl_high);
+                std::hint::black_box((m0, m1, eq));
+            }
+            agree_old_ns += t1.elapsed().as_secs_f64() * 1e9;
+        }
+        let agree_new_ns = agree_new_ns / f64::from(agree_iters);
+        let agree_old_ns = agree_old_ns / f64::from(agree_iters);
+
+        eprintln!(
+            "BENCH_READBACK hdr64={hdr_old_ns:.1}->{hdr_new_ns:.1}ns ({:.2}x) | fb64={fb_old_ns:.1}->{fb_new_ns:.1}ns ({:.2}x) | landed16k={tbl_old_ns:.1}->{tbl_new_ns:.1}ns ({:.2}x) | with_prev16k={prev_old_ns:.1}->{prev_new_ns:.1}ns ({:.2}x) | agree16k_sync={agree_old_ns:.1}->{agree_new_ns:.1}ns ({:.2}x)",
+            hdr_old_ns / hdr_new_ns,
+            fb_old_ns / fb_new_ns,
+            tbl_old_ns / tbl_new_ns,
+            prev_old_ns / prev_new_ns,
+            agree_old_ns / agree_new_ns,
+        );
     }
 }
 

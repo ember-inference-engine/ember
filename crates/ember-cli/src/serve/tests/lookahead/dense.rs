@@ -1,3 +1,4 @@
+//! The `lookahead` dense tests; split out of `lookahead.rs` unchanged.
 use super::*;
 
 /// A fake launch backend for the step-order tests.
@@ -414,6 +415,7 @@ fn a_padded_cover_launch_delivers_the_launched_widths_positions() {
 fn the_engram_live_count_is_the_prefill_window_or_the_packed_width() {
     let mut report = crate::contract_stage::Report {
         graph: "prefill4096".to_string(),
+        bytes: 0,
         skipped: Vec::new(),
         sample: false,
         pending_input: false,
@@ -465,6 +467,10 @@ fn engram_full_admits_the_successor_behind_the_consumer_event() {
     );
 }
 
+/// A prefill `ensure_built` failure returns while the launched graph is
+/// still in flight. The tail must drain the serving stream and consume the
+/// Engram ticket first; otherwise an abandoned graph writes into pages the
+/// next admission reuses and the ticket FIFO reports the wrong launch.
 #[test]
 fn a_prefill_tail_error_drains_and_finishes_before_returning() {
     #[derive(Default)]
@@ -500,6 +506,8 @@ fn a_prefill_tail_error_drains_and_finishes_before_returning() {
         )
     }
 
+    // The build fails: the launch is drained and its ticket consumed, and
+    // the original error is what the wave aborts with.
     let mut tail = Tail::default();
     let error = run(&mut tail, Err(anyhow::anyhow!("ensure_built failed")))
         .expect_err("the ensure error returns");
@@ -511,6 +519,8 @@ fn a_prefill_tail_error_drains_and_finishes_before_returning() {
     run(&mut tail, Ok(())).expect("the tail succeeds");
     assert_eq!(tail.events, ["ensure", "drain", "finish"]);
 
+    // A failed sync still consumes the ticket, so the next finish cannot
+    // pop this launch's ticket.
     let mut tail = Tail {
         fail_sync: true,
         ..Tail::default()
@@ -532,6 +542,7 @@ fn a_prefill_tail_error_drains_and_finishes_before_returning() {
     assert_eq!(tail.events, ["ensure", "drain", "finish"]);
 }
 
+/// One launch record with an armed Engram ticket and one staged row.
 pub(crate) fn engram_test_inflight(
     ticket: Option<crate::engram_delivery::EngramTicketGuard>,
 ) -> DenseInflight {
@@ -553,6 +564,10 @@ pub(crate) fn engram_test_inflight(
     }
 }
 
+/// B1(a): the completion-group release is terminal for its lanes. An armed
+/// ticket can survive there with `dense_inflight == None` (the group decode
+/// seam bypassed `decode_step_and_fence`); the release must abort it, and
+/// the next request must pop its own ticket.
 #[test]
 fn a_completion_group_release_aborts_an_armed_ticket_with_no_inflight() {
     let mut serving = replay_serving(false, &[], false);
@@ -584,6 +599,10 @@ fn a_completion_group_release_aborts_an_armed_ticket_with_no_inflight() {
     drop(abandoned);
 }
 
+/// B1(b): the lookahead prefetch runs after `drain_dense_inflight` took the
+/// current launch. A failure there returns before the current launch's
+/// `finish`; dropping that record must abort its ticket so the second
+/// request's `finish` does not report the abandoned launch.
 #[test]
 fn a_failed_lookahead_prefetch_aborts_the_launch_it_left_behind() {
     let (conn, _client) = pair();
@@ -652,6 +671,11 @@ fn one_active_lane_enqueues_its_successor_before_the_drain() {
     );
 }
 
+/// The session cache no longer refuses the dense prefetch. Its only
+/// checkpoint is the page-whole prompt boundary the prefill ladder writes
+/// before the first decode launch (OMPCACHE, `77c8a175`); there is no
+/// post-decode snapshot for a prefetched successor to overtake. This boot
+/// has no CUDA session, so the next real fact is the refusal that remains.
 #[test]
 fn a_session_cache_boot_does_not_refuse_the_dense_prefetch() {
     let (conn, _client) = pair();
@@ -668,7 +692,7 @@ fn a_session_cache_boot_does_not_refuse_the_dense_prefetch() {
 /// An `--mtp` boot's multi-lane dense wave plans its successor prefetch.
 /// Before the fix the boot-level `mtp` fact refused the dense lookahead
 /// with `MTP serving`, so the dense arm lost the successor prefetch
-/// entirely: measured 0/42216 `(prefetch)` step lines at
+/// entirely: david/ember#603 measured 0/42216 `(prefetch)` step lines at
 /// C8-C32 (-22.9..-31.8% steps). These lanes are dense-prefilled
 /// (`mtp == None`), so only the boot flag could refuse them.
 #[test]
@@ -683,7 +707,7 @@ fn an_mtp_boot_multi_lane_dense_step_plans_the_successor_prefetch() {
         let (conn, _client) = pair();
         let mut lane = test_live(conn);
         lane.slot = slot;
-        lane.ids = vec![1];
+        lane.ids = vec![1].into();
         lane.steps = 0;
         lane.budget = 4096;
         lane.pending = 0;
@@ -702,7 +726,7 @@ fn an_mtp_boot_multi_lane_dense_step_plans_the_successor_prefetch() {
     use crate::launch_plan::plan_step;
     let plan = plan_step(&[report]);
     let prefetch = plan.prefetch.expect("the successor is planned");
-    assert_eq!(prefetch.graph, "decode8");
+    assert_eq!(&*prefetch.graph, "decode8");
     assert_eq!(prefetch.slots, (0..8).collect::<Vec<_>>());
 }
 
@@ -720,7 +744,7 @@ fn an_mtp_boot_sidecar_lane_still_refuses_the_successor_prefetch() {
     let (conn, _client) = pair();
     let mut lane = test_live(conn);
     lane.slot = 0;
-    lane.ids = vec![1];
+    lane.ids = vec![1].into();
     lane.steps = 0;
     lane.budget = 4096;
     lane.pending = 0;
@@ -733,6 +757,11 @@ fn an_mtp_boot_sidecar_lane_still_refuses_the_successor_prefetch() {
     );
 }
 
+/// The default-path identity pin: the same multi-lane dense wave with
+/// the boot flag off (`serving.mtp == false`) plans the same `decode8`
+/// successor. The removed fact read the boot flag — false on a default
+/// boot — so its branch was dead on the default path: this test passes
+/// before and after the change (run on base `1376fe68` too).
 #[test]
 fn a_default_boot_multi_lane_dense_step_plans_the_successor_prefetch() {
     let mut serving = replay_serving(false, &[], false);
@@ -744,7 +773,7 @@ fn a_default_boot_multi_lane_dense_step_plans_the_successor_prefetch() {
         let (conn, _client) = pair();
         let mut lane = test_live(conn);
         lane.slot = slot;
-        lane.ids = vec![1];
+        lane.ids = vec![1].into();
         lane.steps = 0;
         lane.budget = 4096;
         lane.pending = 0;
@@ -763,7 +792,7 @@ fn a_default_boot_multi_lane_dense_step_plans_the_successor_prefetch() {
     use crate::launch_plan::plan_step;
     let plan = plan_step(&[report]);
     let prefetch = plan.prefetch.expect("the successor is planned");
-    assert_eq!(prefetch.graph, "decode8");
+    assert_eq!(&*prefetch.graph, "decode8");
     assert_eq!(prefetch.slots, (0..8).collect::<Vec<_>>());
 }
 
@@ -775,7 +804,7 @@ pub(crate) fn dense_wave_lanes(count: i64) -> Vec<Live> {
             let (conn, _client) = pair();
             let mut lane = test_live(conn);
             lane.slot = slot;
-            lane.ids = vec![1];
+            lane.ids = vec![1].into();
             lane.steps = 0;
             lane.budget = 4096;
             lane.pending = 0;
@@ -785,6 +814,18 @@ pub(crate) fn dense_wave_lanes(count: i64) -> Vec<Live> {
         .collect()
 }
 
+/// The dense launch path is identical whether the boot passed `--mtp`.
+///
+/// Same eight prefilled lanes, same step: both boots plan the same
+/// successor, the same cover and the same ordered launches. The plan's
+/// `costs`/`round_costs`/`acceptance` are the boot's arm diagnostics and
+/// the table a *later* admission prices itself from (`mtp_speculation_arm`
+/// reads the current plan); `arms` is each lane's prefilled arm. Those are
+/// receipt facts, not launches, so they are not part of this comparison.
+/// The plan never reads the request's packed bit; the request construction
+/// is pinned by [`an_mtp_boot_dense_decode_request_is_the_default_boots`],
+/// [`the_three_dense_sites_request_the_default_boots_key`] and by
+/// `Request::new`'s two-argument signature.
 #[test]
 fn an_mtp_boot_dense_step_plan_is_identical_to_the_default_boot() {
     use crate::launch_plan::plan_step;
@@ -843,11 +884,11 @@ fn an_mtp_boot_dense_step_plan_is_identical_to_the_default_boot() {
 /// row on every boot. The base passed `self.mtp` at all three dense sites
 /// (ladder seed, lone request, dense wave), so within one boot the seed and
 /// the wave always agreed — there was no key mismatch and no lazy build
-/// (the earlier check probe found 78 ladder keys with every 8-lane wave key
+/// (the review probe found 78 ladder keys with every 8-lane wave key
 /// already present). What the bit did make was a dense key space of its own
 /// on an `--mtp` boot (`-n8-1`, never the default boot's `-n8-0`), and it
 /// feeds the M22 plan filter, which DSV41's decode graphs never trigger
-/// . This
+/// (docs/183 §1: no `attn_split_kernel`/`attn_combine_kernel` pair). This
 /// pins the unification: the request is unpacked and its key is the
 /// default boot's. The three dense sites all call this constructor, and
 /// `Request::new` has no packed parameter, so the pre-fix
@@ -1043,7 +1084,7 @@ pub(crate) fn pooled_session_lane(serving: &mut Serving, steps: u32) -> Vec<Live
     let (conn, _client) = pair();
     let mut lane = test_live(conn);
     lane.slot = 0;
-    lane.ids = vec![1];
+    lane.ids = vec![1].into();
     lane.steps = steps;
     lane.budget = 4096;
     lane.pending = 0;

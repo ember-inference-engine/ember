@@ -1,0 +1,87 @@
+{
+  "schema": "flare.repro.recipe.v1",
+  "name": "m11-format-package",
+  "created": "2026-10-29",
+  "model": {
+    "id": "m11/repro-demo",
+    "commit": "m11-demo",
+    "config": {
+      "path": "config.json",
+      "sha256": "2b21fb1a08610fd90e9b47aa4bd451e14a7d48b66b0b88f8522492cf4ef02311",
+      "bytes": 98
+    }
+  },
+  "checkpoint": {
+    "path": "checkpoint.bin",
+    "sha256": "b7334dd1ec16d37dea26d574d23f09da6a898c9786b79d13fcf67a8133f76d2a",
+    "bytes": 4096
+  },
+  "plan": {
+    "page_size": 16,
+    "context": 4096,
+    "concurrency": 4,
+    "prefill_chunk": 128,
+    "vocab": 1024,
+    "stop_ids": [
+      1,
+      2
+    ],
+    "image_sizes": [
+      256,
+      512
+    ],
+    "include": {
+      "vision": false,
+      "audio": false
+    },
+    "geometry": [
+      4096,
+      4
+    ]
+  },
+  "kernel_stamp": "7fca6b0a15920ef4f1bc232812737d90435bad31553f495a21ee700bdd730ac4",
+  "kernels": [
+    {
+      "name": "rmsnorm_kernel",
+      "path": "rmsnorm_kernel.cubin",
+      "sha256": "82bf33444d9c3dc0135423405f2226bde239f6d06e2775235bd34aaa9da9e15e",
+      "bytes": 1141032
+    }
+  ],
+  "graph": {
+    "name": "decode1",
+    "path": "graph-decode1.bin",
+    "sha256": "6d94e45bdf3630ef727518035b410e76fe1ff8e6cfa849b67f4a81efc642a2a5",
+    "bytes": 1492083
+  },
+  "assets": {
+    "tokenizer": {
+      "path": "tokenizer.json",
+      "sha256": "db1af428fab564cee9884ffa7cd88656a159d9329ac8e44dafa7583af2266b81",
+      "bytes": 123
+    },
+    "chat_template": {
+      "path": "chat_template.jinja",
+      "sha256": "61f768745df231f563fc5422e9ab56c0b3d1e817e585e879538ea4b390aa17ca",
+      "bytes": 83
+    }
+  },
+  "publisher": {
+    "name": "m11-repro",
+    "namespace": "m11-development",
+    "public_key": "337d09afa1e9e1f6a4dcb020da1b9113599b70d0cbf6852dd3d33fd69886f5d1",
+    "seed_ref": "m11-dev"
+  },
+  "tools": {
+    "pack_format": 1,
+    "source_commit": "70b61a7a90531d8f7c6d7d8d00d373ad546f2705",
+    "ember_version": "0.1.0",
+    "ember_sha256": "b252d33218668f66e77d4e491735f2680c774c4e7268d023ec567bb88dd00170"
+  },
+  "expected": {
+    "package_sha256": "e7e6a6d95c56c1c539f4eaeef5af10b87bacc34b769816b8bc77f6c72cf77d3f",
+    "bytes": 2645890,
+    "content_id": "81548d9cc80b9b35d76cd81223e6a31d92d4e300bc490109b532a42306b51e52"
+  },
+  "signature": "a0b0a25d9704bb198d21cd08b47f917f978c99c233c5ab2e86b26e3e9d171bab46a2d0af6414ee789f8534ca45caf30fa1d30fa8786b7040aacd9ba8b43e2e07"
+}

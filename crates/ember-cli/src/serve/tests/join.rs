@@ -1,3 +1,4 @@
+//! The `join` serve tests; moved out of `serve.rs` unchanged (wave 3).
 use super::protocol::status_line;
 use super::*;
 #[rustfmt::skip]
@@ -19,8 +20,10 @@ pub(crate) fn pending_prefill_ladder(start: usize, end: usize) -> PrefillState {
             launches: 0,
             unresolved: Vec::new(),
         },
+        local_launches: Default::default(),
         reports: vec![crate::contract_stage::Report {
             graph: "prefill64".to_string(),
+            bytes: 64,
             skipped: Vec::new(),
             sample: false,
             pending_input: false,
@@ -37,6 +40,8 @@ pub(crate) fn pending_prefill_ladder(start: usize, end: usize) -> PrefillState {
         prearmed: None,
         whole_ladder: true,
         staging: Default::default(),
+        page_table_window_len: 0,
+        virtual_transfers: Default::default(),
     }
 }
 
@@ -47,6 +52,7 @@ pub(crate) fn pending_two_rung_ladder() -> PrefillState {
     state.reports[0].sample = true;
     state.reports.push(crate::contract_stage::Report {
         graph: "prefill64".to_string(),
+        bytes: 64,
         skipped: Vec::new(),
         sample: true,
         pending_input: false,
@@ -59,7 +65,7 @@ pub(crate) fn pending_two_rung_ladder() -> PrefillState {
     state
 }
 
-/// The plan turn that stages `[start, end` on `slot`.
+/// The plan turn that stages `[start, end)` on `slot`.
 pub(crate) fn planned_turn(slot: i64, start: usize, end: usize) -> crate::launch_plan::PrefillTurn {
     crate::launch_plan::PrefillTurn {
         slot,
@@ -113,7 +119,7 @@ pub(crate) fn work_plan_lists(
     }
 }
 
-/// One fitted report at `[start, end` with a graph name and sequence.
+/// One fitted report at `[start, end)` with a graph name and sequence.
 fn window_report(
     graph: &str,
     start: usize,
@@ -122,6 +128,7 @@ fn window_report(
 ) -> crate::contract_stage::Report {
     crate::contract_stage::Report {
         graph: graph.to_string(),
+        bytes: end.saturating_sub(start),
         skipped: Vec::new(),
         sample: false,
         pending_input: false,
@@ -162,7 +169,7 @@ pub(crate) fn join_prompt(page: usize) -> (Vec<u8>, Vec<u32>) {
         "/v1/chat/completions",
     )
     .expect("the join prompt admits");
-    (body, input.ids)
+    (body, std::sync::Arc::unwrap_or_clone(input.ids))
 }
 
 /// Store the resident entry a later join restores, and return its span.
@@ -199,16 +206,18 @@ pub(crate) fn store_join_prefix(serving: &mut Serving, ids: &[u32]) -> usize {
 }
 
 /// Run one real continuous boundary that admits the one-lane join, and
-/// return the lane. A scripted replay stages no ladder, so the admitted
-/// lane is live; the caller attaches the rung the real staging would have
-/// produced and moves it to the joining set.
+/// return the lane together with its connected client socket (dropping the
+/// peer sends a TCP FIN that `StreamMux` treats as client disconnect). A
+/// scripted replay stages no ladder, so the admitted lane is live; the caller
+/// attaches the rung the real staging would have produced and moves it to the
+/// joining set.
 pub(crate) fn join_boundary(
     serving: &mut Serving,
     admission: &crate::continuous::WorldAdmission,
     rank: usize,
     body: &[u8],
-) -> Live {
-    let (server, _client) = pair();
+) -> (Live, std::net::TcpStream) {
+    let (server, client) = pair();
     let mut held = std::collections::VecDeque::from([Job {
         stream: server.stream,
         request: Some((
@@ -258,7 +267,7 @@ pub(crate) fn join_boundary(
         "rank {rank}: a scripted replay stages no ladder"
     );
     assert_eq!(lives.len(), 1, "rank {rank} holds the admitted lane");
-    lives.pop().expect("the admitted lane")
+    (lives.pop().expect("the admitted lane"), client)
 }
 
 /// Prepare one join's admission off the boundary and return the reserved
@@ -303,6 +312,7 @@ pub(crate) fn pre_admit_join(serving: &mut Serving, body: &[u8]) -> i64 {
         .expect("a prepared lane reserves a slot")
 }
 
+/// The 168k-token body the join-handoff receipt prices (`#456` c21688).
 pub(crate) fn large_join_prompt(tokens: usize) -> (Vec<u8>, Vec<u32>) {
     let body = serde_json::to_vec(&serde_json::json!({
         "messages": [{
@@ -322,7 +332,7 @@ pub(crate) fn large_join_prompt(tokens: usize) -> (Vec<u8>, Vec<u32>) {
         "/v1/chat/completions",
     )
     .expect("the large join prompt admits");
-    (body, input.ids)
+    (body, std::sync::Arc::unwrap_or_clone(input.ids))
 }
 
 /// The plan a re-staged join runs, for the cross-rank comparison.

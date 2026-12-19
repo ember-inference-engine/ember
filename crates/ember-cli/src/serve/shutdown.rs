@@ -1,5 +1,14 @@
 //! SIGINT: one bounded, typed drain for every rank and the world front.
 //!
+//! Replay 7's teardown (#360 receipt, 16:02) needed SIGTERM: `kill -INT` left
+//! the four-rank server alive for 60 s. The cause is a missing disposition, not
+//! a parked rank. `ember serve` installs no SIGINT handler anywhere (`fn main`
+//! at `main.rs:1479` and `serve()` at `serve.rs:14441` both keep the inherited
+//! one), and the boot script starts the server as a background job of a
+//! non-interactive shell. POSIX makes such a job start with SIGINT **ignored**,
+//! so the signal is discarded before Ember can see it. SIGTERM is never
+//! inherited as ignored, which is why it was the only signal that worked.
+//!
 //! This module replaces the inherited disposition (including `SIG_IGN`), records
 //! one shutdown, aborts the same-process world — which wakes every rank's
 //! launch gate, plan board, boot barrier and admission wait — and marks the
@@ -7,7 +16,7 @@
 //! with one typed `503 server_shutdown` instead of a dropped socket. The
 //! [`deadline`] thread forces exit at [`BOUND`] if a device launch does not
 //! return in time; it only sleeps and `_exit`s, so nothing on the stop path can
-//! hold it.
+//! hold it (`docs/1045-stop-deadline.md`).
 //!
 //! Two waits on the path are not channels and cannot be woken by a flag alone:
 //! an idle rank dispatch loop, and the world front's blocking receive while a
@@ -19,7 +28,7 @@
 //! final check and send, so [`request`] orders the last job before a rank's
 //! drain snapshot.
 //!
-//! SIGTERM drains: the first one, with `--drain-timeout`
+//! SIGTERM drains (david/ember#998): the first one, with `--drain-timeout`
 //! above 0, writes a different byte into the same pipe and the monitor starts
 //! [`super::drain`], which ends in this module's bounded stop once the admitted
 //! requests finished or its deadline passed. The first SIGTERM with
@@ -50,6 +59,13 @@ use deadline::Kind;
 /// is the bound the receipt promises. A drain that needs longer is stuck, not
 /// busy.
 pub(crate) const BOUND: Duration = Duration::from_secs(10);
+
+/// How long a non-shutdown world abort may take before the deadline thread
+/// forces `_exit(1)`: the world front's `FAILED_HEALTH_HOLD` (3 s) plus
+/// [`BOUND`] (10 s) so `/health` serves its 503 window and every rank finishes
+/// its abort teardown while a wedged rank or hung cleanup cannot keep the
+/// process alive holding device VMM allocations.
+pub(crate) const ABORT_BOUND: Duration = Duration::from_secs(13);
 
 /// The one client-facing text for a shutdown. It names the remedy so a client
 /// does not read the refusal as a capacity or model error. It does not name
@@ -109,6 +125,34 @@ pub(crate) fn requested() -> bool {
 /// `serve` keeps the old blocking timeout.
 pub(crate) fn installed() -> bool {
     INSTALLED.load(Ordering::Acquire)
+}
+
+/// Whether the process is leaving through either an operator/fault stop or a
+/// terminal runtime world abort on the installed world (excluding boot
+/// `ConfigRefusal` aborts, which exit 2 cleanly). Lock-free so `Drop` paths
+/// can decide whether to skip unbounded `cuMemHostUnregister` / CUDA teardown.
+pub(crate) fn stop_or_world_aborted() -> bool {
+    requested() || crate::rank_group::installed().is_some_and(|world| world.is_runtime_aborted())
+}
+
+/// Arm the bounded world-abort exit deadline once when running under an
+/// installed signal/deadline monitor and no operator stop is already active.
+///
+/// Lock-free and idempotent; in-process unit tests do not call [`install`], so
+/// calling `RankWorld::abort` there never arms a process-wide `_exit(1)`.
+pub(crate) fn arm_world_abort() -> bool {
+    if !installed() || requested() {
+        return false;
+    }
+    deadline::arm(Kind::Abort, ABORT_BOUND)
+}
+
+/// Disarm any armed `Kind::Abort` deadline when a boot `ConfigRefusal` wins,
+/// preserving the documented exit-2 configuration refusal contract.
+pub(crate) fn disarm_world_abort() {
+    if installed() {
+        deadline::disarm_abort();
+    }
 }
 
 /// The typed error for a lane that a shutdown ends. Its display text is the one
@@ -272,7 +316,7 @@ static SIGNALLED: AtomicBool = AtomicBool::new(false);
 ///
 /// Pure `_exit`: no cleanup, no write, no lock. The operator asked twice; a
 /// stop path that is still running may hold any lock, and the stop deadline
-/// documents what the exit leaves behind.
+/// documents what the exit leaves behind (`docs/1045-stop-deadline.md`).
 fn exit_on_second_signal(signal: libc::c_int) {
     if SIGNALLED.swap(true, Ordering::AcqRel) {
         // SAFETY: `_exit` is async-signal-safe and takes only the status.
@@ -486,7 +530,7 @@ pub(crate) fn exit_clean() -> ! {
     // the bound), everything after it is the kernel's process teardown, which
     // no user-space bound can see. A GPU ticket reports `wait` minus this
     // number as the teardown, so a stop that still looks slow is attributed to
-    // the driver rather than to a drain that already finished. On the
+    // the driver rather than to a drain that already finished (#603). On the
     // profiler path the teardown is the bounded flush, and the line names the
     // configured bound so the flush is not read as device teardown. The line
     // is ordered after the monitor's `[  STOP  ] Signal.` by the wait above.
@@ -553,6 +597,27 @@ pub(crate) fn exit_clean() -> ! {
     }
 }
 
+/// Leave the process with status 1 after a non-shutdown world abort has
+/// written its final `[  FAIL  ] World abort.` line.
+///
+/// Mirrors [`exit_clean`]: ensures the abort deadline is armed, removes
+/// payload-2 temp directories under that bound, and exits with `_exit(1)`
+/// without running Rust destructors, `atexit` handlers, or `libcuda.so` DSO
+/// finalizers. The rank-side world-abort exit already set `stop_disposition`
+/// (leaking the CUDA context, pinned staging, and overflow buffers while
+/// joining worker threads), so `_exit(1)` keeps those leaks untouched, lets
+/// the kernel close `/dev/nvidia*` and reclaim device VMM allocations
+/// immediately, and leaves `[  FAIL  ] World abort.` as the one last stderr
+/// line.
+pub(crate) fn exit_world_abort() -> ! {
+    let _ = deadline::start();
+    deadline::arm(Kind::Abort, ABORT_BOUND);
+    remove_temp_payloads();
+    // SAFETY: `_exit` is async-signal-safe, takes no userspace lock, runs no
+    // destructor or atexit handler, and closes the process's fds.
+    unsafe { libc::_exit(1) }
+}
+
 /// Write the stop's last line without waiting on a full stderr when a
 /// nonblocking route exists. Without one (a regular file on a filesystem with
 /// no nonblocking buffered write), the plain `write(2)` may block; the armed
@@ -583,6 +648,11 @@ fn remove_temp_payloads() {
     ember_core::payload2::cleanup_temp_payloads();
 }
 
+/// Stop the world because a rank cannot continue: its serving stream is
+/// wedged behind device work that no host call can cancel (#998, restore
+/// hang). This is [`request`] (world abort, typed `503 server_shutdown` to
+/// every client, the 10 s stop deadline) with a nonzero exit, so a supervisor
+/// restarts the process instead of reading the stop as an operator's.
 pub(crate) fn request_fault(origin: &str) -> bool {
     FAULTED.store(true, Ordering::Release);
     request(origin)
@@ -927,7 +997,7 @@ mod tests {
             return;
         }
         let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/packages/abi5-ple-spec-tp2.safetensors");
+            .join("../../fixtures/abi5-ple-spec-tp2.safetensors");
         let _package = ember_core::Package::open(&fixture).expect("open the payload-2 fixture");
         super::install().expect("install the signal handlers");
         let ready = std::env::var_os(SIGTERM_READY_ENV).expect("the ready path");
@@ -1101,7 +1171,7 @@ mod tests {
             return;
         }
         test_clock::freeze_process();
-        let world = crate::rank_group::install(vec![0, 1, 2, 3], Duration::from_secs(5))
+        let world = crate::rank_group::install(vec![0, 1, 2, 3], Duration::from_secs(5), false)
             .expect("a four-rank world");
         super::install().expect("the SIGINT handler");
 
@@ -1113,6 +1183,7 @@ mod tests {
             ports.push(listener.local_addr().expect("rank addr").port());
             let (job_tx, job_rx) = mpsc::sync_channel::<Job>(64);
             let config = FrontConfig {
+                world: Some(Arc::clone(&world)),
                 lane_witness: Default::default(),
                 drain: &crate::serve::drain::GLOBAL,
                 limit: Arc::new(crate::accept::Limit::bounded(64).expect("a valid limit")),
@@ -1126,6 +1197,8 @@ mod tests {
                 metrics_snapshot: Arc::new(MetricsSnapshot::default()),
                 cors_origins: Vec::new(),
                 self_test: None,
+                dp_ep_pre_prep: None,
+                discovery: None,
             };
             let front = std::thread::spawn(move || {
                 crate::serve::front::run_front(listener, job_tx, config, Instant::now())
@@ -1210,6 +1283,7 @@ mod tests {
                 },
                 crate::continuous::AdmissionMode::Continuous,
                 4,
+                None,
             );
             let _ = front_tx.send(result.map_err(|error| format!("{error:#}")));
         });
@@ -1501,7 +1575,7 @@ mod tests {
         serde_json::from_str(body).unwrap_or_else(|error| panic!("{error}: {answer}"))
     }
 
-    /// The SIGTERM drain, end to end in a child process that
+    /// The SIGTERM drain (david/ember#998), end to end in a child process that
     /// inherited SIGTERM ignored. The child runs the production poll front,
     /// the production signal handler and drain monitor, and the production
     /// idle dispatch wait with a stub dispatcher that streams two lanes. After
@@ -1693,6 +1767,7 @@ mod tests {
         let port = listener.local_addr().expect("addr").port();
         let (job_tx, job_rx) = mpsc::sync_channel::<Job>(16);
         let config = FrontConfig {
+            world: None,
             lane_witness: Default::default(),
             drain: &GLOBAL,
             limit: Arc::new(crate::accept::Limit::bounded(64).expect("a valid limit")),
@@ -1706,6 +1781,8 @@ mod tests {
             metrics_snapshot: Arc::new(MetricsSnapshot::default()),
             cors_origins: Vec::new(),
             self_test: None,
+            dp_ep_pre_prep: None,
+            discovery: None,
         };
         let front = std::thread::spawn(move || {
             crate::serve::front::run_front(listener, job_tx, config, Instant::now())

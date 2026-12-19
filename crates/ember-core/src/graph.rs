@@ -5,15 +5,15 @@
 //! which top-level fields they carry:
 //!
 //! ```text
-//! node { 1: NodeMsg } NodeMsg { 1: catalog idx, 2: grid, 3: block,
+//! node  { 1: NodeMsg }        NodeMsg { 1: catalog idx, 2: grid, 3: block,
 //!                                        4: smem, 5: {1: arg bytes}*,
 //!                                        6: {1: slot, 2: {1: 64B}}* }
-//! edge { 1: from, 2: to, 3: 8-byte tag }
-//! bind { 3: { 1: {1: src dev, 2: src elem off},
+//! edge  { 1: from, 2: to, 3: 8-byte tag }
+//! bind  { 3: { 1: {1: src dev, 2: src elem off},
 //!              2: {1: dst dev, 2: dst elem off}, 3: byte size } }
-//! wait { 5: { 1: event name } } the Node oneof's `event_wait`, emitted by
+//! wait  { 5: { 1: event name } }   (the Node oneof's `event_wait`, emitted by
 //!                                   the runtime for each captured Engram wait)
-//! meta anything else (flags / fences)
+//! meta  anything else (flags / fences)
 //! ```
 //!
 //! Node arguments are raw bytes whose width is declared by the kernel catalog
@@ -109,6 +109,451 @@ pub struct EventWait {
 #[derive(Debug, Clone, Default)]
 pub struct Graph {
     pub records: Vec<Record>,
+}
+
+/// Compact 8-byte record handle inside [`CompactGraph`], referencing into the
+/// corresponding typed flat slab (`nodes`, `edges`, `binds`, `memsets`,
+/// `event_waits`, or `metas`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactRecord {
+    Node(u32),
+    Edge(u32),
+    Bind(u32),
+    Memset(u32),
+    EventWait(u32),
+    Meta(u32),
+}
+
+/// Fixed-size `Copy` kernel-node header inside [`CompactGraph`].
+///
+/// Arguments live contiguously in [`CompactGraph::arg_data`] indexed by
+/// `arg_start..arg_start + arg_count`, and launch-attribute slots live
+/// contiguously in [`CompactGraph::slot_data`], eliminating per-node and
+/// per-argument heap allocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactNode {
+    pub catalog: u64,
+    pub grid: [u64; 3],
+    pub block: [u64; 3],
+    pub shared: u64,
+    pub arg_start: u32,
+    pub arg_count: u32,
+    pub slot_start: u32,
+    pub slot_count: u32,
+}
+
+/// Flat-arena representation of a decoded [`Graph`] blob with zero per-node
+/// `Vec` or per-argument `Vec<u8>` heap allocations.
+///
+/// Designed for boot-time lowering and direct `CUgraph` template construction:
+/// a 10,700-node / 150,000-argument graph allocates ~8 flat slabs instead of
+/// ~170,000 tiny `Vec<u8>`s, provides O(1) [`Self::counts`], contiguous
+/// [`Self::edges`] / [`Self::event_waits`] slices, and lossless conversion back
+/// to [`Graph`] via [`Self::to_graph`] / [`Self::into_graph`].
+///
+/// # Arena Bounds
+/// Internal slab indices and byte offsets are stored as `u32` (for 2× denser
+/// cache lines): a [`CompactGraph`] holds at most `u32::MAX` records per slab
+/// and at most `u32::MAX` bytes (~4 GiB) each in its flattened argument and
+/// launch-attribute slabs. Graphs exceeding those bounds fail closed with
+/// `Error::Graph`.
+#[derive(Debug, Clone)]
+pub struct CompactGraph {
+    pub records: Vec<CompactRecord>,
+    pub nodes: Vec<CompactNode>,
+    arg_data: Vec<u8>,
+    arg_offsets: Vec<u32>,
+    slot_indices: Vec<u64>,
+    slot_data: Vec<u8>,
+    slot_offsets: Vec<u32>,
+    pub edges: Vec<Edge>,
+    pub binds: Vec<Bind>,
+    pub memsets: Vec<Memset>,
+    pub event_waits: Vec<EventWait>,
+    pub metas: Vec<Vec<u8>>,
+    live_metas: usize,
+}
+
+/// Zero-allocation iterator over one [`CompactNode`]'s raw argument byte slices.
+#[derive(Clone)]
+pub struct CompactArgIter<'a> {
+    data: &'a [u8],
+    offsets: &'a [u32],
+}
+
+impl<'a> Iterator for CompactArgIter<'a> {
+    type Item = &'a [u8];
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.offsets.len() < 2 {
+            return None;
+        }
+        let start = self.offsets[0] as usize;
+        let end = self.offsets[1] as usize;
+        self.offsets = &self.offsets[1..];
+        Some(&self.data[start..end])
+    }
+
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.offsets.len().saturating_sub(1);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for CompactArgIter<'_> {}
+
+/// Zero-allocation iterator over one [`CompactNode`]'s `(attribute_id, blob)`
+/// launch-attribute slots.
+#[derive(Clone)]
+pub struct CompactSlotIter<'a> {
+    indices: &'a [u64],
+    data: &'a [u8],
+    offsets: &'a [u32],
+}
+
+impl<'a> Iterator for CompactSlotIter<'a> {
+    type Item = (u64, &'a [u8]);
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        let (&index, rest_indices) = self.indices.split_first()?;
+        let start = self.offsets[0] as usize;
+        let end = self.offsets[1] as usize;
+        self.indices = rest_indices;
+        self.offsets = &self.offsets[1..];
+        Some((index, &self.data[start..end]))
+    }
+
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.indices.len();
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for CompactSlotIter<'_> {}
+
+/// Single-pass streaming visitor used by [`crate::rank::graph::LowerPlan`] to
+/// fuse catalog validation, bind/memset extent checks, and VA-interval argument
+/// auditing directly into [`CompactGraph::parse_with_visitor`].
+pub(crate) trait CompactGraphVisitor {
+    fn on_node(&mut self, node_index: usize, catalog: u64);
+    fn on_node_arg_u64(&mut self, node_index: usize, arg_index: usize, value: u64);
+    fn on_bind(&mut self, record_index: usize, bind: &Bind);
+    fn on_memset(&mut self, record_index: usize, memset: &Memset);
+}
+
+impl CompactGraphVisitor for () {
+    #[inline(always)]
+    fn on_node(&mut self, _node_index: usize, _catalog: u64) {}
+    #[inline(always)]
+    fn on_node_arg_u64(&mut self, _node_index: usize, _arg_index: usize, _value: u64) {}
+    #[inline(always)]
+    fn on_bind(&mut self, _record_index: usize, _bind: &Bind) {}
+    #[inline(always)]
+    fn on_memset(&mut self, _record_index: usize, _memset: &Memset) {}
+}
+
+impl CompactGraph {
+    /// Parse a signed graph blob into a flat-arena [`CompactGraph`] in a single
+    /// pass with zero per-argument or per-slot heap allocations.
+    ///
+    /// Matches [`Graph::parse`] framing and error-precedence semantics (including
+    /// upfront framing validation for blobs `>= PARALLEL_PARSE_MIN_BYTES`),
+    /// subject to [`CompactGraph`]'s `u32::MAX` slab-count and 4 GiB arg/slot
+    /// byte bounds.
+    pub fn parse(blob: &[u8]) -> Result<Self> {
+        Self::parse_with_visitor(blob, &mut ())
+    }
+
+    pub(crate) fn parse_with_visitor<V: CompactGraphVisitor>(
+        blob: &[u8],
+        visitor: &mut V,
+    ) -> Result<Self> {
+        // Match `Graph::parse_with_workers` framing precedence: for blobs at or
+        // above `PARALLEL_PARSE_MIN_BYTES`, validate every record length and
+        // trailing-byte check before decoding any record body so dual-corrupt
+        // blobs report identical `Error::Graph` diagnostics. Also recovers the
+        // exact record count to pre-size `out.records` with zero span Vec.
+        let record_cap = if blob.len() >= PARALLEL_PARSE_MIN_BYTES {
+            let mut scan = 0usize;
+            let mut count = 0usize;
+            while scan + 4 <= blob.len() {
+                let n = u32::from_le_bytes(blob[scan..scan + 4].try_into().unwrap()) as usize;
+                if n == 0 || scan + 4 + n > blob.len() {
+                    return Err(Error::Graph(format!(
+                        "bad record length {n} at byte {scan} (remaining {})",
+                        blob.len() - scan
+                    )));
+                }
+                scan += 4 + n;
+                count += 1;
+            }
+            if scan != blob.len() {
+                return Err(Error::Graph(format!(
+                    "{} trailing bytes after last record",
+                    blob.len() - scan
+                )));
+            }
+            count
+        } else {
+            blob.len() / 64
+        };
+
+        let mut out = Self {
+            records: Vec::with_capacity(record_cap),
+            nodes: Vec::with_capacity(blob.len() / 200),
+            arg_data: Vec::with_capacity(blob.len() / 2),
+            arg_offsets: {
+                let mut v = Vec::with_capacity(blob.len() / 24 + 1);
+                v.push(0);
+                v
+            },
+            slot_indices: Vec::new(),
+            slot_data: Vec::new(),
+            slot_offsets: vec![0],
+            edges: Vec::with_capacity(blob.len() / 128),
+            binds: Vec::new(),
+            memsets: Vec::new(),
+            event_waits: Vec::new(),
+            metas: Vec::new(),
+            live_metas: 0,
+        };
+
+        let mut off = 0usize;
+        while off + 4 <= blob.len() {
+            let n = u32::from_le_bytes(blob[off..off + 4].try_into().unwrap()) as usize;
+            if n == 0 || off + 4 + n > blob.len() {
+                return Err(Error::Graph(format!(
+                    "bad record length {n} at byte {off} (remaining {})",
+                    blob.len() - off
+                )));
+            }
+            let body = &blob[off + 4..off + 4 + n];
+            parse_record_compact_into(body, &mut out, visitor)?;
+            off += 4 + n;
+        }
+        if off != blob.len() {
+            return Err(Error::Graph(format!(
+                "{} trailing bytes after last record",
+                blob.len() - off
+            )));
+        }
+        Ok(out)
+    }
+
+    /// O(1) `(nodes, edges, binds, meta)` record census matching [`Graph::counts`].
+    #[inline]
+    pub fn counts(&self) -> (usize, usize, usize, usize) {
+        (
+            self.nodes.len(),
+            self.edges.len(),
+            self.binds.len(),
+            self.memsets.len() + self.event_waits.len() + self.live_metas,
+        )
+    }
+
+    #[inline]
+    pub fn live_meta_count(&self) -> usize {
+        self.live_metas
+    }
+
+    /// Borrow all raw argument byte slices of `node` without allocation.
+    #[inline]
+    pub fn node_args(&self, node: &CompactNode) -> CompactArgIter<'_> {
+        let start = node.arg_start as usize;
+        let end = start + node.arg_count as usize;
+        CompactArgIter {
+            data: &self.arg_data,
+            offsets: &self.arg_offsets[start..=end],
+        }
+    }
+
+    /// Borrow argument `index` of `node`, or `None` if out of bounds.
+    #[inline]
+    pub fn node_arg(&self, node: &CompactNode, index: usize) -> Option<&[u8]> {
+        if index >= node.arg_count as usize {
+            return None;
+        }
+        let pos = node.arg_start as usize + index;
+        let start = self.arg_offsets[pos] as usize;
+        let end = self.arg_offsets[pos + 1] as usize;
+        Some(&self.arg_data[start..end])
+    }
+
+    /// Borrow all launch-attribute `(index, blob)` pairs of `node` without allocation.
+    #[inline]
+    pub fn node_slots(&self, node: &CompactNode) -> CompactSlotIter<'_> {
+        let start = node.slot_start as usize;
+        let end = start + node.slot_count as usize;
+        CompactSlotIter {
+            indices: &self.slot_indices[start..end],
+            data: &self.slot_data,
+            offsets: &self.slot_offsets[start..=end],
+        }
+    }
+
+    #[inline]
+    pub fn edges(&self) -> &[Edge] {
+        &self.edges
+    }
+
+    #[inline]
+    pub fn event_waits(&self) -> &[EventWait] {
+        &self.event_waits
+    }
+
+    #[inline]
+    pub fn meta_bytes(&self, meta_idx: u32) -> &[u8] {
+        &self.metas[meta_idx as usize]
+    }
+
+    /// Reclassify `records[record_index]` from `Meta` to `Edge` (used by
+    /// `reconcile_compact_record_types` when a signed census disambiguates a
+    /// default-endpoint edge). Callers that reclassify one or more records
+    /// should call [`Self::rebuild_edge_order`] afterwards so [`Self::edges`]
+    /// stays in exact `records` stream order.
+    pub(crate) fn reclassify_meta_as_edge(&mut self, record_index: usize, edge: Edge) {
+        debug_assert!(matches!(self.records[record_index], CompactRecord::Meta(_)));
+        let edge_idx = self.edges.len() as u32;
+        self.edges.push(edge);
+        self.records[record_index] = CompactRecord::Edge(edge_idx);
+        self.live_metas = self.live_metas.saturating_sub(1);
+    }
+
+    /// Re-order `self.edges` into exact `self.records` stream order after
+    /// `reclassify_meta_as_edge` inserted edges out of order.
+    pub(crate) fn rebuild_edge_order(&mut self) {
+        let mut ordered = Vec::with_capacity(self.edges.len());
+        for rec in &mut self.records {
+            if let CompactRecord::Edge(idx) = rec {
+                let new_idx = ordered.len() as u32;
+                ordered.push(self.edges[*idx as usize].clone());
+                *idx = new_idx;
+            }
+        }
+        self.edges = ordered;
+    }
+
+    /// Materialize a full [`Graph`] matching [`Graph::parse`] bit-for-bit.
+    pub fn to_graph(&self) -> Graph {
+        let mut records = Vec::with_capacity(self.records.len());
+        for &rec in &self.records {
+            match rec {
+                CompactRecord::Node(idx) => {
+                    let n = &self.nodes[idx as usize];
+                    let args: Vec<Vec<u8>> = self.node_args(n).map(|s| s.to_vec()).collect();
+                    let slots: Vec<Slot> = self
+                        .node_slots(n)
+                        .map(|(index, blob)| Slot {
+                            index,
+                            blob: blob.to_vec(),
+                        })
+                        .collect();
+                    records.push(Record::Node(Node {
+                        catalog: n.catalog,
+                        grid: n.grid,
+                        block: n.block,
+                        shared: n.shared,
+                        args,
+                        slots,
+                    }));
+                }
+                CompactRecord::Edge(idx) => {
+                    records.push(Record::Edge(self.edges[idx as usize].clone()));
+                }
+                CompactRecord::Bind(idx) => {
+                    records.push(Record::Bind(self.binds[idx as usize].clone()));
+                }
+                CompactRecord::Memset(idx) => {
+                    records.push(Record::Memset(self.memsets[idx as usize].clone()));
+                }
+                CompactRecord::EventWait(idx) => {
+                    records.push(Record::EventWait(self.event_waits[idx as usize].clone()));
+                }
+                CompactRecord::Meta(idx) => {
+                    records.push(Record::Meta(self.metas[idx as usize].clone()));
+                }
+            }
+        }
+        Graph { records }
+    }
+
+    /// Consume this [`CompactGraph`] into a full [`Graph`], moving non-node
+    /// payloads without cloning them.
+    pub fn into_graph(self) -> Graph {
+        let mut edges: Vec<Option<Edge>> = self.edges.into_iter().map(Some).collect();
+        let mut binds: Vec<Option<Bind>> = self.binds.into_iter().map(Some).collect();
+        let mut memsets: Vec<Option<Memset>> = self.memsets.into_iter().map(Some).collect();
+        let mut event_waits: Vec<Option<EventWait>> =
+            self.event_waits.into_iter().map(Some).collect();
+        let mut metas: Vec<Option<Vec<u8>>> = self.metas.into_iter().map(Some).collect();
+        let mut records = Vec::with_capacity(self.records.len());
+        for rec in self.records {
+            match rec {
+                CompactRecord::Node(idx) => {
+                    let n = &self.nodes[idx as usize];
+                    let a_start = n.arg_start as usize;
+                    let a_end = a_start + n.arg_count as usize;
+                    let mut args = Vec::with_capacity(n.arg_count as usize);
+                    for w in self.arg_offsets[a_start..=a_end].windows(2) {
+                        args.push(self.arg_data[w[0] as usize..w[1] as usize].to_vec());
+                    }
+                    let s_start = n.slot_start as usize;
+                    let s_end = s_start + n.slot_count as usize;
+                    let mut slots = Vec::with_capacity(n.slot_count as usize);
+                    for (k, &slot_idx) in self.slot_indices[s_start..s_end].iter().enumerate() {
+                        let lo = self.slot_offsets[s_start + k] as usize;
+                        let hi = self.slot_offsets[s_start + k + 1] as usize;
+                        slots.push(Slot {
+                            index: slot_idx,
+                            blob: self.slot_data[lo..hi].to_vec(),
+                        });
+                    }
+                    records.push(Record::Node(Node {
+                        catalog: n.catalog,
+                        grid: n.grid,
+                        block: n.block,
+                        shared: n.shared,
+                        args,
+                        slots,
+                    }));
+                }
+                CompactRecord::Edge(idx) => {
+                    records.push(Record::Edge(
+                        edges[idx as usize].take().expect("edge index used once"),
+                    ));
+                }
+                CompactRecord::Bind(idx) => {
+                    records.push(Record::Bind(
+                        binds[idx as usize].take().expect("bind index used once"),
+                    ));
+                }
+                CompactRecord::Memset(idx) => {
+                    records.push(Record::Memset(
+                        memsets[idx as usize]
+                            .take()
+                            .expect("memset index used once"),
+                    ));
+                }
+                CompactRecord::EventWait(idx) => {
+                    records.push(Record::EventWait(
+                        event_waits[idx as usize]
+                            .take()
+                            .expect("event wait index used once"),
+                    ));
+                }
+                CompactRecord::Meta(idx) => {
+                    records.push(Record::Meta(
+                        metas[idx as usize].take().expect("meta index used once"),
+                    ));
+                }
+            }
+        }
+        Graph { records }
+    }
 }
 
 /// Minimum graph blob size / record count before spawning worker threads in
@@ -359,6 +804,73 @@ impl Graph {
             return Err(err);
         }
         Ok(Graph { records })
+    }
+
+    /// Stream-validate a graph blob and invoke `visit` with each kernel node's
+    /// catalogue index in record order without allocating the `Graph` AST.
+    ///
+    /// Returns the total record count (`Graph::parse(blob)?.records.len()`)
+    /// after validating framing and every record with the same wire and
+    /// dimension rules as [`Self::parse`]. Canonical edges and canonical kernel
+    /// nodes run completely allocation-free; rare non-canonical or non-node
+    /// records delegate to `parse_record`.
+    pub fn scan_kernel_catalogs(blob: &[u8], mut visit: impl FnMut(u64)) -> Result<usize> {
+        let mut records = 0usize;
+        let mut off = 0usize;
+        while off + 4 <= blob.len() {
+            let n = u32::from_le_bytes(blob[off..off + 4].try_into().unwrap()) as usize;
+            if n == 0 || off + 4 + n > blob.len() {
+                return Err(Error::Graph(format!(
+                    "bad record length {n} at byte {off} (remaining {})",
+                    blob.len() - off
+                )));
+            }
+            let end = off + 4 + n;
+            let body = &blob[off + 4..end];
+            // Fast path 1: canonical Edge `{ 1: from, 2: to, 3: 8-byte tag }`.
+            let mut handled = false;
+            if body.first() == Some(&0x08) {
+                let mut p = 1usize;
+                if pb::read_varint(body, &mut p).is_ok() && body.get(p) == Some(&0x10) {
+                    p += 1;
+                    if pb::read_varint(body, &mut p).is_ok()
+                        && body.len() == p + 10
+                        && body[p] == 0x1a
+                        && body[p + 1] == 0x08
+                    {
+                        handled = true;
+                    }
+                }
+            }
+            // Fast path 2: canonical Node wrapper `{ 1: NodeMsg }` covering all of `body`.
+            if !handled && body.first() == Some(&0x0a) {
+                let mut p = 1usize;
+                if let Ok(node_len) = pb::read_varint(body, &mut p) {
+                    if usize::try_from(node_len)
+                        .ok()
+                        .is_some_and(|len| p + len == body.len())
+                    {
+                        let catalog = scan_node_catalog(&body[p..])?;
+                        visit(catalog);
+                        handled = true;
+                    }
+                }
+            }
+            if !handled {
+                if let Record::Node(node) = parse_record(body)? {
+                    visit(node.catalog);
+                }
+            }
+            records += 1;
+            off = end;
+        }
+        if off != blob.len() {
+            return Err(Error::Graph(format!(
+                "{} trailing bytes after last record",
+                blob.len() - off
+            )));
+        }
+        Ok(records)
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -1025,6 +1537,354 @@ fn parse_node(buf: &[u8]) -> Result<Record> {
 }
 
 #[inline]
+fn compact_u32_idx(len: usize, what: &str) -> Result<u32> {
+    u32::try_from(len).map_err(|_| Error::Graph(format!("compact graph {what} exceeds u32::MAX")))
+}
+
+#[inline]
+fn parse_node_arg_compact_into<V: CompactGraphVisitor>(
+    buf: &[u8],
+    out: &mut CompactGraph,
+    node_index: usize,
+    arg_index: usize,
+    visitor: &mut V,
+) -> Result<()> {
+    // Fast path for the common `{ 1: <bytes> }` argument wrapper whose length
+    // is a single-byte varint covering the entire submessage.
+    if buf.len() >= 2 && buf[0] == 0x0a {
+        let b1 = buf[1];
+        if b1 < 0x80 && 2 + usize::from(b1) == buf.len() {
+            let payload = &buf[2..];
+            if payload.len() == 8 {
+                let word = u64::from_le_bytes(payload.try_into().unwrap());
+                visitor.on_node_arg_u64(node_index, arg_index, word);
+            }
+            out.arg_data.extend_from_slice(payload);
+            out.arg_offsets
+                .push(compact_u32_idx(out.arg_data.len(), "arg_data")?);
+            return Ok(());
+        }
+    }
+    let mut f1: Option<Val<'_>> = None;
+    for field in pb::iter_fields(buf) {
+        let field = field?;
+        if f1.is_none() && field.num == 1 {
+            f1 = Some(field.value);
+        }
+    }
+    match f1 {
+        Some(Val::Bytes(b)) => {
+            if b.len() == 8 {
+                let word = u64::from_le_bytes(b.try_into().unwrap());
+                visitor.on_node_arg_u64(node_index, arg_index, word);
+            }
+            out.arg_data.extend_from_slice(b);
+        }
+        Some(Val::Varint(v)) => {
+            visitor.on_node_arg_u64(node_index, arg_index, v);
+            out.arg_data.extend_from_slice(&v.to_le_bytes());
+        }
+        _ => {}
+    }
+    out.arg_offsets
+        .push(compact_u32_idx(out.arg_data.len(), "arg_data")?);
+    Ok(())
+}
+
+fn parse_node_slot_compact_into(buf: &[u8], out: &mut CompactGraph) -> Result<()> {
+    let mut f1: Option<pb::Field<'_>> = None;
+    let mut f2: Option<pb::Field<'_>> = None;
+    for field in pb::iter_fields(buf) {
+        let field = field?;
+        match field.num {
+            1 if f1.is_none() => f1 = Some(field),
+            2 if f2.is_none() => f2 = Some(field),
+            _ => {}
+        }
+    }
+    let blob: &[u8] = f2
+        .and_then(|f| f.as_bytes())
+        .and_then(|b| Msg::new(b).bytes(1).ok().flatten())
+        .unwrap_or(&[]);
+    out.slot_indices
+        .push(f1.and_then(|f| f.as_u64()).unwrap_or(0));
+    out.slot_data.extend_from_slice(blob);
+    out.slot_offsets
+        .push(compact_u32_idx(out.slot_data.len(), "slot_data")?);
+    Ok(())
+}
+
+fn parse_node_compact_into<V: CompactGraphVisitor>(
+    buf: &[u8],
+    out: &mut CompactGraph,
+    visitor: &mut V,
+) -> Result<()> {
+    let node_index = out.nodes.len();
+    let node_idx = compact_u32_idx(node_index, "nodes")?;
+    let arg_start = compact_u32_idx(out.arg_offsets.len() - 1, "args")?;
+    let slot_start = compact_u32_idx(out.slot_indices.len(), "slots")?;
+    let mut f1: Option<pb::Field<'_>> = None;
+    let mut f2: Option<pb::Field<'_>> = None;
+    let mut f3: Option<pb::Field<'_>> = None;
+    let mut f4: Option<pb::Field<'_>> = None;
+    let mut arg_count = 0u32;
+    let mut slot_count = 0u32;
+    for field in pb::iter_fields(buf) {
+        let field = field?;
+        match field.num {
+            1 if f1.is_none() => f1 = Some(field),
+            2 if f2.is_none() => f2 = Some(field),
+            3 if f3.is_none() => f3 = Some(field),
+            4 if f4.is_none() => f4 = Some(field),
+            5 => {
+                if let Val::Bytes(b) = field.value {
+                    parse_node_arg_compact_into(b, out, node_index, arg_count as usize, visitor)?;
+                    arg_count = arg_count
+                        .checked_add(1)
+                        .ok_or_else(|| Error::Graph("node arg_count exceeds u32::MAX".into()))?;
+                }
+            }
+            6 => {
+                if let Val::Bytes(b) = field.value {
+                    parse_node_slot_compact_into(b, out)?;
+                    slot_count = slot_count
+                        .checked_add(1)
+                        .ok_or_else(|| Error::Graph("node slot_count exceeds u32::MAX".into()))?;
+                }
+            }
+            _ => {}
+        }
+    }
+    let grid = parse_dims(f2.and_then(|f| f.as_bytes()).unwrap_or(&[]))?;
+    let block = parse_dims(f3.and_then(|f| f.as_bytes()).unwrap_or(&[]))?;
+    let catalog = f1.and_then(|f| f.as_u64()).unwrap_or(0);
+    let shared = f4.and_then(|f| f.as_u64()).unwrap_or(0);
+    visitor.on_node(node_index, catalog);
+    out.nodes.push(CompactNode {
+        catalog,
+        grid,
+        block,
+        shared,
+        arg_start,
+        arg_count,
+        slot_start,
+        slot_count,
+    });
+    out.records.push(CompactRecord::Node(node_idx));
+    Ok(())
+}
+
+fn parse_record_compact_into<V: CompactGraphVisitor>(
+    body: &[u8],
+    out: &mut CompactGraph,
+    visitor: &mut V,
+) -> Result<()> {
+    // Fast path 1: canonical Edge `{ 1: from, 2: to, 3: 8-byte tag }`.
+    if body.first() == Some(&0x08) {
+        let mut p = 1usize;
+        if let Ok(from) = pb::read_varint(body, &mut p) {
+            if body.get(p) == Some(&0x10) {
+                p += 1;
+                if let Ok(to) = pb::read_varint(body, &mut p) {
+                    if body.len() == p + 10 && body[p] == 0x1a && body[p + 1] == 0x08 {
+                        let tag: [u8; 8] = body[p + 2..p + 10].try_into().unwrap();
+                        let idx = compact_u32_idx(out.edges.len(), "edges")?;
+                        out.edges.push(Edge { from, to, tag });
+                        out.records.push(CompactRecord::Edge(idx));
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    // Fast path 2: canonical Node wrapper `{ 1: NodeMsg }` covering all of `body`.
+    if body.first() == Some(&0x0a) {
+        let mut p = 1usize;
+        if let Ok(n) = pb::read_varint(body, &mut p) {
+            if usize::try_from(n)
+                .ok()
+                .is_some_and(|len| p + len == body.len())
+            {
+                return parse_node_compact_into(&body[p..], out, visitor);
+            }
+        }
+    }
+
+    let mut mask: u8 = 0;
+    let mut has_other = false;
+    let mut first: Option<pb::Field<'_>> = None;
+    let mut f1: Option<pb::Field<'_>> = None;
+    let mut f2: Option<pb::Field<'_>> = None;
+    let mut f3: Option<pb::Field<'_>> = None;
+    for field in pb::iter_fields(body) {
+        let field = field?;
+        if first.is_none() {
+            first = Some(field);
+        }
+        match field.num {
+            1 => {
+                mask |= 1 << 1;
+                if f1.is_none() {
+                    f1 = Some(field);
+                }
+            }
+            2 => {
+                mask |= 1 << 2;
+                if f2.is_none() {
+                    f2 = Some(field);
+                }
+            }
+            3 => {
+                mask |= 1 << 3;
+                if f3.is_none() {
+                    f3 = Some(field);
+                }
+            }
+            5 => mask |= 1 << 5,
+            6 => mask |= 1 << 6,
+            _ => has_other = true,
+        }
+    }
+    let record_index = out.records.len();
+    if has_other {
+        let idx = compact_u32_idx(out.metas.len(), "metas")?;
+        out.metas.push(body.to_vec());
+        out.live_metas += 1;
+        out.records.push(CompactRecord::Meta(idx));
+        return Ok(());
+    }
+    match mask {
+        0b0000_0010 if first.is_some_and(|f| f.wire == 2) => {
+            parse_node_compact_into(first.unwrap().as_bytes().unwrap(), out, visitor)
+        }
+        0b0000_1000 if first.is_some_and(|f| f.wire == 2) => {
+            let Record::Bind(bind) = parse_bind(first.unwrap().as_bytes().unwrap())? else {
+                unreachable!("parse_bind returns Record::Bind");
+            };
+            visitor.on_bind(record_index, &bind);
+            let idx = compact_u32_idx(out.binds.len(), "binds")?;
+            out.binds.push(bind);
+            out.records.push(CompactRecord::Bind(idx));
+            Ok(())
+        }
+        0b0000_0100 if first.is_some_and(|f| f.wire == 2) => {
+            let Record::Memset(memset) = parse_memset(first.unwrap().as_bytes().unwrap(), body)?
+            else {
+                unreachable!("parse_memset returns Record::Memset");
+            };
+            visitor.on_memset(record_index, &memset);
+            let idx = compact_u32_idx(out.memsets.len(), "memsets")?;
+            out.memsets.push(memset);
+            out.records.push(CompactRecord::Memset(idx));
+            Ok(())
+        }
+        0b0000_1110 => {
+            let tag = f3.and_then(|f| f.as_bytes()).unwrap_or(&[]);
+            let mut t = [0u8; 8];
+            let copy = tag.len().min(8);
+            t[..copy].copy_from_slice(&tag[..copy]);
+            let idx = compact_u32_idx(out.edges.len(), "edges")?;
+            out.edges.push(Edge {
+                from: f1.and_then(|f| f.as_u64()).unwrap_or(0),
+                to: f2.and_then(|f| f.as_u64()).unwrap_or(0),
+                tag: t,
+            });
+            out.records.push(CompactRecord::Edge(idx));
+            Ok(())
+        }
+        0b0010_0000 | 0b0100_0000 if first.is_some_and(|f| f.wire == 2) => {
+            let field = first.unwrap().as_bytes().unwrap();
+            match event_wait_name(field) {
+                Some(event) => {
+                    let idx = compact_u32_idx(out.event_waits.len(), "event_waits")?;
+                    out.event_waits.push(EventWait {
+                        event,
+                        raw: body.to_vec(),
+                    });
+                    out.records.push(CompactRecord::EventWait(idx));
+                }
+                None => {
+                    let idx = compact_u32_idx(out.metas.len(), "metas")?;
+                    out.metas.push(body.to_vec());
+                    out.live_metas += 1;
+                    out.records.push(CompactRecord::Meta(idx));
+                }
+            }
+            Ok(())
+        }
+        _ => {
+            let idx = compact_u32_idx(out.metas.len(), "metas")?;
+            out.metas.push(body.to_vec());
+            out.live_metas += 1;
+            out.records.push(CompactRecord::Meta(idx));
+            Ok(())
+        }
+    }
+}
+
+/// Allocation-free equivalent of [`parse_node`] that validates every field and
+/// dimension identically and returns `node.catalog`.
+fn scan_node_catalog(buf: &[u8]) -> Result<u64> {
+    let mut seen_f1 = false;
+    let mut catalog = 0u64;
+    let mut seen_f2 = false;
+    let mut grid: &[u8] = &[];
+    let mut seen_f3 = false;
+    let mut block: &[u8] = &[];
+    for field in pb::iter_fields(buf) {
+        let field = field?;
+        match field.num {
+            1 if !seen_f1 => {
+                seen_f1 = true;
+                catalog = field.as_u64().unwrap_or(0);
+            }
+            2 if !seen_f2 => {
+                seen_f2 = true;
+                if let Some(b) = field.as_bytes() {
+                    grid = b;
+                }
+            }
+            3 if !seen_f3 => {
+                seen_f3 = true;
+                if let Some(b) = field.as_bytes() {
+                    block = b;
+                }
+            }
+            5 => {
+                if let Val::Bytes(b) = field.value {
+                    // Match `parse_node_arg`'s fast path without allocating.
+                    if b.len() >= 2 && b[0] == 0x0a {
+                        let b1 = b[1];
+                        if b1 < 0x80 && 2 + usize::from(b1) == b.len() {
+                            continue;
+                        }
+                    }
+                    for af in pb::iter_fields(b) {
+                        let _ = af?;
+                    }
+                }
+            }
+            6 => {
+                if let Val::Bytes(b) = field.value {
+                    // Match `parse_node_slot`'s field walk without allocating.
+                    for sf in pb::iter_fields(b) {
+                        let _ = sf?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !grid.is_empty() {
+        let _ = parse_dims(grid)?;
+    }
+    if !block.is_empty() {
+        let _ = parse_dims(block)?;
+    }
+    Ok(catalog)
+}
+
+#[inline]
 fn varint_len(v: u64) -> usize {
     if v < (1 << 7) {
         1
@@ -1545,6 +2405,87 @@ mod tests {
         }
     }
 
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(format!(
+            "{}/../../fixtures/{}",
+            env!("CARGO_MANIFEST_DIR"),
+            name
+        ))
+        .expect("fixture")
+    }
+
+    #[test]
+    fn decode_counts_match_the_manifest() {
+        let blob = fixture("graph-0-vision16384.bin");
+        let g = Graph::parse(&blob).unwrap();
+        let (n, e, b, m) = g.counts();
+        assert_eq!((n, e, b, m), (503, 582, 81, 1));
+    }
+
+    #[test]
+    fn reencode_is_byte_identical() {
+        for f in ["graph-0-vision16384.bin", "graph-28-decode1.bin"] {
+            let blob = fixture(f);
+            let g = Graph::parse(&blob).unwrap();
+            assert_eq!(g.encode(), blob, "{f} did not round-trip");
+        }
+    }
+
+    /// The dense decode graph's opaque meta record is the PLE readiness wait,
+    /// kept verbatim so the signed bytes survive re-encoding.
+    #[test]
+    fn decode1_carries_the_ple_ready_wait() {
+        let blob = fixture("graph-28-decode1.bin");
+        let g = Graph::parse(&blob).unwrap();
+        let waits: Vec<&EventWait> = g.event_waits().collect();
+        assert_eq!(waits.len(), 1);
+        assert_eq!(waits[0].event, "ple_ready");
+        assert_eq!(waits[0].raw, b"*\x0b\n\tple_ready".to_vec());
+
+        // The vision graph has no event wait; its one meta record is a fence.
+        let vision = Graph::parse(&fixture("graph-0-vision16384.bin")).unwrap();
+        assert_eq!(vision.event_waits().count(), 0);
+    }
+
+    #[test]
+    fn decode1_has_the_documented_record_counts() {
+        let blob = fixture("graph-28-decode1.bin");
+        let g = Graph::parse(&blob).unwrap();
+        let (n, e, b, m) = g.counts();
+        // docs/11: 1595 nodes / 90 binds / 1878 edges / 5 meta
+        assert_eq!((n, b, e), (1595, 90, 1878));
+        assert_eq!(m, 5);
+    }
+
+    #[test]
+    fn bind_table_reads_the_staging_windows() {
+        let blob = fixture("graph-28-decode1.bin");
+        let g = Graph::parse(&blob).unwrap();
+        let sizes: std::collections::BTreeSet<u64> = g.binds().map(|b| b.size).collect();
+        assert!(sizes.contains(&5120), "expected the 5120 B staging window");
+        assert!(sizes.contains(&20480));
+        assert!(sizes.contains(&12288));
+        assert!(sizes.contains(&1024));
+    }
+
+    #[test]
+    fn args_carry_device_addresses() {
+        let blob = fixture("graph-28-decode1.bin");
+        let g = Graph::parse(&blob).unwrap();
+        let mut n_addr = 0usize;
+        for node in g.nodes() {
+            for (_, v) in node.u64_args() {
+                if v >= 0x8_0000_0000 {
+                    n_addr += 1;
+                }
+            }
+        }
+        // 8-byte arguments that look like device addresses (the sibling counts
+        // 12 764 address arguments in decode1 across all widths; descriptors
+        // are excluded here by construction).
+        assert!(n_addr > 5_000, "only {n_addr} address-like 8-byte args");
+    }
+
     fn bridged(edges: &[(u64, u64, u8)], skipped: &[usize]) -> Vec<(u64, u64, u8)> {
         let records = edges.iter().map(|&(from, to, tag)| {
             Record::Edge(Edge {
@@ -1724,7 +2665,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_alloc_graph_encode_and_counts_match_varint_boundaries() {
+    fn zero_alloc_graph_encode_and_counts_match_decode1_and_varint_boundaries() {
         for v in [
             0u64,
             1,
@@ -1746,6 +2687,18 @@ mod tests {
             put_varint_fast(&mut fast, v);
             assert_eq!(fast, expected, "put_varint_fast({v})");
         }
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/graph-28-decode1.bin"
+        );
+        let raw = std::fs::read(path).unwrap();
+        let g = Graph::parse(&raw).unwrap();
+        assert_eq!(g.encode(), raw, "decode1 must re-encode byte-for-byte");
+        let (n, e, b, m) = g.counts();
+        assert_eq!(n, g.nodes().count());
+        assert_eq!(e, g.edges().count());
+        assert_eq!(b, g.binds().count());
+        assert_eq!(n + e + b + m, g.records.len());
         // Synthetic multi-byte varint Node + Bind + Edge round-trip.
         let synthetic = Graph {
             records: vec![
@@ -1782,12 +2735,23 @@ mod tests {
 
     #[test]
     fn parallel_graph_parse_and_encode_preserve_exact_bytes_and_lowest_error_precedence() {
-        let record = Record::Node(Node { catalog: 7, grid: [1; 3], block: [32, 1, 1], shared: 0, args: vec![vec![42; 512]], slots: vec![] });
-        let bytes = 4 + encoded_record_len(&record);
-        let count = PARALLEL_CODEC_MIN_RECORDS.max(PARALLEL_PARSE_MIN_BYTES.div_ceil(bytes));
-        let blob = Graph { records: vec![record; count] }.encode();
-        let parsed = Graph::parse_with_workers(&blob, 2).unwrap();
-        assert_eq!(parsed.records.len(), count);
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/graph-28-decode1.bin"
+        );
+        let unit = std::fs::read(path).unwrap();
+        let unit_graph = Graph::parse(&unit).unwrap();
+        assert!(
+            unit.len() >= PARALLEL_PARSE_MIN_BYTES
+                && unit_graph.records.len() >= PARALLEL_CODEC_MIN_RECORDS,
+            "decode1 fixture must exercise the parallel parse/encode path directly"
+        );
+        // 2x decode1 guarantees multiple worker chunks across both parse & encode.
+        let mut blob = Vec::with_capacity(unit.len() * 2);
+        blob.extend_from_slice(&unit);
+        blob.extend_from_slice(&unit);
+        let parsed = Graph::parse(&blob).unwrap();
+        assert_eq!(parsed.records.len(), unit_graph.records.len() * 2);
         assert_eq!(
             parsed.encode(),
             blob,
@@ -1837,5 +2801,508 @@ mod tests {
         trailing.extend_from_slice(&[0x01, 0x02]);
         let err_tail = Graph::parse(&trailing).unwrap_err().to_string();
         assert!(err_tail.contains("2 trailing bytes"), "{err_tail}");
+    }
+
+    #[test]
+    fn scan_kernel_catalogs_matches_graph_parse_across_record_shapes_and_errors() {
+        let frame_rec = |body: &[u8]| {
+            let mut out = Vec::with_capacity(4 + body.len());
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(body);
+            out
+        };
+
+        let mut memset_inner = Vec::new();
+        let mut ep = Vec::new();
+        pb::put_bytes(&mut ep, 1, b"device-0");
+        pb::put_bytes(&mut memset_inner, 1, &ep);
+        pb::put_u64(&mut memset_inner, 4, 4);
+        pb::put_u64(&mut memset_inner, 5, 16);
+        pb::put_u64(&mut memset_inner, 6, 1);
+        let mut memset_raw = Vec::new();
+        pb::put_bytes(&mut memset_raw, 2, &memset_inner);
+
+        let mut ew_inner = Vec::new();
+        pb::put_bytes(&mut ew_inner, 1, b"ev0");
+        let mut ew_raw = Vec::new();
+        pb::put_bytes(&mut ew_raw, 5, &ew_inner);
+
+        let mixed = Graph {
+            records: vec![
+                Record::Node(Node {
+                    catalog: 42,
+                    grid: [1, 2, 3],
+                    block: [128, 1, 1],
+                    shared: 4096,
+                    args: vec![vec![1, 2, 3, 4, 5, 6, 7, 8], vec![9; 200]],
+                    slots: vec![Slot {
+                        index: 3,
+                        blob: vec![0xaa, 0xbb],
+                    }],
+                }),
+                Record::Edge(Edge {
+                    from: 0,
+                    to: 1,
+                    tag: [7; 8],
+                }),
+                Record::Bind(Bind {
+                    src: "a".into(),
+                    src_offset: 0,
+                    dst: "b".into(),
+                    dst_offset: 64,
+                    size: 128,
+                }),
+                Record::Memset(Memset {
+                    dst: "device-0".into(),
+                    dst_offset: 0,
+                    pitch: 0,
+                    value: 0,
+                    element_size: 4,
+                    width: 16,
+                    height: 1,
+                    raw: memset_raw,
+                }),
+                Record::EventWait(EventWait {
+                    event: "ev0".into(),
+                    raw: ew_raw,
+                }),
+                Record::Meta(vec![0x78, 0x01]),
+                Record::Node(Node {
+                    catalog: 9001,
+                    grid: [4, 1, 1],
+                    block: [32, 1, 1],
+                    shared: 0,
+                    args: Vec::new(),
+                    slots: Vec::new(),
+                }),
+            ],
+        }
+        .encode();
+
+        // Non-canonical Node wrapper with duplicate field 1 (forces fallback to `parse_record`).
+        let mut node_inner = Vec::new();
+        pb::put_u64(&mut node_inner, 1, 77);
+        let mut dup_wrapper = Vec::new();
+        pb::put_bytes(&mut dup_wrapper, 1, &node_inner);
+        pb::put_bytes(&mut dup_wrapper, 1, &node_inner);
+        let dup_wrapper_blob = frame_rec(&dup_wrapper);
+
+        // NodeMsg with field 5 before field 1, and omitting field 1 (defaults to 0).
+        let mut arg_varint = Vec::new();
+        pb::put_u64(&mut arg_varint, 1, 1234);
+        let mut reordered_node = Vec::new();
+        pb::put_bytes(&mut reordered_node, 5, &arg_varint);
+        pb::put_u64(&mut reordered_node, 1, 55);
+        let mut reordered_rec = Vec::new();
+        pb::put_bytes(&mut reordered_rec, 1, &reordered_node);
+        let reordered_blob = frame_rec(&reordered_rec);
+
+        let mut omitted_cat_node = Vec::new();
+        pb::put_bytes(&mut omitted_cat_node, 5, &arg_varint);
+        let mut omitted_cat_rec = Vec::new();
+        pb::put_bytes(&mut omitted_cat_rec, 1, &omitted_cat_node);
+        let omitted_cat_blob = frame_rec(&omitted_cat_rec);
+
+        // Duplicate field 1 (Bytes first -> catalog 0) and duplicate field 2/3
+        // (first is valid Varint / empty Bytes, second is corrupt truncated varint).
+        let mut dup_fields_node = Vec::new();
+        pb::put_bytes(&mut dup_fields_node, 1, b"not-a-varint");
+        pb::put_u64(&mut dup_fields_node, 1, 999);
+        pb::put_u64(&mut dup_fields_node, 2, 7);
+        pb::put_bytes(&mut dup_fields_node, 2, &[0x80]);
+        pb::put_bytes(&mut dup_fields_node, 3, &[]);
+        pb::put_bytes(&mut dup_fields_node, 3, &[0x80]);
+        let mut dup_fields_rec = Vec::new();
+        pb::put_bytes(&mut dup_fields_rec, 1, &dup_fields_node);
+        let dup_fields_blob = frame_rec(&dup_fields_rec);
+
+        for (label, blob) in [
+            ("empty", Vec::new()),
+            ("mixed", mixed.clone()),
+            ("dup_wrapper", dup_wrapper_blob),
+            ("reordered_fields", reordered_blob),
+            ("omitted_catalog", omitted_cat_blob),
+            ("dup_first_wins", dup_fields_blob),
+            ("fixture_decode1", fixture("graph-28-decode1.bin")),
+            ("fixture_vision", fixture("graph-0-vision16384.bin")),
+        ] {
+            let parsed = Graph::parse(&blob).expect(label);
+            let expected_cats: Vec<u64> = parsed.nodes().map(|n| n.catalog).collect();
+            let mut got_cats = Vec::new();
+            let count = Graph::scan_kernel_catalogs(&blob, |c| got_cats.push(c)).expect(label);
+            assert_eq!(
+                count,
+                parsed.records.len(),
+                "record count mismatch: {label}"
+            );
+            assert_eq!(got_cats, expected_cats, "catalogs mismatch: {label}");
+        }
+
+        // Corrupt blobs must fail identically to `Graph::parse`.
+        let mut bad_arg_node = Vec::new();
+        pb::put_u64(&mut bad_arg_node, 1, 5);
+        pb::put_bytes(&mut bad_arg_node, 5, &[0x08, 0x80]); // truncated varint in arg
+        let mut bad_arg_rec = Vec::new();
+        pb::put_bytes(&mut bad_arg_rec, 1, &bad_arg_node);
+        let bad_arg_blob = frame_rec(&bad_arg_rec);
+
+        let mut bad_slot_node = Vec::new();
+        pb::put_u64(&mut bad_slot_node, 1, 5);
+        pb::put_bytes(&mut bad_slot_node, 6, &[0x08, 0x80]); // truncated varint in slot
+        let mut bad_slot_rec = Vec::new();
+        pb::put_bytes(&mut bad_slot_rec, 1, &bad_slot_node);
+        let bad_slot_blob = frame_rec(&bad_slot_rec);
+
+        let mut bad_grid_node = Vec::new();
+        pb::put_u64(&mut bad_grid_node, 1, 5);
+        pb::put_bytes(&mut bad_grid_node, 2, &[0x80]); // truncated varint in dims
+        let mut bad_grid_rec = Vec::new();
+        pb::put_bytes(&mut bad_grid_rec, 1, &bad_grid_node);
+        let bad_grid_blob = frame_rec(&bad_grid_rec);
+
+        let mut bad_memset_inner = Vec::new();
+        pb::put_u64(&mut bad_memset_inner, 4, 3); // invalid element_size
+        pb::put_u64(&mut bad_memset_inner, 5, 4);
+        pb::put_u64(&mut bad_memset_inner, 6, 1);
+        let mut bad_memset_rec = Vec::new();
+        pb::put_bytes(&mut bad_memset_rec, 2, &bad_memset_inner);
+        let bad_memset_blob = frame_rec(&bad_memset_rec);
+
+        let mut trailing = mixed.clone();
+        trailing.push(0x42);
+
+        for (label, blob) in [
+            ("zero_len", vec![0u8, 0, 0, 0]),
+            ("short_len", vec![10, 0, 0, 0, 1, 2]),
+            ("trailing", trailing),
+            ("bad_arg", bad_arg_blob),
+            ("bad_slot", bad_slot_blob),
+            ("bad_grid", bad_grid_blob),
+            ("bad_memset", bad_memset_blob),
+        ] {
+            let ref_err = Graph::parse(&blob).expect_err(label).to_string();
+            let scan_err = Graph::scan_kernel_catalogs(&blob, |_| {})
+                .expect_err(label)
+                .to_string();
+            assert_eq!(scan_err, ref_err, "error mismatch for {label}");
+        }
+    }
+
+    #[test]
+    fn compact_graph_matches_graph_parse_bit_for_bit_across_all_record_types_and_wire_orders() {
+        let frame_rec = |body: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(4 + body.len());
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(body);
+            out
+        };
+
+        let mut memset_inner = Vec::new();
+        let mut dst_ep = Vec::new();
+        pb::put_bytes(&mut dst_ep, 1, b"device-0");
+        pb::put_u64(&mut dst_ep, 2, 16);
+        pb::put_bytes(&mut memset_inner, 1, &dst_ep);
+        pb::put_u64(&mut memset_inner, 2, 64);
+        pb::put_u64(&mut memset_inner, 3, 0xAB);
+        pb::put_u64(&mut memset_inner, 4, 4);
+        pb::put_u64(&mut memset_inner, 5, 16);
+        pb::put_u64(&mut memset_inner, 6, 1);
+        let mut memset_raw = Vec::new();
+        pb::put_bytes(&mut memset_raw, 2, &memset_inner);
+
+        let mut ew_inner = Vec::new();
+        pb::put_bytes(&mut ew_inner, 1, b"ev0");
+        let mut ew_raw = Vec::new();
+        pb::put_bytes(&mut ew_raw, 5, &ew_inner);
+
+        let mixed = Graph {
+            records: vec![
+                Record::Node(Node {
+                    catalog: 42,
+                    grid: [1, 2, 3],
+                    block: [64, 1, 1],
+                    shared: 49152,
+                    args: vec![
+                        vec![1, 2, 3, 4],
+                        0x8000_0000_1234u64.to_le_bytes().to_vec(),
+                        Vec::new(),
+                        vec![0x5a; 128],
+                    ],
+                    slots: vec![
+                        Slot {
+                            index: 3,
+                            blob: vec![0xaa; 64],
+                        },
+                        Slot {
+                            index: 70,
+                            blob: vec![0xbb; 16],
+                        },
+                    ],
+                }),
+                Record::Edge(Edge {
+                    from: 0,
+                    to: 1,
+                    tag: [7; 8],
+                }),
+                Record::Bind(Bind {
+                    src: "a".into(),
+                    src_offset: 8,
+                    dst: "b".into(),
+                    dst_offset: 64,
+                    size: 128,
+                }),
+                Record::Memset(Memset {
+                    dst: "device-0".into(),
+                    dst_offset: 16,
+                    pitch: 64,
+                    value: 0xAB,
+                    element_size: 4,
+                    width: 16,
+                    height: 1,
+                    raw: memset_raw,
+                }),
+                Record::EventWait(EventWait {
+                    event: "ev0".into(),
+                    raw: ew_raw,
+                }),
+                Record::Meta(vec![0x78, 0x01]),
+                Record::Node(Node {
+                    catalog: 9001,
+                    grid: [4, 1, 1],
+                    block: [32, 1, 1],
+                    shared: 0,
+                    args: Vec::new(),
+                    slots: Vec::new(),
+                }),
+            ],
+        }
+        .encode();
+
+        // Non-canonical Node wrapper with duplicate field 1 and varint-encoded arg.
+        let mut arg_varint = Vec::new();
+        pb::put_u64(&mut arg_varint, 1, 0x1122_3344_5566_7788);
+        let mut reordered_node = Vec::new();
+        pb::put_bytes(&mut reordered_node, 5, &arg_varint);
+        pb::put_u64(&mut reordered_node, 1, 55);
+        let mut reordered_rec = Vec::new();
+        pb::put_bytes(&mut reordered_rec, 1, &reordered_node);
+        let reordered_blob = frame_rec(&reordered_rec);
+
+        let mut dup_wrapper = Vec::new();
+        pb::put_bytes(&mut dup_wrapper, 1, &reordered_node);
+        pb::put_bytes(&mut dup_wrapper, 1, &reordered_node);
+        let dup_wrapper_blob = frame_rec(&dup_wrapper);
+
+        let mut dup_fields_node = Vec::new();
+        pb::put_bytes(&mut dup_fields_node, 1, b"not-a-varint");
+        pb::put_u64(&mut dup_fields_node, 1, 999);
+        pb::put_u64(&mut dup_fields_node, 2, 7);
+        pb::put_bytes(&mut dup_fields_node, 2, &[0x80]);
+        pb::put_bytes(&mut dup_fields_node, 3, &[]);
+        pb::put_bytes(&mut dup_fields_node, 3, &[0x80]);
+        let mut dup_fields_rec = Vec::new();
+        pb::put_bytes(&mut dup_fields_rec, 1, &dup_fields_node);
+        let dup_fields_blob = frame_rec(&dup_fields_rec);
+
+        for (label, blob) in [
+            ("empty", Vec::new()),
+            ("mixed", mixed.clone()),
+            ("reordered_varint_arg", reordered_blob),
+            ("dup_wrapper", dup_wrapper_blob),
+            ("dup_first_wins", dup_fields_blob),
+            ("fixture_decode1", fixture("graph-28-decode1.bin")),
+            ("fixture_vision", fixture("graph-0-vision16384.bin")),
+        ] {
+            let parsed = Graph::parse(&blob).expect(label);
+            let compact = CompactGraph::parse(&blob).expect(label);
+            assert_eq!(
+                compact.counts(),
+                parsed.counts(),
+                "counts mismatch: {label}"
+            );
+            let expected_edges: Vec<Edge> = parsed
+                .records
+                .iter()
+                .filter_map(|r| match r {
+                    Record::Edge(e) => Some(e.clone()),
+                    _ => None,
+                })
+                .collect();
+            let expected_waits: Vec<EventWait> = parsed.event_waits().cloned().collect();
+            assert_eq!(compact.edges(), expected_edges.as_slice(), "edges: {label}");
+            assert_eq!(
+                compact.event_waits(),
+                expected_waits.as_slice(),
+                "event_waits: {label}"
+            );
+            assert_eq!(
+                compact.to_graph().records,
+                parsed.records,
+                "to_graph mismatch: {label}"
+            );
+            assert_eq!(
+                compact.into_graph().records,
+                parsed.records,
+                "into_graph mismatch: {label}"
+            );
+        }
+
+        // Verify `reclassify_meta_as_edge` + `rebuild_edge_order` keeps stream order.
+        let mut meta_before_edge = CompactGraph::parse(
+            &Graph {
+                records: vec![
+                    Record::Meta(vec![0x10, 0x01]),
+                    Record::Edge(Edge {
+                        from: 1,
+                        to: 2,
+                        tag: [9; 8],
+                    }),
+                ],
+            }
+            .encode(),
+        )
+        .expect("parse meta_before_edge");
+        assert_eq!(meta_before_edge.counts(), (0, 1, 0, 1));
+        assert_eq!(meta_before_edge.live_meta_count(), 1);
+        meta_before_edge.reclassify_meta_as_edge(
+            0,
+            Edge {
+                from: 0,
+                to: 1,
+                tag: [0; 8],
+            },
+        );
+        meta_before_edge.rebuild_edge_order();
+        assert_eq!(meta_before_edge.counts(), (0, 2, 0, 0));
+        assert_eq!(meta_before_edge.live_meta_count(), 0);
+        assert_eq!(
+            meta_before_edge.edges(),
+            &[
+                Edge {
+                    from: 0,
+                    to: 1,
+                    tag: [0; 8],
+                },
+                Edge {
+                    from: 1,
+                    to: 2,
+                    tag: [9; 8],
+                },
+            ]
+        );
+        assert_eq!(
+            meta_before_edge.into_graph().records,
+            vec![
+                Record::Edge(Edge {
+                    from: 0,
+                    to: 1,
+                    tag: [0; 8],
+                }),
+                Record::Edge(Edge {
+                    from: 1,
+                    to: 2,
+                    tag: [9; 8],
+                }),
+            ]
+        );
+
+        // Corrupt blobs must fail identically to `Graph::parse`.
+        let mut bad_arg_node = Vec::new();
+        pb::put_u64(&mut bad_arg_node, 1, 5);
+        pb::put_bytes(&mut bad_arg_node, 5, &[0x08, 0x80]);
+        let mut bad_arg_rec = Vec::new();
+        pb::put_bytes(&mut bad_arg_rec, 1, &bad_arg_node);
+        let bad_arg_blob = frame_rec(&bad_arg_rec);
+
+        let mut bad_slot_node = Vec::new();
+        pb::put_u64(&mut bad_slot_node, 1, 5);
+        pb::put_bytes(&mut bad_slot_node, 6, &[0x08, 0x80]);
+        let mut bad_slot_rec = Vec::new();
+        pb::put_bytes(&mut bad_slot_rec, 1, &bad_slot_node);
+        let bad_slot_blob = frame_rec(&bad_slot_rec);
+
+        let mut bad_grid_node = Vec::new();
+        pb::put_u64(&mut bad_grid_node, 1, 5);
+        pb::put_bytes(&mut bad_grid_node, 2, &[0x80]);
+        let mut bad_grid_rec = Vec::new();
+        pb::put_bytes(&mut bad_grid_rec, 1, &bad_grid_node);
+        let bad_grid_blob = frame_rec(&bad_grid_rec);
+
+        let mut bad_memset_inner = Vec::new();
+        pb::put_u64(&mut bad_memset_inner, 4, 3);
+        pb::put_u64(&mut bad_memset_inner, 5, 4);
+        pb::put_u64(&mut bad_memset_inner, 6, 1);
+        let mut bad_memset_rec = Vec::new();
+        pb::put_bytes(&mut bad_memset_rec, 2, &bad_memset_inner);
+        let bad_memset_blob = frame_rec(&bad_memset_rec);
+
+        let mut trailing = mixed;
+        trailing.push(0x42);
+
+        for (label, blob) in [
+            ("zero_len", vec![0u8, 0, 0, 0]),
+            ("short_len", vec![10, 0, 0, 0, 1, 2]),
+            ("trailing", trailing),
+            ("bad_arg", bad_arg_blob.clone()),
+            ("bad_slot", bad_slot_blob),
+            ("bad_grid", bad_grid_blob),
+            ("bad_memset", bad_memset_blob),
+        ] {
+            let ref_err = Graph::parse(&blob).expect_err(label).to_string();
+            let compact_err = CompactGraph::parse(&blob).expect_err(label).to_string();
+            assert_eq!(compact_err, ref_err, "error mismatch for {label}");
+        }
+
+        // Dual-corrupt error-precedence parity (`#2470` rev 9750 NOTE 2):
+        // - Small (< 256 KiB) blobs decode inline so an early bad record body
+        //   wins over a later framing/trailing-byte error.
+        // - Large (>= 256 KiB) blobs pre-scan framing first so a later bad
+        //   record length or trailing byte wins over an early bad record body.
+        let mut small_dual_len = bad_arg_blob.clone();
+        small_dual_len.extend_from_slice(&[0u8, 0, 0, 0]);
+        assert_eq!(
+            CompactGraph::parse(&small_dual_len)
+                .expect_err("small_dual_len")
+                .to_string(),
+            Graph::parse(&small_dual_len)
+                .expect_err("small_dual_len ref")
+                .to_string(),
+            "small dual-corrupt blob must preserve inline body-first precedence"
+        );
+
+        let pad_body = vec![0x22, 0x04, b'm', b'e', b't', b'a'];
+        let pad_rec = frame_rec(&pad_body);
+        let mut large_base = bad_arg_blob;
+        while large_base.len() < PARALLEL_PARSE_MIN_BYTES + 1024 {
+            large_base.extend_from_slice(&pad_rec);
+        }
+
+        let mut large_dual_len = large_base.clone();
+        large_dual_len.extend_from_slice(&[0u8, 0, 0, 0]);
+        let ref_large_len = Graph::parse(&large_dual_len)
+            .expect_err("large_dual_len ref")
+            .to_string();
+        let cmp_large_len = CompactGraph::parse(&large_dual_len)
+            .expect_err("large_dual_len compact")
+            .to_string();
+        assert_eq!(cmp_large_len, ref_large_len);
+        assert!(
+            cmp_large_len.contains("bad record length 0"),
+            "expected framing error to take precedence on >=256 KiB blob, got: {cmp_large_len}"
+        );
+
+        let mut large_dual_trailing = large_base;
+        large_dual_trailing.push(0x99);
+        let ref_large_tr = Graph::parse(&large_dual_trailing)
+            .expect_err("large_dual_trailing ref")
+            .to_string();
+        let cmp_large_tr = CompactGraph::parse(&large_dual_trailing)
+            .expect_err("large_dual_trailing compact")
+            .to_string();
+        assert_eq!(cmp_large_tr, ref_large_tr);
+        assert!(
+            cmp_large_tr.contains("trailing bytes"),
+            "expected trailing-byte error to take precedence on >=256 KiB blob, got: {cmp_large_tr}"
+        );
     }
 }

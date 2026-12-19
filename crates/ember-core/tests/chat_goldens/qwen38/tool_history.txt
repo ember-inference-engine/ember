@@ -1,0 +1,28 @@
+<|im_start|>system
+Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>
+<|im_start|>user
+What's the weather in Zürich?<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+<tool_call>
+<function=get_weather>
+<parameter=location>
+Zürich
+</parameter>
+<parameter=unit>
+celsius
+</parameter>
+<parameter=note>
+emoji 😀 <tag> & 'quote'
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+<tool_response>
+{"temp": 21, "sky": "晴れ"}
+</tool_response><|im_end|>
+<|im_start|>assistant
+<think>

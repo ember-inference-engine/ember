@@ -21,6 +21,9 @@
 //! returns it, `main` maps the marker to exit 2, and a supervisor does not
 //! restart into the same deterministic failure. The one `[  FAIL  ] Self test.`
 //! line is printed by the driver.
+//!
+//! See `docs/1119-boot-self-test.md` for the step table, the first-use rows it
+//! reaches, and what is deliberately left advancing.
 
 use crate::protocols::WireProtocol;
 use crate::serve::drain::HealthAnswer;
@@ -191,6 +194,7 @@ pub(crate) struct SelfTest {
     nonce: String,
     phase: AtomicU8,
     detail: Mutex<Detail>,
+    settled: std::sync::Condvar,
     done_acks: AtomicUsize,
     capabilities: AtomicU8,
     /// The address the driver dials, set when it starts; the failure path
@@ -221,6 +225,7 @@ impl SelfTest {
             },
             phase: AtomicU8::new(phase as u8),
             detail: Mutex::new(Detail::default()),
+            settled: std::sync::Condvar::new(),
             done_acks: AtomicUsize::new(0),
             capabilities: AtomicU8::new(0),
             address: OnceLock::new(),
@@ -235,6 +240,51 @@ impl SelfTest {
         self.detail
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Block until this boot's self-test leaves its active states (`Pending`,
+    /// `Running`, `Finished`), `cancel()` becomes true, or `timeout` expires.
+    ///
+    /// Used by deferred overflow host-row pinning so gigabytes of THP
+    /// `MADV_COLLAPSE` and `cuMemHostRegister_v2` do not contend with the
+    /// 10-second boot self-test when the Engram warm finishes quickly from
+    /// host page cache.
+    pub(crate) fn wait_until_settled(
+        &self,
+        timeout: Duration,
+        cancel: impl Fn() -> bool,
+    ) -> WaitOutcome {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.detail();
+        loop {
+            match self.phase() {
+                Phase::Off | Phase::Skipped | Phase::Ok => return WaitOutcome::Proceed,
+                Phase::Failed => return WaitOutcome::Abort,
+                Phase::Pending | Phase::Running | Phase::Finished => {}
+            }
+            if cancel() {
+                return WaitOutcome::Abort;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return WaitOutcome::TimedOut;
+            }
+            let slice = left.min(Duration::from_millis(50));
+            guard = self
+                .settled
+                .wait_timeout(guard, slice)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_settle(&self, passed: bool) {
+        if passed {
+            finish_ok(self, Vec::new());
+        } else {
+            fail(self, "test", "injected failure");
+        }
     }
 
     fn provoked(&self) -> Option<&'static str> {
@@ -424,6 +474,17 @@ impl SelfTest {
 
 /// One policy for the whole boot: an explicit `off` has no state; a skipped
 /// boot shares its terminal status with each health front but starts no driver.
+/// Outcome of waiting for the boot self-test to reach a terminal state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitOutcome {
+    /// Self-test is off, skipped, or passed; deferred boot work may start.
+    Proceed,
+    /// Self-test failed or the caller cancelled; skip deferred boot work.
+    Abort,
+    /// Wait budget expired before self-test reached a terminal state.
+    TimedOut,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Handle(Option<std::sync::Arc<SelfTest>>);
 
@@ -439,7 +500,7 @@ impl Handle {
             BootMode::SkippedTokens => {
                 serve_out!(
                     "[  skip  ] Self test.  token authentication is on; \
-                     the self-test cannot authenticate yet"
+                     the self-test cannot authenticate yet (david/ember#1194)"
                 );
                 Some(SelfTest::with_phase(Phase::Skipped))
             }
@@ -776,15 +837,18 @@ pub(crate) fn dispatch_step(serving: &mut crate::serve::Serving) -> anyhow::Resu
                 serving.request_ready = false;
                 serving.metrics.request_log = None;
                 serving.metrics.journal = None;
+                serving.enter_shadow_self_test_window();
                 state.snapshot_admission_gauges();
             }
         }
         Phase::Finished => {
             if serving.self_test_window.phase == WindowPhase::Active {
+                serving.exit_shadow_self_test_window();
                 if let Some(snapshot) = serving.self_test_window.snapshot.take() {
                     snapshot.restore(serving);
                 }
                 serving.self_test_window.phase = WindowPhase::Restored;
+                serving.sync_shadow_metrics_from_state();
                 serving.publish_metrics_snapshot();
                 state.done_acks.fetch_add(1, Ordering::SeqCst);
             }
@@ -857,6 +921,10 @@ fn fail(state: &SelfTest, step: &'static str, reason: &str) {
         }
     }
     state.phase.store(Phase::Failed as u8, Ordering::Release);
+    {
+        let _guard = state.detail();
+        state.settled.notify_all();
+    }
     serve_err!("[  FAIL  ] Self test.  step={step} reason={reason}");
     // Wake every idle dispatch loop so it can return the typed refusal. The
     // ranks answer this request only if they have not seen the failure yet;
@@ -886,6 +954,8 @@ fn finish_ok(state: &SelfTest, reports: Vec<StepReport>) {
     let line = success_line(ms, &steps);
     serve_out!("{line}");
     state.phase.store(Phase::Ok as u8, Ordering::Release);
+    let _guard = state.detail();
+    state.settled.notify_all();
 }
 
 fn success_line(ms: u64, steps: &[StepReport]) -> String {
@@ -1473,6 +1543,11 @@ fn boot_nonce() -> String {
 #[cfg(test)]
 #[allow(dead_code)] // armed by the sim4 boot-self-test cells
 impl SelfTest {
+    /// Open the measured window without starting a network driver.
+    pub(crate) fn test_running() -> std::sync::Arc<Self> {
+        Self::with_phase(Phase::Running)
+    }
+
     pub(crate) fn test_reset(&self) {
         self.controls.hold_running.store(false, Ordering::SeqCst);
         *self

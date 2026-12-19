@@ -3,7 +3,7 @@
 //! hands a completed request to the admission channel at the exact instant the
 //! last body byte is parsed.
 //!
-//! Why this exists: the server used to spawn one
+//! Why this exists (`docs/132`, M3R reader-wakeup): the server used to spawn one
 //! reader thread per connection. Eight barrier-released clients produced eight
 //! independent socket wakeups and eight CFS runqueue waits between "final byte
 //! readable" and `enqueued_at`, and the M3R server arm measured that schedule,
@@ -36,6 +36,8 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
+#[cfg(target_os = "linux")]
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -59,9 +61,9 @@ const MAX_TRAILER_BYTES: usize = 64 * 1024;
 /// `poll(2)`/`read(2)` syscalls 4x on 128k–340k prompts.
 const READ_CHUNK: usize = 64 * 1024;
 
-/// Accept at most this many sockets per poll turn; a SYN burst must not starve
-/// readers that are already in the set.
-const ACCEPT_BATCH: usize = 8;
+/// Accept at most this many sockets per poll turn; 256 drains a C1024/C2048
+/// rank connect burst in 1–2 turns without starving active body readers.
+const ACCEPT_BATCH: usize = 256;
 
 /// A rejected connection's error frame is written by a small fixed pool, never
 /// on the poll front. The pool is bounded; a double saturation drops the frame
@@ -77,9 +79,11 @@ const REJECT_TAG_TIMEOUT: Duration = Duration::from_millis(200);
 /// wave lane the rank can attribute from the bytes it has.
 const REJECT_TAG_LIMIT: usize = 16 * 1024;
 const REJECT_WORKERS: usize = 2;
-const REJECT_QUEUE: usize = 64;
+const REJECT_QUEUE: usize = 256;
+const TOKENIZE_WORKERS: usize = 4;
+const TOKENIZE_QUEUE: usize = 128;
 
-/// Sockets currently holding an accept permit.
+/// Sockets currently holding an accept permit (docs/57 A0 `connections_active`).
 static CONNECTIONS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// Connections refused at accept with a 429 (`connection_rejections_total`).
 static CONNECTION_REJECTIONS: AtomicU64 = AtomicU64::new(0);
@@ -87,7 +91,7 @@ static CONNECTION_REJECTIONS: AtomicU64 = AtomicU64::new(0);
 static CONNECTION_REJECTIONS_DROPPED: AtomicU64 = AtomicU64::new(0);
 /// Incomplete requests closed at the read deadline (`http_timeouts_total`).
 static HTTP_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
-/// True for the `--max-connections 0` diagnostics escape.
+/// True for the `--max-connections 0` diagnostics escape (`docs/65` §1.2).
 static FRONT_UNBOUNDED: AtomicBool = AtomicBool::new(false);
 
 /// The `/metrics` view of the front's additive A0 counters.
@@ -126,7 +130,15 @@ pub(super) struct RenderedMetrics {
 }
 
 /// The last rank-0 `/metrics` documents, shared between the dispatch thread and
-/// the poll front.
+/// the poll front (`docs/520`).
+///
+/// `/metrics` used to be handed to the dispatch loop like a lane, so a scrape
+/// queued behind the wave: under a steady join stream a normal 10 s scrape
+/// timed out. The front answers it on its own thread from this snapshot
+/// instead, exactly as it already answers `/health`. The dispatch thread
+/// publishes a fresh pair before the front starts and after every wave, so a
+/// scrape costs no admission slot and never waits for a cohort; the cost is
+/// staleness bounded by one wave, which `docs/520` states.
 #[derive(Debug)]
 enum SnapshotEntry {
     #[allow(dead_code)]
@@ -136,8 +148,8 @@ enum SnapshotEntry {
         input: Arc<super::MetricsSnapshotInput>,
         #[allow(dead_code)]
         rendered_at: std::time::Instant,
-        text: Option<String>,
-        json: Option<String>,
+        text: Option<(usize, u64, String)>,
+        json: Option<(usize, u64, String)>,
     },
 }
 
@@ -145,9 +157,18 @@ enum SnapshotEntry {
 pub(super) struct MetricsSnapshot {
     rendered: std::sync::RwLock<Option<SnapshotEntry>>,
     next_generation: AtomicU64,
+    vmm_tier: std::sync::OnceLock<Arc<crate::session::vmm_controller::VmmTierMetrics>>,
 }
 
 impl MetricsSnapshot {
+    /// Attach the live Two-Tier VMM telemetry handle once at boot so `/metrics`
+    /// scrapes include `ember_vmm_tier_*` counters with zero per-wave cost.
+    pub(super) fn attach_vmm_tier_metrics(
+        &self,
+        metrics: Arc<crate::session::vmm_controller::VmmTierMetrics>,
+    ) {
+        let _ = self.vmm_tier.set(metrics);
+    }
     /// Replace the snapshot with pre-rendered documents (used by tests and
     /// fault-injection probes).
     #[allow(dead_code)]
@@ -199,7 +220,17 @@ impl MetricsSnapshot {
                     text,
                     json,
                 } => {
-                    if let (Some(text), Some(json)) = (text.as_ref(), json.as_ref()) {
+                    let pending = input.pending_jobs();
+                    let live_sig = input.live_phase_sig();
+                    let cached_text = text
+                        .as_ref()
+                        .filter(|(p, sig, _)| *p == pending && *sig == live_sig)
+                        .map(|(_, _, s)| s.clone());
+                    let cached_json = json
+                        .as_ref()
+                        .filter(|(p, sig, _)| *p == pending && *sig == live_sig)
+                        .map(|(_, _, s)| s.clone());
+                    if let (Some(text), Some(json)) = (cached_text.as_ref(), cached_json.as_ref()) {
                         return Some(RenderedMetrics {
                             text: text.clone(),
                             json: json.clone(),
@@ -210,15 +241,17 @@ impl MetricsSnapshot {
                         *generation,
                         Arc::clone(input),
                         *rendered_at,
-                        text.clone(),
-                        json.clone(),
+                        pending,
+                        live_sig,
+                        cached_text,
+                        cached_json,
                     )
                 }
             }
         };
-        let (generation, input, rendered_at, cached_text, cached_json) = missing;
-        let text = cached_text.unwrap_or_else(|| input.render_prometheus());
-        let json = cached_json.unwrap_or_else(|| input.render_json_string());
+        let (generation, input, rendered_at, pending, live_sig, cached_text, cached_json) = missing;
+        let text = cached_text.unwrap_or_else(|| input.render_prometheus_with_pending(pending));
+        let json = cached_json.unwrap_or_else(|| input.render_json_string_with_pending(pending));
         let mut guard = match self.rendered.write() {
             Ok(slot) => slot,
             Err(poisoned) => poisoned.into_inner(),
@@ -231,11 +264,17 @@ impl MetricsSnapshot {
         }) = guard.as_mut()
         {
             if *current == generation {
-                if slot_text.is_none() {
-                    *slot_text = Some(text.clone());
+                if slot_text
+                    .as_ref()
+                    .is_none_or(|(p, sig, _)| *p != pending || *sig != live_sig)
+                {
+                    *slot_text = Some((pending, live_sig, text.clone()));
                 }
-                if slot_json.is_none() {
-                    *slot_json = Some(json.clone());
+                if slot_json
+                    .as_ref()
+                    .is_none_or(|(p, sig, _)| *p != pending || *sig != live_sig)
+                {
+                    *slot_json = Some((pending, live_sig, json.clone()));
                 }
             }
         }
@@ -247,13 +286,16 @@ impl MetricsSnapshot {
     }
 
     /// Render the single format a `/metrics` scrape asked for, splicing active
-    /// Engram residency counters onto cached deferred JSON without DOM
-    /// re-parsing while preserving pre-rendered JSON validation for fault tests.
-    fn render_for_scrape(
+    /// Engram residency counters and the live `ember_admission_queue_depth`
+    /// (`config.pending`) onto cached deferred output without DOM re-parsing
+    /// while preserving pre-rendered JSON validation for fault tests.
+    pub(super) fn render_for_scrape(
         &self,
         json: bool,
         resident: crate::engram_resident::EngramResidentCounters,
+        live_pending: usize,
     ) -> Option<std::result::Result<String, String>> {
+        let vmm_snap = self.vmm_tier.get().map(|m| m.snapshot());
         let miss = {
             let guard = match self.rendered.read() {
                 Ok(slot) => slot,
@@ -261,7 +303,9 @@ impl MetricsSnapshot {
             };
             match guard.as_ref()? {
                 SnapshotEntry::PreRendered(rendered) => {
-                    return Some(render_prerendered_scrape(rendered, json, resident));
+                    return Some(render_prerendered_scrape(
+                        rendered, json, resident, vmm_snap,
+                    ));
                 }
                 SnapshotEntry::Deferred {
                     generation,
@@ -270,22 +314,29 @@ impl MetricsSnapshot {
                     json: cached_json,
                     ..
                 } => {
+                    let live_sig = input.live_phase_sig();
                     if json {
-                        if let Some(base) = cached_json.as_ref() {
-                            return Some(Ok(append_resident_json_str(base, resident)));
+                        if let Some((_, _, base)) = cached_json
+                            .as_ref()
+                            .filter(|(p, sig, _)| *p == live_pending && *sig == live_sig)
+                        {
+                            return Some(Ok(append_live_json_str(base, resident, vmm_snap)));
                         }
-                    } else if let Some(base) = text.as_ref() {
-                        return Some(Ok(append_resident_text_str(base, resident)));
+                    } else if let Some((_, _, base)) = text
+                        .as_ref()
+                        .filter(|(p, sig, _)| *p == live_pending && *sig == live_sig)
+                    {
+                        return Some(Ok(append_live_text_str(base, resident, vmm_snap)));
                     }
-                    (*generation, Arc::clone(input))
+                    (*generation, live_sig, Arc::clone(input))
                 }
             }
         };
-        let (generation, input) = miss;
+        let (generation, live_sig, input) = miss;
         let base = if json {
-            input.render_json_string()
+            input.render_json_string_with_pending(live_pending)
         } else {
-            input.render_prometheus()
+            input.render_prometheus_with_pending(live_pending)
         };
         {
             let mut guard = match self.rendered.write() {
@@ -301,19 +352,17 @@ impl MetricsSnapshot {
             {
                 if *current == generation {
                     if json {
-                        if cached_json.is_none() {
-                            *cached_json = Some(base.clone());
-                        }
-                    } else if text.is_none() {
-                        *text = Some(base.clone());
+                        *cached_json = Some((live_pending, live_sig, base.clone()));
+                    } else {
+                        *text = Some((live_pending, live_sig, base.clone()));
                     }
                 }
             }
         }
         if json {
-            Some(Ok(append_resident_json_owned(base, resident)))
+            Some(Ok(append_live_json_owned(base, resident, vmm_snap)))
         } else {
-            Some(Ok(append_resident_text_owned(base, resident)))
+            Some(Ok(append_live_text_owned(base, resident, vmm_snap)))
         }
     }
 }
@@ -322,8 +371,9 @@ fn render_prerendered_scrape(
     rendered: &RenderedMetrics,
     json: bool,
     resident: crate::engram_resident::EngramResidentCounters,
+    vmm_snap: Option<crate::session::vmm_controller::VmmTierMetricsSnapshot>,
 ) -> std::result::Result<String, String> {
-    if !resident.active {
+    if !resident.active && vmm_snap.is_none() {
         Ok(if json {
             rendered.json.clone()
         } else {
@@ -332,74 +382,115 @@ fn render_prerendered_scrape(
     } else if json {
         let mut value: serde_json::Value =
             serde_json::from_str(&rendered.json).map_err(|error| error.to_string())?;
-        crate::engram_resident::insert_json(&mut value, resident);
+        if resident.active {
+            crate::engram_resident::insert_json(&mut value, resident);
+        }
+        if let Some(vmm) = vmm_snap {
+            super::cache_boot::vmm_tier_live::insert_vmm_metrics_json(&mut value, vmm);
+        }
         Ok(value.to_string())
     } else {
-        Ok(append_resident_text_str(&rendered.text, resident))
+        Ok(append_live_text_str(&rendered.text, resident, vmm_snap))
     }
 }
 
-fn append_resident_text_str(
+fn append_live_text_str(
     base: &str,
     resident: crate::engram_resident::EngramResidentCounters,
+    vmm_snap: Option<crate::session::vmm_controller::VmmTierMetricsSnapshot>,
 ) -> String {
-    if !resident.active {
+    if !resident.active && vmm_snap.is_none() {
         return base.to_owned();
     }
-    let mut text = String::with_capacity(base.len() + 1024);
+    let mut text = String::with_capacity(base.len() + 1536);
     text.push_str(base);
-    crate::engram_resident::append_text(&mut text, resident);
+    if resident.active {
+        crate::engram_resident::append_text(&mut text, resident);
+    }
+    if let Some(vmm) = vmm_snap {
+        super::cache_boot::vmm_tier_live::append_vmm_metrics_text(&mut text, vmm);
+    }
     text
 }
 
-fn append_resident_text_owned(
+fn append_live_text_owned(
     mut base: String,
     resident: crate::engram_resident::EngramResidentCounters,
+    vmm_snap: Option<crate::session::vmm_controller::VmmTierMetricsSnapshot>,
 ) -> String {
     if resident.active {
         crate::engram_resident::append_text(&mut base, resident);
     }
+    if let Some(vmm) = vmm_snap {
+        super::cache_boot::vmm_tier_live::append_vmm_metrics_text(&mut base, vmm);
+    }
     base
 }
 
-fn append_resident_json_str(
+fn append_live_json_str(
     base: &str,
     resident: crate::engram_resident::EngramResidentCounters,
+    vmm_snap: Option<crate::session::vmm_controller::VmmTierMetricsSnapshot>,
 ) -> String {
-    if !resident.active {
+    if !resident.active && vmm_snap.is_none() {
         return base.to_owned();
     }
     if let Some(prefix) = base.strip_suffix('}') {
-        let mut out = String::with_capacity(base.len() + 512);
+        let mut out = String::with_capacity(base.len() + 768);
         out.push_str(prefix);
-        crate::engram_resident::append_json_fields(&mut out, prefix.len() > 1, resident);
+        let mut has_existing = prefix.len() > 1;
+        if resident.active {
+            crate::engram_resident::append_json_fields(&mut out, has_existing, resident);
+            has_existing = true;
+        }
+        if let Some(vmm) = vmm_snap {
+            super::cache_boot::vmm_tier_live::append_vmm_metrics_json_fields(
+                &mut out,
+                has_existing,
+                vmm,
+            );
+        }
         out.push('}');
         return out;
     }
     base.to_owned()
 }
 
-fn append_resident_json_owned(
+fn append_live_json_owned(
     mut base: String,
     resident: crate::engram_resident::EngramResidentCounters,
+    vmm_snap: Option<crate::session::vmm_controller::VmmTierMetricsSnapshot>,
 ) -> String {
-    if !resident.active {
+    if !resident.active && vmm_snap.is_none() {
         return base;
     }
     if base.ends_with('}') {
         base.pop();
-        let has_existing = base.len() > 1;
-        crate::engram_resident::append_json_fields(&mut base, has_existing, resident);
+        let mut has_existing = base.len() > 1;
+        if resident.active {
+            crate::engram_resident::append_json_fields(&mut base, has_existing, resident);
+            has_existing = true;
+        }
+        if let Some(vmm) = vmm_snap {
+            super::cache_boot::vmm_tier_live::append_vmm_metrics_json_fields(
+                &mut base,
+                has_existing,
+                vmm,
+            );
+        }
         base.push('}');
     }
     base
 }
 
-pub(super) fn connections_active_metric(front: FrontMetrics) -> String {
+/// The metric name for `ember_connections_active`. The diagnostics-only
+/// `--max-connections 0` mode is labelled `unbounded` as `docs/65` §1.2
+/// requires; the default bounded mode keeps the unlabelled series.
+pub(super) fn connections_active_metric(front: FrontMetrics) -> &'static str {
     if front.unbounded {
-        "ember_connections_active{limit=\"unbounded\"}".into()
+        "ember_connections_active{limit=\"unbounded\"}"
     } else {
-        "ember_connections_active".into()
+        "ember_connections_active"
     }
 }
 
@@ -413,7 +504,7 @@ enum BodyFraming {
     /// frozen reader's rule.
     Length(usize),
     /// `Transfer-Encoding: chunked`. Hyper and the official axum router decode
-    /// this transparently; the front must
+    /// this transparently (`helios/src/server/http.rs:155-163`); the front must
     /// hand dispatch the decoded bytes and keep the next pipelined request.
     Chunked,
 }
@@ -454,7 +545,7 @@ struct ChunkedBody {
 /// oversized declared body is a typed 413, and EOF before `want` bytes keeps the
 /// short body (the pre-existing behaviour, pinned by tests). `Transfer-Encoding:
 /// chunked` is decoded incrementally, with the same 32 MiB raw-body bound the
-/// official `DefaultBodyLimit` applies.
+/// official `DefaultBodyLimit` applies (`helios/src/server.rs:427`).
 #[derive(Debug)]
 pub(super) struct RequestReader {
     buf: Vec<u8>,
@@ -498,42 +589,50 @@ impl RequestReader {
 
     /// Feed bytes that arrived from the socket.
     pub(super) fn feed(&mut self, bytes: &[u8]) -> anyhow::Result<Progress> {
-        if !bytes.is_empty() {
-            if let Some(BodyFraming::Length(want)) = self.framing {
-                let need = want.saturating_sub(self.body.len());
-                let take = need.min(bytes.len());
-                if take > 0 {
-                    self.body.extend_from_slice(&bytes[..take]);
-                }
-                if take < bytes.len() {
-                    self.buf.extend_from_slice(&bytes[take..]);
-                }
-            } else {
-                self.buf.extend_from_slice(bytes);
-            }
-        }
-        self.advance(false)
+        self.advance(bytes, false)
     }
 
     /// The peer closed. A clean close before any bytes is not a request; a close
     /// mid-header is malformed; a close mid-body keeps the short body, matching
     /// the old blocking reader exactly.
     pub(super) fn finish(&mut self) -> anyhow::Result<Progress> {
-        self.advance(true)
+        self.advance(&[], true)
     }
 
-    fn advance(&mut self, eof: bool) -> anyhow::Result<Progress> {
-        if self.request.is_some() && self.body_complete() {
-            return Ok(Progress::Complete(self.complete_request()));
-        }
-
+    fn advance(&mut self, mut bytes: &[u8], eof: bool) -> anyhow::Result<Progress> {
         if self.header_end.is_none() {
-            let start = self.scanned.saturating_sub(3);
-            if let Some(offset) = find_header_end(&self.buf[start..]) {
-                let header_end = start + offset;
-                self.header_end = Some(header_end);
-                self.parse_header(header_end)?;
+            // The world front writes the header and body together. Borrow the
+            // first socket read; stage bytes only for a fragmented/pipelined
+            // header, or when an error needs its original wave tag.
+            let buffered = !self.buf.is_empty();
+            let packet = if buffered {
+                self.buf.extend_from_slice(bytes);
+                self.buf.as_slice()
             } else {
+                bytes
+            };
+            let start = self.scanned.saturating_sub(3);
+            if let Some(offset) = find_header_end(&packet[start..]) {
+                let end = start + offset;
+                self.header_end = Some(end);
+                let (request, framing) = Self::parse_header(&packet[..end]).inspect_err(|_| {
+                    if !buffered {
+                        self.buf.extend_from_slice(&bytes[..end + 4]);
+                    }
+                })?;
+                self.request = Some(request);
+                let body_start = if buffered {
+                    bytes = &[];
+                    end + 4
+                } else {
+                    bytes = &bytes[end + 4..];
+                    0
+                };
+                self.start_body(framing, body_start);
+            } else {
+                if !buffered {
+                    self.buf.extend_from_slice(bytes);
+                }
                 self.scanned = self.buf.len();
                 if eof {
                     if self.buf.is_empty() {
@@ -545,6 +644,16 @@ impl RequestReader {
                     anyhow::bail!("headers too large");
                 }
                 return Ok(Progress::NeedMore);
+            }
+        }
+
+        if !bytes.is_empty() {
+            if let Some(BodyFraming::Length(want)) = self.framing {
+                let take = (want - self.body.len()).min(bytes.len());
+                self.body.extend_from_slice(&bytes[..take]);
+                self.buf.extend_from_slice(&bytes[take..]);
+            } else {
+                self.buf.extend_from_slice(bytes);
             }
         }
 
@@ -812,11 +921,10 @@ impl RequestReader {
         }
     }
 
-    fn parse_header(&mut self, header_end: usize) -> anyhow::Result<()> {
-        let head = String::from_utf8_lossy(&self.buf[..header_end]).to_string();
+    fn parse_header(bytes: &[u8]) -> anyhow::Result<(HttpRequest, BodyFraming)> {
+        let head = String::from_utf8_lossy(bytes).into_owned();
         let mut lines = head.lines();
-        let request_line = lines.next().unwrap_or_default().to_string();
-        let mut parts = request_line.split_whitespace();
+        let mut parts = lines.next().unwrap_or_default().split_whitespace();
         let method = parts.next().unwrap_or("GET").to_string();
         let path = parts.next().unwrap_or("/").to_string();
         let version = parts.next().unwrap_or_default();
@@ -866,15 +974,21 @@ impl RequestReader {
                 too_many_headers: false,
             }));
         }
-        let body_start = header_end.saturating_add(4);
-        self.framing = Some(if chunked {
+        let framing = if chunked {
             BodyFraming::Chunked
         } else {
-            let avail = self.buf.len().saturating_sub(body_start);
+            BodyFraming::Length(want)
+        };
+        Ok(((method, path, Vec::new(), head), framing))
+    }
+
+    fn start_body(&mut self, framing: BodyFraming, body_start: usize) {
+        self.framing = Some(framing);
+        if let BodyFraming::Length(want) = framing {
+            let avail = self.buf.len() - body_start;
             let take = avail.min(want);
             if avail == want {
-                // Single-read complete request with no pipelined bytes: reuse
-                // `self.buf` directly without an extra body allocation.
+                // A staged head already holds the exact body: reuse its buffer.
                 if want > 0 {
                     self.buf.copy_within(body_start..body_start + want, 0);
                     self.buf.truncate(want);
@@ -898,9 +1012,7 @@ impl RequestReader {
                     self.buf.drain(..body_start + take);
                 }
             }
-            BodyFraming::Length(want)
-        });
-        if chunked {
+        } else {
             self.chunked = Some(ChunkedBody {
                 pos: body_start,
                 body_start,
@@ -915,8 +1027,6 @@ impl RequestReader {
                 scanned_bytes: 0,
             });
         }
-        self.request = Some((method, path, Vec::new(), head));
-        Ok(())
     }
 
     fn body_complete(&self) -> bool {
@@ -963,7 +1073,7 @@ impl RequestReader {
     /// Parse the next complete request already buffered, without touching the
     /// socket. `None` means more bytes are needed.
     pub(super) fn next_buffered(&mut self) -> anyhow::Result<Option<HttpRequest>> {
-        match self.advance(false)? {
+        match self.advance(&[], false)? {
             Progress::Complete(request) => Ok(request),
             Progress::NeedMore => Ok(None),
         }
@@ -986,9 +1096,10 @@ fn find_header_end(bytes: &[u8]) -> Option<usize> {
     if bytes.len() < 4 {
         return None;
     }
+    let limit = bytes.len() - 3;
     let mut i = 0;
-    while i + 4 <= bytes.len() {
-        let rel = bytes[i..bytes.len() - 3].iter().position(|&b| b == b'\r')?;
+    while i < limit {
+        let rel = memchr::memchr(b'\r', &bytes[i..limit])?;
         let pos = i + rel;
         if &bytes[pos..pos + 4] == b"\r\n\r\n" {
             return Some(pos);
@@ -1004,9 +1115,10 @@ fn find_crlf(bytes: &[u8]) -> Option<usize> {
     if bytes.len() < 2 {
         return None;
     }
+    let limit = bytes.len() - 1;
     let mut i = 0;
-    while i + 2 <= bytes.len() {
-        let rel = bytes[i..bytes.len() - 1].iter().position(|&b| b == b'\r')?;
+    while i < limit {
+        let rel = memchr::memchr(b'\r', &bytes[i..limit])?;
         let pos = i + rel;
         if bytes[pos + 1] == b'\n' {
             return Some(pos);
@@ -1160,6 +1272,90 @@ fn reject_worker(rx: std::sync::mpsc::Receiver<Reject>, delivery: Arc<super::Wav
     }
 }
 
+/// One offloaded `POST /tokenize` or `POST /detokenize` request executed off
+/// the poll front so large prompts never stall socket reads or block behind a
+/// GPU generation epoch (`Refs #2334`).
+struct TokenizeTask {
+    stream: TcpStream,
+    detokenize: bool,
+    body: Vec<u8>,
+    headers: String,
+    cors: String,
+    ctx: Arc<super::tokenize::TokenizeContext>,
+}
+
+/// Bounded worker pool dedicated to poll-front `/tokenize` and `/detokenize`.
+/// Isolated from [`RejectPool`] so heavy tokenization bursts cannot starve
+/// health/metrics/429 responses.
+struct TokenizePool {
+    workers: Vec<std::sync::mpsc::SyncSender<TokenizeTask>>,
+    next: std::cell::Cell<usize>,
+}
+
+impl TokenizePool {
+    fn start() -> Self {
+        let per_worker = (TOKENIZE_QUEUE / TOKENIZE_WORKERS).max(1);
+        let mut workers = Vec::with_capacity(TOKENIZE_WORKERS);
+        for _ in 0..TOKENIZE_WORKERS {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<TokenizeTask>(per_worker);
+            std::thread::spawn(move || tokenize_worker(rx));
+            workers.push(tx);
+        }
+        Self {
+            workers,
+            next: std::cell::Cell::new(0),
+        }
+    }
+
+    fn submit(&self, task: TokenizeTask) -> Result<(), TokenizeTask> {
+        let start = self.next.get();
+        self.next.set((start + 1) % self.workers.len());
+        let mut pending = task;
+        for offset in 0..self.workers.len() {
+            let index = (start + offset) % self.workers.len();
+            match self.workers[index].try_send(pending) {
+                Ok(()) => return Ok(()),
+                Err(std::sync::mpsc::TrySendError::Full(task))
+                | Err(std::sync::mpsc::TrySendError::Disconnected(task)) => pending = task,
+            }
+        }
+        Err(pending)
+    }
+}
+
+fn tokenize_worker(rx: std::sync::mpsc::Receiver<TokenizeTask>) {
+    for task in rx {
+        let TokenizeTask {
+            mut stream,
+            detokenize,
+            body,
+            headers,
+            cors,
+            ctx,
+        } = task;
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT));
+        let (status, resp_body) =
+            match crate::http_body::decode_owned(body, &headers, MAX_REQUEST_BODY_BYTES) {
+                Ok(decoded) => {
+                    if detokenize {
+                        super::tokenize::handle_detokenize_body(&ctx, &decoded)
+                    } else {
+                        super::tokenize::handle_tokenize_body(&ctx, &decoded)
+                    }
+                }
+                Err(error) => (
+                    error.status(),
+                    WireProtocol::Chat
+                        .error(error.status(), error.message())
+                        .to_string(),
+                ),
+            };
+        let response = front_json_response(super::status_line(status), &resp_body, &cors, false);
+        write_direct_response(&mut stream, &response);
+    }
+}
+
 trait BlockingReady {
     fn set_blocking_ready(&mut self) -> std::io::Result<()>;
 }
@@ -1197,10 +1393,66 @@ impl Drop for FrontSlot {
     }
 }
 
+/// Immutable boot-time discovery metadata served directly by the poll front.
+///
+/// `GET`/`HEAD /v1/models` (and aliases `/models`, `/anthropic/v1/models`),
+/// `GET`/`HEAD /v1/models/{id}`, `GET`/`HEAD /api/tags`, and `POST /api/show`
+/// depend strictly on immutable boot-time config/world metadata (plus live
+/// deferred payload-2 poison checks). Answering them on the poll front —
+/// alongside `/health`, `/metrics`, and `/internal/lane` — prevents discovery
+/// probes from queueing indefinitely behind an active continuous DP-EP or TP
+/// epoch (`david/ember#2008` c132116).
+#[derive(Clone)]
+pub(crate) struct DiscoverySnapshot {
+    pub(crate) model_id: String,
+    pub(crate) models_list_json: String,
+    pub(crate) model_card_json: String,
+    pub(crate) ollama: super::OllamaDiscovery,
+    pub(crate) api_keys: Option<Arc<super::api_keys::ApiKeys>>,
+    pub(crate) payload2: Option<Arc<ember_core::Payload2>>,
+    /// Immutable tokenizer + chat template snapshot for non-blocking poll-front
+    /// `POST /tokenize` and `POST /detokenize` (`Refs #2334`).
+    pub(crate) tokenize: Option<Arc<super::tokenize::TokenizeContext>>,
+}
+
+impl DiscoverySnapshot {
+    /// Snapshot the booted rank's immutable discovery documents once before the
+    /// listener starts accepting requests.
+    pub(crate) fn from_serving(serving: &super::Serving) -> Self {
+        let card = super::model_card(serving);
+        let models_list_json = serde_json::json!({
+            "object": "list",
+            "data": [&card],
+        })
+        .to_string();
+        let model_card_json = card.to_string();
+        let ollama = super::ollama_discovery(serving);
+        let payload2 = serving
+            .s
+            .session
+            .as_ref()
+            .and_then(|session| session.pkg.payload2_shared());
+        Self {
+            model_id: serving.model_id.clone(),
+            models_list_json,
+            model_card_json,
+            ollama,
+            api_keys: serving.api_keys.clone(),
+            payload2,
+            tokenize: Some(Arc::new(super::tokenize::TokenizeContext::from_serving(
+                serving,
+            ))),
+        }
+    }
+}
+
 /// Everything the front needs from the booted server. The pending counter and
 /// malformed counter are injected so tests never touch the process-wide ones.
 #[derive(Clone)]
 pub(crate) struct FrontConfig {
+    /// `Some` on an internal rank listener. Its world front owns the public
+    /// drain gate, admin route and live health counters.
+    pub(super) world: Option<Arc<crate::rank_group::RankWorld>>,
     pub(super) limit: Arc<Limit>,
     pub(super) read_timeout: Duration,
     /// Total pending-job bound for the shared counter. One process can host a
@@ -1223,7 +1475,7 @@ pub(crate) struct FrontConfig {
     pub(super) graphs_ready: Arc<super::GraphSeedStatus>,
     /// The last `/metrics` document the dispatch thread rendered. The front
     /// answers a scrape from it so the scrape takes no lease and does not
-    /// queue behind a cohort.
+    /// queue behind a cohort (`docs/520`).
     pub(super) metrics_snapshot: Arc<MetricsSnapshot>,
     /// The boot's `--cors-origin` list. The front writes `/health` and
     /// `/metrics` itself, before dispatch, so it needs the same allow-list to
@@ -1233,7 +1485,7 @@ pub(crate) struct FrontConfig {
     /// thread. The front serves `/internal/lane` from it so a lane's own
     /// completion record can be read while the wave still runs; the dispatch
     /// route waits for a wave-idle boundary and would gate every lane on the
-    /// cohort.
+    /// cohort (david/ember#603).
     pub(super) lane_witness: super::LaneWitnessTable,
     /// The drain this front publishes on `/health` and refuses new requests
     /// for (`serve/drain.rs`). Injected so a front test drains its own state.
@@ -1242,16 +1494,21 @@ pub(crate) struct FrontConfig {
     /// `--self-test off` boot; a public front closes its generation gate while
     /// the state is armed.
     pub(super) self_test: Option<std::sync::Arc<super::self_test::SelfTest>>,
-}
-
-/// Whether this front is a public one. A rank front of a same-process world
-/// sits behind the world front, which owns the drain gate, the admin route and
-/// the health state fields; the rank bodies stay comparable without them.
-fn public_front() -> bool {
-    crate::rank_group::installed().is_none()
+    /// Off-rank background request-preparation pool for DP-EP ranks (`None` on
+    /// single-rank, pure-TP, and synthetic test fronts).
+    pub(super) dp_ep_pre_prep: Option<super::dp_ep_prep::DpEpPrePrepHandle>,
+    /// Immutable boot-time discovery snapshot (`/v1/models`, `/v1/models/{id}`,
+    /// `/api/tags`, `/api/show`), answered directly on the poll front so
+    /// discovery probes never block behind an active wave (`david/ember#2008`
+    /// c132116). `None` keeps dispatch hand-off for synthetic front tests.
+    pub(super) discovery: Option<Arc<DiscoverySnapshot>>,
 }
 
 impl FrontConfig {
+    fn is_public(&self) -> bool {
+        self.world.is_none()
+    }
+
     /// The grant a front-written response carries when its request's `Origin`
     /// is listed. Dispatch's matcher and headers are reused so a browser gets
     /// one policy whether the answer came from the front or from a route.
@@ -1273,6 +1530,62 @@ impl FrontConfig {
 static WATCHED_COUNT: AtomicUsize = AtomicUsize::new(0);
 static WATCHED: LazyLock<Mutex<HashMap<RawFd, std::sync::mpsc::SyncSender<bool>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Process-local registry of internal loopback rank fronts' `LaneWitnessTable`s
+/// keyed by bound loopback port. Lets `world_proxy::verdict` read same-process
+/// `--gpus` rank witnesses directly in-process without opening 4 loopback TCP
+/// connections and spawning 4 threads per finished lane, while seamlessly
+/// falling back to HTTP `/internal/lane` for remote `--peer` ranks and fake
+/// test servers.
+static LOCAL_LANE_WITNESS_COUNT: AtomicUsize = AtomicUsize::new(0);
+static LOCAL_LANE_WITNESS: LazyLock<Mutex<HashMap<u16, super::LaneWitnessTable>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) struct LocalWitnessGuard {
+    port: u16,
+    table: super::LaneWitnessTable,
+}
+
+impl LocalWitnessGuard {
+    pub(crate) fn register(port: u16, table: super::LaneWitnessTable) -> Self {
+        if let Ok(mut map) = LOCAL_LANE_WITNESS.lock() {
+            if map.insert(port, table.clone()).is_none() {
+                LOCAL_LANE_WITNESS_COUNT.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        Self { port, table }
+    }
+}
+
+impl Drop for LocalWitnessGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = LOCAL_LANE_WITNESS.lock() {
+            if map
+                .get(&self.port)
+                .is_some_and(|current| current.ptr_eq(&self.table))
+            {
+                map.remove(&self.port);
+                LOCAL_LANE_WITNESS_COUNT.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+/// Look up every port's in-process `LaneWitnessTable` in one lock acquisition.
+/// Returns `Some(tables)` only when every rank port in `ports` is registered
+/// as a local loopback rank front; otherwise returns `None` so the caller
+/// transparently falls back to HTTP `/internal/lane`.
+pub(crate) fn local_lane_witness_tables(ports: &[u16]) -> Option<Vec<super::LaneWitnessTable>> {
+    if ports.is_empty() || LOCAL_LANE_WITNESS_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let map = LOCAL_LANE_WITNESS.lock().ok()?;
+    let mut tables = Vec::with_capacity(ports.len());
+    for port in ports {
+        tables.push(map.get(port)?.clone());
+    }
+    Some(tables)
+}
 
 /// Register `fd` so the dispatch side can wake the connection's reader after
 /// the response is written. `done` carries whether the connection can continue.
@@ -1344,6 +1657,369 @@ std::thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(target_os = "linux")]
+const EPOLL_LISTENER_TOKEN: u64 = u64::MAX;
+#[cfg(target_os = "linux")]
+const EPOLL_MIN_EVENTS: usize = 128;
+#[cfg(target_os = "linux")]
+const EPOLL_MAX_EVENTS: usize = 4096;
+
+/// Event-loop multiplexer for [`run_front`].
+///
+/// Uses Linux `epoll(7)` when available so per-wakeup cost is `O(ready)`
+/// instead of rebuilding and scanning an `O(N)` `pollfd` table on every chunk
+/// read across 4 rank fronts + the public front. Transparently falls back to
+/// `libc::poll(2)` on non-Linux platforms or if `epoll_create1` fails.
+enum FrontReactor {
+    #[cfg(target_os = "linux")]
+    Epoll {
+        epfd: OwnedFd,
+        events: Vec<libc::epoll_event>,
+    },
+    Poll {
+        fds: Vec<libc::pollfd>,
+        slot_at: Vec<usize>,
+    },
+}
+
+impl FrontReactor {
+    fn new(listener_fd: RawFd) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `epoll_create1` takes plain integer flags and returns a
+            // fresh owned file descriptor or `-1` on error.
+            let raw = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+            if raw >= 0 {
+                // SAFETY: `raw >= 0` is a newly created descriptor owned here.
+                let epfd = unsafe { OwnedFd::from_raw_fd(raw) };
+                let mut ev = libc::epoll_event {
+                    events: libc::EPOLLIN as u32,
+                    u64: EPOLL_LISTENER_TOKEN,
+                };
+                // SAFETY: `ev` is initialized and `epfd`/`listener_fd` are open.
+                if unsafe {
+                    libc::epoll_ctl(epfd.as_raw_fd(), libc::EPOLL_CTL_ADD, listener_fd, &mut ev)
+                } == 0
+                {
+                    return Self::Epoll {
+                        epfd,
+                        events: vec![libc::epoll_event { events: 0, u64: 0 }; EPOLL_MIN_EVENTS],
+                    };
+                }
+            }
+        }
+        let _ = listener_fd;
+        Self::Poll {
+            fds: Vec::new(),
+            slot_at: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn add_slot(&mut self, index: usize, fd: RawFd) -> std::io::Result<()> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Epoll { epfd, .. } => {
+                let mut ev = libc::epoll_event {
+                    events: (libc::EPOLLIN | libc::EPOLLRDHUP) as u32,
+                    u64: index as u64,
+                };
+                // SAFETY: `ev` is initialized and `epfd`/`fd` are live descriptors.
+                if unsafe { libc::epoll_ctl(epfd.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut ev) }
+                    == 0
+                {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            }
+            Self::Poll { .. } => {
+                let _ = (index, fd);
+                Ok(())
+            }
+        }
+    }
+
+    fn fallback_to_poll(&mut self) {
+        *self = Self::Poll {
+            fds: Vec::new(),
+            slot_at: Vec::new(),
+        };
+    }
+
+    #[inline]
+    fn remove_slot(&mut self, fd: RawFd) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Epoll { epfd, .. } => {
+                // SAFETY: kernel ignores event pointer on `EPOLL_CTL_DEL`.
+                unsafe {
+                    libc::epoll_ctl(
+                        epfd.as_raw_fd(),
+                        libc::EPOLL_CTL_DEL,
+                        fd,
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+            Self::Poll { .. } => {
+                let _ = fd;
+            }
+        }
+    }
+
+    /// Wait for readiness on the listener or any active slot.
+    ///
+    /// Returns `Ok(Some((listener_ready, timed_out)))`, populating `ready_slots`
+    /// with the active slot indices that reported readiness, or `Ok(None)` on
+    /// `EINTR`.
+    fn wait(
+        &mut self,
+        listener_fd: RawFd,
+        slots: &[Option<FrontSlot>],
+        live_count: usize,
+        timeout: libc::c_int,
+        ready_slots: &mut Vec<usize>,
+    ) -> std::io::Result<Option<(bool, bool)>> {
+        ready_slots.clear();
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Epoll { epfd, events } => {
+                let want = live_count
+                    .saturating_add(1)
+                    .clamp(EPOLL_MIN_EVENTS, EPOLL_MAX_EVENTS);
+                if events.len() < want {
+                    events.resize(want, libc::epoll_event { events: 0, u64: 0 });
+                }
+                // SAFETY: `events` holds `events.len()` initialized `epoll_event`
+                // entries and `epfd` is an open epoll file descriptor.
+                let ready = unsafe {
+                    libc::epoll_wait(
+                        epfd.as_raw_fd(),
+                        events.as_mut_ptr(),
+                        events.len() as libc::c_int,
+                        timeout,
+                    )
+                };
+                if ready < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() == std::io::ErrorKind::Interrupted {
+                        return Ok(None);
+                    }
+                    return Err(error);
+                }
+                if ready == 0 {
+                    return Ok(Some((false, true)));
+                }
+                let mut listener_ready = false;
+                for ev in &events[..ready as usize] {
+                    if ev.u64 == EPOLL_LISTENER_TOKEN {
+                        listener_ready = true;
+                    } else {
+                        ready_slots.push(ev.u64 as usize);
+                    }
+                }
+                Ok(Some((listener_ready, false)))
+            }
+            Self::Poll { fds, slot_at } => {
+                let _ = live_count;
+                fds.clear();
+                slot_at.clear();
+                fds.push(libc::pollfd {
+                    fd: listener_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                for (index, slot) in slots.iter().enumerate() {
+                    if let Some(slot) = slot {
+                        fds.push(libc::pollfd {
+                            fd: slot
+                                .stream
+                                .as_ref()
+                                .expect("a live slot owns its stream")
+                                .as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        });
+                        slot_at.push(index);
+                    }
+                }
+                // SAFETY: `fds` is a live `Vec<libc::pollfd>` whose length is
+                // passed with its pointer, so `poll` reads and writes at most
+                // those initialized entries and retains no pointer on return.
+                let ready =
+                    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+                if ready < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() == std::io::ErrorKind::Interrupted {
+                        return Ok(None);
+                    }
+                    return Err(error);
+                }
+                let listener_ready = fds[0].revents != 0;
+                for (position, index) in slot_at.iter().enumerate() {
+                    if fds[position + 1].revents != 0 {
+                        ready_slots.push(*index);
+                    }
+                }
+                Ok(Some((listener_ready, ready == 0)))
+            }
+        }
+    }
+}
+
+/// Slot table with an `O(1)` free-index stack and a conservative lower-bound
+/// `earliest_deadline` so steady-state ticks avoid `O(N)` timeout/compaction
+/// sweeps while preserving exact expiration semantics.
+struct FrontSlots {
+    slots: Vec<Option<FrontSlot>>,
+    free: Vec<usize>,
+    live: usize,
+    earliest_deadline: Option<Instant>,
+}
+
+impl FrontSlots {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            free: Vec::new(),
+            live: 0,
+            earliest_deadline: None,
+        }
+    }
+
+    fn insert(&mut self, slot: FrontSlot, reactor: &mut FrontReactor) -> bool {
+        let fd = slot
+            .stream
+            .as_ref()
+            .expect("a live slot owns its stream")
+            .as_raw_fd();
+        let (index, reused) = match self.free.pop() {
+            Some(idx) => (idx, true),
+            None => (self.slots.len(), false),
+        };
+        if let Err(error) = reactor.add_slot(index, fd) {
+            // Persistent watch-limit (`ENOSPC`/`ENOMEM`) or kernel epoll errors
+            // must not drop accepted sockets silently: fall back to `poll(2)`,
+            // which rebuilds its pollfd table from `self.slots` on every wait
+            // and continues serving both existing and newly accepted sockets.
+            serve_err!(
+                "[  warn  ] front: epoll_ctl(ADD) failed ({error}); falling back to poll(2)"
+            );
+            reactor.fallback_to_poll();
+        }
+        let deadline = slot.deadline;
+        if reused {
+            self.slots[index] = Some(slot);
+        } else {
+            self.slots.push(Some(slot));
+        }
+        self.live += 1;
+        self.earliest_deadline = Some(
+            self.earliest_deadline
+                .map_or(deadline, |cur| cur.min(deadline)),
+        );
+        true
+    }
+
+    #[inline]
+    fn take(&mut self, index: usize) -> Option<FrontSlot> {
+        self.slots.get_mut(index)?.take()
+    }
+
+    #[inline]
+    fn restore(&mut self, index: usize, slot: FrontSlot) {
+        self.slots[index] = Some(slot);
+    }
+
+    #[inline]
+    fn finish_taken(&mut self, index: usize, fd: Option<RawFd>, reactor: &mut FrontReactor) {
+        if let Some(fd) = fd {
+            reactor.remove_slot(fd);
+        }
+        self.live = self.live.saturating_sub(1);
+        if self.live == 0 {
+            self.earliest_deadline = None;
+        }
+        self.free.push(index);
+    }
+
+    #[inline]
+    fn maybe_compact(&mut self) {
+        if self.live == 0 && self.slots.len() > 256 {
+            self.slots.clear();
+            self.free.clear();
+            self.slots.shrink_to(256);
+            self.free.shrink_to(256);
+        }
+    }
+
+    #[inline]
+    fn timeout_ms(&self, now: Instant) -> libc::c_int {
+        if self.live == 0 {
+            return -1;
+        }
+        let Some(deadline) = self.earliest_deadline else {
+            return -1;
+        };
+        let remaining = deadline.saturating_duration_since(now);
+        let millis = remaining.as_micros().div_ceil(1000);
+        millis.min(i32::MAX as u128) as libc::c_int
+    }
+
+    fn expire_due(
+        &mut self,
+        now: Instant,
+        config: &FrontConfig,
+        reactor: &mut FrontReactor,
+        force_scan: bool,
+    ) {
+        if self.live == 0 {
+            self.earliest_deadline = None;
+            return;
+        }
+        #[cfg(test)]
+        let scripted = TEST_READ_AGE.get().is_some();
+        #[cfg(not(test))]
+        let scripted = false;
+        if !scripted && !force_scan && self.earliest_deadline.is_some_and(|d| now < d) {
+            return;
+        }
+        let mut next_earliest: Option<Instant> = None;
+        for index in 0..self.slots.len() {
+            let Some(slot_ref) = self.slots[index].as_ref() else {
+                continue;
+            };
+            #[cfg(test)]
+            let effective_now = TEST_READ_AGE.with(|age| match age.get() {
+                Some(age) => slot_ref.accepted_at + age(&slot_ref.reader),
+                None => now,
+            });
+            #[cfg(not(test))]
+            let effective_now = now;
+            if effective_now.saturating_duration_since(slot_ref.deadline) > Duration::ZERO {
+                let mut slot = self.slots[index].take().expect("expired slot is present");
+                let fd = slot.stream.as_ref().map(AsRawFd::as_raw_fd);
+                self.finish_taken(index, fd, reactor);
+                HTTP_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                if let Some(tag) = slot.reader.wave_tag() {
+                    config.wave_delivery.lost(tag);
+                }
+                // A slowloris gets no application reply: the transport closed
+                // before the request existed (docs/57 A0).
+                if let Some(stream) = slot.stream.as_mut() {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
+                drop(slot);
+            } else {
+                let deadline = slot_ref.deadline;
+                next_earliest = Some(next_earliest.map_or(deadline, |cur| cur.min(deadline)));
+            }
+        }
+        self.earliest_deadline = next_earliest;
+    }
+}
+
 /// Run the front forever. `listener` is already bound and `jobs` is the same
 /// bounded channel the old per-connection readers used.
 pub(super) fn run_front(
@@ -1353,59 +2029,50 @@ pub(super) fn run_front(
     epoch: Instant,
 ) -> std::io::Result<()> {
     listener.set_nonblocking(true)?;
+    let _local_witness = if !config.is_public() {
+        listener
+            .local_addr()
+            .ok()
+            .filter(|addr| addr.ip().is_loopback() && addr.port() != 0)
+            .map(|addr| LocalWitnessGuard::register(addr.port(), config.lane_witness.clone()))
+    } else {
+        None
+    };
     FRONT_UNBOUNDED.store(config.limit.is_unbounded(), Ordering::Relaxed);
     let rejects = RejectPool::start(Arc::clone(&config.wave_delivery));
-    let mut slots: Vec<Option<FrontSlot>> = Vec::new();
+    let tokenize_pool = config
+        .discovery
+        .as_deref()
+        .and_then(|d| d.tokenize.as_ref())
+        .map(|_| TokenizePool::start());
+    let listener_fd = listener.as_raw_fd();
+    let mut reactor = FrontReactor::new(listener_fd);
+    let mut slots = FrontSlots::new();
     let mut rotation = 0usize;
     let mut chunk = [0u8; READ_CHUNK];
-
-    let mut fds: Vec<libc::pollfd> = Vec::new();
-    let mut slot_at: Vec<usize> = Vec::new();
     let mut ready_slots: Vec<usize> = Vec::new();
 
     loop {
         // SIGINT stops the front: no new connection is parsed or handed off.
         // `serve`'s dispatch loop answers every lane already handed to it.
         if crate::serve::shutdown::requested() {
-            refuse_unfinished_reads(&mut slots);
+            if config.is_public() {
+                refuse_unfinished_reads(&mut slots.slots);
+            }
             return Ok(());
         }
         // A same-process world aborts every rank together. Without this the
-        // rank's blocking poll never learns, and the supervisor's scope join
+        // rank's blocking wait never learns, and the supervisor's scope join
         // waits forever after the world front has already failed.
-        let world = crate::rank_group::installed();
-        if let Some(world) = &world {
+        if let Some(world) = &config.world {
             if world.abort_reason().is_some() {
                 return Ok(());
             }
         }
-        fds.clear();
-        slot_at.clear();
-        fds.push(libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        for (index, slot) in slots.iter().enumerate() {
-            if let Some(slot) = slot {
-                fds.push(libc::pollfd {
-                    // A `Slot` is constructed only at `front.rs:1369` with
-                    // `stream: Some(..)`; `read_once` borrows it and never takes
-                    // the stream, and every arm that does take it drops the slot
-                    // instead of putting it back in `slots`. So `Some(slot)` in
-                    // this Vec always carries its stream.
-                    fd: slot
-                        .stream
-                        .as_ref()
-                        .expect("a live slot owns its stream")
-                        .as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                });
-                slot_at.push(index);
-            }
-        }
-        let timeout = poll_timeout(&slots, Instant::now());
+        // The listener stays in the wait set even when the accept bound is full:
+        // docs/57 A0 defines that case as one 429 at accept, and the bounded
+        // per-turn accept batch keeps a SYN flood from starving the readers.
+        let timeout = slots.timeout_ms(Instant::now());
         // A scripted read age only changes when the socket makes progress.
         #[cfg(test)]
         let timeout = if TEST_READ_AGE.get().is_some() {
@@ -1413,13 +2080,13 @@ pub(super) fn run_front(
         } else {
             timeout
         };
-        // An idle slot list polls forever (`poll_timeout` returns -1); under a
+        // An idle slot list waits forever (`timeout_ms` returns -1); under a
         // world, or once the SIGINT handler is installed, wake often enough to
         // observe the stop. `-1.min(200)` is still -1, so the idle case must
         // take the 200 ms wake explicitly: without it a rank with no live
         // connection never returns from `run_front` and its supervisor's
         // `thread::scope` join waits forever.
-        let timeout = if world.is_some() || crate::serve::shutdown::installed() {
+        let timeout = if config.world.is_some() || crate::serve::shutdown::installed() {
             if timeout < 0 {
                 200
             } else {
@@ -1428,49 +2095,41 @@ pub(super) fn run_front(
         } else {
             timeout
         };
-        // SAFETY: `fds` is a live `Vec<libc::pollfd>` whose length is passed
-        // with its pointer, so `poll` reads and writes at most those
-        // initialized entries; it retains neither the pointer nor the entries
-        // after returning. `timeout` is a plain `c_int` and `fds.len()` fits
-        // `nfds_t` (it is bounded by the connection table).
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
-        if ready < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
+        let Some((listener_ready, timed_out)) = reactor.wait(
+            listener_fd,
+            &slots.slots,
+            slots.live,
+            timeout,
+            &mut ready_slots,
+        )?
+        else {
+            continue;
+        };
+
+        if listener_ready {
+            accept_batch(&listener, &config, &mut slots, &mut reactor, &rejects);
         }
 
-        if fds[0].revents != 0 {
-            accept_batch(&listener, &config, &mut slots, &rejects);
-        }
-
-        // Drain every socket that reported readiness before the next `poll`.
+        // Drain every socket that reported readiness before the next wait.
         // This is the wakeup-to-handoff ordering the M3R ticket asks for: one
         // wake covers the whole released cohort, and no completion waits for a
         // second scheduler event.
-        ready_slots.clear();
-        for (position, index) in slot_at.iter().enumerate() {
-            if fds[position + 1].revents != 0 {
-                ready_slots.push(*index);
-            }
-        }
         if !ready_slots.is_empty() {
             let turn_rotation = rotation;
             rotation = rotation.wrapping_add(1);
             for position in rotated_order(ready_slots.len(), turn_rotation) {
                 let index = ready_slots[position];
-                let Some(mut slot) = slots[index].take() else {
+                let Some(mut slot) = slots.take(index) else {
                     continue;
                 };
                 match read_once(&mut slot, &mut chunk, &config.wave_delivery) {
-                    SlotRead::NeedMore => slots[index] = Some(slot),
+                    SlotRead::NeedMore => slots.restore(index, slot),
                     SlotRead::Complete(request) => {
                         // The slot was taken out of `slots` above; it came from
-                        // the constructor at `front.rs:1369` with `stream:
-                        // Some(..)`, and this is the first take, so it cannot
-                        // be `None`.
+                        // `accept_batch` with `stream: Some(..)`, and this is
+                        // the first take, so it cannot be `None`.
+                        let fd = slot.stream.as_ref().map(AsRawFd::as_raw_fd);
+                        slots.finish_taken(index, fd, &mut reactor);
                         let stream = slot.stream.take().expect("live slot owns a stream");
                         let reader = std::mem::replace(&mut slot.reader, RequestReader::new());
                         drop(slot);
@@ -1486,9 +2145,10 @@ pub(super) fn run_front(
                             // a long wave (or waiting for one); a liveness or
                             // scrape probe must not queue behind it. The body
                             // is the same one the rank's route writes.
-                            if let Some(response) =
-                                probe_response(&request.0, &request.1, &request.3, &config)
-                                    .filter(|_| one_shot)
+                            if let Some(response) = probe_response(
+                                &request.0, &request.1, &request.2, &request.3, &config,
+                            )
+                            .filter(|_| one_shot)
                             {
                                 if let Some(tag) = super::WaveTag::parse(&request.3) {
                                     // The front disposed of this lane itself;
@@ -1500,6 +2160,43 @@ pub(super) fn run_front(
                                 // must not block on a probe that does not read.
                                 rejects.direct(stream, response);
                                 continue;
+                            }
+                            if one_shot {
+                                match classify_front_tokenize(
+                                    &request.0, &request.1, &request.3, &config,
+                                ) {
+                                    FrontTokenizeAction::NotTokenize => {}
+                                    FrontTokenizeAction::Immediate(response) => {
+                                        if let Some(tag) = super::WaveTag::parse(&request.3) {
+                                            config.wave_delivery.lost(tag);
+                                        }
+                                        rejects.direct(stream, response);
+                                        continue;
+                                    }
+                                    FrontTokenizeAction::Offload {
+                                        detokenize,
+                                        cors,
+                                        ctx,
+                                    } => {
+                                        if let Some(tag) = super::WaveTag::parse(&request.3) {
+                                            config.wave_delivery.lost(tag);
+                                        }
+                                        if let Some(pool) = tokenize_pool.as_ref() {
+                                            let task = TokenizeTask {
+                                                stream,
+                                                detokenize,
+                                                body: request.2,
+                                                headers: request.3,
+                                                cors,
+                                                ctx,
+                                            };
+                                            if let Err(task) = pool.submit(task) {
+                                                rejects.queue_full(task.stream, WireProtocol::Chat);
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                }
                             }
                             // Bytes past this request mean the client pipelined
                             // another one on the same connection. Hand the
@@ -1542,6 +2239,8 @@ pub(super) fn run_front(
                         // Same constructor invariant as the Complete arm: this
                         // slot came from `slots` this iteration and its stream
                         // has not been taken.
+                        let fd = slot.stream.as_ref().map(AsRawFd::as_raw_fd);
+                        slots.finish_taken(index, fd, &mut reactor);
                         let stream = slot.stream.take().expect("live slot owns a stream");
                         let counter = Arc::clone(&slot.malformed);
                         drop(slot);
@@ -1551,6 +2250,8 @@ pub(super) fn run_front(
                         rejects.malformed(stream, error, counter);
                     }
                     SlotRead::Gone => {
+                        let fd = slot.stream.as_ref().map(AsRawFd::as_raw_fd);
+                        slots.finish_taken(index, fd, &mut reactor);
                         if let Some(tag) = slot.reader.wave_tag() {
                             config.wave_delivery.lost(tag);
                         }
@@ -1559,33 +2260,8 @@ pub(super) fn run_front(
             }
         }
 
-        let now = Instant::now();
-        for slot in &mut slots {
-            #[cfg(test)]
-            let now = TEST_READ_AGE.with(|age| match (age.get(), slot.as_ref()) {
-                (Some(age), Some(slot)) => slot.accepted_at + age(&slot.reader),
-                _ => now,
-            });
-            let expired = slot
-                .as_ref()
-                .is_some_and(|slot| now.saturating_duration_since(slot.deadline) > Duration::ZERO);
-            if expired {
-                // `is_some_and` returned true on this same `Option`, and the
-                // loop holds `&mut slots`, so the take cannot be `None`.
-                let mut slot = slot.take().expect("expired slot is present");
-                HTTP_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
-                if let Some(tag) = slot.reader.wave_tag() {
-                    config.wave_delivery.lost(tag);
-                }
-                // A slowloris gets no application reply: the transport closed
-                // before the request existed.
-                if let Some(stream) = slot.stream.as_mut() {
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
-                }
-                drop(slot);
-            }
-        }
-        slots.retain(Option::is_some);
+        slots.expire_due(Instant::now(), &config, &mut reactor, timed_out);
+        slots.maybe_compact();
     }
 }
 
@@ -1742,17 +2418,342 @@ fn stream_has_pending(stream: &TcpStream) -> bool {
 /// Keeping this on the front means a probe is answered even while the rank is
 /// inside a wave or waiting for one, which is exactly when an operator needs
 /// the signal.
-fn probe_response(method: &str, path: &str, headers: &str, config: &FrontConfig) -> Option<String> {
+fn probe_response(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    headers: &str,
+    config: &FrontConfig,
+) -> Option<String> {
     health_response(method, path, headers, config)
         .or_else(|| metrics_response(method, path, headers, config))
         .or_else(|| lane_witness_response(method, path, headers, config))
         .or_else(|| admin_response(method, path, headers, config))
+        .or_else(|| discovery_response(method, path, body, headers, config))
+}
+
+/// Format one JSON HTTP/1.1 response written directly by the poll front with
+/// the same status/CORS/HEAD semantics as `NetConn::reply`.
+fn front_json_response(status: &str, body: &str, cors: &str, head: bool) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n{cors}\r\n{}",
+        body.len(),
+        if head { "" } else { body }
+    )
+}
+
+/// The front's own answer to read-only model discovery routes (`/v1/models`,
+/// `/models`, `/anthropic/v1/models`, `/v1/models/{id}`, `/api/tags`, and
+/// `POST /api/show`).
+///
+/// Mirrors `Serving::handle_request`'s exact CORS preflight, 405 method check,
+/// deferred payload-2 poison gate, API-key authentication (including internal
+/// self-test nonce bypass), and JSON response bodies while keeping discovery
+/// non-blocking under sustained DP-EP or TP generation load.
+fn discovery_response(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    headers: &str,
+    config: &FrontConfig,
+) -> Option<String> {
+    let snap = config.discovery.as_deref()?;
+    let route = path.split('?').next().unwrap_or(path);
+    let canon = super::canonical_route(route);
+    let is_models_list = canon == "/v1/models";
+    let model_suffix = canon.strip_prefix("/v1/models/");
+    let is_tags = canon == "/api/tags";
+    let is_show = canon == "/api/show";
+    if !is_models_list && model_suffix.is_none() && !is_tags && !is_show {
+        return None;
+    }
+    // Preserve public-front drain, shutdown, and self-test refusal gates via
+    // `hand_off` rather than bypassing them on the probe fast path.
+    if crate::serve::shutdown::requested() {
+        return None;
+    }
+    if config.is_public() && config.drain.refuses(path) {
+        return None;
+    }
+    if config.is_public()
+        && crate::serve::self_test::refusal(config.self_test.as_deref(), method, path, headers)
+            .is_some()
+    {
+        return None;
+    }
+
+    let cors = config.cors_block(headers);
+    if method == "OPTIONS" && !config.cors_origins.is_empty() {
+        if let Some(origin) = super::header_value(headers, "origin") {
+            if super::cors_origin_for(&config.cors_origins, headers).is_some() {
+                return Some(format!(
+                    "HTTP/1.1 204 No Content\r\n{}Access-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n\
+                     Access-Control-Allow-Headers: authorization, content-type, accept, x-api-key, \
+                     anthropic-version, anthropic-beta\r\nAccess-Control-Max-Age: 86400\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n",
+                    super::cors_headers(origin)
+                ));
+            }
+            return Some(front_json_response(
+                "403 Forbidden",
+                "{\"error\":{\"message\":\"origin is not an allowed CORS origin\",\
+                 \"type\":\"invalid_request_error\",\"param\":null,\
+                 \"code\":\"cors_origin_refused\"}}",
+                &cors,
+                false,
+            ));
+        }
+    }
+
+    let allow = super::allowed_methods(canon)?;
+    if !super::method_allowed(allow, method) {
+        return Some(format!(
+            "HTTP/1.1 405 Method Not Allowed\r\nAllow: {allow}\r\nContent-Length: 0\r\n\
+             Connection: close\r\n{cors}\r\n"
+        ));
+    }
+    let head = method == "HEAD";
+
+    if let Some(reason) = snap.payload2.as_deref().and_then(|p| p.poison_error()) {
+        let message = format!(
+            "payload-2 verification failed after admission; the world is poisoned: {reason}"
+        );
+        let protocol = WireProtocol::from_path(canon);
+        let err_body = if protocol == WireProtocol::Chat {
+            super::openai_error(&message, "server_error", "payload_verification_failed")
+        } else {
+            protocol
+                .failure(503, "payload_verification_failed", &message)
+                .to_string()
+        };
+        return Some(front_json_response(
+            "503 Service Unavailable",
+            &err_body,
+            &cors,
+            head,
+        ));
+    }
+
+    if let Some(keys) = snap.api_keys.as_deref() {
+        if !crate::serve::self_test::internal_request(config.self_test.as_deref(), headers) {
+            let authorization = super::header_value(headers, "authorization");
+            if is_tags || is_show {
+                let x_api_key = super::header_value(headers, "x-api-key");
+                if let Err(err_body) = crate::protocols::authorize(
+                    WireProtocol::from_path(canon),
+                    Some(keys),
+                    authorization,
+                    x_api_key,
+                ) {
+                    return Some(front_json_response(
+                        "401 Unauthorized",
+                        &err_body.to_string(),
+                        &cors,
+                        head,
+                    ));
+                }
+            } else {
+                let presented =
+                    authorization.and_then(|v| v.strip_prefix("Bearer ").map(str::trim));
+                if presented.and_then(|token| keys.check(token)).is_none() {
+                    let err_body = super::openai_error(
+                        "missing or wrong bearer token",
+                        "invalid_request_error",
+                        "unauthorized",
+                    );
+                    return Some(front_json_response(
+                        "401 Unauthorized",
+                        &err_body,
+                        &cors,
+                        head,
+                    ));
+                }
+            }
+        }
+    }
+
+    if is_models_list {
+        return Some(front_json_response(
+            "200 OK",
+            &snap.models_list_json,
+            &cors,
+            head,
+        ));
+    }
+    if let Some(suffix) = model_suffix {
+        let requested = super::percent_decode(suffix);
+        return if requested == snap.model_id {
+            Some(front_json_response(
+                "200 OK",
+                &snap.model_card_json,
+                &cors,
+                head,
+            ))
+        } else {
+            let (status, err_body) = crate::protocols::model_not_found(&requested);
+            Some(front_json_response(
+                super::status_line(status),
+                &err_body.to_string(),
+                &cors,
+                head,
+            ))
+        };
+    }
+    if is_tags {
+        let tags_json = snap.ollama.tags().to_string();
+        return Some(front_json_response("200 OK", &tags_json, &cors, head));
+    }
+    // `POST /api/show`
+    let request: serde_json::Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(error) => {
+            let err_body = WireProtocol::Ollama
+                .error(400, format!("invalid JSON request: {error}"))
+                .to_string();
+            return Some(front_json_response(
+                "400 Bad Request",
+                &err_body,
+                &cors,
+                false,
+            ));
+        }
+    };
+    let (status, show_body) = snap.ollama.show(&request);
+    Some(front_json_response(
+        super::status_line(status),
+        &show_body.to_string(),
+        &cors,
+        false,
+    ))
+}
+
+enum FrontTokenizeAction {
+    NotTokenize,
+    Immediate(String),
+    Offload {
+        detokenize: bool,
+        cors: String,
+        ctx: Arc<super::tokenize::TokenizeContext>,
+    },
+}
+
+/// Fast O(1) gate on the poll front for `POST /tokenize` (alias `/v1/tokenize`)
+/// and `POST /detokenize` (alias `/v1/detokenize`).
+///
+/// Mirrors `discovery_response`'s exact drain, self-test, CORS preflight, 405
+/// method check, payload-2 poison gate, and API-key authorization, then hands
+/// valid authenticated requests to [`TokenizePool`] so tokenization never
+/// blocks the `poll(2)` thread or queues behind a GPU generation epoch.
+fn classify_front_tokenize(
+    method: &str,
+    path: &str,
+    headers: &str,
+    config: &FrontConfig,
+) -> FrontTokenizeAction {
+    let Some(snap) = config.discovery.as_deref() else {
+        return FrontTokenizeAction::NotTokenize;
+    };
+    let Some(ctx) = snap.tokenize.as_ref() else {
+        return FrontTokenizeAction::NotTokenize;
+    };
+    let route = path.split('?').next().unwrap_or(path);
+    let canon = super::canonical_route(route);
+    let detokenize = match canon {
+        "/tokenize" => false,
+        "/detokenize" => true,
+        _ => return FrontTokenizeAction::NotTokenize,
+    };
+    if crate::serve::shutdown::requested() {
+        return FrontTokenizeAction::NotTokenize;
+    }
+    if config.is_public() && config.drain.refuses(path) {
+        return FrontTokenizeAction::NotTokenize;
+    }
+    if config.is_public()
+        && crate::serve::self_test::refusal(config.self_test.as_deref(), method, path, headers)
+            .is_some()
+    {
+        return FrontTokenizeAction::NotTokenize;
+    }
+
+    let cors = config.cors_block(headers);
+    if method == "OPTIONS" && !config.cors_origins.is_empty() {
+        if let Some(origin) = super::header_value(headers, "origin") {
+            if super::cors_origin_for(&config.cors_origins, headers).is_some() {
+                return FrontTokenizeAction::Immediate(format!(
+                    "HTTP/1.1 204 No Content\r\n{}Access-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n\
+                     Access-Control-Allow-Headers: authorization, content-type, accept, x-api-key, \
+                     anthropic-version, anthropic-beta\r\nAccess-Control-Max-Age: 86400\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n",
+                    super::cors_headers(origin)
+                ));
+            }
+            return FrontTokenizeAction::Immediate(front_json_response(
+                "403 Forbidden",
+                "{\"error\":{\"message\":\"origin is not an allowed CORS origin\",\
+                 \"type\":\"invalid_request_error\",\"param\":null,\
+                 \"code\":\"cors_origin_refused\"}}",
+                &cors,
+                false,
+            ));
+        }
+    }
+
+    let Some(allow) = super::allowed_methods(canon) else {
+        return FrontTokenizeAction::NotTokenize;
+    };
+    if !super::method_allowed(allow, method) {
+        return FrontTokenizeAction::Immediate(format!(
+            "HTTP/1.1 405 Method Not Allowed\r\nAllow: {allow}\r\nContent-Length: 0\r\n\
+             Connection: close\r\n{cors}\r\n"
+        ));
+    }
+
+    if let Some(reason) = snap.payload2.as_deref().and_then(|p| p.poison_error()) {
+        let message = format!(
+            "payload-2 verification failed after admission; the world is poisoned: {reason}"
+        );
+        let err_body = super::openai_error(&message, "server_error", "payload_verification_failed");
+        return FrontTokenizeAction::Immediate(front_json_response(
+            "503 Service Unavailable",
+            &err_body,
+            &cors,
+            false,
+        ));
+    }
+
+    if let Some(keys) = snap.api_keys.as_deref() {
+        if !crate::serve::self_test::internal_request(config.self_test.as_deref(), headers) {
+            let authorization = super::header_value(headers, "authorization");
+            let presented = authorization.and_then(|v| v.strip_prefix("Bearer ").map(str::trim));
+            if presented.and_then(|token| keys.check(token)).is_none() {
+                let err_body = super::openai_error(
+                    "missing or wrong bearer token",
+                    "invalid_request_error",
+                    "unauthorized",
+                );
+                return FrontTokenizeAction::Immediate(front_json_response(
+                    "401 Unauthorized",
+                    &err_body,
+                    &cors,
+                    false,
+                ));
+            }
+        }
+    }
+
+    FrontTokenizeAction::Offload {
+        detokenize,
+        cors,
+        ctx: Arc::clone(ctx),
+    }
 }
 
 /// The front's own answer to `POST /admin/drain` (`serve/drain.rs`). Answered
 /// here, like `/health`, so it never queues behind the wave it is draining.
 fn admin_response(method: &str, path: &str, headers: &str, config: &FrontConfig) -> Option<String> {
-    if path.split('?').next().unwrap_or(path) != super::drain::ADMIN_PATH || !public_front() {
+    if path.split('?').next().unwrap_or(path) != super::drain::ADMIN_PATH || !config.is_public() {
         return None;
     }
     let answer = config
@@ -1918,7 +2919,15 @@ fn metrics_response_with(
     // filled in here, from the live pass, so a scrape during a warm sees the
     // progress. Every other series stays byte-for-byte the dispatch thread's,
     // and a boot without a warm appends nothing.
-    let body = match config.metrics_snapshot.render_for_scrape(json, resident)? {
+    // `ember_admission_queue_depth` (`config.pending`) moves on front threads
+    // and across all DP-EP ranks when `PendingPermit`s are acquired/dropped
+    // without triggering a new wave on rank 0; read it live on scrape so a
+    // drained server never reports a frozen non-zero queue depth.
+    let live_pending = config.pending.load(Ordering::SeqCst);
+    let body = match config
+        .metrics_snapshot
+        .render_for_scrape(json, resident, live_pending)?
+    {
         Ok(body) => body,
         Err(error) => {
             // A queued scrape would be a silent fallback; say the snapshot
@@ -1986,10 +2995,12 @@ fn health_response_with(
             None => super::health_ok_body_self_test(graphs, config.self_test.as_deref()),
         }
     };
-    // Readiness stays false while the self-test gate refuses generation.
-    // Shutdown and a dead context take precedence; a drain keeps its own 503.
+    // A readiness poll must not see `200 status:ok` while the self-test gate
+    // refuses every generation request: the ticket requires the test to run
+    // before /health reports ready. Shutdown and a dead context keep their
+    // existing precedence, and a drain keeps its own 503.
     let starting = super::self_test::health_answer(config.self_test.as_deref());
-    if public_front() {
+    if config.is_public() {
         if let Some(answer) = starting.as_ref() {
             if !crate::serve::shutdown::requested() && !context_dead && !config.drain.draining() {
                 return Some(super::drain::http_response(answer, &cors));
@@ -2031,7 +3042,8 @@ fn write_direct_response(stream: &mut TcpStream, response: &str) {
 fn accept_batch(
     listener: &TcpListener,
     config: &FrontConfig,
-    slots: &mut Vec<Option<FrontSlot>>,
+    slots: &mut FrontSlots,
+    reactor: &mut FrontReactor,
     rejects: &RejectPool,
 ) {
     for _ in 0..ACCEPT_BATCH {
@@ -2059,7 +3071,7 @@ fn accept_batch(
         let _ = stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT));
         CONNECTIONS_ACTIVE.fetch_add(1, Ordering::AcqRel);
         let accepted_at = Instant::now();
-        slots.push(Some(FrontSlot {
+        let slot = FrontSlot {
             stream: Some(stream),
             reader: RequestReader::new(),
             deadline: accepted_at + config.read_timeout,
@@ -2069,12 +3081,13 @@ fn accept_batch(
             wave: None,
             wave_checked: false,
             _permit: permit,
-        }));
+        };
+        let _ = slots.insert(slot, reactor);
     }
 }
 
 /// The worker-side write for an accept refusal: exactly one structured 429 and
-/// no read of the body.
+/// no read of the body (docs/57 A0).
 fn write_connection_429(stream: &mut TcpStream) {
     let body = WireProtocol::Chat
         .failure(
@@ -2096,7 +3109,7 @@ fn write_connection_429(stream: &mut TcpStream) {
 
 /// Attribute an accept refusal to its wave before the socket is closed. Only
 /// the request header block is inspected; the body is not parsed and the
-/// connection closes after the 429. A connection that sends no
+/// connection closes after the 429 (docs/57 A0). A connection that sends no
 /// header bytes within the bound is simply refused without a wave observation.
 fn read_refused_wave_tag(stream: &mut TcpStream) -> Option<super::WaveTag> {
     let _ = stream.set_read_timeout(Some(REJECT_TAG_TIMEOUT));
@@ -2108,7 +3121,7 @@ fn read_refused_wave_tag(stream: &mut TcpStream) -> Option<super::WaveTag> {
             Ok(0) => break,
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
-                if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                if find_header_end(&buf).is_some() {
                     break;
                 }
             }
@@ -2207,7 +3220,7 @@ fn hand_off_inner(
     // A direct boot's public front is the gate the self-test driver talks
     // through. A rank front of a same-process world sits behind the world
     // front, whose accept loop owns the same gate, so it does not refuse.
-    if public_front() {
+    if config.is_public() {
         if let Some(response) = crate::serve::self_test::refusal(
             config.self_test.as_deref(),
             &request.0,
@@ -2248,6 +3261,13 @@ fn hand_off_inner(
         refuse_stopped_handoff(&mut stream, &request, config);
         return false;
     }
+    let mut pre_prep_task = config
+        .dp_ep_pre_prep
+        .as_ref()
+        .and_then(|prep| prep.make_task(&request.0, &request.1, &request.2, &request.3));
+    if let (Some(prep), Some(task)) = (config.dp_ep_pre_prep.as_ref(), pre_prep_task.as_mut()) {
+        prep.claim_inflight(task);
+    }
     let sent = jobs.try_send(Job {
         stream,
         request: Some(request),
@@ -2258,14 +3278,25 @@ fn hand_off_inner(
     });
     drop(gate);
     match sent {
-        Ok(()) => true,
+        Ok(()) => {
+            if let (Some(prep), Some(task)) = (config.dp_ep_pre_prep.as_ref(), pre_prep_task) {
+                prep.submit(task);
+            }
+            true
+        }
         Err(std::sync::mpsc::TrySendError::Full(mut job)) => {
+            if let Some(task) = pre_prep_task {
+                task.cancel();
+            }
             abandon_connection(fd);
             drop(job.permit.take());
             rejects.queue_full(job.stream, protocol);
             false
         }
         Err(std::sync::mpsc::TrySendError::Disconnected(_job)) => {
+            if let Some(task) = pre_prep_task {
+                task.cancel();
+            }
             // The dispatch loop is gone; the job and its permit drop here and
             // the shutdown returns every slot. A stopped server cannot answer
             // this lane: `request` set the flag before the receiver could drop.
@@ -2284,9 +3315,6 @@ fn hand_off_inner(
 /// front's peer is the world front, which answers its own client. Each write
 /// is bounded by the reject pool's 200 ms.
 fn refuse_unfinished_reads(slots: &mut Vec<Option<FrontSlot>>) {
-    if !public_front() {
-        return;
-    }
     for mut slot in slots.drain(..).flatten() {
         let Some(mut stream) = slot.stream.take() else {
             continue;
@@ -2353,9 +3381,9 @@ fn refuse_stopped_handoff(stream: &mut TcpStream, request: &HttpRequest, config:
 ///
 /// The request has been read whole, so this is the only answer it gets; the
 /// caller already set the socket's write bound. A rank front of a world never
-/// refuses (see [`public_front`]): the world front already admitted the lane.
+/// refuses: the world front already admitted the lane.
 fn refuse_draining(stream: &mut TcpStream, request: &HttpRequest, config: &FrontConfig) -> bool {
-    if !config.drain.refuses(&request.1) || !public_front() {
+    if !config.is_public() || !config.drain.refuses(&request.1) {
         return false;
     }
     let protocol = WireProtocol::from_path(request.1.split('?').next().unwrap_or(&request.1));
@@ -2518,6 +3546,13 @@ fn hand_off_pipelined_inner(
         refuse_stopped_handoff(&mut stream, &request, config);
         return false;
     }
+    let mut pre_prep_task = config
+        .dp_ep_pre_prep
+        .as_ref()
+        .and_then(|prep| prep.make_task(&request.0, &request.1, &request.2, &request.3));
+    if let (Some(prep), Some(task)) = (config.dp_ep_pre_prep.as_ref(), pre_prep_task.as_mut()) {
+        prep.claim_inflight(task);
+    }
     let sent = jobs.try_send(Job {
         stream,
         request: Some(request),
@@ -2528,19 +3563,31 @@ fn hand_off_pipelined_inner(
     });
     drop(gate);
     match sent {
-        Ok(()) => true,
+        Ok(()) => {
+            if let (Some(prep), Some(task)) = (config.dp_ep_pre_prep.as_ref(), pre_prep_task) {
+                prep.submit(task);
+            }
+            true
+        }
         Err(std::sync::mpsc::TrySendError::Full(mut job)) => {
+            if let Some(task) = pre_prep_task {
+                task.cancel();
+            }
             abandon_connection(fd);
             drop(job.permit.take());
             false
         }
         Err(std::sync::mpsc::TrySendError::Disconnected(_job)) => {
+            if let Some(task) = pre_prep_task {
+                task.cancel();
+            }
             abandon_connection(fd);
             false
         }
     }
 }
 
+#[cfg(test)]
 fn poll_timeout(slots: &[Option<FrontSlot>], now: Instant) -> libc::c_int {
     let Some(deadline) = slots.iter().flatten().map(|slot| slot.deadline).min() else {
         return -1;
@@ -2554,6 +3601,89 @@ fn poll_timeout(slots: &[Option<FrontSlot>], now: Instant) -> libc::c_int {
 fn rotated_order(len: usize, rotation: usize) -> impl Iterator<Item = usize> {
     let start = rotation % len.max(1);
     (0..len).map(move |offset| (start + offset) % len.max(1))
+}
+
+#[cfg(test)]
+mod reactor_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn epoll_add_failure_falls_back_to_poll_and_serves_existing_and_new_slots() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let listener_fd = listener.as_raw_fd();
+
+        let mut c0 = TcpStream::connect(addr).expect("connect 0");
+        let (s0, _) = listener.accept().expect("accept 0");
+        s0.set_nonblocking(true).expect("nonblocking 0");
+
+        let mut c1 = TcpStream::connect(addr).expect("connect 1");
+        let (s1, _) = listener.accept().expect("accept 1");
+        s1.set_nonblocking(true).expect("nonblocking 1");
+
+        let limit = Arc::new(crate::accept::Limit::bounded(16).expect("limit"));
+        let malformed = Arc::new(AtomicU64::new(0));
+        let make_slot = |stream: TcpStream| {
+            let permit = limit.try_acquire().expect("permit");
+            CONNECTIONS_ACTIVE.fetch_add(1, Ordering::AcqRel);
+            let now = Instant::now();
+            FrontSlot {
+                stream: Some(stream),
+                reader: RequestReader::new(),
+                deadline: now + Duration::from_secs(5),
+                accepted_at: now,
+                malformed: Arc::clone(&malformed),
+                wave: None,
+                wave_checked: false,
+                _permit: permit,
+            }
+        };
+
+        let mut reactor = FrontReactor::new(listener_fd);
+        let mut slots = FrontSlots::new();
+        slots.insert(make_slot(s0), &mut reactor);
+        assert_eq!(slots.live, 1);
+
+        // Pre-register `s1` directly so `slots.insert` hits a real kernel
+        // `EEXIST` from `epoll_ctl(ADD)` on Linux and must transition cleanly
+        // to `FrontReactor::Poll` while retaining both `s0` and `s1`.
+        #[cfg(target_os = "linux")]
+        {
+            assert!(matches!(reactor, FrontReactor::Epoll { .. }));
+            reactor
+                .add_slot(99, s1.as_raw_fd())
+                .expect("pre-register s1 in epoll");
+        }
+        slots.insert(make_slot(s1), &mut reactor);
+        assert_eq!(slots.live, 2);
+        assert!(matches!(reactor, FrontReactor::Poll { .. }));
+
+        c0.write_all(b"GET /health HTTP/1.1\r\n\r\n")
+            .expect("write 0");
+        c1.write_all(b"GET /health HTTP/1.1\r\n\r\n")
+            .expect("write 1");
+
+        let mut seen = [false; 2];
+        let mut ready = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !(seen[0] && seen[1]) && Instant::now() < deadline {
+            if let Some((_, _)) = reactor
+                .wait(listener_fd, &slots.slots, slots.live, 200, &mut ready)
+                .expect("poll wait")
+            {
+                for &idx in &ready {
+                    if idx < seen.len() {
+                        seen[idx] = true;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            seen,
+            [true, true],
+            "both pre-existing and fallback-triggering slots must remain readable under poll(2)"
+        );
+    }
 }
 
 #[cfg(test)]

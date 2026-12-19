@@ -92,11 +92,15 @@ impl Serving {
                     && !self.abandoned_launch,
                 "cannot degrade an in-flight decode"
             );
+            anyhow::ensure!(
+                !live.iter().any(Live::needs_packed_mask),
+                "rank disagreement cannot degrade a packed DSML group to dense sampling"
+            );
             Ok(DenseInputs {
                 dense_cover: self
                     .current_plan
                     .as_ref()
-                    .map_or_else(Vec::new, |p| p.cover.clone()),
+                    .map_or_else(crate::launch_plan::SharedSlice::empty, |p| p.cover.clone()),
                 submission: self.submission,
                 mode: self.decode_wave,
                 width_one: !self.dense_decode,
@@ -124,7 +128,7 @@ impl Serving {
             // the sidecars go, a lone one included. A package with no dense
             // decode graphs steps the degraded wave on the width-one cover
             // (`decode_width_one_cover`), which needs them: a lane without
-            // one would finish with the stranded-lane error.
+            // one would finish with the stranded-lane error (#998 c53032).
             if self.dense_decode {
                 // A deferred publication reads the sidecar's usage.
                 self.settle_owed_publications(live)?;

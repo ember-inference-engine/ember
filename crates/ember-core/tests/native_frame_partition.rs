@@ -122,3 +122,34 @@ fn declaring_the_edit_moves_only_its_bytes_from_text_to_arguments() {
         }
     }
 }
+
+#[test]
+fn split_whitespace_after_a_dsml_opener_is_held_until_the_name_decides() {
+    let opener = "<｜DSML｜ calls>";
+    let spaces = ["\r", "\n\t", "\u{2003}"];
+    let invoke = "<｜DSML｜ invoke name=\"lookup\"></｜DSML｜ invoke></｜DSML｜ calls>";
+    for declared in [false, true] {
+        let mut config = ParserConfig::new(NativeToolFormat::Dsml {
+            tag_separator: " ".into(),
+        });
+        config.declared_tools = Some(declared.then(|| "lookup".into()).into_iter().collect());
+        let mut parser = NativeParser::new(config);
+        for piece in [opener].into_iter().chain(spaces) {
+            assert!(parser.feed_coalesced(piece).unwrap().is_empty());
+        }
+        let mut events = parser.feed_coalesced(invoke).unwrap();
+        let (tail, output) = parser.finish_with_events().unwrap();
+        events.extend(tail);
+        if declared {
+            assert_eq!(output.content, None);
+            assert_eq!(output.calls.len(), 1);
+            assert_eq!(output.calls[0].name, "lookup");
+            assert_eq!(output.calls[0].arguments, "{}");
+        } else {
+            let example = format!("{opener}{}{invoke}", spaces.concat());
+            assert_eq!(output.content, Some(example));
+            assert!(output.calls.is_empty());
+        }
+        check_events(events, &output, "split frame whitespace");
+    }
+}

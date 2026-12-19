@@ -1,0 +1,2 @@
+# Core dumps from crashed test binaries (cargo test runs in this directory).
+/core.*

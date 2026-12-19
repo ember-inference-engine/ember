@@ -199,6 +199,10 @@ fn bucket_selection_never_falls_back() {
     );
 }
 
+/// The CLI and the HTTP seam take the same admission: declared limits,
+/// bucket coverage for every image, and the rendered prompt's image runs.
+/// `ember infer --contract --image A --image B` must refuse exactly what
+/// `ember serve` refuses.
 #[test]
 fn the_cli_admission_refuses_what_the_server_refuses() {
     let mut pkg = package(&[256, 1024], &["vision256", "vision1024"]);

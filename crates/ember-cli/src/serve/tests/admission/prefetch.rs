@@ -7,7 +7,7 @@ use super::*;
 /// report allows the successor, the same plan names one `decode1` prefetch
 /// on slot 0, and all four enter that launch with one identity and release.
 /// A rank whose verdict differed would enter a launch its peers do not
-/// the plan's ANDed prefetch is what keeps that entry from
+/// (the #464 class); the plan's ANDed prefetch is what keeps that entry from
 /// existing.
 #[test]
 fn four_ranks_agree_on_one_pooled_session_cache_prefetch() {
@@ -62,7 +62,7 @@ fn four_ranks_agree_on_one_pooled_session_cache_prefetch() {
     );
     let plan = plan_step(&reports);
     let prefetch = plan.prefetch.as_ref().expect("one planned successor");
-    assert_eq!(prefetch.graph, "decode1");
+    assert_eq!(&*prefetch.graph, "decode1");
     assert_eq!(prefetch.slots, vec![0]);
     let launches = plan.launches(|width| decode_graph_for(&model, width));
     assert_eq!(
@@ -108,7 +108,7 @@ fn four_ranks_agree_on_one_pooled_session_cache_prefetch() {
 /// would need a third page reports `prefetch_allowed = false`, and the plan
 /// drops the successor on all four ranks. Every rank then enters the same
 /// decode entry, so no rank stages a launch its peers do not — the entry
-/// that cannot pair never exists.
+/// that cannot pair (the #464 class) never exists.
 #[test]
 fn one_ranks_page_crossing_drops_the_prefetch_for_the_world() {
     use crate::launch_plan::{plan_step, LaunchKind};
@@ -175,7 +175,7 @@ fn one_ranks_page_crossing_drops_the_prefetch_for_the_world() {
 }
 
 /// The acceptance trace: one pooled lane under `--session-cache on` at the
-/// widths the earlier replay ran, the real report and plan at each boundary, and the
+/// widths replay 6 ran, the real report and plan at each boundary, and the
 /// production schedule over a stub backend. The successor is planned on
 /// every boundary except the page crossing, and the stub records the
 /// prefetch *before* the drain. Run with `--nocapture` to read the line.
@@ -201,7 +201,7 @@ fn the_session_cache_boundary_trace_plans_a_successor_prefetch() {
         let plan = crate::launch_plan::plan_step(&[report]);
         match plan.prefetch.as_ref() {
             Some(prefetch) => {
-                assert_eq!(prefetch.graph, "decode1");
+                assert_eq!(&*prefetch.graph, "decode1");
                 assert_eq!(prefetch.slots, vec![0]);
                 planned += 1;
                 if order.is_empty() {
@@ -238,6 +238,32 @@ fn the_session_cache_boundary_trace_plans_a_successor_prefetch() {
     );
 }
 
+/// The #508 vote-barrier abort, at the decision that produces it
+/// (`#504` GAP497: "rank 3 waiting at wave 4 entry 1244 'vote'; rank states:
+/// rank 0/1/2 at wave 4 entry 1243 'decode16'"). Fails on `ee0a9bd8`;
+/// passes once the fence is `boundary_fences_join`.
+///
+/// `admission_join_active` is a rank-local sample of a live shared counter.
+/// The wave loop assigns it at the top of this rank's iteration, before the
+/// blocking boundary rendezvous, from `WorldAdmission::pending_joins()` —
+/// which the front mutates asynchronously — and from this rank's own
+/// `joining` vector. Its only *local* consumer was the boundary fence,
+/// which took and discarded the armed successor; the same file forbids
+/// exactly that when a live lane reads the launch (`prefill_joiner_turns`:
+/// the fenced launch has already advanced the device pending page, so the
+/// next decode would consume the discarded step's token). The plan ANDs the
+/// *prefetch* half of the flag (`launch_plan::plan_prefetch`), so the world
+/// agrees there is no successor this boundary; but the rank that was fenced
+/// no longer had a step in flight, so it voted and launched synchronously
+/// (gate entries) while its peers only drained (none). The next barrier then
+/// paired one rank's entry against nothing and the 30 s deadline poisoned
+/// the gate.
+///
+/// The guard below is the shipped `boundary_fences_join`; the wave loop is
+/// not reachable from a CPU replay, so the test calls the same function the
+/// loop does. Its `lives == 0` term keeps every rank's armed successor on a
+/// boundary with a live lane, which is what makes the four entry lists
+/// agree.
 #[test]
 fn a_join_sample_on_one_rank_must_not_shift_the_worlds_boundary_entries() {
     use crate::launch_plan::plan_step;
@@ -258,7 +284,7 @@ fn a_join_sample_on_one_rank_must_not_shift_the_worlds_boundary_entries() {
         serving.contracts.model = model.clone();
         serving.test_lookahead_session = Some((2, true));
         let mut live = pooled_session_lane(&mut serving, 253);
-        // The A/B arm: `ignore_eos`, so a drain waits first and issues
+        // The #508 A/B arm: `ignore_eos`, so a drain waits first and issues
         // its successor after the wait.
         for lane in live.iter_mut() {
             lane.eos = EosPolicy::new(true, 0);
@@ -269,7 +295,7 @@ fn a_join_sample_on_one_rank_must_not_shift_the_worlds_boundary_entries() {
             "rank {rank}: the boundary funds the page"
         );
         // The front announced the cohort between rank 3's sample of
-        // `pending_joins()` and its peers' /:
+        // `pending_joins()` and its peers' (`docs/324` §7 / `docs/370` §4:
         // the inputs are sampled before the blocking boundary call).
         serving.admission_join_active = rank == 3;
         let report = serving.plan_report(&live, &[], 1, false, &exhausted);
@@ -340,13 +366,14 @@ fn a_join_sample_on_one_rank_must_not_shift_the_worlds_boundary_entries() {
         "one rank's join sample shifts the world's gate entries: {entries:?}. The rank that \
              sampled the announcement drops the armed successor and takes a 'vote'/'Launch' its \
              peers do not; the next barrier pairs that entry against nothing and the launch gate \
-             expires. A rank-local fence is not a world decision."
+             expires (the #508 vote-barrier abort). A rank-local fence is not a world decision."
     );
     assert!(
         ranks
             .iter()
             .all(|(serving, _)| serving.dense_inflight.is_some()),
-        "an armed successor may not be discarded while a live lane reads it: the fenced launch has already advanced the device pending \
+        "an armed successor may not be discarded while a live lane reads it (docs/324 §7, \
+             serve.rs:32882-32898): the fenced launch has already advanced the device pending \
              page, so the next decode would consume the discarded step's token"
     );
 }
@@ -621,7 +648,7 @@ fn only_a_page_crossing_boundary_refuses_the_pooled_lookahead() {
     lane.pool_lease = Some(lease);
     // `test_live` holds one prompt token; two owned pages hold 2 x 128.
     // The successor's token is `1 + steps + 1`; its row is that plus one.
-    lane.ids = vec![1];
+    lane.ids = vec![1].into();
     lane.steps = 253;
     assert!(
         !pooled_lane_grows_page(&[&lane], 128),
@@ -646,6 +673,12 @@ fn only_a_page_crossing_boundary_refuses_the_pooled_lookahead() {
     assert!(!pooled_lane_grows_page(&[&lane], 128));
 }
 
+/// The finish path the ticket calls the whole risk: a lane stops on the
+/// current step after the successor has already been enqueued. The fake
+/// backend runs the production schedule loop; the successor is launched
+/// before the drain, the drain commits N and finishes the lane, and the
+/// prefetched N+1 is then discarded with no read, no commit and no
+/// KV/state/next-request change.
 #[test]
 fn a_lane_that_finishes_on_the_prefetched_step_is_not_committed_again() {
     let (conn, _client) = pair();
@@ -757,7 +790,7 @@ fn a_pooled_spec_lane_keeps_the_pipeline_until_its_successor_crosses_a_page() {
     lane.budget = 600;
     lane.pending = 0;
     lane.streaming = false;
-    lane.ids = vec![1];
+    lane.ids = vec![1].into();
     lane.steps = 5;
     lane.generated = 2 * serving.page_tokens - 1 - 2 * reserved;
     lane.mtp = Some(mtp_test_sidecar());

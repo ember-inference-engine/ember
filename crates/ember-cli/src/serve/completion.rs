@@ -48,6 +48,8 @@ pub(crate) struct CompletionPlan {
     /// prompt is the first entry; `body`/`prompt_text` keep the old single-path
     /// call sites unchanged.
     pub(crate) prompts: Vec<CompletionPromptPlan>,
+    /// Whether the request opted into per-request server-side `timings`.
+    pub(crate) include_timings: bool,
     pub(crate) body: serde_json::Value,
     pub(crate) prompt_text: String,
 }
@@ -292,7 +294,7 @@ pub(crate) fn completion_plan_with_eos_gate_stamped(
     if request.n > 128 {
         return Err(ProtocolError::bad_request("n must be at most 128"));
     }
-    // The official string-stop rules.
+    // The official string-stop rules (`helios/src/server/stops.rs:63-90`).
     // The control lists below refuse token stops and every other control the
     // route cannot apply; the string rules are validated here, before any
     // prompt work.
@@ -497,7 +499,7 @@ pub(crate) fn completion_plan_with_eos_gate_stamped(
         canonical["stop"] = serde_json::json!(request.stop);
     }
     // Token stops are request-owned controls on every generation route
-    //; carry them into the
+    // (`helios/src/server/protocol/decode.rs:434-443`); carry them into the
     // canonical body so the chat admission validates and applies one policy.
     for key in ["stop_token_ids", "stop_token_sequences"] {
         if body.get(key).is_some_and(|value| !value.is_null()) {
@@ -516,9 +518,20 @@ pub(crate) fn completion_plan_with_eos_gate_stamped(
     if request.include_usage {
         canonical["stream_options"] = serde_json::json!({"include_usage": true});
     }
+    // Validate `cache_salt` before carrying it into the canonical body so
+    // malformed non-string values fail closed with the completions protocol
+    // error envelope.
+    if let Err(message) = parse_cache_salt_json(body) {
+        return Err(ProtocolError::bad_request(message));
+    }
+    if let Err(message) = validate_timings_json(body) {
+        return Err(ProtocolError::bad_request(message));
+    }
     // The request-level test switches ride the canonical body so `chat_input`
     // is the one parser (and one boot gate) on this route too.
     TestControls::carry(body, &mut canonical);
+    carry_cache_salt(body, &mut canonical);
+    carry_include_timings(body, &mut canonical);
     // Every prompt gets its own canonical body. The shared body is a template:
     // only `prompt` differs, so sampling, stop and stream controls are staged
     // identically on every choice.
@@ -545,6 +558,7 @@ pub(crate) fn completion_plan_with_eos_gate_stamped(
     let body = prompts[0].body.clone();
     let prompt_text = prompts[0].prompt_text.clone();
     let (id, created) = stamp.request_id("cmpl");
+    let include_timings = request_include_timings(&body);
     Ok(CompletionPlan {
         id,
         created,
@@ -553,6 +567,7 @@ pub(crate) fn completion_plan_with_eos_gate_stamped(
         logprobs,
         forced: None,
         prompts,
+        include_timings,
         body,
         prompt_text,
     })
@@ -602,6 +617,22 @@ pub(crate) fn completion_reply(
     )
 }
 
+/// Wire-path completion reply separating `choices[0].logprobs` JSON bytes from
+/// the `serde_json::Value` envelope so buffered `/v1/completions` replies avoid
+/// building a `serde_json::Value` DOM for logprobs and streaming replies skip
+/// discarded DOM/JSON serialization while keeping identical validation.
+pub(crate) struct CompletionWireReply {
+    pub(crate) body: serde_json::Value,
+    pub(crate) deferred_logprobs_json: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompletionLogprobMode {
+    Dom,
+    DeferredWire,
+    ValidateOnly,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn completion_reply_with_logprobs(
     plan: &CompletionPlan,
@@ -615,10 +646,85 @@ pub(crate) fn completion_reply_with_logprobs(
     logprob_entries: &[TokenLogprob],
     forced: &[ForcedStep],
 ) -> Result<serde_json::Value> {
+    Ok(completion_reply_inner(
+        plan,
+        model,
+        tokenizer,
+        ids,
+        out,
+        resume,
+        stopped_by_id,
+        generated,
+        logprob_entries,
+        forced,
+        CompletionLogprobMode::Dom,
+    )?
+    .body)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn completion_reply_wire_with_logprobs(
+    plan: &CompletionPlan,
+    model: &str,
+    tokenizer: &ember_core::Tokenizer,
+    ids: &[u32],
+    out: &[u32],
+    resume: &crate::contract_stage::Resume,
+    stopped_by_id: bool,
+    generated: usize,
+    logprob_entries: &[TokenLogprob],
+    forced: &[ForcedStep],
+    streaming: bool,
+) -> Result<CompletionWireReply> {
+    let mode = if streaming {
+        CompletionLogprobMode::ValidateOnly
+    } else {
+        CompletionLogprobMode::DeferredWire
+    };
+    completion_reply_inner(
+        plan,
+        model,
+        tokenizer,
+        ids,
+        out,
+        resume,
+        stopped_by_id,
+        generated,
+        logprob_entries,
+        forced,
+        mode,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn completion_reply_inner(
+    plan: &CompletionPlan,
+    model: &str,
+    tokenizer: &ember_core::Tokenizer,
+    ids: &[u32],
+    out: &[u32],
+    resume: &crate::contract_stage::Resume,
+    stopped_by_id: bool,
+    generated: usize,
+    logprob_entries: &[TokenLogprob],
+    forced: &[ForcedStep],
+    logprob_mode: CompletionLogprobMode,
+) -> Result<CompletionWireReply> {
     // The legacy completions surface returns the model's visible text as-is:
     // reasoning markers are not split out for this route, because it did not
-    // render a chat turn in the first place.
-    let visible = tokenizer.decode_visible(out)?;
+    // render a chat turn in the first place. When logprobs are requested, a
+    // single `IncrementalVisibleText` pass serves both the visible text and the
+    // per-token `ends` boundary table so `out` is never decoded twice.
+    let mut predecoded: Option<IncrementalVisibleText> = None;
+    let visible = if plan.logprobs.is_some() {
+        let mut decoded = IncrementalVisibleText::default();
+        decoded.ingest(tokenizer, out, true)?;
+        let text = decoded.text().to_owned();
+        predecoded = Some(decoded);
+        text
+    } else {
+        tokenizer.decode_visible(out)?
+    };
     let (answer, stopped_by_string) = match cut_at_stop(&plan.request.stop, &visible) {
         Some(cut) => (cut.to_string(), true),
         None => (visible, false),
@@ -634,6 +740,7 @@ pub(crate) fn completion_reply_with_logprobs(
     } else {
         "length"
     };
+    let mut deferred_logprobs_json = None;
     let logprobs = match plan.logprobs.as_ref() {
         None => serde_json::Value::Null,
         Some(request) => {
@@ -641,20 +748,46 @@ pub(crate) fn completion_reply_with_logprobs(
             // byte 0 and ends where the stop cut (or the visible text ends). The
             // entry for a token straddling the stop is retained with its full
             // bytes, exactly as the chat projection does.
-            let selected = crate::logprobs_live::content_entries(
+            let selected = crate::logprobs_live::content_entries_borrowed_with_visible(
                 tokenizer,
                 out,
                 logprob_entries,
                 0,
                 answer_len,
+                predecoded.as_ref(),
             )?;
-            crate::logprobs_serve::legacy_logprobs_value(
-                &selected,
-                0,
-                request.response_options(),
-                &|id| tokenizer.token_bytes(id),
-            )?
-            .0
+            match logprob_mode {
+                CompletionLogprobMode::Dom => {
+                    crate::logprobs_serve::legacy_logprobs_value(
+                        selected.as_ref(),
+                        0,
+                        request.response_options(),
+                        &|id| tokenizer.token_bytes(id),
+                    )?
+                    .0
+                }
+                CompletionLogprobMode::DeferredWire => {
+                    let (wire, _) = crate::logprobs_serve::legacy_logprobs_wire(
+                        selected.as_ref(),
+                        0,
+                        request.response_options(),
+                        |id| tokenizer.token_bytes_slice(id),
+                    )?;
+                    let mut bytes = Vec::new();
+                    wire.write_json_into(&mut bytes);
+                    deferred_logprobs_json = Some(bytes);
+                    serde_json::Value::Null
+                }
+                CompletionLogprobMode::ValidateOnly => {
+                    let _ = crate::logprobs_serve::legacy_logprobs_wire(
+                        selected.as_ref(),
+                        0,
+                        request.response_options(),
+                        |id| tokenizer.token_bytes_slice(id),
+                    )?;
+                    serde_json::Value::Null
+                }
+            }
         }
     };
     let choice = protocols::CompletionChoice {
@@ -702,7 +835,10 @@ pub(crate) fn completion_reply_with_logprobs(
             );
         }
     }
-    Ok(reply)
+    Ok(CompletionWireReply {
+        body: reply,
+        deferred_logprobs_json,
+    })
 }
 
 /// `max_tokens: 0` is a tokenize/echo request, not a generation: it must not
@@ -763,8 +899,15 @@ pub(crate) struct CompletionGroupState {
     pub(crate) model: String,
     pub(crate) streaming: bool,
     pub(crate) include_usage: bool,
+    pub(crate) include_timings: bool,
     pub(crate) continuous_usage_stats: bool,
     pub(crate) echo: bool,
+    pub(crate) started: std::time::Instant,
+    pub(crate) first_token: Option<std::time::Instant>,
+    pub(crate) last_token: Option<std::time::Instant>,
+    pub(crate) prefill_us: u64,
+    pub(crate) prefill_measured: bool,
+    pub(crate) itl_ms: Vec<f64>,
     pub(crate) total: usize,
     pub(crate) finished: usize,
     /// A write failed: the client is gone, no later choice is written or
@@ -799,8 +942,15 @@ impl CompletionGroupState {
             model: model.to_string(),
             streaming: plan.request.stream,
             include_usage: plan.request.include_usage,
+            include_timings: plan.include_timings,
             continuous_usage_stats: plan.request.continuous_usage_stats,
             echo: plan.request.echo,
+            started: std::time::Instant::now(),
+            first_token: None,
+            last_token: None,
+            prefill_us: 0,
+            prefill_measured: false,
+            itl_ms: Vec::new(),
             total: plan.choices(),
             finished: 0,
             cancelled: false,
@@ -855,6 +1005,60 @@ impl CompletionGroupState {
         }
     }
 
+    /// Merge one choice lane's clocks into the group's opt-in `timings`.
+    ///
+    /// Prompt prefill time is summed only across `first_choice` lanes (choice 0
+    /// of each prompt position), matching `prompt_tokens` and `cached_tokens`
+    /// so `n > 1` choices do not inflate `timings.prompt_ms` by `n`.
+    pub(crate) fn note_lane_timing(
+        &mut self,
+        first_choice: bool,
+        per_request: &RequestTiming,
+        timing: &LaneTiming,
+    ) {
+        if !self.include_timings {
+            return;
+        }
+        if first_choice && per_request.prefill_measured {
+            self.prefill_measured = true;
+            self.prefill_us = self.prefill_us.saturating_add(per_request.prefill_us);
+        }
+        if let Some(first) = timing.first {
+            self.first_token = Some(self.first_token.map_or(first, |prev| prev.min(first)));
+        }
+        if let Some(last) = timing.last {
+            self.last_token = Some(self.last_token.map_or(last, |prev| prev.max(last)));
+        }
+        self.itl_ms.extend_from_slice(&timing.itl_ms);
+    }
+
+    fn group_timings(&self) -> Option<RequestTimings> {
+        if !self.include_timings {
+            return None;
+        }
+        let per_request = RequestTiming {
+            prefill_us: self.prefill_us,
+            prefill_measured: self.prefill_measured,
+            ..RequestTiming::default()
+        };
+        let timing = LaneTiming {
+            seen: self.generated.iter().sum::<u64>() as usize,
+            first: self.first_token,
+            first_content: self.first_token,
+            last: self.last_token,
+            itl_ms: self.itl_ms.clone(),
+        };
+        Some(RequestTimings::from_parts(
+            &per_request,
+            &timing,
+            self.started,
+            std::time::Instant::now(),
+            self.prompt_tokens.iter().sum(),
+            self.cached_tokens.iter().sum(),
+            self.generated.iter().sum(),
+        ))
+    }
+
     /// Buffered response with every choice in ascending index order.
     pub(crate) fn response(&self) -> serde_json::Value {
         let choices: Vec<protocols::CompletionChoice> = self
@@ -870,20 +1074,27 @@ impl CompletionGroupState {
                 })
             })
             .collect();
-        protocols::completions_response(
+        let mut resp = protocols::completions_response(
             &self.id,
             self.created,
             &self.model,
             &choices,
             &self.usage(),
-        )
+        );
+        if let Some(timings) = self.group_timings() {
+            attach_request_timings(&mut resp, &timings);
+        }
+        resp
     }
 
     /// The terminal usage chunk is written once, after the last choice. A
     /// choice that finished early already wrote its own `finish_reason` chunk.
     pub(crate) fn finish_stream(&self, stream: &mut dyn std::io::Write) {
         let usage = self.usage();
-        write_completions_tail(
+        let timings = self
+            .group_timings()
+            .and_then(|t| serde_json::to_value(&t).ok());
+        write_completions_tail_with_timings(
             stream,
             &ChunkMeta {
                 id: self.id.clone(),
@@ -895,6 +1106,7 @@ impl CompletionGroupState {
             &usage,
             self.include_usage,
             false,
+            timings.as_ref(),
         );
     }
 }
@@ -937,6 +1149,8 @@ pub(crate) struct CompletionInput {
     /// honour a cache bypass or a forced dense arm (one request, many choice
     /// lanes), so `run_completion_group` refuses those by name.
     pub(crate) test: TestControls,
+    /// Optional request-level prefix-cache namespace salt.
+    pub(crate) cache_salt: Option<crate::prefix_cache::CacheSalt>,
 }
 
 /// Why a completion group could not be admitted. Pre-SSE variants are answered
@@ -1104,6 +1318,7 @@ pub(crate) trait CompletionLaneHost {
         streaming: bool,
         reasoning_expected: bool,
         page_base: i64,
+        cache_salt: Option<crate::prefix_cache::CacheSalt>,
     ) -> Result<PrefixAdmission, PrefixNoRow>;
     fn completion_pool(&self) -> Option<&PagePool>;
     /// Reclaim idle cached prefixes before this lane's pool lease, so a full
@@ -1207,13 +1422,14 @@ impl CompletionLaneHost for Serving {
         streaming: bool,
         reasoning_expected: bool,
         page_base: i64,
+        cache_salt: Option<crate::prefix_cache::CacheSalt>,
     ) -> Result<PrefixAdmission, PrefixNoRow> {
         let ownership = PrefixOwnership::Batch {
             lane: slot,
             max_batch: self.max_batch,
             page_rebinding_measured: true,
         };
-        self.prefix_admit(
+        self.prefix_admit_with_salt(
             PrefixRoute::Completions,
             lives,
             slot,
@@ -1228,6 +1444,7 @@ impl CompletionLaneHost for Serving {
             // The completion-group driver has no step plan of its own: a world
             // forces the miss path so every rank starts its ladder at token 0.
             !self.world,
+            cache_salt,
         )
     }
 
@@ -1290,7 +1507,7 @@ impl CompletionLaneHost for Serving {
 
     fn completion_store(&mut self, lane: &mut Live, arm: StateArm, store_prefix: bool) -> bool {
         let stored = store_prefix
-            && self.prefix_store(
+            && self.prefix_store_with_salt(
                 &lane.ids,
                 lane.cache_boundary,
                 lane.session_boundary,
@@ -1303,6 +1520,7 @@ impl CompletionLaneHost for Serving {
                 arm,
                 &[],
                 false,
+                lane.cache_salt,
             );
         if stored {
             self.stamp_snapshot_writer(
@@ -1367,6 +1585,10 @@ pub(crate) fn admit_completion_lane_with(
     choice_index: usize,
 ) -> Result<Live, CompletionGroupRefusal> {
     let budget = input.budget.max(1) as u32;
+    // `(prompt_index * n + choice_index)` is the official per-generation
+    // index; `prepare_inference` adds it to the request seed so every choice
+    // starts a different stream (`helios/src/server/request.rs:314-315`,
+    // commit `18b16e17`).
     let mut sampling = input.sampling;
     sampling.seed = sampling.seed.wrapping_add(index as u64);
     if let Some(message) = host.completion_context_message(input.ids.len(), input.budget, slot) {
@@ -1381,6 +1603,7 @@ pub(crate) fn admit_completion_lane_with(
         plan.request.stream,
         input.reasoning_expected,
         page_base,
+        input.cache_salt,
     ) {
         Ok(admission) => admission,
         Err(PrefixNoRow) => {
@@ -1466,9 +1689,10 @@ pub(crate) fn admit_completion_lane_with(
     }
     Ok(Live {
         sink: LaneSink::new(conn).at_slot(slot as i64),
-        req,
+        lane_uid: crate::dual_mode::live::next_live_lane_uid(),
+        req: req.into(),
         reply: LaneReply::Chat,
-        ids: input.ids,
+        ids: Arc::new(input.ids),
         budget,
         eos: input.eos,
         holdback: TokenHoldback::new(&input.token_stops),
@@ -1483,6 +1707,7 @@ pub(crate) fn admit_completion_lane_with(
         tool: false,
         native: None,
         reasoning_expected: input.reasoning_expected,
+        cache_salt: input.cache_salt,
         logprob_answer_started: true,
         streaming: plan.request.stream,
         sent: 0,
@@ -1490,8 +1715,17 @@ pub(crate) fn admit_completion_lane_with(
         gone: false,
         cache_boundary: resume.prefix_len,
         session_boundary: input.session_boundary,
+        own_session_boundary: input.session_boundary,
+        replay_anchor: 0,
+        structural_shared_boundary: 0,
+        dual_checkpoint: None,
+        probed_trailing_anchor: None,
+        suppressed_trailing_anchor: None,
         // A literal completion prompt has no rendered assistant marker.
         exact_end_ok: false,
+        cold_reply_head: false,
+        cold_shared_head: false,
+        shared_head_pioneer: None,
         resume,
         prefix_ticket,
         hit_refused: false,
@@ -1499,6 +1733,9 @@ pub(crate) fn admit_completion_lane_with(
         pages,
         pool_lease,
         prefix_tag: 0,
+        published_prefix_pages: 0,
+        early_prefix_attempted: false,
+        early_prefix_slot: None,
         slot: slot as i64,
         state_slot: host.completion_live_state_row(slot as i64),
         pending: -1,
@@ -1517,6 +1754,7 @@ pub(crate) fn admit_completion_lane_with(
         reasoning_sent: 0,
         stream_keepalive: std::time::Duration::ZERO,
         include_usage: plan.request.include_usage,
+        include_timings: plan.include_timings,
         continuous_usage_stats: plan.request.continuous_usage_stats,
         stream_usage_sent: 0,
         completion: Some(CompletionLane {
@@ -1528,6 +1766,7 @@ pub(crate) fn admit_completion_lane_with(
             store_prefix: choice_index == 0 && prompt_index == distinct_prompt,
             echo_sent: false,
         }),
+        chat_group: None,
         generated: 0,
         prefill: None,
         per_request: RequestTiming {
@@ -1542,8 +1781,14 @@ pub(crate) fn admit_completion_lane_with(
         host_origin: admission.host_origin,
         prefill_cohort: 1,
         failure: None,
+        failure_bundle: None,
         lanes_at_admission: host.completion_lanes_at_admission(),
         session: None,
+        images: Vec::new(),
+        media: crate::modality::MediaSpans::default(),
+        had_images: false,
+        vision_feature_lease: None,
+        sharded_kv_active: false,
         active: host.completion_active(),
     })
 }
@@ -1727,7 +1972,7 @@ pub(crate) fn drive_completion_group(
             return Ok(());
         }
         // A stop abandons the whole group before another wave is admitted
-        //. A later wave would stage a fresh cohort and
+        // (#563, review 3604/3612). A later wave would stage a fresh cohort and
         // launch a step after the flag, which is the same hazard the batch
         // driver's loop-top check closes: on the world-less path nothing else
         // fails the step. `release_completion` is this driver's terminal
@@ -1854,7 +2099,7 @@ pub(crate) fn drive_completion_group(
                 break;
             }
             // The batch driver's loop-top check, at this driver's inner seam
-            //. Without it a stop that lands in
+            // (#563, review 3604/3612). Without it a stop that lands in
             // `finish_completion` leaves the group decoding: `finish_completion`
             // -> `fence_prefetch_naming` abandons the armed successor (and may
             // clear `dense_inflight`), then the next `decode_completion` stages

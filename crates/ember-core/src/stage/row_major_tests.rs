@@ -1,3 +1,4 @@
+//! The row-major image tests, moved out of `stage.rs` unchanged.
     use super::*;
     use crate::vision::{preprocess_row_major, RowMajorTokens};
 

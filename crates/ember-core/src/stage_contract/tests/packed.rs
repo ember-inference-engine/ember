@@ -23,6 +23,10 @@
         );
     }
 
+    /// A chunk one token wider than the captured buffer must be refused before
+    /// the copy, not written past the allocation. The 134th row is exactly the
+    /// boundary the #255 full-run receipt shows (all 58 failures are >=134
+    /// prompt tokens; all 1261 completions are <=133).
     #[test]
     fn a_packed_write_past_its_buffer_is_refused() {
         let tokens: Vec<u32> = (0..134).collect();

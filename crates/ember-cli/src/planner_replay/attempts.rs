@@ -4,6 +4,7 @@
 //! execution result and its lane rows. A `terminal` carries only the factual
 //! disposition of a launched attempt whose custody ended before a read or
 //! commit; it is not an outcome, invents no yield and must carry no lane row.
+use crate::mtp_cohort::LaneMask;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
@@ -53,7 +54,7 @@ pub(super) struct TypedIdentity {
     pub(super) selected_graph: Option<String>,
     pub(super) executed_graph: Option<String>,
     pub(super) mask: Vec<usize>,
-    pub(super) mask_bits: u64,
+    pub(super) mask_bits: LaneMask,
     pub(super) lengths: Vec<Option<usize>>,
     pub(super) slots: Vec<i64>,
     pub(super) generations: Vec<i64>,
@@ -84,7 +85,7 @@ pub(super) struct RawTypedLaunch {
     #[serde(default)]
     executed_graph: PresentOption<String>,
     mask: Vec<usize>,
-    mask_bits: u64,
+    mask_bits: LaneMask,
     lengths: Vec<Option<usize>>,
     slots: Vec<i64>,
     generations: Vec<i64>,
@@ -152,7 +153,7 @@ pub(super) struct RawTypedOutcome {
     #[serde(default)]
     executed_graph: PresentOption<String>,
     mask: Vec<usize>,
-    mask_bits: u64,
+    mask_bits: LaneMask,
     lengths: Vec<Option<usize>>,
     slots: Vec<i64>,
     generations: Vec<i64>,
@@ -484,4 +485,106 @@ fn verify_value_keys(event: &'static str, id: u64, launch: &Value, data: &Value)
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn launch_json(attempt: u64, mask: &[usize], mask_bits: Value) -> Value {
+        json!({
+            "attempt": attempt,
+            "queued": false,
+            "kind": "spec",
+            "sequence": attempt as i64,
+            "decision_id": 1u64,
+            "role": "primary",
+            "group": 0u64,
+            "stage": null,
+            "step": 1u64,
+            "round": 1u64,
+            "selected_graph": "speculative512x1",
+            "executed_graph": "speculative512x1",
+            "mask": mask,
+            "mask_bits": mask_bits,
+            "lengths": [1],
+            "slots": [0],
+            "generations": [1],
+            "submitted": mask.len(),
+            "build": false,
+        })
+    }
+
+    #[test]
+    fn typed_and_dynamic_attempts_accept_legacy_u64_and_512_lane_mask_bits() {
+        // Legacy C1-C64 plain u64 wire format round-trips through typed + dynamic paths.
+        let low_bits = json!(1u64 | (1u64 << 63));
+        let low_launch = launch_json(1, &[0, 63], low_bits.clone());
+        let mut low_out = launch_json(1, &[0, 63], low_bits);
+        low_out["result"] = json!("success");
+
+        let mut attempts = Attempts::default();
+        let typed_l = serde_json::from_value::<RawTypedLaunch>(low_launch.clone())
+            .unwrap()
+            .into_typed()
+            .unwrap();
+        let typed_o = serde_json::from_value::<RawTypedOutcome>(low_out.clone())
+            .unwrap()
+            .into_typed()
+            .unwrap();
+        assert_eq!(typed_l.identity.mask_bits, 1u64 | (1u64 << 63));
+        attempts.launch_typed(typed_l).unwrap();
+        attempts.outcome_typed(&typed_o).unwrap();
+        attempts.finish(false).unwrap();
+
+        // Wide 512-lane `[u64; 8]` wire format matches in both typed and mixed dynamic paths.
+        let wide_bits = json!([1u64, 1u64, 0u64, 0u64, 1u64, 0u64, 0u64, 1u64 << 63]);
+        let wide_mask = &[0usize, 64, 256, 511];
+        let wide_launch = launch_json(2, wide_mask, wide_bits.clone());
+        let mut wide_out = launch_json(2, wide_mask, wide_bits);
+        wide_out["result"] = json!("success");
+
+        let mut wide_attempts = Attempts::default();
+        let typed_wl = serde_json::from_value::<RawTypedLaunch>(wide_launch.clone())
+            .unwrap()
+            .into_typed()
+            .unwrap();
+        let typed_wo = serde_json::from_value::<RawTypedOutcome>(wide_out.clone())
+            .unwrap()
+            .into_typed()
+            .unwrap();
+        assert_eq!(
+            typed_wl.identity.mask_bits.iter_ones().collect::<Vec<_>>(),
+            vec![0, 64, 256, 511]
+        );
+        wide_attempts.launch_typed(typed_wl).unwrap();
+        wide_attempts.outcome_typed(&typed_wo).unwrap();
+        wide_attempts.finish(false).unwrap();
+
+        // Dynamic launch closed by typed outcome must also match identical wide mask_bits.
+        let mut mixed = Attempts::default();
+        mixed.launch(wide_launch.clone()).unwrap();
+        mixed.outcome_typed(&typed_wo).unwrap();
+        mixed.finish(false).unwrap();
+
+        // Mutating bit 511 -> bit 510 must be rejected.
+        let mut tampered_attempts = Attempts::default();
+        let typed_wl2 = serde_json::from_value::<RawTypedLaunch>(wide_launch)
+            .unwrap()
+            .into_typed()
+            .unwrap();
+        let mut bad_out = wide_out;
+        bad_out["mask_bits"] = json!([1u64, 1u64, 0u64, 0u64, 1u64, 0u64, 0u64, 1u64 << 62]);
+        let typed_bad = serde_json::from_value::<RawTypedOutcome>(bad_out)
+            .unwrap()
+            .into_typed()
+            .unwrap();
+        tampered_attempts.launch_typed(typed_wl2).unwrap();
+        let err = tampered_attempts.outcome_typed(&typed_bad).unwrap_err();
+        assert!(
+            err.to_string().contains("changed launch mask_bits"),
+            "unexpected error: {err}"
+        );
+    }
 }

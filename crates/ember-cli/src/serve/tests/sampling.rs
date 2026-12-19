@@ -46,7 +46,7 @@ fn a_zero_temperature_lane_on_the_dsv41_window_stages_the_greedy_triple() {
 }
 
 /// A raw `temperature: 0` outside the DSV41 window keeps the package's
-/// clamp/pin result and is not greedy: Qwen 3.8 stages
+/// clamp/pin result and is not greedy (`docs/637` §Scope): Qwen 3.8 stages
 /// 0.7, GLM 5.3 0.95, and the current range-less DSV41 package 1.0.
 #[test]
 fn a_zero_temperature_outside_the_dsv41_window_is_not_greedy() {

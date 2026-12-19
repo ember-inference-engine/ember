@@ -5,6 +5,7 @@
 disallowed-methods = [
     { path = "ember_cuda::Cuda::copy_dtoh", reason = "read through session::readback::Device at a named Site" },
     { path = "ember_cuda::Cuda::copy_dtoh_async", reason = "read through session::readback::Device at a named Site" },
+    { path = "ember_cuda::Cuda::copy_dtoh_batch_async", reason = "read through session::readback::Device at a named Site" },
     { path = "ember_cuda::Cuda::copy_dtoh_in_context", reason = "read through session::readback::Device at a named Site" },
     { path = "ember_cuda::Cuda::copy_dtoh_on", reason = "read through session::readback::Device at a named Site" },
 ]

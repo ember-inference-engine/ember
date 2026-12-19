@@ -1,5 +1,8 @@
 //! World-front unit tests, split by subject.
 //!
+//! Each subject file owns its own fixtures; the hub re-exports the hub items and
+//! every subject's helpers, so one `use super::*;` gives a test the same scope
+//! the single inline test module had.
 pub(super) use super::*;
 /// The `[ front ]` line is a new observable only when `EMBER_TRACE_WAVE`
 /// is on: the default boot must not gain a line. The child is the crate's

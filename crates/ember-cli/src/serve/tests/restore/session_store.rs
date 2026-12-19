@@ -3,7 +3,7 @@ use super::*;
 
 /// Every early gate in `prefix_store` moves the suppressed-store counter
 /// once, under a stable reason. A suppressed store used to be silent, so a
-/// replay could not attribute a hit-rate drop.
+/// replay could not attribute a hit-rate drop (docs/479 risk 3).
 #[test]
 fn a_suppressed_session_store_is_counted_by_reason() {
     let page = 16usize;
@@ -674,6 +674,12 @@ fn a_turn_never_advertises_the_generated_answer() {
     );
 }
 
+/// Which launched rows the validator owns, and what each must report
+/// (`helios/src/scheduler.rs:2377-2397`). A snapshot's endpoint is the one
+/// the ladder staged, so a session-ladder checkpoint after a decode step is
+/// checked at its own boundary rather than at the prompt's end; a vision
+/// launch is deliberately not checked because Ember stages no request-row
+/// command for it.
 #[test]
 fn state_transfer_facts_name_the_endpoint_each_launch_staged() {
     use crate::contract_stage::kind;
@@ -725,7 +731,7 @@ fn state_transfer_facts_name_the_endpoint_each_launch_staged() {
     assert_eq!(facts("absent", None), None, "an unknown graph owns no row");
 }
 
-/// Issue row 27, at the decision the ladder makes: a restore row left
+/// Issue #402 row 27, at the decision the ladder makes: a restore row left
 /// at another endpoint with status 2 is refused, and the refusal is a
 /// re-plan (a refused hit) on a boot whose request owns its whole page
 /// window, or a typed end everywhere else. Before this, only `status == 3`
@@ -837,9 +843,9 @@ fn a_restore_row_at_another_endpoint_replans_the_hit_as_a_full_prefill() {
 /// A status-3 init or snapshot that still carries the previous launch's
 /// generation/sequence keeps the documented status-3 retry.
 ///
-/// This is the exact shape records: the second request's `init1`
+/// This is the exact shape docs/24 records: the second request's `init1`
 /// "still reports status 3 with the previous row's counters"
-///  and "with a generation that never
+/// (docs/24-frame-builder.md:567) and "with a generation that never
 /// advances" (`:652`). The official predicate checks attribution before the
 /// status-3 exception, so `validate_state_transfer` refuses this row; the
 /// ladder's policy must not, or the retry seam never runs.
@@ -1026,6 +1032,13 @@ fn a_state_refusal_continues_the_ladder_and_the_next_step_plan_retires_it() {
     );
 }
 
+/// A restore one rank reads back as not its own must not shorten that
+/// rank's ladder: the peers keep launching the suffix, and a rank that
+/// stopped would leave the world at the launch gate. All four ranks run
+/// the same rungs, the next plan retires the lane on every rank, and every
+/// rank answers the same terminal bytes for it. At `0f57fbf5` rank 2
+/// stopped after the refused rung (one launch; peers three) and the plan
+/// carried only a slot.
 #[test]
 fn a_refused_restore_keeps_every_rank_lockstep_and_answers_identically() {
     use crate::contract_stage::kind;
@@ -1067,6 +1080,7 @@ fn a_refused_restore_keeps_every_rank_lockstep_and_answers_identically() {
                 lane.stamp = stamp;
                 let mut state = PrefillState {
                     frame: ember_core::Frame::default(),
+                    local_launches: Default::default(),
                     reports: vec![
                         transfer_report("restore1", 7, None),
                         transfer_report("prefill64", 7, None),
@@ -1079,6 +1093,8 @@ fn a_refused_restore_keeps_every_rank_lockstep_and_answers_identically() {
                     prearmed: None,
                     whole_ladder: true,
                     staging: Default::default(),
+                    page_table_window_len: 0,
+                    virtual_transfers: Default::default(),
                 };
                 // The wave commits the SSE header before the step-0 plan,
                 // so the retirement is a streamed terminal frame, not a
@@ -1184,6 +1200,22 @@ fn a_refused_restore_keeps_every_rank_lockstep_and_answers_identically() {
     );
 }
 
+/// A refused restore's suffix still launches on the refusing rank, but
+/// nothing it produces is this request's answer. Two ranks drive the real
+/// ladder: the refusing rank reads a refused restore row and then runs two
+/// sampling suffix rungs - the first publishes nothing (the sampler's
+/// fail-closed return, which leaves the suffix-local failure), the second
+/// publishes a token from the refused state - while the peer publishes on
+/// both. The refusing rank must publish none of it, keep running every
+/// rung, and answer the same terminal bytes as the peer: the world refusal
+/// replaces the suffix-local failure the settlement recorded.
+///
+/// At `2cf7933a` `stream_delta` published the refused state's token (the
+/// comments calling it discarded were false) and `retire_planned_lanes`
+/// kept the lane-local failure (`lane.failure.is_none()`), so the refusing
+/// rank answered `sampling_no_publication` while its peer answered
+/// `WorldRestoreRefused`. The committed four-rank test could not see it:
+/// its scripted ladder returned before the suffix publication code.
 #[test]
 fn a_refused_restore_publishes_nothing_and_the_world_refusal_wins() {
     use crate::contract_stage::kind;
@@ -1245,6 +1277,7 @@ fn a_refused_restore_publishes_nothing_and_the_world_refusal_wins() {
                 lane.stamp = stamp;
                 let state = PrefillState {
                     frame: ember_core::Frame::default(),
+                    local_launches: Default::default(),
                     reports: vec![
                         transfer_report("restore1", 7, None),
                         sampling_report("prefill64", 7),
@@ -1257,6 +1290,8 @@ fn a_refused_restore_publishes_nothing_and_the_world_refusal_wins() {
                     prearmed: None,
                     whole_ladder: true,
                     staging: Default::default(),
+                    page_table_window_len: 0,
+                    virtual_transfers: Default::default(),
                 };
                 // The wave commits the SSE header before the step-0 plan,
                 // so the refusal is a streamed terminal frame, not a fresh

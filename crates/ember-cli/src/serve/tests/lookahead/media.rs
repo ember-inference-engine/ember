@@ -1,3 +1,4 @@
+//! The `lookahead` media tests; split out of `lookahead.rs` unchanged.
 use super::*;
 
 #[test]
@@ -8,7 +9,7 @@ fn production_handle_request_image_chat_admits_media_at_the_sink() {
         .map(|ch| ids[&ch.chars().next().unwrap()])
         .collect::<Vec<_>>();
     let mut serving = replay_serving(false, &tokens, true);
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/api/quad64.png");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/quad64.png");
     let (buffered, content, finish, _frames) = handle_buffered_and_stream(
         &mut serving,
         "/v1/chat/completions",
@@ -47,7 +48,7 @@ fn production_handle_request_dsv41_image_chat_admits_the_row_major_span() {
         .map(|ch| ids[&ch.chars().next().unwrap()])
         .collect::<Vec<_>>();
     let mut serving = replay_dsv41_serving(&tokens, false);
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/api/quad64.png");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/quad64.png");
     let body = response_body(&run_handle_request(
         &mut serving,
         "/v1/chat/completions",
@@ -82,7 +83,7 @@ fn a_live_dsv41_image_request_builds_the_chat_input_by_declared_placeholder_id()
     let serving = replay_dsv41_live_serving(&[1], false);
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/api/half_left-384.png"
+        "/../../tools/acceptance/fixtures/vision/half_left-384.png"
     );
     let body = serde_json::json!({
         "messages": [{"role": "user", "content": [{"type": "text", "text": "what do you see?"},
@@ -129,7 +130,7 @@ fn production_handle_request_serves_the_live_packages_image_marker_by_id() {
         .stage_prefill = true;
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/api/half_left-384.png"
+        "/../../tools/acceptance/fixtures/vision/half_left-384.png"
     );
     let reply = run_handle_request(
         &mut serving,
@@ -162,8 +163,13 @@ fn production_handle_request_serves_the_live_packages_image_marker_by_id() {
     );
 }
 
+/// The exact request chat-demo's first chat sends, on the DeepSeek path:
+/// no `max_tokens`, no `anthropic-version`, a `latest_reminder` turn, the
+/// server tool declarations, `safety_check` and `title`. It must reach the
+/// production renderer (not be refused as an unknown field) and stream the
+/// ordinary Anthropic lifecycle.
 #[test]
-fn production_deepseek_messages_request_streams_a_first_turn() {
+fn production_deepseek_messages_request_streams_chat_demos_first_turn() {
     let (_tokenizer, ids) = replay_tokenizer();
     let tokens = ["h", "i"]
         .iter()
@@ -172,10 +178,10 @@ fn production_deepseek_messages_request_streams_a_first_turn() {
     let mut serving = replay_dsv41_serving(&tokens, false);
     // The client's first request verbatim.
     let body = serde_json::json!({
-        "model": "replay-model",
-        "system": "You are a helpful assistant.",
+        "model": "deepseek-flash",
+        "system": "该助手为DeepSeek，由深度求索公司创造。",
         "messages": [
-            {"role": "latest_reminder", "content": "Monday, English"},
+            {"role": "latest_reminder", "content": "2026-11-16,Monday,,Web,English"},
             {"role": "user", "content": "hello"}
         ],
         "thinking": {"type": "disabled"},
@@ -209,6 +215,10 @@ fn production_deepseek_messages_request_streams_a_first_turn() {
     assert!(!reply.contains("\"type\":\"error\""), "{reply}");
 }
 
+/// The DeepSeek surface's other two path rules: chat-demo's key probe is
+/// `GET /models` with `Authorization: Bearer`, and an absent
+/// `anthropic-version` is accepted there but not on Anthropic's own
+/// `/v1/messages`. A present wrong version is refused on both.
 #[test]
 fn the_deepseek_paths_map_to_the_one_messages_implementation() {
     let mut serving = replay_dsv41_serving(&[], false);
@@ -226,7 +236,7 @@ fn the_deepseek_paths_map_to_the_one_messages_implementation() {
     assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
 
     let body = serde_json::to_vec(&serde_json::json!({
-        "model": "replay-model",
+        "model": "deepseek-flash",
         "messages": [{"role": "user", "content": "hi"}],
     }))
     .expect("json");
@@ -281,8 +291,8 @@ fn a_token_hashes_boot_answers_the_matching_token_and_refuses_the_rest() {
     std::fs::write(
         &path,
         format!(
-            "# per-host digests\nclient-a {}\n",
-            hex::encode(sha2::Sha256::digest(b"example-a"))
+            "# per-host digests\ncell-a {}\n",
+            hex::encode(sha2::Sha256::digest(b"sk-cell-a"))
         ),
     )
     .expect("write");
@@ -297,7 +307,7 @@ fn a_token_hashes_boot_answers_the_matching_token_and_refuses_the_rest() {
         "GET",
         "/models",
         Vec::new(),
-        "Authorization: Bearer example-a\r\n",
+        "Authorization: Bearer sk-cell-a\r\n",
     );
     assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
     let refused = run_handle_request_raw(
@@ -305,7 +315,7 @@ fn a_token_hashes_boot_answers_the_matching_token_and_refuses_the_rest() {
         "GET",
         "/models",
         Vec::new(),
-        "Authorization: Bearer example-b\r\n",
+        "Authorization: Bearer sk-cell-b\r\n",
     );
     assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
     assert!(
@@ -323,7 +333,7 @@ fn a_token_hashes_boot_answers_the_matching_token_and_refuses_the_rest() {
         "GET",
         "/api/tags",
         Vec::new(),
-        "Authorization: Bearer example-a\r\n",
+        "Authorization: Bearer sk-cell-a\r\n",
     );
     assert!(tags.starts_with("HTTP/1.1 200"), "{tags}");
 }
@@ -361,7 +371,7 @@ fn a_deepseek_preflight_and_stream_carry_the_configured_cors_grant() {
         );
 
     let body = serde_json::to_vec(&serde_json::json!({
-        "model": "replay-model",
+        "model": "deepseek-flash",
         "messages": [{"role": "user", "content": "hi"}],
         "stream": true,
     }))
@@ -412,6 +422,10 @@ pub(crate) fn multipart_file_body(
     body
 }
 
+/// chat-demo's attachment path end to end at the HTTP seam: upload a
+/// Markdown document, ask a Messages request that names its `file_id`, and
+/// see the same token count as the inlined text. The upload is scoped to
+/// the credential, and delete removes the id for every later reference.
 #[test]
 fn the_files_route_inlines_a_document_in_messages() {
     let mut serving = replay_dsv41_serving(&[], false);
@@ -533,8 +547,13 @@ fn the_files_route_inlines_a_document_in_messages() {
     );
 }
 
+/// The turn chat-demo performs, over the real front: preflight the upload
+/// from the page origin, upload a Markdown document with the client's
+/// `user_data` purpose, then stream a Messages request that names the
+/// `file_id`. The replay model answers "hi"; the smoke is that the upload,
+/// the block resolution, the grant and the SSE writer compose end to end.
 #[test]
-fn the_sample_client_attachment_turn_streams_an_answer() {
+fn the_chat_demo_attachment_turn_streams_an_answer() {
     use std::io::{Read as _, Write as _};
 
     let (_tokenizer, ids) = replay_tokenizer();
@@ -609,7 +628,7 @@ fn the_sample_client_attachment_turn_streams_an_answer() {
     let id = file["id"].as_str().expect("file id").to_string();
 
     let body = serde_json::json!({
-        "model": "replay-model",
+        "model": "deepseek-flash",
         "stream": true,
         "messages": [{
             "role": "user",
@@ -667,9 +686,16 @@ fn the_sample_client_attachment_turn_streams_an_answer() {
     assert!(reply.contains("message_stop"), "{reply}");
 }
 
+/// The two attachment kinds this build cannot render are refused by name
+/// before tokenization: a PDF because no text extractor is linked, an image
+/// because the Messages surface serves no vision lane. chat-demo renders
+/// both as the error message on the turn.
 #[test]
 fn a_pdf_or_image_file_is_refused_by_name() {
     let mut serving = replay_dsv41_serving(&[], false);
+    // chat-demo uploads PDF/Word/PowerPoint with the layout-recognition
+    // purpose. No parser is linked, and the wording is its parse-failure
+    // card, not a generic upload error.
     let pdf = multipart_file_body(
         "B",
         Some("rich_layout_recognition"),
@@ -761,6 +787,7 @@ pub(crate) fn spawn_front_dispatch(
     let addr = listener.local_addr().expect("addr");
     let (tx, work) = std::sync::mpsc::sync_channel::<Job>(16);
     let config = front::FrontConfig {
+        world: None,
         limit: std::sync::Arc::new(crate::accept::Limit::bounded(8).expect("limit")),
         read_timeout: std::time::Duration::from_secs(5),
         pending_limit: 8,
@@ -774,6 +801,8 @@ pub(crate) fn spawn_front_dispatch(
         self_test: None,
         lane_witness: Default::default(),
         drain: &crate::serve::drain::GLOBAL,
+        dp_ep_pre_prep: None,
+        discovery: None,
     };
     std::thread::spawn(move || {
         front::run_front(listener, tx, config, std::time::Instant::now()).expect("front runs");
@@ -800,6 +829,12 @@ pub(crate) fn spawn_front_dispatch(
     addr
 }
 
+/// `GET /models` is chat-demo's key probe and the browser makes it from its
+/// page origin, so the front path must carry the grant, not only a direct
+/// `handle_request` call. Both spellings are driven through the real accept
+/// front: the route answer echoes the listed origin with `Vary: Origin`,
+/// an unlisted origin is served without a grant, and the preflight on the
+/// same path is answered after the front's handoff.
 #[test]
 fn the_models_key_probe_carries_the_cors_grant_through_the_accept_front() {
     use std::io::Write as _;
@@ -898,7 +933,7 @@ fn production_handle_request_dsv41_two_images_accumulate_feature_rows() {
         .map(|ch| ids[&ch.chars().next().unwrap()])
         .collect::<Vec<_>>();
     let mut serving = replay_dsv41_serving(&tokens, false);
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/api/quad64.png");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/quad64.png");
     let body = response_body(&run_handle_request(
         &mut serving,
         "/v1/chat/completions",

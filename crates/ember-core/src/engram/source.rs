@@ -6,7 +6,7 @@
 //! coalesced:
 //!
 //! * duplicate row ids in one request are read once (scatter-written to each
-//!   position they occupy;
+//!   position they occupy);
 //! * distinct misses are sorted and merged into maximal runs of adjacent
 //!   rows, one contiguous read per run per plane;
 //! * a bounded cache holds the last [`CACHE_ROWS`] rows per table so a
@@ -27,22 +27,26 @@
 
 use super::PlaneRef;
 use crate::{Error, Result};
+use std::cell::UnsafeCell;
 use std::fs::File;
+use std::mem::MaybeUninit;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 #[rustfmt::skip]
 mod backing;
+mod cached_stage;
 
 use backing::{Backing, HugePlane};
-pub use backing::{FileExtent, MappedWeights};
+pub use backing::{FileExtent, ForegroundGatherGuard, MappedWeights};
+use cached_stage::StageScratch;
 
 /// Rows held per table.
 ///
 /// One prompt token hashes to 24 rows (three orders × eight heads) per
 /// table, so a 4,096-token prefill asks for about 98,304 distinct rows and a
 /// 131,072-token prompt for about 3.1 M. The cache is the cross-lane working
-/// set: deployment requests share almost every n-gram row even when their first
+/// set: fleet requests share almost every n-gram row even when their first
 /// tokens differ, and a cache smaller than one prompt makes every warm lane
 /// re-read the prompt from disk. 4,194,304 rows holds a 128k prompt's rows
 /// (~1.1 GiB per table at 256 B weights + 8 B scales, plus map overhead) and
@@ -64,15 +68,86 @@ pub const STAGE_CHUNK_BYTES: u64 = 4 << 20;
 
 /// Rows at which a populated-mapping stage is split across readers.
 ///
-/// A 512-token window is 12,288 compact rows per table and already spends
-/// more time waiting on random-row memory latency than a thread scope costs;
-/// a decode round's 24–768 rows stays on the sequential path.
-const PARALLEL_MIN_ROWS: usize = 8_192;
+/// Decode steps (C1: 6-48 rows, C32: 1,536 rows on TP4 compact DSV4.1) stay
+/// strictly below this cutoff and run sequentially with zero helper wake cost.
+/// From 2,048 rows up (`prefill512`=3,072, `prefill1024`=6,144,
+/// `prefill2048`=12,288, `prefill4096`=24,576 rows), the lock-free persistent
+/// [`DirectGatherPool`] overlaps random DRAM/TLB misses across workers without
+/// mutating mutexes on back-to-back chunks.
+const PARALLEL_MIN_ROWS: usize = 2_048;
+
+/// Minimum worker count for parallel direct gathers on an unpopulated `mmap`
+/// (`>= PARALLEL_MIN_ROWS` rows). Overlapping cold random page faults across
+/// four threads avoids QD=1 NVMe stalls when medium prefills (such as the
+/// boot self-test's ~6,500-row tool step) run while the boot warm is still
+/// reading dropped/cold pages.
+const COLD_PARALLEL_WORKERS: usize = 4;
+
+/// Stop-check cadence (in rows) for parallel direct gathers on an unpopulated
+/// `mmap`, so SIGINT or prefetch abandonment observes cancellation within a
+/// handful of cold faults rather than waiting for 16,384 rows.
+const COLD_STOP_CHUNK_ROWS: usize = 256;
+
+/// Per-worker destination weight byte floor at which `gather_direct_fixed`
+/// switches from temporal copies to AVX2/SSE2 non-temporal streaming stores
+/// (`_mm256_stream_si256` / `_mm_stream_si128`) followed by `_mm_sfence()`.
+///
+/// The destination is write-only pinned (`WRITECOMBINED`) or staging host
+/// memory consumed by GPU DMA, never read back by the CPU. The previous
+/// 4 MiB per-slice floor silently disabled NT stores on every TP4 compact
+/// `prefill1024` (1.5 MiB), `prefill2048` (1.5 MiB/worker), and `prefill4096`
+/// (3.0 MiB/worker at 2 workers, 1.5 MiB/worker at 4 workers). 256 KiB keeps
+/// small C1-C16 decode gathers free of `_mm_sfence` overhead while engaging
+/// 256-bit AVX2 NT streaming stores across every prefill slice and C32 wide
+/// decode gather.
+#[cfg(target_arch = "x86_64")]
+const NT_MIN_BYTES: usize = 256 << 10;
+
+/// Zero-`unsafe` SplitMix64 hasher for internal `u64` Engram row IDs, avoiding
+/// SipHash-1-3 overhead on hot [`RowCache`] lookups/inserts (up to 4.19M rows).
+#[derive(Default)]
+struct RowIdHasher(u64);
+
+impl std::hash::Hasher for RowIdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        let mut z = self.0.wrapping_add(i).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.0 = z ^ (z >> 31);
+    }
+}
+
+type RowIdMap<V> = std::collections::HashMap<u64, V, std::hash::BuildHasherDefault<RowIdHasher>>;
+
+/// Sentinel slot index indicating no neighbor in [`RowCache`]'s intrusive LRU list.
+const LRU_NONE: u32 = u32::MAX;
+
+/// Intrusive doubly-linked LRU node parallel to `weight_slab`/`scale_slab`.
+#[derive(Debug, Clone, Copy)]
+struct LruNode {
+    row: u64,
+    stamp: u64,
+    prev: u32,
+    next: u32,
+}
 
 /// Metadata for one cached row stored inside [`RowCache`]'s contiguous byte slabs.
 #[derive(Debug, Clone, Copy)]
 struct CachedMeta {
-    /// Dense slot index in `weight_slab` and `scale_slab`.
+    /// Dense slot index in `weight_slab`, `scale_slab`, and `lru_nodes`.
     slot: u32,
     /// Logical clock value of the last hit or insert. Eviction takes the
     /// smallest unpinned stamp, so a prompt's working set that is still being
@@ -81,25 +156,36 @@ struct CachedMeta {
     /// How many in-flight gathers still need this row. A pinned row is never
     /// evicted; dropping the last [`RowPins`] makes it evictable again.
     pins: u32,
+    /// True iff `slot` is linked in the monotonic `lru_head..=lru_tail` list.
+    /// Pinned rows and unpinned rows with historical stamps waiting in
+    /// `reentered` keep `in_lru == false`.
+    in_lru: bool,
 }
 
-/// Bounded row cache with O(1) lookup, recency stamps, pinning, and flat
-/// slab storage (two contiguous byte slabs instead of two heap `Vec`s per row).
+/// Bounded row cache with O(1) SplitMix64 lookup, O(1) intrusive doubly-linked
+/// LRU, pinning, and flat slab storage (two contiguous byte slabs instead of
+/// two heap `Vec`s per row).
 ///
-/// The old `VecDeque` scan was linear in the cache size, which made a large
-/// bound counterproductive. Recency is a monotonic stamp in each entry plus
-/// a min-heap of `(stamp, row)` for eviction; lazy deletion discards stamps
-/// that were superseded by a hit. A pinned row (a submitted gather's
-/// prefetched block) is skipped by eviction until the gather is consumed.
+/// Normal unpinned hits and inserts run in strict O(1) with zero heap pushes
+/// and zero stop-the-world heap consolidations. Rows that are pinned and later
+/// unpinned with a stamp older than `lru_head` enter a tiny auxiliary min-heap
+/// (`reentered`); `trim` compares `lru_tail`'s stamp against `reentered`'s
+/// minimum stamp so exact global minimum-stamp eviction is preserved without
+/// `O(M * P)` pinned thrashing.
 #[derive(Debug)]
 struct RowCache {
-    rows: std::collections::HashMap<u64, CachedMeta>,
+    rows: RowIdMap<CachedMeta>,
     weight_slab: Vec<u8>,
     scale_slab: Vec<u8>,
+    lru_nodes: Vec<LruNode>,
+    lru_head: u32,
+    lru_tail: u32,
     weight_row: usize,
     scale_row: usize,
     free_slots: Vec<u32>,
-    evict: std::collections::BinaryHeap<std::cmp::Reverse<(u64, u64)>>,
+    /// Auxiliary min-heap of `(stamp, row)` for unpinned rows whose latest
+    /// stamp predates `lru_head` (empty on normal unpinned hit/insert traffic).
+    reentered: std::collections::BinaryHeap<std::cmp::Reverse<(u64, u64)>>,
     clock: u64,
     limit: usize,
     pinned_count: usize,
@@ -114,17 +200,54 @@ impl Default for RowCache {
 impl RowCache {
     fn new(limit: usize) -> Self {
         Self {
-            rows: std::collections::HashMap::new(),
+            rows: RowIdMap::default(),
             weight_slab: Vec::new(),
             scale_slab: Vec::new(),
+            lru_nodes: Vec::new(),
+            lru_head: LRU_NONE,
+            lru_tail: LRU_NONE,
             weight_row: 0,
             scale_row: 0,
             free_slots: Vec::new(),
-            evict: std::collections::BinaryHeap::new(),
+            reentered: std::collections::BinaryHeap::new(),
             clock: 0,
             limit: limit.max(1),
             pinned_count: 0,
         }
+    }
+
+    #[inline]
+    fn lru_push_front(&mut self, slot: u32, row: u64, stamp: u64) {
+        let old_head = self.lru_head;
+        self.lru_nodes[slot as usize] = LruNode {
+            row,
+            stamp,
+            prev: LRU_NONE,
+            next: old_head,
+        };
+        if old_head != LRU_NONE {
+            self.lru_nodes[old_head as usize].prev = slot;
+        } else {
+            self.lru_tail = slot;
+        }
+        self.lru_head = slot;
+    }
+
+    #[inline]
+    fn lru_unlink(&mut self, slot: u32) {
+        let node = self.lru_nodes[slot as usize];
+        if node.prev != LRU_NONE {
+            self.lru_nodes[node.prev as usize].next = node.next;
+        } else {
+            self.lru_head = node.next;
+        }
+        if node.next != LRU_NONE {
+            self.lru_nodes[node.next as usize].prev = node.prev;
+        } else {
+            self.lru_tail = node.prev;
+        }
+        self.lru_nodes[slot as usize].prev = LRU_NONE;
+        self.lru_nodes[slot as usize].next = LRU_NONE;
     }
 
     /// The row's `(weights, scales)` slices, with its recency stamped now. A
@@ -132,19 +255,33 @@ impl RowCache {
     fn get(&mut self, row: u64) -> Option<(&[u8], &[u8])> {
         self.clock += 1;
         let clock = self.clock;
-        let (slot, unpinned) = {
+        let (slot, unpinned, was_in_lru) = {
             let entry = self.rows.get_mut(&row)?;
             entry.stamp = clock;
-            (entry.slot as usize, entry.pins == 0)
+            let unpinned = entry.pins == 0;
+            let was_in_lru = entry.in_lru;
+            if unpinned {
+                entry.in_lru = true;
+            }
+            (entry.slot, unpinned, was_in_lru)
         };
-        // Only unpinned rows belong in the eviction heap; a pinned row re-enters
-        // at its latest `entry.stamp` when its final pin is released.
         if unpinned {
-            self.evict.push(std::cmp::Reverse((clock, row)));
-            self.consolidate();
+            if was_in_lru {
+                if self.lru_head != slot {
+                    self.lru_unlink(slot);
+                    self.lru_push_front(slot, row, clock);
+                } else {
+                    self.lru_nodes[slot as usize].stamp = clock;
+                }
+            } else {
+                // Row was waiting in `reentered`; now freshest at `clock`.
+                // Its superseded `(old_stamp, row)` heap entry is ignored lazily.
+                self.lru_push_front(slot, row, clock);
+            }
         }
-        let w_start = slot * self.weight_row;
-        let s_start = slot * self.scale_row;
+        let idx = slot as usize;
+        let w_start = idx * self.weight_row;
+        let s_start = idx * self.scale_row;
         Some((
             &self.weight_slab[w_start..w_start + self.weight_row],
             &self.scale_slab[s_start..s_start + self.scale_row],
@@ -171,45 +308,42 @@ impl RowCache {
             self.scale_slab[s_start..s_start + self.scale_row].copy_from_slice(scales);
             slot
         } else {
-            let slot = if self.weight_row > 0 {
-                (self.weight_slab.len() / self.weight_row) as u32
-            } else if self.scale_row > 0 {
-                (self.scale_slab.len() / self.scale_row) as u32
-            } else {
-                self.rows.len() as u32
-            };
+            let slot = self.lru_nodes.len() as u32;
             self.weight_slab.extend_from_slice(weights);
             self.scale_slab.extend_from_slice(scales);
+            self.lru_nodes.push(LruNode {
+                row,
+                stamp: 0,
+                prev: LRU_NONE,
+                next: LRU_NONE,
+            });
             slot
         };
         self.clock += 1;
         let stamp = self.clock;
-        self.evict.push(std::cmp::Reverse((stamp, row)));
+        self.lru_push_front(slot, row, stamp);
         self.rows.insert(
             row,
             CachedMeta {
                 slot,
                 stamp,
                 pins: 0,
+                in_lru: true,
             },
         );
         self.trim();
-        self.consolidate();
     }
 
-    /// Rebuild the eviction heap from the live entries when superseded
-    /// stamps outnumber rows several times over. Without this a long-lived
-    /// server that hits the same prompt every request grows the heap without
-    /// bound even though the row set is stable.
-    fn consolidate(&mut self) {
+    /// Rebuild `reentered` only if stale pin/unpin entries outnumber live rows.
+    fn consolidate_reentered(&mut self) {
         let bound = self.rows.len().saturating_mul(4).max(4096);
-        if self.evict.len() <= bound {
+        if self.reentered.len() <= bound {
             return;
         }
-        self.evict = self
+        self.reentered = self
             .rows
             .iter()
-            .filter(|(_, entry)| entry.pins == 0)
+            .filter(|(_, entry)| entry.pins == 0 && !entry.in_lru)
             .map(|(&row, entry)| std::cmp::Reverse((entry.stamp, row)))
             .collect();
     }
@@ -220,40 +354,82 @@ impl RowCache {
         self.pinned_count
     }
 
-    /// Pin rows already present. Returns the rows that were pinned. A row
-    /// that is not cached is a miss and is not pinned: the gather that asked
-    /// for it will insert it before consuming.
+    /// Pin rows already present. Returns rows that transitioned from unpinned
+    /// to pinned (`pins: 0 -> 1`).
+    #[cfg(test)]
     fn pin(&mut self, rows: &[u64]) -> Vec<u64> {
+        self.pin_inner(rows, false)
+    }
+
+    /// Pin rows already present, recording every incremented row when
+    /// `record_all_increments` is true so [`RowPins::drop`] balances duplicate
+    /// row IDs and overlapping pin guards 1-to-1 without leaking `entry.pins`.
+    fn pin_inner(&mut self, rows: &[u64], record_all_increments: bool) -> Vec<u64> {
         let mut pinned = Vec::new();
         for &row in rows {
-            if let Some(entry) = self.rows.get_mut(&row) {
-                if entry.pins == 0 {
+            let unlink_slot = if let Some(entry) = self.rows.get_mut(&row) {
+                let was_unpinned = entry.pins == 0;
+                let unlink = if was_unpinned {
                     self.pinned_count += 1;
+                    let was_in_lru = entry.in_lru;
+                    entry.in_lru = false;
+                    was_in_lru.then_some(entry.slot)
+                } else {
+                    None
+                };
+                entry.pins = entry.pins.saturating_add(1);
+                if was_unpinned || record_all_increments {
                     pinned.push(row);
                 }
-                entry.pins = entry.pins.saturating_add(1);
+                unlink
+            } else {
+                None
+            };
+            if let Some(slot) = unlink_slot {
+                self.lru_unlink(slot);
             }
         }
         pinned
     }
 
-    fn unpin(&mut self, rows: &[u64]) {
+    fn unpin(&mut self, rows: &[u64]) -> bool {
         let mut pushed = false;
+        let mut any_unpinned = false;
         for &row in rows {
-            if let Some(entry) = self.rows.get_mut(&row) {
+            let head_stamp =
+                (self.lru_head != LRU_NONE).then(|| self.lru_nodes[self.lru_head as usize].stamp);
+            let push_front = if let Some(entry) = self.rows.get_mut(&row) {
                 if entry.pins > 0 {
                     entry.pins -= 1;
                     if entry.pins == 0 {
                         self.pinned_count -= 1;
-                        self.evict.push(std::cmp::Reverse((entry.stamp, row)));
-                        pushed = true;
+                        any_unpinned = true;
+                        if head_stamp.is_none_or(|hs| entry.stamp > hs) {
+                            entry.in_lru = true;
+                            Some((entry.slot, entry.stamp))
+                        } else {
+                            entry.in_lru = false;
+                            self.reentered.push(std::cmp::Reverse((entry.stamp, row)));
+                            pushed = true;
+                            None
+                        }
+                    } else {
+                        None
                     }
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            if let Some((slot, stamp)) = push_front {
+                self.lru_push_front(slot, row, stamp);
             }
         }
         if pushed {
-            self.consolidate();
+            self.consolidate_reentered();
         }
+        any_unpinned
     }
 
     /// Drop every unpinned row, returning how many were dropped.
@@ -274,20 +450,40 @@ impl RowCache {
         });
         let dropped = before - self.rows.len();
         if dropped > 0 {
+            self.lru_head = LRU_NONE;
+            self.lru_tail = LRU_NONE;
+            self.reentered.clear();
             if self.rows.is_empty() {
+                self.rows.shrink_to_fit();
                 self.weight_slab.clear();
                 self.weight_slab.shrink_to_fit();
                 self.scale_slab.clear();
                 self.scale_slab.shrink_to_fit();
+                self.lru_nodes.clear();
+                self.lru_nodes.shrink_to_fit();
                 self.free_slots.clear();
                 self.free_slots.shrink_to_fit();
-                self.evict.clear();
-            } else {
-                // Only pinned rows remain; they re-enter `evict` on final unpin.
-                self.evict.clear();
+                self.reentered.shrink_to_fit();
             }
         }
         dropped
+    }
+
+    /// Pop stale entries from `reentered` and return the live minimum-stamp
+    /// `(stamp, row)` waiting there, if any.
+    #[inline]
+    fn peek_reentered_live(&mut self) -> Option<(u64, u64)> {
+        while let Some(&std::cmp::Reverse((stamp, row))) = self.reentered.peek() {
+            let live = self
+                .rows
+                .get(&row)
+                .is_some_and(|e| e.pins == 0 && !e.in_lru && e.stamp == stamp);
+            if live {
+                return Some((stamp, row));
+            }
+            self.reentered.pop();
+        }
+        None
     }
 
     /// Evict least-recently-used unpinned rows until the bound holds.
@@ -295,27 +491,80 @@ impl RowCache {
         if self.rows.len() <= self.limit {
             return;
         }
-        // Pinned rows are discarded from the heap instead of saved and
-        // re-pushed on every insert (eliminating O(M * P log N) thrashing);
-        // `unpin` re-inserts a row at its exact latest `entry.stamp` when its
-        // final pin drops to zero.
         while self.rows.len() > self.limit {
-            let Some(std::cmp::Reverse((stamp, row))) = self.evict.pop() else {
-                break;
+            let lru_cand = (self.lru_tail != LRU_NONE).then(|| {
+                let slot = self.lru_tail;
+                let node = self.lru_nodes[slot as usize];
+                (node.stamp, node.row, slot)
+            });
+            let re_cand = if self.reentered.is_empty() {
+                None
+            } else {
+                self.peek_reentered_live()
             };
-            let Some(entry) = self.rows.get(&row) else {
-                continue;
-            };
-            // A hit superseded this stamp; the newer stamp is in the heap.
-            if entry.stamp != stamp {
-                continue;
+            match (lru_cand, re_cand) {
+                (None, None) => break,
+                (Some((l_stamp, l_row, l_slot)), Some((r_stamp, _))) if l_stamp <= r_stamp => {
+                    self.lru_unlink(l_slot);
+                    if let Some(removed) = self.rows.remove(&l_row) {
+                        self.free_slots.push(removed.slot);
+                    }
+                }
+                (Some((_, l_row, l_slot)), None) => {
+                    self.lru_unlink(l_slot);
+                    if let Some(removed) = self.rows.remove(&l_row) {
+                        self.free_slots.push(removed.slot);
+                    }
+                }
+                (_, Some((_, r_row))) => {
+                    self.reentered.pop();
+                    if let Some(removed) = self.rows.remove(&r_row) {
+                        self.free_slots.push(removed.slot);
+                    }
+                }
             }
-            if entry.pins > 0 {
-                continue;
-            }
-            if let Some(removed) = self.rows.remove(&row) {
-                self.free_slots.push(removed.slot);
-            }
+        }
+    }
+}
+
+/// Shared row cache paired with a lock-free dirty flag so populated-mapping
+/// direct/parallel gathers reclaim any unpinned rows filled during boot warm
+/// overlap in one single-bit `Acquire` check (~0.3 ns steady-state, zero mutex).
+#[derive(Debug, Default)]
+struct SharedRowCache {
+    inner: Mutex<RowCache>,
+    has_unpinned: AtomicBool,
+}
+
+impl SharedRowCache {
+    #[cfg(test)]
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            inner: Mutex::new(RowCache::new(capacity)),
+            has_unpinned: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn lock(&self) -> std::sync::MutexGuard<'_, RowCache> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[inline]
+    fn mark_has_unpinned(&self) {
+        if !self.has_unpinned.load(Ordering::Relaxed) {
+            self.has_unpinned.store(true, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn clear_unpinned_if_dirty(&self) {
+        if self.has_unpinned.load(Ordering::Acquire) {
+            let mut cache = self.lock();
+            cache.clear_unpinned();
+            self.has_unpinned.store(false, Ordering::Release);
         }
     }
 }
@@ -325,17 +574,16 @@ impl RowCache {
 /// prefetched them has been consumed.
 #[derive(Debug)]
 pub struct RowPins {
-    cache: std::sync::Arc<std::sync::Mutex<RowCache>>,
+    cache: std::sync::Arc<SharedRowCache>,
     rows: Vec<u64>,
 }
 
 impl Drop for RowPins {
     fn drop(&mut self) {
-        let mut cache = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.unpin(&self.rows);
+        let mut cache = self.cache.lock();
+        if cache.unpin(&self.rows) {
+            self.cache.mark_has_unpinned();
+        }
     }
 }
 
@@ -411,42 +659,6 @@ fn page_size() -> u64 {
         size as u64
     } else {
         4096
-    }
-}
-
-/// Whether the weight plane may be memory mapped. Mapping is the default: it
-/// is the backing a boot-time residency pass ([`super::resident`]) can
-/// populate and the one a request's rows come from without an `O_DIRECT` read
-/// per scattered row.
-///
-/// `EMBER_ENGRAM_DIRECT=1` forces the direct-I/O path.
-/// `EMBER_ENGRAM_RESIDENT=0`/`off`/`false` asks for a non-resident (direct)
-/// weight plane too; any other explicit value also stays direct so an
-/// unrecognized setting never silently changes the I/O mode.
-fn mapped_weights_enabled() -> bool {
-    if std::env::var("EMBER_ENGRAM_DIRECT").is_ok_and(|value| value == "1") {
-        return false;
-    }
-    match std::env::var("EMBER_ENGRAM_RESIDENT") {
-        Ok(value) => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true"
-        ),
-        Err(_) => true,
-    }
-}
-
-/// Whether `EMBER_ENGRAM_SCALES_HUGETLB` asks for the resident scales copy to
-/// live in 2 MiB pages when available. Unset and `1`/`on`/`true`/`yes`
-/// (trimmed, any case) request them. Other explicit values keep the heap.
-fn scales_hugetlb_enabled() -> bool {
-    match std::env::var("EMBER_ENGRAM_SCALES_HUGETLB") {
-        Err(std::env::VarError::NotPresent) => true,
-        Err(std::env::VarError::NotUnicode(_)) => false,
-        Ok(value) => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes"
-        ),
     }
 }
 
@@ -635,22 +847,6 @@ pub(super) fn available_memory_bytes() -> Option<u64> {
     None
 }
 
-/// The weight-plane backing payload-2 uses: a read-only mapping unless the
-/// environment asks for direct reads ([`mapped_weights_enabled`]), otherwise
-/// the unchanged [`DirectReader`] path. A mapping failure is not an error: the
-/// plane falls back to direct reads rather than refusing the boot. A
-/// memory-short host does not reach that fallback — it maps fine, and the warm
-/// pass's admission is what refuses.
-///
-/// [`DirectReader`]: crate::direct_io::DirectReader
-/// Single-flight cache key for resident scales: file identity, extent, and
-/// whether 2 MiB hugetlb backing was requested.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct ScalePlaneKey {
-    extent: FileExtent,
-    hugetlb: bool,
-}
-
 /// Immutable resident scale-plane backing shared across ranks in one world.
 #[derive(Debug, Clone)]
 enum SharedScales {
@@ -766,6 +962,44 @@ where
     }
 }
 
+static NEXT_BACKING_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_backing_id() -> u64 {
+    NEXT_BACKING_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Borrowed read-only slices of a populated [`RowSource`]'s weight and scale
+/// planes, together with its table row count and row strides.
+#[derive(Debug, Clone, Copy)]
+pub struct PopulatedPlaneSlices<'a> {
+    pub weights: &'a [u8],
+    pub scales: &'a [u8],
+    pub rows: u64,
+    pub weight_row: usize,
+    pub scale_row: usize,
+}
+
+/// Process-unique immutable identity of a slice-backed Engram table shared
+/// across local ranks in the same process (e.g. DP4-EP4 `SpanLocal` tables
+/// opened through [`SharedEngramPlanes`]).
+///
+/// Two [`RowSource`] handles return equal keys only when both their weight and
+/// scale planes originated from the same immutable shared allocation (or
+/// [`RowSource::fork_readers`]) with identical layer and row geometry. Sharded
+/// per-rank tables (`HeadPartitioned`) open distinct extents and receive
+/// distinct IDs, so they never alias. Monotonic IDs avoid address-reuse ABA
+/// after a source is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SharedBackingKey {
+    pub layer: u32,
+    pub rows: u64,
+    pub weight_row: u64,
+    pub scale_row: u64,
+    weight_id: u64,
+    scale_id: u64,
+}
+
 /// Cross-rank single-flight cache of immutable Engram weight mappings and
 /// resident scale planes scoped to one same-process world.
 ///
@@ -776,8 +1010,20 @@ where
 /// differ miss cleanly and stay rank-local.
 #[derive(Debug, Default)]
 pub struct SharedEngramPlanes {
-    weights: SingleFlightMap<FileExtent, MappedWeights>,
-    scales: SingleFlightMap<ScalePlaneKey, SharedScales>,
+    weights: SingleFlightMap<FileExtent, (MappedWeights, u64)>,
+    scales: SingleFlightMap<FileExtent, (SharedScales, u64)>,
+    /// Single pre-load host-memory snapshot shared across every rank opening
+    /// tables in the same `--gpus` process, guaranteeing identical auto-fit
+    /// placement across ranks even as rank 0 loads resident scale planes.
+    host_memory: std::sync::OnceLock<(Option<u64>, CgroupHeadroom)>,
+}
+
+impl SharedEngramPlanes {
+    pub(super) fn host_memory_snapshot(&self) -> (Option<u64>, CgroupHeadroom) {
+        *self
+            .host_memory
+            .get_or_init(|| (available_memory_bytes(), cgroup_headroom()))
+    }
 }
 
 fn file_extent_for_path(path: &std::path::Path, offset: u64, bytes: u64) -> Result<FileExtent> {
@@ -797,17 +1043,18 @@ fn file_extent_for_path(path: &std::path::Path, offset: u64, bytes: u64) -> Resu
 
 #[cfg(test)]
 fn open_weight_plane(weights: &crate::payload2::EngramPlaneSpan) -> Result<Backing> {
-    open_weight_plane_shared(weights, None)
+    open_weight_plane_shared_with(weights, None, true).map(|(backing, _)| backing)
 }
 
-fn open_weight_plane_shared(
+fn open_weight_plane_shared_with(
     weights: &crate::payload2::EngramPlaneSpan,
     shared: Option<&SharedEngramPlanes>,
-) -> Result<Backing> {
-    if mapped_weights_enabled() && weights.bytes > 0 {
+    allow_mapped: bool,
+) -> Result<(Backing, u64)> {
+    if allow_mapped && weights.bytes > 0 {
         if let Some(cache) = shared {
             if let Ok(extent) = file_extent_for_path(&weights.file, weights.offset, weights.bytes) {
-                if let Ok((mw, _)) = cache.weights.get_or_try_init(extent, || {
+                if let Ok(((mw, id), _)) = cache.weights.get_or_try_init(extent, || {
                     let file = File::open(&weights.file).map_err(|error| {
                         Error::Container(format!(
                             "engram weight plane open {} failed: {error}",
@@ -815,32 +1062,40 @@ fn open_weight_plane_shared(
                         ))
                     })?;
                     match Backing::map_plane(&file, weights.offset, weights.bytes)? {
-                        Backing::Mapped { map, base, len } => Ok(MappedWeights { map, base, len }),
+                        Backing::Mapped { map, base, len } => {
+                            Ok((MappedWeights { map, base, len }, next_backing_id()))
+                        }
                         _ => Err(Error::Container(
                             "engram weight plane mapping produced a non-mapped backing".to_string(),
                         )),
                     }
                 }) {
-                    return Ok(Backing::Mapped {
-                        map: mw.map,
-                        base: mw.base,
-                        len: mw.len,
-                    });
+                    return Ok((
+                        Backing::Mapped {
+                            map: mw.map,
+                            base: mw.base,
+                            len: mw.len,
+                        },
+                        id,
+                    ));
                 }
             }
         } else if let Ok(file) = File::open(&weights.file) {
             // The descriptor is dropped after mapping is fine: the mapping
             // keeps the pages valid on POSIX.
             if let Ok(mapped) = Backing::map_plane(&file, weights.offset, weights.bytes) {
-                return Ok(mapped);
+                return Ok((mapped, next_backing_id()));
             }
         }
     }
-    Ok(Backing::Direct {
-        reader: crate::direct_io::DirectReader::open(&weights.file)?,
-        base: weights.offset,
-        len: weights.bytes,
-    })
+    Ok((
+        Backing::Direct {
+            reader: crate::direct_io::DirectReader::open(&weights.file)?,
+            base: weights.offset,
+            len: weights.bytes,
+        },
+        next_backing_id(),
+    ))
 }
 
 fn load_scales_resident(
@@ -854,11 +1109,10 @@ fn load_scales_resident(
         len: scales.bytes,
     };
     let len = backing.len();
-    if scales_hugetlb_enabled() {
-        if let Some(mut plane) = usize::try_from(len).ok().and_then(HugePlane::new) {
-            backing.copy_into(0, plane.as_mut_slice(), "scales", layer)?;
-            return Ok(SharedScales::Huge(Arc::new(plane)));
-        }
+    if let Some(mut plane) = usize::try_from(len).ok().and_then(HugePlane::new_preferred) {
+        backing.copy_into_parallel(0, plane.as_mut_slice(), "scales", layer)?;
+        plane.try_collapse();
+        return Ok(SharedScales::Huge(Arc::new(plane)));
     }
     let plane = backing.read(0, len, "scales", layer)?;
     Ok(SharedScales::Ram(Arc::new(plane)))
@@ -876,7 +1130,7 @@ pub struct RowSource {
     /// Shared so a submitted gather thread and the foreground stager see the
     /// same rows and pins. The lock is held only for cache bookkeeping, never
     /// across a plane read.
-    cache: std::sync::Arc<std::sync::Mutex<RowCache>>,
+    cache: std::sync::Arc<SharedRowCache>,
     /// The package's foreground/background coordinator, when this source was
     /// opened for a serving request. Staging holds a foreground guard so the
     /// deferred byte pass cannot read a competing plane.
@@ -890,6 +1144,12 @@ pub struct RowSource {
     /// over populated slice-backed planes, avoiding per-chunk `fork_readers`
     /// and OS thread spawn/join overhead.
     gather_pool: Option<DirectGatherPool>,
+    /// Reusable scratch buffers for cached/disk staging (`0 B` on populated
+    /// mapped sources).
+    stage_scratch: StageScratch,
+    /// Process-unique monotonic `(weight_id, scale_id)` shared across forks
+    /// and [`SharedEngramPlanes`] cache hits.
+    backing_id: (u64, u64),
 }
 
 impl RowSource {
@@ -910,11 +1170,13 @@ impl RowSource {
             scale_row,
             weights: Backing::Ram(std::sync::Arc::new(weights)),
             scales: Backing::Ram(std::sync::Arc::new(scales)),
-            cache: std::sync::Arc::new(std::sync::Mutex::new(RowCache::default())),
+            cache: std::sync::Arc::new(SharedRowCache::default()),
             pacing: None,
             stats: Default::default(),
             mapped_weight_bytes: 0,
             gather_pool: None,
+            stage_scratch: StageScratch::default(),
+            backing_id: (next_backing_id(), next_backing_id()),
         };
         source.check_planes()?;
         Ok(source)
@@ -947,11 +1209,13 @@ impl RowSource {
                 base: scales.offset,
                 len: scales.bytes,
             },
-            cache: std::sync::Arc::new(std::sync::Mutex::new(RowCache::default())),
+            cache: std::sync::Arc::new(SharedRowCache::default()),
             pacing: None,
             stats: Default::default(),
             mapped_weight_bytes: 0,
             gather_pool: None,
+            stage_scratch: StageScratch::default(),
+            backing_id: (next_backing_id(), next_backing_id()),
         };
         source.check_planes()?;
         Ok(source)
@@ -981,10 +1245,12 @@ impl RowSource {
             mapped_weight_bytes: weights_backing.mapped_bytes(),
             weights: weights_backing,
             scales: scales_backing,
-            cache: std::sync::Arc::new(std::sync::Mutex::new(RowCache::default())),
+            cache: std::sync::Arc::new(SharedRowCache::default()),
             pacing: None,
             stats: Default::default(),
             gather_pool: None,
+            stage_scratch: StageScratch::default(),
+            backing_id: (next_backing_id(), next_backing_id()),
         };
         source.check_planes()?;
         Ok(source)
@@ -996,12 +1262,11 @@ impl RowSource {
     /// from the synthetic image: opening the source reads no plane byte, and a
     /// row fetch reads only the rows it asked for. The weight plane is a
     /// read-only mapping by default — its rows are served from page cache,
-    /// which is what the boot-time warm ([`super::resident`]) fills — with the
-    /// direct-I/O reader as the memory-short fallback and as the arm
-    /// `EMBER_ENGRAM_DIRECT=1` selects. Scales stay direct so
-    /// [`Self::make_scales_resident`] reads and accounts for them as before.
-    /// The on-fault file stamp check runs before any handle is handed to a
-    /// request.
+    /// which is what the boot-time warm ([`super::resident`]) fills — with
+    /// direct I/O used for disk-placed tables or when mapping fails. Scales
+    /// stay direct so [`Self::make_scales_resident`] reads and accounts for
+    /// them as before. The on-fault file stamp check runs before any handle is
+    /// handed to a request.
     pub fn for_payload2(
         p2: &crate::payload2::Payload2,
         table: &super::EngramTable,
@@ -1022,28 +1287,39 @@ impl RowSource {
         table: &super::EngramTable,
         shared: Option<&SharedEngramPlanes>,
     ) -> Result<(Self, bool)> {
+        Self::for_payload2_shared_with_backing(p2, table, shared, super::TableBacking::Resident)
+    }
+
+    /// Like [`Self::for_payload2_shared`], honoring an explicit per-table
+    /// [`super::TableBacking`] (`Resident` maps when allowed; `Disk` forces
+    /// direct I/O + bounded `RowCache` without mapping the weight plane).
+    pub(super) fn for_payload2_shared_with_backing(
+        p2: &crate::payload2::Payload2,
+        table: &super::EngramTable,
+        shared: Option<&SharedEngramPlanes>,
+        backing: super::TableBacking,
+    ) -> Result<(Self, bool)> {
         p2.require_authenticated()?;
         p2.check_engram_plane_stamps(table.layer, table.selected.rank)?;
         let weights = p2.engram_plane_span(table.layer, table.selected.rank, true)?;
         let scales = p2.engram_plane_span(table.layer, table.selected.rank, false)?;
         let (weight_row, scale_row) = table.row_geometry();
-        let weights_backing = open_weight_plane_shared(&weights, shared)?;
+        let allow_mapped = backing == super::TableBacking::Resident;
+        let (weights_backing, weight_id) =
+            open_weight_plane_shared_with(&weights, shared, allow_mapped)?;
         let mapped_weight_bytes = weights_backing.mapped_bytes();
         let mut stats = SourceStats::default();
-        let (scales_backing, scales_already_resident) = if let Some(cache) = shared {
+        let (scales_backing, scale_id, scales_already_resident) = if let Some(cache) = shared {
             let extent = file_extent_for_path(&scales.file, scales.offset, scales.bytes)?;
-            let key = ScalePlaneKey {
-                extent,
-                hugetlb: scales_hugetlb_enabled(),
-            };
-            let (shared_scales, loaded_from_disk) = cache
-                .scales
-                .get_or_try_init(key, || load_scales_resident(&scales, table.layer))?;
+            let ((shared_scales, id), loaded_from_disk) =
+                cache.scales.get_or_try_init(extent, || {
+                    load_scales_resident(&scales, table.layer).map(|s| (s, next_backing_id()))
+                })?;
             if loaded_from_disk {
                 stats.reads += 1;
                 stats.bytes_read += scales.bytes;
             }
-            (shared_scales.into_backing(), true)
+            (shared_scales.into_backing(), id, true)
         } else {
             let scale_reader = crate::direct_io::DirectReader::open(&scales.file)?;
             (
@@ -1052,6 +1328,7 @@ impl RowSource {
                     base: scales.offset,
                     len: scales.bytes,
                 },
+                next_backing_id(),
                 false,
             )
         };
@@ -1062,11 +1339,13 @@ impl RowSource {
             scale_row,
             weights: weights_backing,
             scales: scales_backing,
-            cache: std::sync::Arc::new(std::sync::Mutex::new(RowCache::default())),
+            cache: std::sync::Arc::new(SharedRowCache::default()),
             pacing: Some(p2.pacing()),
             stats,
             mapped_weight_bytes,
             gather_pool: None,
+            stage_scratch: StageScratch::default(),
+            backing_id: (weight_id, scale_id),
         };
         source.check_planes()?;
         Ok((source, scales_already_resident))
@@ -1076,6 +1355,87 @@ impl RowSource {
     #[must_use]
     pub(super) fn scales_len(&self) -> u64 {
         self.scales.len()
+    }
+
+    /// Process-unique immutable identity for cross-rank gather coalescing when
+    /// both planes expose immutable in-memory slices.
+    #[must_use]
+    pub fn shared_backing_key(&self) -> Option<SharedBackingKey> {
+        let _ = (self.weights.as_slice()?, self.scales.as_slice()?);
+        Some(SharedBackingKey {
+            layer: self.layer,
+            rows: self.rows,
+            weight_row: self.weight_row,
+            scale_row: self.scale_row,
+            weight_id: self.backing_id.0,
+            scale_id: self.backing_id.1,
+        })
+    }
+
+    /// Borrow both immutable plane slices directly when both planes are
+    /// slice-backed (`mmap`, RAM, or hugetlb) and cover `rows * row_bytes`,
+    /// regardless of whether the boot resident warm has finished yet.
+    #[must_use]
+    pub fn slice_backed_planes(&self) -> Option<PopulatedPlaneSlices<'_>> {
+        let weight_row = self.weight_row as usize;
+        let scale_row = self.scale_row as usize;
+        let w_lim = usize::try_from(self.rows.checked_mul(self.weight_row)?).ok()?;
+        let s_lim = usize::try_from(self.rows.checked_mul(self.scale_row)?).ok()?;
+        let w = self.weights.as_slice()?;
+        let s = self.scales.as_slice()?;
+        (w_lim <= w.len() && s_lim <= s.len()).then_some(PopulatedPlaneSlices {
+            weights: &w[..w_lim],
+            scales: &s[..s_lim],
+            rows: self.rows,
+            weight_row,
+            scale_row,
+        })
+    }
+
+    /// Borrow both immutable plane slices directly when the weight mapping is
+    /// already populated and both planes cover `rows * row_bytes`.
+    #[must_use]
+    pub fn populated_plane_slices(&self) -> Option<PopulatedPlaneSlices<'_>> {
+        if !self.weights.mapped_populated() {
+            return None;
+        }
+        self.slice_backed_planes()
+    }
+
+    /// Whether the boot resident warm has marked this source's weight mapping
+    /// fully populated.
+    #[must_use]
+    pub fn is_weights_populated(&self) -> bool {
+        self.weights.mapped_populated()
+    }
+
+    /// Whether both planes are pinned/resident with zero file major faults
+    /// (`mlock`ed weights and RAM/hugetlb/`mlock`ed scales).
+    #[must_use]
+    pub fn is_weights_locked(&self) -> bool {
+        self.weights.mapped_locked() && self.scales.no_file_faults()
+    }
+
+    /// Enter a foreground gather guard when this source reads an unpopulated
+    /// `mmap`, pausing concurrent [`super::EngramResidentWarm`] chunks until
+    /// dropped. Returns `None` with one atomic load once populated.
+    #[must_use]
+    pub fn enter_foreground_gather(&self) -> Option<ForegroundGatherGuard> {
+        self.weights.enter_foreground()
+    }
+
+    /// Account for rows read directly from [`Self::populated_plane_slices`] or
+    /// [`Self::slice_backed_planes`] by a cooperative cross-rank gather.
+    pub fn record_direct_row_reads(&mut self, rows: u64) {
+        self.record_direct_gather_stats(rows, 0);
+    }
+
+    /// Account for rows and major page faults observed by a cooperative
+    /// cross-rank gather over slice-backed planes.
+    pub fn record_direct_gather_stats(&mut self, rows: u64, major_faults: u64) {
+        self.stats.row_reads += rows;
+        self.stats.bytes_read += rows * (self.weight_row + self.scale_row);
+        self.stats.major_faults += major_faults;
     }
 
     /// A read-ahead fork: its own plane handles and mutable scratch, but the
@@ -1094,6 +1454,8 @@ impl RowSource {
             stats: SourceStats::default(),
             mapped_weight_bytes: self.mapped_weight_bytes,
             gather_pool: None,
+            stage_scratch: StageScratch::default(),
+            backing_id: self.backing_id,
         })
     }
 
@@ -1112,13 +1474,13 @@ impl RowSource {
         }
     }
 
-    /// Bytes of the resident scales plane in 2 MiB hugetlb pages: the plane
-    /// length when `EMBER_ENGRAM_SCALES_HUGETLB` took effect, 0 for the heap
-    /// copy (switch off, or the pool was short).
+    /// Bytes of the resident scales plane in kernel-confirmed 2 MiB huge pages
+    /// (`MAP_HUGETLB` or synchronously collapsed 2 MiB THP): the plane length
+    /// when 2 MiB pages were confirmed, 0 otherwise.
     #[must_use]
     pub fn scales_huge_bytes(&self) -> u64 {
         match &self.scales {
-            Backing::Huge(bytes) => bytes.len() as u64,
+            Backing::Huge(bytes) if bytes.is_confirmed_huge() => bytes.len() as u64,
             _ => 0,
         }
     }
@@ -1126,30 +1488,29 @@ impl RowSource {
     /// Read the whole scales plane into RAM once. Later scale fetches never
     /// touch the file.
     ///
-    /// `EMBER_ENGRAM_SCALES_HUGETLB` puts that copy in 2 MiB hugetlb pages
-    /// when the host pool can serve it, so the plane's 4 KiB leaf entries
-    /// leave every row fetch. A short pool, a kernel without `MAP_HUGETLB` or
-    /// a refused `mmap` falls back to the heap copy the switch-off boot
-    /// takes; the boot never fails for lack of huge pages.
+    /// Allocates 2 MiB hugetlb pages when the static pool can serve it, and
+    /// falls back to a strictly 2 MiB-aligned anonymous THP mapping
+    /// (`MADV_HUGEPAGE` + best-effort `MADV_COLLAPSE`) filled via zero-bounce
+    /// parallel striped `O_DIRECT` when no static hugepage pool is reserved,
+    /// falling back to a plain heap `Vec<u8>` if `mmap` is unavailable.
     pub fn make_scales_resident(&mut self) -> Result<()> {
         if matches!(self.scales, Backing::Ram(_) | Backing::Huge(_)) {
             return Ok(());
         }
         let len = self.scales.len();
         let disk = self.scales.is_disk();
-        if scales_hugetlb_enabled() {
-            if let Some(mut plane) = usize::try_from(len).ok().and_then(HugePlane::new) {
-                // Copy straight into the huge pages: one pass, no transient
-                // heap copy of the whole plane.
-                self.scales
-                    .copy_into(0, plane.as_mut_slice(), "scales", self.layer)?;
-                if disk {
-                    self.stats.reads += 1;
-                    self.stats.bytes_read += len;
-                }
-                self.scales = Backing::Huge(std::sync::Arc::new(plane));
-                return Ok(());
+        if let Some(mut plane) = usize::try_from(len).ok().and_then(HugePlane::new_preferred) {
+            // Copy straight into the 2 MiB-aligned plane in parallel
+            // zero-bounce stripes: one pass, no transient heap copy.
+            self.scales
+                .copy_into_parallel(0, plane.as_mut_slice(), "scales", self.layer)?;
+            plane.try_collapse();
+            if disk {
+                self.stats.reads += 1;
+                self.stats.bytes_read += len;
             }
+            self.scales = Backing::Huge(std::sync::Arc::new(plane));
+            return Ok(());
         }
         let plane = self.scales.read(0, len, "scales", self.layer)?;
         if disk {
@@ -1224,23 +1585,12 @@ impl RowSource {
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         let weight_row = self.weight_row as usize;
         let scale_row = self.scale_row as usize;
+        let mut weights = vec![0u8; ids.len() * weight_row];
+        let mut scales = vec![0u8; ids.len() * scale_row];
         if self.weights.mapped_populated() {
-            let mut weights = vec![0u8; ids.len() * weight_row];
-            let mut scales = vec![0u8; ids.len() * scale_row];
             self.stage_ids_direct(ids, &mut weights, &mut scales, stop)?;
-            return Ok((weights, scales));
-        }
-        let mapped: Vec<u64> = ids
-            .iter()
-            .map(|&id| if id < 0 { 0 } else { id as u64 })
-            .collect();
-        let (mut weights, mut scales) = self.stage_until(&mapped, stop)?;
-        for (position, &id) in ids.iter().enumerate() {
-            if id >= 0 {
-                continue;
-            }
-            weights[position * weight_row..(position + 1) * weight_row].fill(0);
-            scales[position * scale_row..(position + 1) * scale_row].fill(0);
+        } else {
+            self.stage_ids_cached_into(ids, &mut weights, &mut scales, stop)?;
         }
         Ok((weights, scales))
     }
@@ -1250,8 +1600,9 @@ impl RowSource {
     /// The mailbox uses this to fill a staging frame (or a lookahead buffer)
     /// in place: `stage_ids_until` would allocate both planes and then copy
     /// them again. The bytes, order and DEAD zero-fill are identical to
-    /// [`Self::stage_ids_until`]; an unpopulated mapping keeps the cached
-    /// path and copies its planes into `weights`/`scales` once.
+    /// [`Self::stage_ids_until`]; both populated-mapping and cached/disk paths
+    /// scatter straight into `weights`/`scales` with zero temporary plane
+    /// allocations.
     ///
     /// `weights` must hold `ids.len() * weight_row` bytes and `scales`
     /// `ids.len() * scale_row`; anything else is a caller bug and fails before
@@ -1285,6 +1636,7 @@ impl RowSource {
                 expected_scales
             )));
         }
+        let _foreground_warm = self.weights.enter_foreground();
         let track_faults = !(self.weights.mapped_locked() && self.scales.no_file_faults());
         let faults_before = if track_faults {
             thread_major_faults()
@@ -1294,11 +1646,7 @@ impl RowSource {
         let staged = if self.weights.mapped_populated() {
             self.stage_ids_direct(ids, weights, scales, stop)
         } else {
-            self.stage_ids_until(ids, stop)
-                .map(|(staged_weights, staged_scales)| {
-                    weights.copy_from_slice(&staged_weights);
-                    scales.copy_from_slice(&staged_scales);
-                })
+            self.stage_ids_cached_into(ids, weights, scales, stop)
         };
         if track_faults {
             self.stats.major_faults += thread_major_faults().saturating_sub(faults_before);
@@ -1322,6 +1670,9 @@ impl RowSource {
         scales: &mut [u8],
         stop: &dyn Fn() -> bool,
     ) -> Result<()> {
+        // Reclaim any rows cached during boot warm overlap once the mapping is
+        // populated (single Acquire load ~0.3 ns on the steady-state hot path).
+        self.cache.clear_unpinned_if_dirty();
         let weight_row = self.weight_row as usize;
         let scale_row = self.scale_row as usize;
         let chunk = Self::chunk_rows(self.weight_row, self.scale_row) as usize;
@@ -1407,9 +1758,10 @@ impl RowSource {
     /// The rows are the same, in the same order, and the planes hold the same
     /// bytes as [`Self::stage_ids_into`]; only the wall time changes. The
     /// split is only used for a populated weight mapping and a request of at
-    /// least [`PARALLEL_MIN_ROWS`] rows: a decode round's 24–768 rows cost less
-    /// than parallel dispatch, and an unpopulated mapping's reads are I/O the
-    /// shared row cache and its pinning already order.
+    /// least [`PARALLEL_MIN_ROWS`] rows: smaller decode rounds (< 2,048 rows)
+    /// cost less sequentially than waking parallel helpers, and an unpopulated
+    /// mapping's reads are I/O the shared row cache and its pinning already
+    /// order.
     ///
     /// When both planes expose read-only slices (the production mapped-weights
     /// and resident-scales shape), dispatches across a persistent helper pool
@@ -1425,15 +1777,29 @@ impl RowSource {
     ) -> Result<()> {
         let weight_row = self.weight_row as usize;
         let scale_row = self.scale_row as usize;
+        let populated = self.weights.mapped_populated();
+        let can_parallel_mapped = populated || self.weights.is_mapped();
         if workers <= 1
             || ids.len() < PARALLEL_MIN_ROWS
-            || !self.weights.mapped_populated()
+            || !can_parallel_mapped
             || weights.len() != ids.len() * weight_row
             || scales.len() != ids.len() * scale_row
         {
             return self.stage_ids_into(ids, weights, scales, stop);
         }
-        let workers = workers.min(ids.len());
+        if populated {
+            // Reclaim any rows cached during boot warm overlap once the mapping
+            // is populated (single Acquire load ~0.3 ns steady-state).
+            self.cache.clear_unpinned_if_dirty();
+        }
+        let _foreground_warm = self.weights.enter_foreground();
+        let pacing = (!populated).then(|| self.pacing.clone()).flatten();
+        let _foreground_pacing = pacing.as_ref().map(|pacing| pacing.enter());
+        let workers = if populated {
+            workers.min(ids.len())
+        } else {
+            workers.max(COLD_PARALLEL_WORKERS).min(ids.len())
+        };
         let weight_extent = self
             .rows
             .checked_mul(self.weight_row)
@@ -1450,7 +1816,11 @@ impl RowSource {
         ) {
             if w_lim <= w_plane.len() && s_lim <= s_plane.len() {
                 let track_faults = !(self.weights.mapped_locked() && self.scales.no_file_faults());
-                let chunk_rows = Self::chunk_rows(self.weight_row, self.scale_row) as usize;
+                let chunk_rows = if populated {
+                    Self::chunk_rows(self.weight_row, self.scale_row) as usize
+                } else {
+                    COLD_STOP_CHUNK_ROWS
+                };
                 let pool = self
                     .gather_pool
                     .get_or_insert_with(|| DirectGatherPool::new(workers - 1));
@@ -1475,6 +1845,9 @@ impl RowSource {
                 self.stats.major_faults += major_faults;
                 return outcome;
             }
+        }
+        if !populated {
+            return self.stage_ids_into(ids, weights, scales, stop);
         }
         let chunk = ids.len().div_ceil(workers);
         let mut forks = Vec::with_capacity(workers);
@@ -1528,210 +1901,12 @@ impl RowSource {
         self.stage_with(rows, Some(pool), &|| false)
     }
 
-    fn stage_with(
-        &mut self,
-        rows: &[u64],
-        pool: Option<&RowReadPool>,
-        stop: &dyn Fn() -> bool,
-    ) -> Result<(Vec<u8>, Vec<u8>)> {
-        // A request staging rows is foreground I/O: the deferred byte pass
-        // pauses until this guard drops.
-        let pacing = self.pacing.clone();
-        let _foreground = pacing.as_ref().map(|pacing| pacing.enter());
-        if rows.iter().any(|&row| row >= self.rows) {
-            let bad = rows
-                .iter()
-                .find(|&&row| row >= self.rows)
-                .copied()
-                .unwrap_or(0);
-            return Err(Error::Container(format!(
-                "engram table {} row {bad} is outside its {} staged row(s)",
-                self.layer, self.rows
-            )));
-        }
-        let mut weights = vec![0u8; rows.len() * self.weight_row as usize];
-        let mut scales = vec![0u8; rows.len() * self.scale_row as usize];
-
-        // A populated mapping serves a scattered row without a page fault, so
-        // copy directly out of the mapped planes with software prefetching —
-        // skipping the O(R log R) sort, run coalescing, and per-run heap
-        // allocations (matching `stage_ids_direct`).
-        let cache_rows = !self.weights.mapped_populated();
-        if !cache_rows {
-            // Release any rows cached before the resident pass finished.
-            self.cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear_unpinned();
-            let weight_row = self.weight_row as usize;
-            let scale_row = self.scale_row as usize;
-            let weight_extent = self
-                .rows
-                .checked_mul(self.weight_row)
-                .and_then(|n| usize::try_from(n).ok());
-            let scale_extent = self
-                .rows
-                .checked_mul(self.scale_row)
-                .and_then(|n| usize::try_from(n).ok());
-            if let (Some(w_plane), Some(s_plane), Some(w_lim), Some(s_lim)) = (
-                self.weights.as_slice(),
-                self.scales.as_slice(),
-                weight_extent,
-                scale_extent,
-            ) {
-                if w_lim <= w_plane.len() && s_lim <= s_plane.len() {
-                    if !rows.is_empty() && stop() {
-                        return Err(Self::stopped(self.layer));
-                    }
-                    const PREFETCH_LOOKAHEAD: usize = 16;
-                    let chunk = Self::chunk_rows(self.weight_row, self.scale_row) as usize;
-                    let mut next_stop = chunk;
-                    let w_base = w_plane.as_ptr();
-                    let s_base = s_plane.as_ptr();
-                    for (position, &row_u64) in rows.iter().enumerate() {
-                        if position == next_stop {
-                            if stop() {
-                                return Err(Self::stopped(self.layer));
-                            }
-                            next_stop = next_stop.saturating_add(chunk);
-                        }
-                        #[cfg(target_arch = "x86_64")]
-                        if let Some(&pf_row_u64) = rows.get(position + PREFETCH_LOOKAHEAD) {
-                            let pf_row = pf_row_u64 as usize;
-                            let pf_w = pf_row * weight_row;
-                            let pf_s = pf_row * scale_row;
-                            // SAFETY: every row in `rows` was validated
-                            // `< self.rows` above, and `self.rows * weight_row <= w_plane.len()`
-                            // and `self.rows * scale_row <= s_plane.len()` were
-                            // checked above; `_mm_prefetch` is a non-faulting
-                            // hint over in-bounds cache lines of the read-only
-                            // mapped planes.
-                            unsafe {
-                                let mut off = 0usize;
-                                while off < weight_row {
-                                    std::arch::x86_64::_mm_prefetch(
-                                        w_base.add(pf_w + off).cast::<i8>(),
-                                        std::arch::x86_64::_MM_HINT_T0,
-                                    );
-                                    off += 64;
-                                }
-                                if scale_row > 0 {
-                                    std::arch::x86_64::_mm_prefetch(
-                                        s_base.add(pf_s).cast::<i8>(),
-                                        std::arch::x86_64::_MM_HINT_T0,
-                                    );
-                                }
-                            }
-                        }
-                        let row = row_u64 as usize;
-                        let src_w = row * weight_row;
-                        let src_s = row * scale_row;
-                        let dst_w = position * weight_row;
-                        let dst_s = position * scale_row;
-                        weights[dst_w..dst_w + weight_row]
-                            .copy_from_slice(&w_plane[src_w..src_w + weight_row]);
-                        scales[dst_s..dst_s + scale_row]
-                            .copy_from_slice(&s_plane[src_s..src_s + scale_row]);
-                    }
-                    self.stats.row_reads += rows.len() as u64;
-                    self.stats.bytes_read +=
-                        (rows.len() as u64) * (self.weight_row + self.scale_row);
-                    return Ok((weights, scales));
-                }
-            }
-        }
-
-        // Sort `(row, position)` pairs once into one flat buffer: deduplicates
-        // positions contiguously with zero per-row heap `Vec` allocations AND
-        // yields distinct misses already in sorted order for run coalescing.
-        let mut wanted: Vec<(u64, usize)> = rows
-            .iter()
-            .enumerate()
-            .map(|(position, &row)| (row, position))
-            .collect();
-        wanted.sort_unstable_by_key(|&(row, _)| row);
-
-        let mut misses: Vec<u64> = Vec::new();
-        if cache_rows {
-            let mut cache = self
-                .cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut cursor = 0usize;
-            while cursor < wanted.len() {
-                let row = wanted[cursor].0;
-                let mut end = cursor + 1;
-                while end < wanted.len() && wanted[end].0 == row {
-                    end += 1;
-                }
-                if let Some((cached_w, cached_s)) = cache.get(row) {
-                    for &(_, position) in &wanted[cursor..end] {
-                        self.scatter(&mut weights, position, cached_w, self.weight_row);
-                        self.scatter(&mut scales, position, cached_s, self.scale_row);
-                    }
-                    self.stats.cache_hits += (end - cursor) as u64;
-                } else {
-                    misses.push(row);
-                }
-                cursor = end;
-            }
-        } else {
-            let mut cursor = 0usize;
-            while cursor < wanted.len() {
-                let row = wanted[cursor].0;
-                misses.push(row);
-                cursor += 1;
-                while cursor < wanted.len() && wanted[cursor].0 == row {
-                    cursor += 1;
-                }
-            }
-        }
-        if !misses.is_empty() {
-            // Distinct misses are already strictly sorted from `wanted`; merge
-            // adjacent rows into one contiguous read per plane.
-            let mut runs: Vec<(u64, u64)> = Vec::new();
-            let mut run_start = 0usize;
-            for index in 1..=misses.len() {
-                let adjacent = index < misses.len() && misses[index] == misses[index - 1] + 1;
-                if !adjacent {
-                    runs.push((misses[run_start], (index - run_start) as u64));
-                    run_start = index;
-                }
-            }
-            if let Some(pool) = pool {
-                if runs.len() >= 2 {
-                    if stop() {
-                        return Err(Self::stopped(self.layer));
-                    }
-                    for read in pool.read_runs(&runs)? {
-                        self.stats.reads += read.reads;
-                        self.stats.row_reads += read.count;
-                        self.stats.bytes_read += read.bytes;
-                        self.scatter_run(
-                            (read.first, read.count),
-                            &read.weights,
-                            &read.scales,
-                            &wanted,
-                            &mut weights,
-                            &mut scales,
-                        );
-                    }
-                    return Ok((weights, scales));
-                }
-            }
-            for (first, count) in runs {
-                self.read_run_until(first, count, &wanted, &mut weights, &mut scales, stop)?;
-            }
-        }
-        Ok((weights, scales))
-    }
-
     /// The typed refusal a stopped gather returns.
     ///
     /// `Container` keeps the source's error shape: the stop closure is the
     /// caller's own flag, so it already knows why the gather ended; this text
     /// exists for the log line a failed gather prints.
-    fn stopped(layer: u32) -> Error {
+    pub(super) fn stopped(layer: u32) -> Error {
         Error::Container(format!(
             "engram table {layer} row gather stopped before it read every row"
         ))
@@ -1741,121 +1916,9 @@ impl RowSource {
     ///
     /// Exposed for the chunk-bound test: a run longer than this many rows is
     /// read in several `read_run` calls with a `stop` consult between them.
-    fn chunk_rows(weight_row: u64, scale_row: u64) -> u64 {
+    pub(super) fn chunk_rows(weight_row: u64, scale_row: u64) -> u64 {
         let row = weight_row.max(scale_row).max(1);
         (STAGE_CHUNK_BYTES / row).max(1)
-    }
-
-    /// [`Self::read_run`], in [`STAGE_CHUNK_BYTES`] chunks, consulting `stop`
-    /// before each.
-    ///
-    /// A stopped gather stages nothing: the caller drops the partially filled
-    /// planes rather than copying them to a staging frame.
-    fn read_run_until(
-        &mut self,
-        first: u64,
-        count: u64,
-        wanted: &[(u64, usize)],
-        weights: &mut [u8],
-        scales: &mut [u8],
-        stop: &dyn Fn() -> bool,
-    ) -> Result<()> {
-        let chunk = Self::chunk_rows(self.weight_row, self.scale_row);
-        let mut done = 0u64;
-        while done < count {
-            if stop() {
-                return Err(Self::stopped(self.layer));
-            }
-            let take = chunk.min(count - done);
-            self.read_run(first + done, take, wanted, weights, scales)?;
-            done += take;
-        }
-        Ok(())
-    }
-
-    /// Read one coalesced run from both planes without touching the cache.
-    /// A pool worker owns a fork of this source and calls this directly.
-    fn read_run_bytes(&mut self, first: u64, count: u64) -> Result<(Vec<u8>, Vec<u8>, u64, u64)> {
-        let weight_bytes = self.weights.read(
-            first * self.weight_row,
-            count * self.weight_row,
-            "weights",
-            self.layer,
-        )?;
-        let scale_bytes = self.scales.read(
-            first * self.scale_row,
-            count * self.scale_row,
-            "scales",
-            self.layer,
-        )?;
-        let reads = self.weights.is_disk() as u64 + self.scales.is_disk() as u64;
-        let bytes = weight_bytes.len() as u64 + scale_bytes.len() as u64;
-        Ok((weight_bytes, scale_bytes, reads, bytes))
-    }
-
-    fn read_run(
-        &mut self,
-        first: u64,
-        count: u64,
-        wanted: &[(u64, usize)],
-        weights: &mut [u8],
-        scales: &mut [u8],
-    ) -> Result<()> {
-        let (weight_bytes, scale_bytes, reads, bytes) = self.read_run_bytes(first, count)?;
-        self.stats.reads += reads;
-        self.stats.row_reads += count;
-        self.stats.bytes_read += bytes;
-        self.scatter_run(
-            (first, count),
-            &weight_bytes,
-            &scale_bytes,
-            wanted,
-            weights,
-            scales,
-        );
-        Ok(())
-    }
-
-    /// Insert every row of a run into the shared cache and scatter its bytes
-    /// to each requested position. A run from a populated mapping is not
-    /// inserted: the mapping needs no second copy.
-    fn scatter_run(
-        &mut self,
-        run: (u64, u64),
-        weight_bytes: &[u8],
-        scale_bytes: &[u8],
-        wanted: &[(u64, usize)],
-        weights: &mut [u8],
-        scales: &mut [u8],
-    ) {
-        let (first, count) = run;
-        let mut cache = (!self.weights.mapped_populated()).then(|| {
-            self.cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
-        let mut cursor = wanted.partition_point(|&(row, _)| row < first);
-        for offset in 0..count as usize {
-            let row = first + offset as u64;
-            let weight = &weight_bytes
-                [offset * self.weight_row as usize..(offset + 1) * self.weight_row as usize];
-            let scale = &scale_bytes
-                [offset * self.scale_row as usize..(offset + 1) * self.scale_row as usize];
-            while cursor < wanted.len() && wanted[cursor].0 < row {
-                cursor += 1;
-            }
-            let start = cursor;
-            while cursor < wanted.len() && wanted[cursor].0 == row {
-                let position = wanted[cursor].1;
-                self.scatter(weights, position, weight, self.weight_row);
-                self.scatter(scales, position, scale, self.scale_row);
-                cursor += 1;
-            }
-            debug_assert!(cursor > start, "every miss was wanted");
-            if let Some(cache) = cache.as_mut() {
-                cache.insert(row, weight, scale);
-            }
-        }
     }
 
     /// Pin rows already in the cache. A submitted gather calls this after its
@@ -1864,11 +1927,8 @@ impl RowSource {
     /// them (and may pin again after that). A stage from a populated mapping
     /// inserts nothing, so a pin after such a stage is empty.
     pub fn pin_rows(&self, rows: &[u64]) -> RowPins {
-        let mut cache = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let pinned = cache.pin(rows);
+        let mut cache = self.cache.lock();
+        let pinned = cache.pin_inner(rows, true);
         RowPins {
             cache: std::sync::Arc::clone(&self.cache),
             rows: pinned,
@@ -1878,13 +1938,25 @@ impl RowSource {
     /// Rows currently pinned in this source's cache (trace/assertions).
     #[must_use]
     pub fn pinned_rows(&self) -> usize {
-        self.cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pinned_rows()
+        self.cache.lock().pinned_rows()
     }
 
-    fn scatter(&self, out: &mut [u8], position: usize, bytes: &[u8], row: u64) {
+    #[cfg(test)]
+    pub(super) fn cached_rows(&self) -> usize {
+        self.cache.lock().rows.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_map_and_slab_capacity(&self) -> (usize, usize, usize) {
+        let c = self.cache.lock();
+        (
+            c.rows.capacity(),
+            c.weight_slab.capacity(),
+            c.scale_slab.capacity(),
+        )
+    }
+
+    pub(super) fn scatter(&self, out: &mut [u8], position: usize, bytes: &[u8], row: u64) {
         let start = position * row as usize;
         out[start..start + bytes.len()].copy_from_slice(bytes);
     }
@@ -2085,15 +2157,409 @@ pub fn fetch_rows_via_package(
 
 const PREFETCH_LOOKAHEAD: usize = 16;
 
-/// Prefetch one fixed-width weight row and its scale row into L1D/L2 on x86_64.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2() -> bool {
+    static AVX2: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match AVX2.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let detected = std::is_x86_feature_detected!("avx2");
+            AVX2.store(if detected { 2 } else { 1 }, Ordering::Relaxed);
+            detected
+        }
+    }
+}
+
+/// Runtime-dispatched AVX2 single-pass row-ID validation: computes
+/// `(all_live, out_of_bounds)` where `all_live = ids.iter().all(|&id| id >= 0)`
+/// and `out_of_bounds = ids.iter().any(|&id| id >= limit)`.
+#[inline]
+fn scan_ids_bounds_and_live_scalar(ids: &[i64], limit: i64) -> (bool, bool) {
+    let mut all_live = true;
+    let mut out_of_bounds = false;
+    for &id in ids {
+        all_live &= id >= 0;
+        out_of_bounds |= id >= limit;
+    }
+    (all_live, out_of_bounds)
+}
+
+/// # Safety
+/// Caller must verify `is_x86_feature_detected!("avx2")` and `limit > 0`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_ids_bounds_and_live_avx2(ids: &[i64], limit: i64) -> (bool, bool) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpgt_epi64, _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi64x,
+        _mm256_setzero_si256, _mm256_testz_si256,
+    };
+    let n = ids.len();
+    let ptr = ids.as_ptr();
+    // Since `limit > 0`, `limit - 1 >= 0`, so signed `id > limit - 1` is exact for `id >= limit`.
+    let lim_m1 = _mm256_set1_epi64x(limit - 1);
+    let mut neg_acc = _mm256_setzero_si256();
+    let mut oob_acc = _mm256_setzero_si256();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        // SAFETY: `i + 16 <= ids.len()` guarantees all four 32-byte loads are in bounds.
+        let (v0, v1, v2, v3) = unsafe {
+            (
+                _mm256_loadu_si256(ptr.add(i).cast::<__m256i>()),
+                _mm256_loadu_si256(ptr.add(i + 4).cast::<__m256i>()),
+                _mm256_loadu_si256(ptr.add(i + 8).cast::<__m256i>()),
+                _mm256_loadu_si256(ptr.add(i + 12).cast::<__m256i>()),
+            )
+        };
+        neg_acc = _mm256_or_si256(
+            neg_acc,
+            _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3)),
+        );
+        let g0 = _mm256_cmpgt_epi64(v0, lim_m1);
+        let g1 = _mm256_cmpgt_epi64(v1, lim_m1);
+        let g2 = _mm256_cmpgt_epi64(v2, lim_m1);
+        let g3 = _mm256_cmpgt_epi64(v3, lim_m1);
+        oob_acc = _mm256_or_si256(
+            oob_acc,
+            _mm256_or_si256(_mm256_or_si256(g0, g1), _mm256_or_si256(g2, g3)),
+        );
+        i += 16;
+    }
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= ids.len()` guarantees the 32-byte load is in bounds.
+        let v = unsafe { _mm256_loadu_si256(ptr.add(i).cast::<__m256i>()) };
+        neg_acc = _mm256_or_si256(neg_acc, v);
+        oob_acc = _mm256_or_si256(oob_acc, _mm256_cmpgt_epi64(v, lim_m1));
+        i += 4;
+    }
+    let sign_mask = _mm256_set1_epi64x(i64::MIN);
+    let mut all_live = _mm256_testz_si256(neg_acc, sign_mask) != 0;
+    let mut out_of_bounds = _mm256_testz_si256(oob_acc, oob_acc) == 0;
+    for &id in &ids[i..] {
+        all_live &= id >= 0;
+        out_of_bounds |= id >= limit;
+    }
+    (all_live, out_of_bounds)
+}
+
+#[inline]
+fn scan_ids_bounds_and_live(ids: &[i64], limit: i64, allow_avx2: bool) -> (bool, bool) {
+    #[cfg(target_arch = "x86_64")]
+    if allow_avx2 && limit > 0 && ids.len() >= 16 && has_avx2() {
+        // SAFETY: `has_avx2()` verified AVX2 support and `limit > 0`.
+        return unsafe { scan_ids_bounds_and_live_avx2(ids, limit) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = allow_avx2;
+    scan_ids_bounds_and_live_scalar(ids, limit)
+}
+
+/// AVX2 non-temporal streaming chunk gather for 32-byte-aligned fixed-width
+/// rows (`W % 64 == 0`, `>= NT_MIN_BYTES` transfer): moves 32 bytes per YMM
+/// `_mm256_stream_si256` store (8 streaming stores per 256 B DSV41 row instead
+/// of 16 SSE2 `_mm_stream_si128` stores) while prefetching source weight rows
+/// with `_MM_HINT_T0`.
+///
+/// `_MM_HINT_T0` (instead of `_MM_HINT_NTA`) avoids single-way NTA self-eviction
+/// across `PREFETCH_LOOKAHEAD = 16` × 4 cache lines (64 lines in flight) and
+/// preserves Zipfian hot n-gram Engram rows in L2/L3 across decode rounds while
+/// streaming stores still keep write-only destination staging planes out of cache.
 ///
 /// # Safety
-/// `id` is validated `< rows` by the caller, with `rows * W <= w_plane.len()`
+/// - Caller must verify `is_x86_feature_detected!("avx2")` and `W % 32 == 0`.
+/// - `id_chunk.len() <= w_chunk.len().min(s_chunk.len())`.
+/// - Every `id` in `id_chunk` is `< rows <= w_src.len().min(s_src.len())`;
+///   when `ALL_LIVE` is true, every `id >= 0`.
+/// - `w_base` and `s_base` point to `w_src` and `s_src` covering `rows` rows.
+/// - `w_chunk.as_ptr()` must be 32-byte aligned.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gather_chunk_avx2_nt<const W: usize, const S: usize, const ALL_LIVE: bool>(
+    id_chunk: &[i64],
+    w_src: &[[u8; W]],
+    s_src: &[[u8; S]],
+    w_chunk: &mut [[u8; W]],
+    s_chunk: &mut [[u8; S]],
+    w_base: *const u8,
+    s_base: *const u8,
+) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_setzero_si256, _mm256_stream_si256, _MM_HINT_T0,
+    };
+    #[inline(always)]
+    unsafe fn copy_row_avx2_nt<const W: usize>(src_ptr: *const __m256i, dst_ptr: *mut __m256i) {
+        // SAFETY: caller guarantees `src_ptr` and `dst_ptr` cover `W` bytes
+        // (`W % 32 == 0`), `avx2` is enabled, and `dst_ptr` is 32-byte aligned.
+        unsafe {
+            let mut v = 0usize;
+            while v + 4 <= W / 32 {
+                let a = _mm256_loadu_si256(src_ptr.add(v));
+                let b = _mm256_loadu_si256(src_ptr.add(v + 1));
+                let c = _mm256_loadu_si256(src_ptr.add(v + 2));
+                let d = _mm256_loadu_si256(src_ptr.add(v + 3));
+                _mm256_stream_si256(dst_ptr.add(v), a);
+                _mm256_stream_si256(dst_ptr.add(v + 1), b);
+                _mm256_stream_si256(dst_ptr.add(v + 2), c);
+                _mm256_stream_si256(dst_ptr.add(v + 3), d);
+                v += 4;
+            }
+            while v < W / 32 {
+                let vec = _mm256_loadu_si256(src_ptr.add(v));
+                _mm256_stream_si256(dst_ptr.add(v), vec);
+                v += 1;
+            }
+        }
+    }
+
+    let n = id_chunk.len();
+    let head = n.saturating_sub(PREFETCH_LOOKAHEAD);
+    let zero = _mm256_setzero_si256();
+
+    if ALL_LIVE {
+        for &pf_id in &id_chunk[..n.min(PREFETCH_LOOKAHEAD)] {
+            // SAFETY: `ALL_LIVE` guarantees `0 <= pf_id < rows` and `w_base`/`s_base`
+            // cover `rows` rows of width `W`/`S`.
+            unsafe {
+                prefetch_row_live_fixed_hint::<W, S, _MM_HINT_T0>(w_base, s_base, pf_id as usize)
+            };
+        }
+        for i in 0..head {
+            // SAFETY: `i + PREFETCH_LOOKAHEAD < n <= w_chunk.len().min(s_chunk.len())`,
+            // every id is in `0..rows <= w_src.len().min(s_src.len())`, `W % 32 == 0`,
+            // and `dst_ptr` is 32-byte aligned.
+            unsafe {
+                let pf_row = *id_chunk.get_unchecked(i + PREFETCH_LOOKAHEAD) as usize;
+                prefetch_row_live_fixed_hint::<W, S, _MM_HINT_T0>(w_base, s_base, pf_row);
+                let row = *id_chunk.get_unchecked(i) as usize;
+                let dst_ptr = w_chunk.get_unchecked_mut(i).as_mut_ptr().cast::<__m256i>();
+                let src_ptr = w_src.get_unchecked(row).as_ptr().cast::<__m256i>();
+                copy_row_avx2_nt::<W>(src_ptr, dst_ptr);
+                *s_chunk.get_unchecked_mut(i) = *s_src.get_unchecked(row);
+            }
+        }
+        for i in head..n {
+            // SAFETY: `i < n <= w_chunk.len().min(s_chunk.len())`, `ALL_LIVE`
+            // guarantees `0 <= row < rows <= w_src.len().min(s_src.len())`, and
+            // `dst_ptr` is 32-byte aligned.
+            unsafe {
+                let row = *id_chunk.get_unchecked(i) as usize;
+                let dst_ptr = w_chunk.get_unchecked_mut(i).as_mut_ptr().cast::<__m256i>();
+                let src_ptr = w_src.get_unchecked(row).as_ptr().cast::<__m256i>();
+                copy_row_avx2_nt::<W>(src_ptr, dst_ptr);
+                *s_chunk.get_unchecked_mut(i) = *s_src.get_unchecked(row);
+            }
+        }
+    } else {
+        for &pf_id in &id_chunk[..n.min(PREFETCH_LOOKAHEAD)] {
+            // SAFETY: every id is validated `< rows` and `w_base`/`s_base` cover `rows`.
+            unsafe { prefetch_row_fixed_hint::<W, S, _MM_HINT_T0>(w_base, s_base, pf_id) };
+        }
+        for i in 0..head {
+            // SAFETY: `i + PREFETCH_LOOKAHEAD < n <= w_chunk.len().min(s_chunk.len())`,
+            // every non-negative id is `< rows <= w_src.len().min(s_src.len())`,
+            // and `dst_ptr` is 32-byte aligned.
+            unsafe {
+                prefetch_row_fixed_hint::<W, S, _MM_HINT_T0>(
+                    w_base,
+                    s_base,
+                    *id_chunk.get_unchecked(i + PREFETCH_LOOKAHEAD),
+                );
+                let id = *id_chunk.get_unchecked(i);
+                let dst_ptr = w_chunk.get_unchecked_mut(i).as_mut_ptr().cast::<__m256i>();
+                if id < 0 {
+                    let mut v = 0usize;
+                    while v < W / 32 {
+                        _mm256_stream_si256(dst_ptr.add(v), zero);
+                        v += 1;
+                    }
+                    *s_chunk.get_unchecked_mut(i) = [0u8; S];
+                } else {
+                    let row = id as usize;
+                    let src_ptr = w_src.get_unchecked(row).as_ptr().cast::<__m256i>();
+                    copy_row_avx2_nt::<W>(src_ptr, dst_ptr);
+                    *s_chunk.get_unchecked_mut(i) = *s_src.get_unchecked(row);
+                }
+            }
+        }
+        for i in head..n {
+            // SAFETY: `i < n <= w_chunk.len().min(s_chunk.len())`, every
+            // non-negative id is `< rows <= w_src.len().min(s_src.len())`, and
+            // `dst_ptr` is 32-byte aligned.
+            unsafe {
+                let id = *id_chunk.get_unchecked(i);
+                let dst_ptr = w_chunk.get_unchecked_mut(i).as_mut_ptr().cast::<__m256i>();
+                if id < 0 {
+                    let mut v = 0usize;
+                    while v < W / 32 {
+                        _mm256_stream_si256(dst_ptr.add(v), zero);
+                        v += 1;
+                    }
+                    *s_chunk.get_unchecked_mut(i) = [0u8; S];
+                } else {
+                    let row = id as usize;
+                    let src_ptr = w_src.get_unchecked(row).as_ptr().cast::<__m256i>();
+                    copy_row_avx2_nt::<W>(src_ptr, dst_ptr);
+                    *s_chunk.get_unchecked_mut(i) = *s_src.get_unchecked(row);
+                }
+            }
+        }
+    }
+}
+
+/// AVX2 temporal chunk gather for fixed-width rows (`W % 32 == 0`) below
+/// [`NT_MIN_BYTES`] or targeting unaligned destinations: moves 32 bytes per YMM
+/// load/store (halving vector copy ops vs baseline SSE2) without `_mm_sfence`.
+///
+/// # Safety
+/// - Caller must verify `is_x86_feature_detected!("avx2")` and `W % 32 == 0`.
+/// - `id_chunk.len() <= w_chunk.len().min(s_chunk.len())`.
+/// - Every `id` in `id_chunk` is `< rows <= w_src.len().min(s_src.len())`;
+///   when `ALL_LIVE` is true, every `id >= 0`.
+/// - `w_base` and `s_base` point to `w_src` and `s_src` covering `rows` rows.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gather_chunk_avx2_temporal<const W: usize, const S: usize, const ALL_LIVE: bool>(
+    id_chunk: &[i64],
+    w_src: &[[u8; W]],
+    s_src: &[[u8; S]],
+    w_chunk: &mut [[u8; W]],
+    s_chunk: &mut [[u8; S]],
+    w_base: *const u8,
+    s_base: *const u8,
+) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_setzero_si256, _mm256_storeu_si256, _MM_HINT_T0,
+    };
+    #[inline(always)]
+    unsafe fn copy_row_avx2<const W: usize>(src_ptr: *const __m256i, dst_ptr: *mut __m256i) {
+        // SAFETY: caller guarantees `src_ptr` and `dst_ptr` cover `W` bytes
+        // (`W % 32 == 0`) and `avx2` is enabled; unaligned loads/stores require
+        // no alignment beyond 1 byte.
+        unsafe {
+            let mut v = 0usize;
+            while v + 4 <= W / 32 {
+                let a = _mm256_loadu_si256(src_ptr.add(v));
+                let b = _mm256_loadu_si256(src_ptr.add(v + 1));
+                let c = _mm256_loadu_si256(src_ptr.add(v + 2));
+                let d = _mm256_loadu_si256(src_ptr.add(v + 3));
+                _mm256_storeu_si256(dst_ptr.add(v), a);
+                _mm256_storeu_si256(dst_ptr.add(v + 1), b);
+                _mm256_storeu_si256(dst_ptr.add(v + 2), c);
+                _mm256_storeu_si256(dst_ptr.add(v + 3), d);
+                v += 4;
+            }
+            while v < W / 32 {
+                let vec = _mm256_loadu_si256(src_ptr.add(v));
+                _mm256_storeu_si256(dst_ptr.add(v), vec);
+                v += 1;
+            }
+        }
+    }
+
+    let n = id_chunk.len();
+    let head = n.saturating_sub(PREFETCH_LOOKAHEAD);
+    let zero = _mm256_setzero_si256();
+
+    if ALL_LIVE {
+        for &pf_id in &id_chunk[..n.min(PREFETCH_LOOKAHEAD)] {
+            // SAFETY: `ALL_LIVE` guarantees `0 <= pf_id < rows` and `w_base`/`s_base`
+            // cover `rows` rows of width `W`/`S`.
+            unsafe {
+                prefetch_row_live_fixed_hint::<W, S, _MM_HINT_T0>(w_base, s_base, pf_id as usize)
+            };
+        }
+        for i in 0..head {
+            // SAFETY: `i + PREFETCH_LOOKAHEAD < n <= w_chunk.len().min(s_chunk.len())`
+            // and every id is in `0..rows <= w_src.len().min(s_src.len())`.
+            unsafe {
+                let pf_row = *id_chunk.get_unchecked(i + PREFETCH_LOOKAHEAD) as usize;
+                prefetch_row_live_fixed_hint::<W, S, _MM_HINT_T0>(w_base, s_base, pf_row);
+                let row = *id_chunk.get_unchecked(i) as usize;
+                let dst_ptr = w_chunk.get_unchecked_mut(i).as_mut_ptr().cast::<__m256i>();
+                let src_ptr = w_src.get_unchecked(row).as_ptr().cast::<__m256i>();
+                copy_row_avx2::<W>(src_ptr, dst_ptr);
+                *s_chunk.get_unchecked_mut(i) = *s_src.get_unchecked(row);
+            }
+        }
+        for i in head..n {
+            // SAFETY: `i < n <= w_chunk.len().min(s_chunk.len())` and `ALL_LIVE`
+            // guarantees `0 <= row < rows <= w_src.len().min(s_src.len())`.
+            unsafe {
+                let row = *id_chunk.get_unchecked(i) as usize;
+                let dst_ptr = w_chunk.get_unchecked_mut(i).as_mut_ptr().cast::<__m256i>();
+                let src_ptr = w_src.get_unchecked(row).as_ptr().cast::<__m256i>();
+                copy_row_avx2::<W>(src_ptr, dst_ptr);
+                *s_chunk.get_unchecked_mut(i) = *s_src.get_unchecked(row);
+            }
+        }
+    } else {
+        for &pf_id in &id_chunk[..n.min(PREFETCH_LOOKAHEAD)] {
+            // SAFETY: every id is validated `< rows` and `w_base`/`s_base` cover `rows`.
+            unsafe { prefetch_row_fixed_hint::<W, S, _MM_HINT_T0>(w_base, s_base, pf_id) };
+        }
+        for i in 0..head {
+            // SAFETY: `i + PREFETCH_LOOKAHEAD < n <= w_chunk.len().min(s_chunk.len())`
+            // and every non-negative id is `< rows <= w_src.len().min(s_src.len())`.
+            unsafe {
+                prefetch_row_fixed_hint::<W, S, _MM_HINT_T0>(
+                    w_base,
+                    s_base,
+                    *id_chunk.get_unchecked(i + PREFETCH_LOOKAHEAD),
+                );
+                let id = *id_chunk.get_unchecked(i);
+                let dst_ptr = w_chunk.get_unchecked_mut(i).as_mut_ptr().cast::<__m256i>();
+                if id < 0 {
+                    let mut v = 0usize;
+                    while v < W / 32 {
+                        _mm256_storeu_si256(dst_ptr.add(v), zero);
+                        v += 1;
+                    }
+                    *s_chunk.get_unchecked_mut(i) = [0u8; S];
+                } else {
+                    let row = id as usize;
+                    let src_ptr = w_src.get_unchecked(row).as_ptr().cast::<__m256i>();
+                    copy_row_avx2::<W>(src_ptr, dst_ptr);
+                    *s_chunk.get_unchecked_mut(i) = *s_src.get_unchecked(row);
+                }
+            }
+        }
+        for i in head..n {
+            // SAFETY: `i < n <= w_chunk.len().min(s_chunk.len())` and every
+            // non-negative id is `< rows <= w_src.len().min(s_src.len())`.
+            unsafe {
+                let id = *id_chunk.get_unchecked(i);
+                let dst_ptr = w_chunk.get_unchecked_mut(i).as_mut_ptr().cast::<__m256i>();
+                if id < 0 {
+                    let mut v = 0usize;
+                    while v < W / 32 {
+                        _mm256_storeu_si256(dst_ptr.add(v), zero);
+                        v += 1;
+                    }
+                    *s_chunk.get_unchecked_mut(i) = [0u8; S];
+                } else {
+                    let row = id as usize;
+                    let src_ptr = w_src.get_unchecked(row).as_ptr().cast::<__m256i>();
+                    copy_row_avx2::<W>(src_ptr, dst_ptr);
+                    *s_chunk.get_unchecked_mut(i) = *s_src.get_unchecked(row);
+                }
+            }
+        }
+    }
+}
+
+/// Prefetch one fixed-width weight row (with `WEIGHT_HINT`) and its dense scale
+/// row (`_MM_HINT_T0`, 8 adjacent scales share a 64 B line) on x86_64.
+///
+/// # Safety
+/// `row` is validated `< rows` by the caller, with `rows * W <= w_plane.len()`
 /// and `rows * S <= s_plane.len()`, so `w_base.add(row * W .. + W)` and
 /// `s_base.add(row * S)` lie inside live read-only plane slices.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn prefetch_row_live_fixed<const W: usize, const S: usize>(
+unsafe fn prefetch_row_live_fixed_hint<const W: usize, const S: usize, const WEIGHT_HINT: i32>(
     w_base: *const u8,
     s_base: *const u8,
     row: usize,
@@ -2106,10 +2572,7 @@ unsafe fn prefetch_row_live_fixed<const W: usize, const S: usize>(
     unsafe {
         let mut off = 0usize;
         while off < W {
-            std::arch::x86_64::_mm_prefetch(
-                w_base.add(pf_w + off).cast::<i8>(),
-                std::arch::x86_64::_MM_HINT_T0,
-            );
+            std::arch::x86_64::_mm_prefetch(w_base.add(pf_w + off).cast::<i8>(), WEIGHT_HINT);
             off += 64;
         }
         if S > 0 {
@@ -2123,15 +2586,43 @@ unsafe fn prefetch_row_live_fixed<const W: usize, const S: usize>(
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn prefetch_row_fixed<const W: usize, const S: usize>(
+unsafe fn prefetch_row_fixed_hint<const W: usize, const S: usize, const WEIGHT_HINT: i32>(
     w_base: *const u8,
     s_base: *const u8,
     id: i64,
 ) {
     if id >= 0 {
         // SAFETY: `id >= 0` and caller validated `id < rows`.
-        unsafe { prefetch_row_live_fixed::<W, S>(w_base, s_base, id as usize) };
+        unsafe { prefetch_row_live_fixed_hint::<W, S, WEIGHT_HINT>(w_base, s_base, id as usize) };
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn prefetch_row_live_fixed<const W: usize, const S: usize>(
+    w_base: *const u8,
+    s_base: *const u8,
+    row: usize,
+) {
+    // SAFETY: caller upholds `prefetch_row_live_fixed_hint` contract.
+    unsafe {
+        prefetch_row_live_fixed_hint::<W, S, { std::arch::x86_64::_MM_HINT_T0 }>(
+            w_base, s_base, row,
+        )
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn prefetch_row_fixed<const W: usize, const S: usize>(
+    w_base: *const u8,
+    s_base: *const u8,
+    id: i64,
+) {
+    // SAFETY: caller upholds `prefetch_row_fixed_hint` contract.
+    unsafe {
+        prefetch_row_fixed_hint::<W, S, { std::arch::x86_64::_MM_HINT_T0 }>(w_base, s_base, id)
+    };
 }
 
 /// Prefetch one dynamic-width weight row and its scale row into L1D/L2 on x86_64.
@@ -2191,23 +2682,41 @@ fn gather_direct_fixed<const W: usize, const S: usize>(
     chunk_rows: usize,
     stop: &dyn Fn() -> bool,
 ) -> (u64, Result<()>) {
-    // Branchless min/max scan over `ids`: refuses any out-of-range id before
-    // writing a byte (preserving exact first-bad-id error reporting) and
-    // simultaneously proves whether every row is live (`min_id >= 0`) so the
-    // hot gather loop can omit per-row DEAD branches and bounds checks.
+    #[cfg(target_arch = "x86_64")]
+    let allow_avx2 = has_avx2();
+    #[cfg(not(target_arch = "x86_64"))]
+    let allow_avx2 = false;
+    gather_direct_fixed_with_mode::<W, S>(
+        ids, w_plane, s_plane, w_out, s_out, rows, layer, chunk_rows, stop, allow_avx2,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_direct_fixed_with_mode<const W: usize, const S: usize>(
+    ids: &[i64],
+    w_plane: &[u8],
+    s_plane: &[u8],
+    w_out: &mut [u8],
+    s_out: &mut [u8],
+    rows: u64,
+    layer: u32,
+    chunk_rows: usize,
+    stop: &dyn Fn() -> bool,
+    allow_avx2: bool,
+) -> (u64, Result<()>) {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = allow_avx2;
+    // Validate before writing and choose the live-only loop in one scan. We
+    // need two predicates, not the extreme row IDs. Recover the first bad ID
+    // in request order only on the error path.
     let limit = rows as i64;
-    let mut max_id = i64::MIN;
-    let mut min_id = i64::MAX;
-    for &id in ids {
-        max_id = max_id.max(id);
-        min_id = min_id.min(id);
-    }
-    if max_id >= limit {
+    let (all_live, out_of_bounds) = scan_ids_bounds_and_live(ids, limit, allow_avx2);
+    if out_of_bounds {
         let bad = ids
             .iter()
             .copied()
             .find(|&id| id >= limit)
-            .unwrap_or(max_id);
+            .expect("the scan found an out-of-bounds row");
         return (
             0,
             Err(Error::Container(format!(
@@ -2215,7 +2724,6 @@ fn gather_direct_fixed<const W: usize, const S: usize>(
             ))),
         );
     }
-    let all_live = min_id >= 0;
     let (w_src, _) = w_plane.as_chunks::<W>();
     let (s_src, _) = s_plane.as_chunks::<S>();
     let (w_dst, _) = w_out.as_chunks_mut::<W>();
@@ -2234,9 +2742,20 @@ fn gather_direct_fixed<const W: usize, const S: usize>(
     #[cfg(target_arch = "x86_64")]
     let s_base = s_plane.as_ptr();
     #[cfg(target_arch = "x86_64")]
-    let use_nt_stores = W.is_multiple_of(64)
-        && ids.len().saturating_mul(W) >= (4 << 20)
-        && (w_dst.as_ptr() as usize).is_multiple_of(16);
+    let avx2 = allow_avx2 && has_avx2();
+    #[cfg(target_arch = "x86_64")]
+    let dst_addr = w_dst.as_ptr() as usize;
+    #[cfg(target_arch = "x86_64")]
+    let want_nt = W.is_multiple_of(64) && ids.len().saturating_mul(W) >= NT_MIN_BYTES;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2_nt = avx2 && want_nt && dst_addr.is_multiple_of(32);
+    #[cfg(target_arch = "x86_64")]
+    let use_sse2_nt = !use_avx2_nt && want_nt && dst_addr.is_multiple_of(16);
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2_temporal = avx2 && !use_avx2_nt && !use_sse2_nt && W.is_multiple_of(32);
+    #[cfg(target_arch = "x86_64")]
+    let used_nt = use_avx2_nt || use_sse2_nt;
+    let lookahead = PREFETCH_LOOKAHEAD;
 
     for ((id_chunk, w_chunk), s_chunk) in ids
         .chunks(chunk_rows)
@@ -2245,7 +2764,7 @@ fn gather_direct_fixed<const W: usize, const S: usize>(
     {
         if stop() {
             #[cfg(target_arch = "x86_64")]
-            if use_nt_stores {
+            if used_nt {
                 // SAFETY: SSE2 `_mm_sfence` is baseline on x86_64 and orders
                 // any prior streaming stores before returning.
                 unsafe { std::arch::x86_64::_mm_sfence() };
@@ -2253,37 +2772,73 @@ fn gather_direct_fixed<const W: usize, const S: usize>(
             return (completed, Err(RowSource::stopped(layer)));
         }
         let n = id_chunk.len();
-        let head = n.saturating_sub(PREFETCH_LOOKAHEAD);
-        // Prime the first `min(n, PREFETCH_LOOKAHEAD)` random DRAM/TLB misses
-        // in parallel before copying row 0; without this prologue, decode
-        // batches with `n <= 16` (C=1 dense 6 rows, C=1 spec w=2 12 rows) had
-        // `head == 0` and issued zero prefetches, and wider batches stalled
-        // cold on their first 16 rows.
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2_nt {
+            // SAFETY: `use_avx2_nt` verified `avx2`, `W % 64 == 0`, and 32-byte
+            // alignment of `w_dst` (preserved by `chunk_rows * W`); the entry
+            // scan + assert verified all ids `< rows <= src.len()` and chunk
+            // lengths match.
+            unsafe {
+                if all_live {
+                    gather_chunk_avx2_nt::<W, S, true>(
+                        id_chunk, w_src, s_src, w_chunk, s_chunk, w_base, s_base,
+                    );
+                } else {
+                    gather_chunk_avx2_nt::<W, S, false>(
+                        id_chunk, w_src, s_src, w_chunk, s_chunk, w_base, s_base,
+                    );
+                }
+            }
+            completed += n as u64;
+            continue;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2_temporal {
+            // SAFETY: `use_avx2_temporal` verified `avx2` and `W % 32 == 0`;
+            // the entry scan + assert verified all ids `< rows <= src.len()`
+            // and chunk lengths match.
+            unsafe {
+                if all_live {
+                    gather_chunk_avx2_temporal::<W, S, true>(
+                        id_chunk, w_src, s_src, w_chunk, s_chunk, w_base, s_base,
+                    );
+                } else {
+                    gather_chunk_avx2_temporal::<W, S, false>(
+                        id_chunk, w_src, s_src, w_chunk, s_chunk, w_base, s_base,
+                    );
+                }
+            }
+            completed += n as u64;
+            continue;
+        }
+        let head = n.saturating_sub(lookahead);
+        // Prime the first `min(n, lookahead)` random DRAM/TLB misses
+        // in parallel before copying row 0.
         #[cfg(target_arch = "x86_64")]
         if all_live {
-            for &pf_id in &id_chunk[..n.min(PREFETCH_LOOKAHEAD)] {
+            for &pf_id in &id_chunk[..n.min(lookahead)] {
                 // SAFETY: `all_live` proved `0 <= pf_id < rows` and the entry
                 // assert proved `rows <= w_src.len().min(s_src.len())`.
                 unsafe { prefetch_row_live_fixed::<W, S>(w_base, s_base, pf_id as usize) };
             }
         } else {
-            for &pf_id in &id_chunk[..n.min(PREFETCH_LOOKAHEAD)] {
+            for &pf_id in &id_chunk[..n.min(lookahead)] {
                 // SAFETY: every id in `ids` was validated `< rows` above and
                 // both plane lengths cover `rows * W` and `rows * S`.
                 unsafe { prefetch_row_fixed::<W, S>(w_base, s_base, pf_id) };
             }
         }
         #[cfg(target_arch = "x86_64")]
-        if use_nt_stores {
+        if use_sse2_nt {
             if all_live {
                 for i in 0..head {
-                    // SAFETY: `i < head <= n - PREFETCH_LOOKAHEAD`, `all_live`
+                    // SAFETY: `i < head <= n - lookahead`, `all_live`
                     // proved every id in `id_chunk` is in `0..rows`, and the
                     // entry assert proved `rows <= w_src.len().min(s_src.len())`
                     // and `n <= w_chunk.len().min(s_chunk.len())`. `dst_ptr` is
-                    // 16-byte aligned (`use_nt_stores` checked base & `W % 64 == 0`).
+                    // 16-byte aligned (`use_sse2_nt` checked base & `W % 64 == 0`).
                     unsafe {
-                        let pf_row = *id_chunk.get_unchecked(i + PREFETCH_LOOKAHEAD) as usize;
+                        let pf_row = *id_chunk.get_unchecked(i + lookahead) as usize;
                         prefetch_row_live_fixed::<W, S>(w_base, s_base, pf_row);
                         let row = *id_chunk.get_unchecked(i) as usize;
                         let dst_ptr = w_chunk
@@ -2306,7 +2861,7 @@ fn gather_direct_fixed<const W: usize, const S: usize>(
                 for i in head..n {
                     // SAFETY: `i < n <= w_chunk.len().min(s_chunk.len())`,
                     // `all_live` proved `0 <= row < rows <= w_src.len().min(s_src.len())`,
-                    // and `use_nt_stores` proved 16-byte alignment of `dst_ptr`.
+                    // and `use_sse2_nt` proved 16-byte alignment of `dst_ptr`.
                     unsafe {
                         let row = *id_chunk.get_unchecked(i) as usize;
                         let dst_ptr = w_chunk
@@ -2332,14 +2887,14 @@ fn gather_direct_fixed<const W: usize, const S: usize>(
             // SAFETY: SSE2 `_mm_setzero_si128` is baseline on x86_64.
             let zero = unsafe { std::arch::x86_64::_mm_setzero_si128() };
             for i in 0..head {
-                // SAFETY: `i < head <= n - PREFETCH_LOOKAHEAD`, every id was
+                // SAFETY: `i < head <= n - lookahead`, every id was
                 // validated `< rows <= w_src.len().min(s_src.len())`, and
-                // `use_nt_stores` proved 16-byte alignment of `dst_ptr`.
+                // `use_sse2_nt` proved 16-byte alignment of `dst_ptr`.
                 unsafe {
                     prefetch_row_fixed::<W, S>(
                         w_base,
                         s_base,
-                        *id_chunk.get_unchecked(i + PREFETCH_LOOKAHEAD),
+                        *id_chunk.get_unchecked(i + lookahead),
                     );
                     let id = *id_chunk.get_unchecked(i);
                     let dst_ptr = w_chunk
@@ -2372,7 +2927,7 @@ fn gather_direct_fixed<const W: usize, const S: usize>(
             for i in head..n {
                 // SAFETY: `i < n <= w_chunk.len().min(s_chunk.len())`, every
                 // non-negative `id < rows <= w_src.len().min(s_src.len())`, and
-                // `use_nt_stores` proved 16-byte alignment of `dst_ptr`.
+                // `use_sse2_nt` proved 16-byte alignment of `dst_ptr`.
                 unsafe {
                     let id = *id_chunk.get_unchecked(i);
                     let dst_ptr = w_chunk
@@ -2407,14 +2962,14 @@ fn gather_direct_fixed<const W: usize, const S: usize>(
         }
         if all_live {
             for i in 0..head {
-                // SAFETY: `i < head <= n - PREFETCH_LOOKAHEAD`, `all_live`
+                // SAFETY: `i < head <= n - lookahead`, `all_live`
                 // proved every id is in `0..rows`, and the entry assert proved
                 // `rows <= w_src.len().min(s_src.len())` and
                 // `n <= w_chunk.len().min(s_chunk.len())`.
                 unsafe {
                     #[cfg(target_arch = "x86_64")]
                     {
-                        let pf_row = *id_chunk.get_unchecked(i + PREFETCH_LOOKAHEAD) as usize;
+                        let pf_row = *id_chunk.get_unchecked(i + lookahead) as usize;
                         prefetch_row_live_fixed::<W, S>(w_base, s_base, pf_row);
                     }
                     let row = *id_chunk.get_unchecked(i) as usize;
@@ -2432,51 +2987,54 @@ fn gather_direct_fixed<const W: usize, const S: usize>(
                 }
             }
         } else {
-            for i in 0..head {
-                // SAFETY: `i < head <= n - PREFETCH_LOOKAHEAD`, every id was
-                // validated `< rows <= w_src.len().min(s_src.len())`, and
-                // `n <= w_chunk.len().min(s_chunk.len())`.
-                unsafe {
-                    #[cfg(target_arch = "x86_64")]
-                    prefetch_row_fixed::<W, S>(
-                        w_base,
-                        s_base,
-                        *id_chunk.get_unchecked(i + PREFETCH_LOOKAHEAD),
-                    );
-                    let id = *id_chunk.get_unchecked(i);
-                    if id < 0 {
-                        *w_chunk.get_unchecked_mut(i) = [0u8; W];
-                        *s_chunk.get_unchecked_mut(i) = [0u8; S];
-                    } else {
-                        let row = id as usize;
-                        *w_chunk.get_unchecked_mut(i) = *w_src.get_unchecked(row);
-                        *s_chunk.get_unchecked_mut(i) = *s_src.get_unchecked(row);
+            let mut i = 0;
+            while i < n {
+                #[cfg(target_arch = "x86_64")]
+                if i < head {
+                    // SAFETY: all nonnegative ids are in both source planes.
+                    unsafe { prefetch_row_fixed::<W, S>(w_base, s_base, id_chunk[i + lookahead]) };
+                }
+                let id = id_chunk[i];
+                if id < 0 {
+                    // In a full-width TP4 request each owned column is followed
+                    // by three DEAD columns. Clear the contiguous bytes once per
+                    // plane, but only when the actual mailbox words are negative.
+                    if i + 3 <= n && (id_chunk[i + 1] & id_chunk[i + 2]) < 0 {
+                        #[cfg(target_arch = "x86_64")]
+                        if i + 2 < head {
+                            // SAFETY: these lookahead ids were validated too;
+                            // irregular windows need not be DEAD at this offset.
+                            unsafe {
+                                for &pf in &id_chunk[i + lookahead + 1..i + lookahead + 3] {
+                                    prefetch_row_fixed::<W, S>(w_base, s_base, pf);
+                                }
+                            }
+                        }
+                        w_chunk[i..i + 3].as_flattened_mut().fill(0);
+                        s_chunk[i..i + 3].as_flattened_mut().fill(0);
+                        i += 3;
+                        continue;
+                    }
+                    w_chunk[i] = [0u8; W];
+                    s_chunk[i] = [0u8; S];
+                } else {
+                    // SAFETY: the entry scan and extent check prove this
+                    // nonnegative row exists in both source planes.
+                    unsafe {
+                        w_chunk[i] = *w_src.get_unchecked(id as usize);
+                        s_chunk[i] = *s_src.get_unchecked(id as usize);
                     }
                 }
-            }
-            for i in head..n {
-                // SAFETY: `i < n <= w_chunk.len().min(s_chunk.len())` and every
-                // non-negative `id < rows <= w_src.len().min(s_src.len())`.
-                unsafe {
-                    let id = *id_chunk.get_unchecked(i);
-                    if id < 0 {
-                        *w_chunk.get_unchecked_mut(i) = [0u8; W];
-                        *s_chunk.get_unchecked_mut(i) = [0u8; S];
-                    } else {
-                        let row = id as usize;
-                        *w_chunk.get_unchecked_mut(i) = *w_src.get_unchecked(row);
-                        *s_chunk.get_unchecked_mut(i) = *s_src.get_unchecked(row);
-                    }
-                }
+                i += 1;
             }
         }
         completed += n as u64;
     }
     #[cfg(target_arch = "x86_64")]
-    if use_nt_stores {
+    if used_nt {
         // SAFETY: SSE2 `_mm_sfence` is baseline on x86_64 and makes all
-        // preceding non-temporal `_mm_stream_si128` writes globally visible
-        // before returning to the caller (and before any GPU/DMA release flag).
+        // preceding non-temporal streaming writes globally visible before
+        // returning to the caller (and before any GPU/DMA release flag).
         unsafe { std::arch::x86_64::_mm_sfence() };
     }
     (completed, Ok(()))
@@ -2616,24 +3174,87 @@ unsafe impl Send for GatherBatch {}
 // SAFETY: same disjointness and `BatchFinishGuard` lifetime invariant as `Send`.
 unsafe impl Sync for GatherBatch {}
 
-struct GatherDispatch {
-    generation: u64,
-    active_helpers: usize,
-    shutdown: bool,
-    batch: Option<GatherBatch>,
+/// Bounded helper spin before parking via `std::thread::park`, catching
+/// consecutive multi-table and decode gathers on busy TP/DP-EP ranks with zero
+/// mutexes and zero futex syscalls while letting idle servers park at 0% CPU.
+const HELPER_SPIN_ITERS: u32 = 16_384;
+/// Bounded caller spin in `BatchFinishGuard::drop` before parking on `done_cv`.
+const CALLER_SPIN_ITERS: u32 = 2_048;
+/// Cache-line-isolated per-helper park-flag slots; helpers at or above this
+/// index still wake safely via unconditional `Thread::unpark`.
+const HELPER_PARK_SLOTS: usize = 32;
+
+/// Low 16 bits of [`GatherPoolShared::dispatch_word`] hold `active_helpers`;
+/// upper 48 bits hold the monotonic batch generation. Publishing both in a
+/// single atomic word guarantees a helper decides whether it participates in
+/// generation `g` from the exact same atomic load that observed `g`.
+const DISPATCH_ACTIVE_BITS: u32 = 16;
+const DISPATCH_ACTIVE_MASK: u64 = (1u64 << DISPATCH_ACTIVE_BITS) - 1;
+const DISPATCH_GEN_MASK: u64 = (1u64 << (64 - DISPATCH_ACTIVE_BITS)) - 1;
+const MAX_POOL_HELPERS: usize = DISPATCH_ACTIVE_MASK as usize;
+
+#[inline]
+fn pack_dispatch(generation: u64, active_helpers: usize) -> u64 {
+    debug_assert!(active_helpers <= MAX_POOL_HELPERS);
+    ((generation & DISPATCH_GEN_MASK) << DISPATCH_ACTIVE_BITS)
+        | (active_helpers as u64 & DISPATCH_ACTIVE_MASK)
 }
 
+#[inline]
+fn unpack_dispatch(word: u64) -> (u64, usize) {
+    (
+        word >> DISPATCH_ACTIVE_BITS,
+        (word & DISPATCH_ACTIVE_MASK) as usize,
+    )
+}
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
 struct GatherPoolShared {
-    dispatch: Mutex<GatherDispatch>,
-    wake: Condvar,
-    remaining: AtomicUsize,
-    done_mu: Mutex<()>,
-    done_cv: Condvar,
+    /// Packed `(generation << 16) | active_helpers`, stored with `SeqCst`
+    /// after publishing `batch_slot` and `remaining`. Helpers read both fields
+    /// from one atomic load so an inactive helper in generation `g` can never
+    /// pair `g` with a later generation's larger `active_helpers`.
+    dispatch_word: CachePadded<AtomicU64>,
+    /// Set with `SeqCst` when `DirectGatherPool` drops.
+    shutdown: AtomicBool,
+    /// Active helpers not yet finished with the current batch.
+    remaining: CachePadded<AtomicUsize>,
+    /// Per-helper parked indicators on independent cache lines (Dekker `SeqCst`
+    /// guarded against `dispatch_word`) so `execute` unparks ONLY parked active
+    /// helpers directly in parallel without a shared `wake_mu` condvar convoy.
+    helper_parked: [CachePadded<AtomicBool>; HELPER_PARK_SLOTS],
+    /// Set while caller is parked (or entering wait) on `done_cv`; last helper
+    /// skips `done_mu` + `done_cv.notify_one()` when false (Dekker `SeqCst`).
+    caller_sleeping: AtomicBool,
+    /// Fast flag avoiding `error.lock()` on steady error-free gathers.
+    has_error: AtomicBool,
     completed: AtomicU64,
     major_faults: AtomicU64,
     panicked: AtomicBool,
+    /// Exclusively written by `&mut DirectGatherPool::execute` while
+    /// `remaining == 0` (before `dispatch_word` advances), read-only by
+    /// helpers `0..active_helpers` that observed `(gen, active_helpers)` from
+    /// a single load of `dispatch_word` and before they decrement `remaining`.
+    batch_slot: UnsafeCell<MaybeUninit<GatherBatch>>,
+    done_mu: Mutex<()>,
+    done_cv: Condvar,
     error: Mutex<Option<(usize, Error)>>,
 }
+
+// SAFETY: `batch_slot` is written strictly by `&mut DirectGatherPool::execute`
+// while `remaining == 0` (no helper is active), then published together with
+// `(generation, active_helpers)` via a single `SeqCst` store to
+// `dispatch_word`. A helper reads `batch_slot` only when a single
+// `Acquire`/`SeqCst` load of `dispatch_word` yields `gen != seen_gen` AND
+// `helper_id < active_helpers`; because `remaining` was initialized to
+// `active_helpers > helper_id`, `BatchFinishGuard::drop` cannot finish `gen`
+// or overwrite `batch_slot` until every such helper finishes and decrements
+// `remaining` with `SeqCst`. Inactive helpers (`helper_id >= active_helpers`)
+// never read `batch_slot` or decrement `remaining`. Every other field is
+// atomic or mutex-protected.
+unsafe impl Sync for GatherPoolShared {}
 
 struct BatchFinishGuard<'a> {
     shared: &'a GatherPoolShared,
@@ -2641,32 +3262,28 @@ struct BatchFinishGuard<'a> {
 
 impl Drop for BatchFinishGuard<'_> {
     fn drop(&mut self) {
-        for _ in 0..64 {
-            if self.shared.remaining.load(Ordering::Acquire) == 0 {
-                break;
+        for _ in 0..CALLER_SPIN_ITERS {
+            if self.shared.remaining.0.load(Ordering::Acquire) == 0 {
+                return;
             }
             std::hint::spin_loop();
         }
-        if self.shared.remaining.load(Ordering::Acquire) != 0 {
+        if self.shared.remaining.0.load(Ordering::Acquire) != 0 {
             let mut guard = self
                 .shared
                 .done_mu
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while self.shared.remaining.load(Ordering::Acquire) != 0 {
+            self.shared.caller_sleeping.store(true, Ordering::SeqCst);
+            while self.shared.remaining.0.load(Ordering::SeqCst) != 0 {
                 guard = self
                     .shared
                     .done_cv
                     .wait(guard)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
+            self.shared.caller_sleeping.store(false, Ordering::Relaxed);
         }
-        let mut disp = self
-            .shared
-            .dispatch
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        disp.batch = None;
     }
 }
 
@@ -2728,29 +3345,66 @@ fn run_gather_slice(batch: &GatherBatch, worker_index: usize) -> (u64, u64, Resu
 fn gather_helper_loop(helper_id: usize, initial_gen: u64, shared: Arc<GatherPoolShared>) {
     let mut seen_gen = initial_gen;
     loop {
-        let batch = {
-            let mut disp = shared
-                .dispatch
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            loop {
-                if disp.shutdown {
-                    return;
+        let mut spins = 0u32;
+        let new_gen = loop {
+            let (g, active) = unpack_dispatch(shared.dispatch_word.0.load(Ordering::Acquire));
+            if g != seen_gen {
+                if helper_id < active {
+                    break g;
                 }
-                if disp.generation != seen_gen {
-                    seen_gen = disp.generation;
-                    if helper_id < disp.active_helpers {
-                        if let Some(batch) = disp.batch {
-                            break batch;
-                        }
+                // Observed a newer generation where this helper is inactive:
+                // advance `seen_gen` without reading `batch_slot` or touching
+                // `remaining`.
+                seen_gen = g;
+                spins = 0;
+                continue;
+            }
+            if shared.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            if spins < HELPER_SPIN_ITERS {
+                spins += 1;
+                std::hint::spin_loop();
+                continue;
+            }
+            if helper_id < HELPER_PARK_SLOTS {
+                shared.helper_parked[helper_id]
+                    .0
+                    .store(true, Ordering::SeqCst);
+            }
+            let parked_gen = loop {
+                let (g2, active2) = unpack_dispatch(shared.dispatch_word.0.load(Ordering::SeqCst));
+                if g2 != seen_gen {
+                    if helper_id < active2 {
+                        break Some(g2);
                     }
+                    // Stay parked across generations where this helper is inactive.
+                    seen_gen = g2;
+                    continue;
                 }
-                disp = shared
-                    .wake
-                    .wait(disp)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if shared.shutdown.load(Ordering::SeqCst) {
+                    break None;
+                }
+                std::thread::park();
+            };
+            if helper_id < HELPER_PARK_SLOTS {
+                shared.helper_parked[helper_id]
+                    .0
+                    .store(false, Ordering::Relaxed);
+            }
+            match parked_gen {
+                Some(g2) => break g2,
+                None => return,
             }
         };
+        seen_gen = new_gen;
+        // SAFETY: `helper_id < active` was observed from the same
+        // `Acquire`/`SeqCst` load of `dispatch_word` that observed
+        // `new_gen != seen_gen`. Because the caller initialized
+        // `remaining = active > helper_id` before publishing `dispatch_word`,
+        // `batch_slot` stays initialized and immutable until this helper
+        // decrements `remaining`.
+        let batch = unsafe { (*shared.batch_slot.get()).assume_init_read() };
         let worker_index = helper_id + 1;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_gather_slice(&batch, worker_index)
@@ -2772,13 +3426,16 @@ fn gather_helper_loop(helper_id: usize, initial_gen: u64, shared: Arc<GatherPool
                     {
                         *slot = Some((worker_index, err));
                     }
+                    shared.has_error.store(true, Ordering::Release);
                 }
             }
             Err(_) => {
                 shared.panicked.store(true, Ordering::Release);
             }
         }
-        if shared.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if shared.remaining.0.fetch_sub(1, Ordering::SeqCst) == 1
+            && shared.caller_sleeping.load(Ordering::SeqCst)
+        {
             let _done = shared
                 .done_mu
                 .lock()
@@ -2791,6 +3448,7 @@ fn gather_helper_loop(helper_id: usize, initial_gen: u64, shared: Arc<GatherPool
 struct DirectGatherPool {
     shared: Arc<GatherPoolShared>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    generation: u64,
 }
 
 impl std::fmt::Debug for DirectGatherPool {
@@ -2804,39 +3462,35 @@ impl std::fmt::Debug for DirectGatherPool {
 impl DirectGatherPool {
     fn new(helpers: usize) -> Self {
         let shared = Arc::new(GatherPoolShared {
-            dispatch: Mutex::new(GatherDispatch {
-                generation: 0,
-                active_helpers: 0,
-                shutdown: false,
-                batch: None,
-            }),
-            wake: Condvar::new(),
-            remaining: AtomicUsize::new(0),
-            done_mu: Mutex::new(()),
-            done_cv: Condvar::new(),
+            dispatch_word: CachePadded(AtomicU64::new(0)),
+            shutdown: AtomicBool::new(false),
+            remaining: CachePadded(AtomicUsize::new(0)),
+            helper_parked: std::array::from_fn(|_| CachePadded(AtomicBool::new(false))),
+            caller_sleeping: AtomicBool::new(false),
+            has_error: AtomicBool::new(false),
             completed: AtomicU64::new(0),
             major_faults: AtomicU64::new(0),
             panicked: AtomicBool::new(false),
+            batch_slot: UnsafeCell::new(MaybeUninit::uninit()),
+            done_mu: Mutex::new(()),
+            done_cv: Condvar::new(),
             error: Mutex::new(None),
         });
         let mut pool = Self {
             shared,
-            threads: Vec::with_capacity(helpers),
+            threads: Vec::with_capacity(helpers.min(MAX_POOL_HELPERS)),
+            generation: 0,
         };
         pool.ensure_helpers(helpers);
         pool
     }
 
     fn ensure_helpers(&mut self, needed: usize) {
+        let needed = needed.min(MAX_POOL_HELPERS);
         if self.threads.len() >= needed {
             return;
         }
-        let initial_gen = self
-            .shared
-            .dispatch
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .generation;
+        let initial_gen = self.generation;
         while self.threads.len() < needed {
             let helper_id = self.threads.len();
             let shared = Arc::clone(&self.shared);
@@ -2850,7 +3504,7 @@ impl DirectGatherPool {
 
     #[allow(clippy::too_many_arguments)]
     fn execute(
-        &self,
+        &mut self,
         ids: &[i64],
         w_plane: &[u8],
         s_plane: &[u8],
@@ -2894,30 +3548,42 @@ impl DirectGatherPool {
             track_faults,
             stop_ptr,
         };
+        if active_helpers == 0 {
+            return run_gather_slice(&batch, 0);
+        }
         self.shared.completed.store(0, Ordering::Relaxed);
         self.shared.major_faults.store(0, Ordering::Relaxed);
         self.shared.panicked.store(false, Ordering::Relaxed);
-        *self
-            .shared
-            .error
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        if self.shared.has_error.swap(false, Ordering::Acquire) {
+            *self
+                .shared
+                .error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+        // SAFETY: `&mut self` guarantees exclusive access on the caller side
+        // and the previous call's `BatchFinishGuard` proved `remaining == 0`,
+        // so no helper can read `batch_slot` until `dispatch_word` advances
+        // below with `(next_gen, active_helpers)` packed atomically.
+        unsafe {
+            (*self.shared.batch_slot.get()).write(batch);
+        }
         self.shared
             .remaining
+            .0
             .store(active_helpers, Ordering::Release);
-        {
-            let mut disp = self
-                .shared
-                .dispatch
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            disp.batch = Some(batch);
-            disp.active_helpers = active_helpers;
-            disp.generation = disp.generation.wrapping_add(1);
-            if self.threads.len() == 1 {
-                self.shared.wake.notify_one();
-            } else if active_helpers > 0 {
-                self.shared.wake.notify_all();
+        self.generation = self.generation.wrapping_add(1) & DISPATCH_GEN_MASK;
+        self.shared.dispatch_word.0.store(
+            pack_dispatch(self.generation, active_helpers),
+            Ordering::SeqCst,
+        );
+        for (helper_id, handle) in self.threads.iter().take(active_helpers).enumerate() {
+            if helper_id >= HELPER_PARK_SLOTS
+                || self.shared.helper_parked[helper_id]
+                    .0
+                    .load(Ordering::SeqCst)
+            {
+                handle.thread().unpark();
             }
         }
         let guard = BatchFinishGuard {
@@ -2930,13 +3596,16 @@ impl DirectGatherPool {
         }
         let total_completed = local_completed + self.shared.completed.load(Ordering::Acquire);
         let total_faults = local_faults + self.shared.major_faults.load(Ordering::Acquire);
-        let helper_err = self
-            .shared
-            .error
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .map(|(_, e)| e);
+        let helper_err = if self.shared.has_error.load(Ordering::Acquire) {
+            self.shared
+                .error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .map(|(_, e)| e)
+        } else {
+            None
+        };
         let outcome = match (local_outcome, helper_err) {
             (Err(e), _) => Err(e),
             (Ok(()), Some(e)) => Err(e),
@@ -2948,15 +3617,9 @@ impl DirectGatherPool {
 
 impl Drop for DirectGatherPool {
     fn drop(&mut self) {
-        {
-            let mut disp = self
-                .shared
-                .dispatch
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            disp.shutdown = true;
-            disp.batch = None;
-            self.shared.wake.notify_all();
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        for handle in &self.threads {
+            handle.thread().unpark();
         }
         for handle in self.threads.drain(..) {
             let _ = handle.join();
@@ -2967,6 +3630,9 @@ impl Drop for DirectGatherPool {
 #[cfg(test)]
 #[rustfmt::skip]
 mod tests;
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod scale_pages_bench;
 
 #[cfg(test)]
 mod slab_cache_tests {
@@ -3105,7 +3771,7 @@ mod slab_cache_tests {
                 *b = ((i * 11 + salt as usize) & 0xff) as u8;
             }
             let path = std::env::temp_dir().join(format!(
-                "ember-engram-parity-{}-{layer}.bin",
+                "ember-pr39-parity-{}-{layer}.bin",
                 std::process::id()
             ));
             {
@@ -3224,89 +3890,62 @@ mod slab_cache_tests {
         const S: usize = 8;
         let rows = 512u64;
         let w_plane: Vec<u8> = (0..(rows as usize) * W)
-            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .map(|i| ((i * 31 + i / W * 13 + 7) & 0xff) as u8)
             .collect();
         let s_plane: Vec<u8> = (0..(rows as usize) * S)
-            .map(|i| ((i * 17 + 3) & 0xff) as u8)
+            .map(|i| ((i * 17 + i / S * 11 + 3) & 0xff) as u8)
             .collect();
 
-        // 1. All-live decode-sized batch (exercises unchecked `all_live` path).
+        // All 24 columns live (span-local), only the rank's 6 of 24 live
+        // (head-partitioned), and that same rank's 6-column compact image.
         let live_ids: Vec<i64> = (0..768)
             .map(|i| ((i * 37) % rows as usize) as i64)
             .collect();
-        let mut w_fixed = vec![0xAAu8; live_ids.len() * W];
-        let mut s_fixed = vec![0xBBu8; live_ids.len() * S];
-        let mut w_ref = vec![0xCCu8; live_ids.len() * W];
-        let mut s_ref = vec![0xDDu8; live_ids.len() * S];
-        let (done_f, res_f) = gather_direct_fixed::<W, S>(
-            &live_ids,
-            &w_plane,
-            &s_plane,
-            &mut w_fixed,
-            &mut s_fixed,
-            rows,
-            1,
-            4096,
-            &|| false,
-        );
-        let (done_r, res_r) = gather_direct_generic(
-            &live_ids,
-            &w_plane,
-            &s_plane,
-            &mut w_ref,
-            &mut s_ref,
-            W,
-            S,
-            rows,
-            1,
-            4096,
-            &|| false,
-        );
-        assert!(res_f.is_ok() && res_r.is_ok());
-        assert_eq!(done_f, done_r);
-        assert_eq!(w_fixed, w_ref);
-        assert_eq!(s_fixed, s_ref);
+        let mut partitioned = live_ids.clone();
+        for (i, id) in partitioned.iter_mut().enumerate() {
+            if i % 4 != 0 {
+                *id = -1;
+            }
+        }
+        partitioned[0] = i64::MIN; // Any negative word is DEAD.
+        let compact: Vec<_> = partitioned.iter().step_by(4).copied().collect();
+        for ids in [&live_ids, &partitioned, &compact] {
+            let mut got_w = vec![0xaa; ids.len() * W];
+            let mut got_s = vec![0xbb; ids.len() * S];
+            let (done, result) = gather_direct_fixed::<W, S>(
+                ids,
+                &w_plane,
+                &s_plane,
+                &mut got_w,
+                &mut got_s,
+                rows,
+                1,
+                47,
+                &|| false,
+            );
+            result.unwrap();
+            assert_eq!(done, ids.len() as u64);
+            for ((&id, w), s) in ids
+                .iter()
+                .zip(got_w.chunks_exact(W))
+                .zip(got_s.chunks_exact(S))
+            {
+                if let Ok(row) = usize::try_from(id) {
+                    assert_eq!(w, &w_plane[row * W..(row + 1) * W]);
+                    assert_eq!(s, &s_plane[row * S..(row + 1) * S]);
+                } else {
+                    assert_eq!(w, &[0; W]);
+                    assert_eq!(s, &[0; S]);
+                }
+            }
+        }
 
-        // 2. Mixed DEAD (`-1`) batch matches generic byte-for-byte.
-        let mut mixed_ids = live_ids.clone();
-        mixed_ids[0] = -1;
-        mixed_ids[17] = -5;
-        mixed_ids[767] = -1;
-        let (done_m, res_m) = gather_direct_fixed::<W, S>(
-            &mixed_ids,
-            &w_plane,
-            &s_plane,
-            &mut w_fixed,
-            &mut s_fixed,
-            rows,
-            1,
-            4096,
-            &|| false,
-        );
-        let (done_mr, res_mr) = gather_direct_generic(
-            &mixed_ids,
-            &w_plane,
-            &s_plane,
-            &mut w_ref,
-            &mut s_ref,
-            W,
-            S,
-            rows,
-            1,
-            4096,
-            &|| false,
-        );
-        assert!(res_m.is_ok() && res_mr.is_ok());
-        assert_eq!(done_m, done_mr);
-        assert_eq!(w_fixed, w_ref);
-        assert_eq!(s_fixed, s_ref);
-
-        // 3. Out-of-bounds id fails before writing a single byte and names the first bad id.
+        // An out-of-bounds ID fails before any destination write.
         let mut bad_ids = live_ids;
         bad_ids[10] = 600;
-        bad_ids[20] = 900;
-        w_fixed.fill(0x5A);
-        s_fixed.fill(0xA5);
+        bad_ids[20] = i64::MAX;
+        let mut w_fixed = vec![0x5a; bad_ids.len() * W];
+        let mut s_fixed = vec![0xa5; bad_ids.len() * S];
         let (done_b, err_b) = gather_direct_fixed::<W, S>(
             &bad_ids,
             &w_plane,
@@ -3316,12 +3955,798 @@ mod slab_cache_tests {
             rows,
             1,
             4096,
-            &|| false,
+            &|| panic!("out-of-bounds refusal precedes the first chunk"),
         );
         assert_eq!(done_b, 0);
         let msg = format!("{}", err_b.unwrap_err());
         assert!(msg.contains("row 600"), "expected first bad row 600: {msg}");
         assert!(w_fixed.iter().all(|&b| b == 0x5A));
         assert!(s_fixed.iter().all(|&b| b == 0xA5));
+
+        // A stop between chunks must report only completed rows and leave the
+        // remainder of both caller-owned destinations untouched.
+        let polled = std::cell::Cell::new(false);
+        let (done, stopped) = gather_direct_fixed::<W, S>(
+            &partitioned,
+            &w_plane,
+            &s_plane,
+            &mut w_fixed,
+            &mut s_fixed,
+            rows,
+            1,
+            47,
+            &|| polled.replace(true),
+        );
+        assert!(stopped.is_err());
+        assert_eq!(done, 47);
+        assert!(w_fixed[47 * W..].iter().all(|&b| b == 0x5a));
+        assert!(s_fixed[47 * S..].iter().all(|&b| b == 0xa5));
+    }
+
+    #[test]
+    fn fixed_gather_dead_runs_respect_live_words_and_destination_tail() {
+        const W: usize = 256;
+        let rows = [0x23; W];
+        let scales = [0x45; 8];
+        // The signs, not a shard or alignment assumption, determine the
+        // contiguous zeros. Exercise singletons, pairs, triples and longer
+        // runs on both sides of the prefetch/chunk boundary.
+        let ids = [0, -1, 0, -1, -2, 0, -1, -2, i64::MIN, 0, -2, -3, -4, -5].repeat(3);
+        for chunk in [1, 2, 3, 5, 32] {
+            let mut w = vec![0x77; (ids.len() + 1) * W];
+            let mut s = vec![0x99; (ids.len() + 1) * 8];
+            let (done, result) = gather_direct_fixed::<W, 8>(
+                &ids,
+                &rows,
+                &scales,
+                &mut w,
+                &mut s,
+                1,
+                0,
+                chunk,
+                &|| false,
+            );
+            result.unwrap();
+            assert_eq!(done, ids.len() as u64);
+            for (i, &id) in ids.iter().enumerate() {
+                assert_eq!(w[i * W..][..W], if id < 0 { [0; W] } else { rows });
+                assert_eq!(s[i * 8..][..8], if id < 0 { [0; 8] } else { scales });
+            }
+            assert_eq!(w[ids.len() * W..], [0x77; W]);
+            assert_eq!(s[ids.len() * 8..], [0x99; 8]);
+        }
+    }
+
+    #[test]
+    fn scan_ids_bounds_and_live_avx2_matches_scalar_on_edges() {
+        for limit in [0i64, 1, 7, 100, i64::MAX] {
+            for len in [0usize, 1, 3, 4, 15, 16, 17, 31, 32, 33, 64] {
+                let mut base = vec![0i64; len];
+                if limit > 1 {
+                    for (i, slot) in base.iter_mut().enumerate() {
+                        *slot = (i as i64) % limit;
+                    }
+                }
+                assert_eq!(
+                    scan_ids_bounds_and_live(&base, limit, true),
+                    scan_ids_bounds_and_live_scalar(&base, limit),
+                    "base limit={limit} len={len}"
+                );
+                if len == 0 {
+                    continue;
+                }
+                for pos in [0, len / 2, len - 1] {
+                    for &probe in &[i64::MIN, -1, 0, limit.saturating_sub(1), limit, i64::MAX] {
+                        let mut v = base.clone();
+                        v[pos] = probe;
+                        assert_eq!(
+                            scan_ids_bounds_and_live(&v, limit, true),
+                            scan_ids_bounds_and_live_scalar(&v, limit),
+                            "limit={limit} len={len} pos={pos} probe={probe}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simd_fixed_gather_matches_generic_across_widths_alignments_and_nt_streaming() {
+        fn check_width<const W: usize, const S: usize>(
+            n_req: usize,
+            dst_offset: usize,
+            allow_avx2: bool,
+        ) {
+            let rows = 64u64;
+            let w_plane: Vec<u8> = (0..(rows as usize) * W)
+                .map(|i| ((i.wrapping_mul(41).wrapping_add(13)) & 0xff) as u8)
+                .collect();
+            let s_plane: Vec<u8> = (0..(rows as usize) * S)
+                .map(|i| ((i.wrapping_mul(19).wrapping_add(5)) & 0xff) as u8)
+                .collect();
+            let live_ids: Vec<i64> = (0..n_req)
+                .map(|i| ((i * 23 + 7) % rows as usize) as i64)
+                .collect();
+            let mut mixed_ids = live_ids.clone();
+            if n_req > 10 {
+                mixed_ids[0] = -1;
+                mixed_ids[9] = -3;
+                mixed_ids[n_req - 1] = -1;
+            }
+            for ids in [&live_ids, &mixed_ids] {
+                let mut w_backing = vec![0xAAu8; ids.len() * W + dst_offset + 64];
+                // Compute an exact 32-byte-aligned base so `dst_offset == 0` is
+                // guaranteed to satisfy the 32B-aligned AVX2 NT guard and
+                // `dst_offset == 16` is guaranteed to hit 16B-only alignment.
+                let base_pad = (32 - ((w_backing.as_ptr() as usize) % 32)) % 32;
+                let start = base_pad + dst_offset;
+                let w_fixed = &mut w_backing[start..start + ids.len() * W];
+                assert_eq!((w_fixed.as_ptr() as usize) % 32, dst_offset % 32);
+                let mut s_fixed = vec![0xBBu8; ids.len() * S];
+                let mut w_ref = vec![0xCCu8; ids.len() * W];
+                let mut s_ref = vec![0xDDu8; ids.len() * S];
+                let (d_f, r_f) = gather_direct_fixed_with_mode::<W, S>(
+                    ids,
+                    &w_plane,
+                    &s_plane,
+                    w_fixed,
+                    &mut s_fixed,
+                    rows,
+                    1,
+                    4096,
+                    &|| false,
+                    allow_avx2,
+                );
+                let (d_r, r_r) = gather_direct_generic(
+                    ids,
+                    &w_plane,
+                    &s_plane,
+                    &mut w_ref,
+                    &mut s_ref,
+                    W,
+                    S,
+                    rows,
+                    1,
+                    4096,
+                    &|| false,
+                );
+                assert!(r_f.is_ok() && r_r.is_ok());
+                assert_eq!(d_f, d_r);
+                assert_eq!(w_fixed, w_ref.as_slice());
+                assert_eq!(s_fixed, s_ref);
+            }
+        }
+
+        // Cover W = 128, 256, 512 across exact 32B-aligned, 16B-only, and
+        // unaligned offsets for BOTH AVX2 (when available) and SSE2/scalar.
+        for allow_avx2 in [true, false] {
+            for offset in [0usize, 1, 16] {
+                check_width::<128, 8>(300, offset, allow_avx2);
+                check_width::<256, 8>(300, offset, allow_avx2);
+                check_width::<512, 8>(300, offset, allow_avx2);
+            }
+            // Cover >= 4 MiB non-temporal streaming stores (16,384 * 256 B = 4 MiB):
+            // - allow_avx2=true,  offset=0  -> guaranteed 32B-aligned `_mm256_stream_si256`
+            // - allow_avx2=true,  offset=16 -> AVX2 non-NT fallback
+            // - allow_avx2=false, offset=0/16 -> guaranteed 16B-aligned `_mm_stream_si128`
+            for offset in [0usize, 16] {
+                check_width::<256, 8>(16_384, offset, allow_avx2);
+            }
+        }
+    }
+
+    #[test]
+    fn lockfree_direct_gather_pool_handles_bursts_idle_wakeup_errors_and_stop() {
+        const W: usize = 256;
+        const S: usize = 8;
+        let rows = 256u64;
+        let w_plane: Vec<u8> = (0..(rows as usize) * W)
+            .map(|i| ((i.wrapping_mul(37).wrapping_add(11)) & 0xff) as u8)
+            .collect();
+        let s_plane: Vec<u8> = (0..(rows as usize) * S)
+            .map(|i| ((i.wrapping_mul(13).wrapping_add(3)) & 0xff) as u8)
+            .collect();
+        let ids: Vec<i64> = (0..1_536)
+            .map(|i| {
+                if i % 97 == 0 {
+                    -1
+                } else {
+                    ((i * 29 + 5) % rows as usize) as i64
+                }
+            })
+            .collect();
+        let mut w_ref = vec![0u8; ids.len() * W];
+        let mut s_ref = vec![0u8; ids.len() * S];
+        let (ref_done, ref_res) = gather_direct_slices(
+            &ids,
+            &w_plane,
+            &s_plane,
+            &mut w_ref,
+            &mut s_ref,
+            W,
+            S,
+            rows,
+            1,
+            4096,
+            &|| false,
+        );
+        assert!(ref_res.is_ok());
+
+        let mut pool = DirectGatherPool::new(1);
+        let mut w_out = vec![0xEEu8; ids.len() * W];
+        let mut s_out = vec![0xFFu8; ids.len() * S];
+
+        // 1. Rapid back-to-back burst exercises the zero-mutex spin-wake fast path.
+        for _ in 0..8 {
+            w_out.fill(0x11);
+            s_out.fill(0x22);
+            let (done, _, res) = pool.execute(
+                &ids,
+                &w_plane,
+                &s_plane,
+                &mut w_out,
+                &mut s_out,
+                W,
+                S,
+                rows,
+                1,
+                4096,
+                2,
+                false,
+                &|| false,
+            );
+            assert!(res.is_ok());
+            assert_eq!(done, ref_done);
+            assert_eq!(w_out, w_ref);
+            assert_eq!(s_out, s_ref);
+        }
+
+        // 2. Grow helpers and let them park on `wake_cv`, then verify clean condvar wake.
+        pool.ensure_helpers(3);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        w_out.fill(0x33);
+        s_out.fill(0x44);
+        let (done, _, res) = pool.execute(
+            &ids,
+            &w_plane,
+            &s_plane,
+            &mut w_out,
+            &mut s_out,
+            W,
+            S,
+            rows,
+            1,
+            4096,
+            4,
+            false,
+            &|| false,
+        );
+        assert!(res.is_ok());
+        assert_eq!(done, ref_done);
+        assert_eq!(w_out, w_ref);
+        assert_eq!(s_out, s_ref);
+
+        // 3. Helper-slice out-of-bounds error propagates cleanly and does not poison next call.
+        let mut bad_ids = ids.clone();
+        bad_ids[900] = 500;
+        bad_ids[1400] = 700;
+        let (_, _, err) = pool.execute(
+            &bad_ids,
+            &w_plane,
+            &s_plane,
+            &mut w_out,
+            &mut s_out,
+            W,
+            S,
+            rows,
+            1,
+            4096,
+            4,
+            false,
+            &|| false,
+        );
+        let msg = format!("{}", err.unwrap_err());
+        assert!(
+            msg.contains("row 500"),
+            "expected lowest helper index error row 500, got: {msg}"
+        );
+
+        // 4. Subsequent healthy call succeeds and clears `has_error`.
+        let (done, _, res) = pool.execute(
+            &ids,
+            &w_plane,
+            &s_plane,
+            &mut w_out,
+            &mut s_out,
+            W,
+            S,
+            rows,
+            1,
+            4096,
+            4,
+            false,
+            &|| false,
+        );
+        assert!(res.is_ok());
+        assert_eq!(done, ref_done);
+        assert_eq!(w_out, w_ref);
+        assert_eq!(s_out, s_ref);
+
+        // 5. Stop closure interrupts cleanly.
+        let (_, _, stopped) = pool.execute(
+            &ids,
+            &w_plane,
+            &s_plane,
+            &mut w_out,
+            &mut s_out,
+            W,
+            S,
+            rows,
+            1,
+            4096,
+            4,
+            false,
+            &|| true,
+        );
+        assert!(stopped.is_err());
+    }
+
+    #[test]
+    fn lockfree_direct_gather_pool_handles_varying_worker_counts_exact() {
+        // Regression test for packing `(generation, active_helpers)` in one
+        // atomic `dispatch_word`: alternating `workers` across back-to-back
+        // gathers (such as `engram_gather_bench`'s w=2 -> w=4 -> w=2 loop)
+        // must never let an inactive helper pair an older generation with a
+        // newer worker count, corrupt output buffers, or deadlock.
+        const W: usize = 256;
+        const S: usize = 8;
+        let rows = 256u64;
+        let w_plane: Vec<u8> = (0..(rows as usize) * W)
+            .map(|i| ((i.wrapping_mul(53).wrapping_add(17)) & 0xff) as u8)
+            .collect();
+        let s_plane: Vec<u8> = (0..(rows as usize) * S)
+            .map(|i| ((i.wrapping_mul(29).wrapping_add(7)) & 0xff) as u8)
+            .collect();
+        let ids: Vec<i64> = (0..512)
+            .map(|i| {
+                if i % 67 == 0 {
+                    -1
+                } else {
+                    ((i * 31 + 13) % rows as usize) as i64
+                }
+            })
+            .collect();
+        let mut w_ref = vec![0u8; ids.len() * W];
+        let mut s_ref = vec![0u8; ids.len() * S];
+        let (ref_done, ref_res) = gather_direct_slices(
+            &ids,
+            &w_plane,
+            &s_plane,
+            &mut w_ref,
+            &mut s_ref,
+            W,
+            S,
+            rows,
+            1,
+            4096,
+            &|| false,
+        );
+        assert!(ref_res.is_ok());
+
+        let mut pool = DirectGatherPool::new(3);
+        let mut w_out = vec![0u8; ids.len() * W];
+        let mut s_out = vec![0u8; ids.len() * S];
+        let schedule = [2usize, 4, 2, 3, 1, 4, 2, 3];
+        for iter in 0..4_000usize {
+            let workers = schedule[iter % schedule.len()];
+            w_out.fill((iter & 0xff) as u8);
+            s_out.fill(((iter.wrapping_mul(7)) & 0xff) as u8);
+            let (done, _, res) = pool.execute(
+                &ids,
+                &w_plane,
+                &s_plane,
+                &mut w_out,
+                &mut s_out,
+                W,
+                S,
+                rows,
+                1,
+                4096,
+                workers,
+                false,
+                &|| false,
+            );
+            assert!(res.is_ok(), "iter={iter} workers={workers}: {res:?}");
+            assert_eq!(done, ref_done, "iter={iter} workers={workers}");
+            assert_eq!(
+                w_out, w_ref,
+                "weight mismatch iter={iter} workers={workers}"
+            );
+            assert_eq!(s_out, s_ref, "scale mismatch iter={iter} workers={workers}");
+        }
+    }
+
+    #[test]
+    fn nt_streaming_threshold_covers_tp4_prefill_slices_and_matches_scalar_across_2_and_4_workers()
+    {
+        const W: usize = 256;
+        const S: usize = 8;
+        // TP4 compact prefill1024 (6,144 rows = 1.5 MiB) at 2 workers gives
+        // 768 KiB/worker, and prefill4096 (24,576 rows = 6.0 MiB) at 4 workers
+        // gives 1.5 MiB/worker — both must clear `NT_MIN_BYTES` (256 KiB) and
+        // `PARALLEL_MIN_ROWS` (2,048).
+        const {
+            assert!(PARALLEL_MIN_ROWS == 2_048);
+        }
+        #[cfg(target_arch = "x86_64")]
+        const {
+            assert!(6_144 / 2 * W >= NT_MIN_BYTES);
+            assert!(24_576 / 4 * W >= NT_MIN_BYTES);
+            assert!(48 * W < NT_MIN_BYTES);
+        }
+        let rows = 512u64;
+        let w_plane: Vec<u8> = (0..(rows as usize) * W)
+            .map(|i| ((i.wrapping_mul(37).wrapping_add(11)) & 0xff) as u8)
+            .collect();
+        let s_plane: Vec<u8> = (0..(rows as usize) * S)
+            .map(|i| ((i.wrapping_mul(19).wrapping_add(3)) & 0xff) as u8)
+            .collect();
+        for &(n_ids, workers) in &[(6_144usize, 2usize), (16_384, 4)] {
+            let ids: Vec<i64> = (0..n_ids)
+                .map(|i| {
+                    if i % 101 == 0 {
+                        -1
+                    } else {
+                        ((i * 29 + 5) % rows as usize) as i64
+                    }
+                })
+                .collect();
+            let mut w_scalar = vec![0u8; n_ids * W];
+            let mut s_scalar = vec![0u8; n_ids * S];
+            let (done_scalar, res_scalar) = gather_direct_fixed_with_mode::<W, S>(
+                &ids,
+                &w_plane,
+                &s_plane,
+                &mut w_scalar,
+                &mut s_scalar,
+                rows,
+                1,
+                4096,
+                &|| false,
+                false,
+            );
+            assert!(res_scalar.is_ok());
+            assert_eq!(done_scalar, n_ids as u64);
+
+            let mut pool = DirectGatherPool::new(workers - 1);
+            let mut w_par = vec![0xaau8; n_ids * W];
+            let mut s_par = vec![0x55u8; n_ids * S];
+            let (done_par, _, res_par) = pool.execute(
+                &ids,
+                &w_plane,
+                &s_plane,
+                &mut w_par,
+                &mut s_par,
+                W,
+                S,
+                rows,
+                1,
+                4096,
+                workers,
+                false,
+                &|| false,
+            );
+            assert!(res_par.is_ok());
+            assert_eq!(done_par, n_ids as u64);
+            assert_eq!(w_par, w_scalar, "weight mismatch n={n_ids} w={workers}");
+            assert_eq!(s_par, s_scalar, "scale mismatch n={n_ids} w={workers}");
+        }
+    }
+
+    #[test]
+    fn direct_gather_pool_per_helper_park_unpark_wakes_only_active_helpers_after_idle_park() {
+        const W: usize = 64;
+        const S: usize = 8;
+        let rows = 128u64;
+        let w_plane: Vec<u8> = (0..(rows as usize) * W)
+            .map(|i| ((i.wrapping_mul(41).wrapping_add(5)) & 0xff) as u8)
+            .collect();
+        let s_plane: Vec<u8> = (0..(rows as usize) * S)
+            .map(|i| ((i.wrapping_mul(17).wrapping_add(3)) & 0xff) as u8)
+            .collect();
+        let ids: Vec<i64> = (0..256)
+            .map(|i| ((i * 19 + 7) % rows as usize) as i64)
+            .collect();
+        let mut w_ref = vec![0u8; ids.len() * W];
+        let mut s_ref = vec![0u8; ids.len() * S];
+        let (ref_done, ref_res) = gather_direct_slices(
+            &ids,
+            &w_plane,
+            &s_plane,
+            &mut w_ref,
+            &mut s_ref,
+            W,
+            S,
+            rows,
+            1,
+            4096,
+            &|| false,
+        );
+        assert!(ref_res.is_ok());
+
+        let mut pool = DirectGatherPool::new(5);
+        let mut w_out = vec![0u8; ids.len() * W];
+        let mut s_out = vec![0u8; ids.len() * S];
+        for (round, &workers) in [2usize, 4, 6, 2, 6, 3].iter().enumerate() {
+            // Allow helpers to exhaust HELPER_SPIN_ITERS and park on their
+            // individual thread tokens before dispatching the next width.
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            w_out.fill(0xCC);
+            s_out.fill(0xDD);
+            let (done, _, res) = pool.execute(
+                &ids,
+                &w_plane,
+                &s_plane,
+                &mut w_out,
+                &mut s_out,
+                W,
+                S,
+                rows,
+                1,
+                4096,
+                workers,
+                false,
+                &|| false,
+            );
+            assert!(res.is_ok(), "round={round} workers={workers}: {res:?}");
+            assert_eq!(done, ref_done);
+            assert_eq!(w_out, w_ref);
+            assert_eq!(s_out, s_ref);
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU microbenchmark for RowCache hit/eviction throughput"]
+    fn row_cache_hot_path_bench() {
+        const CAP: usize = 65_536;
+        const HIT_ITERS: usize = 1_000_000;
+        const CHURN_ITERS: usize = 262_144;
+        let w = [0x5Au8; 256];
+        let s = [0xA5u8; 8];
+
+        let mut cache = RowCache::new(CAP);
+        for r in 0..CAP as u64 {
+            cache.insert(r.wrapping_mul(0x9e37_79b9_7f4a_7c15), w, s);
+        }
+
+        let t0 = std::time::Instant::now();
+        let mut acc = 0u64;
+        for i in 0..HIT_ITERS {
+            let key = ((i.wrapping_mul(104_729)) % CAP) as u64;
+            let row = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            if let Some((rw, rs)) = cache.get(row) {
+                acc = acc.wrapping_add(u64::from(rw[0]) + u64::from(rs[0]));
+            }
+        }
+        let hit_ns = t0.elapsed().as_nanos() as f64 / HIT_ITERS as f64;
+        std::hint::black_box(acc);
+
+        let t1 = std::time::Instant::now();
+        for i in 0..CHURN_ITERS {
+            let row = ((CAP + i) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            cache.insert(row, w, s);
+        }
+        let churn_ns = t1.elapsed().as_nanos() as f64 / CHURN_ITERS as f64;
+        assert_eq!(cache.rows.len(), CAP);
+        println!(
+            "ROW_CACHE_BENCH cap={CAP} hit_ns={hit_ns:.2} churn_insert_evict_ns={churn_ns:.2}"
+        );
+    }
+
+    #[test]
+    fn row_cache_intrusive_lru_matches_reference_oracle() {
+        const CAP: usize = 32;
+        const UNIVERSE: u64 = 96;
+        const OPS: usize = 10_000;
+
+        let mut cache = RowCache::new(CAP);
+        let mut oracle: std::collections::HashMap<u64, (u64, u32)> =
+            std::collections::HashMap::new();
+        let mut oracle_clock = 0u64;
+        let mut state = 0x517c_c1b7_2722_0a95u64;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let mut active_pins: Vec<Vec<u64>> = Vec::new();
+
+        for step in 0..OPS {
+            let op = next_u64() % 100;
+            if op < 40 {
+                let row = next_u64() % UNIVERSE;
+                let w = [(row & 0xff) as u8; 8];
+                let s = [((row * 7) & 0xff) as u8; 2];
+                cache.insert(row, w, s);
+                if let std::collections::hash_map::Entry::Vacant(slot) = oracle.entry(row) {
+                    oracle_clock += 1;
+                    slot.insert((oracle_clock, 0));
+                    while oracle.len() > CAP {
+                        let victim = oracle
+                            .iter()
+                            .filter(|(_, &(_, pins))| pins == 0)
+                            .min_by_key(|(&r, &(stamp, _))| (stamp, r))
+                            .map(|(&r, _)| r);
+                        let Some(v) = victim else { break };
+                        oracle.remove(&v);
+                    }
+                }
+            } else if op < 75 {
+                let row = next_u64() % UNIVERSE;
+                let got = cache.get(row).map(|(w, s)| (w.to_vec(), s.to_vec()));
+                oracle_clock += 1;
+                if let Some(meta) = oracle.get_mut(&row) {
+                    meta.0 = oracle_clock;
+                    let want_w = vec![(row & 0xff) as u8; 8];
+                    let want_s = vec![((row * 7) & 0xff) as u8; 2];
+                    assert_eq!(got, Some((want_w, want_s)), "step {step} hit row {row}");
+                } else {
+                    assert_eq!(got, None, "step {step} miss row {row}");
+                }
+            } else if op < 87 {
+                let n = ((next_u64() % 4) + 1) as usize;
+                let batch: Vec<u64> = (0..n).map(|_| next_u64() % UNIVERSE).collect();
+                let pinned = cache.pin(&batch);
+                let mut oracle_pinned = Vec::new();
+                for &r in &batch {
+                    if let Some(meta) = oracle.get_mut(&r) {
+                        if meta.1 == 0 {
+                            oracle_pinned.push(r);
+                        }
+                        meta.1 = meta.1.saturating_add(1);
+                    }
+                }
+                assert_eq!(pinned, oracle_pinned, "step {step} pin");
+                if !batch.is_empty() {
+                    active_pins.push(batch);
+                }
+            } else if op < 97 {
+                if !active_pins.is_empty() {
+                    let idx = (next_u64() as usize) % active_pins.len();
+                    let batch = active_pins.swap_remove(idx);
+                    cache.unpin(&batch);
+                    for &r in &batch {
+                        if let Some(meta) = oracle.get_mut(&r) {
+                            meta.1 = meta.1.saturating_sub(1);
+                        }
+                    }
+                }
+            } else {
+                let dropped = cache.clear_unpinned();
+                let before = oracle.len();
+                oracle.retain(|_, meta| meta.1 > 0);
+                assert_eq!(dropped, before - oracle.len(), "step {step} clear_unpinned");
+            }
+
+            let oracle_pinned_count = oracle.values().filter(|&&(_, p)| p > 0).count();
+            assert_eq!(
+                cache.pinned_rows(),
+                oracle_pinned_count,
+                "step {step} pinned_rows"
+            );
+            assert_eq!(cache.rows.len(), oracle.len(), "step {step} len");
+            for (&r, &(stamp, pins)) in &oracle {
+                let entry = cache
+                    .rows
+                    .get(&r)
+                    .unwrap_or_else(|| panic!("step {step} missing row {r}"));
+                assert_eq!(entry.stamp, stamp, "step {step} row {r} stamp");
+                assert_eq!(entry.pins, pins, "step {step} row {r} pins");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU release microbenchmark: run with --release -- --ignored --nocapture"]
+    fn direct_gather_dsv41_nt_bench() {
+        const W: usize = 256;
+        const S: usize = 8;
+        const TABLE_ROWS: usize = 1 << 20; // 256 MiB weight table (exceeds L3)
+        const THREADS: usize = 8; // 4 ranks x 2 Engram layers
+
+        let mut w_plane = vec![0u8; TABLE_ROWS * W];
+        for (i, chunk) in w_plane.chunks_exact_mut(4096).enumerate() {
+            chunk[0] = (i & 0xff) as u8;
+            chunk[255] = ((i.wrapping_mul(17)) & 0xff) as u8;
+        }
+        let s_plane = vec![0x5Au8; TABLE_ROWS * S];
+
+        for &(n_rows, hot_pct, iters) in &[
+            (2_272usize, 0usize, 120usize),
+            (4_928, 0, 80),
+            (8_768, 0, 50),
+            (13_856, 0, 35),
+            (2_272, 35, 120),
+            (4_928, 35, 80),
+            (8_768, 35, 50),
+        ] {
+            let mut per_thread_ids = Vec::with_capacity(THREADS);
+            for t in 0..THREADS {
+                let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ ((t as u64 + 1) << 32);
+                let mut ids = Vec::with_capacity(n_rows);
+                for _ in 0..n_rows {
+                    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                    let mut z = state;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    z ^= z >> 31;
+                    let row = if ((z as usize) % 100) < hot_pct {
+                        (z >> 16) as usize & 0x3FFF
+                    } else {
+                        (z >> 16) as usize & (TABLE_ROWS - 1)
+                    };
+                    ids.push(row as i64);
+                }
+                per_thread_ids.push(ids);
+            }
+
+            let barrier = std::sync::Barrier::new(THREADS);
+            let t0 = std::time::Instant::now();
+            std::thread::scope(|scope| {
+                for ids in &per_thread_ids {
+                    let b = &barrier;
+                    let wp = &w_plane;
+                    let sp = &s_plane;
+                    scope.spawn(move || {
+                        let mut w_raw = vec![0u8; n_rows * W + 64];
+                        let off = (64 - (w_raw.as_ptr() as usize % 64)) % 64;
+                        let w_out = &mut w_raw[off..off + n_rows * W];
+                        let mut s_out = vec![0u8; n_rows * S];
+                        // Warmup.
+                        let (done, res) = gather_direct_slices(
+                            ids,
+                            wp,
+                            sp,
+                            w_out,
+                            &mut s_out,
+                            W,
+                            S,
+                            TABLE_ROWS as u64,
+                            1,
+                            4096,
+                            &|| false,
+                        );
+                        assert!(res.is_ok());
+                        assert_eq!(done, n_rows as u64);
+                        b.wait();
+                        for _ in 0..iters {
+                            let (done, res) = gather_direct_slices(
+                                ids,
+                                wp,
+                                sp,
+                                w_out,
+                                &mut s_out,
+                                W,
+                                S,
+                                TABLE_ROWS as u64,
+                                1,
+                                4096,
+                                &|| false,
+                            );
+                            assert!(res.is_ok());
+                            std::hint::black_box(done);
+                        }
+                        std::hint::black_box(w_out[0]);
+                    });
+                }
+            });
+            let elapsed_ns = t0.elapsed().as_nanos() as f64;
+            let ns_per_row_per_worker = elapsed_ns / ((iters * n_rows) as f64);
+            println!(
+                "DIRECT_GATHER_DSV41_NT_BENCH rows={n_rows:5} hot_pct={hot_pct:2} workers={THREADS} ns_per_row={ns_per_row_per_worker:.2}"
+            );
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! Dense/cohort pricing, demoted sidecars and state blocks, moved out of mtp.rs.
 use super::*;
 
-/// B2 of the earlier check: the continuous-admission joiner must be priced
+/// B2 of the #442 review: the continuous-admission joiner must be priced
 /// at `lives.len() + 1`, not `lives.len().max(1) + 1`. A joiner that finds
 /// the wave drained is one lane, so the plan-installed leader tables (a
 /// measured dense window plus the official prior) may put it on the
@@ -33,7 +33,7 @@ fn a_lone_joiner_in_a_drained_world_is_priced_at_cohort_one() {
     serving.current_plan = Some(Arc::new(StepPlan {
         generation: crate::launch_plan::UNTAGGED_GENERATION,
         step: 4,
-        costs: Some(serving.mtp_costs.clone()),
+        costs: Some(Arc::new(serving.mtp_costs.clone())),
         acceptance: Some(serving.mtp_acceptance),
         ..StepPlan::default()
     }));
@@ -110,7 +110,7 @@ fn a_lone_joiner_in_a_drained_world_is_priced_at_cohort_one() {
     );
     // The consequence the pre-fix cohort 2 could not have: at cohort one
     // the plan-installed tables (a measured dense window plus the official
-    // prior choose the speculative prefill; at cohort two `arm()` returns
+    // prior) choose the speculative prefill; at cohort two `arm()` returns
     // `MultiLane` before reading a table.
     assert_eq!(
         serving.mtp_speculation_arm(1, 0),
@@ -124,7 +124,7 @@ fn a_lone_joiner_in_a_drained_world_is_priced_at_cohort_one() {
     );
 }
 
-/// And 3: one boundary that admits two joiners must
+/// Review 351 blockers 1 and 3: one boundary that admits two joiners must
 /// reserve the first lane's physical slot, page window, snapshot row and
 /// state row before the second lane picks its own. The real
 /// `continuous_boundary` runs the real admission and stage path; only the
@@ -397,7 +397,7 @@ fn a_no_token_step_fails_only_its_lane_and_the_cohort_continues() {
     );
 }
 
-/// A streaming joiner whose prefill fails after
+/// Review 351 blocker 2: a streaming joiner whose prefill fails after
 /// `begin_sse` buffered the header must publish a typed terminal frame
 /// behind that header, not an empty `200` stream. The deferred connection
 /// is released exactly as the continuous boundary's refusal path does.
@@ -463,6 +463,9 @@ fn a_replacement_lane_uses_the_freed_slots_page_stride() {
 
 #[test]
 fn spec_batch_width_lifts_a_narrow_dense_decode_cap() {
+    // gb202 declares a 16-row speculative batch even if its dense decode
+    // walk were narrower. The MTP lanes never launch the dense graph, so
+    // the dense width must not cap the serving wave.
     assert_eq!(
         batch_cap_with_spec(16, Some(1), Some(16), 8),
         8,
@@ -499,6 +502,9 @@ fn mtp_boot_keeps_the_chat_shaped_routes_batchable() {
         batchable_chat_request(true, "POST", "/v1/messages?beta=1"),
         "a query string is the same Messages endpoint"
     );
+    // The DeepSeek alias is the same route under an extra prefix: it is a
+    // lane too, or the surface chat-demo speaks would be the one uncached,
+    // serialized spelling.
     assert!(batchable_chat_request(
         true,
         "POST",
@@ -563,7 +569,7 @@ fn the_version_gate_parks_a_messages_row_the_handler_would_refuse() {
 /// The spec arm is a per-step property, not a lane property: only a lone
 /// sidecar lane runs it.
 ///
-/// The recorded C16 shape, run 1's
+/// The recorded C16 shape (`david/ember#609` comment 27049, run 1's
 /// measurement round): `decode16` launched with **15** lanes, slot 0 absent,
 /// and 194 one-lane spec rounds ran inside the round, at 22.12 ms per
 /// 15-lane dense step against 17.34 ms in the 16-lane round. The lane at
@@ -633,7 +639,7 @@ fn a_demoted_sidecar_lane_resumes_at_its_committed_position_and_stays_dense() {
     assert_eq!(spec.steps, 1, "a speculative lane's steps count rounds");
     let mut joiner = test_live(pair().0);
     joiner.slot = 1;
-    joiner.ids = vec![1];
+    joiner.ids = vec![1].into();
     joiner.budget = 1;
     joiner.pending = 0;
     joiner.streaming = false;
@@ -725,7 +731,7 @@ fn a_demoted_lane_serves_the_pure_dense_token_stream() {
 
     let mut joiner = test_live(pair().0);
     joiner.slot = 1;
-    joiner.ids = vec![1];
+    joiner.ids = vec![1].into();
     joiner.budget = 1;
     joiner.pending = 0;
     joiner.streaming = false;
@@ -818,7 +824,7 @@ fn a_spec_lane_inside_a_sixteen_lane_wave_plans_the_dense_successor_prefetch() {
         let (conn, _client) = pair();
         let mut lane = test_live(conn);
         lane.slot = slot;
-        lane.ids = vec![1];
+        lane.ids = vec![1].into();
         lane.steps = 0;
         lane.budget = 4096;
         lane.pending = 0;
@@ -838,7 +844,7 @@ fn a_spec_lane_inside_a_sixteen_lane_wave_plans_the_dense_successor_prefetch() {
     use crate::launch_plan::plan_step;
     let plan = plan_step(&[report]);
     let prefetch = plan.prefetch.expect("the successor is planned");
-    assert_eq!(prefetch.graph, "decode16");
+    assert_eq!(&*prefetch.graph, "decode16");
     assert_eq!(prefetch.slots, (0..16).collect::<Vec<_>>());
     assert_eq!(
         plan.arm,
@@ -848,8 +854,8 @@ fn a_spec_lane_inside_a_sixteen_lane_wave_plans_the_dense_successor_prefetch() {
 }
 
 /// Dense state rows are numbered one-based: every wave keeps `1 + slot`
-/// . The signed package's prefill stage
-/// does not accept state row 0, so there is no zero-based arm.
+/// (the measured-correct path, #272). The signed package's prefill stage
+/// does not accept state row 0, so there is no zero-based arm (docs/174).
 /// A per-lane wave is one-based too: its `decode1` launch has compact row
 /// 0, so a zero-based value would make the concat writer and the attention
 /// reader disagree.
@@ -870,7 +876,7 @@ fn dense_state_rows_are_one_based_on_every_wave() {
     assert_eq!(serving.live_state_slot(31), 32);
 }
 
-/// On an ABI-6 boot every lane is numbered
+/// Review 373 blocker 1: on an ABI-6 boot every lane is numbered
 /// `1 + slot * execution_rows` — the speculative lane at slot 0 and the
 /// dense joiner at slot 1 included. The joiner's init reset therefore lands
 /// at row 9, outside the slot-0 speculative block (rows 1..=8); before the
@@ -941,6 +947,16 @@ fn abi6_speculative_lane_and_dense_joiner_own_disjoint_state_blocks() {
     );
 }
 
+/// The init launch's state command is what its own contract declares.
+///
+/// The DSV41 mini's `init1` binds the four state-transfer rows, not
+/// `request_state_rows`, and declares the hybrid live-row source
+/// (`LIVE_STATE_ROW`). This drives the real `contract_stage::ladder`
+/// against the payload-2 fixture and reads the staged words from the launch
+/// frame. There is no post-staging state override: the contract is the
+/// only writer of the command block
+/// (`ignition/preparation/contract.py:50-57`,
+/// `helios/src/model/packing.rs:770-783`).
 #[test]
 fn the_init_contract_is_the_only_state_command_writer() {
     use crate::contract_stage::{ladder, PackageContracts, Placement};
@@ -948,7 +964,7 @@ fn the_init_contract_is_the_only_state_command_writer() {
 
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/packages/abi5-payload2-state-rows.safetensors"
+        "/../../fixtures/abi5-payload2-state-rows.safetensors"
     );
     let path = std::path::Path::new(path);
     let package = ember_core::Package::open(path).expect("state-rows fixture opens");
@@ -1072,7 +1088,7 @@ fn mtp_stream_holds_back_a_stop_prefix_and_flushes_it_at_finish() {
     let (conn, _client) = pair();
     let mut live = test_live(conn);
     live.streaming = true;
-    live.req = serde_json::json!({"stop": [" there"]});
+    live.req = serde_json::json!({"stop": [" there"]}).into();
     live.out = vec![1];
     live.mtp = Some(mtp_test_sidecar());
     stream_mtp_delta(&mut live, &tokenizer).unwrap();
@@ -1088,7 +1104,7 @@ fn mtp_stream_holds_back_a_stop_prefix_and_flushes_it_at_finish() {
     let (conn, _client) = pair();
     let mut live = test_live(conn);
     live.streaming = true;
-    live.req = serde_json::json!({"stop": [" there?"]});
+    live.req = serde_json::json!({"stop": [" there?"]}).into();
     live.out = vec![1];
     live.mtp = Some(mtp_test_sidecar());
     stream_mtp_delta(&mut live, &tokenizer).unwrap();

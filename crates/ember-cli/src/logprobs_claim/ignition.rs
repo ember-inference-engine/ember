@@ -76,7 +76,7 @@ struct Found<'a> {
 
 /// Validate one decrypted sampling graph against the full-vocabulary producer.
 ///
-/// The uniqueness rule is the packager proof's: the executor launches every
+/// The uniqueness rule is the flarepack proof's: the executor launches every
 /// node in the record stream, so a second node of any of the four functions
 /// is a refusal rather than an unvalidated launch that also writes the table.
 pub(super) fn validate_graph(
@@ -87,8 +87,24 @@ pub(super) fn validate_graph(
     vocabulary: u32,
     vas: &Vas,
 ) -> Result<(), SurfaceError> {
+    let indexed: Vec<(usize, &ember_core::Node)> = nodes.iter().copied().enumerate().collect();
+    validate_indexed(graph_name, &indexed, catalogs, geometry, vocabulary, vas)
+}
+
+/// Validate a pre-filtered `(node_index, node)` slice against the
+/// full-vocabulary producer. Callers must already have verified that every
+/// omitted node in the graph names an in-range catalog row and is not one of
+/// the four producer kernels.
+pub(super) fn validate_indexed(
+    graph_name: &str,
+    indexed_nodes: &[(usize, &ember_core::Node)],
+    catalogs: &[ember_core::manifest::CatalogRow],
+    geometry: &LogprobGeometry,
+    vocabulary: u32,
+    vas: &Vas,
+) -> Result<(), SurfaceError> {
     let mut found: [Option<Found<'_>>; 4] = [None, None, None, None];
-    for (index, node) in nodes.iter().enumerate() {
+    for &(index, node) in indexed_nodes {
         let catalog = catalogs.get(node.catalog as usize).ok_or_else(|| {
             SurfaceError::unproven(format!(
                 "{graph_name} names catalog {} outside the signed catalog",
@@ -252,6 +268,9 @@ pub(super) fn validate_graph(
 mod tests {
     use super::*;
 
+    /// Rank 0's `decode32` of the official `2f5e650a` package: plan addresses
+    /// from its signed load plan, scratch addresses and grids from its
+    /// decrypted `_statistics`/`_normalization`/`_candidates`/`_finish` nodes.
     const LOGITS: u64 = 0x0800_30c0_0000;
     const STATS: u64 = 0x0800_31bc_8000;
     const LSE: u64 = 0x0800_32b9_0000;

@@ -1,4 +1,4 @@
-//! The collective departure fence
+//! The D2 collective departure fence (`docs/498-deterministic-kernel-mode.md`
 //! §3.2).
 //!
 //! Every `OneshotLaunch`, `TwoShotBf16Launch`, `AllGatherHeadsLaunch` and
@@ -29,7 +29,7 @@ use crate::graph::Record;
 use crate::manifest::CatalogRow;
 use crate::Graph;
 
-/// Ranks in the deterministic world. Other world sizes are refused: a
+/// Ranks in the deterministic world. D2 refuses any other world size: a
 /// one-rank fallback is not a fence.
 pub const WORLD: usize = 4;
 
@@ -55,6 +55,19 @@ pub const KERNEL: &str = "ember_deterministic_departure";
 /// broadcast keeps the signed node; both are cross-rank, so both need the
 /// departure rule in the plan.
 ///
+/// `ClusterMhcAllReducePostYNorm` is flashinfer#148's fused Lamport-sentinel
+/// PCIe all-reduce + `ClusterMhcPostYNorm`
+/// (`flashinfer/experimental/b12x/norm/mhc/_split_lagged.py:1361` at
+/// `ae0d285d`), which hyperflare-recipes#47 (`b852f94a`) puts on every decode,
+/// verify and draft sublayer with `M <= 32` in place of the standalone
+/// `OneshotLaunch` + `ClusterMhcPostYNorm` pair. It is the oneshot collective's
+/// class: it reads its Lamport slots from the same live `PCIeOneshotAllReduce`
+/// channel (`oneshot_channel_sentinel_params`, `:1305-1349`), pushes one hop to
+/// every peer, clears its consumed slots, and sums the four ranks in canonical
+/// rank order `0..W-1` in FP32 (`:1588-1633`); the file carries no atomic. The
+/// reduction is therefore order-fixed, and the only cross-rank hazard is the
+/// one the departure fence already closes for `OneshotLaunch`: a fast rank's
+/// next push into a slot a slow peer has not read.
 pub const FENCED: [&str; 4] = [
     "OneshotLaunch",
     "TwoShotBf16Launch",
@@ -76,6 +89,19 @@ pub fn is_collective(function: &str) -> bool {
 /// [`is_collective`] is a collective with no departure rule, and a `full`
 /// build refuses it instead of launching a nondeterministic graph.
 ///
+/// The `commpcie` needle is the payload's cross-rank comm namespace. Every
+/// collective family the package ships carries it —
+/// `b12xcommpcie_dcp_a2a_..AllGatherHeadsLaunch`,
+/// `b12xcommpcie_twoshot_bf16_..TwoShotBf16Launch`,
+/// `b12xcommpcie_oneshot_..OneshotLaunch` and the
+/// `b12xcommpcie_dma_kernels_..FlagLaunch`/`..AddLaunch` PCIe pair (plan
+/// catalogs 54/55/56, `docs/receipts/launch-args-2026-11-09/args/`
+/// `rank0-plan.tsv.zst`) — and the C32 profile counts exactly those five
+/// families as the step's collectives
+/// (`docs/receipts/stage1-batched-parity-312/KERNELS.md`). Keying the scan on
+/// the namespace rather than on the [`FENCED`] spellings is what makes the
+/// refusal reach the DMA pair: no `AllGather`/`AllReduce`/`AllToAll`/
+/// `ReduceScatter` substring appears in either of its names.
 #[must_use]
 pub fn is_cross_rank_collective(function: &str) -> bool {
     [

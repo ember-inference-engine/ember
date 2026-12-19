@@ -64,6 +64,17 @@ pub const WIDTH_RECENSOR_ROUNDS: u64 = 8;
 /// line through w3 and w8 puts w4 2.2 % high). The acceptance estimate still
 /// updates from every round; no rung is re-sampled per request.
 ///
+/// The sweep is bounded at `3 * built widths` rounds — 21 for the seven-rung
+/// DSV41 ladder — and runs once per boot, not once per request. It spends
+/// three rounds at the widest rung before it prices the others. At the P8
+/// arm's post-sweep per-rung p50 (`david/ember#603` comment 30846) those
+/// rounds cost 228.6 ms and emit 71.3 tokens on the same comment's acceptance
+/// table: 311.9 tok/s, against 259.6 tok/s at a width-3 steady cell and 350.5
+/// tok/s at width 8. On a 512-token reply that is 2.3 % **faster** than
+/// serving the whole cell at width 3 (the sweep's wide rounds emit more per
+/// millisecond) and 1.7 % slower than serving it at width 8, so the boot does
+/// not seed this table from the plan's rung costs: the sweep is inside a few
+/// percent, and its rounds are the measurement the controller needs.
 pub const WIDTH_COST_CALIBRATION_SAMPLES: usize = 3;
 
 /// Why the controller chose a width, for the trace line.
@@ -247,6 +258,9 @@ struct WidthState {
     /// proportional to the package's active horizon (e.g. `<= 8` on ABI-5).
     max_width: usize,
     rounds: u64,
+    /// The width the score chose and the hysteresis holds. It is not the last
+    /// served width: a calibration or recensor probe must not take the cell
+    /// from the rung the model is actually choosing.
     incumbent: Option<usize>,
 }
 
@@ -311,7 +325,6 @@ impl SurvivalBits {
         }
     }
 
-    #[cfg(test)]
     fn to_survival(self) -> Survival {
         Survival {
             survived: f32::from_bits(self.survived_bits),
@@ -321,6 +334,66 @@ impl SurvivalBits {
 }
 
 impl WidthController {
+    /// Serialize the exact [`WidthControllerSnapshot`] JSON without
+    /// allocating intermediate vectors.
+    pub(crate) fn write_snapshot_json<W: std::io::Write + ?Sized>(
+        &self,
+        out: &mut W,
+    ) -> std::io::Result<()> {
+        use crate::planner_ledger::json_wire::{
+            write_opt_u64, write_opt_usize, write_u32, write_u64, write_usize,
+        };
+        let state = &*self.state;
+        let len = state
+            .max_width
+            .max(state.incumbent.unwrap_or(0))
+            .clamp(8, MAX_WIDTH)
+            + 1;
+        out.write_all(b"{\"survival\":[")?;
+        for i in 0..len {
+            if i > 0 {
+                out.write_all(b",")?;
+            }
+            let s = state.survival.get(i);
+            out.write_all(b"{\"survived_bits\":")?;
+            write_u32(out, s.survived.to_bits())?;
+            out.write_all(b",\"observed_bits\":")?;
+            write_u32(out, s.observed.to_bits())?;
+            out.write_all(b"}")?;
+        }
+        out.write_all(b"],\"last_observed\":[")?;
+        for i in 0..len {
+            if i > 0 {
+                out.write_all(b",")?;
+            }
+            write_opt_u64(out, state.last_observed.get(i))?;
+        }
+        out.write_all(b"],\"launched\":[")?;
+        for i in 0..len {
+            if i > 0 {
+                out.write_all(b",")?;
+            }
+            write_opt_u64(out, state.launched.get(i))?;
+        }
+        out.write_all(b"],\"costs\":[")?;
+        for i in 0..len {
+            if i > 0 {
+                out.write_all(b",")?;
+            }
+            let c = state.costs.get(i);
+            out.write_all(b"{\"micros\":")?;
+            write_u64(out, c.micros)?;
+            out.write_all(b",\"samples\":")?;
+            write_usize(out, c.samples)?;
+            out.write_all(b"}")?;
+        }
+        out.write_all(b"],\"rounds\":")?;
+        write_u64(out, state.rounds)?;
+        out.write_all(b",\"incumbent\":")?;
+        write_opt_usize(out, state.incumbent)?;
+        out.write_all(b"}")
+    }
+
     /// Snapshot every chooser input for the planner ledger.
     pub(crate) fn snapshot(&self) -> WidthControllerSnapshot {
         let state = &*self.state;
@@ -342,7 +415,6 @@ impl WidthController {
     }
 
     /// [`Self::snapshot`]'s inverse: no state is re-derived from boot config.
-    #[cfg(test)]
     pub(crate) fn from_snapshot(snapshot: &WidthControllerSnapshot) -> Self {
         let mut state = WidthState::default();
         for (idx, src) in snapshot.survival.iter().take(MAX_WIDTH + 1).enumerate() {
@@ -410,6 +482,11 @@ impl WidthController {
 
     /// Book the launch to its paid width and the acceptance to the actual offer.
     ///
+    /// A round that lands a width's first
+    /// [`WIDTH_COST_CALIBRATION_SAMPLES`] samples is exploration, so its
+    /// best score becomes the incumbent outright. A steady round only moves
+    /// the incumbent through the same margin [`Self::choose_extents`]
+    /// applies, which is what keeps a recensor probe from taking the cell.
     pub fn observe(&mut self, width: usize, offered: usize, accepted: usize, micros: u64) {
         if !(1..=MAX_WIDTH).contains(&width) {
             return;
@@ -536,6 +613,10 @@ impl WidthController {
 
     /// The width the score chose and the hysteresis holds for the next round.
     ///
+    /// This is the rung the model would serve next, not the last width a
+    /// probe ran: calibration, start-wide and recensor rounds deliberately run
+    /// other widths and must not move the cell. `None` until the first round
+    /// has priced a width.
     #[cfg(test)]
     #[must_use]
     pub fn chosen(&self) -> Option<usize> {
@@ -806,6 +887,8 @@ mod tests {
         ARM_SPEC_MIN_ROUNDS, RATE_WINDOW, ROUND_COST_MIN_SAMPLES,
     };
 
+    /// The P8 arm's own round p50 per rung (`david/ember#603` comment 30846:
+    /// `AGENT WIDTH`, P8 arm post-sweep), microseconds.
     const AGENT_COSTS: [u64; 9] = [0, 0, 8_620, 9_412, 9_938, 11_024, 11_537, 12_515, 13_143];
 
     /// Seed the controller's cost windows from the P8 per-rung medians: the
@@ -1202,6 +1285,9 @@ mod tests {
         costs
     }
 
+    /// The sequence boot B of `SPLIT WAVE 0 GPU` (`david/ember#603` comment
+    /// 32084) admitted on a cold boot, in the case where the dense arm reads
+    /// only the warm-up's sweep:
     ///
     /// 1. the discarded first C1 request chose `calibration-dense` and filled
     ///    the 149 tok/s dense window;
@@ -1212,6 +1298,12 @@ mod tests {
     /// 3. the measured C1 request priced that sweep as "the speculative arm"
     ///    and served the whole request dense (`widths 1-1`, 149 tok/s).
     ///
+    /// The `tokens3` three-round draw in the recorded #642 `ab` boot was 4
+    /// tokens / 32.748 ms = **122.1 tok/s** (`docs/622` §3.1), below the 149
+    /// tok/s dense step's 164.2 tok/s threshold. The pre-gate
+    /// `best_spec_rate` can read the prior's three-round window and choose
+    /// `MeasuredDense`. With the post-calibration gate the sweep is not arm
+    /// evidence: the next request is served speculatively.
     #[test]
     fn the_split_wave0_sweep_does_not_send_the_next_c1_request_dense() {
         let now = std::time::Instant::now();
@@ -1434,6 +1526,10 @@ mod tests {
 
     #[test]
     fn a_pipelined_probe_is_not_repeated_by_the_round_planned_behind_it() {
+        // The one-lane pipeline plans round k+1 before round k commits: the
+        // controller has booked rounds up to k-1. A recensor probe at k must
+        // keep k+1 on the narrow rung, so the cell pays one wide round per
+        // period (1 in 10 here), not two in eleven (#998 ONE REQUEST ROUND).
         for probability in [0.4f32, 0.5, 0.6] {
             let mut controller = WidthController::new();
             seed_agent_costs(&mut controller);

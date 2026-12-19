@@ -58,7 +58,8 @@ ember_logits_gather_rendezvous(unsigned* sig0, unsigned* sig1, unsigned* sig2, u
 // Verification-only kernel (`EMBER_LOGITS_VERIFY=1`): compare the fast
 // gather's buffer against the package gather's old output, word for word, and
 // accumulate a mismatch count at `out`. The count lives at the end of the fast
-// buffer (after the rendezvous counters) and is zeroed at boot.
+// buffer (after the rendezvous counters) and is zeroed at boot; a `0` here on
+// real hidden states is the bit-identity receipt.
 extern "C" __global__ void __launch_bounds__(256)
 ember_logits_gather_compare(const uint4* __restrict__ a,
                             const uint4* __restrict__ b, unsigned count,

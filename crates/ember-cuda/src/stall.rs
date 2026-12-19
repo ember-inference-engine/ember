@@ -1,5 +1,13 @@
 //! A bounded host wait for a serving stream.
 //!
+//! `cuStreamSynchronize` has no deadline: a graph parked in a device-side
+//! peer wait (a collective, a readiness barrier, a stream wait on a flag that
+//! is never written) keeps the host thread in the driver until the process is
+//! killed (#998, restore hang). [`crate::Cuda::stream_sync_within`] is the
+//! bounded replacement: it polls `cuStreamQuery` directly ([`poll_within`])
+//! with the fences' 25 µs spin + 50 µs -> 1 ms back-off (zero driver event
+//! create/record/destroy traffic), so a stall ends in a typed [`StreamStall`]
+//! the serving layer can act on instead of a silent hang.
 
 use std::time::{Duration, Instant};
 
@@ -38,12 +46,12 @@ pub fn poll_within(
     bound: Duration,
     stop: impl Fn() -> bool,
 ) -> anyhow::Result<PollEnd> {
+    if probe()? {
+        return Ok(PollEnd::Done);
+    }
     let started = Instant::now();
     let mut pause = Duration::from_micros(50);
     loop {
-        if probe()? {
-            return Ok(PollEnd::Done);
-        }
         let waited = started.elapsed();
         #[cfg(test)]
         let waited = stall_tests::PROBE_ELAPSED.take().unwrap_or(waited);
@@ -55,10 +63,13 @@ pub fn poll_within(
         }
         if waited < TIGHT_SPIN_BUDGET {
             std::hint::spin_loop();
-            continue;
+        } else {
+            std::thread::sleep(pause.min(bound - waited));
+            pause = (pause * 2).min(Duration::from_millis(1));
         }
-        std::thread::sleep(pause.min(bound - waited));
-        pause = (pause * 2).min(Duration::from_millis(1));
+        if probe()? {
+            return Ok(PollEnd::Done);
+        }
     }
 }
 
@@ -117,28 +128,23 @@ impl StreamStall {
 }
 
 impl crate::Cuda {
-    /// [`Self::stream_sync`] with a deadline: record an event behind the
-    /// stream's queued work and poll it until it completes, `bound` elapses, or
-    /// `stop` holds. A pending stream ends in a typed [`StreamStall`]; the work
-    /// stays queued, so the caller must treat the stream as wedged.
+    /// [`Self::stream_sync`] with a deadline: poll `cuStreamQuery` directly
+    /// until the stream is idle, `bound` elapses, or `stop` holds, avoiding
+    /// per-sync driver event creation, recording, and destruction. A pending
+    /// stream ends in a typed [`StreamStall`]; the work stays queued, so the
+    /// caller must treat the stream as wedged.
     ///
-    /// Once the event completed, the closing `stream_sync` finds the stream
-    /// idle and returns at once; it keeps `stream_sync`'s error reporting and
-    /// the capture sink's `after_sync` hook exactly as before.
+    /// Once `stream_query` reports idle, the closing `stream_sync` returns at
+    /// once and keeps `stream_sync`'s error reporting and the capture sink's
+    /// `after_sync` hook exactly as before.
     pub fn stream_sync_within(
         &self,
         stream: u64,
         bound: Duration,
         stop: impl Fn() -> bool,
     ) -> anyhow::Result<()> {
-        let event = self.event_create_disable_timing()?;
-        let end = self
-            .event_record(event, stream)
-            .and_then(|()| poll_within(|| self.event_query(event), bound, stop));
-        // A pending event may be destroyed; the driver releases it once the
-        // stream reaches it.
-        let _ = self.event_destroy(event);
-        match StreamStall::from_end(end?, bound) {
+        let end = poll_within(|| self.stream_query(stream), bound, stop)?;
+        match StreamStall::from_end(end, bound) {
             None => self.stream_sync(stream),
             Some(stall) => Err(stall.into()),
         }

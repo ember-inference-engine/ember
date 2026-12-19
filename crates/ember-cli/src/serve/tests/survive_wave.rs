@@ -1,3 +1,23 @@
+//! A wave-scoped launch-gate failure fails its wave, never the world.
+//!
+//! `david/ember#998` step 1 (PR-A): one rank entering a barrier with a graph no
+//! peer names used to poison the whole launch gate and stop every rank. The
+//! gate now fails only that generation: every rank takes the same typed
+//! failure, the failed generation is skipped, and the next wave opens a fresh
+//! barrier. This file is the world-state proof of that claim on four real rank
+//! threads driving the real `handle_batch` wave loop:
+//!
+//! * every lane of the failed wave is answered `503 launch_gate_wave_failed`;
+//! * the world is not aborted and the failed generation is closed;
+//! * the page pool, the snapshot ring, the state-row geometry, the plan board
+//!   and the prefix leases are back to their pre-wave ownership (the digest
+//!   below);
+//! * the next wave answers the same bodies and gates the same relative launch
+//!   transcript as a control world that never failed.
+//!
+//! The fault is injected through the production seam (`arm_gate_skew`), which
+//! `EMBER_DEBUG_GATE_SKEW` drives in a `fault-injection` build.
+
 use super::*;
 use crate::serve::gate_skew::GateSkew;
 use crate::serve::sim4::{with_hooks, Hooks};
@@ -684,6 +704,10 @@ fn assert_failed_wave(rank: usize, entry: u64, run: &ScenarioRun) {
     }
 }
 
+/// The world-state proof. Measure the number of gated entries an unfailed wave
+/// 2 makes, then fail each one of them in turn on two different ranks: every
+/// lane 503s, the world survives with identical ownership, and wave 3's bodies
+/// and relative gate transcript equal a control world that never failed.
 #[test]
 fn a_wave_scoped_gate_failure_restores_the_world_and_the_next_wave_serves() {
     let _serial = fuzz_gate_serial();
@@ -811,6 +835,15 @@ fn a_wave_scoped_gate_failure_restores_the_world_and_the_next_wave_serves() {
     );
 }
 
+/// The vote-agreed cohort refusal (PR-B): every rank refuses the same cohort
+/// before any lane launches, but the rank-local *body* names a different cause
+/// (`PageLeaseBusy` on ranks 0/2, `SnapshotCapacity` on 1/3). The ranks record
+/// the wave, the world stays up, a request outside the wave never sees the
+/// failure, and wave 3's answers and relative gate transcript equal a control
+/// world that never failed.
+///
+/// This is the case the front's `Differs` branch used to abort on: the record
+/// is what lets it answer only this wave with `503 rank_world_wave_failed`.
 #[test]
 fn a_vote_agreed_cohort_refusal_records_its_wave_and_the_next_wave_is_the_control() {
     let _serial = fuzz_gate_serial();
@@ -957,7 +990,7 @@ fn a_vote_agreed_cohort_refusal_records_its_wave_and_the_next_wave_is_the_contro
     assert_ne!(
         reply_body(&rank_bodies[0]),
         reply_body(&rank_bodies[1]),
-        "the two ranks' refusal bodies must differ for this case to exercise distinct refusals"
+        "the two ranks' refusal bodies must differ for this to be the PR-B case"
     );
 
     // The reference world never fails wave 2; its wave 3 is the control.
@@ -1379,6 +1412,10 @@ fn run_rehome_scenario(failed: bool) -> RehomeRun {
     RehomeRun { world, outcomes }
 }
 
+/// #998 item 5. A wave fails wave-scoped while a join cohort is announced but
+/// no rank adopted it. The join must not receive the failed wave's answer: it
+/// becomes the next initial wave, under the same id, and the next wave must be
+/// bit-identical to a never-failed world's.
 #[test]
 fn a_failed_wave_serves_its_announced_join_as_the_next_initial_wave() {
     let _serial = fuzz_gate_serial();

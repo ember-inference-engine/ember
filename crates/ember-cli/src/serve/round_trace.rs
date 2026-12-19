@@ -16,6 +16,55 @@
 //!   launch seq=41 graph=decode2 rows=2 pad=0 drain seq=40 graph=decode2 rows=2 pad=0 progress=2
 //! ```
 //!
+//! * `us` is this round's own span, from the step's entry to the return of
+//!   `decode_step`; it includes the wait for the previous launch and the host
+//!   staging of the next, so it is **not** the CUDA graph's elapsed time.
+//!   `gap_us` is the previous round's end to this round's entry (host boundary
+//!   work plus any idle). The interval between two consecutive round entries
+//!   is therefore the previous line's `us` plus this line's `gap_us`; on a
+//!   steady arm that is the same as this line's `us + gap_us`. Neither field
+//!   substitutes for a CUDA-event/nsys span.
+//! * `gap_cold=1` marks a wave's first round (or the first line after a
+//!   wave change): it has no predecessor in the same wave, so its gap belongs
+//!   to whatever ran before the wave and is not charged to decode.
+//! * `prefill_us` and `admit_us` are the host-observed spans of a prefill
+//!   launch and an admission recorded between the two rounds; `idle_us` is
+//!   the rest of the gap (host boundary/plan work, or device idle). `events`
+//!   names which lane each recorded event belonged to.
+//! * `lane <slot> <offered>/<accepted>/<emitted> restored=<n> prefilled=<n>`
+//!   is the full (`EMBER_TRACE_BATCH`) trace's per-lane token accounting; light
+//!   mode omits these rows. Dense lanes offer and accept one token per step; a
+//!   speculative lane's row is its own `CommitOutcome`. `restored` is the
+//!   prefix the lane restored instead of prefilling (`resume.prefix_len`) and
+//!   `prefilled` is the tokens its own prefill fed: the covariate a
+//!   `--reply-continue` round needs, because the two admission paths differ
+//!   only in that span (docs/1049-reply-continue.md §6.1).
+//! * `conf <slot> <c1>,...,<cD>` is that lane's marginal
+//!   `proposal_confidence` per draft position, read from the frame its
+//!   completion used: all `D` declared drafts, including positions past the
+//!   offered prefix, at 3 decimals. It is full-mode only and absent when the
+//!   graph has no device-prefix confidence frame (host-allocated, width-one,
+//!   dense). `tools/depth-by-confidence/replay.py` reads it.
+//! * `launches`/`drains` count the dense decode launches submitted and
+//!   drained in this round; a speculative group is not one of these and stays
+//!   in the older `groups=` cover. `launch_rows`/`pad_rows` and
+//!   `drained_rows`/`progress_rows` sum their real rows, dead/padded rows and
+//!   progressing rows. The repeated `launch seq=<n> graph=<g> rows=<n>
+//!   pad=<n>` and `drain seq=<n> graph=<g> rows=<n> pad=<n> progress=<n>`
+//!   records keep every dispatch (a round can submit several). `progress` is
+//!   the rows that committed at least one token; a launch with no drain record
+//!   was fenced before it could commit. `graph` (the older field) still names
+//!   the drained launches with duplicates removed, so it is not a launch
+//!   count.
+//! * `cover=<reason>` marks a round that ran the unpriced sidecar-preserving
+//!   cover (every speculative lane at `speculative{B}x1`) instead of a priced
+//!   wide round: `no_sidecar`, `graph_pin` (a grammar or suppressed-retry
+//!   lane), `over_mask` (more lanes than the cohort mask), `lone`,
+//!   `below_floor` (under the wide-planning floor), `dense_group` (a planned
+//!   dense group on a package with no dense graph) or `unplanned` (a boundary
+//!   that carried no wide plan: a join/retire fallback, pool exhaustion, a
+//!   degraded agreement).
+//!
 //! The line is a trace, not a policy input: with both switches unset the
 //! `Serving` field is `None` and every seam below is one `if let` over it.
 //! `EMBER_TRACE_ROUND` alone enables this line and nothing else; the heavier
@@ -830,6 +879,31 @@ impl Serving {
             live.iter().map(|lane| lane.slot),
             RoundArm::Dense,
         );
+    }
+
+    /// Open one DP-EP wave decode round's record. The DP-EP driver runs its
+    /// own lockstep loop instead of [`Self::decode_step_and_fence`], so it
+    /// names the round here: the live-lane count keys the device-time rows and
+    /// the always-on planner summary, and a speculative step marks itself.
+    ///
+    /// The fleet-agreed graph may be wider than this rank's lanes (the wave
+    /// elects one shape for every owner), so the key is this rank's live count,
+    /// not the signed `B` of the graph it pads into.
+    pub(crate) fn begin_dp_ep_decode_round(&mut self, lanes: usize, spec: bool) {
+        self.round_lanes = lanes;
+        self.round_spec = spec;
+        self.round_prepared = None;
+        self.begin_planner_summary_round(lanes);
+    }
+
+    /// Close the DP-EP decode round opened by
+    /// [`Self::begin_dp_ep_decode_round`]. A failed step discards the summary
+    /// round; a spec commit failure also drops its pending device window
+    /// rather than charging it.
+    pub(crate) fn finish_dp_ep_decode_round(&mut self, ok: bool) {
+        self.finish_planner_summary_round(ok);
+        self.round_lanes = 0;
+        self.round_spec = false;
     }
 
     /// Close the round and write its line. `ok` is false when the step failed:

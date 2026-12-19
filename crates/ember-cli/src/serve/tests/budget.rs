@@ -3,6 +3,72 @@
 //! is an operator cap, and `/v1/models` advertises that served window.
 use super::*;
 
+#[test]
+fn dp_ep_discovery_agrees_without_clamping_owner_admission() {
+    let world = crate::rank_group::RankWorld::new(vec![0, 1, 2, 3]).unwrap();
+    world
+        .install_parallelism(
+            ember_core::ParallelismContract::dp_ep(
+                4,
+                ember_core::EpCodec::Mxfp8,
+                ember_core::EpCodec::Mxfp8,
+                ember_core::EpExpertLayout::Interleaved,
+                false,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let pages = [64, 48, 80, 32];
+    std::thread::scope(|scope| {
+        for (rank, count) in pages.into_iter().enumerate() {
+            let world = &world;
+            scope.spawn(move || {
+                world
+                    .report_capacity(rank, count * 4096, count, 4096)
+                    .unwrap()
+            });
+        }
+    });
+    let mut serving = replay_serving(true, &[1], false);
+    serving.max_batch = 32;
+    let tp = ollama_discovery(&serving);
+    assert!(tp.vision && tp.audio);
+    serving.test_world = Some(world);
+    for count in pages {
+        serving.backed.as_mut().unwrap().pages = count;
+        assert_eq!(serving.request_window_tokens(), count * 16);
+        let card = model_card(&serving);
+        assert_eq!(card["flare"]["default_max_tokens"], 512);
+        assert_eq!(card["flare"]["max_concurrency"], 128);
+        assert_eq!(
+            card["flare"]["input_modalities"],
+            serde_json::json!(["text", "image"])
+        );
+        assert!(
+            card["flare"]["max_images_per_prompt"]
+                .as_u64()
+                .is_some_and(|n| n > 0),
+            "DP-EP package with declared vision graphs must advertise image limits: {card}"
+        );
+        let ollama = ollama_discovery(&serving);
+        assert!(ollama.vision && !ollama.audio);
+    }
+    // A text-only DP-EP package (no declared vision graphs) still suppresses vision.
+    serving
+        .contracts
+        .model
+        .graphs
+        .retain(|g| g.kind != crate::contract_stage::kind::VISION);
+    let text_card = model_card(&serving);
+    assert_eq!(
+        text_card["flare"]["input_modalities"],
+        serde_json::json!(["text"])
+    );
+    assert_eq!(text_card["flare"]["max_images_per_prompt"], 0);
+    let text_ollama = ollama_discovery(&serving);
+    assert!(!text_ollama.vision && !text_ollama.audio);
+}
+
 /// An omitted `max_tokens` is the remaining served window, not a server
 /// default: a 1k prompt on a 131k package gets 130k tokens of answer room. A
 /// prompt that fills the window is an invalid output limit, not a context
@@ -311,6 +377,7 @@ fn a_batch_prefill_plan_does_not_materialize_the_output_budget() {
             false,
             false,
             false,
+            false,
         )
         .expect("the batch prefill plan");
     assert!(
@@ -323,7 +390,20 @@ fn a_batch_prefill_plan_does_not_materialize_the_output_budget() {
     );
 
     let (single, _) = serving
-        .plan_ladder(4, 8, &resume, &[], None, false, true, 0, false, false, true)
+        .plan_ladder(
+            4,
+            8,
+            &resume,
+            &[],
+            None,
+            false,
+            true,
+            0,
+            false,
+            false,
+            false,
+            true,
+        )
         .expect("the single-request plan");
     assert!(
         single.iter().any(|name| name.contains("decode")),

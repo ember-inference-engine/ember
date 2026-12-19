@@ -1,6 +1,12 @@
 //! Serving-side logprob contract: request validation, response mapping, finite
 //! enforcement, and logits-dump provenance.
 //!
+//! This module is deliberately pure: it does not own a socket, a CUDA context,
+//! or the launch loop. It is the exact contract `serve.rs` will call when the
+//! program owner opens the integration window (`docs/56-logprobs-implementation.md`
+//! §6). The pure decoder, geometry, flag upload and OpenAI shape live in
+//! `ember_core::logprobs`; this module turns them into the pieces a server
+//! handler needs:
 //!
 //! * parse `logprobs` / `top_logprobs` (and the other chat logprob controls)
 //!   **before** any SSE header, returning a status/code/body the existing
@@ -13,6 +19,11 @@
 //! * record the acceptance dump's sha256, byte size and launch index, so no
 //!   numerical receipt can cite an unpinned file.
 //!
+//! This is the `/v1/chat/completions` contract. Chat streaming and non-stream
+//! replies carry the same `{"content": [...]}` object. The legacy completions
+//! form (`tokens`, `token_logprobs`, `top_logprobs`, `text_offset`) is built
+//! here as `legacy_logprobs_value` for the M24 proven-producer path
+//! (`docs/56-logprobs-implementation.md` §3-4).
 //!
 //! No GPU, live endpoint or numerical-quality claim is made here. The tests are
 //! CPU-only and pin exact strings, sizes and hashes.
@@ -218,7 +229,7 @@ fn parse_token_ids(req: &Value) -> Result<Vec<u32>, LogprobHttpError> {
 /// streaming response starts.
 ///
 /// `geometry` is the package capability from `LoadPlan::logprob_geometry()`;
-/// `None` means the package has no logprob buffers (every packager pack today),
+/// `None` means the package has no logprob buffers (every flarepack pack today),
 /// so any request that asks for logprobs is refused with
 /// `logprobs_unavailable`. Type errors and protocol ranges are reported first,
 /// matching the reference's parse order, then the package capability.
@@ -370,6 +381,11 @@ pub fn published_entries<'a>(
     Ok(&decoded[..published.len()])
 }
 
+/// Build `choices[0].logprobs = {"content": [...]}`, using only the entries the
+/// published token stream covers. The same object is attached to a non-streaming
+/// chat reply and to each streaming choice frame; the concatenated `content`
+/// arrays of a stream equal the non-streaming list in order and value
+/// (`docs/56-logprobs-implementation.md` §4).
 ///
 /// `bytes_of` is the package tokenizer's per-token byte lookup
 /// (`Tokenizer::token_bytes`); `bytes` is authoritative because a byte-fallback
@@ -477,6 +493,259 @@ pub fn legacy_logprobs_value(
     root.insert("top_logprobs".into(), Value::Array(top_logprobs));
     root.insert("text_offset".into(), Value::Array(text_offset));
     Ok((Value::Object(root), at - offset))
+}
+
+/// Zero-DOM wire form of [`legacy_logprobs_value`] for streaming `/v1/completions`
+/// responses.
+pub struct LegacyLogprobsWire<'a, F> {
+    entries: &'a [TokenLogprob],
+    offset: usize,
+    options: ResponseOptions,
+    bytes_of: F,
+}
+
+/// Validate every entry and referenced token upfront identically to
+/// [`legacy_logprobs_value`], returning a direct JSON writer and the raw byte
+/// count covered so callers can advance `text_offset` without building a
+/// `serde_json::Value` DOM or per-chunk `HashMap`.
+pub fn legacy_logprobs_wire<'a, F>(
+    entries: &'a [TokenLogprob],
+    offset: usize,
+    options: ResponseOptions,
+    bytes_of: F,
+) -> Result<(LegacyLogprobsWire<'a, F>, usize), LogprobHttpError>
+where
+    F: Fn(u32) -> Option<&'a [u8]>,
+{
+    ensure_finite(entries)?;
+    let mut at = offset;
+    for entry in entries {
+        let bytes = bytes_of(entry.token).ok_or_else(|| {
+            LogprobHttpError::invalid_output(format!(
+                "logprob token {} has no tokenizer bytes",
+                entry.token
+            ))
+        })?;
+        at = at.checked_add(bytes.len()).ok_or_else(|| {
+            LogprobHttpError::invalid_output("completions logprob text offset overflows")
+        })?;
+        let take = if options.selection {
+            entry.top.len()
+        } else {
+            options.top.min(entry.top.len())
+        };
+        for &(id, _) in entry.top.iter().take(take) {
+            if bytes_of(id).is_none() {
+                return Err(LogprobHttpError::invalid_output(format!(
+                    "logprob token {id} has no tokenizer bytes"
+                )));
+            }
+        }
+    }
+    Ok((
+        LegacyLogprobsWire {
+            entries,
+            offset,
+            options,
+            bytes_of,
+        },
+        at - offset,
+    ))
+}
+
+fn write_legacy_top_object<'a, F>(
+    out: &mut Vec<u8>,
+    top: &[(u32, f32)],
+    token_ids: bool,
+    bytes_of: &F,
+) where
+    F: Fn(u32) -> Option<&'a [u8]>,
+{
+    use ember_core::logprobs::{write_logprob_f32, write_logprob_token_text};
+
+    out.push(b'{');
+    if top.is_empty() {
+        out.push(b'}');
+        return;
+    }
+    if top.len() == 1 {
+        let (id, lp) = top[0];
+        let bytes = bytes_of(id).expect("legacy_logprobs_wire validated every token id upfront");
+        write_logprob_token_text(out, id, bytes, token_ids);
+        out.push(b':');
+        write_logprob_f32(out, lp);
+        out.push(b'}');
+        return;
+    }
+    if token_ids {
+        // `token_id:<id>` is injective in `id`; keep first position, last value.
+        if top.len() <= 20 {
+            let mut dedup = [(0u32, 0.0f32); 20];
+            let mut len = 0usize;
+            for &(id, lp) in top {
+                if let Some(existing) = dedup[..len].iter_mut().find(|(k, _)| *k == id) {
+                    existing.1 = lp;
+                } else {
+                    dedup[len] = (id, lp);
+                    len += 1;
+                }
+            }
+            for (idx, &(id, lp)) in dedup[..len].iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_logprob_token_text(out, id, &[], true);
+                out.push(b':');
+                write_logprob_f32(out, lp);
+            }
+        } else {
+            let mut dedup: Vec<(u32, f32)> = Vec::with_capacity(top.len());
+            for &(id, lp) in top {
+                if let Some(existing) = dedup.iter_mut().find(|(k, _)| *k == id) {
+                    existing.1 = lp;
+                } else {
+                    dedup.push((id, lp));
+                }
+            }
+            for (idx, &(id, lp)) in dedup.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_logprob_token_text(out, id, &[], true);
+                out.push(b':');
+                write_logprob_f32(out, lp);
+            }
+        }
+        out.push(b'}');
+        return;
+    }
+
+    // Natural top-K fast path: stack-only first-position / last-value dedup
+    // whenever every slice is valid UTF-8 (equality on valid UTF-8 bytes is
+    // identical to equality on lossy decoded strings).
+    if top.len() <= 20 {
+        let mut dedup: [(&[u8], f32); 20] = [(&[], 0.0); 20];
+        let mut len = 0usize;
+        let mut all_valid = true;
+        for &(id, lp) in top {
+            let bytes =
+                bytes_of(id).expect("legacy_logprobs_wire validated every token id upfront");
+            if std::str::from_utf8(bytes).is_err() {
+                all_valid = false;
+                break;
+            }
+            if let Some(existing) = dedup[..len].iter_mut().find(|(k, _)| *k == bytes) {
+                existing.1 = lp;
+            } else {
+                dedup[len] = (bytes, lp);
+                len += 1;
+            }
+        }
+        if all_valid {
+            for (idx, &(bytes, lp)) in dedup[..len].iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_logprob_token_text(out, 0, bytes, false);
+                out.push(b':');
+                write_logprob_f32(out, lp);
+            }
+            out.push(b'}');
+            return;
+        }
+    }
+
+    // General path (invalid UTF-8 byte-fallback tokens that may collide on
+    // `\u{FFFD}` or wide explicit selections > 20): preserve `serde_json::Map`
+    // first-position / last-value semantics exactly.
+    let mut dedup: Vec<(std::borrow::Cow<'a, str>, f32)> = Vec::with_capacity(top.len());
+    for &(id, lp) in top {
+        let bytes = bytes_of(id).expect("legacy_logprobs_wire validated every token id upfront");
+        let text = String::from_utf8_lossy(bytes);
+        if let Some(existing) = dedup.iter_mut().find(|(k, _)| k.as_ref() == text.as_ref()) {
+            existing.1 = lp;
+        } else {
+            dedup.push((text, lp));
+        }
+    }
+    for (idx, (key, lp)) in dedup.iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
+        }
+        write_logprob_token_text(out, 0, key.as_bytes(), false);
+        out.push(b':');
+        write_logprob_f32(out, *lp);
+    }
+    out.push(b'}');
+}
+
+impl<'a, F> LegacyLogprobsWire<'a, F>
+where
+    F: Fn(u32) -> Option<&'a [u8]>,
+{
+    /// Serialize `{"tokens":[...],"token_logprobs":[...],"top_logprobs":[...],"text_offset":[...]}`
+    /// directly into `out`, byte-for-byte identical to `serde_json::to_writer`
+    /// over [`legacy_logprobs_value`].
+    pub fn write_json_into(&self, out: &mut Vec<u8>) {
+        use ember_core::logprobs::{write_logprob_f32, write_logprob_token_text, write_u64_ascii};
+
+        let est_top = if self.options.selection {
+            self.entries.first().map_or(0, |e| e.top.len())
+        } else {
+            self.options.top
+        };
+        out.reserve(
+            64 + self
+                .entries
+                .len()
+                .saturating_mul(40 + est_top.saturating_mul(24)),
+        );
+        out.extend_from_slice(br#"{"tokens":["#);
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            let bytes = (self.bytes_of)(entry.token)
+                .expect("legacy_logprobs_wire validated every token id upfront");
+            write_logprob_token_text(out, entry.token, bytes, self.options.token_ids);
+        }
+        out.extend_from_slice(br#"],"token_logprobs":["#);
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            write_logprob_f32(out, entry.logprob);
+        }
+        out.extend_from_slice(br#"],"top_logprobs":["#);
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            let take = if self.options.selection {
+                entry.top.len()
+            } else {
+                self.options.top.min(entry.top.len())
+            };
+            write_legacy_top_object(
+                out,
+                &entry.top[..take],
+                self.options.token_ids,
+                &self.bytes_of,
+            );
+        }
+        out.extend_from_slice(br#"],"text_offset":["#);
+        let mut at = self.offset;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            write_u64_ascii(out, at as u64);
+            let bytes = (self.bytes_of)(entry.token)
+                .expect("legacy_logprobs_wire validated every token id upfront");
+            at += bytes.len();
+        }
+        out.extend_from_slice(b"]}");
+    }
 }
 
 /// Attach the non-streaming value to `choices[0].logprobs`.
@@ -1353,5 +1622,71 @@ mod tests {
             json!({"\u{FFFD}a": -1.5, "hi": -0.25})
         );
         assert_eq!(val["top_logprobs"][2], json!({"hi": -0.5}));
+    }
+
+    #[test]
+    fn legacy_logprobs_wire_matches_dom_value_including_colliding_lossy_keys() {
+        let vocab: std::collections::HashMap<u32, Vec<u8>> = [
+            (1u32, b"hi".to_vec()),
+            (2, b"\"quote\"\\n\x01".to_vec()),
+            (3, vec![0xfe]),
+            (4, vec![0xff]),
+            (5, b"hi".to_vec()),
+            (6, "αβγ".as_bytes().to_vec()),
+        ]
+        .into_iter()
+        .collect();
+        let entries = vec![
+            TokenLogprob {
+                token: 1,
+                logprob: -0.25,
+                // Colliding valid UTF-8 keys (1 and 5 both decode to "hi") and
+                // colliding invalid UTF-8 keys (3 and 4 both decode to "\u{FFFD}").
+                top: vec![
+                    (1, -0.25),
+                    (3, -1.0),
+                    (2, -1.2),
+                    (5, -2.0),
+                    (4, -3.5),
+                    (6, -4.0),
+                ],
+            },
+            TokenLogprob {
+                token: 3,
+                logprob: -1.5,
+                top: vec![(2, -0.5)],
+            },
+            TokenLogprob {
+                token: 6,
+                logprob: -0.0,
+                top: vec![],
+            },
+        ];
+        for token_ids in [false, true] {
+            for selection in [false, true] {
+                for top in [0usize, 1, 6] {
+                    let opts = ResponseOptions {
+                        top,
+                        token_ids,
+                        selection,
+                    };
+                    let (dom, dom_used) =
+                        legacy_logprobs_value(&entries, 42, opts, &|id| vocab.get(&id).cloned())
+                            .expect("dom");
+                    let (wire, wire_used) = legacy_logprobs_wire(&entries, 42, opts, |id| {
+                        vocab.get(&id).map(Vec::as_slice)
+                    })
+                    .expect("wire");
+                    assert_eq!(wire_used, dom_used, "used bytes mismatch for {opts:?}");
+                    let mut direct = Vec::new();
+                    wire.write_json_into(&mut direct);
+                    assert_eq!(
+                        String::from_utf8(direct).unwrap(),
+                        dom.to_string(),
+                        "wire != dom for {opts:?}"
+                    );
+                }
+            }
+        }
     }
 }

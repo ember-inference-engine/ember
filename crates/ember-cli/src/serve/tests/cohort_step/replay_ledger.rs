@@ -1,3 +1,10 @@
+//! End-to-end CPU checks for the step-2 replay on genuine recorder files.
+//!
+//! These are synthetic selection-only seams: they drive the real selector and
+//! the real ledger writer, then replay that file through `planner_replay`.
+//! They are not card workloads, launches, or throughput qualifications. The
+//! independent census/launch qualification lives in
+//! `tools/gpu-run/planner_ledger_coverage.py`.
 use super::*;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -207,6 +214,7 @@ fn a_recorded_c1_plan_with_a_pin_and_a_stale_shape_replays() {
         host_staged_engram: catalog.host_staged_engram(),
         prior_packed: crate::mtp_serve::ROUND_COST_PRIOR_PACKED,
         decision_id: None,
+        sa_extension_depth: catalog.sa_extension_depth(),
     };
     let route = crate::planner_ledger::select::PlanRouteFacts::measured(1, false);
     let pin = Some(warm.graph.packed);

@@ -642,6 +642,10 @@ fn abi6_shallow_capacity_sizes_the_optional_completion_frames() {
     assert!(text.contains("[2, 4, 4]"), "{text}");
 }
 
+/// A capacity above eight is a package-level fact an unserved wide graph can
+/// force (recipes #49 declares `T = 24` for its W=16/24 copy rounds). The row
+/// is still the declared `16 + T`; a served graph wider than the capacity is
+/// refused by the execution-shape checks, not by the capacity bound.
 #[test]
 fn abi6_capacity_above_eight_sizes_a_wider_row() {
     for capacity in [9u64, 16, 24] {
@@ -975,5 +979,198 @@ fn parallel_verify_signatures_preserves_deterministic_first_rank_error() {
         err.contains("rank 1 body differs from its commitment"),
         "{err}"
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn parallel_validate_rank_zero_preserves_rank_zero_error_precedence() {
+    let (dir, mut p2) = tp2_fixture();
+    // Corrupt both rank 0 and rank 1; parallel validation must always report
+    // rank 0's placement refusal first.
+    p2.selected_rank.allocations[0].alignment = 3;
+    p2.rank_views[1].body.allocations[0].alignment = 3;
+    for _ in 0..4 {
+        let err = super::validation::validate_rank_zero(&p2)
+            .expect_err("corrupt rank 0 and rank 1 must fail")
+            .to_string();
+        assert!(
+            err.contains("is not a power of two") && !err.contains("rank 1 allocation"),
+            "expected rank 0 refusal first, got {err}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn parse_rank_with_descriptors_preserves_interleaved_descriptor_error_precedence() {
+    let id = [0x42u8; 32];
+    let mut valid_desc = Vec::new();
+    put_bytes(&mut valid_desc, 1, &id);
+    put_u64(&mut valid_desc, 2, 128);
+
+    let mut zero_desc = Vec::new();
+    put_bytes(&mut zero_desc, 1, &[0x99u8; 32]);
+    put_u64(&mut zero_desc, 2, 0);
+
+    let mut raw = Vec::new();
+    put_u64(&mut raw, 1, 0);
+    put_str(&mut raw, 2, "dep-0");
+    put_bytes(&mut raw, 7, &valid_desc);
+    put_bytes(&mut raw, 7, &zero_desc);
+
+    let parsed = parse_rank_with_descriptors(&raw).expect("empty stub passes rank schema");
+    assert_eq!(parsed.descriptors, vec![(id, 128)]);
+    assert!(parsed.descriptor_error.is_some());
+
+    // When a prior map already describes `id` with a different size, the
+    // conflict on the first descriptor fires before `descriptor_error` on the
+    // second descriptor.
+    let mut map = BTreeMap::new();
+    map.insert(id.to_vec(), 256);
+    let mut first_err = None;
+    for &(desc_id, nbytes) in &parsed.descriptors {
+        if let Err(err) = add_parsed_descriptor(&mut map, &desc_id, nbytes) {
+            first_err = Some(err);
+            break;
+        }
+    }
+    let err = first_err.or(parsed.descriptor_error).unwrap().to_string();
+    assert!(
+        err.contains("described with both 256 B and 128 B"),
+        "expected descriptor conflict before zero-length error, got {err}"
+    );
+}
+
+#[test]
+fn rank0_single_pass_metadata_matches_plan_rank_view_and_rank_directory_borrows() {
+    let (dir, p2) = tp2_fixture();
+    let borrowed0 = p2.rank_directory(0).unwrap();
+    let owned0 = p2.directory_for_rank(0).unwrap();
+    assert_eq!(borrowed0.devices.len(), owned0.devices.len());
+    assert_eq!(borrowed0.modules.len(), owned0.modules.len());
+    assert_eq!(borrowed0.catalog.len(), owned0.catalog.len());
+    assert_eq!(borrowed0.graphs.len(), owned0.graphs.len());
+    assert_eq!(borrowed0.files.len(), owned0.files.len());
+    assert_eq!(p2.rank_views[0].rank, 0);
+    assert!(!p2.rank_views[0].storage_extents.is_empty());
+    assert!(
+        p2.rank_views[0]
+            .storage_extents
+            .iter()
+            .any(|ext| ext.name.starts_with("rank-0-resource-")),
+        "rank 0 storage_extents must keep world>1 qualified resource names"
+    );
+    assert!(
+        p2.directory
+            .files
+            .iter()
+            .any(|f| f.name.starts_with("resource-0-")),
+        "rank 0 historical FileRow resource names remain unqualified"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rank_body_parses_signed_cuda_context_and_rejects_invalid_configs() {
+    let encode_limit = |id: u64, value: u64| {
+        let mut out = Vec::new();
+        put_u64(&mut out, 1, id);
+        put_u64(&mut out, 2, value);
+        out
+    };
+    let encode_ctx = |flags: u64, cache: u64, limits: &[(u64, u64)]| {
+        let mut out = Vec::new();
+        put_u64(&mut out, 1, flags);
+        put_u64(&mut out, 2, cache);
+        for &(id, value) in limits {
+            put_bytes(&mut out, 3, &encode_limit(id, value));
+        }
+        out
+    };
+
+    // 1. Omitted field 3 preserves the default empty context for legacy fixtures.
+    let mut bare = Vec::new();
+    put_u64(&mut bare, 1, 0);
+    put_str(&mut bare, 2, "dep-0");
+    let parsed_bare = parse_rank(&bare).expect("omitted context defaults cleanly");
+    assert_eq!(parsed_bare.context, CudaContext::default());
+
+    // 2. Signed field 3 (typical SM120 DSV41 context) round-trips verbatim.
+    let limits = [
+        (0, 1024),
+        (1, 9_240_576),
+        (2, 8_388_608),
+        (4, 2048),
+        (5, 64),
+        (6, 25_165_824),
+    ];
+    let mut with_ctx = bare.clone();
+    put_bytes(&mut with_ctx, 3, &encode_ctx(24, 0, &limits));
+    let parsed = parse_rank(&with_ctx).expect("valid context parses");
+    assert_eq!(parsed.context.flags, 24);
+    assert_eq!(parsed.context.cache, 0);
+    assert_eq!(
+        parsed.context.limits,
+        limits
+            .iter()
+            .map(|&(id, value)| crate::manifest::CudaLimit { id, value })
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        crate::stack_limit::recorded_stack_limit(&parsed.context.limits),
+        Some(1024)
+    );
+
+    // 3. Invalid cache mode (> 3) and invalid limit id (> 6) fail closed at parse time.
+    for bad_ctx in [encode_ctx(0, 4, &[]), encode_ctx(0, 0, &[(7, 1)])] {
+        let mut raw = bare.clone();
+        put_bytes(&mut raw, 3, &bad_ctx);
+        let err = parse_rank(&raw)
+            .expect_err("invalid RankBody.context must be refused")
+            .to_string();
+        assert!(
+            err.contains("unsupported CUDA context configuration"),
+            "unexpected error: {err}"
+        );
+    }
+
+    // 4. Both rank-0 `directory()` and `plan_rank_view` (`rank_view(r)` /
+    //    `directory_for_rank(r)`) must forward a non-default signed
+    //    `RankBody.context` verbatim (never dropping it to `CudaContext::default()`).
+    let expected_ctx = crate::manifest::CudaContext {
+        flags: 24,
+        cache: 1,
+        limits: limits
+            .iter()
+            .map(|&(id, value)| crate::manifest::CudaLimit { id, value })
+            .collect(),
+    };
+    let (ctx_dir, pkg) = open(&Opts {
+        rank_context: Some(encode_ctx(24, 1, &limits)),
+        ..Opts::good()
+    })
+    .expect("package with signed RankBody.context opens");
+    let p2_ctx = pkg.payload2_shared().expect("payload-2");
+    assert_eq!(p2_ctx.directory.context, expected_ctx);
+    assert_eq!(
+        p2_ctx.rank_view(0).unwrap().directory.context,
+        expected_ctx
+    );
+    assert_eq!(p2_ctx.directory_for_rank(0).unwrap().context, expected_ctx);
+    assert_eq!(
+        crate::stack_limit::recorded_stack_limit(&p2_ctx.directory.context.limits),
+        Some(1024)
+    );
+    drop(p2_ctx);
+    drop(pkg);
+    std::fs::remove_dir_all(ctx_dir).unwrap();
+
+    // 5. Multi-rank `tp2_fixture` views stay consistent with their rank bodies.
+    let (dir, p2) = tp2_fixture();
+    assert_eq!(p2.directory.context, p2.selected_rank.context);
+    for r in 0..p2.rank_views.len() {
+        let view = p2.rank_view(r as u32).unwrap();
+        assert_eq!(view.directory.context, view.body.context);
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

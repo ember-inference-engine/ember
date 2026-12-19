@@ -1,5 +1,9 @@
 //! Who answers a lane one or every rank lost: the `Lost`/`Failed` split of
 //! `plan_step`, tested beside `launch_plan`.
+//!
+//! The cases live in their own file so the planner's module file stays under
+//! the 5,000-line guard (`tools/check-file-size.sh`). `launch_plan.rs` declares
+//! the module with `#[path]`; the fixtures come from `launch_plan::tests`.
 
 use super::tests::{report, DEGREE};
 use super::{plan_step, LaneReport, RetireReason};

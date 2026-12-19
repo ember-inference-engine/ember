@@ -1,5 +1,9 @@
 //! The session: loading a package onto a device, building the publisher's graphs
 //! from a frame, and reading the runtime's state back.
+//!
+//! These are the pieces `infer` and `serve` share and neither owns: the loader,
+//! the graph builder with its per-graph diagnostic knobs, the completion-record
+//! reader and the row locator.
 
 use anyhow::{bail, Context, Result};
 use ember_core::{KvHygiene, Metadata, Package};
@@ -466,7 +470,10 @@ mod boot_refusal_tests {
     }
 }
 
-/// Authenticate and load a serving session using the selected admission policy.
+/// As [`prepare_session_with_required`], with an explicit payload-2 admission
+/// policy. A fast boot verifies signatures and the signed structure, then
+/// returns while the byte-level pass runs in the background; `Paranoid` is the
+/// full streaming pass before any plan, CUDA context or mapping.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_session_admitted(
     package: &Path,
@@ -479,6 +486,8 @@ pub(crate) fn prepare_session_admitted(
     rank: Option<usize>,
     boot: RankBootMode,
     admission: ember_core::payload2::AdmissionOptions,
+    kindle_mode: crate::kindle::Mode,
+    overlay: Option<&crate::overlay::Overlay>,
     deterministic: Option<crate::deterministic::Level>,
 ) -> Result<Session> {
     // Reuse a payload-2 image the staging helpers already materialized; a
@@ -499,8 +508,13 @@ pub(crate) fn prepare_session_admitted(
     let selection = ember_core::rank::select_package_rank(&meta, rank)
         .map_err(|error| crate::serve::config_refusal(format!("{error}")))?;
     let pk = publisher_key(publisher).map_err(crate::serve::config_refusal)?;
-    // Fast admission verifies the signed structure here and stored bytes in the
-    // background. Paranoid admission finishes both before mapping the device.
+    // B0.2 (docs/57 §3.7, docs/81): fail closed on package verification before
+    // any plan, CUDA context, mapping or session exists. `serve`/`infer` used to
+    // derive keys and trust AEAD alone; now they run the same fail-closed check
+    // as `ember load`/`ember verify`. Payload format 2 follows the boot's
+    // admission policy: fast admission proves every signed body and the signed
+    // structure from kilobytes, then verifies stored bytes in the background;
+    // `--paranoid` runs the full streaming pass here.
     // Serialize the first admission. The flag lives on the shared
     // `Arc<Payload2>`, so the remaining rank threads observe one admission.
     // The whole-package byte pass may start during admission. Hold it off until
@@ -532,6 +546,29 @@ pub(crate) fn prepare_session_admitted(
                 "byte verification running in the background"
             }
         );
+    }
+    // An explicitly selected experiment is bound to the exact signed
+    // deployment and world this boot admitted. This runs before the rank
+    // plan, the device and any mapping, so a mismatch costs no GPU work.
+    if let Some(overlay) = overlay {
+        let payload = pkg.payload2_shared().ok_or_else(|| {
+            crate::serve::config_refusal_message(
+                "--overlay needs a payload-2 package; this package carries no signed deployment",
+            )
+        })?;
+        overlay
+            .check_target(&payload.deployment_id, selection.degree)
+            .map_err(|error| {
+                crate::serve::config_refusal(format!(
+                    "overlay does not target this package deployment: {error:#}"
+                ))
+            })?;
+        if kindle_mode == crate::kindle::Mode::Require {
+            return Err(crate::serve::config_refusal_message(
+                "--overlay cannot be combined with --kindle require: the signed kindle plan would \
+                 claim the same graph records the overlay replaces",
+            ));
+        }
     }
     // The payload-2 tuning preflight consumes the selected deployment's
     // contract; it runs only after authentication (a no-op for formats 4/6).
@@ -599,18 +636,18 @@ pub(crate) fn prepare_session_admitted(
         schedule,
         ..
     } = rank_view.load;
-    let dir = directory;
+    let mut dir = directory;
     // A rank's own signed directory, its schedule (PEER substitutions) and rank
     // 0's capture address space are what graph lowering needs. Built here,
     // before the device, so a rank whose graph set cannot be lowered is refused
     // before it maps 80 GiB.
     let mut peer_owners: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
     let rank_ctx = if same_process {
-        let p2 = meta.as_payload2().ok_or_else(|| {
-            crate::serve::config_refusal_message(
+        let ember_core::Metadata::P2(p2) = &meta else {
+            return Err(crate::serve::config_refusal_message(
                 "a same-process rank world needs a payload-2 package with per-rank graphs;                  this package has no signed rank bodies",
-            )
-        })?;
+            ));
+        };
         let view = p2
             .rank_view(selection.rank as u32)
             .map_err(crate::serve::config_refusal)?;
@@ -623,11 +660,13 @@ pub(crate) fn prepare_session_admitted(
         // PEER range nobody owns, a PEER range that aliases the viewer's own
         // VA, two ranks owning one VA, two ranks reserving overlapping arenas)
         // must be refused here, before `Cuda::new` and before a byte is mapped,
-        // not after boot or at the first graph launch.
-        let validated =
-            ember_core::rank::validate_payload2_world(p2.rank_views()).map_err(|error| {
-                crate::serve::config_refusal(format!("same-process world refused: {error}"))
-            })?;
+        // not after the long 80 GiB boot or at the first graph launch. This is
+        // the same world-level pass `rank-check` runs, over every rank view the
+        // package carries, and the schedule it returns is the one lowered, so
+        // the validated world and the mapped world cannot drift apart.
+        let validated = self::world_audit::validated_payload2_world(p2).map_err(|error| {
+            crate::serve::config_refusal(format!("same-process world refused: {error}"))
+        })?;
         if validated.schedules.len() != selection.degree {
             return Err(crate::serve::config_refusal_message(format!(
                 "world validation derived {} rank schedules for a {}-rank world",
@@ -649,17 +688,13 @@ pub(crate) fn prepare_session_admitted(
         serve_out!(
             "[    OK    ] Rank graphs.  own (this rank's signed arguments verbatim; no scan, no rebase)"
         );
-        serve_out!(
-            "[    OK    ] World mapping.  rank {}/{}, {} owned allocation(s) ({:.2} GiB), {} \
-             reserved VA arena(s); {} PEER view(s) ({:.2} GiB) read at their owners' VAs; all {} \
-             rank schedules validated before the device",
-            selection.rank + 1,
+        self::world_audit::log_world_mapping(
+            view,
+            p2.rank_views(),
+            selection.rank,
             selection.degree,
-            mapping.owned.len(),
-            mapping.owned_bytes() as f64 / (1u64 << 30) as f64,
-            mapping.reserved.len(),
-            mapping.peers.len(),
-            mapping.peer_bytes() as f64 / (1u64 << 30) as f64,
+            mapping,
+            &plan,
             validated.schedules.len(),
         );
         Some(crate::RankContext {
@@ -735,7 +770,7 @@ pub(crate) fn prepare_session_admitted(
         }
     }
     let mut world_contexts: Vec<(usize, u64)> = Vec::new();
-    let mut cuda = open_session_device(gpu, &dir.context)?;
+    let mut cuda = open_session_device_defer_stack_limit(gpu, &dir.context)?;
     if let Some(world) = &world {
         // This rank's context is one of N. Publish it, wait for every peer's,
         // and wire peer access before the first mapping: `set_access` grants the
@@ -904,6 +939,12 @@ pub(crate) fn prepare_session_admitted(
     // unconditional: every allocation with `stored_bytes < nbytes` is zeroed
     // before the payload is copied (`helios/src/runtime_package/mod.rs:616-628`).
     //
+    // The placement is the official runtime's: a boot that uploads payload clears
+    // each not-fully-covered allocation **in full before the upload**, so the
+    // payload overwrites its own bytes and a stored byte can never be erased. A
+    // clear placed after the upload is not that pass: it erases any boot write
+    // that landed in a package-free range first (the measured 27 -> 18/64
+    // regression on `david/ember#372`).
     //
     // A VMM trace boot maps the publisher's physical allocations (possibly
     // aliased, and possibly already holding payload) and a `--skip-upload` boot
@@ -938,7 +979,108 @@ pub(crate) fn prepare_session_admitted(
             );
         }
     }
-    if !skip_upload {
+    let module_overrides = module_load::parse_module_overrides();
+    let deterministic_full = deterministic.is_some_and(crate::deterministic::Level::is_full);
+    let mut stack_plan =
+        stack_limit::StackLimitPlan::new(&dir.context.limits, &dir.modules, &dir.catalog);
+    let mut kindle_loaded = module_load::preload_auxiliary_cubins(
+        &mut pkg,
+        kindle_mode,
+        overlay,
+        selection.rank,
+        &mut stack_plan,
+    )?;
+    let module_files = dir.files_by_name();
+    let mut modules = std::collections::HashMap::new();
+    let mut globals_uploader = module_load::AsyncGlobalUploader::new();
+    let mut overlapped_modules_loaded = false;
+    let mut applied_stack = None;
+    if module_load::can_overlap_p2_boot_modules(
+        skip_upload,
+        boot_reader.is_some(),
+        matches!(meta, Metadata::P2(_)),
+        dir.modules.len(),
+        !module_overrides.is_empty(),
+        capture.is_some(),
+    ) {
+        const UPLOAD_CHUNK_MIB: usize = 64;
+        let mut up = ember_cuda::UploadPipeline::new(&cuda, UPLOAD_CHUNK_MIB << 20)?;
+        let reader = boot_reader
+            .as_mut()
+            .expect("can_overlap_p2_boot_modules checked boot_reader.is_some()");
+        let payload = pkg
+            .payload2_shared()
+            .expect("payload2_reader implies a payload-2 package");
+        let read_plan = payload.stored_read_plan(&schedule)?;
+        LoadProgress::plan(&read_plan);
+        let p2_items = module_load::collect_p2_module_items(&dir.modules, &module_files);
+        let boot_ctx = cuda.boot_module_context();
+        let before = reader.io_stats();
+        // Time each leg of the overlap: `Load.` spans the whole session load,
+        // these two legs included, and says nothing about which one is long.
+        let overlap_started = std::time::Instant::now();
+        let (weights_ms, modules_ms) = (
+            std::sync::atomic::AtomicU64::new(0),
+            std::sync::atomic::AtomicU64::new(0),
+        );
+        let (uploaded, overlap_out) = module_load::run_overlapped_weight_and_module_load(
+            |_cancel| {
+                module_load::timed(&weights_ms, || {
+                    ember_cuda::upload_stored_plan(&cuda, &read_plan, reader, &mut up)
+                })
+            },
+            |cancel| {
+                module_load::timed(&modules_ms, || {
+                    module_load::load_p2_modules_overlapped(
+                        boot_ctx,
+                        &payload,
+                        &dir.modules,
+                        &module_files,
+                        &p2_items,
+                        selection.degree,
+                        cancel,
+                        &mut stack_plan,
+                        deterministic_full,
+                    )
+                })
+            },
+        )?;
+        serve_out!(
+            "{}",
+            module_load::overlap_line(
+                weights_ms.load(std::sync::atomic::Ordering::Relaxed),
+                overlap_out.modules.len(),
+                modules_ms.load(std::sync::atomic::Ordering::Relaxed),
+                overlap_started.elapsed()
+            )
+        );
+        if uploaded != read_plan.stored_bytes {
+            bail!(
+                "stored upload moved {uploaded} B but the plan covers {} B",
+                read_plan.stored_bytes
+            );
+        }
+        load_io.logical_bytes = read_plan.logical_bytes;
+        load_io.stored_bytes = read_plan.stored_bytes;
+        load_io.runs = read_plan.runs.len();
+        load_io.pieces = read_plan.pieces();
+        let after = reader.io_stats();
+        load_io.requested_bytes = after.requested_bytes.saturating_sub(before.requested_bytes);
+        load_io.fetched_bytes = after.fetched_bytes.saturating_sub(before.fetched_bytes);
+        modules = overlap_out.modules;
+        applied_stack = overlap_out.applied_stack;
+        if let Err(err) = module_load::enqueue_pending_module_globals(
+            &cuda,
+            &mut pkg,
+            &dir,
+            &mut globals_uploader,
+            overlap_out.pending_globals,
+        ) {
+            globals_uploader.abort(&cuda);
+            return Err(err);
+        }
+        overlapped_modules_loaded = true;
+    } else if !skip_upload {
         // One pipeline for the whole load: several pinned buffers alternating
         // with their streams, so a copy in flight overlaps the next read.
         // Each staged piece is 64 MiB. Bigger pieces hide more of the filesystem
@@ -980,149 +1122,245 @@ pub(crate) fn prepare_session_admitted(
     for (i, row) in dir.table3.iter().enumerate() {
         row_by_offset.insert(row.offset, i);
     }
-    let module_overrides: std::collections::HashMap<String, Vec<String>> =
-        std::env::var_os("EMBER_MODULE_OVERRIDE")
-            .map(|spec| {
-                let text = spec.to_string_lossy();
-                let mut map: std::collections::HashMap<String, Vec<String>> =
-                    std::collections::HashMap::new();
-                for part in text.split(',') {
-                    if let Some((name, path)) = part.split_once('=') {
-                        map.entry(name.to_string())
-                            .or_default()
-                            .push(path.to_string());
-                    }
-                }
-                map
-            })
-            .unwrap_or_default();
-    let mut modules = std::collections::HashMap::new();
-    let load_decoded_module =
-        |pkg: &mut Package,
-         boot_reader: &mut Option<ember_core::payload2::PayloadReader>,
-         modules: &mut std::collections::HashMap<String, ember_cuda::Module>,
-         m: &ember_core::manifest::ModuleResource,
-         mut pt: Vec<u8>|
-         -> Result<()> {
-            // EMBER_MODULE_OVERRIDE="module-3=/path[,name=/path]" replaces a
-            // decrypted module with a patched image. Diagnostic only: it exists to
-            // separate "the kernel's work is wrong" from "the kernel's ordering
-            // wait never completes" by editing the SASS of one function.
-            if !module_overrides.is_empty() {
-                if let Some(paths) = module_overrides.get(&m.name) {
-                    for path in paths {
-                        pt = std::fs::read(path)?;
-                        serve_err!("[override] {} <- {}", m.name, path);
-                    }
-                }
+    let load_decoded_module = |pkg: &mut Package,
+                               boot_reader: &mut Option<ember_core::payload2::PayloadReader>,
+                               modules: &mut std::collections::HashMap<
+        String,
+        ember_cuda::Module,
+    >,
+                               globals_uploader: &mut module_load::AsyncGlobalUploader,
+                               m: &ember_core::manifest::ModuleResource,
+                               pt: &[u8]|
+     -> Result<()> {
+        check_module_image(&m.name, pt)?;
+        if let Some(capture) = &capture {
+            capture.register_module(&m.name, pt);
+        }
+        let module = cuda.load_module(pt)?;
+        // Initialized module globals are authenticated plaintext the graphs read
+        // as constants/pointers; a zero-filled global is exactly the out-of-bounds
+        // tiny-address read `snapshot1` produced.
+        for global in &m.globals {
+            if global.file.is_empty() {
+                continue;
             }
-            check_module_image(&m.name, &pt)?;
-            if let Some(capture) = &capture {
-                capture.register_module(&m.name, &pt);
-            }
-            let module = cuda.load_module(&pt)?;
-            // Initialized module globals are authenticated plaintext the graphs read
-            // as constants/pointers; a zero-filled global is exactly the out-of-bounds
-            // tiny-address read `snapshot1` produced.
-            for global in &m.globals {
-                if global.file.is_empty() {
-                    continue;
-                }
-                let bytes = (|| -> Result<Vec<u8>> {
-                    match (boot_reader.as_mut(), dir.file(&global.file)) {
-                        (Some(reader), Some(file)) => {
-                            match reader.try_read_slice(file.offset, file.size)? {
-                                Some(bytes) => Ok(bytes),
-                                // An asset or resource keeps the image/asset path
-                                // that verifies its own digest.
-                                None => Ok(pkg.read_file(&dir, &global.file)?),
-                            }
+            let bytes = (|| -> Result<Vec<u8>> {
+                match (boot_reader.as_mut(), module_files.get(global.file.as_str())) {
+                    (Some(reader), Some(file)) => {
+                        match reader.try_read_slice(file.offset, file.size)? {
+                            Some(bytes) => Ok(bytes),
+                            // An asset or resource keeps the image/asset path
+                            // that verifies its own digest.
+                            None => Ok(pkg.read_file(&dir, &global.file)?),
                         }
-                        _ => Ok(pkg.read_file(&dir, &global.file)?),
                     }
-                })()
-                .with_context(|| {
-                    format!(
-                        "module {} global {} ({})",
-                        m.name, global.symbol, global.file
-                    )
-                })?;
-                if bytes.len() as u64 != global.size {
-                    bail!(
-                        "module {} global {}: manifest declares {} B, payload row holds {} B",
-                        m.name,
-                        global.symbol,
-                        global.size,
-                        bytes.len()
-                    );
+                    _ => Ok(pkg.read_file(&dir, &global.file)?),
                 }
-                let (address, size) = cuda
-                    .module_global(&module, &global.symbol)
-                    .with_context(|| format!("module {} global {}", m.name, global.symbol))?;
-                if size as u64 != global.size {
-                    bail!(
-                        "module {} global {}: manifest declares {} B, cubin global holds {} B",
-                        m.name,
-                        global.symbol,
-                        global.size,
-                        size
-                    );
-                }
-                cuda.copy_htod(address, &bytes).with_context(|| {
-                    format!("uploading module {} global {}", m.name, global.symbol)
-                })?;
+            })()
+            .with_context(|| {
+                format!(
+                    "module {} global {} ({})",
+                    m.name, global.symbol, global.file
+                )
+            })?;
+            if bytes.len() as u64 != global.size {
+                bail!(
+                    "module {} global {}: manifest declares {} B, payload row holds {} B",
+                    m.name,
+                    global.symbol,
+                    global.size,
+                    bytes.len()
+                );
             }
-            modules.insert(m.name.clone(), module);
-            Ok(())
-        };
-    if matches!(meta, Metadata::P2(_)) && dir.modules.len() > 1 {
-        // Double-buffered parallel decode pipeline: CPU workers verify chunk
-        // digests and decompress the next batch of cubins while the main thread
-        // feeds decoded modules in exact `dir.modules` order to `cuModuleLoadData`.
+            let (address, size) = cuda
+                .module_global(&module, &global.symbol)
+                .with_context(|| format!("module {} global {}", m.name, global.symbol))?;
+            if size as u64 != global.size {
+                bail!(
+                    "module {} global {}: manifest declares {} B, cubin global holds {} B",
+                    m.name,
+                    global.symbol,
+                    global.size,
+                    size
+                );
+            }
+            globals_uploader
+                .enqueue(&cuda, address, &bytes)
+                .with_context(|| format!("uploading module {} global {}", m.name, global.symbol))?;
+        }
+        modules.insert(m.name.clone(), module);
+        Ok(())
+    };
+    let module_load_res: Result<()> = if overlapped_modules_loaded {
+        Ok(())
+    } else if matches!(meta, Metadata::P2(_)) && dir.modules.len() > 1 {
         let p2 = pkg
             .payload2_shared()
             .expect("Metadata::P2 implies a shared Payload2 handle");
-        let p2_items: Vec<(usize, u64, u64)> = dir
-            .modules
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, m)| dir.file(&m.cubin).map(|f| (idx, f.offset, f.size)))
-            .collect();
-        decode_p2_modules_pipelined(&p2, &p2_items, |mod_idx, pt| {
-            load_decoded_module(
-                &mut pkg,
-                &mut boot_reader,
-                &mut modules,
-                &dir.modules[mod_idx],
-                pt,
-            )
-        })?;
-    } else {
-        for m in &dir.modules {
-            let Some(f) = dir.file(&m.cubin) else {
-                continue;
-            };
-            let pt = match &meta {
-                Metadata::V4(man) => {
-                    let Some(&idx) = row_by_offset.get(&f.offset) else {
-                        continue;
-                    };
-                    pkg.decrypt_resource(man, &pk, namespace, &dir.table3[idx])?
-                }
-                Metadata::V6(_) => pkg.read_resource(&meta, f.offset, f.size)?,
-                // Every resource is authenticated over its stored chunk chain
-                // before decode, exactly as the official reader hashes each
-                // compressed chunk before zstd consumes it
-                // (`helios/src/package/protection.rs:1045-1066`). A tampered cubin
-                // is a refusal here, not an image handed to the driver.
-                Metadata::P2(_) => match boot_reader.as_mut() {
-                    Some(reader) => reader.read_resource(f.offset, f.size)?,
-                    None => pkg.read_payload2_resource(f.offset, f.size)?,
-                },
-            };
-            load_decoded_module(&mut pkg, &mut boot_reader, &mut modules, m, pt)?;
+        let p2_items = module_load::collect_p2_module_items(&dir.modules, &module_files);
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let pre_analyze = stack_plan.needs_pre_load_analysis(deterministic_full);
+        if !pre_analyze {
+            applied_stack =
+                stack_plan.resolve_and_apply(deterministic_full, |b| cuda.set_stack_limit(b))?;
         }
+        let stack_symbols = pre_analyze
+            .then(|| stack_plan.needed_by_mod_idx().cloned())
+            .flatten();
+        let mut buffered: Vec<(usize, stack_limit::BufferedCubin)> = if pre_analyze {
+            Vec::with_capacity(p2_items.len())
+        } else {
+            Vec::new()
+        };
+        module_load::decode_p2_modules_pipelined_shared_with_stack(
+            &p2,
+            &p2_items,
+            selection.degree,
+            false,
+            &never,
+            stack_symbols.as_ref(),
+            |mod_idx, pt, stack_need| {
+                let m = &dir.modules[mod_idx];
+                let overridden = stack_limit::read_module_override(&m.name, &module_overrides)?;
+                if pre_analyze {
+                    let buf = match overridden {
+                        Some(bytes) => {
+                            check_module_image(&m.name, &bytes)?;
+                            stack_plan.observe_cubin(&m.name, &bytes);
+                            stack_limit::BufferedCubin::Owned(bytes)
+                        }
+                        None => {
+                            check_module_image(&m.name, &pt)?;
+                            if let Some(res) = stack_need {
+                                stack_plan.observe_summary(&m.name, res);
+                            }
+                            stack_limit::BufferedCubin::Shared(pt)
+                        }
+                    };
+                    buffered.push((mod_idx, buf));
+                    Ok(())
+                } else {
+                    let bytes = overridden.as_deref().unwrap_or(&pt);
+                    load_decoded_module(
+                        &mut pkg,
+                        &mut boot_reader,
+                        &mut modules,
+                        &mut globals_uploader,
+                        m,
+                        bytes,
+                    )
+                }
+            },
+        )?;
+        if pre_analyze {
+            applied_stack =
+                stack_plan.resolve_and_apply(deterministic_full, |b| cuda.set_stack_limit(b))?;
+            for (mod_idx, buf) in buffered {
+                load_decoded_module(
+                    &mut pkg,
+                    &mut boot_reader,
+                    &mut modules,
+                    &mut globals_uploader,
+                    &dir.modules[mod_idx],
+                    buf.as_slice(),
+                )?;
+            }
+        }
+        Ok(())
+    } else {
+        (|| -> Result<()> {
+            let pre_analyze = stack_plan.needs_pre_load_analysis(deterministic_full);
+            if !pre_analyze {
+                applied_stack = stack_plan
+                    .resolve_and_apply(deterministic_full, |b| cuda.set_stack_limit(b))?;
+            }
+            let mut buffered: Vec<(usize, Vec<u8>)> = if pre_analyze {
+                Vec::with_capacity(dir.modules.len())
+            } else {
+                Vec::new()
+            };
+            for (mod_idx, m) in dir.modules.iter().enumerate() {
+                let Some(f) = module_files.get(m.cubin.as_str()) else {
+                    continue;
+                };
+                let pt = match &meta {
+                    Metadata::V4(man) => {
+                        let Some(&idx) = row_by_offset.get(&f.offset) else {
+                            continue;
+                        };
+                        pkg.decrypt_resource(man, &pk, namespace, &dir.table3[idx])?
+                    }
+                    Metadata::V6(_) => pkg.read_resource(&meta, f.offset, f.size)?,
+                    Metadata::P2(_) => match boot_reader.as_mut() {
+                        Some(reader) => reader.read_resource(f.offset, f.size)?,
+                        None => pkg.read_payload2_resource(f.offset, f.size)?,
+                    },
+                };
+                let pt =
+                    stack_limit::read_module_override(&m.name, &module_overrides)?.unwrap_or(pt);
+                if pre_analyze {
+                    check_module_image(&m.name, &pt)?;
+                    stack_plan.observe_cubin(&m.name, &pt);
+                    buffered.push((mod_idx, pt));
+                } else {
+                    load_decoded_module(
+                        &mut pkg,
+                        &mut boot_reader,
+                        &mut modules,
+                        &mut globals_uploader,
+                        m,
+                        &pt,
+                    )?;
+                }
+            }
+            if pre_analyze {
+                applied_stack = stack_plan
+                    .resolve_and_apply(deterministic_full, |b| cuda.set_stack_limit(b))?;
+                for (mod_idx, pt) in buffered {
+                    load_decoded_module(
+                        &mut pkg,
+                        &mut boot_reader,
+                        &mut modules,
+                        &mut globals_uploader,
+                        &dir.modules[mod_idx],
+                        &pt,
+                    )?;
+                }
+            }
+            Ok(())
+        })()
+    };
+    if let Err(err) = module_load_res {
+        globals_uploader.abort(&cuda);
+        return Err(err);
     }
+    globals_uploader
+        .finish(&cuda)
+        .context("synchronizing module global uploads")?;
+    drop(module_files);
+    stack_plan.log_outcome(applied_stack.as_ref(), deterministic_full);
+    let stack_limit = stack_limit::SessionStackLimit::new(stack_plan.recorded(), applied_stack);
+    let kindle = match kindle_loaded.take() {
+        Some(loaded) => Some(module_load::install_preloaded_kindle(
+            loaded,
+            kindle_mode,
+            &cuda,
+            &mut dir,
+            &mut modules,
+        )?),
+        None => None,
+    };
+    let mut overlay_session = match overlay {
+        None => None,
+        Some(overlay) => Some(OverlaySession::install(
+            overlay,
+            selection.rank,
+            selection.degree,
+            &cuda,
+            &mut modules,
+            &mut dir.catalog,
+        )?),
+    };
     // The fast logits gather needs one peer-visible buffer per rank. Every
     // rank maps its own and publishes the VA before the commit barrier, so a
     // graph built after commit can address all four. A rank that cannot map
@@ -1186,6 +1424,11 @@ pub(crate) fn prepare_session_admitted(
             ));
         }
     }
+    // The D2 departure fence is one more peer-published buffer, and its
+    // publication is the same boot rendezvous as the gather's: every rank maps
+    // its own 64-bit counter and waits for all four. `full` refuses a world or
+    // mapping that is not the four-rank one; a silent partial fence is exactly
+    // the nondeterministic run the mode exists to rule out.
     let mut fence = None;
     if deterministic.is_some_and(crate::deterministic::Level::is_full) {
         let Some(world) = world.as_ref() else {
@@ -1225,25 +1468,28 @@ pub(crate) fn prepare_session_admitted(
     // unresolved node if a graph actually uses it.
     // One `cuModuleGetFunction` and one `cuFuncSetAttribute` walk per
     // catalog row: a package of 10,410 rows has ~4 attributes each, and
-    // re-resolving the function per pair costs 4x the driver calls.
-    let applied = apply_catalog_attributes(&dir.catalog, |row, attributes| {
-        let Some(module) = modules.get(&row.module) else {
-            return Ok(0);
-        };
-        let Ok(function) = cuda.function(module, &row.function) else {
-            return Ok(0);
-        };
-        for attribute in attributes {
-            cuda.set_function_attribute(&function, attribute.id as i32, attribute.value)
+    // re-resolving the function per pair costs 4x the driver calls. Pre-seed
+    // `kernel_meta` with every resolved handle and any applied
+    // `MAX_DYNAMIC_SHARED_SIZE_BYTES` (id 8) ceiling so later graph builds
+    // reuse both without duplicate `cuModuleGetFunction` or `cuFuncSetAttribute`
+    // driver calls.
+    let mut kernel_meta = crate::session::KernelMetaCache::new(dir.catalog.len());
+    let applied = kernel_meta.seed_from_catalog_attributes(
+        &dir.catalog,
+        |row| {
+            let module = modules.get(&row.module)?;
+            cuda.function(module, &row.function).ok()
+        },
+        |row, function, attr_id, attr_value| {
+            cuda.set_function_attribute(&function, attr_id, attr_value)
                 .with_context(|| {
                     format!(
-                        "function attribute {}={} on {}.{}",
-                        attribute.id, attribute.value, row.module, row.function
+                        "function attribute {attr_id}={attr_value} on {}.{}",
+                        row.module, row.function
                     )
-                })?;
-        }
-        Ok(attributes.len())
-    })?;
+                })
+        },
+    )?;
     if applied > 0 {
         serve_out!(
             "[    OK    ] Function attributes.  {applied} cuFuncSetAttribute call(s) on {} catalog row(s)",
@@ -1279,10 +1525,23 @@ pub(crate) fn prepare_session_admitted(
                 / (1u64 << 30) as f64,
         );
     }
+    // Prove every graph the overlay targets for this rank before the session
+    // exists. The graphs are read exactly as a launch will read them, so a
+    // missing record, a hash mismatch or an unlaunchable replacement shape is a
+    // boot failure here instead of a request-time surprise in a lazily built
+    // graph. This is CPU and package I/O only; no graph is instantiated.
+    if let Some(overlay) = overlay_session.as_mut() {
+        overlay.preflight(
+            &mut pkg,
+            &man_raw,
+            &pk,
+            namespace,
+            rank_ctx.as_ref(),
+            &dir.catalog,
+        )?;
+    }
     let staging = StagingIndex::new(&plan, &dir);
-    let catalog_len = dir.catalog.len();
     Ok(Session {
-        graph_args: Vec::new(),
         decode_heads_tried: false,
         prefill_batch_tried: false,
         decode_batch_tried: false,
@@ -1294,6 +1553,7 @@ pub(crate) fn prepare_session_admitted(
         logits_gather_boot: Default::default(),
         deterministic,
         fence,
+        shadow_probe: None,
         pkg,
         man_raw: std::sync::Arc::from(man_raw.into_boxed_slice()),
         dir,
@@ -1303,14 +1563,19 @@ pub(crate) fn prepare_session_admitted(
         staging,
         load_io,
         modules,
+        stack_limit,
         rank_ctx,
+        kindle,
+        kindle_mode,
+        overlay: overlay_session,
         capture,
         engram_ready_graphs: std::collections::HashSet::new(),
         engram_ready_events: std::collections::HashSet::new(),
         engram_ready_handles: std::collections::HashMap::new(),
-        abi_checked: std::collections::HashSet::new(),
-        kernel_meta: crate::session::KernelMetaCache::new(catalog_len),
+        kernel_meta,
         readback: Default::default(),
+        vmm_runtime: None,
+        vmm_copy_stream: None,
     })
 }
 
@@ -1687,7 +1952,30 @@ pub(crate) fn valid_confidence(value: f32) -> bool {
     value.is_finite() && (0.0..=1.0).contains(&value)
 }
 
-/// Read the marginal confidence for each draft position in one slot.
+/// Read one lane's `proposal_confidence` row from the launch's frame.
+///
+/// The ABI-6 packed program writes one FP32 marginal confidence per draft
+/// position as `[2, request_slots, draft_capacity]`; the live frame is the
+/// same `frame_index` the completion row used. The reference reads this
+/// frame after every packed round and multiplies it into a cumulative prefix
+/// forecast (`helios/src/scheduler/rounds.rs:206-224`). A package without the
+/// buffer returns an empty row, which the planner treats as "no confidence
+/// evidence" rather than as a zero. Every returned value is checked against
+/// the reference's `0..=1` finite domain (`scheduler.rs:223-227`).
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn read_proposal_confidence(
+    s: &Session,
+    frame: usize,
+    slot: i64,
+    drafts: usize,
+) -> Result<Vec<f32>> {
+    read_proposal_confidence_from(s, frame, slot, drafts, FeedbackSource::Side(None))
+}
+
+/// [`read_proposal_confidence`] from a caller-provided [`FeedbackSource`] (e.g.
+/// pre-landed [`FeedbackSource::Ahead`] copies behind the launch), preserving
+/// exact single-slot validation.
 pub(crate) fn read_proposal_confidence_from(
     s: &Session,
     frame: usize,
@@ -1752,6 +2040,27 @@ pub(crate) fn read_proposal_confidence_into(
     }
 }
 
+/// Read and validate every slot's `proposal_confidence` row for a packed wave.
+///
+/// The confidence frame is indexed by proposal row, not by physical request
+/// slot (`helios/src/scheduler/rounds.rs:208-219`); the caller selects the row
+/// that matches the step lane order. A package without the buffer returns an
+/// empty vector. `source` is [`read_feedback_frame`]'s.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn read_proposal_confidence_rows(
+    s: &Session,
+    frame: usize,
+    drafts: usize,
+    source: FeedbackSource<'_>,
+) -> Result<Vec<Vec<f32>>> {
+    let mut matrix = FeedbackMatrix::default();
+    if !read_proposal_confidence_into(s, frame, drafts, source, &mut matrix)? {
+        return Ok(Vec::new());
+    }
+    Ok(matrix.to_rows())
+}
+
 /// Read every slot's `completion_speculative_survival` row into a reusable flat
 /// [`FeedbackMatrix`] (`Ok(true)` when populated, `Ok(false)` when the package
 /// declares no survival buffer).
@@ -1783,7 +2092,40 @@ pub(crate) fn read_speculative_survival_into(
     }
 }
 
-/// Read one slot’s cumulative survival row from the selected feedback source.
+/// Read every slot's `completion_speculative_survival` row for a packed wave.
+///
+/// The survival frame is indexed by physical request slot
+/// (`helios/src/scheduler.rs:2529-2531`); each row is the full `T - 1` depth
+/// surface for the caller's observed-extent validation. A package without the
+/// buffer returns an empty vector. `source` is [`read_feedback_frame`]'s.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn read_speculative_survival_rows(
+    s: &Session,
+    frame: usize,
+    source: FeedbackSource<'_>,
+) -> Result<Vec<Vec<f32>>> {
+    let mut matrix = FeedbackMatrix::default();
+    if !read_speculative_survival_into(s, frame, source, &mut matrix)? {
+        return Ok(Vec::new());
+    }
+    Ok(matrix.to_rows())
+}
+
+/// Read one lane's `completion_speculative_survival` row from the launch's
+/// frame.
+///
+/// The row is cumulative survival through each draft depth, with `-1` after
+/// the observed extent (`helios/src/execution/transport.rs:185-210`). A
+/// package that does not declare the buffer returns an empty row. The caller
+/// validates the observed extent with [`crate::mtp_serve::validate_survival`].
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn read_speculative_survival(s: &Session, frame: usize, slot: i64) -> Result<Vec<f32>> {
+    read_speculative_survival_from(s, frame, slot, FeedbackSource::Side(None))
+}
+
+/// [`read_speculative_survival`] from a caller-provided [`FeedbackSource`].
 pub(crate) fn read_speculative_survival_from(
     s: &Session,
     frame: usize,
@@ -1916,36 +2258,35 @@ pub(crate) fn read_completion_table_into(
     Ok((layout, frame))
 }
 
-/// Read only `frame` of the completion table into its natural offset inside
-/// `raw` (sized to `layout.table_bytes()`), reusing any matching single-frame
-/// read-ahead and copying only `layout.frame_bytes()` even on synchronous
-/// recopy retries (halving recopy DMA volume and never touching the sibling
-/// frame).
+mod completion_rows;
+pub(crate) use completion_rows::CompletionRows;
+
+/// Read the requested rows of `frame` into their natural offsets in `raw`.
+/// The fallback and any recopy use exactly the same interval as read-ahead.
 pub(crate) fn read_completion_frame_into(
     s: &Session,
     frame: usize,
+    rows: CompletionRows,
     ahead: Option<(readback::Ahead, &mut Option<ember_cuda::Pinned>)>,
     raw: &mut Vec<u8>,
 ) -> Result<(RecordLayout, usize)> {
     let (layout, src) = completion_table_span(s)?;
-    if frame >= layout.frames() {
+    let Some(range) = rows.range(layout, frame) else {
         anyhow::bail!(
             "completion table has {} frame(s); launch named frame {frame}",
             layout.frames()
         );
-    }
+    };
     let table_bytes = layout.table_bytes();
     if raw.len() != table_bytes {
         raw.resize(table_bytes, 0);
     }
-    let frame_len = layout.frame_bytes();
-    let frame_off = frame * frame_len;
-    let ahead = ahead.filter(|(meta, _)| meta.len() == frame_len);
+    let row_src = src + range.start as u64;
     s.readback().read_or_ahead(
         readback::Site::CompletionTable,
         ahead,
-        &mut raw[frame_off..frame_off + frame_len],
-        src + frame_off as u64,
+        &mut raw[range],
+        row_src,
     )?;
     Ok((layout, frame))
 }
@@ -1975,6 +2316,23 @@ pub(crate) fn completion_table_span(s: &Session) -> Result<(RecordLayout, u64)> 
     Ok((layout, va))
 }
 
+/// Copy the whole completion table on `stream` after `event`, then wait for that
+/// copy only.
+///
+/// The dense lookahead reads step N's rows while step N+1 is executing. A
+/// default-stream copy would synchronize with the serving stream and therefore
+/// with N+1; ordering this stream on N's event keeps the read on N's completion
+/// and lets the host parse it during N+1's device time.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn read_completion_table_async(
+    s: &Session,
+    stream: u64,
+    event: u64,
+) -> Result<(RecordLayout, Vec<u8>)> {
+    read_completion_table_async_frame(s, stream, event, None)
+}
+
 /// Copy one staged completion `frame` (or the whole table when `frame` is
 /// `None`) on `stream` after `event`, placing the copied frame at its normal
 /// offset inside a `layout.table_bytes()` buffer so callers keep identical
@@ -1987,65 +2345,50 @@ pub(crate) fn read_completion_table_async_frame(
     frame: Option<usize>,
 ) -> Result<(RecordLayout, Vec<u8>)> {
     let mut raw = Vec::new();
-    let layout = read_completion_table_async_from_into(s, stream, event, frame, None, &mut raw)?;
+    let selection = frame.map(|f| (f, CompletionRows::All));
+    let layout =
+        read_completion_table_async_from_into(s, stream, event, selection, None, &mut raw)?;
     Ok((layout, raw))
 }
 
-/// [`read_completion_table_async_frame`] reusing both a single-frame `ahead`
-/// copy and a caller-owned `raw` buffer so pipelined C=1 rounds skip per-round
-/// heap allocation and sibling-frame zeroing.
+/// Read the selected physical rows into their original offsets, or the whole
+/// table when no frame is known. The event and read-ahead ordering are the
+/// same for a single row and a full frame.
 pub(crate) fn read_completion_table_async_from_into(
     s: &Session,
     stream: u64,
     event: u64,
-    frame: Option<usize>,
+    selection: Option<(usize, CompletionRows)>,
     ahead: Option<(readback::Ahead, &mut Option<ember_cuda::Pinned>)>,
     raw: &mut Vec<u8>,
 ) -> Result<RecordLayout> {
     let (layout, src) = completion_table_span(s)?;
-    if let Some(f) = frame {
-        if f >= layout.frames() {
-            anyhow::bail!(
-                "completion table has {} frame(s); launch named frame {f}",
+    let range = match selection {
+        Some((frame, rows)) => rows.range(layout, frame).ok_or_else(|| {
+            anyhow::anyhow!(
+                "completion table has {} frame(s); launch named frame {frame}",
                 layout.frames()
-            );
-        }
-    }
+            )
+        })?,
+        None => 0..layout.table_bytes(),
+    };
     let table_bytes = layout.table_bytes();
     if raw.len() != table_bytes {
         raw.resize(table_bytes, 0);
     }
-    if let Some(f) = frame {
-        let frame_len = layout.frame_bytes();
-        let frame_off = f * frame_len;
-        let frame_src = src + frame_off as u64;
-        if let Some((ahead_meta, arena_slot)) = ahead.filter(|(meta, arena_slot)| {
-            meta.len() == frame_len
-                && arena_slot
-                    .as_ref()
-                    .is_some_and(|arena| arena.len() >= 2 * frame_len)
-        }) {
-            s.readback().read_on_or_ahead(
-                readback::Site::CompletionTableAsync,
-                Some(stream),
-                Some((ahead_meta, arena_slot)),
-                &mut raw[frame_off..frame_off + frame_len],
-                frame_src,
-            )?;
-            return Ok(layout);
-        }
+    let row_src = src + range.start as u64;
+    // An ahead token is only handed back after its stream passed; otherwise
+    // order the synchronous side-stream read behind the producer's event.
+    if ahead.is_none() {
         s.cuda.stream_wait_event(stream, event)?;
-        s.readback().read_on(
-            readback::Site::CompletionTableAsync,
-            Some(stream),
-            &mut raw[frame_off..frame_off + frame_len],
-            frame_src,
-        )?;
-        return Ok(layout);
     }
-    s.cuda.stream_wait_event(stream, event)?;
-    s.readback()
-        .read_on(readback::Site::CompletionTableAsync, Some(stream), raw, src)?;
+    s.readback().read_on_or_ahead(
+        readback::Site::CompletionTableAsync,
+        Some(stream),
+        ahead,
+        &mut raw[range],
+        row_src,
+    )?;
     Ok(layout)
 }
 
@@ -2109,6 +2452,36 @@ pub(crate) fn read_record_header(
     read_record_header_in_frame(s, None, slot)
 }
 
+/// Device address, header byte length, and mapped-host flag for one staged
+/// completion header row (`frame`, `slot`).
+pub(crate) fn record_header_span_and_mapped(
+    s: &Session,
+    frame: usize,
+    slot: i64,
+) -> Result<(u64, usize, bool)> {
+    let (layout, base_va, mapped) = completion_table_span_and_mapped(s)?;
+    let slot = usize::try_from(slot)
+        .ok()
+        .filter(|&slot| slot < layout.lanes())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "completion record slot {slot} is outside the package's {} lanes",
+                layout.lanes()
+            )
+        })?;
+    if frame >= layout.frames() {
+        anyhow::bail!(
+            "completion table has {} frame(s); launch named frame {frame}",
+            layout.frames()
+        );
+    }
+    let row = layout.row_offset(frame, slot).ok_or_else(|| {
+        anyhow::anyhow!("completion table has no row for frame {frame} slot {slot}")
+    })?;
+    let want = record_header_bytes(layout.words(), row, layout.table_bytes());
+    Ok((base_va + row as u64, want, mapped))
+}
+
 /// The same row, from the completion frame a launch staged.
 ///
 /// The live `frame_index` word is mutable and a later launch may have advanced
@@ -2142,38 +2515,30 @@ fn read_record_header_in_frame(
     })
 }
 
-/// The planner-backed MTP restore may retry an exhausted sync copy once on
-/// its producer stream. Reuse exactly the original row address and length.
-pub(crate) fn read_mtp_restore_header_at(
+/// The planner-backed MTP restore may retry an exhausted copy once on its
+/// producer stream. Reuse exactly the original row address and length, and
+/// keep ordinary recopies stream-ordered on `stream` instead of legacy stream 0.
+pub(crate) fn read_mtp_restore_header_at_or_ahead(
     s: &Session,
     frame: usize,
     slot: i64,
     rank: usize,
-    writer: &std::cell::Cell<Option<u64>>,
+    stream: u64,
+    allow_recovery: &std::cell::Cell<bool>,
+    ahead: Option<(readback::Ahead, &mut Option<ember_cuda::Pinned>)>,
 ) -> Result<ember_core::completion::RecordHeader> {
-    read_record_header_with(s, Some(frame), slot, |va, dst| {
-        let first = s.readback().read(readback::Site::CompletionHeader, dst, va);
-        if first.is_ok() {
-            return first;
-        }
-        let Some(stream) = writer.get() else {
-            return first;
-        };
-        let Some(permit) = readback::writer_stream::RecoverySlot::claim(rank) else {
-            return first;
-        };
-        readback::read_mtp_restore_header(
-            dst,
-            |_| first,
-            |dst| {
-                writer.set(None);
-                readback::writer_stream::recover_header(s, permit, stream, va, dst)
-            },
-        )
-    })
+    readback::read_record_header_on_stream_or_ahead(
+        s,
+        frame,
+        slot,
+        rank,
+        stream,
+        allow_recovery,
+        ahead,
+    )
 }
 
-fn read_record_header_with(
+pub(super) fn read_record_header_with(
     s: &Session,
     frame: Option<usize>,
     slot: i64,
@@ -2231,55 +2596,34 @@ pub(crate) fn read_completion_record_at(
     Ok(ember_core::completion::read_record(&raw, &one_row, 0, 0)?)
 }
 
-/// [`read_completion_record_at`] reusing a pre-landed single-frame completion
-/// table copy (`ahead`) when available, decoding `slot` directly from the
-/// pinned staging slice with zero extra GPU sync or heap copy.
+/// As [`read_completion_record_at`], settling a pre-enqueued physical row
+/// directly in its pinned arena when one was available.
 pub(crate) fn read_completion_record_from(
     s: &Session,
     frame: usize,
     slot: i64,
     ahead: Option<(readback::Ahead, &mut Option<ember_cuda::Pinned>)>,
 ) -> Result<ember_core::mtp::Record> {
-    if let Some((ahead_meta, arena_slot)) = ahead {
-        if let Ok((layout, src)) = completion_table_span(s) {
-            if let Ok(slot_idx) = usize::try_from(slot) {
-                if frame < layout.frames()
-                    && slot_idx < layout.lanes()
-                    && ahead_meta.len() == layout.frame_bytes()
-                    && arena_slot
-                        .as_ref()
-                        .is_some_and(|arena| arena.len() >= 2 * layout.frame_bytes())
-                {
-                    let frame_len = layout.frame_bytes();
-                    let frame_src = src + (frame * frame_len) as u64;
-                    let row_bytes = layout.row_bytes();
-                    let row_start = slot_idx * row_bytes;
-                    let one_row =
-                        RecordLayout::from_shape(&[layout.words() as u64]).ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "completion record row shape {} is invalid",
-                                layout.words()
-                            )
-                        })?;
-                    return s.readback().read_or_ahead_with(
-                        readback::Site::CompletionTable,
-                        Some((ahead_meta, arena_slot)),
-                        frame_len,
-                        frame_src,
-                        |frame_raw| {
-                            Ok(ember_core::completion::read_record(
-                                &frame_raw[row_start..row_start + row_bytes],
-                                &one_row,
-                                0,
-                                0,
-                            )?)
-                        },
-                    );
-                }
-            }
-        }
-    }
-    read_completion_record_at(s, Some(frame), slot)
+    let Some(ahead) = ahead else {
+        return read_completion_record_at(s, Some(frame), slot);
+    };
+    let (layout, base) = completion_table_span(s)?;
+    let offset = usize::try_from(slot)
+        .ok()
+        .and_then(|slot| layout.row_offset(frame, slot))
+        .ok_or_else(|| {
+            anyhow::anyhow!("completion table has no row for frame {frame} slot {slot}")
+        })?;
+    let one_row = RecordLayout::from_shape(&[layout.words() as u64]).ok_or_else(|| {
+        anyhow::anyhow!("completion record row shape {} is invalid", layout.words())
+    })?;
+    s.readback().read_or_ahead_with(
+        readback::Site::CompletionTable,
+        Some(ahead),
+        layout.row_bytes(),
+        base + offset as u64,
+        |raw| Ok(ember_core::completion::read_record(raw, &one_row, 0, 0)?),
+    )
 }
 
 /// One sampling launch's publication: its token vector, the row's request
@@ -2449,6 +2793,32 @@ fn row_publication_tokens(
             .map(|record| record.vector().iter().map(|token| *token as u32).collect())
             .unwrap_or_default(),
     )
+}
+
+/// Read one completion row, mapping the fail-closed sampler sentinel to
+/// `Ok(None)`.
+///
+/// The runtime stages `request_pending_token` with `-1` before every sampling
+/// launch; a sampler that publishes nothing leaves it there and the completion
+/// kernel copies it into the record. `None` means this launch published no
+/// token, which is grammar completion, not token 0 and not a malformed row.
+pub(crate) fn read_completion_record_or_no_sample(
+    s: &Session,
+    slot: i64,
+) -> Result<Option<ember_core::mtp::Record>> {
+    read_completion_record_or_no_sample_at(s, None, slot)
+}
+
+/// The same no-sample mapping, from the frame a launch staged.
+pub(crate) fn read_completion_record_or_no_sample_at(
+    s: &Session,
+    frame: Option<usize>,
+    slot: i64,
+) -> Result<Option<ember_core::mtp::Record>> {
+    let (raw, one_row) = read_completion_row_at(s, frame, slot)?;
+    Ok(ember_core::completion::read_record_or_no_sample(
+        &raw, &one_row, 0, 0,
+    )?)
 }
 
 /// The bytes and one-row layout of `(frame, slot)`'s completion record. The
@@ -2698,6 +3068,7 @@ where
 /// worker pool (one private `PayloadReader` per worker) while concurrently
 /// feeding decoded modules in exact `items` order to `on_module` (e.g.
 /// `cuda.load_module` + global uploads).
+#[cfg(test)]
 pub(crate) fn decode_p2_modules_pipelined<F>(
     p2: &std::sync::Arc<ember_core::payload2::Payload2>,
     items: &[(usize, u64, u64)],
@@ -2706,33 +3077,9 @@ pub(crate) fn decode_p2_modules_pipelined<F>(
 where
     F: FnMut(usize, Vec<u8>) -> Result<()>,
 {
-    if items.is_empty() {
-        return Ok(());
-    }
-    let total_bytes: u64 = items
-        .iter()
-        .fold(0u64, |acc, &(_, _, sz)| acc.saturating_add(sz));
-    let workers = if items.len() <= 1 || total_bytes < PARALLEL_MODULE_MIN_BYTES {
-        1
-    } else {
-        let cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 16);
-        cpus.min(items.len())
-            .min(((total_bytes / (256 << 10)) as usize).max(1))
-    };
-    pipeline_in_order_with_state(
-        items,
-        workers,
-        || p2.reader().map_err(anyhow::Error::from),
-        |reader, &(_, offset, size)| {
-            reader
-                .read_resource(offset, size)
-                .map_err(anyhow::Error::from)
-        },
-        |pos, pt| on_module(items[pos].0, pt),
-    )
+    module_load::decode_p2_modules_pipelined_shared(p2, items, 1, |idx, pt| {
+        on_module(idx, pt.to_vec())
+    })
 }
 
 /// Group consecutive ascending row ids (`rows[j] == start_row + count`) into
@@ -2756,6 +3103,12 @@ pub(crate) fn for_each_contiguous_row_run(
     Ok(())
 }
 
+/// Serve the Engram rows the previous launch asked for, the way the publisher's host
+/// reader does: the graph's producer publishes row ids into `ple_hashes`, the reader
+/// fetches those rows from the package's two planes and writes each one into the row
+/// cache at its own offset (`row * 1280` weights, `row * 160` scales - the geometry
+/// docs/13 measured: 4,096 rows, 1,280 B + 160 B, and `ple_weights`/`ple_scales` are
+/// exactly those two planes' capacities).
 ///
 /// A replayed capture does not need this - the frame carries the rows the publisher's
 /// reader produced - but a staged request does: without it the row cache holds whatever
@@ -2767,7 +3120,7 @@ pub(crate) fn serve_ple_rows(
     table: &mut ember_core::PleTable,
     width: usize,
 ) -> Result<usize> {
-    let trace = std::env::var("EMBER_TRACE_PLE").is_ok();
+    let trace = crate::serve_log::trace_ple_enabled();
     let Some(hash_va) = buffer_va(s, "ple_hashes") else {
         if trace {
             serve_out!("[    OK    ] Ple.     no ple_hashes buffer in this plan");
@@ -2889,6 +3242,25 @@ impl RoundUploadArena {
         Ok(start)
     }
 
+    /// Reserve `len` bytes in the arena and populate them in place via `fill`,
+    /// avoiding an intermediate heap allocation (e.g. page-table rows).
+    pub(crate) fn put_with(&mut self, len: usize, fill: impl FnOnce(&mut [u8])) -> Result<usize> {
+        let end = self
+            .used
+            .checked_add(len)
+            .ok_or_else(|| anyhow::anyhow!("round upload arena offset overflows usize"))?;
+        if end > self.pinned.len() {
+            anyhow::bail!(
+                "round upload arena is {} B but this round was not reserved for {end} B",
+                self.pinned.len()
+            );
+        }
+        let start = self.used;
+        fill(&mut self.pinned.as_mut_slice()[start..end]);
+        self.used = end;
+        Ok(start)
+    }
+
     /// Fill `len` bytes in the arena with `value` directly (avoiding an
     /// intermediate host buffer for zero-fill or all-ones grammar rows).
     pub(crate) fn put_filled(&mut self, len: usize, value: u8) -> Result<usize> {
@@ -2932,6 +3304,11 @@ impl RoundUploadArena {
         }
         self.used = end;
         Ok(start)
+    }
+
+    /// All bytes staged for the current round, indexed by offsets from `put`.
+    pub(crate) fn staged_bytes(&self) -> &[u8] {
+        &self.pinned.as_slice()[..self.used]
     }
 
     /// The locked bytes at `offset..offset+len`.
@@ -3047,6 +3424,11 @@ pub(crate) struct StagingIndex {
     pub(crate) completion_table_mapped_host: bool,
     pub(crate) pending_page: Option<(u64, usize)>,
     pub(crate) pending_page_mapped_host: bool,
+    /// The signed draft plane, only if the whole plane is in one mapped host
+    /// allocation of this session. The split midpoint checks rows against
+    /// this interval instead of walking every allocation for every lane.
+    packed_grammar_drafts: Option<std::ops::Range<u64>>,
+    pub(crate) sa_extension: Option<sa_extension::SaExtensionBuffers>,
     proposal_confidence: Option<CachedFeedbackBuffer>,
     speculative_survival: Option<CachedFeedbackBuffer>,
     pub(crate) frame_index_va: Option<u64>,
@@ -3157,13 +3539,28 @@ impl StagingIndex {
                 if row_bytes == 0 || row_bytes_u64 > buffer.capacity {
                     return None;
                 }
-                Some((alloc_va + offset, row_bytes, plan.concurrency.min(64)))
+                Some((
+                    alloc_va + offset,
+                    row_bytes,
+                    plan.concurrency
+                        .min(ember_core::stage_contract::SlotMask::CAPACITY as u64),
+                ))
             });
 
         let completion_table_mapped_host = completion_table
             .is_some_and(|(layout, va)| plan.is_mapped_host_range(va, layout.table_bytes() as u64));
         let pending_page_mapped_host =
             pending_page.is_some_and(|(va, bytes)| plan.is_mapped_host_range(va, bytes as u64));
+        let packed_grammar_drafts = scheduler_buffers
+            .get("packed_grammar_drafts")
+            .and_then(|b| {
+                let base = *b.base_va.as_ref().ok()?;
+                // LoadPlan::build_with copies this capacity from the scheduler
+                // binding; it bounds the draft buffer, not its backing allocation.
+                let len = b.capacity?;
+                let end = base.checked_add(len)?;
+                (len != 0 && plan.is_mapped_host_range(base, len)).then_some(base..end)
+            });
         let cache_feedback = |name: &str| -> Option<CachedFeedbackBuffer> {
             let buffer = plan_buffers.get(name)?;
             if buffer.shape.len() != 3 {
@@ -3193,6 +3590,16 @@ impl StagingIndex {
         };
         let proposal_confidence = cache_feedback("proposal_confidence");
         let speculative_survival = cache_feedback("completion_speculative_survival");
+        let sa_extension = sa_extension::index_sa_extension_buffers(
+            plan,
+            dir,
+            packed_grammar_drafts.as_ref(),
+            |name| {
+                scheduler_buffers
+                    .get(name)
+                    .and_then(|entry| entry.base_va.as_ref().ok().copied())
+            },
+        );
 
         Self {
             allocs,
@@ -3203,11 +3610,20 @@ impl StagingIndex {
             completion_table_mapped_host,
             pending_page,
             pending_page_mapped_host,
+            packed_grammar_drafts,
+            sa_extension,
             proposal_confidence,
             speculative_survival,
             frame_index_va,
             grammar_mask,
         }
+    }
+
+    #[inline]
+    pub(crate) fn covers_packed_drafts(&self, va: u64, len: u64) -> bool {
+        self.packed_grammar_drafts.as_ref().is_some_and(|plane| {
+            va >= plane.start && va.checked_add(len).is_some_and(|end| end <= plane.end)
+        })
     }
 
     #[inline]
@@ -3267,48 +3683,51 @@ impl StagingIndex {
 
     #[inline]
     pub(crate) fn staging_va(&self, w: &ember_core::FrameWrite) -> Result<u64> {
-        match &w.alloc {
+        self.staging_va_parts(w.alloc.as_deref(), &w.buffer, w.offset, w.len, w.addr)
+    }
+
+    #[inline]
+    pub(crate) fn staging_va_parts(
+        &self,
+        alloc: Option<&str>,
+        buffer: &str,
+        offset: u64,
+        len: usize,
+        addr: u64,
+    ) -> Result<u64> {
+        match alloc {
             Some(name) => {
                 let &(va, size) = self
                     .allocs
-                    .get(name.as_str())
+                    .get(name)
                     .ok_or_else(|| anyhow::anyhow!("unknown allocation {name}"))?;
                 if size != 0 {
-                    let end = w
-                        .offset
-                        .checked_add(w.len as u64)
+                    let end = offset
+                        .checked_add(len as u64)
                         .ok_or_else(|| anyhow::anyhow!("{name} staging offset overflows"))?;
                     if end > size {
-                        bail!(
-                            "allocation {name} staging write [{}, {end}) exceeds its {size} B size",
-                            w.offset,
-                        );
+                        bail!("allocation {name} staging write [{offset}, {end}) exceeds its {size} B size");
                     }
                 }
-                Ok(va + w.offset)
+                Ok(va + offset)
             }
             None => {
-                let Some(entry) = self.scheduler_buffers.get(w.buffer.as_str()) else {
-                    if w.addr != 0 {
-                        return Ok(w.addr);
+                let Some(entry) = self.scheduler_buffers.get(buffer) else {
+                    if addr != 0 {
+                        return Ok(addr);
                     }
-                    bail!("{} has no device backing", w.buffer);
+                    bail!("{buffer} has no device backing");
                 };
                 if let Some(capacity) = entry.capacity {
-                    let end = w
-                        .offset
-                        .checked_add(w.len as u64)
-                        .ok_or_else(|| anyhow::anyhow!("{} staging offset overflows", w.buffer))?;
+                    let end = offset
+                        .checked_add(len as u64)
+                        .ok_or_else(|| anyhow::anyhow!("{buffer} staging offset overflows"))?;
                     if end > capacity {
-                        bail!(
-                            "{} staging write [{}, {end}) exceeds its {capacity} B capacity",
-                            w.buffer,
-                            w.offset,
-                        );
+                        bail!("{buffer} staging write [{offset}, {end}) exceeds its {capacity} B capacity");
                     }
                 }
                 match &entry.base_va {
-                    Ok(base_va) => Ok(*base_va + w.offset),
+                    Ok(base_va) => Ok(*base_va + offset),
                     Err(dev) => bail!("unknown allocation {dev}"),
                 }
             }
@@ -3394,7 +3813,6 @@ impl StagingIndex {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn staging_va(
     w: &ember_core::FrameWrite,
     plan: &ember_core::LoadPlan,
@@ -3488,13 +3906,21 @@ pub(crate) fn cached_slot(fr: &ember_core::Frame, consumed: usize) -> Option<i64
     None
 }
 
+/// Parse `0xVA:len,0xVA:len,...` into a window list.
+pub(crate) fn parse_windows(spec: &str) -> Result<Vec<(u64, usize)>> {
+    spec.split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(parse_window)
+        .collect()
+}
+
 /// The token the runtime last sampled, or -1 when the package publishes none
 /// through this row.
 ///
 /// `request_pending_token` is the reference package's row and a *legacy* one: a
 /// packager can declare it without making it a host-frame row (nothing stages it,
 /// so a replay reads whatever sits beside it), and the row is one int64 in a
-/// sixteen-slot package, so a sample into slot 1 would write past it. packaged
+/// sixteen-slot package, so a sample into slot 1 would write past it. flarepack
 /// is dropping it for exactly those reasons, which is why a missing row must not
 /// fail a run: the completion record's token vector is the runtime's real
 /// publication, and it is what a decode step should consume.
@@ -3545,10 +3971,56 @@ pub(crate) fn pending_row_offset(shape: &[u64], slot: i64) -> Option<u64> {
 /// Cached process-wide check for `EMBER_TRACE_TOKENS`, avoiding a per-step
 /// `getenv` probe and UTF-8 allocation on the decode readback hot path.
 #[inline]
-#[cfg(test)]
 pub(crate) fn trace_tokens_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("EMBER_TRACE_TOKENS").is_some())
+}
+
+/// Tokens this launch emitted, from the ABI3 record's vector: field 8 is the
+/// emitted count and fields 16.. hold the ids, unused entries being -1
+/// (`helios/manifest.md`). A speculative launch can publish several tokens; a
+/// prefill or snapshot publishes at most one, which the scalar field already
+/// carries.
+pub(crate) fn read_record_tokens(s: &Session, slot: i64) -> Result<Vec<u32>> {
+    // The record's width is the package's: a reference-packed package declares
+    // `completion_records` as `[2, lanes, 8]` - the header only - while a flarepack
+    // walk declares 24 words and an ABI-6 package declares `16 + T` for its own
+    // `completion_token_capacity`, both appending a token vector. Reading the vector
+    // fields out of a narrower record reads the next lane's header, so the answer
+    // comes back empty with no error at all.
+    let record_words = s
+        .staging
+        .record_layout
+        .map(|layout| layout.words())
+        .unwrap_or(24);
+    if record_words <= 8 {
+        // Header-only packages publish through field 4. Keep the legacy error
+        // rule, but obtain the words through the checked header reader.
+        let w = read_record_full(s, slot)?;
+        return Ok(if w.4 >= 0 && w.6 == 0 {
+            vec![w.4 as u32]
+        } else {
+            Vec::new()
+        });
+    }
+    let Some(record) = read_completion_record_or_no_sample(s, slot)? else {
+        if trace_tokens_enabled() {
+            serve_err!(
+                "[tok] slot={slot} record_words={record_words} no publication: the sampler \
+                 fail-closed sentinel is still in the pending page"
+            );
+        }
+        return Ok(Vec::new());
+    };
+    if trace_tokens_enabled() {
+        serve_err!(
+            "[tok] slot={slot} record_words={record_words} gen={} seq={} consumed={} generated={} token={} status={} err={} emitted={} offered={} accepted={} cursor={} width={} vector={:?}",
+            record.generation, record.sequence, record.consumed, record.generated,
+            record.sampled, record.status, record.error, record.emitted, record.offered,
+            record.accepted, record.draft_cursor, record.width, record.vector()
+        );
+    }
+    Ok(record.vector().iter().map(|t| *t as u32).collect())
 }
 
 /// One slot's dense decode readback: the tokens the launch published, the
@@ -3711,11 +4183,28 @@ pub(crate) fn read_pending_page(s: &Session) -> Vec<i64> {
 /// it: a token id is non-negative and the staged sentinel is -1.
 pub(crate) const PENDING_UNLANDED: i64 = i64::MIN;
 
-/// Whether a pending-word read allocates its pinned page (`cuMemHostAlloc`)
+/// Whether [`read_pending_words`] allocates its pinned page (`cuMemHostAlloc`)
 /// for a package page of `bytes`: on its first use, or when the size changed.
 /// The serving loop's first speculative round meets it; a later one does not.
 pub(crate) fn pending_page_allocates(current: Option<usize>, bytes: usize) -> bool {
     current != Some(bytes)
+}
+
+/// The words of `slots` in the `request_pending_token` page, read through
+/// [`readback`] (site `pending-words`) and kept in `page`.
+///
+/// Every word starts as [`PENDING_UNLANDED`]. A read that never settles
+/// leaves it there, the slot names a copy to take again, and the caller's
+/// [`settle_read`] predicate takes it. A package without the page reads `-1`
+/// for every slot, as [`read_pending`] does.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn read_pending_words(
+    s: &Session,
+    page: &mut Option<ember_cuda::Pinned>,
+    slots: &[i64],
+) -> Result<Vec<i64>> {
+    read_pending_words_from(s, page, slots, None)
 }
 
 /// Single-slot zero-allocation form of [`read_pending_words_from`] for C=1
@@ -3729,13 +4218,15 @@ pub(crate) fn read_pending_word_from(
     let Some((address, bytes)) = pending_page_span(s) else {
         return Ok(-1);
     };
+    let range = CompletionRows::one(slot).pending_range(bytes);
+    let src = address + range.start as u64;
     if ahead.is_some() {
         return match s.readback().read_or_ahead_with(
             readback::Site::PendingWords,
             ahead,
-            bytes,
-            address,
-            |slice| Ok(pending_slot_word(slice, slot)),
+            range.len(),
+            src,
+            |slice| Ok(pending_slot_word(slice, range.start / 8, slot)),
         ) {
             Ok(word) => Ok(word),
             Err(error) if error.is::<readback::Unsettled>() => Ok(PENDING_UNLANDED),
@@ -3748,34 +4239,35 @@ pub(crate) fn read_pending_word_from(
     let Some(page) = page.as_mut() else {
         anyhow::bail!("the pending page was not allocated");
     };
-    for word in page.as_mut_slice().chunks_exact_mut(8) {
+    let slice = &mut page.as_mut_slice()[range.clone()];
+    for word in slice.chunks_exact_mut(8) {
         word.copy_from_slice(&PENDING_UNLANDED.to_le_bytes());
     }
-    if let Err(error) = s.readback().read_or_ahead(
-        readback::Site::PendingWords,
-        None,
-        page.as_mut_slice(),
-        address,
-    ) {
+    if let Err(error) = s
+        .readback()
+        .read_or_ahead(readback::Site::PendingWords, None, slice, src)
+    {
         if !error.is::<readback::Unsettled>() {
             return Err(error);
         }
     }
-    Ok(pending_slot_word(page.as_slice(), slot))
+    Ok(pending_slot_word(slice, range.start / 8, slot))
 }
 
 #[inline]
-fn pending_slot_word(page: &[u8], slot: i64) -> i64 {
-    let at = usize::try_from(slot)
+fn pending_slot_word(page: &[u8], first_slot: usize, slot: impl TryInto<usize>) -> i64 {
+    let at = slot
+        .try_into()
         .ok()
-        .and_then(|slot| slot.checked_mul(8));
+        .and_then(|slot| slot.checked_sub(first_slot)?.checked_mul(8));
     at.and_then(|at| page.get(at..at.checked_add(8)?))
         .map_or(-1, |word| {
             i64::from_le_bytes(word.try_into().expect("eight bytes"))
         })
 }
 
-/// Read slot words using the copies queued behind the launch when available.
+/// [`read_pending_words`] from the copies [`readback::Device::enqueue_ahead`]
+/// put behind the launch, when `ahead` holds this page's.
 pub(crate) fn read_pending_words_from(
     s: &Session,
     page: &mut Option<ember_cuda::Pinned>,
@@ -3783,7 +4275,8 @@ pub(crate) fn read_pending_words_from(
     ahead: Option<(readback::Ahead, &mut Option<ember_cuda::Pinned>)>,
 ) -> Result<Vec<i64>> {
     let mut out = Vec::with_capacity(slots.len());
-    read_pending_words_into(s, page, slots, ahead, &mut out)?;
+    let rows = CompletionRows::covering(slots.iter().copied());
+    read_pending_words_into(s, page, rows, slots, ahead, &mut out)?;
     Ok(out)
 }
 
@@ -3792,7 +4285,8 @@ pub(crate) fn read_pending_words_from(
 pub(crate) fn read_pending_words_into(
     s: &Session,
     page: &mut Option<ember_cuda::Pinned>,
-    slots: &[i64],
+    rows: CompletionRows,
+    slots: &[impl Copy + TryInto<usize>],
     ahead: Option<(readback::Ahead, &mut Option<ember_cuda::Pinned>)>,
     out: &mut Vec<i64>,
 ) -> Result<()> {
@@ -3801,14 +4295,16 @@ pub(crate) fn read_pending_words_into(
         out.resize(slots.len(), -1);
         return Ok(());
     };
+    let range = rows.pending_range(bytes);
+    let src = address + range.start as u64;
     if ahead.is_some() {
         return match s.readback().read_or_ahead_with(
             readback::Site::PendingWords,
             ahead,
-            bytes,
-            address,
+            range.len(),
+            src,
             |slice| {
-                pending_slot_words_into(slice, slots, out);
+                pending_slot_words_into(slice, range.start / 8, slots, out);
                 Ok(())
             },
         ) {
@@ -3827,22 +4323,20 @@ pub(crate) fn read_pending_words_into(
     let Some(page) = page.as_mut() else {
         anyhow::bail!("the pending page was not allocated");
     };
-    for word in page.as_mut_slice().chunks_exact_mut(8) {
+    let slice = &mut page.as_mut_slice()[range.clone()];
+    for word in slice.chunks_exact_mut(8) {
         word.copy_from_slice(&PENDING_UNLANDED.to_le_bytes());
     }
-    // A read that never settles leaves the page pre-filled, so every word
-    // reads unlanded and the caller's `settle_read` decides as before.
-    if let Err(error) = s.readback().read_or_ahead(
-        readback::Site::PendingWords,
-        None,
-        page.as_mut_slice(),
-        address,
-    ) {
+    // An unsettled read leaves the selected words pre-filled for `settle_read`.
+    if let Err(error) = s
+        .readback()
+        .read_or_ahead(readback::Site::PendingWords, None, slice, src)
+    {
         if !error.is::<readback::Unsettled>() {
             return Err(error);
         }
     }
-    pending_slot_words_into(page.as_slice(), slots, out);
+    pending_slot_words_into(slice, range.start / 8, slots, out);
     Ok(())
 }
 
@@ -3851,16 +4345,21 @@ pub(crate) fn read_pending_words_into(
 #[cfg(test)]
 pub(crate) fn pending_slot_words(page: &[u8], slots: &[i64]) -> Vec<i64> {
     let mut out = Vec::with_capacity(slots.len());
-    pending_slot_words_into(page, slots, &mut out);
+    pending_slot_words_into(page, 0, slots, &mut out);
     out
 }
 
 /// In-place variant of [`pending_slot_words`] reusing `out`.
-pub(crate) fn pending_slot_words_into(page: &[u8], slots: &[i64], out: &mut Vec<i64>) {
+fn pending_slot_words_into(
+    page: &[u8],
+    first_slot: usize,
+    slots: &[impl Copy + TryInto<usize>],
+    out: &mut Vec<i64>,
+) {
     out.clear();
     out.reserve(slots.len());
     for &slot in slots {
-        out.push(pending_slot_word(page, slot));
+        out.push(pending_slot_word(page, first_slot, slot));
     }
 }
 
@@ -3950,33 +4449,31 @@ mod clear;
 mod construction;
 mod graph;
 pub(crate) mod graph_batch;
+pub(crate) mod graph_parallel;
 pub(crate) mod host_transfer;
 mod layout;
+mod module_load;
 mod mtp_admission;
+mod overlay;
 mod prefill;
 pub(crate) mod readback;
+pub(crate) mod sa_extension;
+pub(crate) mod seed_profile;
 mod settle;
+pub(crate) mod stack_limit;
+pub(crate) mod vmm_controller;
+pub(crate) mod vmm_migrate;
+pub(crate) mod vmm_tier;
+pub(crate) mod world_audit;
 pub(crate) use self::cache::*;
 pub(crate) use self::clear::*;
 pub(crate) use self::construction::*;
 pub(crate) use self::graph::*;
 pub(crate) use self::layout::*;
 pub(crate) use self::mtp_admission::*;
+pub(crate) use self::overlay::*;
 pub(crate) use self::prefill::*;
 pub(crate) use self::settle::*;
-
-#[cfg(test)]
-fn staging_test_directory() -> ember_core::Directory {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/packages/abi5-ple-spec.safetensors"
-    );
-    let package = Package::open(path).unwrap();
-    package.metadata().unwrap().directory().unwrap()
-}
-
-#[cfg(test)]
-mod load_progress_tests;
 
 #[rustfmt::skip]
 #[cfg(test)]
@@ -3989,10 +4486,19 @@ mod page_table_tests;
 #[rustfmt::skip]
 #[cfg(test)]
 mod cache_plane_tests;
+// CLI-seam tests for the multi-rank guard (docs/65 §2.3 R10): removing the
+// `refuse_multi_rank` call from `prepare_session_with` must fail these, while
+// the green suites stay silent about it.
 #[rustfmt::skip]
 #[cfg(test)]
 mod rank_guard_tests;
 
+// CLI-seam tests for serving-path verification (B0.2, docs/57 §3.7, docs/81):
+// removing the `verify_serving` call from `prepare_session_with` must fail
+// these. The fixtures are disposable **signed** format-4 packages built by
+// `crate::signed_fixture`; the format-6 half of the matrix (stored-data and
+// resource digest tampering) is tested against the same `verify_serving`
+// entry point in ember-core, where the signed format-6 fixture builder lives.
 #[rustfmt::skip]
 #[cfg(test)]
 mod verify_guard_tests;
@@ -4004,6 +4510,10 @@ mod kv_clear_tests;
 #[rustfmt::skip]
 #[cfg(test)]
 mod round_upload_arena_tests;
+
+#[rustfmt::skip]
+#[cfg(test)]
+mod staging_index_tests;
 
 #[cfg(test)]
 mod conformance_row_tests {
@@ -4110,25 +4620,14 @@ mod conformance_row_tests {
     #[test]
     fn a_cubin_catalog_abi_mismatch_is_a_typed_refusal() {
         let signed = [8u32, 8, 128];
-        let exact = |index: usize| {
-            Ok(match index {
-                0 => Some((0, 8)),
-                1 => Some((8, 8)),
-                2 => Some((16, 128)),
-                _ => None,
+        let check = |widths: &[usize], extra: bool| {
+            check_kernel_abi(&signed, widths, "module-1", "kernel_a", |index| {
+                assert_eq!(index, signed.len());
+                Ok(extra)
             })
         };
-        assert!(check_kernel_abi(&signed, "module-1", "kernel_a", exact).is_ok());
-
-        let short = |index: usize| {
-            Ok(match index {
-                0 => Some((0, 8)),
-                1 => Some((8, 8)),
-                2 => Some((16, 64)),
-                _ => None,
-            })
-        };
-        let error = check_kernel_abi(&signed, "module-1", "kernel_a", short).unwrap_err();
+        check(&[8, 8, 128], false).unwrap();
+        let error = check(&[8, 8, 64], false).unwrap_err();
         assert!(
             matches!(
                 error.downcast_ref::<ember_core::Error>(),
@@ -4141,26 +4640,15 @@ mod conformance_row_tests {
         );
         assert!(error.to_string().contains("parameter 2"), "{error}");
 
-        let absent = |index: usize| {
-            Ok(match index {
-                0 => Some((0, 8)),
-                _ => None,
-            })
-        };
-        let error = check_kernel_abi(&signed, "module-1", "kernel_a", absent).unwrap_err();
+        let error = check(&[8], false).unwrap_err();
         assert!(error.to_string().contains("no parameter 1"), "{error}");
 
-        let extra = |index: usize| {
-            Ok(match index {
-                0 => Some((0, 8)),
-                1 => Some((8, 8)),
-                2 => Some((16, 128)),
-                3 => Some((144, 8)),
-                _ => None,
-            })
-        };
-        let error = check_kernel_abi(&signed, "module-1", "kernel_a", extra).unwrap_err();
-        assert!(error.to_string().contains("more than"), "{error}");
+        for error in [
+            check(&[8, 8, 128, 8], false).unwrap_err(),
+            check(&[8, 8, 128], true).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("more than"), "{error}");
+        }
     }
 
     /// Row 43: a module image that is not an ELF cubin is a typed refusal, not
@@ -4171,152 +4659,6 @@ mod conformance_row_tests {
         let error = check_module_image("module-0", b"not a cubin").unwrap_err();
         assert!(error.to_string().contains("module-image"), "{error}");
         assert!(error.to_string().contains("module-0"), "{error}");
-    }
-
-    #[test]
-    fn staging_index_matches_linear_staging_va_and_errors() {
-        let dir = staging_test_directory();
-        let plan = ember_core::LoadPlan::build(&dir).unwrap();
-        let index = StagingIndex::new(&plan, &dir);
-
-        // Every plan buffer (valid, exact boundary, overflow).
-        for buf in &plan.buffers {
-            for &(offset, len) in &[(0u64, 0usize), (0, 8), (buf.capacity, 8)] {
-                let w = ember_core::FrameWrite {
-                    launch: 0,
-                    buffer: buf.name.clone(),
-                    alloc: None,
-                    offset,
-                    data: None,
-                    len,
-                    addr: 0x1234,
-                    synchronous: false,
-                    stream: None,
-                };
-                let got = index.staging_va(&w).map_err(|e| e.to_string());
-                let want = staging_va(&w, &plan, &dir).map_err(|e| e.to_string());
-                assert_eq!(got, want, "buffer {} offset={offset} len={len}", buf.name);
-            }
-        }
-
-        // Every direct allocation write (valid + overflow) and missing allocation.
-        for alloc in &plan.allocations {
-            for &(offset, len) in &[(0u64, 8usize), (alloc.size, 8)] {
-                let w = ember_core::FrameWrite {
-                    launch: 0,
-                    buffer: String::new(),
-                    alloc: Some(alloc.name.clone()),
-                    offset,
-                    data: None,
-                    len,
-                    addr: 0,
-                    synchronous: false,
-                    stream: None,
-                };
-                let got = index.staging_va(&w).map_err(|e| e.to_string());
-                let want = staging_va(&w, &plan, &dir).map_err(|e| e.to_string());
-                assert_eq!(got, want, "alloc {} offset={offset}", alloc.name);
-            }
-        }
-
-        // Non-scheduler fallback (`addr != 0` vs `addr == 0`) and unknown alloc.
-        for w in [
-            ember_core::FrameWrite {
-                launch: 0,
-                buffer: "nonexistent_buffer".into(),
-                alloc: None,
-                offset: 0,
-                data: None,
-                len: 8,
-                addr: 0xfeed_face,
-                synchronous: false,
-                stream: None,
-            },
-            ember_core::FrameWrite {
-                launch: 0,
-                buffer: "nonexistent_buffer".into(),
-                alloc: None,
-                offset: 0,
-                data: None,
-                len: 8,
-                addr: 0,
-                synchronous: false,
-                stream: None,
-            },
-            ember_core::FrameWrite {
-                launch: 0,
-                buffer: String::new(),
-                alloc: Some("nonexistent_alloc".into()),
-                offset: 0,
-                data: None,
-                len: 8,
-                addr: 0,
-                synchronous: false,
-                stream: None,
-            },
-        ] {
-            assert_eq!(
-                index.staging_va(&w).map_err(|e| e.to_string()),
-                staging_va(&w, &plan, &dir).map_err(|e| e.to_string()),
-            );
-        }
-
-        // Cached layout and feedback span lookup.
-        assert_eq!(index.record_layout, record_layout(&plan));
-        for name in [
-            "proposal_confidence",
-            "completion_speculative_survival",
-            "nonexistent",
-        ] {
-            let _ = index.feedback_frame_span(name, 0);
-        }
-
-        // O(1) `scheduler_va`, `allocation_va`, and `plan_buffer_capacity` must match
-        // linear `RequestFrame::address` / `plan.allocations` / `plan.buffers` lookups verbatim.
-        let linear_scheduler_va = |name: &str| -> std::result::Result<u64, String> {
-            let (dev, off) = ember_core::RequestFrame::address(&dir, name)
-                .ok_or_else(|| format!("{name} has no device backing"))?;
-            let alloc = plan
-                .allocations
-                .iter()
-                .find(|a| a.name == dev)
-                .ok_or_else(|| format!("unknown allocation {dev}"))?;
-            Ok(alloc.va + off)
-        };
-        for buf in &plan.buffers {
-            assert_eq!(
-                index.scheduler_va(&buf.name).map_err(|e| e.to_string()),
-                linear_scheduler_va(&buf.name),
-                "scheduler_va({})",
-                buf.name
-            );
-            assert_eq!(
-                index.plan_buffer_capacity(&buf.name),
-                plan.buffers
-                    .iter()
-                    .find(|b| b.name == buf.name)
-                    .map_or(0, |b| b.capacity),
-                "plan_buffer_capacity({})",
-                buf.name
-            );
-        }
-        assert_eq!(
-            index
-                .scheduler_va("nonexistent_buffer")
-                .map_err(|e| e.to_string()),
-            linear_scheduler_va("nonexistent_buffer"),
-        );
-        assert_eq!(index.plan_buffer_capacity("nonexistent_buffer"), 0);
-        for alloc in &plan.allocations {
-            assert_eq!(
-                index.allocation_va(&alloc.name),
-                plan.allocations
-                    .iter()
-                    .find(|a| a.name == alloc.name)
-                    .map(|a| a.va),
-            );
-        }
-        assert_eq!(index.allocation_va("device-nonexistent"), None);
     }
 
     #[test]
@@ -4377,7 +4719,7 @@ mod conformance_row_tests {
     }
 
     #[test]
-    fn pipeline_in_order_and_ple_runs_preserve_order_and_error_precedence() {
+    fn pipeline_in_order_ple_runs_and_region_verify_preserve_order_and_error_precedence() {
         // 1. pipeline_in_order_with_state: exact order across 1/4/8 workers.
         let items: Vec<usize> = (0..64).collect();
         for workers in [1usize, 4, 8] {
@@ -4460,7 +4802,7 @@ mod conformance_row_tests {
         assert!(ierr.to_string().contains("worker init failed"), "{ierr}");
 
         // 5. decode_p2_modules_pipelined matches sequential PayloadReader on real fixture.
-        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/packages");
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
         let pub_raw = std::fs::read(fixtures.join("publisher-abi5-fixture.json")).unwrap();
         let pub_val: serde_json::Value = serde_json::from_slice(&pub_raw).unwrap();
         let entry = pub_val.as_array().map(|a| &a[0]).unwrap_or(&pub_val);
@@ -4516,5 +4858,53 @@ mod conformance_row_tests {
                 (0, 10, 1),
             ]
         );
+
+        // 7. Parallel verify_region_rows matches sequential counts and reports lowest bad row.
+        let pk = [0x42u8; 32];
+        let hash_a = [0x99u8; 32];
+        let namespace = "test.region";
+        let base = 4096u64;
+        let mut region_bytes = Vec::new();
+        let mut rows = Vec::new();
+        for i in 0..64usize {
+            let mut pt = vec![(i as u8).wrapping_mul(7); 512];
+            if i % 4 == 0 {
+                pt[..4].copy_from_slice(b"\x7fELF");
+            }
+            let offset = base + region_bytes.len() as u64;
+            let key = ember_core::crypto::derive_resource_key(&pk, &hash_a, namespace, offset);
+            let ct = ember_core::crypto::encrypt_resource(&pt, &key, &hash_a, offset).unwrap();
+            rows.push(ember_core::manifest::Row {
+                offset,
+                size: ct.len() as u64,
+                plain: pt.len() as u64,
+                sha256: [0u8; 32],
+            });
+            region_bytes.extend_from_slice(&ct);
+        }
+        let got = crate::commands::verify_region_rows(
+            &rows,
+            &region_bytes,
+            base,
+            &pk,
+            &hash_a,
+            namespace,
+            false,
+        )
+        .unwrap();
+        assert_eq!(got, (64, 16, 48));
+
+        // Corrupt both row 3 and row 55: lowest-index row 3 error must win.
+        let mut bad_bytes = region_bytes;
+        let r3_off = (rows[3].offset - base) as usize;
+        let r55_off = (rows[55].offset - base) as usize;
+        bad_bytes[r3_off] ^= 0xff;
+        bad_bytes[r55_off] ^= 0xff;
+        let rerr = crate::commands::verify_region_rows(
+            &rows, &bad_bytes, base, &pk, &hash_a, namespace, false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(rerr.contains("row 3 decrypt"), "{rerr}");
     }
 }

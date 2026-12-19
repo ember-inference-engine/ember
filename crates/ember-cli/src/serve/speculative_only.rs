@@ -1,4 +1,11 @@
 //! Serving a package that declares no dense decode graphs.
+//!
+//! `ignition export --mtp-only` writes the speculative catalog
+//! (`speculative{B}x{W}`) and no `decode`/`decodeN` graph. The boot decides
+//! this from the package's graph contracts, never from its name; such a boot
+//! routes every step that would have been dense to width one on the catalog
+//! (`mtp/width_one_cover.rs`) and refuses, typed, what only a dense graph could
+//! serve (`docs/design/mtp-only-packages.md`).
 use super::*;
 
 /// What the boot and the package leave to decode with.

@@ -15,6 +15,11 @@ pub struct ServingLane {
     /// cohort policy's decode-age term (`mtp_cohort`), reset by a committed
     /// round; it keeps a low-forecast lane from being pinned out forever.
     pub skipped: u32,
+    /// A suppressed round set this lane to width one for its next round. The
+    /// device declined a wide round without advancing the lane; the width-one
+    /// graph carries the guaranteed target token and needs no verification
+    /// state, so it is the documented recovery (`docs/440`, `mtp.rs`'s
+    /// `device_error_suppresses_the_round` recovery).
     pub force_width_one: bool,
     /// At least one committed speculative round has advanced this sidecar, so
     /// a profile `ledger_end` may key to `(lane.generation, lane.last_sequence)`
@@ -140,6 +145,10 @@ impl ServingLane {
         self.force_width_one || self.lane.grammar
     }
 
+    /// The lane's one-input round must launch on a width-one graph. A grammar
+    /// has no draft-row mask (`ember_core::mtp::lane_ceiling`) and a
+    /// suppressed retry needs the graph that carries no verification state
+    /// (`docs/440`).
     pub fn width_one_graph(&self) -> bool {
         self.force_width_one || self.lane.grammar
     }
@@ -630,6 +639,55 @@ pub(crate) struct LimitsSnapshot {
 }
 
 impl ServingLaneSnapshot {
+    /// Stream the exact [`ServingLaneSnapshot`] JSON directly from `lane` into
+    /// `out` with zero intermediate `Vec<PrefixEstimateSnapshot>` allocations.
+    pub(crate) fn write_json<W: std::io::Write + ?Sized>(
+        lane: &ServingLane,
+        out: &mut W,
+    ) -> std::io::Result<()> {
+        use crate::planner_ledger::json_wire::{write_bool, write_i64, write_u32, write_usize};
+        out.write_all(b"{\"lane\":{\"generation\":")?;
+        write_i64(out, lane.lane.generation)?;
+        out.write_all(b",\"consumed\":")?;
+        write_usize(out, lane.lane.consumed)?;
+        out.write_all(b",\"generated\":")?;
+        write_usize(out, lane.lane.generated)?;
+        out.write_all(b",\"pending\":")?;
+        write_bool(out, lane.lane.pending.is_some())?;
+        out.write_all(b",\"finished\":")?;
+        write_bool(out, lane.lane.is_finished())?;
+        out.write_all(b",\"grammar\":")?;
+        write_bool(out, lane.lane.grammar)?;
+        out.write_all(b",\"stop_strings\":")?;
+        write_bool(
+            out,
+            lane.lane.stop_strings.iter().any(|stop| !stop.is_empty()),
+        )?;
+        out.write_all(b"},\"limits\":{\"max_new_tokens\":")?;
+        write_usize(out, lane.limits.max_new_tokens)?;
+        out.write_all(b",\"context_tokens\":")?;
+        write_usize(out, lane.limits.context_tokens)?;
+        out.write_all(b"},\"host_stop\":")?;
+        write_bool(out, lane.host_stop)?;
+        out.write_all(b",\"host_stopped\":")?;
+        write_bool(out, lane.host_stopped)?;
+        out.write_all(b",\"skipped\":")?;
+        write_u32(out, lane.skipped)?;
+        out.write_all(b",\"force_width_one\":")?;
+        write_bool(out, lane.force_width_one)?;
+        out.write_all(b",\"acceptance\":{\"offered\":")?;
+        write_u32(out, lane.acceptance.offered)?;
+        out.write_all(b",\"accepted\":")?;
+        write_u32(out, lane.acceptance.accepted)?;
+        out.write_all(b",\"prior\":")?;
+        write_bool(out, lane.acceptance.prior)?;
+        out.write_all(b"},\"forecast\":")?;
+        lane.forecast.write_snapshot_json(out)?;
+        out.write_all(b",\"survival\":")?;
+        lane.survival.write_snapshot_json(out)?;
+        out.write_all(b"}")
+    }
+
     pub(crate) fn of(lane: &ServingLane) -> Self {
         Self {
             lane: LaneSnapshot {
@@ -655,7 +713,6 @@ impl ServingLaneSnapshot {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn to_lane(&self) -> ServingLane {
         ServingLane {
             // Placeholders for fields no selector reads. `lane_ceiling`

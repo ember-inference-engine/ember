@@ -1,3 +1,4 @@
+//! The `live` tests, moved out of `live.rs` unchanged.
     use super::*;
     use std::collections::BTreeMap;
 

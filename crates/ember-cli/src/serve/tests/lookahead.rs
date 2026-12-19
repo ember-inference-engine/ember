@@ -1,3 +1,4 @@
+//! The `lookahead` serve tests; moved out of `serve.rs` unchanged (wave 3).
 use super::protocol::status_line;
 use super::*;
 
@@ -14,7 +15,7 @@ pub(crate) use dense::pooled_session_lane;
 pub(crate) use dense::prefetch_facts;
 pub(crate) use dense::FakeDenseBackend;
 
-/// Blocker 2: `/v1/completions` and every other deferred
+/// Blocker 2 of review 400: `/v1/completions` (and every other deferred
 /// row) takes the single path on every rank, and the world front forwards
 /// it to all of them. That path has no step plan, so a world forces one
 /// deterministic ladder: no prefix hit, no session checkpoint and no
@@ -158,6 +159,7 @@ fn a_four_rank_world_forces_the_completions_single_path_onto_one_ladder() {
                     16,
                     false,
                     false,
+                    false,
                     true,
                 )
                 .expect("world ladder")
@@ -181,6 +183,7 @@ fn a_four_rank_world_forces_the_completions_single_path_onto_one_ladder() {
             false,
             true,
             16,
+            false,
             false,
             false,
             true,
@@ -235,8 +238,8 @@ fn a_four_rank_world_batches_messages_rows_and_restores_the_shared_prefix() {
     // The prompt ids the seam derives for the hit row: the same canonical
     // body and template render the lane runs.
     let probe = session_store_serving(PAGE);
-    let hit_plan = messages_plan_stamped(&hit, &RequestStamp::now(), false).expect("hit plan");
-    let hit_canonical = protocols::messages_chat_body(&hit_plan.request);
+    let (hit_canonical, _) =
+        messages_plan_stamped(&hit, &RequestStamp::now(), false).expect("hit plan");
     let hit_ids = chat_input(
         &probe,
         probe.tokenizer.as_ref(),
@@ -458,6 +461,7 @@ fn a_batched_protocol_stream_renders_the_single_paths_bytes() {
             reply,
             stamp,
             session: _,
+            ..
         } = lane;
         let mut live = test_live(conn);
         live.reply = reply;
@@ -489,6 +493,13 @@ fn a_batched_protocol_stream_renders_the_single_paths_bytes() {
     }
 }
 
+/// The batch seam resolves a Files API `document` block before the Messages
+/// parser, exactly as `handle` does.
+///
+/// Only the single path called `resolve_message_blocks`, so a wave row
+/// carrying the `document`/`file_id` block chat-demo sends for an upload
+/// answered `unsupported content block type document` while the same row on
+/// the single path rendered the file's text.
 #[test]
 fn a_batch_lane_resolves_a_document_block_from_the_files_store() {
     let (tokenizer, _ids) = replay_tokenizer();
@@ -600,6 +611,7 @@ fn a_messages_lane_failure_before_its_first_delta_opens_the_lifecycle() {
         reply,
         stamp,
         session: _,
+        ..
     } = lane;
     let mut live = test_live(conn);
     live.reply = reply;
@@ -659,6 +671,7 @@ fn a_responses_lane_failure_closes_its_own_stream() {
         reply,
         stamp,
         session: _,
+        ..
     } = lane;
     let mut live = test_live(conn);
     live.reply = reply;
@@ -739,6 +752,7 @@ fn a_responses_lane_failure_before_its_first_delta_opens_the_lifecycle() {
         reply,
         stamp,
         session: _,
+        ..
     } = lane;
     let mut live = test_live(conn);
     live.reply = reply;

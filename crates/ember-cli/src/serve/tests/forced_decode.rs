@@ -12,7 +12,7 @@ fn forced_decode_plan_requires_the_gate_and_a_matching_budget_and_geometry() {
         selection_ids: true,
     };
     // An ordinary completions request must not evaluate the package
-    // vocabulary at all: the earlier check note measured a 500 there for a
+    // vocabulary at all: the review note measured a 500 there for a
     // declaration above u32::MAX.
     let plain = completion_plan(
         &tokenizer,

@@ -30,7 +30,9 @@
 //! A priced role records the crowded calibration once at the top level, not
 //! once per lane, and the round-cost rings once per decision.
 
-use crate::mtp_cohort::round::{self, Group, GroupKind, WaveInput, WavePlan};
+#[cfg(test)]
+use crate::mtp_cohort::round::Group;
+use crate::mtp_cohort::round::{self, GroupKind, WaveInput, WavePlan};
 use crate::mtp_serve::crowded::PricingSnapshot;
 use ember_core::mtp::SpecGraph;
 use serde::{Deserialize, Serialize};
@@ -102,6 +104,15 @@ pub(crate) enum WaveRole {
     Shadow,
 }
 
+impl WaveRole {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Shadow => "shadow",
+        }
+    }
+}
+
 /// Where a decision was priced. A projection may be installed later; it is
 /// not the round the executor is running when it is produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +120,15 @@ pub(crate) enum WaveRole {
 pub(crate) enum DecisionSite {
     Plan,
     Projection,
+}
+
+impl DecisionSite {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Projection => "projection",
+        }
+    }
 }
 
 /// The selector family a boundary runs.
@@ -122,6 +142,16 @@ pub(crate) enum WaveRoute {
     Wide,
     /// The historical complete-partition search.
     Round,
+}
+
+impl WaveRoute {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::C4ThenRound => "c4_then_round",
+            Self::Wide => "wide",
+            Self::Round => "round",
+        }
+    }
 }
 
 /// The three routing facts. This is a pure function of the boundary facts; a
@@ -190,6 +220,7 @@ pub(crate) struct DecisionContext {
 /// not a plan, however it scores. The two profile snapshots are the raw
 /// per-sidecar state an independent curve derivation must reproduce; they never
 /// contain request or token text.
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) struct LaneObservation {
     pub(crate) position: usize,
@@ -347,6 +378,16 @@ pub(crate) enum DenseSource {
     None,
 }
 
+impl DenseSource {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Measured => "measured",
+            Self::Fallback => "fallback",
+            Self::None => "none",
+        }
+    }
+}
+
 /// One dense-cover price in the table the selector reads.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub(crate) struct DenseRecord {
@@ -364,6 +405,15 @@ pub(crate) enum PriorSource {
     MultiLaneAgentText,
     /// The boot's learned one-lane population prior.
     Population,
+}
+
+impl PriorSource {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::MultiLaneAgentText => "multi_lane_agent_text",
+            Self::Population => "population",
+        }
+    }
 }
 
 /// Calibration common to every lane at this boundary.
@@ -415,7 +465,7 @@ pub(crate) struct WaveGroupRecord {
     /// `"dense"`, `"width_one"` or `"packed"`.
     pub(crate) kind: String,
     pub(crate) shape: Option<usize>,
-    pub(crate) mask: u64,
+    pub(crate) mask: crate::mtp_cohort::LaneMask,
     pub(crate) lengths: Vec<usize>,
     pub(crate) surplus_bits: u64,
     /// A speculative group has a carried round; the true dense path does not.
@@ -444,10 +494,12 @@ pub(crate) struct WaveChoiceRecord {
     pub(crate) reason: Option<String>,
 }
 
+#[cfg(test)]
 fn bits(values: impl IntoIterator<Item = f64>) -> Vec<u64> {
     values.into_iter().map(f64::to_bits).collect()
 }
 
+#[cfg(test)]
 fn f32_bits(values: impl IntoIterator<Item = f32>) -> Vec<u64> {
     values
         .into_iter()
@@ -456,6 +508,7 @@ fn f32_bits(values: impl IntoIterator<Item = f32>) -> Vec<u64> {
 }
 
 /// The lane records of a built `wave_input`.
+#[cfg(test)]
 pub(crate) fn lane_records(
     input: &WaveInput<'_, '_>,
     observations: impl IntoIterator<Item = LaneObservation>,
@@ -496,6 +549,7 @@ pub(crate) fn lane_records(
 }
 
 /// Calibration common to one boundary.
+#[cfg(test)]
 pub(crate) fn calibration(
     prior_source: PriorSource,
     population_observed: bool,
@@ -510,6 +564,7 @@ pub(crate) fn calibration(
 
 /// The choice record for one role. `identities` is `(slot, generation)` in
 /// input lane order.
+#[cfg(test)]
 pub(crate) fn choice_record(
     context: &DecisionContext,
     plan: Option<&WavePlan>,
@@ -535,6 +590,7 @@ pub(crate) fn choice_record(
     }
 }
 
+#[cfg(test)]
 fn group_record(ordinal: usize, group: &Group, identities: &[(i64, i64)]) -> WaveGroupRecord {
     let kind = match group.kind {
         GroupKind::Dense => "dense",
@@ -544,10 +600,7 @@ fn group_record(ordinal: usize, group: &Group, identities: &[(i64, i64)]) -> Wav
     .to_string();
     let mut slots = Vec::new();
     let mut generations = Vec::new();
-    for position in 0..64 {
-        if group.mask & (1u64 << position) == 0 {
-            continue;
-        }
+    for position in group.mask.iter_ones() {
         if let Some(&(slot, generation)) = identities.get(position) {
             slots.push(slot);
             generations.push(generation);
@@ -566,15 +619,124 @@ fn group_record(ordinal: usize, group: &Group, identities: &[(i64, i64)]) -> Wav
     }
 }
 
+/// Stream the exact [`WaveChoiceRecord`] JSON directly into `out` without
+/// intermediate `Vec` or `String` allocations.
+pub(crate) fn write_choice_json<W: std::io::Write + ?Sized>(
+    out: &mut W,
+    context: &DecisionContext,
+    plan: Option<&WavePlan>,
+    identity_at: impl Fn(usize) -> Option<(i64, i64)>,
+) -> std::io::Result<()> {
+    use super::json_wire::{
+        write_bool, write_i64, write_json_str, write_opt_u64, write_opt_usize, write_u64,
+        write_usize,
+    };
+    out.write_all(b"{\"decision_id\":")?;
+    write_u64(out, context.decision_id)?;
+    out.write_all(b",\"role\":")?;
+    write_json_str(out, context.role.as_str())?;
+    out.write_all(b",\"site\":")?;
+    write_json_str(out, context.site.as_str())?;
+    out.write_all(b",\"route\":")?;
+    write_json_str(out, context.route.as_str())?;
+    out.write_all(b",\"generation\":")?;
+    write_u64(out, context.generation)?;
+    out.write_all(b",\"step\":")?;
+    write_opt_u64(out, context.step)?;
+    out.write_all(b",\"groups\":")?;
+    if let Some(plan) = plan {
+        out.write_all(b"[")?;
+        for (ordinal, group) in plan.groups.iter().enumerate() {
+            if ordinal > 0 {
+                out.write_all(b",")?;
+            }
+            let kind = match group.kind {
+                GroupKind::Dense => "dense",
+                GroupKind::WidthOne => "width_one",
+                GroupKind::Packed => "packed",
+            };
+            out.write_all(b"{\"ordinal\":")?;
+            write_usize(out, ordinal)?;
+            out.write_all(b",\"kind\":")?;
+            write_json_str(out, kind)?;
+            out.write_all(b",\"shape\":")?;
+            write_opt_usize(out, group.shape)?;
+            out.write_all(b",\"mask\":")?;
+            group.mask.write_json(out)?;
+            out.write_all(b",\"lengths\":[")?;
+            for (idx, &length) in group.lengths.iter().enumerate() {
+                if idx > 0 {
+                    out.write_all(b",")?;
+                }
+                write_usize(out, length)?;
+            }
+            out.write_all(b"],\"surplus_bits\":")?;
+            write_u64(out, group.surplus.to_bits())?;
+            out.write_all(b",\"submitted\":")?;
+            write_bool(out, group.kind != GroupKind::Dense)?;
+            out.write_all(b",\"slots\":[")?;
+            let mut first = true;
+            for position in group.mask.iter_ones() {
+                if let Some((slot, _)) = identity_at(position) {
+                    if !first {
+                        out.write_all(b",")?;
+                    }
+                    first = false;
+                    write_i64(out, slot)?;
+                }
+            }
+            out.write_all(b"],\"generations\":[")?;
+            let mut first = true;
+            for position in group.mask.iter_ones() {
+                if let Some((_, generation)) = identity_at(position) {
+                    if !first {
+                        out.write_all(b",")?;
+                    }
+                    first = false;
+                    write_i64(out, generation)?;
+                }
+            }
+            out.write_all(b"]}")?;
+        }
+        out.write_all(b"],\"submitted\":true,\"reason\":null}")
+    } else {
+        out.write_all(b"null,\"submitted\":false,\"reason\":\"no_legal_plan\"}")
+    }
+}
+
+/// Emit one role's outcome-free input directly into the ledger's bounded buffer.
+pub(crate) fn emit_input_raw(
+    write: impl FnOnce(&mut super::json_wire::BudgetVecWriter<'_>) -> std::io::Result<()>,
+) {
+    crate::planner_ledger::event_raw(WAVE_INPUT_KIND, write);
+}
+
+/// Emit one role's selected partition directly into the ledger's bounded buffer
+/// and update the executor linkage.
+pub(crate) fn emit_choice_raw(
+    role: WaveRole,
+    site: DecisionSite,
+    decision_id: u64,
+    submitted: bool,
+    write: impl FnOnce(&mut super::json_wire::BudgetVecWriter<'_>) -> std::io::Result<()>,
+) {
+    crate::planner_ledger::event_raw(WAVE_CHOICE_KIND, write);
+    if role == WaveRole::Primary && site == DecisionSite::Plan {
+        set_current_primary(submitted.then_some(decision_id));
+    }
+}
+
 /// Emit one role's outcome-free input. `build` runs inside the ledger's timed
 /// event closure, so the trace reports what recording actually costs; the
 /// record is serialized directly, not through an intermediate JSON tree.
+#[allow(dead_code)]
 pub(crate) fn emit_input(build: impl FnOnce() -> WaveInputRecord) {
     crate::planner_ledger::event(WAVE_INPUT_KIND, build);
 }
 
 /// Emit one role's selected partition and update the executor linkage.
 /// `build` runs inside the timed event closure.
+#[allow(dead_code)]
 pub(crate) fn emit_choice(
     role: WaveRole,
     site: DecisionSite,

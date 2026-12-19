@@ -35,22 +35,32 @@ fn check_cuts(before: &str, marker: &str, after: &str, release: Option<usize>) {
 #[test]
 fn first_unquoted_close_wins_at_every_publication_cut() {
     for (first, other) in [(UNICODE, ASCII), (ASCII, UNICODE)] {
-        let before = format!("cite `{other}`; example:\n``````\nα");
-        let inside = format!("\nβ{other}γ\n");
-        for tool in ["<tool_call>", "<｜DSML｜"] {
-            // The tool arrives first: the first fenced close is real, even though a
-            // second candidate and the opening bytes of the tool arrived before release.
-            let after = format!("{inside}{tool} call\n````\n{other}");
-            let release = before.len() + first.len() + inside.len() + tool.len();
-            check_cuts(&before, first, &after, Some(release));
+        // An exact single-backtick citation before the real close is skipped,
+        // while an open or inline triple-backtick fence in thinking does not
+        // hold or suppress the real close even when the answer contains code
+        // fences (#2008).
+        let before = format!("cite `{other}`; example:\n```rust\nα");
+        let after = format!("\n```rust\nβ{other}γ\n```\n");
+        let release = before.len() + first.len();
+        check_cuts(&before, first, &after, Some(release));
 
-            // The fence closes first: both fenced markers are citations, and a tool
-            // opener later in the same publication must not retroactively accept them.
-            let quoted = format!("{before}{first}{inside}````\n{tool} example\n");
-            let release = quoted.len() + other.len();
-            check_cuts(&quoted, other, first, Some(release));
-        }
-        check_cuts(&before, first, &inside, None);
+        // Inline code ending in a single backtick directly before the real
+        // close, followed immediately by a fenced code block, settles as soon
+        // as the second trailing backtick arrives.
+        let before_bt = format!("cite `{other}`; edit `file.rs`");
+        let after_bt = format!("```rust\n{other}\n```");
+        let release_bt = before_bt.len() + first.len() + 2;
+        check_cuts(&before_bt, first, &after_bt, Some(release_bt));
+
+        // A stray single backtick before a real close settles on the first
+        // non-backtick byte after the marker.
+        let before_stray = "stray `";
+        let after_stray = format!("α{other}");
+        let release_stray = before_stray.len() + first.len() + 'α'.len_utf8();
+        check_cuts(before_stray, first, &after_stray, Some(release_stray));
+
+        // A stray single backtick at EOF settles at finalisation.
+        check_cuts(before_stray, first, "", None);
     }
 }
 

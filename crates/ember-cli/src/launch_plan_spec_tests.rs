@@ -1,4 +1,9 @@
 //! Speculative boundary plan tests, tested beside `launch_plan`.
+//!
+//! These cases used to sit in `launch_plan.rs`'s inline `mod tests`. They live
+//! in their own file so the planner's module file stays under the 5,000-line
+//! guard (`tools/check-file-size.sh`). `launch_plan.rs` declares the module
+//! with `#[path]`; the fixtures it uses come from `launch_plan::tests`.
 
 use super::tests::DEGREE;
 use super::{plan_step, StepReport};

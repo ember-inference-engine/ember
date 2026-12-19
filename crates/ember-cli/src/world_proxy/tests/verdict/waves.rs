@@ -287,6 +287,10 @@ pub(super) fn a_continuous_front_returns_the_world_abort_instead_of_exiting_zero
     );
 }
 
+/// W43 on the continuous front: a lane the front accepted while its join
+/// collector was parked never reaches a cohort, and the abort used to drop the
+/// bounded channel with a bare FIN. It must instead read the retryable `503
+/// Retry-After: 1 rank_world_aborted` with the reason.
 ///
 /// The lane is parked deterministically: every rank reports the media drain
 /// (`set_deferred`), so `drain_waiting` holds the collector. A `429` on a
@@ -347,6 +351,11 @@ pub(super) fn an_aborted_continuous_front_answers_its_queued_lane_typed() {
     assert!(result.is_err(), "the front still returns the abort");
 }
 
+/// A wave-mode front that stops because a rank failed must return the
+/// abort, not `Ok(())`. `main` maps `Ok` to exit status 0; the #360 §4
+/// replay showed exactly that silent death (`exit code 0`, then 4,105
+/// connection failures). On the base this test fails because `run_wave`
+/// returns `Ok(())` after the accept loop sees the abort.
 #[test]
 pub(super) fn a_wave_front_returns_the_world_abort_instead_of_exiting_zero() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -382,6 +391,7 @@ pub(super) fn a_wave_front_returns_the_world_abort_instead_of_exiting_zero() {
     );
 }
 
+/// The failed-health window after a world abort (david/ember#998, step 3).
 ///
 /// Before this change the accept loop broke at the abort flag and dropped the
 /// listener: a probe that raced the exit got ECONNREFUSED, and an
@@ -512,6 +522,8 @@ pub(super) fn a_continuous_one_lane_wave_is_tagged_for_the_rank() {
         headers: Vec::new(),
         body: b"{}".to_vec(),
         stream: false,
+        body_affinity_hash: None,
+        body_content_prefixes: None,
     };
     let responses = send_wave_continuous(port, std::slice::from_ref(&request), 77, &admission)
         .expect("one tagged lane");

@@ -5,7 +5,7 @@
 //! hostile rows are validly re-signed body mutations or unsigned stored-byte
 //! flips. Every single-rank refusal must happen in authentication, before a
 //! PLE row can be fetched from the device row cache. Multi-rank packages are
-//! refused by before authentication, so their rank-local shard geometry
+//! refused by #205 before authentication, so their rank-local shard geometry
 //! is evidenced through the non-authenticating `validate_engram_geometry()`
 //! plan path instead.
 
@@ -14,52 +14,8 @@ use ember_core::rank::schedule::RankSchedule;
 use ember_core::{LoadPlan, Package, PleTable};
 use std::path::{Path, PathBuf};
 
-/// Serializes the Engram switches this test pins, so another test in this
-/// binary cannot see a half-set environment.
-static ENGRAM_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Restores the Engram switches when the test leaves, including on an
-/// assertion panic.
-struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
-
-impl Drop for EnvRestore {
-    fn drop(&mut self) {
-        for (name, value) in &self.0 {
-            match value {
-                Some(value) => std::env::set_var(name, value),
-                None => std::env::remove_var(name),
-            }
-        }
-    }
-}
-
-/// Pin the switches this test depends on: mapped (no `DIRECT`/`RESIDENT`),
-/// warm on, and no pacing override. The host's `MemAvailable` is still the
-/// only thing that may skip the plan, and the assertion accepts that one
-/// reason.
-fn pin_engram_env() -> EnvRestore {
-    let names = [
-        "EMBER_ENGRAM_DIRECT",
-        "EMBER_ENGRAM_RESIDENT",
-        "EMBER_ENGRAM_WARM",
-        "EMBER_ENGRAM_WARM_MBPS",
-        "EMBER_ENGRAM_MLOCK",
-    ];
-    let restore = EnvRestore(
-        names
-            .iter()
-            .map(|name| (*name, std::env::var_os(name)))
-            .collect(),
-    );
-    for name in names {
-        std::env::remove_var(name);
-    }
-    std::env::set_var("EMBER_ENGRAM_WARM", "1");
-    restore
-}
-
 fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/packages")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
 }
 
 fn publisher_key(path: &Path) -> [u8; 32] {
@@ -354,10 +310,6 @@ fn the_prepared_tp2_handoff_fixture_authenticates_rank_local_weights() {
 
 #[test]
 fn engram_scales_become_resident_while_weight_planes_are_mapped() {
-    let _env_lock = ENGRAM_ENV_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _env = pin_engram_env();
     let pkg = open("abi5-ple-spec-tp2.safetensors");
     let p2 = pkg.payload2_shared().expect("payload-2 view");
     p2.authenticate(&key()).expect("fixture authenticates");
@@ -480,10 +432,6 @@ fn engram_scales_become_resident_while_weight_planes_are_mapped() {
 /// its own rank's span and shard bytes, never rank 0's.
 #[test]
 fn each_rank_stages_its_own_engram_shard() {
-    let _env_lock = ENGRAM_ENV_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _env = pin_engram_env();
     let mut pkg = open("abi5-ple-spec-tp2.safetensors");
     let p2 = pkg.payload2_shared().expect("payload-2 view");
     p2.authenticate(&key()).expect("fixture authenticates");
@@ -923,10 +871,6 @@ fn graph_loading_authenticates_before_it_reads_a_rank_directory() {
 
 #[test]
 fn shared_engram_planes_deduplicate_scale_reads_and_weight_mappings_across_ranks() {
-    let _env_lock = ENGRAM_ENV_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _env = pin_engram_env();
     let pkg = open("abi5-ple-spec-tp2.safetensors");
     let p2 = pkg.payload2_shared().expect("payload-2 view");
     p2.authenticate(&key()).expect("fixture authenticates");
@@ -985,4 +929,81 @@ fn shared_engram_planes_deduplicate_scale_reads_and_weight_mappings_across_ranks
         total_disk_bytes, table.scales.bytes,
         "four concurrent ranks must read the shared scale plane from disk exactly once"
     );
+}
+
+#[test]
+fn hybrid_engram_placement_routes_disk_tables_direct_and_warms_resident_tables() {
+    let pkg = open("abi5-ple-spec-tp2.safetensors");
+    let p2 = pkg.payload2_shared().expect("payload-2 view");
+    p2.authenticate(&key()).expect("fixture authenticates");
+    let catalog =
+        ember_core::engram::EngramCatalog::from_payload2(p2.as_ref(), 0).expect("Engram catalog");
+    assert!(!catalog.tables.is_empty());
+    let layer0 = catalog.tables[0].layer;
+    let table0 = &catalog.tables[0];
+    let sample_rows: Vec<u64> = (0..table0.selected.rows).collect();
+
+    // 1. Default (resident) reference bytes.
+    let mut all_ram =
+        ember_core::engram::EngramBootSources::open(p2.as_ref(), &catalog).expect("all-ram open");
+    let (expected_w0, expected_s0) = all_ram.sources[0]
+        .stage(&sample_rows)
+        .expect("all-ram stage");
+    assert_eq!(all_ram.mapped_weight_bytes, table0.weights.bytes);
+    assert_eq!(all_ram.disk_weight_bytes, 0);
+
+    // 2. Zero-budget policy spills table 0 to direct disk I/O (0 mapped bytes,
+    //    warm skipped as "direct") while serving bit-exact rows via RowCache/pread.
+    let zero_policy = ember_core::engram::EngramPlacementPolicy {
+        ram_budget_bytes: Some(0),
+        pinned_layers: Vec::new(),
+    };
+    let mut all_disk = ember_core::engram::EngramBootSources::open_shared_with_policy(
+        p2.as_ref(),
+        &catalog,
+        None,
+        &zero_policy,
+    )
+    .expect("zero-budget open");
+    assert_eq!(all_disk.mapped_weight_bytes, 0);
+    assert_eq!(all_disk.disk_weight_bytes, table0.weights.bytes);
+    assert!(all_disk.sources[0].mapped_weights().is_none());
+    assert_eq!(all_disk.resident.label(), "skipped (direct)");
+    let (disk_w0, disk_s0) = all_disk.sources[0].stage(&sample_rows).expect("disk stage");
+    assert_eq!(disk_w0, expected_w0);
+    assert_eq!(disk_s0, expected_s0);
+
+    // 3. Two-table hybrid catalog view (same table duplicated across a second
+    //    synthetic source slot where table 0 is Resident/mapped and table 1 is
+    //    Disk/direct): `resident::plan_with_host` MUST still plan a warm pass
+    //    covering table 0 instead of returning `Skipped("direct")`.
+    let mut hybrid_catalog = catalog.clone();
+    let mut second = hybrid_catalog.tables[0].clone();
+    second.layer = layer0;
+    hybrid_catalog.tables.push(second);
+    let hybrid_sources = vec![all_ram.sources.remove(0), all_disk.sources.remove(0)];
+    let host = ember_core::engram::resident::HostMemory {
+        available: Some(64 << 30),
+        cgroup: ember_core::engram::resident::CgroupHeadroom::Unlimited,
+        lock_limit: Some(0),
+        locked_vm: Some(0),
+    };
+    let plan = ember_core::engram::resident::plan_with_host(
+        p2.as_ref(),
+        &hybrid_catalog,
+        &hybrid_sources,
+        || host,
+    )
+    .expect("hybrid warm plan");
+    match plan {
+        ember_core::engram::WarmPlan::Planned(warm) => {
+            let report = warm.run(|_| {});
+            assert_eq!(report.snapshot.total_bytes, table0.weights.bytes);
+            assert_eq!(
+                report.snapshot.state,
+                ember_core::engram::resident::WarmState::Done
+            );
+        }
+        other => panic!("expected Planned warm for resident half of hybrid boot, got {other:?}"),
+    }
 }

@@ -80,59 +80,9 @@ fn publisher_ladder(
         ladder.push(snapshot.clone());
         windows.push(None);
     }
-    // This ladder chooses each chunk by name (`bucket`), so a 129..256-token
-    // final chunk is `prefill256`: the rung that failed under the legacy
-    // lowerer. Cut that window with the publisher's own selector into a
-    // 128-token launch and a <=128-token sampling remainder. Without this an
-    // MTP lane - the join path that owns its whole ladder instead of the
-    // chunk-stepped dense prefill - samples from `prefill256` and can reach
-    // decode with `pending -1`.
-    if crate::prefill_policy::avoid_prefill256_final() {
-        if let Some(index) = ladder.iter().rposition(|name| {
-            graphs
-                .iter()
-                .any(|graph| graph.name == *name && kind::is_prefill(graph.kind))
-        }) {
-            if let Some(Some((start, end))) = windows.get(index).copied() {
-                let len = end.saturating_sub(start);
-                let capacity = capacity_of(&ladder[index]).unwrap_or(0);
-                if end == prompt_len
-                    && len > 128
-                    && crate::prefill_policy::is_prefill256(capacity, &ladder[index])
-                {
-                    let mut guard_buckets: Vec<(usize, String)> = graphs
-                        .iter()
-                        .filter(|graph| is_ladder_prefill(graphs, graph))
-                        .filter_map(|graph| {
-                            capacity_of(&graph.name).map(|cap| (cap, graph.name.clone()))
-                        })
-                        .collect();
-                    guard_buckets.sort();
-                    let chunks = crate::prefill_policy::chunk_ladder(len, chunk, &guard_buckets);
-                    // Only take the re-cut when the trailing launch actually
-                    // moved off that rung; a package with no narrower rung
-                    // keeps the pre-change selection rather than swapping one
-                    // unwelcome sampling graph for another.
-                    let safe_tail = chunks.last().is_some_and(|chunk| {
-                        !crate::prefill_policy::is_prefill256(
-                            capacity_of(&chunk.name).unwrap_or(0),
-                            &chunk.name,
-                        )
-                    });
-                    if safe_tail && chunks.last().map(|chunk| chunk.end) == Some(len) {
-                        let names: Vec<String> =
-                            chunks.iter().map(|chunk| chunk.name.clone()).collect();
-                        let replacements: Vec<Option<(usize, usize)>> = chunks
-                            .iter()
-                            .map(|chunk| Some((start + chunk.start, start + chunk.end)))
-                            .collect();
-                        ladder.splice(index..=index, names);
-                        windows.splice(index..=index, replacements);
-                    }
-                }
-            }
-        }
-    }
+    // Only the two speculative name families this build parses are launched.
+    // A kind-8 graph outside them (recipes #49's `copy-speculative…`) is
+    // present/not used and must never become the ladder's rung.
     let spec = smallest_twin_where(graphs, kind::SPECULATIVE, |graph| {
         ember_core::mtp::is_speculative_name(&graph.name)
     })
@@ -169,6 +119,16 @@ fn publisher_ladder(
 /// launch is then subject to the rule every dense ladder already follows: a
 /// snapshot is only launched when something can restore it.
 ///
+/// A fresh lane that may store a prefix keeps the store-boundary snapshot
+/// [`publisher_resume_ladder`] left for it. A fresh lane with
+/// `store_boundary == 0` has no page-rounded endpoint the cache can advertise,
+/// so its prompt-end snapshot writes a row no later request may restore: it is
+/// the 196 ms first-use instantiation measured on the boot's first speculative
+/// request (`david/ember#603` c31660), and the dense session ladder drops the
+/// same launch at split 0. A hit has already had its prompt-end snapshot
+/// dropped by the resume builder, so this changes only the fresh non-storing
+/// shape.
+#[cfg(test)]
 pub fn mtp_prefill_ladder(
     pkg: &PackageContracts,
     prompt_len: usize,
@@ -201,6 +161,11 @@ pub fn mtp_prefill_ladder(
     Ok((names, windows))
 }
 
+/// Whether an [`mtp_prefill_ladder`] prefills again after its store snapshot:
+/// the split's closing rung, which samples the first token on its own. A
+/// ladder that checkpoints the prompt end (`--exact-continue`, docs/1032), a
+/// full hit and a ladder with no snapshot have none.
+#[cfg(test)]
 pub fn mtp_ladder_closes_after_snapshot(pkg: &PackageContracts, names: &[String]) -> bool {
     names
         .iter()
@@ -244,6 +209,7 @@ pub(super) fn default_ladder_publisher_resume(
 /// `prefix_len`) means this request may not store a new prefix: the ladder has
 /// no snapshot and the finalizer keeps the admitted boundary. A hit whose
 /// suffix is too short for another page is the common case.
+#[cfg(test)]
 fn publisher_resume_ladder(
     pkg: &PackageContracts,
     prefix_len: usize,
@@ -357,4 +323,206 @@ pub fn mtp_media_prefill_ladder(
     );
     let windows = vec![None; names.len()];
     Ok((names, windows))
+}
+
+/// [`CompiledContractCache`]-backed counterpart of [`default_ladder_publisher`].
+pub(crate) fn default_ladder_publisher_cached(
+    cache: &CompiledContractCache,
+    _pkg: &PackageContracts,
+    prompt_len: usize,
+    budget: u32,
+    split: usize,
+) -> Result<(Vec<String>, Vec<Option<(usize, usize)>>)> {
+    publisher_ladder_cached(cache, prompt_len, split, Some(budget))
+}
+
+fn publisher_ladder_cached(
+    cache: &CompiledContractCache,
+    prompt_len: usize,
+    split: usize,
+    tail_budget: Option<u32>,
+) -> Result<(Vec<String>, Vec<Option<(usize, usize)>>)> {
+    let init = cache
+        .init_graph()
+        .ok_or_else(|| anyhow::anyhow!("the package declares no init graph"))?;
+    let snapshot = cache
+        .snapshot_graph()
+        .ok_or_else(|| anyhow::anyhow!("the package declares no snapshot graph"))?;
+    let buckets = cache.named_prefill_buckets();
+    let chunk = prefill_chunk();
+    let bucket = |remaining: usize| -> Result<(usize, &str)> {
+        let found = crate::prefill_policy::bucket_for(remaining, chunk, buckets);
+        found
+            .filter(|(capacity, _)| *capacity > 0)
+            .map(|(capacity, name)| (*capacity, name.as_str()))
+            .ok_or_else(|| anyhow::anyhow!("no prefill bucket for {remaining}"))
+    };
+    let chunks = |ladder: &mut Vec<String>,
+                  windows: &mut Vec<Option<(usize, usize)>>,
+                  from: usize,
+                  to: usize|
+     -> Result<()> {
+        let mut at = from;
+        while at < to {
+            let (capacity, name) = bucket(to - at)?;
+            let take = capacity.max(1).min(to - at);
+            ladder.push(name.to_owned());
+            windows.push(Some((at, at + take)));
+            at += take;
+        }
+        Ok(())
+    };
+    let est_chunks = if chunk > 0 {
+        prompt_len.div_ceil(chunk)
+    } else {
+        1
+    };
+    let tail_extra = tail_budget.map_or(0, |b| b.max(1) as usize + 1);
+    let cap_hint = est_chunks.saturating_add(4).saturating_add(tail_extra);
+    let mut ladder = Vec::with_capacity(cap_hint);
+    let mut windows: Vec<Option<(usize, usize)>> = Vec::with_capacity(cap_hint);
+    ladder.push(init.to_owned());
+    windows.push(None);
+    let split = split.min(prompt_len.saturating_sub(1));
+    if split > 0 {
+        chunks(&mut ladder, &mut windows, 0, split)?;
+        ladder.push(snapshot.to_owned());
+        windows.push(None);
+        chunks(&mut ladder, &mut windows, split, prompt_len)?;
+        ladder.push(snapshot.to_owned());
+        windows.push(None);
+    } else {
+        chunks(&mut ladder, &mut windows, 0, prompt_len)?;
+        ladder.push(snapshot.to_owned());
+        windows.push(None);
+    }
+    let spec = cache.speculative_graph().ok_or_else(|| {
+        anyhow::anyhow!("the package declares no speculative graph, so it has no MTP ladder")
+    })?;
+    let Some(tail_budget) = tail_budget else {
+        anyhow::ensure!(
+            spec.starts_with("speculative"),
+            "the publisher ladder has no speculative launch"
+        );
+        return Ok((ladder, windows));
+    };
+    for _ in 0..tail_budget.max(1) {
+        ladder.push(spec.to_owned());
+        windows.push(None);
+    }
+    ladder.push(snapshot.to_owned());
+    windows.push(None);
+    Ok((ladder, windows))
+}
+
+fn publisher_resume_ladder_cached(
+    cache: &CompiledContractCache,
+    pkg: &PackageContracts,
+    prefix_len: usize,
+    prompt_len: usize,
+    store_boundary: usize,
+    tail_budget: Option<u32>,
+) -> Result<(Vec<String>, Vec<Option<(usize, usize)>>)> {
+    anyhow::ensure!(
+        prefix_len < prompt_len,
+        "a publisher resume ladder needs a suffix ({prefix_len} >= {prompt_len})"
+    );
+    let local_len = prompt_len - prefix_len;
+    let exact_end = store_boundary == prompt_len && store_boundary > prefix_len;
+    let local_store = if exact_end {
+        0
+    } else {
+        store_boundary
+            .min(prompt_len.saturating_sub(1))
+            .saturating_sub(prefix_len)
+    };
+    let (mut ladder, mut windows) =
+        publisher_ladder_cached(cache, local_len, local_store, tail_budget)?;
+    let spec_at = match tail_budget {
+        Some(_) => ladder
+            .iter()
+            .position(|name| name.starts_with("speculative"))
+            .ok_or_else(|| anyhow::anyhow!("the publisher ladder has no speculative launch"))?,
+        None => ladder.len(),
+    };
+    if !exact_end {
+        if let Some(at) = ladder[..spec_at]
+            .iter()
+            .rposition(|name| cache.is_graph_kind(pkg, name, kind::SNAPSHOT))
+        {
+            ladder.remove(at);
+            windows.remove(at);
+        }
+    }
+    if prefix_len > 0 {
+        for window in windows.iter_mut().flatten() {
+            window.0 += prefix_len;
+            window.1 += prefix_len;
+        }
+        let restore = cache
+            .restore_graph()
+            .ok_or_else(|| anyhow::anyhow!("the package declares no restore graph"))?
+            .to_owned();
+        let init = ladder
+            .iter()
+            .position(|name| cache.is_graph_kind(pkg, name, kind::INIT));
+        match init {
+            Some(at) => ladder[at] = restore,
+            None => {
+                ladder.insert(0, restore);
+                windows.insert(0, None);
+            }
+        }
+    }
+    Ok((ladder, windows))
+}
+
+/// [`CompiledContractCache`]-backed counterpart of [`mtp_prefill_ladder`],
+/// eliminating per-request 171-graph scans, `TerminalIndex` `HashSet` builds,
+/// and `prefill_buckets` allocations/sorts on every incoming MTP request.
+pub(crate) fn mtp_prefill_ladder_cached(
+    cache: &mut CompiledContractCache,
+    pkg: &PackageContracts,
+    plan: &LoadPlan,
+    prompt_len: usize,
+    prefix_len: usize,
+    store_boundary: usize,
+    split: usize,
+) -> Result<(Vec<String>, Vec<Option<(usize, usize)>>)> {
+    cache.ensure_ready(pkg, plan);
+    if prefix_len > 0 && prefix_len == prompt_len {
+        return default_ladder_full_hit_cached(cache, 1, false);
+    }
+    let (mut names, mut windows) = if prefix_len > 0 || store_boundary > 0 {
+        publisher_resume_ladder_cached(cache, pkg, prefix_len, prompt_len, store_boundary, None)?
+    } else {
+        publisher_ladder_cached(cache, prompt_len, split, None)?
+    };
+    if prefix_len == 0
+        && store_boundary == 0
+        && names
+            .last()
+            .is_some_and(|name| cache.is_graph_kind(pkg, name, kind::SNAPSHOT))
+    {
+        names.pop();
+        windows.pop();
+    }
+    Ok((names, windows))
+}
+
+/// [`CompiledContractCache`]-backed O(1) counterpart of
+/// [`mtp_ladder_closes_after_snapshot`].
+pub(crate) fn mtp_ladder_closes_after_snapshot_cached(
+    cache: &CompiledContractCache,
+    pkg: &PackageContracts,
+    names: &[String],
+) -> bool {
+    names
+        .iter()
+        .position(|name| cache.is_graph_kind(pkg, name, kind::SNAPSHOT))
+        .is_some_and(|at| {
+            names[at + 1..]
+                .iter()
+                .any(|name| crate::prefill_policy::prefill_rung_tail(name).is_some())
+        })
 }

@@ -3,10 +3,11 @@
 //! not render JSON, touch disk, or discard an older request to admit a newer one.
 
 use anyhow::{ensure, Context, Result};
+#[cfg(test)]
 use base64::Engine as _;
 use serde::Serialize;
 use std::fs::{DirBuilder, File, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,12 +20,74 @@ use std::time::{SystemTime, UNIX_EPOCH};
 // writer to drain that burst without putting disk latency on the last lane.
 const QUEUE: usize = 32 * 4 + 1;
 const DAY_US: u64 = 86_400_000_000;
-const SCHEMA: &str = "ember-serve-journal/1";
+pub(crate) const SCHEMA: &str = "ember-serve-journal/1";
+const JOURNAL_FLUSH_THRESHOLD: usize = 256 * 1024;
+const JOURNAL_INIT_BUF_CAPACITY: usize = JOURNAL_FLUSH_THRESHOLD + 64 * 1024;
+const MAX_RETAINED_BUF: usize = 4 * 1024 * 1024;
+
+/// Writer-thread output sink pairing a segment `File` with one reusable byte
+/// buffer so rows serialize directly into the write buffer and flush to disk
+/// without an intermediate `BufWriter` copy.
+pub(crate) struct JournalWriter {
+    file: File,
+    buf: Vec<u8>,
+}
+
+impl JournalWriter {
+    pub(crate) fn new(file: File) -> Self {
+        Self {
+            file,
+            buf: Vec::with_capacity(JOURNAL_INIT_BUF_CAPACITY),
+        }
+    }
+
+    fn replace_file(&mut self, file: File) {
+        self.file = file;
+    }
+
+    pub(crate) fn flush(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            let res = self.file.write_all(&self.buf);
+            self.buf.clear();
+            if self.buf.capacity() > MAX_RETAINED_BUF {
+                self.buf = Vec::with_capacity(JOURNAL_INIT_BUF_CAPACITY);
+            }
+            res?;
+        }
+        Ok(())
+    }
+
+    /// Format one complete JSON line directly into the write buffer via
+    /// `build` (which must end without a trailing newline), append `\n`, and
+    /// flush to disk once the buffer reaches `JOURNAL_FLUSH_THRESHOLD`.
+    pub(crate) fn write_line_with(
+        &mut self,
+        build: impl FnOnce(&mut Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let start = self.buf.len();
+        if let Err(err) = build(&mut self.buf) {
+            self.buf.truncate(start);
+            return Err(err);
+        }
+        self.buf.push(b'\n');
+        if self.buf.len() >= JOURNAL_FLUSH_THRESHOLD {
+            self.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for JournalWriter {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
 
 /// The body fields exactly as the journal schema stores them. This runs on the
 /// writer thread from the record's owned bytes: the serving thread only moves
 /// the payload. A client Content-Encoding forces base64; otherwise valid UTF-8
 /// is text and any other byte sequence is base64, never lossy replacement.
+#[cfg(test)]
 pub(crate) fn payload_fields(
     body: Option<Vec<u8>>,
     force_base64: bool,
@@ -43,6 +106,7 @@ pub(crate) fn payload_fields(
 
 /// Reply wire bytes: status line, Content-Encoding and UTF-8/base64 all read
 /// once, on the writer thread.
+#[cfg(test)]
 pub(crate) fn wire_fields(wire: Vec<u8>) -> (Option<u16>, Option<String>, Option<String>, u64) {
     let len = wire.len() as u64;
     let status = response_status(&wire);
@@ -51,23 +115,21 @@ pub(crate) fn wire_fields(wire: Vec<u8>) -> (Option<u16>, Option<String>, Option
     (status, text, base64, len)
 }
 
+#[cfg(test)]
 fn base64_text(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-fn response_status(wire: &[u8]) -> Option<u16> {
-    let head = wire.split(|byte| *byte == b'\n').next()?;
-    let line = std::str::from_utf8(head).ok()?;
+pub(crate) fn response_status(wire: &[u8]) -> Option<u16> {
+    let end = memchr::memchr(b'\n', wire).unwrap_or(wire.len());
+    let line = std::str::from_utf8(&wire[..end]).ok()?;
     let mut parts = line.split_whitespace();
     let _version = parts.next()?;
     parts.next()?.parse().ok()
 }
 
-fn wire_is_encoded(wire: &[u8]) -> bool {
-    let end = wire
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .unwrap_or(wire.len());
+pub(crate) fn wire_is_encoded(wire: &[u8]) -> bool {
+    let end = memchr::memmem::find(wire, b"\r\n\r\n").unwrap_or(wire.len());
     let Ok(head) = std::str::from_utf8(&wire[..end]) else {
         return false;
     };
@@ -144,25 +206,7 @@ struct Line<T> {
 /// free the bytes without a serving-thread scan or copy.
 pub(crate) trait Row: Send {
     fn ts_us(&self) -> u64;
-    fn write(self: Box<Self>, out: &mut BufWriter<File>) -> io::Result<()>;
-}
-
-pub(crate) fn write_record<T: Serialize>(
-    out: &mut BufWriter<File>,
-    ts_us: u64,
-    kind: &'static str,
-    data: T,
-) -> io::Result<()> {
-    serde_json::to_writer(
-        &mut *out,
-        &Line {
-            schema: SCHEMA,
-            ts_us,
-            kind,
-            data,
-        },
-    )?;
-    out.write_all(b"\n")
+    fn write(self: Box<Self>, out: &mut JournalWriter) -> io::Result<()>;
 }
 
 impl<T: Serialize + Send> Row for Line<T> {
@@ -170,9 +214,8 @@ impl<T: Serialize + Send> Row for Line<T> {
         self.ts_us
     }
 
-    fn write(self: Box<Self>, out: &mut BufWriter<File>) -> io::Result<()> {
-        serde_json::to_writer(&mut *out, &*self)?;
-        out.write_all(b"\n")
+    fn write(self: Box<Self>, out: &mut JournalWriter) -> io::Result<()> {
+        out.write_line_with(|buf| serde_json::to_writer(buf, &*self).map_err(io::Error::other))
     }
 }
 
@@ -183,25 +226,24 @@ struct Segments {
     boot: String,
     day: u64,
     index: u64,
-    out: BufWriter<File>,
+    out: JournalWriter,
 }
 
 impl Segments {
-    fn create(dir: &Path, boot: &str, day: u64, index: u64) -> io::Result<BufWriter<File>> {
+    fn create(dir: &Path, boot: &str, day: u64, index: u64) -> io::Result<File> {
         let path = dir.join(format!("{boot}-day{day}-{index}.jsonl"));
-        let file = OpenOptions::new()
+        OpenOptions::new()
             .create_new(true)
             .write(true)
             .mode(0o600)
-            .open(path)?;
-        Ok(BufWriter::with_capacity(64 * 1024, file))
+            .open(path)
     }
 
     fn open(dir: PathBuf) -> io::Result<Self> {
         let us = now_us();
         let day = us / DAY_US;
         let boot = format!("{us}-{}", std::process::id());
-        let out = Self::create(&dir, &boot, day, 0)?;
+        let out = JournalWriter::new(Self::create(&dir, &boot, day, 0)?);
         Ok(Self {
             dir,
             boot,
@@ -216,7 +258,8 @@ impl Segments {
         if self.day != day {
             self.out.flush()?;
             self.index += 1;
-            self.out = Self::create(&self.dir, &self.boot, day, self.index)?;
+            self.out
+                .replace_file(Self::create(&self.dir, &self.boot, day, self.index)?);
             self.day = day;
         }
         row.write(&mut self.out)
@@ -341,6 +384,7 @@ impl Drop for Journal {
 
 pub(super) mod direct;
 mod summary;
+pub(crate) mod wire;
 
 #[cfg(test)]
 mod tests;

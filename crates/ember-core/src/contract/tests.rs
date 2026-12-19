@@ -1,3 +1,4 @@
+//! The `contract` tests, moved out of `contract.rs` unchanged.
     use super::*;
 
     /// One field-2 input: name, source, index.
@@ -154,13 +155,13 @@
         assert!(parse_contract(&bare_graph("init", 0)).is_empty());
         assert!(parse_contract(&bare_graph("audio64", 0)).is_empty());
         // Neither is a non-audio record that declares an operation: the
-        // zero-input relaxation exists for packager's audio towers, not for
+        // zero-input relaxation exists for flarepack's audio towers, not for
         // every named field-6 record a byte scan might find.
         assert!(parse_contract(&bare_graph("tower64", 5)).is_empty());
     }
 
     /// A graph contract with no field-2 bindings is still a contract when it is
-    /// an audio tower and declares its operation (field 8). packager's audio
+    /// an audio tower and declares its operation (field 8). flarepack's audio
     /// graphs are exactly this shape: the recovered `runtime_package.proto` has
     /// no audio `ValueSource`, so an audio tower cannot name an input, but it
     /// still carries its name and `kind`. Rejecting these split P2's 52-record
@@ -172,6 +173,120 @@
         assert_eq!(got[0].name, "audio64");
         assert_eq!(got[0].kind, 5);
         assert!(got[0].inputs.is_empty());
+    }
+
+    /// The envelope the graph run sits in, read from a slice of the real package:
+    /// 35,367 bytes carrying all 69 graph contracts plus the runtime's own
+    /// configuration. Every number here was previously guessed - `page_tokens` from
+    /// a capture's page counts, the vocabulary by dividing a buffer capacity,
+    /// the image layout per template family, the image token id per package.
+    #[test]
+    fn the_model_contract_declares_what_we_were_guessing() {
+        let bytes = include_bytes!("../../../../fixtures/flarepack-qwen35-contract.bin");
+        let got = parse_model_contract(bytes).expect("model contract");
+        assert_eq!(got.version, 1);
+        assert_eq!(got.vocabulary, 248_320);
+        assert_eq!(got.graphs.len(), 69, "every graph in the run");
+
+        // The cache geometry: 16 tokens per page, and the buffers that hold the
+        // tables. The reference package uses 32, which is why a hardcoded value
+        // only ever works for one publisher.
+        assert_eq!(got.cache.page_tokens, 16);
+        assert_eq!(got.cache.regions, 14);
+        assert_eq!(
+            got.cache
+                .page_tables
+                .iter()
+                .map(|t| (t.buffer.as_str(), t.page_offset))
+                .collect::<Vec<_>>(),
+            vec![("page_tables", 0), ("draft_page_tables", 1)],
+            "the draft table starts one page into its row, not at zero"
+        );
+
+        // The vision frontend: Qwen preparation and layout, three mRoPE axes, and
+        // the token id that stands for one merged feature.
+        assert_eq!(got.frontend.image_preparation, Some(1), "Qwen");
+        assert_eq!(got.frontend.image_layout, Some(1), "Qwen");
+        assert_eq!(
+            image_layout_name(got.frontend.image_layout.unwrap_or(0)),
+            "Qwen"
+        );
+        assert_eq!(got.frontend.position_dimensions, 3);
+        assert_eq!(got.frontend.image_token, Some(248_056));
+        assert_eq!(got.frontend.assistant_marker, "<|im_start|>assistant\n");
+
+        // The vision capacities the graphs are sized for: 256- and 1024-patch
+        // buckets, four patches per feature, four feature slots.
+        assert_eq!(got.vision.patch_capacities, vec![256, 1024]);
+        assert_eq!(got.vision.patches_per_feature, 4);
+        assert_eq!(got.vision.features_per_request, 1024);
+        assert_eq!(got.vision.max_images, 4);
+        assert_eq!(got.vision.feature_slots, 4);
+    }
+
+    /// P2 (text+vision+audio, 26,390 B, sha256 `b03e19ad…`): five audio graph
+    /// records with no field-2 inputs sit between `vision4104` and `init1`.
+    /// They are valid `GraphContract`s, and the envelope must still read as
+    /// version 1 with the full 52-graph run. Before this test the run split at
+    /// `audio64` (byte 7634), `graph_run` kept the 32-record tail, and the
+    /// header search fell back to (`version 0`, vocabulary 0).
+    #[test]
+    fn the_gemma4_audio_envelope_keeps_the_model_contract_readable() {
+        let bytes = include_bytes!("../../../../fixtures/flarepack-gemma4-audio-contract.bin");
+        let got = parse_model_contract(bytes).expect("model contract");
+        assert_eq!(got.version, 1);
+        assert_eq!(got.vocabulary, 262_144);
+        assert_eq!(
+            got.graphs.len(),
+            52,
+            "every graph in the run, audio included"
+        );
+
+        let audio = got
+            .graphs
+            .iter()
+            .filter(|g| g.name.starts_with("audio"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            audio.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
+            ["audio64", "audio128", "audio256", "audio512", "audio750"]
+        );
+        assert!(
+            audio.iter().all(|g| g.inputs.is_empty()),
+            "flarepack cannot bind an audio ValueSource"
+        );
+        assert!(
+            audio.iter().all(|g| g.kind == 5),
+            "the packer's audio slots fall through to Decode"
+        );
+
+        // No AudioCapacity was written; audio stays refused by name rather
+        // than being silently treated as a declared surface.
+        assert_eq!(got.audio, None);
+
+        assert_eq!(got.cache.page_tokens, 16);
+        assert_eq!(got.cache.regions, 32);
+        assert_eq!(
+            got.cache
+                .page_tables
+                .iter()
+                .map(|t| (t.buffer.as_str(), t.page_offset))
+                .collect::<Vec<_>>(),
+            vec![("page_tables", 0), ("draft_page_tables", 1)]
+        );
+
+        assert_eq!(got.vision.patch_capacities, vec![261, 1026, 4104]);
+        assert_eq!(got.vision.patches_per_feature, 9);
+        assert_eq!(got.vision.features_per_request, 1824);
+        assert_eq!(got.vision.max_images, 4);
+        assert_eq!(got.vision.feature_slots, 4);
+
+        assert_eq!(got.frontend.image_layout, Some(9));
+        assert_eq!(image_layout_name(9), "Gemma4");
+        assert_eq!(got.frontend.image_preparation, Some(9));
+        assert_eq!(got.frontend.position_dimensions, 3);
+        assert_eq!(got.frontend.image_token, Some(258_880));
+        assert_eq!(got.frontend.assistant_marker, "<|im_start|>assistant\n");
     }
 
     /// A damaged settings record is refused rather than decoded as a shorter
@@ -259,6 +374,36 @@
     fn a_slice_without_an_envelope_is_not_a_contract() {
         assert!(parse_model_contract(&[0u8; 64]).is_none());
         assert!(parse_model_contract(b"no graphs here").is_none());
+    }
+
+    /// The frontend settings, from a slice of the real index: the stop ids the
+    /// runtime ends a request on, and the processor's own pixel bounds. The bounds
+    /// happen to match what `infer` had hardcoded for the reference package; the
+    /// stop ids did not exist anywhere in our staging at all (the admission block
+    /// was staged with an empty EOS list).
+    #[test]
+    fn the_frontend_settings_declare_the_stop_ids_and_the_processor() {
+        let bytes = include_bytes!("../../../../fixtures/flarepack-qwen35-index.bin");
+        let got = parse_frontend_settings(bytes).expect("frontend settings");
+        assert_eq!(got.eos_token_ids, vec![248_044, 248_046]);
+        let image = got.image.expect("qwen image profile");
+        let qwen = image.qwen.expect("declared Qwen arm");
+        assert_eq!(qwen.min_pixels, 65_536);
+        assert_eq!(qwen.max_pixels, 16_777_216);
+        assert_eq!(qwen.position_side, 48);
+        assert_eq!(qwen.image_token_id, 248_056);
+        assert_eq!(qwen.video_token_id, 248_057);
+        assert_eq!(image.image_token_id, Some(248_056));
+    }
+
+    /// The same slice still yields the model contract nested inside it, so the two
+    /// parsers agree about the same bytes rather than about two copies.
+    #[test]
+    fn the_index_slice_carries_the_model_contract_too() {
+        let bytes = include_bytes!("../../../../fixtures/flarepack-qwen35-index.bin");
+        let model = parse_model_contract(bytes).expect("model contract");
+        assert_eq!(model.graphs.len(), 69);
+        assert_eq!(model.cache.page_tokens, 16);
     }
 
     /// `ImageSettings` oneof field 7 is DeepSeek V4.1's resize profile; the
@@ -551,7 +696,7 @@
         assert!(profile.validate().is_err());
     }
 
-    /// The local packager v6 Gemma 4 profile reuses field 9 with patch 16 and
+    /// The local flarepack v6 Gemma 4 profile reuses field 9 with patch 16 and
     /// field 2 = patch area. It stays a separate arm so the upstream patch-14
     /// contract is not weakened and the P9 package still parses.
     #[test]
@@ -724,7 +869,7 @@
     /// text-only input guard (5). Everything the chat path reads — tools (1),
     /// the reasoning parser (2), the assistant marker (7), the turn markers
     /// (8) and the prefix boundary (9) — is byte-identical, or the export gate
-    /// is a STOP.
+    /// is a STOP (ember#603).
     const DSV41_VISION_FRONTEND: &str = concat!(
         "0a0508031a0120",
         "1215080112073c7468696e6b3e1a083c2f7468696e6b3e",
@@ -992,6 +1137,11 @@
         assert_eq!(got.eoi_token, Some(258_882));
     }
 
+    // The 30-byte envelope from the F1 ticket, as four byte-exact wire orders.
+    // Each piece is written out so the tests can assemble them in any order:
+    // version=1, vocabulary=5, one field-6 graph (`g`, input `x` source 1,
+    // kind 5 DECODE, 14 bytes), and one field-7 frontend (preparation 1,
+    // layout 1, 3 position dimensions, marker "a\n", 12 bytes).
     const ENV_VERSION: &[u8] = &[0x08, 0x01];
     const ENV_VOCABULARY: &[u8] = &[0x10, 0x05];
     const ENV_GRAPH: &[u8] = &[
@@ -1012,7 +1162,7 @@
         parts.concat()
     }
 
-    fn assert_envelope_fields(got: &ModelContract) {
+    fn assert_ticket_envelope(got: &ModelContract) {
         assert_eq!(got.version, 1);
         assert_eq!(got.vocabulary, 5);
         assert_eq!(got.graphs.len(), 1, "one graph");
@@ -1027,7 +1177,7 @@
         assert_eq!(got.frontend.image_layout, Some(1));
     }
 
-    /// Field order is a wire detail, not semantics. Packager happened to write
+    /// Field order is a wire detail, not semantics. Flarepack happened to write
     /// field 7 before field 6, which hid the old parser's assumption that every
     /// envelope field ends at the graph run's start; the official generated
     /// binding writes 6 then 7, and the old parser then returned a default
@@ -1054,10 +1204,10 @@
         ];
         for (name, parts) in orders {
             let bytes = envelope(parts);
-            assert_eq!(bytes.len(), 30, "{name}: field order changed the envelope length");
+            assert_eq!(bytes.len(), 30, "{name}: the ticket's exact envelope");
             let got = parse_model_contract(&bytes)
                 .unwrap_or_else(|| panic!("{name} is not a model contract"));
-            assert_envelope_fields(&got);
+            assert_ticket_envelope(&got);
         }
     }
 
@@ -1073,7 +1223,7 @@
             &[0x7a, 0x07, b'u', b'n', b'k', b'n', b'o', b'w', b'n'],
         ]);
         assert_eq!(bytes.len(), 39);
-        assert_envelope_fields(&parse_model_contract(&bytes).expect("unknown field ignored"));
+        assert_ticket_envelope(&parse_model_contract(&bytes).expect("unknown field ignored"));
     }
 
     /// Duplicate singular *messages* merge in protobuf, they are not replaced
@@ -1098,6 +1248,9 @@
         );
         assert_eq!(got.frontend.image_preparation, None);
 
+        // `duplicate-frontend.bin`: an empty first copy followed by a copy
+        // carrying the ticket frontend. Last-wins subfields still hold inside
+        // the merged message, so the marker is "last\n".
         let last = [
             0x3a, 0x0d, // field 7, 13 bytes
             0x18, 0x01, 0x20, 0x01, 0x30, 0x03, // preparation, layout, 3 axes
@@ -1279,7 +1432,7 @@
                 "frontend truncated by {cut} byte(s)"
             );
         }
-        // The exact 29-byte fixture from the earlier check.
+        // The exact 29-byte fixture from the review.
         assert!(
             parse_model_contract(&complete[..29]).is_none(),
             "the 29-byte truncated envelope"
@@ -1381,6 +1534,9 @@
         }
     }
 
+    /// The official binding parses the same 30 bytes in every field order. The
+    /// tail path must agree: all 24 permutations of `1,2,6,7` after an opaque
+    /// prefix return the ticket contract.
     #[test]
     fn the_tail_scan_is_field_order_independent_for_every_permutation() {
         const PREFIX: &[u8] = b"\xffpermutation-tail";
@@ -1410,7 +1566,7 @@
                         );
                         let got = parse_model_contract(&bytes)
                             .unwrap_or_else(|| panic!("tail order {order:?} refused"));
-                        assert_envelope_fields(&got);
+                        assert_ticket_envelope(&got);
                         seen += 1;
                     }
                 }
@@ -1435,7 +1591,7 @@
         );
         let got = parse_model_contract(&bytes).expect("wrapped tail contract");
         assert_eq!(got.version, 1, "the outer field is outside the record");
-        assert_envelope_fields(&got);
+        assert_ticket_envelope(&got);
     }
 
     /// Duplicate singular messages merge in a tail exactly as they do in an
@@ -1464,7 +1620,7 @@
         }
     }
 
-    // The R4 earlier check's B1 geometries and B2 tail cases. Encodings follow the
+    // The R4 review's B1 geometries and B2 tail cases. Encodings follow the
     // official `ModelContract` schema: fields 1..=3 varint, 4..=8
     // length-delimited. A malformed field is one complete field whose value is
     // not a message (`0f` is wire type 7); for fields 1..=3 it is the number
@@ -1497,14 +1653,14 @@
     /// B1 geometry 1: the official binding skips an unknown field and then
     /// fails on the truncated known field behind it. The tail scan must keep
     /// scanning after a complete unknown field instead of ending the envelope
-    /// at its key. The earlier check's exact 26 bytes (no prefix) must be refused.
+    /// at its key. The review's exact 26 bytes (no prefix) must be refused.
     #[test]
     fn an_unknown_field_does_not_hide_a_truncated_field_after_it() {
         let repro = [
             0x08, 0x01, 0x10, 0x05, 0x32, 0x0c, 0x0a, 0x01, b'g', 0x12, 0x05, 0x0a, 0x01, 0x78,
             0x10, 0x01, 0x40, 0x05, 0x7a, 0x02, 0x08, 0x01, 0x3a, 0x0a, 0x18, 0x01,
         ];
-        assert_eq!(repro.len(), 26, "the earlier check's exact repro");
+        assert_eq!(repro.len(), 26, "the review's exact repro");
         assert!(
             parse_model_contract(&repro).is_none(),
             "an unknown field must not end the envelope before a truncated frontend"
@@ -1530,7 +1686,7 @@
     }
 
     /// B1 geometry 2: a field cut off before the graph is part of the envelope,
-    /// not an opaque prefix. The earlier check's 19 bytes (`3a 32` declares a
+    /// not an opaque prefix. The review's 19 bytes (`3a 32` declares a
     /// 50-byte frontend that runs past the slice) and the invalid-wire and
     /// truncated-length variants are all `BufferUnderflow`/`InvalidWireType`
     /// in prost, so they must be `None` here.
@@ -1540,7 +1696,7 @@
             0x3a, 0x32, 0x0c, 0x0a, 0x01, b'g', 0x12, 0x05, 0x0a, 0x01, 0x78, 0x10, 0x01, 0x40,
             0x05, 0x08, 0x01, 0x10, 0x05,
         ];
-        assert_eq!(repro.len(), 19, "the earlier check's exact repro");
+        assert_eq!(repro.len(), 19, "the review's exact repro");
         assert!(
             parse_model_contract(&repro).is_none(),
             "a truncated frontend before the graph must not become a prefix"
@@ -1585,6 +1741,10 @@
         }
     }
 
+    /// B2: a malformed byte sequence after the envelope is a file-tail suffix,
+    /// not contract data. Every `1,2,6,7` order followed by `\xffsuffix` must
+    /// still read the full ticket envelope; the R4 head refused all 24 because
+    /// the forward scan treated an invalid wire type as a truncated field.
     #[test]
     fn an_opaque_suffix_does_not_end_the_contract() {
         let fields = [ENV_VERSION, ENV_VOCABULARY, ENV_GRAPH, ENV_FRONTEND];
@@ -1609,7 +1769,7 @@
                         bytes.extend_from_slice(b"\xffsuffix");
                         let got = parse_model_contract(&bytes)
                             .unwrap_or_else(|| panic!("suffix order {a}{b}{c}{d} refused"));
-                        assert_envelope_fields(&got);
+                        assert_ticket_envelope(&got);
                         seen += 1;
                     }
                 }
@@ -1623,7 +1783,7 @@
         bytes.extend_from_slice(ENV_GRAPH);
         bytes.extend_from_slice(ENV_FRONTEND);
         bytes.extend_from_slice(b"\xffsuffix");
-        assert_envelope_fields(&parse_model_contract(&bytes).expect("both edges opaque"));
+        assert_ticket_envelope(&parse_model_contract(&bytes).expect("both edges opaque"));
 
         // A one-byte key that `field_at` cannot finish is not an opaque
         // suffix: this is the R2 "invalid wire type 7 after the graph" case
@@ -1683,12 +1843,12 @@
                 ]),
             ),
         ] {
-            assert_envelope_fields(
+            assert_ticket_envelope(
                 &parse_model_contract(&parts).unwrap_or_else(|| panic!("{label}: exact body")),
             );
             let mut bytes = b"\xffunknown-tail".to_vec();
             bytes.extend_from_slice(&parts);
-            assert_envelope_fields(
+            assert_ticket_envelope(
                 &parse_model_contract(&bytes).unwrap_or_else(|| panic!("{label}: prefixed tail")),
             );
         }

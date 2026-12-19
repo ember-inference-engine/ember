@@ -2,12 +2,12 @@
 //! `serve.rs` unchanged (wave 1).
 use super::*;
 
-/// The facts the automatic exact-checkpoint chain asks
+/// The facts the automatic exact-checkpoint chain (docs/998, docs/1049) asks
 /// of a boot.
 ///
 /// [`Serving`] answers from its fields. The boot resolves the same predicate
 /// before the serving cache exists, because the automatic 256-row overflow
-/// default applies only where reply rows can actually be kept.
+/// default applies only where reply rows can actually be kept (docs/1112).
 /// One definition, so the boot's answer and the cache's cannot drift.
 #[derive(Clone, Copy)]
 pub(crate) struct ExactCacheFacts {
@@ -22,7 +22,7 @@ pub(crate) struct ExactCacheFacts {
 
 impl ExactCacheFacts {
     /// Whether a request whose whole prompt is a resident checkpoint may be
-    /// served by `restore` + `resume`.
+    /// served by `restore` + `resume` (docs/998).
     pub(crate) fn full_hit_allowed(&self) -> bool {
         self.exact_resume
             && self.prefix_cache
@@ -33,18 +33,31 @@ impl ExactCacheFacts {
     }
 
     /// Whether this boot may checkpoint and restore spans that end inside a
-    /// page.
+    /// page (docs/998 turnover 2).
     pub(crate) fn continue_allowed(&self) -> bool {
         self.exact_continue && self.full_hit_allowed()
     }
 
-    /// Whether this boot keeps decode-end reply rows. It needs
+    /// Whether this boot keeps decode-end reply rows (docs/1049). It needs
     /// the whole exact-continue chain and a speculative boot: only an MTP
     /// lane's sidecar names the exact fed endpoint a finish-time snapshot can
     /// write.
     pub(crate) fn reply_continue_allowed(&self, reply_continue: bool, mtp: bool) -> bool {
         reply_continue && mtp && self.continue_allowed()
     }
+}
+
+/// Resolved session-checkpoint plan for one admitted request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AdmissionCheckpointPlan {
+    pub(crate) session_boundary: usize,
+    pub(crate) own_session_boundary: usize,
+    pub(crate) replay_anchor: usize,
+    pub(crate) exact_end_ok: bool,
+    pub(crate) cold_reply_head: bool,
+    pub(crate) cold_shared_head: bool,
+    pub(crate) probed_trailing_anchor: Option<usize>,
+    pub(crate) suppressed_trailing_anchor: Option<usize>,
 }
 
 impl Serving {
@@ -71,6 +84,39 @@ impl Serving {
         &self.s.plan
     }
 
+    /// Disjoint borrows of contracts, load plan, EOS ids, and the boot-cached
+    /// [`crate::contract_stage::CompiledContractCache`] for compiled ladder,
+    /// packed-prefill, exact-resume, and single-rung upcast staging.
+    pub(super) fn contract_stage_parts(
+        &mut self,
+    ) -> (
+        &crate::contract_stage::PackageContracts,
+        &ember_core::LoadPlan,
+        &[u32],
+        &mut crate::contract_stage::CompiledContractCache,
+    ) {
+        #[cfg(test)]
+        let plan = match self.plan_override.as_ref() {
+            Some(plan) => plan,
+            None => &self.s.plan,
+        };
+        #[cfg(not(test))]
+        let plan = &self.s.plan;
+        (
+            &self.contracts,
+            plan,
+            &self.eos,
+            self.dense_resident.contract_cache_mut(),
+        )
+    }
+
+    /// Ensure the boot-cached [`crate::contract_stage::CompiledContractCache`]
+    /// is synchronized with the active contracts and load plan.
+    pub(super) fn ensure_contract_cache_ready(&mut self) {
+        let (contracts, plan, _, cache) = self.contract_stage_parts();
+        cache.ensure_ready(contracts, plan);
+    }
+
     /// The sequence length every admission check uses: the package's declared
     /// context, bounded by the page ids one table row can name. A chunked
     /// ladder stages one window per launch, so the *row*, not the token buffer,
@@ -88,14 +134,18 @@ impl Serving {
     /// context, lowered to the tokens this boot's KV actually backs.
     ///
     /// The static path and the single-request/`/v1/completions` arms reserve
-    /// the whole `prompt + budget` window up front, so a
+    /// the whole `prompt + budget` window up front (`docs/414` §2.2), so a
     /// boot whose mapped pool is smaller than its declared context must lower
     /// the budget instead of refusing with `context_limit` a request the old
     /// 64-token default admitted. The pool arithmetic is the same one
     /// `check_page_window` applies.
     pub(super) fn request_window_tokens(&self) -> u64 {
+        self.request_window_for_pages(self.backed_pages())
+    }
+
+    pub(super) fn request_window_for_pages(&self, pages: Option<u64>) -> u64 {
         let declared = self.context_limit_tokens();
-        let backed = self.backed_pages().map_or(0, |pages| {
+        let backed = pages.map_or(0, |pages| {
             pages.saturating_mul(self.page_tokens.max(1) as u64)
         });
         match (declared, backed) {
@@ -113,7 +163,7 @@ impl Serving {
     pub(super) fn backed_pages(&self) -> Option<u64> {
         let local = self.backed.map(|b| b.pages);
         // Two cross-rank bounds beyond this rank's mapping: the front's world
-        // request window and the step plan's backing minimum. The boot
+        // request window (#394) and the step plan's backing minimum. The boot
         // clamp already made `backed` the minimum, so the plan is a second
         // bound: a plan that saw a smaller peer after the boot cannot be
         // exceeded by placement.
@@ -235,7 +285,7 @@ impl Serving {
     /// request must run the dense ladder: its launches carry the logprob
     /// writer this boot's signed producer was proven for, while `run_mtp` has
     /// no logprob readback and the speculative tail is not covered by the
-    /// proof.
+    /// proof (docs/56).
     pub(super) fn mtp_request_eligible(
         &self,
         images: usize,
@@ -274,6 +324,16 @@ impl Serving {
             return (
                 crate::mtp_serve::SpecArm::Speculative,
                 ArmReason::SpeculativeOnly,
+            );
+        }
+        // Under DP-Attention + EP-MoE, each rank owns independent lanes and
+        // agrees on the speculative vs dense decode graph dynamically via
+        // `dp_ep_agree_step` without TP4's `current_plan`; eligible lanes take
+        // the speculative arm whenever MTP is active.
+        if self.is_dp_ep_world() {
+            return (
+                crate::mtp_serve::SpecArm::Speculative,
+                ArmReason::CohortSidecar,
             );
         }
         // A world without a step plan is the single-request path: it has no
@@ -356,15 +416,19 @@ impl Serving {
         }
         let page = self.page_tokens.max(1);
         // The exact continue: one checkpoint, at the prompt's own end.
-        if exact == PrefixExact::Continue && prompt_len > prefix_len {
+        if exact.replaces_whole_page_split() && prompt_len > prefix_len {
             return prompt_len;
         }
-        let usable = if self.session_cache {
-            session_boundary.min(prompt_len.saturating_sub(1))
+        let boundary = if self.session_cache {
+            if exact.unaligned() && session_boundary < prompt_len {
+                session_boundary
+            } else {
+                session_boundary.min(prompt_len.saturating_sub(1)) / page * page
+            }
         } else {
-            storable_span(true, false, false, prompt_len, self.page_tokens).unwrap_or(0)
+            storable_span(true, false, false, prompt_len, self.page_tokens).unwrap_or(0) / page
+                * page
         };
-        let boundary = usable / page * page;
         // Only `--session-cache` adopts a hit's checkpoint (the extension moves
         // the row into the resident entry). The legacy `--prefix-cache` arm
         // stores fresh spans only, so a hit there asks for no snapshot.
@@ -385,7 +449,7 @@ impl Serving {
     }
 
     /// Whether a request whose whole prompt is a resident checkpoint may be
-    /// served by `restore` + `resume` (`--exact-resume`).
+    /// served by `restore` + `resume` (`--exact-resume`, docs/998).
     ///
     /// Off by default. It needs the session cache (the prompt-end entry is a
     /// chain child the next turn can still reuse as a prefix), the paged pool
@@ -394,6 +458,11 @@ impl Serving {
         self.exact_cache_facts().full_hit_allowed()
     }
 
+    /// Whether this boot may checkpoint and restore spans that end inside a
+    /// page (`--exact-continue`, docs/998 turnover 2). It needs everything
+    /// `--exact-resume` needs: the resume graph is what samples a full hit at
+    /// an unaligned prompt end, and the entry's partial tail page lives in the
+    /// row the restore graph copies out.
     pub(crate) fn continue_allowed(&self) -> bool {
         self.exact_cache_facts().continue_allowed()
     }
@@ -401,10 +470,19 @@ impl Serving {
     /// The exact-prefix policy for one request. `exact_end_ok` is the
     /// request's render evidence (`ChatInput::exact_end_ok`); a lookup passes
     /// `true`, because every entry a `Continue` boot stored is restorable by
-    /// any reader of this boot, evidence or not.
+    /// any reader of this boot, evidence or not. Without render evidence on a
+    /// `Continue` boot (`ResumeUnaligned`), a turn still splits at any new
+    /// whole-page `session_boundary` past `prefix_len`, and checkpoints the
+    /// unaligned prompt end once no new whole-page boundary remains (e.g. a
+    /// sub-page prompt `< page_tokens` or an identical repeat whose whole-page
+    /// floor is already cached).
     pub(crate) fn prefix_exact(&self, exact_end_ok: bool) -> PrefixExact {
-        if exact_end_ok && self.continue_allowed() {
-            PrefixExact::Continue
+        if self.continue_allowed() {
+            if exact_end_ok {
+                PrefixExact::Continue
+            } else {
+                PrefixExact::ResumeUnaligned
+            }
         } else if self.full_hit_allowed() {
             PrefixExact::Resume
         } else {
@@ -412,11 +490,48 @@ impl Serving {
         }
     }
 
+    /// Exact-prefix policy for staging a turn's prompt checkpoint.
+    ///
+    /// A `budget == 1` (`max_tokens == 1`) request (such as a prefix-warming
+    /// scout or single-token probe) cannot emit a multi-turn reasoning reply
+    /// that drops tokens on a later turn, so on an `--exact-continue` boot it
+    /// checkpoints its exact prompt end directly unless `cold_shared_head`
+    /// withheld exact-end capture to publish a cold shared preamble first
+    /// (whether or not the request carried render evidence `exact_end_ok`).
+    pub(crate) fn prefix_exact_for_budget(
+        &self,
+        exact_end_ok: bool,
+        budget: u32,
+        cold_shared_head: bool,
+    ) -> PrefixExact {
+        self.prefix_exact(exact_end_ok || (budget == 1 && !cold_shared_head))
+    }
+
+    /// Whether this admission's shared harness head (`ChatInput::shared_head`)
+    /// is still cold (`prefix_len < session_boundary`) and must be published
+    /// before private prompt-end checkpoints.
+    pub(crate) fn is_cold_shared_head(
+        &self,
+        shared_head: bool,
+        session_boundary: usize,
+        prefix_len: usize,
+    ) -> bool {
+        shared_head && session_boundary > 0 && prefix_len < session_boundary
+    }
+
     /// Whether an admitted turn checkpoints its exact prompt end: the
     /// request's render evidence (`ChatInput::exact_end_ok`), unless the turn
     /// is a new conversation whose session boundary is the shared harness
     /// head (`ChatInput::shared_head`) and its admission restored less than
     /// that head.
+    ///
+    /// A row holds one checkpoint, and an exact end past the task text is
+    /// private to its conversation, so storing it in place of the head turns
+    /// every later new conversation into a full miss (#1032: ~18k tokens per
+    /// session start on the card). Such a turn stores the head as an
+    /// evidence-less turn does; once the head is resident, a new
+    /// conversation's first turn restores it and stores its own exact end as
+    /// the head's chain child.
     pub(crate) fn keeps_exact_end(
         &self,
         exact_end_ok: bool,
@@ -424,7 +539,197 @@ impl Serving {
         session_boundary: usize,
         prefix_len: usize,
     ) -> bool {
-        exact_end_ok && !(shared_head && prefix_len < session_boundary)
+        exact_end_ok && !self.is_cold_shared_head(shared_head, session_boundary, prefix_len)
+    }
+
+    /// Resolve one admitted request's effective checkpoint boundary, render
+    /// evidence, and adaptive trailing-anchor probe/suppression plan.
+    ///
+    /// - Cold `shared_head` turns (`prefix_len < shared_session_boundary`) keep
+    ///   `shared_session_boundary` so the shared harness preamble is published
+    ///   first (`#1032`).
+    /// - Cold non-`shared_head` turns (`prefix_len == 0`) with a non-zero
+    ///   whole-page `own_session_boundary` keep whole-page `own_session_boundary`
+    ///   rather than promoting to unaligned `replay_anchor`: a cold primer such
+    ///   as `[system + few-shot (~1,408 tok), user("Reply OK")]` must slice off
+    ///   its private sub-page tail and seed the reusable `1,408`-token whole-page
+    ///   preamble so later exercises and file-mutating Turn-2 prompts hit the
+    ///   preamble instead of missing cold.
+    /// - Once a request restores a prefix (`prefix_len > 0`, e.g. a warm
+    ///   `shared_head`, a warm primer preamble, or Turn 2+) — or on a cold
+    ///   sub-page prompt (`own_session_boundary == 0`) — non-exact-end turns
+    ///   promote to the exact interior `replay_anchor` under `--exact-continue`
+    ///   (or whole-page `own_session_boundary` without `--exact-continue`)
+    ///   instead of falling through to a prompt-end checkpoint past `<think>`.
+    /// - Sub-page trailing interior anchors (`0 < prompt_len - replay_anchor < page`)
+    ///   are governed by [`TrailingAnchorGate`] on single-rank and DP-EP boots:
+    ///   strict continuations that preserve the trailing suffix back off to a
+    ///   1-wave prompt-end checkpoint (while keeping `exact_end_ok == false`),
+    ///   while any single stripped divergence resets stride to `1` immediately.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_admission_checkpoint(
+        &mut self,
+        ids: &[u32],
+        budget: u32,
+        shared_session_boundary: usize,
+        own_session_boundary: usize,
+        replay_anchor: usize,
+        shared_head: bool,
+        input_exact_end_ok: bool,
+        matched_slot: Option<i64>,
+        prefix_len: usize,
+        bypass_cache: bool,
+    ) -> AdmissionCheckpointPlan {
+        let prompt_len = ids.len();
+        let page = self.page_tokens.max(1);
+        let allow_adaptive_backoff = !self.world || self.is_dp_ep_world();
+        if !bypass_cache && self.session_cache && self.continue_allowed() && allow_adaptive_backoff
+        {
+            self.trailing_anchor_gate
+                .observe_admission(ids, matched_slot, prefix_len);
+        }
+        let cold_shared_head =
+            self.is_cold_shared_head(shared_head, shared_session_boundary, prefix_len);
+        let exact_end_ok = self.keeps_exact_end(
+            input_exact_end_ok,
+            shared_head,
+            shared_session_boundary,
+            prefix_len,
+        );
+        let cold_reply_head = input_exact_end_ok && !exact_end_ok;
+        let own_boundary = own_session_boundary.max(shared_session_boundary);
+        let cold_whole_page_floor = prefix_len == 0 && own_boundary > 0;
+        let mut probed_trailing_anchor = None;
+        let mut suppressed_trailing_anchor = None;
+        let session_boundary = if cold_shared_head {
+            shared_session_boundary
+        } else if exact_end_ok || budget <= 1 || cold_whole_page_floor {
+            own_boundary
+        } else if !bypass_cache
+            && self.session_cache
+            && self.continue_allowed()
+            && replay_anchor > prefix_len
+            && replay_anchor < prompt_len
+        {
+            let subpage_trailing = prompt_len - replay_anchor < page;
+            if subpage_trailing {
+                let preserve = if allow_adaptive_backoff {
+                    self.trailing_anchor_gate.should_preserve()
+                } else {
+                    true
+                };
+                if preserve {
+                    probed_trailing_anchor = Some(replay_anchor);
+                    replay_anchor
+                } else {
+                    suppressed_trailing_anchor = Some(replay_anchor);
+                    prefix_len
+                }
+            } else {
+                replay_anchor
+            }
+        } else if self.session_cache && self.continue_allowed() {
+            own_boundary.max(replay_anchor.min(prompt_len.saturating_sub(1)))
+        } else {
+            own_boundary
+        };
+        AdmissionCheckpointPlan {
+            session_boundary,
+            own_session_boundary: own_boundary,
+            replay_anchor,
+            exact_end_ok,
+            cold_reply_head,
+            cold_shared_head,
+            probed_trailing_anchor,
+            suppressed_trailing_anchor,
+        }
+    }
+
+    /// Register a newly published snapshot row with [`TrailingAnchorGate`] when
+    /// this admission probed or suppressed a sub-page trailing open-reasoning
+    /// interior anchor.
+    pub(crate) fn note_trailing_anchor_committed(
+        &mut self,
+        snapshot_slot: i64,
+        ids: &[u32],
+        probed_trailing_anchor: Option<usize>,
+        suppressed_trailing_anchor: Option<usize>,
+    ) {
+        if probed_trailing_anchor.is_none() && suppressed_trailing_anchor.is_none() {
+            return;
+        }
+        let Some(span) = self
+            .cached
+            .iter()
+            .find(|entry| entry.slot == snapshot_slot && !entry.poisoned)
+            .map(|entry| entry.key.span())
+        else {
+            return;
+        };
+        if let Some(anchor) = probed_trailing_anchor {
+            if span == anchor && anchor < ids.len() {
+                self.trailing_anchor_gate.record_probed_anchor(
+                    snapshot_slot,
+                    anchor,
+                    ids.len(),
+                    &ids[anchor..],
+                );
+            }
+        }
+        if let Some(anchor) = suppressed_trailing_anchor {
+            if span == ids.len() && anchor > 0 && anchor < ids.len() {
+                self.trailing_anchor_gate.record_suppressed_endpoint(
+                    snapshot_slot,
+                    anchor,
+                    ids.len(),
+                    &ids[..anchor],
+                );
+            }
+        }
+    }
+
+    /// Promote a lane's checkpoint plan when cross-rank Narrow hydration
+    /// supplies at least its cold `shared_head` boundary (`hit_tokens >= session_boundary`).
+    pub(in crate::serve) fn promote_hydrated_shared_head_lane(
+        &mut self,
+        lane: &mut Live,
+        hit_tokens: usize,
+    ) {
+        if lane.session_boundary == 0 || hit_tokens < lane.session_boundary {
+            return;
+        }
+        lane.cold_shared_head = false;
+        if lane.cold_reply_head && self.snapshot_row_storable(lane.resume.snapshot_slot) {
+            lane.exact_end_ok = true;
+            lane.cold_reply_head = false;
+        } else if !lane.exact_end_ok && lane.budget > 1 {
+            let promoted = if self.session_cache
+                && self.continue_allowed()
+                && lane.replay_anchor > hit_tokens
+                && lane.replay_anchor < lane.ids.len()
+            {
+                let page = self.page_tokens.max(1);
+                let subpage_trailing = lane.ids.len() - lane.replay_anchor < page;
+                if subpage_trailing && (!self.world || self.is_dp_ep_world()) {
+                    if self.trailing_anchor_gate.should_preserve() {
+                        lane.probed_trailing_anchor = Some(lane.replay_anchor);
+                        lane.suppressed_trailing_anchor = None;
+                        lane.replay_anchor
+                    } else {
+                        lane.probed_trailing_anchor = None;
+                        lane.suppressed_trailing_anchor = Some(lane.replay_anchor);
+                        hit_tokens
+                    }
+                } else {
+                    lane.probed_trailing_anchor = subpage_trailing.then_some(lane.replay_anchor);
+                    lane.suppressed_trailing_anchor = None;
+                    lane.replay_anchor
+                }
+            } else {
+                lane.own_session_boundary.max(lane.session_boundary)
+            };
+            lane.session_boundary = promoted;
+        }
     }
 
     /// The store boundary a single speculative request's prefill plans from.
@@ -477,6 +782,7 @@ impl Serving {
             live.gone,
             live.logprobs.is_some(),
             live.grammar.is_some(),
-        ) && sampling_supported
+        ) && (live.images.is_empty() || !self.dense_decode)
+            && sampling_supported
     }
 }

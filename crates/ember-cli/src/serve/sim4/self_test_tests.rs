@@ -515,7 +515,8 @@ fn boot_ok_with(reply: ScriptedReply) -> (String, String) {
     state.test_long_text()
 }
 
-/// A reasoning-only model can reason through all 128 tokens of `long`. The steps prove serving, not the model's words,
+/// The official package's model reasons through all 128 tokens of `long`
+/// (david/ember#998 c59455). The steps prove serving, not the model's words,
 /// so a reply that is reasoning from the first token to the last passes.
 #[test]
 fn sim4_boot_self_test_passes_a_reasoning_only_reply() {

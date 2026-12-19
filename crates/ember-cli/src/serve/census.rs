@@ -1,4 +1,9 @@
-//! The untraced decode census (`EMBER_CENSUS`, on by default on rank 0).
+//! The untraced decode census (always on on rank 0).
+//!
+//! The [`WorldRoundTrace`](super::WorldRoundTrace) is a trace: it costs a clock
+//! per round and formats a line per round. This module is the cheap counter
+//! beside it, so a builder's untraced A/B can still say **which shapes the
+//! planner chose**, not only the rate. It writes one line per served minute:
 //!
 //! ```text
 //! [ census ] rank 0 minute 3 uptime_s 180.402 interval_s 60.111 world_rounds 1734 failed 0 launches 1734 dense 0 b32w8p128=1200 t32w8p128=21600 b32w7p64=534 t32w7p64=4272 rounds_1 0 queued_1 0 serial_1 0 rounds_m 1734 queued_m 1700 serial_m 34 dev_us_1 0 wait_us_1 0 wall_us_1 0 out_us_1 0 dev_us_m 17800 wait_us_m 1200 wall_us_m 21500 out_us_m 2500
@@ -10,6 +15,11 @@
 //! remainder (`wall - device - wait`). They are the same samples
 //! `ember_round_*` exports per shape; a class with no timed launch prints
 //! zeros rather than omitting the fields.
+//!
+//! A shape bucket is the executed graph's signed `B`/`W`/`P` plus its family,
+//! because a split verifier can sign a fused graph's extents. The fused key is
+//! `b<B>w<W>p<P>` (unchanged); a split verifier appends `v` and a split
+//! proposal `p`, in both the launch and the `t` token bucket.
 //!
 //! * `world_rounds` counts successful world decode rounds: the steps bracketed
 //!   by [`Serving::begin_world_round`] and a
@@ -53,10 +63,6 @@
 //! scan when a round closes, one clock read per world round (the round trace
 //! reuses it), and one `String` per minute. There is no per-round output, no
 //! `EMBER_TRACE_*` read on the decode seam, and no timer thread.
-//!
-//! `EMBER_CENSUS=0` (also `off`, `false`, `no`) turns the line off at boot.
-//! Unset, or any other value, keeps it on. The switch is resolved once in
-//! [`RoundCensus::from_env`], like every other serving trace.
 
 use super::*;
 use std::fmt::Write;
@@ -73,6 +79,7 @@ struct CensusKey {
     batch: usize,
     width: usize,
     packed: usize,
+    family: ShapeFamily,
 }
 
 /// One speculative launch recorded in the open world round: its signed graph
@@ -136,28 +143,10 @@ pub(crate) struct RoundCensus {
     perf: [[u64; 4]; 2],
 }
 
-/// The opt-out spellings. Unset (or any other value) leaves the census on.
-fn census_disabled(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(std::ffi::OsStr::to_str)
-        .is_some_and(|value| {
-            matches!(
-                value.to_ascii_lowercase().as_str(),
-                "0" | "off" | "false" | "no"
-            )
-        })
-}
-
 impl RoundCensus {
-    /// The boot switch. `rank` is the serving rank; only the leader keeps a
-    /// census. Resolved once, so no seam below re-reads the environment.
-    pub(crate) fn from_env(rank: usize) -> Option<Self> {
-        let value = std::env::var_os("EMBER_CENSUS");
-        Self::from_flags(rank, value.as_deref())
-    }
-
-    fn from_flags(rank: usize, value: Option<&std::ffi::OsStr>) -> Option<Self> {
-        (rank == 0 && !census_disabled(value)).then(Self::new)
+    /// Construct the leader's per-minute census; followers return `None`.
+    pub(crate) fn for_rank(rank: usize) -> Option<Self> {
+        (rank == 0).then(Self::new)
     }
 
     fn new() -> Self {
@@ -221,7 +210,14 @@ impl RoundCensus {
     /// submitted lanes is still `b8…`. `tokens` is the group's sum of
     /// `CommitOutcome::round_tokens`; a padded row that committed nothing
     /// contributes nothing.
-    pub(crate) fn note_spec(&mut self, batch: usize, width: usize, packed: usize, tokens: usize) {
+    pub(crate) fn note_spec(
+        &mut self,
+        batch: usize,
+        width: usize,
+        packed: usize,
+        tokens: usize,
+        family: ShapeFamily,
+    ) {
         if batch == 0 || width == 0 {
             return;
         }
@@ -230,6 +226,7 @@ impl RoundCensus {
                 batch,
                 width,
                 packed,
+                family,
             },
             tokens: u64::try_from(tokens).unwrap_or(u64::MAX),
         });
@@ -329,16 +326,22 @@ impl RoundCensus {
         // paired `t…`; a legacy reader that only knows `b…` still sums the
         // launches and ignores the yield.
         for (key, tally) in &self.buckets {
+            // A split phase's key carries its suffix (`v` for a verifier, `p`
+            // for a proposal) so a verifier that signs the same B/W/P as a
+            // fused graph keeps its own bucket. The fused key is unchanged.
+            let suffix = key.family.suffix();
             write!(
                 line,
-                " b{}w{}p{}={} t{}w{}p{}={}",
+                " b{}w{}p{}{}={} t{}w{}p{}{}={}",
                 key.batch,
                 key.width,
                 key.packed,
+                suffix,
                 tally.launches,
                 key.batch,
                 key.width,
                 key.packed,
+                suffix,
                 tally.tokens
             )
             .expect("write to String");
@@ -419,7 +422,9 @@ impl Serving {
     /// Start the census's open world round. Called by the world-round seam
     /// beside the trace's `begin_at`, before a step can move or finish a lane.
     pub(super) fn begin_census_round(&mut self) {
-        crate::planner_ledger::event("round_begin", || serde_json::json!({}));
+        crate::planner_ledger::event_raw("round_begin", |out| {
+            std::io::Write::write_all(out, b"{}")
+        });
         if let Some(census) = self.census.as_mut() {
             census.begin_round();
         }
@@ -439,12 +444,13 @@ impl Serving {
         packed: usize,
         tokens: usize,
         probe: bool,
+        family: ShapeFamily,
     ) {
         // The summary is always on (rank 0) and independent of the optional
         // census line.
-        self.note_planner_summary_spec(batch, width, packed, tokens, probe);
+        self.note_planner_summary_spec(batch, width, packed, tokens, probe, family);
         if let Some(census) = self.census.as_mut() {
-            census.note_spec(batch, width, packed, tokens);
+            census.note_spec(batch, width, packed, tokens, family);
         }
     }
 
@@ -471,10 +477,15 @@ impl Serving {
             .census
             .as_ref()
             .map_or(now, |_| sample_clock::stamp(now));
-        crate::planner_ledger::event(
-            "round_finish",
-            || serde_json::json!({"success":ok, "census_minute":self.census.as_ref().map(|c| c.minute + 1)}),
-        );
+        crate::planner_ledger::event_raw("round_finish", |out| {
+            use crate::planner_ledger::json_wire::{write_bool, write_opt_u64};
+            use std::io::Write;
+            out.write_all(b"{\"census_minute\":")?;
+            write_opt_u64(out, self.census.as_ref().map(|c| c.minute + 1))?;
+            out.write_all(b",\"success\":")?;
+            write_bool(out, ok)?;
+            out.write_all(b"}")
+        });
         let Some(line) = self
             .census
             .as_mut()
@@ -526,6 +537,26 @@ mod tests {
         base + Duration::from_millis(millis)
     }
 
+    /// A split verifier signs the fused graph's extents in the catalogues that
+    /// carry both; its bucket must stay apart from the fused graph's.
+    #[test]
+    fn a_split_verifier_bucket_is_keyed_apart_from_a_fused_graph_with_the_same_extents() {
+        let base = Instant::now();
+        let mut census = RoundCensus::new_at(base);
+        census.begin_round();
+        census.note_spec(6, 8, 48, 7, ShapeFamily::Fused);
+        census.note_spec(6, 8, 48, 9, ShapeFamily::Verify);
+        assert_eq!(census.finish_round(at(base, 500), true, None), None);
+        census.begin_round();
+        let line = census
+            .finish_round(at(base, 60_250), true, None)
+            .expect("the first interval is due");
+        assert_eq!(key_bucket(&line, "b6w8p48"), Some(1));
+        assert_eq!(key_bucket(&line, "t6w8p48"), Some(7));
+        assert_eq!(key_bucket(&line, "b6w8p48v"), Some(1));
+        assert_eq!(key_bucket(&line, "t6w8p48v"), Some(9));
+    }
+
     /// One successful round's keys fold into one interval line; a dense step is
     /// counted separately and never invents a `w0p0` signed shape.
     #[test]
@@ -533,9 +564,9 @@ mod tests {
         let base = Instant::now();
         let mut census = RoundCensus::new_at(base);
         census.begin_round();
-        census.note_spec(8, 8, 64, 12);
-        census.note_spec(8, 8, 64, 11);
-        census.note_spec(4, 8, 20, 5);
+        census.note_spec(8, 8, 64, 12, ShapeFamily::Fused);
+        census.note_spec(8, 8, 64, 11, ShapeFamily::Fused);
+        census.note_spec(4, 8, 20, 5, ShapeFamily::Fused);
         census.note_dense();
         assert_eq!(census.finish_round(at(base, 500), true, None), None);
         census.begin_round();
@@ -563,7 +594,7 @@ mod tests {
 
         // The next line starts a fresh interval: the previous counts are gone.
         census.begin_round();
-        census.note_spec(1, 1, 1, 1);
+        census.note_spec(1, 1, 1, 1, ShapeFamily::Fused);
         assert_eq!(census.finish_round(at(base, 60_400), true, None), None);
         let line = census
             .flush(at(base, 60_500))
@@ -584,7 +615,7 @@ mod tests {
         let base = Instant::now();
         let mut census = RoundCensus::new_at(base);
         census.begin_round();
-        census.note_spec(4, 8, 20, 0);
+        census.note_spec(4, 8, 20, 0, ShapeFamily::Fused);
         let line = census
             .finish_round(at(base, 60_000), true, None)
             .expect("the interval is due");
@@ -599,10 +630,10 @@ mod tests {
         let base = Instant::now();
         let mut census = RoundCensus::new_at(base);
         census.begin_round();
-        census.note_spec(4, 8, 20, 5);
+        census.note_spec(4, 8, 20, 5, ShapeFamily::Fused);
         assert!(census.finish_round(at(base, 500), true, None).is_none());
         census.begin_round();
-        census.note_spec(8, 8, 64, 9);
+        census.note_spec(8, 8, 64, 9, ShapeFamily::Fused);
         let line = census
             .flush(at(base, 1_000))
             .expect("the partial interval has one launch");
@@ -619,10 +650,10 @@ mod tests {
         let base = Instant::now();
         let mut census = RoundCensus::new_at(base);
         census.begin_round();
-        census.note_spec(8, 8, 128, 9);
+        census.note_spec(8, 8, 128, 9, ShapeFamily::Fused);
         assert_eq!(census.finish_round(at(base, 100), false, None), None);
         census.begin_round();
-        census.note_spec(4, 8, 64, 4);
+        census.note_spec(4, 8, 64, 4, ShapeFamily::Fused);
         let line = census
             .finish_round(at(base, 61_000), true, None)
             .expect("the interval is due");
@@ -641,9 +672,9 @@ mod tests {
         let base = Instant::now();
         let mut census = RoundCensus::new_at(base);
         census.begin_round();
-        census.note_spec(8, 8, 128, 9);
+        census.note_spec(8, 8, 128, 9, ShapeFamily::Fused);
         census.begin_round();
-        census.note_spec(4, 8, 64, 4);
+        census.note_spec(4, 8, 64, 4, ShapeFamily::Fused);
         let line = census
             .finish_round(at(base, 60_000), true, None)
             .expect("the interval is due");
@@ -720,25 +751,11 @@ mod tests {
         assert!(line.ends_with(" final=1"), "{line}");
     }
 
-    /// Only rank 0 keeps the counter, and the opt-out spelling is accepted.
+    /// Only rank 0 keeps the per-minute census counter.
     #[test]
-    fn the_census_is_leader_only_and_can_be_switched_off() {
-        use std::ffi::OsStr;
-
-        assert!(RoundCensus::from_flags(0, None).is_some());
-        assert!(RoundCensus::from_flags(1, None).is_none());
-        assert!(RoundCensus::from_flags(3, None).is_none());
-        for off in ["0", "off", "OFF", "false", "no"] {
-            assert!(
-                RoundCensus::from_flags(0, Some(OsStr::new(off))).is_none(),
-                "{off}"
-            );
-        }
-        for on in ["1", "on", "yes", ""] {
-            assert!(
-                RoundCensus::from_flags(0, Some(OsStr::new(on))).is_some(),
-                "{on}"
-            );
-        }
+    fn the_census_is_leader_only() {
+        assert!(RoundCensus::for_rank(0).is_some());
+        assert!(RoundCensus::for_rank(1).is_none());
+        assert!(RoundCensus::for_rank(3).is_none());
     }
 }

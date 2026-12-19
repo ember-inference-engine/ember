@@ -12,31 +12,104 @@ use crate::mtp_serve::ServingLane;
 use ember_core::completion::RecordHeader;
 use ember_core::mtp::Record;
 
+/// Device address, full row byte length, and mapped-host flag for one staged
+/// MTP admission row (`frame`, `slot`).
+pub(crate) fn admission_row_span_and_mapped(
+    s: &Session,
+    frame: usize,
+    slot: i64,
+) -> Result<(u64, usize, bool)> {
+    let (layout, base_va, mapped) = completion_table_span_and_mapped(s)?;
+    require_completion_table_capacity(s, &layout)?;
+    let slot = usize::try_from(slot)
+        .ok()
+        .filter(|&slot| slot < layout.lanes())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "completion record slot {slot} is outside the package's {} lanes",
+                layout.lanes()
+            )
+        })?;
+    if frame >= layout.frames() {
+        anyhow::bail!(
+            "completion table has {} frame(s); launch named frame {frame}",
+            layout.frames()
+        );
+    }
+    let row = layout.row_offset(frame, slot).ok_or_else(|| {
+        anyhow::anyhow!("completion table has no row for frame {frame} slot {slot}")
+    })?;
+    let row_bytes = layout.row_bytes();
+    if row.saturating_add(row_bytes) > layout.table_bytes() {
+        anyhow::bail!("completion record row for frame {frame} slot {slot} exceeds table size");
+    }
+    Ok((base_va + row as u64, row_bytes, mapped))
+}
+
 /// Read the admission record row `slot` of `frame` holds for request
-/// `generation` over a `prompt_len`-token prompt.
-pub(crate) fn read_admission_record(
+/// `generation` over a `prompt_len`-token prompt, keeping initial fallback
+/// copies and recopies stream-ordered on `stream` (`Via::Stream` when
+/// `stream != 0`) and boundedly recovering wholly or partly unlanded copies
+/// once via `writer_stream::recover_header` (matching
+/// `read_record_header_on_stream_or_ahead`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_admission_record_on_stream_or_ahead(
     s: &Session,
     frame: usize,
     slot: i64,
     generation: i64,
     prompt_len: usize,
+    rank: usize,
+    stream: u64,
+    mut ahead: Option<(readback::Ahead, &mut Option<ember_cuda::Pinned>)>,
 ) -> Result<Record> {
+    let allow_recovery = std::cell::Cell::new(stream != 0);
     admission_record(slot, generation, prompt_len, || {
-        read_admission_row(s, frame, slot)
+        read_admission_row_on_stream_or_ahead(
+            s,
+            frame,
+            slot,
+            rank,
+            stream,
+            &allow_recovery,
+            ahead.take(),
+        )
     })
 }
 
 /// Read both the header and full ABI record of one admission row from a single
-/// synchronous device copy (instead of separate 64 B header and 192 B row
-/// copies of the same device offset), preserving `read_completion_header`'s
-/// context-rebind retry and exact capacity-check error order.
-fn read_admission_row(s: &Session, frame: usize, slot: i64) -> AdmissionCopy {
+/// device copy (reusing `ahead` when present and matching, instead of separate
+/// 64 B header and 192 B row copies of the same device offset), keeping copies
+/// stream-ordered on `stream` when provided and preserving exact capacity-check
+/// error order.
+fn read_admission_row_on_stream_or_ahead(
+    s: &Session,
+    frame: usize,
+    slot: i64,
+    rank: usize,
+    stream: u64,
+    allow_recovery: &std::cell::Cell<bool>,
+    mut ahead: Option<(readback::Ahead, &mut Option<ember_cuda::Pinned>)>,
+) -> AdmissionCopy {
     let (va, row, layout) = match record_row_va_at(s, Some(frame), slot) {
         Ok(found) => found,
         Err(error) => return (Err(error), Err(anyhow::anyhow!("admission row skipped"))),
     };
     if let Err(cap_err) = require_completion_table_capacity(s, &layout) {
-        return (read_record_header_at(s, frame, slot), Err(cap_err));
+        let header = if stream != 0 {
+            readback::read_record_header_on_stream_or_ahead(
+                s,
+                frame,
+                slot,
+                rank,
+                stream,
+                allow_recovery,
+                None,
+            )
+        } else {
+            read_record_header_at(s, frame, slot)
+        };
+        return (header, Err(cap_err));
     }
     let row_bytes = layout.row_bytes();
     const INLINE_ROW_BYTES: usize = 256;
@@ -49,14 +122,35 @@ fn read_admission_row(s: &Session, frame: usize, slot: i64) -> AdmissionCopy {
         &mut heap
     };
     let site = readback::Site::CompletionHeader;
-    if let Err(error) = readback::read_completion_header(
-        dst,
-        |buf| s.readback().read(site, buf, va),
-        |buf| {
-            s.readback()
-                .read_in_context(site, s.cuda.context_handle(), buf, va)
-        },
-    ) {
+    let read_res = if stream != 0 {
+        let first = s
+            .readback()
+            .read_on_or_ahead(site, Some(stream), ahead.take(), dst, va);
+        if first.is_ok() || !allow_recovery.get() {
+            first
+        } else if let Some(permit) = readback::writer_stream::RecoverySlot::claim(rank) {
+            readback::read_mtp_restore_header(
+                dst,
+                |_| first,
+                |buf| {
+                    allow_recovery.set(false);
+                    readback::writer_stream::recover_header(s, permit, stream, va, buf)
+                },
+            )
+        } else {
+            first
+        }
+    } else {
+        readback::read_completion_header(
+            dst,
+            |buf| s.readback().read_or_ahead(site, ahead.take(), buf, va),
+            |buf| {
+                s.readback()
+                    .read_in_context(site, s.cuda.context_handle(), buf, va)
+            },
+        )
+    };
+    if let Err(error) = read_res {
         return (Err(error), Err(anyhow::anyhow!("admission row skipped")));
     }
     let Some(one_row) = RecordLayout::from_shape(&[layout.words() as u64]) else {
@@ -218,6 +312,10 @@ mod tests {
         (admitted, left)
     }
 
+    /// RO ABORT 3 on #603: `MTP admission row for slot 0 names generation 1,
+    /// expected 32` aborted the world at C1@128k. A copy whose record still
+    /// shows the staging buffer's old first word is copied again, and the
+    /// fresh copy is admitted.
     #[test]
     fn an_admission_copy_that_names_another_generation_is_copied_again() {
         let (fresh_header, fresh) = row(32);
@@ -242,6 +340,11 @@ mod tests {
         assert_eq!(left, 1, "one read and RECOPY_LIMIT copies");
     }
 
+    /// RO READBACK ALL on #603: a copy of this generation's row that still
+    /// holds an earlier chunk's counters passed the generation-only settle and
+    /// the lane refused it (`admission counters consumed=64 generated=0 do not
+    /// match prompt=91 generated=1`). It is copied again, and the fresh copy is
+    /// admitted.
     #[test]
     fn an_admission_copy_with_an_earlier_chunks_counters_is_copied_again() {
         let (admitted, left) = admit(vec![earlier_chunk(), row(32)]);
@@ -264,6 +367,10 @@ mod tests {
         assert_eq!(left, 1, "one read and RECOPY_LIMIT copies");
     }
 
+    /// #1014 off-arm abort class: a waited copy that still holds zeroed bytes
+    /// fails to decode (`generation 0 is not positive`). It was returned as
+    /// the read's error before the settle loop saw it; it is copied again,
+    /// and the fresh copy is admitted.
     #[test]
     fn an_admission_copy_whose_header_does_not_decode_is_copied_again() {
         let (decision, left) = decide(vec![zeroed(), row(32)]);
@@ -336,6 +443,40 @@ mod tests {
             let (z_header, z_record) = decode_admission_row(&zeros, &layout, &one_row, row_off);
             assert!(header_does_not_decode(&z_header.unwrap_err()));
             assert!(z_record.is_err());
+        }
+    }
+
+    #[test]
+    fn ahead_admission_copy_skips_sync_when_fresh_and_recopies_when_stale() {
+        // Fresh read-ahead is consumed on attempt 0 without touching the sync fallback.
+        let mut ahead = Some(row(32));
+        let mut sync_reads = 0usize;
+        let rec = admission_record(0, 32, 91, || {
+            ahead.take().unwrap_or_else(|| {
+                sync_reads += 1;
+                row(32)
+            })
+        })
+        .expect("fresh ahead admitted");
+        assert_eq!(rec.generation, 32);
+        assert_eq!(rec.sampled, 40);
+        assert_eq!(sync_reads, 0, "fresh ahead must not trigger sync D2H");
+
+        // Stale read-ahead (wrong generation, earlier chunk, or zeroed bytes) is
+        // consumed once, and `settle_read` retries through the synchronous path.
+        for stale_ahead in [row(1), earlier_chunk(), zeroed()] {
+            let mut ahead = Some(stale_ahead);
+            let mut sync_reads = 0usize;
+            let rec = admission_record(0, 32, 91, || {
+                ahead.take().unwrap_or_else(|| {
+                    sync_reads += 1;
+                    row(32)
+                })
+            })
+            .expect("sync retry admits fresh copy");
+            assert_eq!(rec.generation, 32);
+            assert_eq!(sync_reads, 1, "stale ahead must fall back once to sync D2H");
+            assert!(ahead.is_none());
         }
     }
 }

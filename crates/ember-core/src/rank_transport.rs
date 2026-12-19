@@ -1,6 +1,6 @@
 //! The multi-rank launch/transport contract, as a pure state machine.
 //!
-//!   describes two shapes:
+//! `docs/57-scaling-design.md` §3.4-§3.9 describes two shapes:
 //!
 //! * **same-process TP** — N rank threads in one process, one coordinator, shared
 //!   host staging, one scheduler/sampling site, graph execution replicated per
@@ -23,8 +23,8 @@
 //! **no production transport, no CUDA context and no collective**.
 //! `crate::rank::package::plan_rank` is the product selection seam; the CLI
 //! refuses a selected multi-rank rank after verification until TP-5. See
-//!  and
-//!  for the explicit non-claims.
+//! `docs/77-rank-safety-implementation.md` and
+//! `docs/79-rank-launch-slice2.md` for the explicit non-claims.
 
 use crate::rank::{DeviceSet, LayoutDigest, RankId, RankPlacements, Topology, World};
 use serde::{Deserialize, Serialize};
@@ -96,7 +96,7 @@ impl Staging {
 }
 
 /// One lane's completion record. Every rank must return the same values for the
-/// same fence/slot before a step is published.
+/// same fence/slot before a step is published (`docs/57` §3.4 step 4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneRecord {
     pub slot: u32,
@@ -638,7 +638,7 @@ impl<T: Transport> Coordinator<T> {
 
     /// DRAIN every rank, then RELEASE. A poisoned world refuses to drain; the
     /// caller leaves the transport/owner leaked rather than freeing memory the
-    /// GPU may still reference.
+    /// GPU may still reference (`docs/57` §3.8).
     pub fn drain(&mut self) -> Result<(), LaunchError> {
         if !self.world.admits() {
             return Err(self.poisoned_error());
@@ -785,7 +785,7 @@ fn lowest(mut failures: Vec<(RankId, String)>) -> (RankId, String) {
 }
 
 /// The first per-slot difference between two COMPLETE record sets, mirroring
-/// the rank simulator's `_record_difference`. `None` when equal; a slot
+/// `tools/scaling/rank_sim.py::_record_difference`. `None` when equal; a slot
 /// present on only one side is reported as a missing-slot difference, with the
 /// record-count clause prefixed only when the two lane counts really differ.
 pub(crate) fn first_record_difference(

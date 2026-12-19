@@ -1,3 +1,20 @@
+//! The speculative wave reads the completion frame its launch staged.
+//!
+//! The #1014 card (`--exact-resume`, TP4, `bc8415c4`) stopped a whole world at
+//! `packed-speculative…` with `RoundFault::Width { record: 1, graph: 8 }` on
+//! rank 3 alone: the wave had read the frame the round did **not** write. That
+//! frame still held the request's prompt-end snapshot — a width-1 state row
+//! with the request's own generation and a sequence above the admission
+//! record's — so the row witness accepted it as a later publication.
+//!
+//! Two seams are covered here, both deterministically:
+//!
+//! * the ladder's rows: the lane's `last_sequence` fence is the ladder's last
+//!   rung, not its admission record, so a state row can never look like a
+//!   round (the real `stage_mtp_lane`/`finish_mtp_lane` path);
+//! * the wave readback: the frame is a property of the launch (`Report::frame`),
+//!   never of the table copy, and a copy whose bound rows are not this launch's
+//!   later publications is copied again (`read_spec_wave`).
 use super::*;
 
 const PAGE: usize = 128;
@@ -319,6 +336,62 @@ fn without_exact_resume_the_fence_is_the_admission_record() {
     );
 }
 
+#[test]
+fn masked_wave_copies_and_commits_only_the_submitted_physical_span() {
+    let (a, mut dev_a) = mtp_seam_lane(7, 53, 900, 4, 512);
+    let (b, mut dev_b) = mtp_seam_lane(8, 53, 901, 7, 512);
+    let catalog = mtp_seam_catalog();
+    let mut plan = catalog
+        .plan(&[a.clone(), b.clone()], catalog.max_width())
+        .unwrap();
+    let slots = [15, 8, 0, 6];
+    let mut lanes = [a.clone(), a, b.clone(), b];
+    plan.lengths = vec![None, plan.lengths[0], None, plan.lengths[1]];
+    plan.submitted = vec![1, 3];
+
+    let layout = table_layout();
+    let frame = 1;
+    let (commits, _) =
+        crate::mtp_batch::run_wave_with_plan(&mut lanes, &slots, &plan, |plan, lanes| {
+            let record = |dev: &mut ember_core::mtp::DeviceLane, lane: usize, token| {
+                let drafts = vec![40; plan.lengths[lane].unwrap() - 1];
+                dev.round(&plan.named.graph, &lanes[lane].limits, &drafts, 0, token)
+            };
+            let device = mtp_seam_record_table(
+                layout,
+                &[
+                    (frame, 8, record(&mut dev_a, 1, 30)),
+                    (frame, 6, record(&mut dev_b, 3, 31)),
+                ],
+            );
+            let span = crate::session::CompletionRows::submitted(&plan.submitted, &slots)
+                .range(layout, frame)
+                .unwrap();
+            assert_eq!(
+                span,
+                layout.row_offset(frame, 6).unwrap()..layout.row_offset(frame, 9).unwrap()
+            );
+            let mut copies = 0;
+            let read = crate::serve::mtp::read_spec_wave(frame, plan, lanes, &slots, || {
+                copies += 1;
+                let mut table = vec![0xff; layout.table_bytes()];
+                table[span.clone()].copy_from_slice(&device[span.clone()]);
+                let idle = crate::session::PENDING_UNLANDED;
+                Ok((layout, frame, table, vec![idle, 30, idle, 31]))
+            })
+            .unwrap();
+            assert_eq!(copies, 1);
+            Ok(read)
+        })
+        .unwrap();
+    use crate::mtp_batch::LaneCommit::{Committed, Idle};
+    let [Idle, Committed(a), Idle, Committed(b)] = commits.as_slice() else {
+        panic!("unexpected lane commits: {commits:?}");
+    };
+    assert_eq!(a.publish.published, vec![30]);
+    assert_eq!(b.publish.published, vec![31]);
+}
+
 /// The wave reads the frame its launch staged, whatever frame the copy claims.
 ///
 /// `report.frame` is `completion_frame(plan, seq)`, which `plan_graph` stages as
@@ -351,16 +424,10 @@ fn a_wave_reads_the_frame_its_launch_staged() {
         staged, snapshot.frame,
         "the round writes the frame the snapshot did not"
     );
-    let mut device = ember_core::mtp::DeviceLane::new(
-        GENERATION,
-        snapshot.sequence,
-        PROMPT,
-        FIRST,
-        &lane.limits,
-    );
-    let round = device.round(&plan.named.graph, &lane.limits, &[], 0, 20);
-    assert_eq!(round.sequence, sequence);
-    assert_eq!(round.width, graph_width);
+    let (_, mut device) = mtp_seam_lane(GENERATION, PROMPT, FIRST, 8, 512);
+    let mut round = device.round(&plan.named.graph, &lane.limits, &[], 0, 20);
+    round.sequence = sequence;
+    round.width = graph_width;
     let table = mtp_seam_record_table(
         layout,
         &[

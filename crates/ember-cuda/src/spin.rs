@@ -1,5 +1,5 @@
 //! Spin budgets for the host waits that park on a condvar: the launch gate,
-//! the launch-plan boards and the admission boundary.
+//! the launch-plan boards and the admission boundary (#998).
 //!
 //! A wait spins in two stages before it parks:
 //! 1. Tight `spin_loop` up to [`SpinBudget::tight`] catches lockstep arrivals
@@ -8,20 +8,18 @@
 //!    on oversubscribed cores while still re-syncing after a brief preemption
 //!    instead of falling into a sustained futex-convoy loop.
 //!
-//! The defaults are the historical constants (25 µs tight, 200 µs total for
-//! the barriers, no admission spin). The switches exist so a card A/B can
-//! move them; each is read once per process.
+//! Barriers spin for up to 1 ms, including a 200 µs tight phase. Admission
+//! waits spin up to 200 µs. Zero parks immediately.
 
-use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-/// The historical tight-spin phase, in µs.
-pub const DEFAULT_TIGHT_US: u64 = 25;
-/// The historical barrier spin budget (tight + yield), in µs.
-pub const DEFAULT_BARRIER_US: u64 = 200;
-/// The historical admission spin: none, park at once.
-pub const DEFAULT_ADMIT_US: u64 = 0;
-/// The largest budget a switch can ask for, in µs (one minute). Every wait's
+/// Tight polling before switching to cooperative yields, in µs.
+pub const DEFAULT_TIGHT_US: u64 = 200;
+/// Total barrier spin budget (tight + yield), in µs.
+pub const DEFAULT_BARRIER_US: u64 = 1_000;
+/// Total admission protocol spin budget, in µs.
+pub const DEFAULT_ADMIT_US: u64 = 200;
+/// The largest budget a caller can ask for, in µs (one minute). Every wait's
 /// own deadline cuts a spin shorter; the cap keeps `Instant + total` finite.
 pub const MAX_SPIN_US: u64 = 60_000_000;
 
@@ -56,25 +54,15 @@ impl SpinBudget {
         }
     }
 
-    /// The launch gate's and the launch-plan boards' budget:
-    /// `EMBER_BARRIER_TIGHT_US` / `EMBER_BARRIER_SPIN_US`, read once.
-    pub fn barrier() -> Self {
-        static BARRIER: LazyLock<SpinBudget> =
-            LazyLock::new(|| SpinBudget::from_us(tight_us(), barrier_us()));
-        *BARRIER
+    /// The launch gate's and the launch-plan boards' budget: 200 µs tight,
+    /// 1 ms total (#998).
+    pub const fn barrier() -> Self {
+        Self::from_us(DEFAULT_TIGHT_US, DEFAULT_BARRIER_US)
     }
 
-    /// The admission boundary's budget: `EMBER_ADMIT_SPIN_US` with the
-    /// barriers' tight phase, read once.
-    pub fn admit() -> Self {
-        static ADMIT: LazyLock<SpinBudget> = LazyLock::new(|| {
-            let total = parse_us(
-                std::env::var("EMBER_ADMIT_SPIN_US").ok().as_deref(),
-                DEFAULT_ADMIT_US,
-            );
-            SpinBudget::from_us(tight_us(), total)
-        });
-        *ADMIT
+    /// The admission boundary's budget: 200 µs tight / total (#998).
+    pub const fn admit() -> Self {
+        Self::from_us(DEFAULT_TIGHT_US, DEFAULT_ADMIT_US)
     }
 
     /// Whether this budget parks at once.
@@ -117,52 +105,26 @@ impl SpinBudget {
     }
 }
 
-fn tight_us() -> u64 {
-    parse_us(
-        std::env::var("EMBER_BARRIER_TIGHT_US").ok().as_deref(),
-        DEFAULT_TIGHT_US,
-    )
-}
-
-fn barrier_us() -> u64 {
-    parse_us(
-        std::env::var("EMBER_BARRIER_SPIN_US").ok().as_deref(),
-        DEFAULT_BARRIER_US,
-    )
-}
-
-/// A µs switch value: a decimal `u64`, surrounding whitespace allowed.
-/// Unset, empty or anything else is `default`.
-pub fn parse_us(raw: Option<&str>, default: u64) -> u64 {
-    raw.and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(default)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn unset_or_invalid_values_keep_the_historical_defaults() {
-        for default in [DEFAULT_BARRIER_US, DEFAULT_ADMIT_US, DEFAULT_TIGHT_US] {
-            assert_eq!(parse_us(None, default), default);
-            assert_eq!(parse_us(Some(""), default), default);
-            assert_eq!(parse_us(Some("-5"), default), default);
-            assert_eq!(parse_us(Some("2ms"), default), default);
-            assert_eq!(parse_us(Some("1.5"), default), default);
-        }
-        assert_eq!(parse_us(None, DEFAULT_BARRIER_US), 200);
-        assert_eq!(parse_us(None, DEFAULT_ADMIT_US), 0);
-        assert_eq!(parse_us(None, DEFAULT_TIGHT_US), 25);
-    }
-
-    #[test]
-    fn explicit_values_are_honoured() {
-        for default in [DEFAULT_BARRIER_US, DEFAULT_ADMIT_US, DEFAULT_TIGHT_US] {
-            assert_eq!(parse_us(Some("0"), default), 0);
-            assert_eq!(parse_us(Some("1000"), default), 1000);
-            assert_eq!(parse_us(Some(" 1000\n"), default), 1000);
-        }
+    fn fixed_serving_budgets_match_the_measured_defaults() {
+        assert_eq!(
+            SpinBudget::barrier(),
+            SpinBudget {
+                tight: Duration::from_micros(200),
+                total: Duration::from_micros(1_000),
+            }
+        );
+        assert_eq!(
+            SpinBudget::admit(),
+            SpinBudget {
+                tight: Duration::from_micros(200),
+                total: Duration::from_micros(200),
+            }
+        );
     }
 
     #[test]
@@ -170,8 +132,8 @@ mod tests {
         assert_eq!(
             SpinBudget::from_us(DEFAULT_TIGHT_US, DEFAULT_BARRIER_US),
             SpinBudget {
-                tight: Duration::from_micros(25),
-                total: Duration::from_micros(200),
+                tight: Duration::from_micros(200),
+                total: Duration::from_micros(1_000),
             }
         );
         let pure = SpinBudget::from_us(1_000, 300);

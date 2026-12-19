@@ -1,6 +1,14 @@
 //! The dense/joiner/speculative launch ladders and `plan_ladder`; moved out of `serve.rs` unchanged (wave 0).
 use super::*;
 mod catalogue;
+pub(crate) use catalogue::effective_boot_seed_margin;
+#[cfg(test)]
+pub(crate) use catalogue::narrow_graph_batch_capacity;
+
+enum PrefetchedLadderGraph<'a> {
+    Prebuilt(crate::session::graph_parallel::ReadyPrebuiltGraph<'a>),
+    Loaded(crate::session::graph_batch::LoadedGraph),
+}
 
 /// The catalogue's seed priority. The first short request names the state
 /// family; a cold long prompt names `prefill4096`; everything else seats behind
@@ -23,15 +31,20 @@ pub(crate) enum SeedPriority {
 
 /// Whether the boot uploads this graph family's executable to the device.
 ///
-/// The upload runs in the seed pass before the first dispatch job: the 4k rung
-/// before `/health`, every other prefill rung in the tier-two pass after it.
-/// `cuGraphLaunch` uploads an executable lazily inside its first launch, so the
-/// prefill family is the one the first long request pays; state, resume,
-/// speculative and media graphs are first launched after a request has already
-/// warmed the device, or are tiny. Keeping the list to prefill bounds the boot
-/// cost to the family the measurement names.
+/// The upload runs asynchronously on `self.stream` during the seed pass so GPU
+/// DMA overlaps with CPU graph construction and instantiation: the 4k prefill
+/// rung uploads before `/health`, and every other prefill rung plus the
+/// tier-two speculative families (`SpecStart` and `Speculative`) upload in the
+/// tier-two pass after `/health` and before the first dispatch job.
+/// `cuGraphLaunch` would otherwise pay a blocking lazy upload on the first
+/// launch of each speculative rung (50-300 ms spikes on decode batch-size
+/// transitions); state, resume, media, and rest graphs are tiny or rarely
+/// touched and remain lazy.
 pub(crate) fn uploads_at_boot(priority: SeedPriority) -> bool {
-    priority == SeedPriority::Prefill
+    matches!(
+        priority,
+        SeedPriority::Prefill | SeedPriority::SpecStart | SeedPriority::Speculative
+    )
 }
 
 impl SeedPriority {
@@ -267,15 +280,22 @@ fn seed_priority(name: &str, kind: u64, spec_start: bool) -> SeedPriority {
     }
 }
 
-/// The smallest twin of one kind: the plain name when the package declares
-/// one, otherwise the smallest `-no-mtp` twin. This mirrors
+/// The smallest non-narrow twin of one kind: the plain name when the package
+/// declares one, otherwise the smallest `-no-mtp` twin. This mirrors
 /// `contract_stage::smallest_twin`'s choice for the rung a request ladder
 /// names, so the tier-one set cannot drift from the first request's ladder.
-fn smallest_twin_name(graphs: &[ember_core::GraphContract], kind: u64) -> Option<String> {
+pub(in crate::serve) fn smallest_twin_name(
+    graphs: &[ember_core::GraphContract],
+    kind: u64,
+) -> Option<String> {
     let pick = |plain: bool| {
         graphs
             .iter()
-            .filter(|graph| graph.kind == kind && graph.name.ends_with("-no-mtp") != plain)
+            .filter(|graph| {
+                graph.kind == kind
+                    && !ember_core::is_narrow_graph_name(&graph.name)
+                    && graph.name.ends_with("-no-mtp") != plain
+            })
             .min_by_key(|graph| name_width(&graph.name).unwrap_or(u32::MAX))
             .map(|graph| graph.name.clone())
     };
@@ -296,7 +316,10 @@ fn first_turn_inits(graphs: &[ember_core::GraphContract]) -> std::collections::B
     {
         names.insert("init1".to_string());
     }
-    if let Some(first) = graphs.iter().find(|graph| graph.kind == kind::INIT) {
+    if let Some(first) = graphs
+        .iter()
+        .find(|graph| graph.kind == kind::INIT && !ember_core::is_narrow_graph_name(&graph.name))
+    {
         names.insert(first.name.clone());
     }
     if let Some(smallest) = smallest_twin_name(graphs, kind::INIT) {
@@ -307,7 +330,8 @@ fn first_turn_inits(graphs: &[ember_core::GraphContract]) -> std::collections::B
 
 /// Bytes one instantiated graph is expected to hold.
 ///
-/// Measurements on a DeepSeek package give a conservative bound: six decode graphs
+/// The anchor is the boot ladders' measured resident deltas on the reference
+/// package (`receipts-609/ab-arms-B-mtp-server.log.gz`): six decode graphs
 /// (1,464–1,627 nodes) hold 28 MiB, four joiner prefill rungs (2,837–3,503
 /// nodes) hold 46 MiB, and eight speculative graphs (1,748–1,828 nodes) hold
 /// 40 MiB — 2.9–3.5 KiB per node. 4 KiB is the ceiling of those ratios, so the
@@ -325,17 +349,38 @@ pub(crate) fn catalogue_graph_bytes(nodes: usize) -> u64 {
     (nodes as u64).saturating_mul(GRAPH_BYTES_PER_NODE)
 }
 
+/// Maximum number of seeded graphs between `cuMemGetInfo` probes while free
+/// memory remains well above `PLANE_FREE_MARGIN`.
+pub(crate) const SEED_PROBE_INTERVAL: usize = 16;
+
+/// Minimum free-memory cushion above `PLANE_FREE_MARGIN` required to defer a
+/// per-graph `cuMemGetInfo` probe; inside this band every graph probes.
+pub(crate) const SEED_PROBE_MIN_BAND: u64 = 256 << 20;
+
 /// The free-memory ledger a catalogue pass spends against. One rule decides
-/// whether a graph fits; the pass rebases `free` from `cuMemGetInfo` after
-/// every build, and a CPU test drives the same rule with a synthetic budget.
+/// whether a graph fits; the pass charges conservatively between probes and
+/// rebases `free` from `cuMemGetInfo` at family anchors, every
+/// [`SEED_PROBE_INTERVAL`] graphs, and on every graph once estimated headroom
+/// enters the safety band above `margin`.
 pub(crate) struct SeedLedger {
     free: u64,
+    last_probed_free: u64,
     margin: u64,
+    max_observed_cost: u64,
+    unprobed_count: usize,
+    unprobed_bytes: u64,
 }
 
 impl SeedLedger {
     pub(crate) fn new(free: u64, margin: u64) -> Self {
-        Self { free, margin }
+        Self {
+            free,
+            last_probed_free: free,
+            margin,
+            max_observed_cost: 0,
+            unprobed_count: 0,
+            unprobed_bytes: 0,
+        }
     }
 
     /// Whether a graph costing `cost` bytes fits above the allocator margin.
@@ -343,9 +388,276 @@ impl SeedLedger {
         self.free.saturating_sub(self.margin) >= cost
     }
 
-    /// Replace the estimate with the device's live free memory.
+    /// Charge `cost` to the ledger; false leaves it unchanged. The budget test
+    /// drives this; the boot path charges conservatively between probes and
+    /// rebases from `cuMemGetInfo` on every probe.
+    #[cfg(test)]
+    pub(crate) fn spend(&mut self, cost: u64) -> bool {
+        if self.fits(cost) {
+            self.free -= cost;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Conservatively charge a freshly instantiated graph against the last
+    /// real probe until the next `cuMemGetInfo` rebase.
+    pub(crate) fn charge_unprobed(&mut self, estimate: u64) {
+        let charge = estimate.max(self.max_observed_cost);
+        self.unprobed_count = self.unprobed_count.saturating_add(1);
+        self.unprobed_bytes = self.unprobed_bytes.saturating_add(charge);
+        self.free = self.last_probed_free.saturating_sub(self.unprobed_bytes);
+    }
+
+    /// Whether a real `cuMemGetInfo` probe is required now. Always probes on
+    /// family anchors (`force_measure`), every [`SEED_PROBE_INTERVAL`] graphs,
+    /// and whenever estimated remaining headroom above `margin` enters the
+    /// safety band `max(256 MiB, 4 * max(estimate, max_observed_cost))`.
+    pub(crate) fn needs_probe(&self, estimate: u64, force_measure: bool) -> bool {
+        if force_measure || self.unprobed_count >= SEED_PROBE_INTERVAL {
+            return true;
+        }
+        let worst = estimate.max(self.max_observed_cost);
+        let band = worst.saturating_mul(4).max(SEED_PROBE_MIN_BAND);
+        self.free <= self.margin.saturating_add(band)
+    }
+
+    /// Number of seeded graphs accumulated since the last real `cuMemGetInfo`.
+    pub(crate) fn unprobed_count(&self) -> usize {
+        self.unprobed_count
+    }
+
+    /// Most recent live free memory reported by `cuMemGetInfo`.
+    pub(crate) fn last_probed_free(&self) -> u64 {
+        self.last_probed_free
+    }
+
+    /// Replace the estimate with the device's live free memory and update the
+    /// single-graph high-water mark from the measured drop.
     pub(crate) fn rebase(&mut self, free: u64) {
+        let delta = self.last_probed_free.saturating_sub(free);
+        let per_graph = if self.unprobed_count <= 1 {
+            delta
+        } else {
+            delta.div_ceil(self.unprobed_count as u64)
+        };
+        self.max_observed_cost = self.max_observed_cost.max(per_graph);
         self.free = free;
+        self.last_probed_free = free;
+        self.unprobed_count = 0;
+        self.unprobed_bytes = 0;
+    }
+}
+
+/// Failure from a [`LadderBudget`] pre-build, mid-ladder, or final VRAM check.
+#[derive(Debug)]
+pub(crate) enum LadderProbeErr<E> {
+    Probe(E),
+    Refusal(crate::decode_ladder::FitRefusal),
+}
+
+/// VRAM headroom tracker for all-or-nothing boot ladders (`decode`, `joiner`,
+/// `speculative`, and `build_speculative_twins`), batching `cuMemGetInfo`
+/// probes through [`SeedLedger`] when headroom is ample while dropping back to
+/// per-graph probing inside the safety band and always probing at completion
+/// before committing.
+pub(crate) struct LadderBudget {
+    free_before: u64,
+    margin: u64,
+    per_graph: u64,
+    ledger: SeedLedger,
+}
+
+impl LadderBudget {
+    pub(crate) fn new(free_before: u64, margin: u64) -> Self {
+        Self {
+            free_before,
+            margin,
+            per_graph: crate::decode_ladder::FIRST_GRAPH_FLOOR,
+            ledger: SeedLedger::new(free_before, margin),
+        }
+    }
+
+    /// Estimated remaining free VRAM (exact after any live `cuMemGetInfo`
+    /// probe, conservatively decremented between probes).
+    #[inline]
+    pub(crate) fn estimated_free(&self) -> u64 {
+        self.ledger.free
+    }
+
+    /// Pre-build headroom gate before instantiating the next graph.
+    ///
+    /// If conservative unprobed charges trigger a refusal while
+    /// `unprobed_count > 0`, refreshes live free VRAM once through `probe`
+    /// before refusing so conservative estimation never falsely rolls back a
+    /// ladder that fits.
+    pub(crate) fn check_before<E>(
+        &mut self,
+        built_count: usize,
+        index_1based: usize,
+        remaining: usize,
+        probe: impl FnOnce() -> std::result::Result<u64, E>,
+    ) -> std::result::Result<(), LadderProbeErr<E>> {
+        if let Err(refusal) = crate::decode_ladder::fits(
+            self.estimated_free(),
+            self.margin,
+            self.per_graph,
+            index_1based,
+            remaining,
+        ) {
+            if self.ledger.unprobed_count() == 0 {
+                return Err(LadderProbeErr::Refusal(refusal));
+            }
+            let live_free = probe().map_err(LadderProbeErr::Probe)?;
+            self.ledger.rebase(live_free);
+            if built_count > 0 {
+                let spent = self.free_before.saturating_sub(live_free);
+                self.per_graph = crate::decode_ladder::per_graph(spent, built_count);
+            }
+            crate::decode_ladder::fits(
+                live_free,
+                self.margin,
+                self.per_graph,
+                index_1based,
+                remaining,
+            )
+            .map_err(LadderProbeErr::Refusal)?;
+        }
+        Ok(())
+    }
+
+    /// Account for one freshly instantiated graph (`built_count` newly built in
+    /// this ladder). Probes live free VRAM on the first built graph (measuring
+    /// true `per_graph`), every `SEED_PROBE_INTERVAL` graphs, and whenever
+    /// estimated headroom enters the safety band.
+    pub(crate) fn record_and_maybe_probe<E>(
+        &mut self,
+        built_count: usize,
+        index_1based: usize,
+        probe: impl FnOnce() -> std::result::Result<u64, E>,
+    ) -> std::result::Result<(), LadderProbeErr<E>> {
+        self.ledger.charge_unprobed(self.per_graph);
+        if self.ledger.needs_probe(self.per_graph, built_count == 1) {
+            let free_after = probe().map_err(LadderProbeErr::Probe)?;
+            crate::decode_ladder::fits_after(free_after, self.margin, index_1based)
+                .map_err(LadderProbeErr::Refusal)?;
+            self.ledger.rebase(free_after);
+            let spent = self.free_before.saturating_sub(free_after);
+            self.per_graph = crate::decode_ladder::per_graph(spent, built_count);
+        }
+        Ok(())
+    }
+
+    /// Verify live free VRAM after the loop completes (probing once if any
+    /// trailing graphs were not probed yet) and return the measured `free_after`.
+    pub(crate) fn finish_probe<E>(
+        &mut self,
+        total_rungs: usize,
+        probe: impl FnOnce() -> std::result::Result<u64, E>,
+    ) -> std::result::Result<u64, LadderProbeErr<E>> {
+        if self.ledger.unprobed_count() > 0 {
+            let free_after = probe().map_err(LadderProbeErr::Probe)?;
+            self.ledger.rebase(free_after);
+        }
+        let free_after = self.ledger.last_probed_free();
+        crate::decode_ladder::fits_after(free_after, self.margin, total_rungs)
+            .map_err(LadderProbeErr::Refusal)?;
+        Ok(free_after)
+    }
+}
+
+/// Tracks asynchronous `cuGraphUpload` calls enqueued during one boot ladder
+/// pass, overlapping GPU DMA upload of graph `i` with CPU `cuGraphInstantiate`
+/// of graph `i + 1` and draining `self.stream` only at live `mem_info` probe
+/// boundaries, rollback destruction, or ladder commit.
+#[derive(Debug, Default)]
+pub(crate) struct LadderUploadBatch {
+    uploaded: usize,
+    pending_sync: bool,
+}
+
+impl LadderUploadBatch {
+    pub(crate) const fn new() -> Self {
+        Self {
+            uploaded: 0,
+            pending_sync: false,
+        }
+    }
+
+    /// Enqueue an asynchronous `cuGraphUpload` for `exec`. Upload failures are
+    /// non-fatal (mirroring `catalogue.rs`): the instantiated executable stays
+    /// cached and its first launch pays the lazy driver upload.
+    pub(crate) fn enqueue(
+        &mut self,
+        name: &str,
+        exec: u64,
+        upload_async: impl FnOnce(u64) -> Result<()>,
+    ) -> bool {
+        match crate::session::seed_profile::measure("upload_enqueue", Some(name), || {
+            upload_async(exec)
+        }) {
+            Ok(()) => {
+                self.uploaded += 1;
+                self.pending_sync = true;
+                true
+            }
+            Err(error) => {
+                serve_err!(
+                    "[  warn  ] Graph upload.  {name} could not be uploaded ({error:#}); its \
+                     first launch pays the lazy upload"
+                );
+                false
+            }
+        }
+    }
+
+    /// Synchronize any enqueued async uploads before a live `cuMemGetInfo`
+    /// probe or before destroying executables on rollback. No-op when nothing
+    /// is pending.
+    pub(crate) fn sync_pending(&mut self, stream_sync: impl FnOnce() -> Result<()>) {
+        if !self.pending_sync {
+            return;
+        }
+        if let Err(error) = crate::session::seed_profile::measure("upload_sync", None, stream_sync)
+        {
+            serve_err!(
+                "[  warn  ] Graph upload.  stream sync after async upload failed ({error:#}); \
+                 affected launches fall back to lazy upload"
+            );
+        }
+        self.pending_sync = false;
+    }
+
+    /// Drain any pending uploads and credit `graph_uploads` on a committed
+    /// ladder pass. Returns the count uploaded in this pass.
+    pub(crate) fn commit(
+        &mut self,
+        stream_sync: impl FnOnce() -> Result<()>,
+        graph_uploads: &mut u64,
+    ) -> usize {
+        self.sync_pending(stream_sync);
+        let count = self.uploaded;
+        *graph_uploads = graph_uploads.saturating_add(count as u64);
+        self.uploaded = 0;
+        count
+    }
+
+    /// Drain any pending uploads before rolling back and destroying the
+    /// ladder's executables, leaving `graph_uploads` unchanged.
+    pub(crate) fn rollback(&mut self, stream_sync: impl FnOnce() -> Result<()>) {
+        self.sync_pending(stream_sync);
+        self.uploaded = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn uploaded(&self) -> usize {
+        self.uploaded
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn has_pending_sync(&self) -> bool {
+        self.pending_sync
     }
 }
 
@@ -504,7 +816,7 @@ impl Serving {
     /// Instantiate one graph for every captured dense decode width at boot.
     ///
     /// `ensure_built` used to build the first graph of a width inside the first
-    /// decode step: measured `build_us` 262,266 µs on a 32-lane wave.
+    /// decode step: measured `build_us` 262,266 µs on a 32-lane wave (docs/150).
     /// The ladder is now seeded into `built` for the buckets whose M22 plan the
     /// boot executable matches, so the first wave of a reachable width is a
     /// cache hit and the builder never runs on the request path.
@@ -516,20 +828,24 @@ impl Serving {
     /// built) when either check fails. A refusal is not a boot failure: every
     /// rung stays lazy, which is the old behavior.
     pub(crate) fn preinstantiate_decode_ladder(&mut self) {
-        // Width-8/16 A/B probe: force the lazy-build arm.
-        if std::env::var_os("EMBER_NO_DECODE_LADDER").is_some() {
-            serve_out!(
-                "[    OK    ] Decode ladder.  EMBER_NO_DECODE_LADDER builds each decodeN \
-                 on first use"
-            );
-            return;
-        }
+        let _ =
+            self.preinstantiate_decode_ladder_with_margin(crate::session::PLANE_FREE_MARGIN, true);
+    }
+
+    /// [`Self::preinstantiate_decode_ladder`] with an explicit free-memory
+    /// margin (`margin`). Returns `true` iff no reachable captured decode rung
+    /// was left lazy.
+    pub(crate) fn preinstantiate_decode_ladder_with_margin(
+        &mut self,
+        margin: u64,
+        allow_clamped_floor: bool,
+    ) -> bool {
         if self.decode_step.ember() {
             serve_out!(
                 "[    OK    ] Decode ladder.  --decode-step ember builds each owned \
                  decodeN on first use; the M22 package ladder is not pre-instantiated"
             );
-            return;
+            return false;
         }
         let rungs = crate::decode_ladder::rungs_with(
             &self.contracts.model,
@@ -541,7 +857,7 @@ impl Serving {
             serve_out!(
                 "[    OK    ] Decode ladder.  no captured decodeN width; keeping lazy graph builds"
             );
-            return;
+            return true;
         }
         // `Package` decode attention builds no position-dependent plan, and the
         // runtime passes no request for it; `Auto` does, and its cache key names
@@ -564,6 +880,7 @@ impl Serving {
             usize,
             Vec<u64>,
         )> = Vec::with_capacity(rungs.len());
+        let mut skipped_unstable = false;
         let rung_names: Vec<&str> = rungs.iter().map(|r| r.name.as_str()).collect();
         let loaded_rungs = crate::session::graph_batch::load_graphs_for_launch_batch(
             &mut self.s,
@@ -590,6 +907,7 @@ impl Serving {
                                      plan; keeping it lazy",
                                     rung.name
                                 );
+                                skipped_unstable = true;
                                 continue;
                             }
                         }
@@ -604,7 +922,7 @@ impl Serving {
                          keeping every rung lazy",
                         rung.name
                     );
-                    return;
+                    return false;
                 }
             }
         }
@@ -613,7 +931,7 @@ impl Serving {
                 "[    OK    ] Decode ladder.  no rung has a position-stable M22 plan; \
                  keeping lazy graph builds"
             );
-            return;
+            return false;
         }
         let free_before = match self.s.cuda.mem_info() {
             Ok((free, _total)) => free,
@@ -622,13 +940,14 @@ impl Serving {
                     "[  warn  ] Decode ladder.  CUDA free-memory probe failed ({error}); \
                      keeping every rung lazy"
                 );
-                return;
+                return false;
             }
         };
-        let margin = crate::session::PLANE_FREE_MARGIN;
+        let margin = effective_boot_seed_margin(free_before, margin, allow_clamped_floor);
         let mut inserted: Vec<String> = Vec::new();
         let mut execs: Vec<u64> = Vec::new();
-        let mut per_graph = crate::decode_ladder::FIRST_GRAPH_FLOOR;
+        let mut budget = LadderBudget::new(free_before, margin);
+        let mut uploads = LadderUploadBatch::new();
         let started = std::time::Instant::now();
         for (index, (rung, graph, build_index, seed_buckets)) in planned.iter().enumerate() {
             let remaining = planned.len() - index;
@@ -648,29 +967,32 @@ impl Serving {
             if request.is_none() && seed_keys.iter().all(|key| self.built.contains_key(key)) {
                 continue;
             }
-            let free = match self.s.cuda.mem_info() {
-                Ok((free, _total)) => free,
-                Err(error) => {
+            match budget.check_before(execs.len(), index + 1, remaining, || {
+                uploads.sync_pending(|| self.s.cuda.stream_sync(self.stream));
+                self.s.cuda.mem_info().map(|(free, _total)| free)
+            }) {
+                Ok(()) => {}
+                Err(LadderProbeErr::Refusal(refusal)) => {
                     serve_err!(
-                        "[  warn  ] Decode ladder.  free-memory probe failed at {} ({error}); \
+                        "[  warn  ] Decode ladder.  {}; rolling back {} pre-instantiated rung(s)",
+                        refusal.reason(margin),
+                        execs.len()
+                    );
+                    uploads.rollback(|| self.s.cuda.stream_sync(self.stream));
+                    self.rollback_decode_ladder(&inserted, &execs);
+                    return false;
+                }
+                Err(LadderProbeErr::Probe(error)) => {
+                    serve_err!(
+                        "[  warn  ] Decode ladder.  free-memory probe failed before {} ({error}); \
                          rolling back {} pre-instantiated rung(s)",
                         rung.name,
                         execs.len()
                     );
+                    uploads.rollback(|| self.s.cuda.stream_sync(self.stream));
                     self.rollback_decode_ladder(&inserted, &execs);
-                    return;
+                    return false;
                 }
-            };
-            if let Err(refusal) =
-                crate::decode_ladder::fits(free, margin, per_graph, index + 1, remaining)
-            {
-                serve_err!(
-                    "[  warn  ] Decode ladder.  {}; rolling back {} pre-instantiated rung(s)",
-                    refusal.reason(margin),
-                    execs.len()
-                );
-                self.rollback_decode_ladder(&inserted, &execs);
-                return;
             }
             let exec = match crate::build_loaded_graph_named(
                 &mut self.s,
@@ -689,80 +1011,96 @@ impl Serving {
                         rung.name,
                         execs.len()
                     );
+                    uploads.rollback(|| self.s.cuda.stream_sync(self.stream));
                     self.rollback_decode_ladder(&inserted, &execs);
-                    return;
+                    return false;
                 }
             };
+            uploads.enqueue(&rung.name, exec, |e| {
+                self.s.cuda.graph_upload_async(e, self.stream)
+            });
             execs.push(exec);
             for key in seed_keys {
                 if self.built.insert(key.clone(), exec).is_none() {
                     inserted.push(key);
                 }
             }
-            let free_after = match self.s.cuda.mem_info() {
-                Ok((free, _total)) => free,
-                Err(error) => {
+            match budget.record_and_maybe_probe(execs.len(), index + 1, || {
+                uploads.sync_pending(|| self.s.cuda.stream_sync(self.stream));
+                self.s.cuda.mem_info().map(|(free, _total)| free)
+            }) {
+                Ok(()) => {}
+                Err(LadderProbeErr::Probe(error)) => {
                     serve_err!(
                         "[  warn  ] Decode ladder.  free-memory probe failed after {} ({error}); \
                          rolling back {} pre-instantiated rung(s)",
                         rung.name,
                         execs.len()
                     );
+                    uploads.rollback(|| self.s.cuda.stream_sync(self.stream));
                     self.rollback_decode_ladder(&inserted, &execs);
-                    return;
+                    return false;
                 }
-            };
-            if let Err(refusal) = crate::decode_ladder::fits_after(free_after, margin, index + 1) {
-                serve_err!(
-                    "[  warn  ] Decode ladder.  {}; rolling back {} pre-instantiated rung(s)",
-                    refusal.reason(margin),
-                    execs.len()
-                );
-                self.rollback_decode_ladder(&inserted, &execs);
-                return;
+                Err(LadderProbeErr::Refusal(refusal)) => {
+                    serve_err!(
+                        "[  warn  ] Decode ladder.  {}; rolling back {} pre-instantiated rung(s)",
+                        refusal.reason(margin),
+                        execs.len()
+                    );
+                    uploads.rollback(|| self.s.cuda.stream_sync(self.stream));
+                    self.rollback_decode_ladder(&inserted, &execs);
+                    return false;
+                }
             }
-            let spent = free_before.saturating_sub(free_after);
-            per_graph = crate::decode_ladder::per_graph(spent, execs.len());
         }
-        // The last rung's post-check already read the margin, but a final read
-        // makes the success line report the same state the check admitted.
-        let free_after = match self.s.cuda.mem_info() {
-            Ok((free, _total)) => free,
-            Err(error) => {
+        let free_after = match budget.finish_probe(planned.len(), || {
+            uploads.sync_pending(|| self.s.cuda.stream_sync(self.stream));
+            self.s.cuda.mem_info().map(|(free, _total)| free)
+        }) {
+            Ok(free_after) => free_after,
+            Err(LadderProbeErr::Probe(error)) => {
                 serve_err!(
                     "[  warn  ] Decode ladder.  final free-memory probe failed ({error}); \
                      rolling back {} pre-instantiated rung(s)",
                     execs.len()
                 );
+                uploads.rollback(|| self.s.cuda.stream_sync(self.stream));
                 self.rollback_decode_ladder(&inserted, &execs);
-                return;
+                return false;
+            }
+            Err(LadderProbeErr::Refusal(refusal)) => {
+                serve_err!(
+                    "[  warn  ] Decode ladder.  {}; rolling back {} pre-instantiated rung(s)",
+                    refusal.reason(margin),
+                    execs.len()
+                );
+                uploads.rollback(|| self.s.cuda.stream_sync(self.stream));
+                self.rollback_decode_ladder(&inserted, &execs);
+                return false;
             }
         };
-        if let Err(refusal) = crate::decode_ladder::fits_after(free_after, margin, planned.len()) {
-            serve_err!(
-                "[  warn  ] Decode ladder.  {}; rolling back {} pre-instantiated rung(s)",
-                refusal.reason(margin),
-                execs.len()
-            );
-            self.rollback_decode_ladder(&inserted, &execs);
-            return;
-        }
+        let uploaded = uploads.commit(
+            || self.s.cuda.stream_sync(self.stream),
+            &mut self.graph_uploads,
+        );
         let resident = free_before.saturating_sub(free_after);
         let widths: Vec<String> = planned
             .iter()
             .map(|(rung, _, _, _)| rung.width.to_string())
             .collect();
         serve_out!(
-            "[    OK    ] Decode ladder.  {} graph(s) [{}] pre-instantiated in {:.1}s; \
-             {:.1} MiB resident (free {:.2} -> {:.2} GiB, {:.1} GiB allocator margin held)",
+            "[    OK    ] Decode ladder.  {} graph(s) [{}] pre-instantiated ({} uploaded) in \
+             {:.1}s; {:.1} MiB resident (free {:.2} -> {:.2} GiB, {:.1} GiB allocator margin held)",
             execs.len(),
             widths.join(","),
+            uploaded,
             started.elapsed().as_secs_f32(),
             resident as f64 / (1024.0 * 1024.0),
             free_before as f64 / (1024.0 * 1024.0 * 1024.0),
             free_after as f64 / (1024.0 * 1024.0 * 1024.0),
             margin as f64 / (1024.0 * 1024.0 * 1024.0),
         );
+        !skipped_unstable
     }
 
     /// Undo a partial ladder: drop every key it seeded and release every graph
@@ -784,6 +1122,18 @@ impl Serving {
     /// Instantiate the package's restore graph at boot, before the listener
     /// accepts a request.
     ///
+    /// A contract boot's `built` map starts empty (only the explicit `--graphs`
+    /// list is instantiated up front, `build_graphs` at boot) and the decode
+    /// widths are pre-instantiated above, but the restore graph is reached only
+    /// by a resume: its [`Self::ensure_built`] ran inside the first cached turn
+    /// of every boot, and that turn paid the whole graph build there. Measured
+    /// on a boot's first restored join (#360 c18090): 166.7 ms of graph build
+    /// inside a 432.5 ms first restore (`docs/610-ttft-tail.md` §2), and the
+    /// cached-turn protocol with no warm-up lands that turn in the measured
+    /// column (0.430 s at 41,446 tokens, `david/ember#564` c22453). The decode
+    /// ladder's seeding removed the same class for decode (262,266 µs on a
+    /// 32-lane wave, `docs/150`); this is the restore's twin of it.
+    ///
     /// The gates mirror the store side ([`storable_span`]): restores exist only
     /// under `--prefix-cache` (which `--session-cache` implies), on a boot whose
     /// package declares a restore graph, and on the contract boot whose resume
@@ -794,9 +1144,21 @@ impl Serving {
     /// [`crate::session::PLANE_FREE_MARGIN`] gate — is not a boot failure: the
     /// graph stays lazy, exactly as before this existed.
     pub(crate) fn preinstantiate_restore_graph(&mut self) {
+        let _ =
+            self.preinstantiate_restore_graph_with_margin(crate::session::PLANE_FREE_MARGIN, true);
+    }
+
+    /// [`Self::preinstantiate_restore_graph`] with an explicit free-memory
+    /// margin (`margin`). Returns `true` iff no reachable restore graph was
+    /// left lazy.
+    pub(crate) fn preinstantiate_restore_graph_with_margin(
+        &mut self,
+        margin: u64,
+        allow_clamped_floor: bool,
+    ) -> bool {
         let Some(name) = self.restore_prebuild_target() else {
             serve_out!("[    OK    ] Restore graph.  no prefix restore on this boot; keeping lazy");
-            return;
+            return true;
         };
         // Defence in depth: a contract boot's `built` map starts empty and the
         // ladders above fill only decode keys, so this cannot fire on today's
@@ -807,7 +1169,7 @@ impl Serving {
             serve_out!(
                 "[    OK    ] Restore graph.  {name} was already instantiated at boot; nothing to seed"
             );
-            return;
+            return true;
         }
         let free_before = match self.s.cuda.mem_info() {
             Ok((free, _total)) => free,
@@ -816,10 +1178,10 @@ impl Serving {
                     "[  warn  ] Restore graph.  CUDA free-memory probe failed ({error}); \
                      keeping it lazy"
                 );
-                return;
+                return false;
             }
         };
-        let margin = crate::session::PLANE_FREE_MARGIN;
+        let margin = effective_boot_seed_margin(free_before, margin, allow_clamped_floor);
         if let Err(refusal) = crate::decode_ladder::fits(
             free_before,
             margin,
@@ -831,7 +1193,7 @@ impl Serving {
                 "[  warn  ] Restore graph.  {}; keeping it lazy",
                 refusal.reason(margin)
             );
-            return;
+            return false;
         }
         let started = std::time::Instant::now();
         let exec = match build_graphs(&mut self.s, &[name.as_str()], self.namespace) {
@@ -848,9 +1210,14 @@ impl Serving {
                     "[  warn  ] Restore graph.  {name} could not be instantiated ({error:#}); \
                      keeping it lazy"
                 );
-                return;
+                return false;
             }
         };
+        let mut uploads = LadderUploadBatch::new();
+        uploads.enqueue(&name, exec, |e| {
+            self.s.cuda.graph_upload_async(e, self.stream)
+        });
+        uploads.sync_pending(|| self.s.cuda.stream_sync(self.stream));
         let free_after = match self.s.cuda.mem_info() {
             Ok((free, _total)) => free,
             Err(error) => {
@@ -858,13 +1225,14 @@ impl Serving {
                     "[  warn  ] Restore graph.  free-memory probe failed after {name} ({error}); \
                      destroying it"
                 );
+                uploads.rollback(|| self.s.cuda.stream_sync(self.stream));
                 if let Err(error) = self.s.cuda.graph_exec_destroy(exec) {
                     serve_err!(
                         "[  warn  ] Restore graph.  graph_exec_destroy failed during rollback: \
                          {error}"
                     );
                 }
-                return;
+                return false;
             }
         };
         if let Err(refusal) = crate::decode_ladder::fits_after(free_after, margin, 1) {
@@ -872,25 +1240,31 @@ impl Serving {
                 "[  warn  ] Restore graph.  {}; destroying it",
                 refusal.reason(margin)
             );
+            uploads.rollback(|| self.s.cuda.stream_sync(self.stream));
             if let Err(error) = self.s.cuda.graph_exec_destroy(exec) {
                 serve_err!(
                     "[  warn  ] Restore graph.  graph_exec_destroy failed during rollback: \
                      {error}"
                 );
             }
-            return;
+            return false;
         }
+        let uploaded = uploads.commit(
+            || self.s.cuda.stream_sync(self.stream),
+            &mut self.graph_uploads,
+        );
         self.built.insert(key, exec);
         let resident = free_before.saturating_sub(free_after);
         serve_out!(
-            "[    OK    ] Restore graph.  {name} pre-instantiated in {:.1}s; {:.1} MiB resident \
-             (free {:.2} -> {:.2} GiB, {:.1} GiB allocator margin held)",
+            "[    OK    ] Restore graph.  {name} pre-instantiated ({uploaded} uploaded) in \
+             {:.1}s; {:.1} MiB resident (free {:.2} -> {:.2} GiB, {:.1} GiB allocator margin held)",
             started.elapsed().as_secs_f32(),
             resident as f64 / (1024.0 * 1024.0),
             free_before as f64 / (1024.0 * 1024.0 * 1024.0),
             free_after as f64 / (1024.0 * 1024.0 * 1024.0),
             margin as f64 / (1024.0 * 1024.0 * 1024.0),
         );
+        true
     }
 
     /// Whether this boot restores cached prefixes, and the graph it launches
@@ -915,6 +1289,14 @@ impl Serving {
     }
 
     /// The `built` key the resume ladder's restore launch reads.
+    ///
+    /// The restore launch reaches [`Self::ensure_built`] with no lane attention
+    /// (`lane_prefill_selected` names only `prefill*` graphs), no decode plan
+    /// and no owned rows, and `patch_gemv` cannot fire (`is_prefill` is false
+    /// for a RESTORE graph), so the key is the plain name. A package that named
+    /// its restore graph `prefill*` would make the request path read a lane key
+    /// instead and simply miss this seed (the launch then builds lazily, the
+    /// pre-#150 behaviour); the agreement test pins the realistic name.
     pub(crate) fn restore_launch_key(&self, name: &str) -> String {
         crate::decode_ladder::cache_key(name, None)
     }
@@ -926,8 +1308,9 @@ impl Serving {
     /// `--admission-prefill-chunk` ([`Self::prefill_begin_with_cap`]); the
     /// boot's own cold ladder keeps the package chunk (the boot line
     /// `Admission. continuous: joiner prefill chunk …, boot chunk …`). On the
-    /// reference DSV41 layout that is a 1024-token cap against a 128-token
-    /// boot chunk, so a capped join names `prefill1024`-class rungs no launch
+    /// reference DSV41 layout that is the default 2048-token cap against a
+    /// 128-token boot chunk, so a capped join names `prefill1024`- and
+    /// `prefill2048`-class rungs no launch
     /// of the cold ladder instantiates. On an `--mtp` boot the lanes run the
     /// publisher ladder, which names a bucket by `capacity_of` over both the
     /// plain and `-no-mtp` forms and breaks a capacity tie by declaration
@@ -969,6 +1352,21 @@ impl Serving {
     /// Instantiate the prefill rungs a join boundary's capped ladder names,
     /// at boot.
     ///
+    /// The restore-prebuild A/B on the #564 cached-turn shape (`david/ember`
+    /// #564 c23339) removed the restore graph's own build (132 ms → 2 µs) but
+    /// left the boot's first cached turn paying 192.7 / 205.8 / 213.5 ms of
+    /// what its per-launch line reports as `stage_us − build_us` on the
+    /// `restore1` launch (A / B / C; 186.6 / 205.4 / 187.7 once the
+    /// measured 6.1 / 0.4 / 25.8 ms of `exec_us` is removed) — arm-independent
+    /// (all three arms paid it), one-time
+    /// (turn 3's whole restore launch is 0.7–1.2 ms), and *not* per-restore
+    /// staging: a restore stages scalars, one page-table row and one
+    /// completion-row read (the 164k receipt priced the whole frame+copy at
+    /// 0.3 ms, `docs/610` §2), a RESTORE graph is not an Engram consumer (the
+    /// consumer set is prefill/decode/speculative/mixed/scored-prefill), and
+    /// the copies go through the raw synchronous `cuMemcpyHtoD` with no pinned
+    /// arena to first-touch.
+    ///
     /// The term is the **next rung's first `ensure_built`**: `prefill_launch`
     /// runs the successor's build in its tail, between its own launch and the
     /// stream sync (`run_prefill_tail`'s `ensure_next`), so the joiner
@@ -996,12 +1394,26 @@ impl Serving {
     /// the listener (no `/health` behind it); the chunk cap bounds rung sizes,
     /// not build time.
     pub(crate) fn preinstantiate_joiner_prefill_ladder(&mut self) {
+        let _ = self.preinstantiate_joiner_prefill_ladder_with_margin(
+            crate::session::PLANE_FREE_MARGIN,
+            true,
+        );
+    }
+
+    /// [`Self::preinstantiate_joiner_prefill_ladder`] with an explicit
+    /// free-memory margin (`margin`). Returns `true` iff no joiner prefill
+    /// rung was left lazy.
+    pub(crate) fn preinstantiate_joiner_prefill_ladder_with_margin(
+        &mut self,
+        margin: u64,
+        allow_clamped_floor: bool,
+    ) -> bool {
         if !self.admission_mode.is_continuous() {
             serve_out!(
                 "[    OK    ] Joiner ladder.  wave admission keeps the boot chunk everywhere; \
                  keeping lazy"
             );
-            return;
+            return true;
         }
         let rungs = self.joiner_prefill_ladder();
         if rungs.is_empty() {
@@ -1009,7 +1421,7 @@ impl Serving {
                 "[    OK    ] Joiner ladder.  no prefill rung at or under the joiner chunk; \
                  keeping lazy"
             );
-            return;
+            return true;
         }
         let free_before = match self.s.cuda.mem_info() {
             Ok((free, _total)) => free,
@@ -1018,60 +1430,95 @@ impl Serving {
                     "[  warn  ] Joiner ladder.  CUDA free-memory probe failed ({error}); \
                      keeping every rung lazy"
                 );
-                return;
+                return false;
             }
         };
-        let margin = crate::session::PLANE_FREE_MARGIN;
+        let margin = effective_boot_seed_margin(free_before, margin, allow_clamped_floor);
         let mut inserted: Vec<String> = Vec::new();
         let mut execs: Vec<u64> = Vec::new();
-        let mut per_graph = crate::decode_ladder::FIRST_GRAPH_FLOOR;
+        let mut budget = LadderBudget::new(free_before, margin);
+        let mut uploads = LadderUploadBatch::new();
         let started = std::time::Instant::now();
-        let pending: Vec<(usize, String)> = rungs
+        let lane_attn_available = self.lane_attn_available;
+        let require_gemv_patch =
+            self.prefill_batch == PrefillBatch::Require && !self.prefill_batches.is_empty();
+        let pending: Vec<(usize, String, Option<bool>)> = rungs
             .iter()
             .enumerate()
             .filter_map(|(index, (_capacity, name))| {
                 let key = self.joiner_prefill_launch_key(name);
-                (!self.built.contains_key(&key)).then(|| (index, name.clone()))
+                (!self.built.contains_key(&key)).then(|| {
+                    let patch_gemv = require_gemv_patch && self.contracts.is_prefill(name);
+                    let prebuild_lane = (!patch_gemv)
+                        .then(|| lane_prefill_selected(lane_attn_available, true, name));
+                    (index, name.clone(), prebuild_lane)
+                })
             })
             .collect();
+        if let Some(&(first_index, _, _)) = pending.first() {
+            if let Err(LadderProbeErr::Refusal(refusal)) =
+                budget.check_before(0, first_index + 1, rungs.len() - first_index, || {
+                    Ok::<_, anyhow::Error>(free_before)
+                })
+            {
+                serve_err!(
+                    "[  warn  ] Joiner ladder.  {}; rolling back 0 pre-instantiated rung(s)",
+                    refusal.reason(margin),
+                );
+                return false;
+            }
+        }
         let mut aborted = false;
-        self.walk_prefetched_graphs(
+        self.walk_prefetched_graphs_prebuilt(
             &pending,
-            |(_, name)| name.as_str(),
-            |this, &(index, ref name), loaded_res| {
+            |(_, name, _)| name.as_str(),
+            |(_, _, prebuild_lane)| *prebuild_lane,
+            |this, &(index, ref name, _), item_res, destroyer| {
                 let key = this.joiner_prefill_launch_key(name);
                 let remaining = rungs.len() - index;
-                let free = match this.s.cuda.mem_info() {
-                    Ok((free, _total)) => free,
-                    Err(error) => {
+                match budget.check_before(execs.len(), index + 1, remaining, || {
+                    uploads.sync_pending(|| this.s.cuda.stream_sync(this.stream));
+                    this.s.cuda.mem_info().map(|(free, _total)| free)
+                }) {
+                    Ok(()) => {}
+                    Err(LadderProbeErr::Refusal(refusal)) => {
                         serve_err!(
-                            "[  warn  ] Joiner ladder.  free-memory probe failed at {name} \
-                             ({error}); rolling back {} pre-instantiated rung(s)",
+                            "[  warn  ] Joiner ladder.  {}; rolling back {} pre-instantiated rung(s)",
+                            refusal.reason(margin),
                             execs.len()
                         );
+                        uploads.rollback(|| this.s.cuda.stream_sync(this.stream));
                         this.rollback_joiner_ladder(&inserted, &execs);
                         aborted = true;
                         return false;
                     }
-                };
-                if let Err(refusal) =
-                    crate::decode_ladder::fits(free, margin, per_graph, index + 1, remaining)
-                {
-                    serve_err!(
-                        "[  warn  ] Joiner ladder.  {}; rolling back {} pre-instantiated rung(s)",
-                        refusal.reason(margin),
-                        execs.len()
-                    );
-                    this.rollback_joiner_ladder(&inserted, &execs);
-                    aborted = true;
-                    return false;
+                    Err(LadderProbeErr::Probe(error)) => {
+                        serve_err!(
+                            "[  warn  ] Joiner ladder.  free-memory probe failed before {name} \
+                             ({error}); rolling back {} pre-instantiated rung(s)",
+                            execs.len()
+                        );
+                        uploads.rollback(|| this.s.cuda.stream_sync(this.stream));
+                        this.rollback_joiner_ladder(&inserted, &execs);
+                        aborted = true;
+                        return false;
+                    }
                 }
                 let lane = lane_prefill_selected(this.lane_attn_available, true, name);
                 let patch_gemv = this.prefill_batch == PrefillBatch::Require
                     && this.contracts.is_prefill(name)
                     && !this.prefill_batches.is_empty();
-                let built = loaded_res.and_then(|loaded| {
-                    crate::build_loaded_graph_named(
+                let built = item_res.and_then(|item| match item {
+                    PrefetchedLadderGraph::Prebuilt(ready) => {
+                        crate::session::graph_parallel::finalize_prebuilt_graph(
+                            &mut this.s,
+                            ready.result,
+                            false,
+                            destroyer,
+                        )
+                        .map(|(exec, _)| exec)
+                    }
+                    PrefetchedLadderGraph::Loaded(loaded) => crate::build_loaded_graph_named(
                         &mut this.s,
                         &loaded.graph,
                         name,
@@ -1079,7 +1526,7 @@ impl Serving {
                         None,
                         patch_gemv,
                         None,
-                    )
+                    ),
                 });
                 let exec = match built {
                     Ok(exec) => exec,
@@ -1089,46 +1536,50 @@ impl Serving {
                              ({error:#}); rolling back {} pre-instantiated rung(s)",
                             execs.len()
                         );
+                        uploads.rollback(|| this.s.cuda.stream_sync(this.stream));
                         this.rollback_joiner_ladder(&inserted, &execs);
                         aborted = true;
                         return false;
                     }
                 };
+                uploads.enqueue(name, exec, |e| {
+                    this.s.cuda.graph_upload_async(e, this.stream)
+                });
                 execs.push(exec);
                 inserted.push(key.clone());
                 this.built.insert(key, exec);
-                let free_after = match this.s.cuda.mem_info() {
-                    Ok((free, _total)) => free,
-                    Err(error) => {
+                match budget.record_and_maybe_probe(execs.len(), index + 1, || {
+                    uploads.sync_pending(|| this.s.cuda.stream_sync(this.stream));
+                    this.s.cuda.mem_info().map(|(free, _total)| free)
+                }) {
+                    Ok(()) => true,
+                    Err(LadderProbeErr::Probe(error)) => {
                         serve_err!(
                             "[  warn  ] Joiner ladder.  free-memory probe failed after {name} \
                              ({error}); rolling back {} pre-instantiated rung(s)",
                             execs.len()
                         );
+                        uploads.rollback(|| this.s.cuda.stream_sync(this.stream));
                         this.rollback_joiner_ladder(&inserted, &execs);
                         aborted = true;
-                        return false;
+                        false
                     }
-                };
-                if let Err(refusal) =
-                    crate::decode_ladder::fits_after(free_after, margin, index + 1)
-                {
-                    serve_err!(
-                        "[  warn  ] Joiner ladder.  {}; rolling back {} pre-instantiated rung(s)",
-                        refusal.reason(margin),
-                        execs.len()
-                    );
-                    this.rollback_joiner_ladder(&inserted, &execs);
-                    aborted = true;
-                    return false;
+                    Err(LadderProbeErr::Refusal(refusal)) => {
+                        serve_err!(
+                            "[  warn  ] Joiner ladder.  {}; rolling back {} pre-instantiated rung(s)",
+                            refusal.reason(margin),
+                            execs.len()
+                        );
+                        uploads.rollback(|| this.s.cuda.stream_sync(this.stream));
+                        this.rollback_joiner_ladder(&inserted, &execs);
+                        aborted = true;
+                        false
+                    }
                 }
-                let spent = free_before.saturating_sub(free_after);
-                per_graph = crate::decode_ladder::per_graph(spent, execs.len());
-                true
             },
         );
         if aborted {
-            return;
+            return false;
         }
         if execs.is_empty() {
             serve_out!(
@@ -1140,33 +1591,43 @@ impl Serving {
                     .collect::<Vec<_>>()
                     .join(",")
             );
-            return;
+            return true;
         }
-        let free_after = match self.s.cuda.mem_info() {
-            Ok((free, _total)) => free,
-            Err(error) => {
+        let free_after = match budget.finish_probe(rungs.len(), || {
+            uploads.sync_pending(|| self.s.cuda.stream_sync(self.stream));
+            self.s.cuda.mem_info().map(|(free, _total)| free)
+        }) {
+            Ok(free_after) => free_after,
+            Err(LadderProbeErr::Probe(error)) => {
                 serve_err!(
                     "[  warn  ] Joiner ladder.  final free-memory probe failed ({error}); \
                      rolling back {} pre-instantiated rung(s)",
                     execs.len()
                 );
+                uploads.rollback(|| self.s.cuda.stream_sync(self.stream));
                 self.rollback_joiner_ladder(&inserted, &execs);
-                return;
+                return false;
+            }
+            Err(LadderProbeErr::Refusal(refusal)) => {
+                serve_err!(
+                    "[  warn  ] Joiner ladder.  {}; rolling back {} pre-instantiated rung(s)",
+                    refusal.reason(margin),
+                    execs.len()
+                );
+                uploads.rollback(|| self.s.cuda.stream_sync(self.stream));
+                self.rollback_joiner_ladder(&inserted, &execs);
+                return false;
             }
         };
-        if let Err(refusal) = crate::decode_ladder::fits_after(free_after, margin, rungs.len()) {
-            serve_err!(
-                "[  warn  ] Joiner ladder.  {}; rolling back {} pre-instantiated rung(s)",
-                refusal.reason(margin),
-                execs.len()
-            );
-            self.rollback_joiner_ladder(&inserted, &execs);
-            return;
-        }
+        let uploaded = uploads.commit(
+            || self.s.cuda.stream_sync(self.stream),
+            &mut self.graph_uploads,
+        );
         let resident = free_before.saturating_sub(free_after);
         serve_out!(
-            "[    OK    ] Joiner ladder.  {} of {} graph(s) [{}] pre-instantiated in {:.1}s; {:.1} \
-             MiB resident (free {:.2} -> {:.2} GiB, {:.1} GiB allocator margin held)",
+            "[    OK    ] Joiner ladder.  {} of {} graph(s) [{}] pre-instantiated ({} uploaded) \
+             in {:.1}s; {:.1} MiB resident (free {:.2} -> {:.2} GiB, {:.1} GiB allocator margin \
+             held)",
             execs.len(),
             rungs.len(),
             rungs
@@ -1174,12 +1635,14 @@ impl Serving {
                 .map(|(capacity, _)| capacity.to_string())
                 .collect::<Vec<_>>()
                 .join(","),
+            uploaded,
             started.elapsed().as_secs_f32(),
             resident as f64 / (1024.0 * 1024.0),
             free_before as f64 / (1024.0 * 1024.0 * 1024.0),
             free_after as f64 / (1024.0 * 1024.0 * 1024.0),
             margin as f64 / (1024.0 * 1024.0 * 1024.0),
         );
+        true
     }
 
     /// Undo a partial joiner ladder: drop every key it seeded and release
@@ -1310,7 +1773,18 @@ impl Serving {
 
     /// Instantiate the packed-speculative graphs a one-lane round can launch,
     /// at boot.
-    ///. Under `--mtp` that is the
+    ///
+    /// The ladders above seed the dense decode widths, the restore graph and
+    /// the joiner-capped prefill rungs; no cold turn ever names a speculative
+    /// graph, so on an `--mtp` boot the first speculative request pays every
+    /// captured width's one-time build inside its own round. Measured on the
+    /// #564 C1 shape (`david/ember#603` c25905): the first speculative request
+    /// sits 0.419 s (LADDER) to 0.891 s (scoreboard) above its own
+    /// steady-round model, and the one-lane cost walk's probe rounds — it
+    /// tries every captured shape once before a measured median exists
+    /// (`RoundCosts` sorts unmeasured shapes first) — cost 185–201 ms each of
+    /// capture/instantiation
+    /// (`docs/frontier/speculation-offer-width.md`). Under `--mtp` that is the
     /// first agent turn after boot.
     ///
     /// This seeds that one-lane family ([`Self::speculative_ladder`]) under
@@ -1321,13 +1795,25 @@ impl Serving {
     /// observes no round cost, so the arm policy still probes each shape
     /// honestly; only the builder is gone from the round.
     pub(crate) fn preinstantiate_speculative_ladder(&mut self) {
+        let _ = self
+            .preinstantiate_speculative_ladder_with_margin(crate::session::PLANE_FREE_MARGIN, true);
+    }
+
+    /// [`Self::preinstantiate_speculative_ladder`] with an explicit free-memory
+    /// margin (`margin`). Returns `true` iff no one-lane speculative graph was
+    /// left lazy.
+    pub(crate) fn preinstantiate_speculative_ladder_with_margin(
+        &mut self,
+        margin: u64,
+        allow_clamped_floor: bool,
+    ) -> bool {
         let graphs = self.speculative_ladder();
         if graphs.is_empty() {
             serve_out!(
                 "[    OK    ] Speculative ladder.  no one-lane speculative graph on this \
                  boot; keeping lazy graph builds"
             );
-            return;
+            return true;
         }
         let free_before = match self.s.cuda.mem_info() {
             Ok((free, _total)) => free,
@@ -1336,16 +1822,21 @@ impl Serving {
                     "[  warn  ] Speculative ladder.  CUDA free-memory probe failed \
                      ({error}); keeping every graph lazy"
                 );
-                return;
+                return false;
             }
         };
-        let margin = crate::session::PLANE_FREE_MARGIN;
+        let margin = effective_boot_seed_margin(free_before, margin, allow_clamped_floor);
         let mut inserted: Vec<String> = Vec::new();
         let mut execs: Vec<u64> = Vec::new();
-        let mut per_graph = crate::decode_ladder::FIRST_GRAPH_FLOOR;
+        let mut budget = LadderBudget::new(free_before, margin);
+        let mut uploads = LadderUploadBatch::new();
         let started = std::time::Instant::now();
         self.spec_queue.seed_templates.clear();
-        let retain_templates = !self.deterministic;
+        let retain_templates = super::queued::should_build_speculative_twins(
+            true,
+            self.deterministic,
+            self.is_dp_ep_world(),
+        );
         let pending: Vec<(usize, String)> = graphs
             .iter()
             .enumerate()
@@ -1354,51 +1845,79 @@ impl Serving {
                 (!self.built.contains_key(&key)).then(|| (index, name.clone()))
             })
             .collect();
+        if let Some(&(first_index, _)) = pending.first() {
+            if let Err(LadderProbeErr::Refusal(refusal)) =
+                budget.check_before(0, first_index + 1, graphs.len() - first_index, || {
+                    Ok::<_, anyhow::Error>(free_before)
+                })
+            {
+                serve_err!(
+                    "[  warn  ] Speculative ladder.  {}; rolling back 0 pre-instantiated \
+                     graph(s)",
+                    refusal.reason(margin),
+                );
+                return false;
+            }
+        }
         let mut aborted = false;
-        self.walk_prefetched_graphs(
+        self.walk_prefetched_graphs_prebuilt(
             &pending,
             |(_, name)| name.as_str(),
-            |this, &(index, ref name), loaded_res| {
+            |_| Some(false),
+            |this, &(index, ref name), item_res, destroyer| {
                 let key = this.speculative_launch_key(name);
                 let remaining = graphs.len() - index;
-                let free = match this.s.cuda.mem_info() {
-                    Ok((free, _total)) => free,
-                    Err(error) => {
+                match budget.check_before(execs.len(), index + 1, remaining, || {
+                    uploads.sync_pending(|| this.s.cuda.stream_sync(this.stream));
+                    this.s.cuda.mem_info().map(|(free, _total)| free)
+                }) {
+                    Ok(()) => {}
+                    Err(LadderProbeErr::Refusal(refusal)) => {
                         serve_err!(
-                            "[  warn  ] Speculative ladder.  free-memory probe failed at {name} \
-                             ({error}); rolling back {} pre-instantiated graph(s)",
+                            "[  warn  ] Speculative ladder.  {}; rolling back {} pre-instantiated \
+                             graph(s)",
+                            refusal.reason(margin),
                             execs.len()
                         );
+                        uploads.rollback(|| this.s.cuda.stream_sync(this.stream));
                         this.rollback_speculative_ladder(&inserted, &execs);
                         aborted = true;
                         return false;
                     }
-                };
-                if let Err(refusal) =
-                    crate::decode_ladder::fits(free, margin, per_graph, index + 1, remaining)
-                {
-                    serve_err!(
-                        "[  warn  ] Speculative ladder.  {}; rolling back {} pre-instantiated \
-                         graph(s)",
-                        refusal.reason(margin),
-                        execs.len()
-                    );
-                    this.rollback_speculative_ladder(&inserted, &execs);
-                    aborted = true;
-                    return false;
+                    Err(LadderProbeErr::Probe(error)) => {
+                        serve_err!(
+                            "[  warn  ] Speculative ladder.  free-memory probe failed before \
+                             {name} ({error}); rolling back {} pre-instantiated graph(s)",
+                            execs.len()
+                        );
+                        uploads.rollback(|| this.s.cuda.stream_sync(this.stream));
+                        this.rollback_speculative_ladder(&inserted, &execs);
+                        aborted = true;
+                        return false;
+                    }
                 }
                 // A speculative graph launches with no lane, decode or gemv
                 // decoration on any boot (the key above is the bare name), so
                 // the plain builder is the one the request path falls through to.
                 // Retaining its `CUgraph` template lets `preinstantiate_speculative_twins`
                 // instantiate the twin directly without re-reading or re-building.
-                let built = loaded_res.and_then(|loaded| {
-                    crate::build_loaded_graph_with_template(
-                        &mut this.s,
-                        &loaded.graph,
-                        name,
-                        retain_templates,
-                    )
+                let built = item_res.and_then(|item| match item {
+                    PrefetchedLadderGraph::Prebuilt(ready) => {
+                        crate::session::graph_parallel::finalize_prebuilt_graph(
+                            &mut this.s,
+                            ready.result,
+                            retain_templates,
+                            destroyer,
+                        )
+                    }
+                    PrefetchedLadderGraph::Loaded(loaded) => {
+                        crate::build_loaded_graph_with_template(
+                            &mut this.s,
+                            &loaded.graph,
+                            name,
+                            retain_templates,
+                        )
+                    }
                 });
                 let (exec, template) = match built {
                     Ok(pair) => pair,
@@ -1408,6 +1927,7 @@ impl Serving {
                              ({error:#}); rolling back {} pre-instantiated graph(s)",
                             execs.len()
                         );
+                        uploads.rollback(|| this.s.cuda.stream_sync(this.stream));
                         this.rollback_speculative_ladder(&inserted, &execs);
                         aborted = true;
                         return false;
@@ -1418,86 +1938,100 @@ impl Serving {
                         .seed_templates
                         .insert(&this.s.cuda, name.clone(), template);
                 }
+                uploads.enqueue(name, exec, |e| {
+                    this.s.cuda.graph_upload_async(e, this.stream)
+                });
                 execs.push(exec);
                 inserted.push(key.clone());
                 this.built.insert(key, exec);
-                let free_after = match this.s.cuda.mem_info() {
-                    Ok((free, _total)) => free,
-                    Err(error) => {
+                match budget.record_and_maybe_probe(execs.len(), index + 1, || {
+                    uploads.sync_pending(|| this.s.cuda.stream_sync(this.stream));
+                    this.s.cuda.mem_info().map(|(free, _total)| free)
+                }) {
+                    Ok(()) => true,
+                    Err(LadderProbeErr::Probe(error)) => {
                         serve_err!(
                             "[  warn  ] Speculative ladder.  free-memory probe failed after \
                              {name} ({error}); rolling back {} pre-instantiated graph(s)",
                             execs.len()
                         );
+                        uploads.rollback(|| this.s.cuda.stream_sync(this.stream));
                         this.rollback_speculative_ladder(&inserted, &execs);
                         aborted = true;
-                        return false;
+                        false
                     }
-                };
-                if let Err(refusal) =
-                    crate::decode_ladder::fits_after(free_after, margin, index + 1)
-                {
-                    serve_err!(
-                        "[  warn  ] Speculative ladder.  {}; rolling back {} pre-instantiated \
-                         graph(s)",
-                        refusal.reason(margin),
-                        execs.len()
-                    );
-                    this.rollback_speculative_ladder(&inserted, &execs);
-                    aborted = true;
-                    return false;
+                    Err(LadderProbeErr::Refusal(refusal)) => {
+                        serve_err!(
+                            "[  warn  ] Speculative ladder.  {}; rolling back {} pre-instantiated \
+                             graph(s)",
+                            refusal.reason(margin),
+                            execs.len()
+                        );
+                        uploads.rollback(|| this.s.cuda.stream_sync(this.stream));
+                        this.rollback_speculative_ladder(&inserted, &execs);
+                        aborted = true;
+                        false
+                    }
                 }
-                let spent = free_before.saturating_sub(free_after);
-                per_graph = crate::decode_ladder::per_graph(spent, execs.len());
-                true
             },
         );
         if aborted {
-            return;
+            return false;
         }
         if execs.is_empty() {
             serve_out!(
                 "[    OK    ] Speculative ladder.  {} graph(s) already built; nothing to seed",
                 graphs.len()
             );
-            return;
+            return true;
         }
-        let free_after = match self.s.cuda.mem_info() {
-            Ok((free, _total)) => free,
-            Err(error) => {
+        let free_after = match budget.finish_probe(graphs.len(), || {
+            uploads.sync_pending(|| self.s.cuda.stream_sync(self.stream));
+            self.s.cuda.mem_info().map(|(free, _total)| free)
+        }) {
+            Ok(free_after) => free_after,
+            Err(LadderProbeErr::Probe(error)) => {
                 serve_err!(
-                    "[  warn  ] Speculative ladder.  final free-memory probe failed \
-                     ({error}); rolling back {} pre-instantiated graph(s)",
+                    "[  warn  ] Speculative ladder.  final free-memory probe failed ({error}); \
+                     rolling back {} pre-instantiated graph(s)",
                     execs.len()
                 );
+                uploads.rollback(|| self.s.cuda.stream_sync(self.stream));
                 self.rollback_speculative_ladder(&inserted, &execs);
-                return;
+                return false;
+            }
+            Err(LadderProbeErr::Refusal(refusal)) => {
+                serve_err!(
+                    "[  warn  ] Speculative ladder.  {}; rolling back {} pre-instantiated \
+                     graph(s)",
+                    refusal.reason(margin),
+                    execs.len()
+                );
+                uploads.rollback(|| self.s.cuda.stream_sync(self.stream));
+                self.rollback_speculative_ladder(&inserted, &execs);
+                return false;
             }
         };
-        if let Err(refusal) = crate::decode_ladder::fits_after(free_after, margin, graphs.len()) {
-            serve_err!(
-                "[  warn  ] Speculative ladder.  {}; rolling back {} pre-instantiated \
-                 graph(s)",
-                refusal.reason(margin),
-                execs.len()
-            );
-            self.rollback_speculative_ladder(&inserted, &execs);
-            return;
-        }
+        let uploaded = uploads.commit(
+            || self.s.cuda.stream_sync(self.stream),
+            &mut self.graph_uploads,
+        );
         let resident = free_before.saturating_sub(free_after);
         serve_out!(
-            "[    OK    ] Speculative ladder.  {} of {} graph(s) [{}] pre-instantiated in \
-             {:.1}s; {:.1} MiB resident (free {:.2} -> {:.2} GiB, {:.1} GiB allocator margin \
-             held)",
+            "[    OK    ] Speculative ladder.  {} of {} graph(s) [{}] pre-instantiated ({} \
+             uploaded) in {:.1}s; {:.1} MiB resident (free {:.2} -> {:.2} GiB, {:.1} GiB \
+             allocator margin held)",
             execs.len(),
             graphs.len(),
             graphs.join(","),
+            uploaded,
             started.elapsed().as_secs_f32(),
             resident as f64 / (1024.0 * 1024.0),
             free_before as f64 / (1024.0 * 1024.0 * 1024.0),
             free_after as f64 / (1024.0 * 1024.0 * 1024.0),
             margin as f64 / (1024.0 * 1024.0 * 1024.0),
         );
+        true
     }
 
     /// Undo a partial speculative ladder: drop every key it seeded and release
@@ -1518,36 +2052,46 @@ impl Serving {
     }
 
     /// Stream `items` in exact order through bounded-window parallel graph
-    /// loading (`SEED_PREFETCH_WINDOW`). On Payload-2 packages,
-    /// window `k + 1` is decompressed, parsed, and rank-lowered in
-    /// the background while `visit` instantiates window `k` on CUDA; otherwise
-    /// each window is batch-loaded in parallel with a single metadata parse.
+    /// loading (`SEED_PREFETCH_WINDOW`). On Payload-2 packages without an
+    /// overlay, worker threads decompress, parse, rank-lower, and construct
+    /// uninstantiated `CUgraph` templates ahead of `visit` (for every item
+    /// where `prebuild_of` returns `Some(lane_attn)`), while an asynchronous
+    /// template destroyer frees discarded templates off the main thread.
     ///
     /// Returning `false` from `visit` cancels any in-flight background prefetch
     /// immediately and stops iteration.
-    fn walk_prefetched_graphs<T>(
+    fn walk_prefetched_graphs_prebuilt<T>(
         &mut self,
         items: &[T],
         name_of: impl Fn(&T) -> &str,
-        mut visit: impl FnMut(&mut Self, &T, Result<crate::session::graph_batch::LoadedGraph>) -> bool,
+        prebuild_of: impl Fn(&T) -> Option<bool>,
+        mut visit: impl FnMut(
+            &mut Self,
+            &T,
+            Result<PrefetchedLadderGraph<'_>>,
+            Option<&crate::session::graph_parallel::AsyncGraphDestroyer>,
+        ) -> bool,
     ) {
         use crate::session::graph_batch::{
-            emit_rank_audit, plan_seed_windows, prefetch_payload2_window, prefetch_worker_budget,
-            LoadedGraph, PrefetchedGraph, SEED_PREFETCH_WINDOW,
+            emit_rank_audit, plan_seed_runs, plan_seed_windows, prefetch_worker_budget,
+            stream_payload2_graphs_prebuilt, LoadedGraph, PrefetchedSeedGraph, RunPrebuildPlan,
+            SEED_GRAPH_BUILD_INFLIGHT, SEED_PREFETCH_WINDOW, SEED_STREAM_INFLIGHT,
+        };
+        use crate::session::graph_parallel::{
+            with_async_graph_destroyer, ParallelGraphBuildContext,
         };
         use std::sync::atomic::{AtomicBool, Ordering};
 
         if items.is_empty() {
             return;
         }
-        let windows = plan_seed_windows(items, &name_of, SEED_PREFETCH_WINDOW);
         let man_raw = std::sync::Arc::clone(&self.s.man_raw);
         let meta = match self.s.pkg.metadata_of(&man_raw) {
             Ok(meta) => meta,
             Err(error) => {
                 let msg = error.to_string();
                 for item in items {
-                    if !visit(self, item, Err(anyhow::anyhow!("{msg}"))) {
+                    if !visit(self, item, Err(anyhow::anyhow!("{msg}")), None) {
                         break;
                     }
                 }
@@ -1555,7 +2099,12 @@ impl Serving {
             }
         };
 
-        if let Some(p2) = self.s.pkg.payload2_shared() {
+        let p2_for_prefetch = if self.s.overlay.is_none() {
+            self.s.pkg.payload2_shared()
+        } else {
+            None
+        };
+        if let Some(p2) = p2_for_prefetch {
             let pk = self.s.pk;
             let mut rank_ctx = self.s.rank_ctx.take();
             let rank_u32 = match rank_ctx.as_ref() {
@@ -1563,7 +2112,10 @@ impl Serving {
                     Ok(r) if self.s.pkg.prepare_rank_read(&meta, &pk, ctx.rank).is_ok() => Some(r),
                     _ => {
                         self.s.rank_ctx = rank_ctx;
-                        self.walk_batched_graphs(&meta, items, &windows, &mut visit);
+                        let windows = plan_seed_windows(items, &name_of, SEED_PREFETCH_WINDOW);
+                        self.walk_batched_graphs(&meta, items, &windows, &mut |this, item, res| {
+                            visit(this, item, res.map(PrefetchedLadderGraph::Loaded), None)
+                        });
                         return;
                     }
                 },
@@ -1589,75 +2141,129 @@ impl Serving {
                                 ctx.own_audits = own_audits;
                                 self.s.rank_ctx = Some(ctx);
                             }
-                            self.walk_batched_graphs(&meta, items, &windows, &mut visit);
+                            let windows = plan_seed_windows(items, &name_of, SEED_PREFETCH_WINDOW);
+                            self.walk_batched_graphs(
+                                &meta,
+                                items,
+                                &windows,
+                                &mut |this, item, res| {
+                                    visit(this, item, res.map(PrefetchedLadderGraph::Loaded), None)
+                                },
+                            );
                             return;
                         }
                     }
                 }
                 None => None,
             };
+            let runs = plan_seed_runs(items, &name_of);
+            let run_names: Vec<&str> = runs.iter().map(|r| r.name.as_str()).collect();
+            let run_plans: Vec<RunPrebuildPlan> = runs
+                .iter()
+                .map(|r| {
+                    if r.end - r.start == 1 {
+                        match prebuild_of(&items[r.start]) {
+                            Some(lane_attn) => RunPrebuildPlan::Single {
+                                lane_attn,
+                                allow_instantiate: false,
+                            },
+                            None => RunPrebuildPlan::Skip,
+                        }
+                    } else {
+                        let mut variants = Vec::with_capacity(r.end - r.start);
+                        for item in &items[r.start..r.end] {
+                            match prebuild_of(item) {
+                                Some(lane_attn) => variants.push((lane_attn, false)),
+                                None => return RunPrebuildPlan::Skip,
+                            }
+                        }
+                        RunPrebuildPlan::Multi(variants)
+                    }
+                })
+                .collect();
+            let any_prebuild = run_plans.iter().any(RunPrebuildPlan::is_enabled);
+            let cuda_owner = std::rc::Rc::clone(&self.s.cuda);
+            let graph_ctx = if any_prebuild {
+                cuda_owner.boot_graph_context()
+            } else {
+                None
+            };
+            let parallel_ctx = if graph_ctx.is_some() {
+                ParallelGraphBuildContext::try_new(&mut self.s, &run_names)
+            } else {
+                None
+            };
+            let prebuilt = graph_ctx.zip(parallel_ctx.as_ref());
+            let max_inflight = if prebuilt.is_some() {
+                SEED_GRAPH_BUILD_INFLIGHT
+            } else {
+                SEED_STREAM_INFLIGHT
+            };
             let workers = prefetch_worker_budget();
             let cancel = AtomicBool::new(false);
-            std::thread::scope(|scope| {
-                let spawn_next = |win_idx: usize| -> Option<
-                    std::thread::ScopedJoinHandle<'_, Vec<PrefetchedGraph>>,
-                > {
-                    let win = windows.get(win_idx)?;
-                    if cancel.load(Ordering::Acquire) || crate::serve::shutdown::requested() {
-                        return None;
-                    }
-                    let names = &win.unique_names;
-                    let p2_ref = p2.as_ref();
-                    let cancel_ref = &cancel;
-                    let plan_ref = lower_plan.as_ref();
-                    std::thread::Builder::new()
-                        .name("ember-ladder-prefetch".into())
-                        .spawn_scoped(scope, move || {
-                            prefetch_payload2_window(
-                                p2_ref, rank_u32, plan_ref, names, cancel_ref, workers,
-                            )
-                        })
-                        .ok()
-                };
-                let mut in_flight = spawn_next(0);
-                let mut stop = false;
-                for (win_idx, win) in windows.iter().enumerate() {
-                    let current = match in_flight.take() {
-                        Some(handle) => handle.join().unwrap_or_else(|_| {
-                            (0..win.unique_names.len())
-                                .map(|_| {
-                                    PrefetchedGraph::Err(anyhow::anyhow!(
-                                        "graph prefetch worker panicked"
-                                    ))
-                                })
-                                .collect()
-                        }),
-                        None => prefetch_payload2_window(
-                            p2.as_ref(),
-                            rank_u32,
-                            lower_plan.as_ref(),
-                            &win.unique_names,
-                            &cancel,
-                            workers,
-                        ),
-                    };
-                    if current.len() != win.unique_names.len() {
-                        cancel.store(true, Ordering::Release);
-                        break;
-                    }
-                    in_flight = spawn_next(win_idx + 1);
-                    for (local_idx, item) in items[win.start..win.end].iter().enumerate() {
-                        let u = win.seed_to_unique[local_idx];
-                        let name = name_of(item);
-                        let res: Result<LoadedGraph> = match &current[u] {
-                            PrefetchedGraph::Ready(loaded) => {
-                                emit_rank_audit(&mut own_audits, name, loaded.audit.as_ref());
-                                Ok(LoadedGraph {
-                                    graph: std::sync::Arc::clone(&loaded.graph),
-                                    audit: loaded.audit.clone(),
-                                })
+            let destroyer_ctx = if prebuilt.is_some() { graph_ctx } else { None };
+            with_async_graph_destroyer(destroyer_ctx, |destroyer| {
+                stream_payload2_graphs_prebuilt(
+                    p2.as_ref(),
+                    rank_u32,
+                    lower_plan.as_ref(),
+                    &run_names,
+                    &run_plans,
+                    prebuilt,
+                    None,
+                    &cancel,
+                    workers,
+                    max_inflight,
+                    |run_idx, prefetched, _wait| {
+                        let run = &runs[run_idx];
+                        match prefetched {
+                            PrefetchedSeedGraph::Prebuilt(ready) => {
+                                let item = &items[run.start];
+                                let name = name_of(item);
+                                emit_rank_audit(&mut own_audits, name, ready.audit.as_ref());
+                                if !visit(
+                                    self,
+                                    item,
+                                    Ok(PrefetchedLadderGraph::Prebuilt(ready)),
+                                    destroyer,
+                                ) {
+                                    cancel.store(true, Ordering::Release);
+                                    return false;
+                                }
                             }
-                            PrefetchedGraph::NeedsFallback => {
+                            PrefetchedSeedGraph::PrebuiltBatch {
+                                audit,
+                                items: batch,
+                            } => {
+                                for (item, ready) in items[run.start..run.end].iter().zip(batch) {
+                                    let name = name_of(item);
+                                    emit_rank_audit(&mut own_audits, name, audit.as_ref());
+                                    if !visit(
+                                        self,
+                                        item,
+                                        Ok(PrefetchedLadderGraph::Prebuilt(ready)),
+                                        destroyer,
+                                    ) {
+                                        cancel.store(true, Ordering::Release);
+                                        return false;
+                                    }
+                                }
+                            }
+                            PrefetchedSeedGraph::Ready(loaded) => {
+                                for item in &items[run.start..run.end] {
+                                    let name = name_of(item);
+                                    emit_rank_audit(&mut own_audits, name, loaded.audit.as_ref());
+                                    let res = Ok(PrefetchedLadderGraph::Loaded(LoadedGraph {
+                                        graph: std::sync::Arc::clone(&loaded.graph),
+                                        audit: loaded.audit.clone(),
+                                    }));
+                                    if !visit(self, item, res, destroyer) {
+                                        cancel.store(true, Ordering::Release);
+                                        return false;
+                                    }
+                                }
+                            }
+                            PrefetchedSeedGraph::NeedsFallback => {
                                 let loaded = match (rank_u32, lower_plan.as_ref()) {
                                     (Some(r), Some(plan)) => self
                                         .s
@@ -1667,10 +2273,10 @@ impl Serving {
                                             &pk,
                                             self.namespace,
                                             r as usize,
-                                            name,
+                                            &run.name,
                                         )
-                                        .map_err(anyhow::Error::from)
-                                        .and_then(|rg| plan.lower(&rg).map_err(anyhow::Error::from))
+                                        .map_err(|e| e.to_string())
+                                        .and_then(|rg| plan.lower(&rg).map_err(|e| e.to_string()))
                                         .map(|lg| LoadedGraph {
                                             graph: std::sync::Arc::new(lg.graph),
                                             audit: Some(lg.own_audit),
@@ -1678,35 +2284,53 @@ impl Serving {
                                     _ => self
                                         .s
                                         .pkg
-                                        .graph(&meta, &pk, self.namespace, name)
+                                        .graph(&meta, &pk, self.namespace, &run.name)
                                         .map(|g| LoadedGraph {
                                             graph: std::sync::Arc::new(g),
                                             audit: None,
                                         })
-                                        .map_err(anyhow::Error::from),
+                                        .map_err(|e| e.to_string()),
                                 };
-                                if let Ok(ref ok) = loaded {
-                                    emit_rank_audit(&mut own_audits, name, ok.audit.as_ref());
+                                for item in &items[run.start..run.end] {
+                                    let name = name_of(item);
+                                    let res = match &loaded {
+                                        Ok(ok) => {
+                                            emit_rank_audit(
+                                                &mut own_audits,
+                                                name,
+                                                ok.audit.as_ref(),
+                                            );
+                                            Ok(PrefetchedLadderGraph::Loaded(LoadedGraph {
+                                                graph: std::sync::Arc::clone(&ok.graph),
+                                                audit: ok.audit.clone(),
+                                            }))
+                                        }
+                                        Err(msg) => Err(anyhow::anyhow!("{msg}")),
+                                    };
+                                    if !visit(self, item, res, destroyer) {
+                                        cancel.store(true, Ordering::Release);
+                                        return false;
+                                    }
                                 }
-                                loaded
                             }
-                            PrefetchedGraph::Err(error) => Err(anyhow::anyhow!("{error:#}")),
-                        };
-                        if !visit(self, item, res) {
-                            cancel.store(true, Ordering::Release);
-                            stop = true;
-                            break;
+                            PrefetchedSeedGraph::Err(error) => {
+                                let msg = format!("{error:#}");
+                                for item in &items[run.start..run.end] {
+                                    if !visit(self, item, Err(anyhow::anyhow!("{msg}")), destroyer)
+                                    {
+                                        cancel.store(true, Ordering::Release);
+                                        return false;
+                                    }
+                                }
+                            }
                         }
-                    }
-                    if stop {
-                        break;
-                    }
-                }
-                cancel.store(true, Ordering::Release);
-                if let Some(handle) = in_flight.take() {
-                    let _ = handle.join();
-                }
+                        true
+                    },
+                );
             });
+            if let Some(pctx) = parallel_ctx {
+                pctx.merge_into_session(&mut self.s);
+            }
             drop(lower_plan);
             if let Some(mut ctx) = rank_ctx {
                 ctx.own_audits = own_audits;
@@ -1714,7 +2338,10 @@ impl Serving {
             }
             return;
         }
-        self.walk_batched_graphs(&meta, items, &windows, &mut visit);
+        let windows = plan_seed_windows(items, &name_of, SEED_PREFETCH_WINDOW);
+        self.walk_batched_graphs(&meta, items, &windows, &mut |this, item, res| {
+            visit(this, item, res.map(PrefetchedLadderGraph::Loaded), None)
+        });
     }
 
     fn walk_batched_graphs<T>(
@@ -1775,8 +2402,78 @@ impl Serving {
     /// The graph schedule for one request, and the chunk windows the publisher's
     /// ladder uses. The batch path and the single path both come through here so a
     /// package can only fail to plan in one place.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_ladder_cached(
+        &mut self,
+        ids_len: usize,
+        budget: u32,
+        resume: &crate::contract_stage::Resume,
+        images: &[ember_core::VisionInputs],
+        audio: Option<&ember_core::audio::AudioInputs>,
+        allow_mtp: bool,
+        allow_checkpoint: bool,
+        session_boundary: usize,
+        exact_end_ok: bool,
+        cold_shared_head: bool,
+        bypass_cache: bool,
+        decode_launches: bool,
+    ) -> Result<(Vec<String>, Vec<Option<(usize, usize)>>)> {
+        self.ensure_contract_cache_ready();
+        self.plan_ladder_with_cache(
+            Some(self.dense_resident.contract_cache()),
+            ids_len,
+            budget,
+            resume,
+            images,
+            audio,
+            allow_mtp,
+            allow_checkpoint,
+            session_boundary,
+            exact_end_ok,
+            cold_shared_head,
+            bypass_cache,
+            decode_launches,
+        )
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_ladder(
         &self,
+        ids_len: usize,
+        budget: u32,
+        resume: &crate::contract_stage::Resume,
+        images: &[ember_core::VisionInputs],
+        audio: Option<&ember_core::audio::AudioInputs>,
+        allow_mtp: bool,
+        allow_checkpoint: bool,
+        session_boundary: usize,
+        exact_end_ok: bool,
+        cold_shared_head: bool,
+        bypass_cache: bool,
+        decode_launches: bool,
+    ) -> Result<(Vec<String>, Vec<Option<(usize, usize)>>)> {
+        self.plan_ladder_with_cache(
+            None,
+            ids_len,
+            budget,
+            resume,
+            images,
+            audio,
+            allow_mtp,
+            allow_checkpoint,
+            session_boundary,
+            exact_end_ok,
+            cold_shared_head,
+            bypass_cache,
+            decode_launches,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_ladder_with_cache(
+        &self,
+        cache: Option<&crate::contract_stage::CompiledContractCache>,
         ids_len: usize,
         budget: u32,
         resume: &crate::contract_stage::Resume,
@@ -1796,6 +2493,10 @@ impl Serving {
         // (`ChatInput::exact_end_ok`). With it, the session ladder takes its
         // one checkpoint at the prompt's exact end instead of the split.
         exact_end_ok: bool,
+        // True when the request carries a cold shared head below
+        // `session_boundary`, so `budget == 1` still checkpoints
+        // `session_boundary` instead of private prompt end.
+        cold_shared_head: bool,
         // The request-level `ember_test.session_cache: false` bypass. It makes
         // this one request's ladder the one a boot with both caches off plans:
         // the session and legacy-split branches are skipped, while
@@ -1826,11 +2527,18 @@ impl Serving {
         // is the whole prompt, so there is nothing to prefill. Restore it and
         // sample the first token with the resume graph, on either arm.
         if resume.prefix_len > 0 && resume.prefix_len == ids_len {
-            return crate::contract_stage::default_ladder_full_hit(
-                &self.contracts,
-                budget,
-                decode_launches,
-            );
+            return match cache {
+                Some(c) => crate::contract_stage::default_ladder_full_hit_cached(
+                    c,
+                    budget,
+                    decode_launches,
+                ),
+                None => crate::contract_stage::default_ladder_full_hit(
+                    &self.contracts,
+                    budget,
+                    decode_launches,
+                ),
+            };
         }
         // A batch lane never runs the planned decode launches, so plan the
         // prefill prefix only: one name per budget token would otherwise be
@@ -1848,12 +2556,22 @@ impl Serving {
             // ordinary ladder, because answering an empty completion and a warning is
             // how a whole package looked broken (measured on the store's qwen3-0.6b,
             // whose 27 graphs are all dense).
-            match crate::contract_stage::default_ladder_publisher(
-                &self.contracts,
-                ids_len,
-                budget,
-                self.prefill_split,
-            ) {
+            let pub_res = match cache {
+                Some(c) => crate::contract_stage::default_ladder_publisher_cached(
+                    c,
+                    &self.contracts,
+                    ids_len,
+                    budget,
+                    self.prefill_split,
+                ),
+                None => crate::contract_stage::default_ladder_publisher(
+                    &self.contracts,
+                    ids_len,
+                    budget,
+                    self.prefill_split,
+                ),
+            };
+            match pub_res {
                 Ok((l, w)) => {
                     windows = w;
                     l
@@ -1878,15 +2596,28 @@ impl Serving {
             // last page every replay of this conversation reproduces — and
             // nowhere else, so a finished turn can extend its entry only
             // through the prompt.
-            let (names, w) = crate::contract_stage::default_ladder_session(
-                &self.contracts,
-                ids_len,
-                dense_budget,
-                resume.prefix_len,
-                self.page_tokens,
-                session_boundary,
-                self.prefix_exact(exact_end_ok),
-            )?;
+            let exact = self.prefix_exact_for_budget(exact_end_ok, budget, cold_shared_head);
+            let (names, w) = match cache {
+                Some(c) => crate::contract_stage::default_ladder_session_cached(
+                    c,
+                    &self.contracts,
+                    ids_len,
+                    dense_budget,
+                    resume.prefix_len,
+                    self.page_tokens,
+                    session_boundary,
+                    exact,
+                )?,
+                None => crate::contract_stage::default_ladder_session(
+                    &self.contracts,
+                    ids_len,
+                    dense_budget,
+                    resume.prefix_len,
+                    self.page_tokens,
+                    session_boundary,
+                    exact,
+                )?,
+            };
             windows = w;
             names
         } else if resume.prefix_len > 0 {
@@ -1921,12 +2652,20 @@ impl Serving {
                     audio,
                 )?
             } else {
-                let (names, w) = crate::contract_stage::default_ladder_split(
-                    &self.contracts,
-                    ids_len,
-                    dense_budget,
-                    split,
-                )?;
+                let (names, w) = match cache {
+                    Some(c) => crate::contract_stage::default_ladder_split_cached(
+                        c,
+                        ids_len,
+                        dense_budget,
+                        split,
+                    )?,
+                    None => crate::contract_stage::default_ladder_split(
+                        &self.contracts,
+                        ids_len,
+                        dense_budget,
+                        split,
+                    )?,
+                };
                 windows = w;
                 names
             }
@@ -1939,7 +2678,7 @@ impl Serving {
                 audio,
             )?
         };
-        if !allow_checkpoint {
+        if !allow_checkpoint || (!self.prefix_cache && resume.snapshot_slot == 0) {
             // Keep the request's own launch order but drop every maintenance
             // snapshot. `default_ladder` closes the request with the package's
             // snapshot graph even without the session cache; that launch writes
@@ -1949,7 +2688,15 @@ impl Serving {
             let mut kept_names = Vec::with_capacity(names.len());
             let mut kept_windows = Vec::with_capacity(windows.len());
             for (index, name) in names.into_iter().enumerate() {
-                if crate::contract_stage::is_snapshot_graph(&self.contracts, &name) {
+                let is_snap = match cache {
+                    Some(c) => c.is_graph_kind(
+                        &self.contracts,
+                        &name,
+                        crate::contract_stage::kind::SNAPSHOT,
+                    ),
+                    None => crate::contract_stage::is_snapshot_graph(&self.contracts, &name),
+                };
+                if is_snap {
                     continue;
                 }
                 kept_names.push(name);
@@ -2053,5 +2800,296 @@ mod ladder_fastpath_tests {
         ] {
             assert_eq!(name_width(name), ref_name_width(name), "name={name:?}");
         }
+    }
+
+    #[test]
+    fn ladder_budget_batches_mem_info_on_ample_vram_and_matches_exact_final_free() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let margin = gib;
+        let free_before = 32 * gib;
+        let cost_per_graph = 16 * mib;
+
+        for &(graphs, max_probes) in &[(8usize, 2usize), (16usize, 3usize)] {
+            let mut live_free = free_before;
+            let mut probes = 0usize;
+            let mut budget = LadderBudget::new(free_before, margin);
+            for i in 0..graphs {
+                budget
+                    .check_before(i, i + 1, graphs - i, || -> Result<u64> {
+                        probes += 1;
+                        Ok(live_free)
+                    })
+                    .expect("ample VRAM fits");
+                live_free -= cost_per_graph;
+                budget
+                    .record_and_maybe_probe(i + 1, i + 1, || -> Result<u64> {
+                        probes += 1;
+                        Ok(live_free)
+                    })
+                    .expect("ample VRAM fits_after");
+            }
+            let free_after = budget
+                .finish_probe(graphs, || -> Result<u64> {
+                    probes += 1;
+                    Ok(live_free)
+                })
+                .expect("final probe passes");
+            assert_eq!(free_after, free_before - (graphs as u64) * cost_per_graph);
+            assert!(
+                probes <= max_probes,
+                "graphs={graphs}: expected <= {max_probes} probes (excluding entry), got {probes}"
+            );
+        }
+    }
+
+    #[test]
+    fn ladder_budget_refreshes_on_conservative_overestimate_and_catches_margin_breach() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let floor = crate::decode_ladder::FIRST_GRAPH_FLOOR;
+        let margin = gib;
+
+        // Scenario A: live VRAM fits 10 x 8 MiB graphs above `margin + 10 * floor`,
+        // but conservative unprobed `floor` charges exceed remaining headroom mid-way.
+        // `check_before` must refresh live VRAM instead of falsely rolling back.
+        let free_before = margin + 10 * floor;
+        let mut live_free = free_before;
+        let mut budget = LadderBudget::new(free_before, margin);
+        for i in 0..10 {
+            budget
+                .check_before(i, i + 1, 10 - i, || -> Result<u64> { Ok(live_free) })
+                .expect("live refresh must prevent false rollback");
+            live_free -= 8 * mib;
+            budget
+                .record_and_maybe_probe(i + 1, i + 1, || -> Result<u64> { Ok(live_free) })
+                .expect("fits_after passes");
+        }
+        let free_after = budget
+            .finish_probe(10, || -> Result<u64> { Ok(live_free) })
+            .expect("final check passes");
+        assert_eq!(free_after, free_before - 80 * mib);
+
+        // Scenario B: a real VRAM breach during an unprobed window is caught
+        // before commit (either at the next periodic probe or `finish_probe`).
+        let mut live_free = margin + 4 * gib;
+        let mut budget = LadderBudget::new(live_free, margin);
+        let mut refused = false;
+        for i in 0..6 {
+            budget
+                .check_before(i, i + 1, 6 - i, || -> Result<u64> { Ok(live_free) })
+                .expect("pre-check passes");
+            if i == 4 {
+                live_free = margin - 64 * mib;
+            } else {
+                live_free = live_free.saturating_sub(16 * mib);
+            }
+            if matches!(
+                budget.record_and_maybe_probe(i + 1, i + 1, || -> Result<u64> { Ok(live_free) }),
+                Err(LadderProbeErr::Refusal(_))
+            ) {
+                refused = true;
+                break;
+            }
+        }
+        if !refused {
+            assert!(matches!(
+                budget.finish_probe(6, || -> Result<u64> { Ok(live_free) }),
+                Err(LadderProbeErr::Refusal(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn ladder_budget_propagates_probe_errors_at_mid_and_final_gates() {
+        let gib = 1u64 << 30;
+        let margin = gib;
+        let free_before = 16 * gib;
+
+        // Mid-ladder probe error on graph 0 (forced initial measurement).
+        let mut budget = LadderBudget::new(free_before, margin);
+        let err = budget.record_and_maybe_probe(1, 1, || -> Result<u64> {
+            anyhow::bail!("injected mid probe failure")
+        });
+        assert!(matches!(err, Err(LadderProbeErr::Probe(_))));
+
+        // Final probe error after unprobed trailing graphs.
+        let mut budget = LadderBudget::new(free_before, margin);
+        budget
+            .record_and_maybe_probe(1, 1, || -> Result<u64> { Ok(free_before - (16 << 20)) })
+            .unwrap();
+        budget
+            .record_and_maybe_probe(2, 2, || -> Result<u64> {
+                panic!("graph 2 should not probe under ample VRAM")
+            })
+            .unwrap();
+        let err = budget.finish_probe(2, || -> Result<u64> {
+            anyhow::bail!("injected final probe failure")
+        });
+        assert!(matches!(err, Err(LadderProbeErr::Probe(_))));
+    }
+
+    #[test]
+    fn ladder_upload_batch_overlaps_async_uploads_and_syncs_only_at_probe_and_commit() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let margin = gib;
+        let mut live_free = 32 * gib;
+        let mut graph_uploads = 0u64;
+        let mut total_syncs = 0usize;
+        let mut total_uploaded_calls = 0usize;
+
+        // Simulate the 5 hot pre-/health boot ladders on a typical DSV41 boot:
+        // 6 decode + 1 restore + 4 joiner prefill + 8 speculative + 8 twins = 27 graphs.
+        for &(ladder_name, count) in &[
+            ("decode", 6usize),
+            ("restore", 1),
+            ("joiner_prefill", 4),
+            ("speculative", 8),
+            ("speculative_twins", 8),
+        ] {
+            let mut log: Vec<&'static str> = Vec::new();
+            let mut budget = LadderBudget::new(live_free, margin);
+            let mut uploads = LadderUploadBatch::new();
+            let mut in_flight_uploads = 0usize;
+            for i in 0..count {
+                budget
+                    .check_before(i, i + 1, count - i, || -> Result<u64> {
+                        uploads.sync_pending(|| {
+                            log.push("sync");
+                            in_flight_uploads = 0;
+                            total_syncs += 1;
+                            Ok(())
+                        });
+                        assert_eq!(
+                            in_flight_uploads, 0,
+                            "{ladder_name}: mem_info must follow sync"
+                        );
+                        log.push("mem_info");
+                        Ok(live_free)
+                    })
+                    .expect("ample VRAM fits");
+                live_free -= 16 * mib;
+                assert!(uploads.enqueue(ladder_name, (i + 1) as u64, |_exec| {
+                    log.push("upload_async");
+                    in_flight_uploads += 1;
+                    total_uploaded_calls += 1;
+                    Ok(())
+                }));
+                budget
+                    .record_and_maybe_probe(i + 1, i + 1, || -> Result<u64> {
+                        uploads.sync_pending(|| {
+                            log.push("sync");
+                            in_flight_uploads = 0;
+                            total_syncs += 1;
+                            Ok(())
+                        });
+                        assert_eq!(
+                            in_flight_uploads, 0,
+                            "{ladder_name}: mem_info must follow sync"
+                        );
+                        log.push("mem_info");
+                        Ok(live_free)
+                    })
+                    .expect("fits_after passes");
+            }
+            let _free_after = budget
+                .finish_probe(count, || -> Result<u64> {
+                    uploads.sync_pending(|| {
+                        log.push("sync");
+                        in_flight_uploads = 0;
+                        total_syncs += 1;
+                        Ok(())
+                    });
+                    assert_eq!(in_flight_uploads, 0);
+                    log.push("mem_info");
+                    Ok(live_free)
+                })
+                .expect("finish_probe passes");
+            let committed = uploads.commit(
+                || {
+                    log.push("sync");
+                    in_flight_uploads = 0;
+                    total_syncs += 1;
+                    Ok(())
+                },
+                &mut graph_uploads,
+            );
+            assert_eq!(committed, count);
+            assert_eq!(in_flight_uploads, 0);
+            assert!(!uploads.has_pending_sync());
+            assert_eq!(uploads.uploaded(), 0);
+            // Multi-rung ladders must overlap interior uploads with CPU builds
+            // (strictly fewer syncs than uploaded graphs).
+            let ladder_syncs = log.iter().filter(|&&op| op == "sync").count();
+            if count > 1 {
+                assert!(
+                    ladder_syncs < count,
+                    "{ladder_name}: expected overlapped uploads (< {count} syncs), got {ladder_syncs} ({log:?})"
+                );
+            } else {
+                assert_eq!(ladder_syncs, 1, "single-graph restore syncs exactly once");
+            }
+        }
+        assert_eq!(total_uploaded_calls, 27);
+        assert_eq!(graph_uploads, 27);
+        // 6 decode (2) + 1 restore (1) + 4 joiner (2) + 8 spec (2) + 8 twins (2) = 9 syncs vs 27 lazy uploads.
+        assert_eq!(total_syncs, 9);
+    }
+
+    #[test]
+    fn ladder_upload_batch_syncs_before_rollback_destroy_and_keeps_upload_errors_non_fatal() {
+        let mut graph_uploads = 5u64;
+        let mut events: Vec<&'static str> = Vec::new();
+        let mut uploads = LadderUploadBatch::new();
+
+        // 1. Non-fatal single-graph upload error does not increment uploaded count
+        //    or arm pending_sync, while valid graphs still upload.
+        assert!(uploads.enqueue("g0", 10, |_| {
+            events.push("upload_10");
+            Ok(())
+        }));
+        assert!(!uploads.enqueue("g1", 11, |_| {
+            events.push("upload_11_err");
+            anyhow::bail!("simulated driver upload refusal")
+        }));
+        assert!(uploads.enqueue("g2", 12, |_| {
+            events.push("upload_12");
+            Ok(())
+        }));
+        assert_eq!(uploads.uploaded(), 2);
+        assert!(uploads.has_pending_sync());
+
+        // 2. Rollback drains the stream strictly before any `graph_exec_destroy`
+        //    and leaves `graph_uploads` unchanged.
+        uploads.rollback(|| {
+            events.push("sync_before_destroy");
+            Ok(())
+        });
+        events.push("destroy_execs");
+        assert_eq!(uploads.uploaded(), 0);
+        assert!(!uploads.has_pending_sync());
+        assert_eq!(graph_uploads, 5);
+        assert_eq!(
+            events,
+            vec![
+                "upload_10",
+                "upload_11_err",
+                "upload_12",
+                "sync_before_destroy",
+                "destroy_execs",
+            ]
+        );
+
+        // 3. Stream sync error clears pending_sync cleanly without panicking.
+        assert!(uploads.enqueue("g3", 13, |_| Ok(())));
+        uploads.sync_pending(|| anyhow::bail!("simulated stream sync failure"));
+        assert!(!uploads.has_pending_sync());
+        let committed = uploads.commit(
+            || panic!("commit must not re-sync when pending_sync is already false"),
+            &mut graph_uploads,
+        );
+        assert_eq!(committed, 1);
+        assert_eq!(graph_uploads, 6);
     }
 }

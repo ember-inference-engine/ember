@@ -1,4 +1,18 @@
+//! Seeded schedules of the abort class over one real Engram table (#998).
 //!
+//! #1064 was found by hand: one cancellation word was shared by a staged
+//! successor's captured mailbox job and a joiner's deferred gather queued
+//! behind it, so the successor's fence failed the joiner. This harness makes
+//! that class searchable. Each seed draws one schedule of the orderings the
+//! serving loop produces on a rank: captured launches armed behind a running
+//! one (a staged successor), ring publications, drains, a successor's fence
+//! (its launch guard's drop), a wave-scoped delivery abort with and without
+//! the joiner's own abandonment, a joiner's deferred gather and its rung,
+//! the joiner's client hanging up, and a stop. Every operation is the
+//! production one on the real worker thread: `MailboxDelivery::abort` /
+//! `abort_at_stop` are [`abort_action`] over this table's words,
+//! `EngramTicketGuard`, `prefetch_prefill_rows_deferred`,
+//! `complete_prefetch_with`, `finish`, and `PendingPrefetch::drop`.
 //!
 //! The invariant is the class's: **a request that was not itself cancelled
 //! never observes a cancellation.** A joiner's rung whose own client is
@@ -13,12 +27,33 @@
 //! launch is outstanding, a fence of a lone outstanding launch), so a failure
 //! is a production ordering, not a harness artifact.
 //!
+//! One rule is a bound, not an ordering: at most [`PARKED_GATHERS`] deferred
+//! gathers are sent while the newest captured job is armed and its graph is
+//! unlaunched (the admission arm, then one `pre_admit_next_join` after the
+//! first joiner dropped). The worker is parked on that job's ring wait and
+//! abandoned gathers stay queued, so the job channel (`STAGING_FRAMES` deep)
+//! holds exactly that many. With the bound lifted, seed 1004219 sends a third
+//! gather: the serving thread blocks in `send` behind the ring wait it would
+//! itself release by launching, and the launch fails `mailbox did not publish
+//! sequence 2 in time` after `MAILBOX_TIMEOUT`.
 //!
+//! First-wave state is a dimension (#998, FIRST WAVE): every seed runs once
+//! from a cold world (a fresh table, a worker that has run no job, and a read
+//! path whose page-locked buffers are unallocated) and once from a warm one
+//! (the same table after one complete request: a joiner's gather and rung,
+//! then two launches drained and read). Both arms draw the same schedule and
+//! keep the same invariants. A drain is followed by the settle's read path
+//! ([`ReadPath`]); on the cold arm its first use is a device-wide sync, and
+//! that sync must never wait on a parked worker.
+//!
+//! `abort_fuzz_smoke` runs in the PR gate (`cargo test`); the nightly sweep is
+//! `tools/abort-fuzz START:END` (`ABORT_FUZZ_START=cold|warm` pins one arm).
 
 use super::abort_lookahead::OneTable;
 use super::first_wave::{ReadPath, Start};
 use super::*;
 
+/// The PR gate's seed count: about a second of debug-build wall time.
 const SMOKE_SEEDS: u64 = 256;
 /// Operations per schedule before the final settle.
 const STEPS: usize = 32;
@@ -62,6 +97,7 @@ enum Op {
     Defer,
     /// The joiner's client hangs up: its pending drops.
     HangUp,
+    /// The joiner's rung completes its gather and drains its ticket.
     Rung,
     /// SIGINT: the stop-form abort. Terminal.
     Stop,
@@ -96,6 +132,9 @@ struct Schedule {
 }
 
 impl OneTable {
+    /// `MailboxDelivery::arm` for one captured launch, without the CUDA copy:
+    /// the ring handshake, the generation and frame cursor, the frame's error
+    /// clear, the job stamped with the table's word, and the ticket and guard.
     pub(super) fn arm_launch(&mut self, sequence: i64) -> Result<Launch> {
         let previous = self.delivery.state.borrow().last_armed;
         if let Some(previous) = previous {
@@ -129,6 +168,7 @@ impl OneTable {
                 cancel_generation: table.cancel_generation.load(Ordering::Acquire),
                 ids: None,
                 prefetch: None,
+                coalesce: CoalesceHint::Auto,
             })
             .map_err(|_| anyhow::anyhow!("the mailbox worker is gone"))?;
         {
@@ -146,6 +186,7 @@ impl OneTable {
                 rows: DSV41_HEADS,
                 launch_ns: 0,
                 host_prefetch: false,
+                _held_prefetches: Vec::new(),
             });
         }
         Ok(Launch {
@@ -253,7 +294,7 @@ impl Schedule {
         let start = self.start.name();
         panic!(
             "MISMATCH seed {seed} from {start}: {what}\n  trace: {:?}\n  replay: \
-             ABORT_FUZZ_START={start} ABORT_FUZZ_SEEDS={seed}:{seed} cargo test -p ember-cli abort_fuzz_sweep -- --ignored",
+             ABORT_FUZZ_START={start} ABORT_FUZZ_SEEDS={seed}:{seed} tools/abort-fuzz",
             self.trace
         );
     }
@@ -375,6 +416,11 @@ impl Schedule {
         }
     }
 
+    /// The settle's reads of the drained round. A first use is a device-wide
+    /// sync: the device runs every launched graph, which publishes its ring
+    /// sequence, and the host waits for each armed frame's worker signal. A
+    /// ticket armed for a graph not yet launched would hold it for
+    /// `MAILBOX_TIMEOUT`: the pre-#1100 first wave.
     fn read_round(&mut self, seed: u64) {
         if !self.reads.first_use() {
             self.reads.settle_round(&self.table);
@@ -401,6 +447,8 @@ impl Schedule {
 /// What one schedule reached.
 #[derive(Clone, Copy, Default)]
 struct Reached {
+    /// The #1064 ordering: a fence or abort while a joiner's gather was
+    /// outstanding, then that joiner's rung.
     crossed: bool,
     /// A first-use sync with a launch outstanding.
     synced_under_launch: bool,
@@ -484,6 +532,9 @@ fn sweep(seeds: std::ops::RangeInclusive<u64>, starts: &[Start]) -> Vec<(Start, 
         .collect()
 }
 
+/// The PR gate. It also requires the seeds to reach the ordering #1064 fixed,
+/// so a schedule change that stops reaching it fails here rather than passing
+/// vacuously.
 #[cfg(not(feature = "cuda"))]
 #[test]
 fn abort_fuzz_smoke() {
@@ -491,7 +542,7 @@ fn abort_fuzz_smoke() {
         assert!(
             counts.crossed >= SMOKE_SEEDS / 16,
             "{start:?}: only {} of {SMOKE_SEEDS} smoke seeds abort under a live joiner and \
-             then run its rung; the test must exercise this boundary",
+             then run its rung; the gate would not see #1064",
             counts.crossed
         );
         // The cold arm must reach the first wave's hazard; the warm arm's
@@ -510,7 +561,7 @@ fn abort_fuzz_smoke() {
 /// The nightly band: `ABORT_FUZZ_SEEDS=START:END` (inclusive).
 #[cfg(not(feature = "cuda"))]
 #[test]
-#[ignore = "large seed sweep; run explicitly"]
+#[ignore = "nightly sweep; run through tools/abort-fuzz"]
 fn abort_fuzz_sweep() {
     let band = std::env::var("ABORT_FUZZ_SEEDS").unwrap_or_else(|_| "1000000:1009999".into());
     let (start, end) = band

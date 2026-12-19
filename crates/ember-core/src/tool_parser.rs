@@ -9,12 +9,23 @@
 //! state machines that consume them, live in [`facts`].
 
 use serde_json::{Map, Value};
+use std::sync::Arc;
 
+mod dsml_candidates;
 mod dsml_frames;
+mod dsml_gap;
 mod facts;
+mod fast_scan;
+mod sampling_mask;
+mod simd;
 
+use self::dsml_candidates::RepeatHint;
 use self::facts::*;
 pub use self::facts::{DEFAULT_MAX_ARGUMENTS_BYTES, DSML_MAX_CALL_BYTES};
+use self::fast_scan::*;
+pub use self::sampling_mask::{
+    DraftMaskCertificate, DraftMaskIndex, DraftMaskRows, DsmlMaskVocabulary,
+};
 
 /// The grammar a package declares for native tool-call text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +122,10 @@ pub struct ParsedCall {
     pub arguments: String,
 }
 
+/// A model tool-call mistake the parser passed through instead of failing the
+/// turn. The reference API returns the call or its text with a normal
+/// `finish_reason`; the serving layer records this so the case is observable
+/// without changing what the client receives (`docs/107`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeAnomaly {
     /// `tool_choice: auto` and a frame opener was not structurally followed by
@@ -171,6 +186,10 @@ pub struct ParserConfig {
     pub selected_tool: Option<String>,
     /// `tool_choice: required`.
     pub require_call: bool,
+    /// `parallel_tool_calls: false`. A second ToolBegin is discarded, not an
+    /// error: the parser stops at it, every later byte is dropped, and the
+    /// first call is the result (official #333, `helios/src/server/protocol/
+    /// encode.rs:505-508`). The lane keeps decoding; the tail is dropped.
     pub allow_parallel: bool,
     /// A serving projection publishes append-only argument bytes. Reject
     /// duplicate keys there: a final object cannot overwrite a published key.
@@ -195,7 +214,8 @@ pub struct ParserConfig {
     /// keeps the historical typed-value heuristic: valid JSON stays typed
     /// instead of being coerced to a string. `None` also keeps that historical
     /// heuristic.
-    pub schemas: Option<Map<String, Value>>,
+    /// Rank-local parsers share this immutable tree; their parse state is separate.
+    pub schemas: Option<Arc<Map<String, Value>>>,
     /// Begin parsing in reasoning mode: the caller already consumed the
     /// opening `<think>` token, so text is reasoning until a `</think>`
     /// control marker closes the block. `ParserConfig::new` leaves this off and
@@ -345,10 +365,14 @@ enum DsmlCloseFollower {
     Content,
 }
 
+#[derive(Clone)]
 struct CallState {
     name: String,
     content_offset: usize,
     args: Map<String, Value>,
+    /// Cached `json_value_len` per `args` entry in insertion order for
+    /// non-`mask_only` parsers (empty in `mask_only` mode).
+    arg_json_lens: Vec<usize>,
     arguments: Option<String>,
     ended: bool,
     /// Argument key/value prefixes already published for this call. `finish_call`
@@ -357,6 +381,21 @@ struct CallState {
     /// Bytes of the argument object already published as deltas; the
     /// complete-call bound is checked against it while the call streams.
     streamed: usize,
+}
+
+impl CallState {
+    fn ended_tombstone() -> Self {
+        Self {
+            name: String::new(),
+            content_offset: 0,
+            args: Map::new(),
+            arg_json_lens: Vec::new(),
+            arguments: None,
+            ended: true,
+            emitted_args: 0,
+            streamed: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -373,19 +412,45 @@ enum ValueOutputKind {
 /// The one argument value currently being accumulated. The parser emits only
 /// append-only JSON fragments; `raw` remains the value's source text for the
 /// final typed conversion.
+#[derive(Clone)]
 struct ValueOutput {
     call: usize,
     kind: ValueOutputKind,
     probe: String,
     /// A Qwen value may end with one newline that is wrapping, not content.
-    /// One char is held until the next chunk (or close) decides.
-    pending: String,
+    /// One char is held inline until the next chunk (or close) decides.
+    pending: Option<char>,
     skip_leading_newline: bool,
     hold_trailing_newline: bool,
     /// A partial bounded fragment. The split-invariant event API holds it
     /// across feeds; DSML SSE can publish decided string bytes immediately.
     body: String,
     body_chars: usize,
+    /// Byte length of buffered un-flushed string body when `body` text storage
+    /// is elided in `EmitMode::Discard`.
+    body_len: usize,
+    /// Escaped JSON byte length of the buffered un-flushed string body when
+    /// `body` text storage is elided in `EmitMode::Discard`.
+    body_json_len: usize,
+    /// A mask-only parser can count an unwrapped, committed string without
+    /// retaining its raw text: closing it cannot change the published bytes.
+    elide_raw: bool,
+}
+
+impl ValueOutput {
+    #[inline]
+    pub(super) fn buffered_body_len(&self) -> usize {
+        if self.body.is_empty() {
+            self.body_len
+        } else {
+            self.body.len()
+        }
+    }
+
+    #[inline]
+    pub(super) fn pending_len(&self) -> usize {
+        self.pending.map_or(0, char::len_utf8)
+    }
 }
 
 /// Where one buffered byte came from, one entry per byte of `NativeParser::buf`.
@@ -417,6 +482,7 @@ enum EmitMode {
 /// Derefs to the unconsumed `&str` tail (`&data[head..]`), so consuming a prefix
 /// advances `head` in O(1) instead of `memmove`-draining the remaining buffer on
 /// every tag or parameter (which made whole-response parsing O(N^2)).
+#[derive(Clone)]
 struct BufCursor {
     data: String,
     head: usize,
@@ -476,6 +542,7 @@ impl std::ops::Deref for BufCursor {
 }
 
 /// Front-advancing provenance vector kept in lockstep with [`BufCursor`].
+#[derive(Clone)]
 struct KindsCursor {
     data: Vec<Provenance>,
     head: usize,
@@ -525,9 +592,17 @@ impl std::ops::Deref for KindsCursor {
 }
 
 /// Incremental native tool-call parser.
+#[derive(Clone)]
 pub struct NativeParser {
-    config: ParserConfig,
+    // Trial parsers fork the cursor, not the immutable request tool schemas.
+    config: Arc<ParserConfig>,
     emit_mode: EmitMode,
+    /// Grammar/bound-only parser mode used by DSML sampling mask lanes and
+    /// speculative draft trials: never retains prose/reasoning text, closed
+    /// tool call payloads, or argument `Value` trees (storing exact serialized
+    /// byte lengths in `call.args` values to enforce `max_arguments_bytes` and
+    /// `max_call_bytes` identically).
+    mask_only: bool,
     buf: BufCursor,
     /// Provenance of every byte in `buf`, kept in lockstep with it.
     kinds: KindsCursor,
@@ -538,6 +613,17 @@ pub struct NativeParser {
     name_buf: String,
     key: String,
     raw: String,
+    /// Exact byte length of the current parameter's raw value, kept in sync
+    /// even when `mask_only` elides storing `raw` bytes for literal strings.
+    raw_len: usize,
+    /// Exact escaped JSON body byte length already flushed from `ValueOutput`
+    /// for the current string parameter value. Together with
+    /// `out.body` / `out.body_json_len`, equals `json_string_body_len(&raw)` in
+    /// O(1) for both full and `mask_only` parsers.
+    raw_flushed_json_len: usize,
+    /// Exact serialized JSON length of the most recently closed value from
+    /// [`Self::finish_value_stream`], recorded for `CallState::arg_json_lens`.
+    last_closed_val_json_len: usize,
     string_literal: bool,
     value_output: Option<ValueOutput>,
     /// Invokes opened in the current DSML outer frame. A closed frame with
@@ -564,7 +650,7 @@ pub struct NativeParser {
     /// A depth-zero parameter close was already passed as content because the
     /// bytes after it were not a valid sibling. If the call's invoke closes
     /// before another parameter close, that discarded close was the value's
-    /// real end and the bytes after it are the malformed tail.
+    /// real end and the bytes after it are the malformed tail (TC-019).
     dsml_value_discarded_close: bool,
     /// A bare invoke (no outer `<｜DSML｜ calls>` frame) opened the current
     /// call. Its invoke close returns to ordinary text, not to an outer frame.
@@ -574,9 +660,25 @@ pub struct NativeParser {
     dsml_text_outer_depth: usize,
     /// The first mistake this parse passed through instead of turning into a
     /// terminal error.
+    /// Whether non-whitespace prose has already been drained in `Mode::GlmArgs`
+    /// while waiting for the next marker to classify the error (`CONTRADICTORY`
+    /// before `</tool_call>`, `AMBIGUOUS` before an argument tag, `INCOMPLETE`
+    /// at EOS). Keeps `self.buf` O(1) instead of buffering unbounded prose.
+    glm_args_prose: bool,
     anomaly: Option<NativeAnomaly>,
     error: Option<NativeParseError>,
+    /// Cleared payload buffers returned by the previous publication's
+    /// [`Self::recycle_publication`]. A streaming sink emits one or more owned
+    /// event strings per publication; reusing their capacity keeps a warmed
+    /// publication allocation-free without borrowing the caller's text.
+    scratch: Vec<String>,
 }
+
+/// Payload buffers a parser retains between publications.
+const SCRATCH_EVENTS: usize = 16;
+/// A publication-sized payload is small; a larger buffer is not worth holding
+/// on every idle lane.
+const SCRATCH_CAPACITY: usize = 4 * 1024;
 
 impl NativeParser {
     #[inline]
@@ -591,8 +693,16 @@ impl NativeParser {
         &self.config
     }
 
+    /// Retain the immutable grammar without copying its tool schemas. Parser
+    /// state (including a partially parsed call) is never shared by this handle.
     #[must_use]
-    pub fn new(config: ParserConfig) -> Self {
+    pub fn shared_config(&self) -> Arc<ParserConfig> {
+        Arc::clone(&self.config)
+    }
+
+    #[must_use]
+    pub fn new(config: impl Into<Arc<ParserConfig>>) -> Self {
+        let config = config.into();
         let mode = if config.starts_in_reasoning {
             Mode::Reasoning
         } else if config.starts_in_tool_calls
@@ -605,6 +715,7 @@ impl NativeParser {
         Self {
             config,
             emit_mode: EmitMode::PerChar,
+            mask_only: false,
             buf: BufCursor::new(),
             kinds: KindsCursor::new(),
             mode,
@@ -614,6 +725,9 @@ impl NativeParser {
             name_buf: String::new(),
             key: String::new(),
             raw: String::new(),
+            raw_len: 0,
+            raw_flushed_json_len: 0,
+            last_closed_val_json_len: 0,
             string_literal: false,
             value_output: None,
             dsml_invokes: 0,
@@ -624,9 +738,263 @@ impl NativeParser {
             dsml_value_discarded_close: false,
             dsml_bare_invoke: false,
             dsml_text_outer_depth: 0,
+            glm_args_prose: false,
             anomaly: None,
             error: None,
+            scratch: Vec::new(),
         }
+    }
+
+    /// An empty payload buffer from the previous publication, when one is
+    /// available. Every emitter appends before publishing, so capacity is the
+    /// only property this needs.
+    #[inline]
+    fn take_scratch(&mut self) -> String {
+        self.scratch.pop().unwrap_or_default()
+    }
+
+    /// Retain a published event payload for the next publication. The event is
+    /// consumed at the same time, so this cannot leave a live buffer aliased.
+    #[inline]
+    fn recycle_payload(&mut self, payload: &mut String) {
+        if payload.capacity() > 0
+            && self.scratch.len() < SCRATCH_EVENTS
+            && payload.capacity() <= SCRATCH_CAPACITY
+        {
+            payload.clear();
+            self.scratch.push(std::mem::take(payload));
+        }
+    }
+
+    /// Construct a lightweight grammar-and-bounds-only parser for DSML
+    /// sampling mask tracking (`DsmlMaskVocabulary`).
+    ///
+    /// Preserves every grammar transition, duplicate-parameter check, and
+    /// `max_arguments_bytes` / `max_call_bytes` refusal identically to
+    /// [`Self::new`] while omitting retained prose, reasoning, closed call
+    /// history, and argument `Value` trees. Not intended for [`Self::finish`].
+    #[must_use]
+    pub fn new_mask_only(config: impl Into<Arc<ParserConfig>>) -> Self {
+        let mut parser = Self::new(config);
+        parser.emit_mode = EmitMode::Discard;
+        parser.mask_only = true;
+        parser
+    }
+
+    #[inline]
+    pub(super) fn raw_len(&self) -> usize {
+        self.raw_len
+    }
+
+    fn can_elide_raw(&self, kind: ValueOutputKind) -> bool {
+        kind == ValueOutputKind::String
+            && !matches!(
+                self.config.format,
+                NativeToolFormat::QwenCoder {
+                    wrapping_newlines: true,
+                    ..
+                }
+            )
+    }
+
+    /// Clone only the grammar and bound state needed for speculative DSML
+    /// draft mask trials (`prepare_draft_masks`).
+    ///
+    /// Omits accumulated `content`, `reasoning`, closed prior `calls`, drained
+    /// `BufCursor`/`KindsCursor` history, full `call.args` `Value` trees, and
+    /// elidable string `raw` bytes while remaining bit-exact for every mask
+    /// decision and bound check.
+    #[cfg(test)]
+    pub(super) fn clone_for_mask_trial(&self) -> Self {
+        let mut trial = Self::new_mask_only(Arc::clone(&self.config));
+        trial.reset_for_mask_trial(self);
+        trial
+    }
+
+    /// Reset `self` (a reusable `mask_only` trial parser) to mirror `src`'s
+    /// grammar and bound state in-place, reusing `String`, `Vec`, `IndexMap`,
+    /// and `ValueOutput` allocations across speculative draft mask calls.
+    pub(super) fn reset_for_mask_trial(&mut self, src: &Self) {
+        if !Arc::ptr_eq(&self.config, &src.config) {
+            self.config = Arc::clone(&src.config);
+        }
+        self.emit_mode = EmitMode::Discard;
+        self.mask_only = true;
+        self.buf.data.clear();
+        self.buf.data.push_str(&src.buf);
+        self.buf.head = 0;
+        self.kinds.data.clear();
+        self.kinds.data.extend_from_slice(&src.kinds);
+        self.kinds.head = 0;
+        self.mode = src.mode;
+
+        match src.calls.last() {
+            None => self.calls.clear(),
+            Some(last) if last.ended => {
+                if let Some(dst) = self.calls.first_mut() {
+                    dst.name.clear();
+                    dst.content_offset = 0;
+                    dst.args.clear();
+                    dst.arg_json_lens.clear();
+                    dst.arguments = None;
+                    dst.ended = true;
+                    dst.emitted_args = 0;
+                    dst.streamed = 0;
+                    self.calls.truncate(1);
+                } else {
+                    self.calls.push(CallState::ended_tombstone());
+                }
+            }
+            Some(last) => {
+                if self.calls.is_empty() {
+                    self.calls.push(CallState::ended_tombstone());
+                } else {
+                    self.calls.truncate(1);
+                }
+                let dst = &mut self.calls[0];
+                dst.name.clear();
+                dst.name.push_str(&last.name);
+                dst.content_offset = 0;
+                dst.arg_json_lens.clear();
+                dst.arguments = None;
+                dst.ended = false;
+                dst.emitted_args = last.emitted_args;
+                dst.streamed = last.streamed;
+                if src.mask_only {
+                    let same = dst.args.len() == last.args.len()
+                        && dst
+                            .args
+                            .iter()
+                            .zip(last.args.iter())
+                            .all(|((ak, av), (bk, bv))| ak == bk && av == bv);
+                    if !same {
+                        dst.args.clear();
+                        for (k, v) in &last.args {
+                            dst.args.insert(k.clone(), v.clone());
+                        }
+                    }
+                } else if last.arg_json_lens.len() == last.args.len() {
+                    let same = dst.args.len() == last.args.len()
+                        && dst
+                            .args
+                            .iter()
+                            .zip(last.args.keys().zip(last.arg_json_lens.iter()))
+                            .all(|((ak, av), (bk, &blen))| {
+                                ak == bk && av.as_u64() == Some(blen as u64)
+                            });
+                    if !same {
+                        dst.args.clear();
+                        for (k, &len) in last.args.keys().zip(last.arg_json_lens.iter()) {
+                            dst.args
+                                .insert(k.clone(), Value::Number((len as u64).into()));
+                        }
+                    }
+                } else {
+                    dst.args.clear();
+                    for (k, v) in &last.args {
+                        dst.args
+                            .insert(k.clone(), Value::Number((json_value_len(v) as u64).into()));
+                    }
+                }
+            }
+        }
+
+        self.content.clear();
+        self.reasoning.clear();
+        self.name_buf.clear();
+        self.name_buf.push_str(&src.name_buf);
+        self.key.clear();
+        self.key.push_str(&src.key);
+        self.raw.clear();
+        self.raw_len = src.raw_len;
+        self.raw_flushed_json_len = src.raw_flushed_json_len;
+        self.last_closed_val_json_len = 0;
+        self.string_literal = src.string_literal;
+        match &src.value_output {
+            None => {
+                self.raw.push_str(&src.raw);
+                self.value_output = None;
+            }
+            Some(out) => {
+                let can_elide = src.can_elide_raw(out.kind);
+                let body_len = out.buffered_body_len();
+                let body_json_len = if out.body.is_empty() {
+                    out.body_json_len
+                } else {
+                    json_string_body_len(&out.body)
+                };
+                if !can_elide {
+                    self.raw.push_str(&src.raw);
+                }
+                let call_idx = self.calls.len().saturating_sub(1);
+                if let Some(dst_out) = self.value_output.as_mut() {
+                    dst_out.call = call_idx;
+                    dst_out.kind = out.kind;
+                    dst_out.probe.clear();
+                    dst_out.probe.push_str(&out.probe);
+                    dst_out.pending = out.pending;
+                    dst_out.skip_leading_newline = out.skip_leading_newline;
+                    dst_out.hold_trailing_newline = out.hold_trailing_newline;
+                    dst_out.body.clear();
+                    dst_out.body_chars = out.body_chars;
+                    dst_out.body_len = body_len;
+                    dst_out.body_json_len = body_json_len;
+                    dst_out.elide_raw = can_elide;
+                } else {
+                    self.value_output = Some(ValueOutput {
+                        call: call_idx,
+                        kind: out.kind,
+                        probe: out.probe.clone(),
+                        pending: out.pending,
+                        skip_leading_newline: out.skip_leading_newline,
+                        hold_trailing_newline: out.hold_trailing_newline,
+                        body: String::new(),
+                        body_chars: out.body_chars,
+                        body_len,
+                        body_json_len,
+                        elide_raw: can_elide,
+                    });
+                }
+            }
+        }
+
+        self.dsml_invokes = src.dsml_invokes;
+        self.frame_prefix.clear();
+        self.frame_prefix.push_str(&src.frame_prefix);
+        self.frame_text = src.frame_text;
+        self.dsml_value_param_depth = src.dsml_value_param_depth;
+        self.dsml_value_invoke_depth = src.dsml_value_invoke_depth;
+        self.dsml_value_discarded_close = src.dsml_value_discarded_close;
+        self.dsml_bare_invoke = src.dsml_bare_invoke;
+        self.dsml_text_outer_depth = src.dsml_text_outer_depth;
+        self.glm_args_prose = src.glm_args_prose;
+        self.anomaly = src.anomaly;
+        self.error.clone_from(&src.error);
+        self.scratch.clear();
+    }
+
+    /// Release caller `Arc<ParserConfig>` and cap any oversized buffers before
+    /// parking a reusable trial parser back in thread-local storage.
+    pub(super) fn release_trial_resources(&mut self, idle_config: &Arc<ParserConfig>) {
+        const MAX_RETAIN: usize = 64 * 1024;
+        if !Arc::ptr_eq(&self.config, idle_config) {
+            self.config = Arc::clone(idle_config);
+        }
+        if self.buf.data.capacity() > MAX_RETAIN {
+            self.buf.data = String::new();
+            self.buf.head = 0;
+        }
+        if self.kinds.data.capacity() > MAX_RETAIN {
+            self.kinds.data = Vec::new();
+            self.kinds.head = 0;
+        }
+        if self.raw.capacity() > MAX_RETAIN {
+            self.raw = String::new();
+        }
+        if self.frame_prefix.capacity() > MAX_RETAIN {
+            self.frame_prefix = String::new();
+        }
+        self.error = None;
     }
 
     /// Append text and return every event that became decidable. Safe for
@@ -640,11 +1008,97 @@ impl NativeParser {
     /// channels and complete calls are identical to [`Self::feed`]; individual
     /// SSE fragments can depend on the publication boundary.
     pub fn feed_coalesced(&mut self, chunk: &str) -> Result<Vec<NativeEvent>, NativeParseError> {
+        let mut events = Vec::new();
+        self.feed_coalesced_into(chunk, &mut events)?;
+        Ok(events)
+    }
+
+    /// Replace `events` with this publication's events. A streaming sink can
+    /// reuse its allocation without coalescing across publication boundaries.
+    #[inline]
+    pub fn feed_coalesced_into(
+        &mut self,
+        chunk: &str,
+        events: &mut Vec<NativeEvent>,
+    ) -> Result<(), NativeParseError> {
+        events.clear();
         let prev = self.emit_mode;
         self.emit_mode = EmitMode::Coalesced;
-        let result = self.feed_with(chunk, Provenance::Either);
+        let result = self.feed_into(chunk, Provenance::Either, events);
         self.emit_mode = prev;
+        if result.is_err() {
+            events.clear();
+        }
         result
+    }
+
+    /// Publish one visible slice, retaining plain/added provenance across
+    /// its pieces. An error discards this publication's events as a unit.
+    #[inline]
+    pub fn feed_coalesced_segments_into<'a>(
+        &mut self,
+        pieces: impl Iterator<Item = (&'a str, bool)>,
+        events: &mut Vec<NativeEvent>,
+    ) -> Result<(), NativeParseError> {
+        self.feed_publication(pieces.map(|(s, added)| (s, piece_kind(added))), events)
+    }
+
+    #[inline]
+    fn feed_publication<'a>(
+        &mut self,
+        mut pieces: impl Iterator<Item = (&'a str, Provenance)>,
+        events: &mut Vec<NativeEvent>,
+    ) -> Result<(), NativeParseError> {
+        events.clear();
+        let prev = self.emit_mode;
+        self.emit_mode = EmitMode::Coalesced;
+        let result = pieces.try_for_each(|(s, kind)| self.feed_into(s, kind, events));
+        self.emit_mode = prev;
+        if result.is_err() {
+            events.clear();
+        }
+        result
+    }
+
+    /// Drop a publication's events after the sink has written them. While a
+    /// DSML string value is open, keep one bounded, empty fragment allocation
+    /// in its body buffer for the next feed. No argument bytes survive here.
+    #[inline]
+    pub fn recycle_publication(&mut self, events: &mut Vec<NativeEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        if self.mode == Mode::DsmlValue {
+            let single = events.len() == 1;
+            if let (Some(out), Some(NativeEvent::ToolArguments { delta, .. })) =
+                (self.value_output.as_mut(), events.last_mut())
+            {
+                if out.kind == ValueOutputKind::String
+                    && out.body.is_empty()
+                    && delta.capacity() > out.body.capacity()
+                    && delta.capacity() <= 6 * STRING_FRAGMENT_CHARS
+                {
+                    delta.clear();
+                    std::mem::swap(&mut out.body, delta);
+                    if delta.capacity() == 0 && single {
+                        events.clear();
+                        return;
+                    }
+                }
+            }
+        }
+        for event in events.iter_mut() {
+            match event {
+                NativeEvent::Reasoning(payload)
+                | NativeEvent::Content(payload)
+                | NativeEvent::ToolBegin { name: payload, .. }
+                | NativeEvent::ToolArguments { delta: payload, .. } => {
+                    self.recycle_payload(payload);
+                }
+                NativeEvent::ToolEnd { .. } => {}
+            }
+        }
+        events.clear();
     }
 
     /// Append one decoded token piece and return every event that became
@@ -653,39 +1107,316 @@ impl NativeParser {
     /// segments against plain bytes and their special spans (the `｜DSML｜`
     /// token, a whole `<think>`/`</think>`) against added bytes. [`Self::feed`]
     /// keeps its spelling-only behaviour by treating every byte as `Either`.
+    #[inline]
     pub fn feed_kind(
         &mut self,
         chunk: &str,
         added: bool,
     ) -> Result<Vec<NativeEvent>, NativeParseError> {
-        let provenance = if added {
-            Provenance::Added
-        } else {
-            Provenance::Plain
-        };
-        self.feed_with(chunk, provenance)
+        self.feed_with(chunk, piece_kind(added))
     }
 
+    #[inline]
     fn feed_with(
         &mut self,
         chunk: &str,
         provenance: Provenance,
     ) -> Result<Vec<NativeEvent>, NativeParseError> {
-        if let Some(error) = &self.error {
-            return Err(error.clone());
+        let mut events = Vec::new();
+        self.feed_into(chunk, provenance, &mut events)?;
+        Ok(events)
+    }
+
+    #[inline]
+    fn feed_into(
+        &mut self,
+        chunk: &str,
+        provenance: Provenance,
+        events: &mut Vec<NativeEvent>,
+    ) -> Result<(), NativeParseError> {
+        if self.error.is_some() {
+            return Err(self.error.clone().expect("checked above"));
         }
         if (self.mode.in_tool_frame() && chunk.is_empty()) || self.mode == Mode::Discard {
-            return Ok(Vec::new());
+            return Ok(());
         }
+        let chunk_bytes = chunk.as_bytes();
+        // Zero-staging fast paths across all three tool-value modes: with no
+        // held prefix and no tag-prefix candidate (ignoring ordinary `<` in
+        // source code such as `Vec<T>` or `a < b`), stream `chunk` directly
+        // without copying into `self.buf`/`self.kinds` or scanning markers.
+        if self.buf.is_empty() {
+            match self.mode {
+                Mode::DsmlValue => {
+                    if !has_dsml_tag_candidate(chunk) {
+                        return self.stream_value_chunk(chunk, events);
+                    }
+                    let hold = if chunk_bytes.len() > 2
+                        && chunk_bytes[chunk_bytes.len() - 2] == b'<'
+                        && chunk_bytes[chunk_bytes.len() - 1] == b'/'
+                    {
+                        2
+                    } else if chunk_bytes.len() > 1 && chunk_bytes[chunk_bytes.len() - 1] == b'<' {
+                        1
+                    } else {
+                        0
+                    };
+                    if hold > 0 {
+                        let split = chunk.len() - hold;
+                        if !has_dsml_tag_candidate(&chunk[..split]) {
+                            self.stream_value_chunk(&chunk[..split], events)?;
+                            self.buf.push_str(&chunk[split..]);
+                            self.kinds.push_repeated(hold, provenance);
+                            return Ok(());
+                        }
+                    }
+                }
+                Mode::QwenValue => {
+                    if !has_close_tag_candidate(chunk, b'p') {
+                        return self.stream_value_chunk(chunk, events);
+                    }
+                    if chunk_bytes.len() > 1
+                        && chunk_bytes[chunk_bytes.len() - 1] == b'<'
+                        && !has_close_tag_candidate(&chunk[..chunk.len() - 1], b'p')
+                    {
+                        self.stream_value_chunk(&chunk[..chunk.len() - 1], events)?;
+                        self.buf.push_str("<");
+                        self.kinds.push_repeated(1, provenance);
+                        return Ok(());
+                    }
+                }
+                Mode::GlmValue => {
+                    if !has_close_tag_candidate(chunk, b'a') {
+                        return self.stream_value_chunk(chunk, events);
+                    }
+                    if chunk_bytes.len() > 1
+                        && chunk_bytes[chunk_bytes.len() - 1] == b'<'
+                        && !has_close_tag_candidate(&chunk[..chunk.len() - 1], b'a')
+                    {
+                        self.stream_value_chunk(&chunk[..chunk.len() - 1], events)?;
+                        self.buf.push_str("<");
+                        self.kinds.push_repeated(1, provenance);
+                        return Ok(());
+                    }
+                }
+                Mode::Start | Mode::Text if !chunk.is_empty() => {
+                    if !has_text_marker_candidate(self.mode, &self.config.format, chunk) {
+                        self.mode = Mode::Text;
+                        self.emit_content_text(chunk, events);
+                        return Ok(());
+                    }
+                    if matches!(self.config.format, NativeToolFormat::Dsml { .. }) {
+                        let hold = if chunk_bytes.len() > 2
+                            && chunk_bytes[chunk_bytes.len() - 2] == b'<'
+                            && chunk_bytes[chunk_bytes.len() - 1] == b'/'
+                        {
+                            2
+                        } else if chunk_bytes.len() > 1
+                            && chunk_bytes[chunk_bytes.len() - 1] == b'<'
+                        {
+                            1
+                        } else {
+                            0
+                        };
+                        if hold > 0 {
+                            let split = chunk.len() - hold;
+                            if !has_text_marker_candidate(
+                                self.mode,
+                                &self.config.format,
+                                &chunk[..split],
+                            ) {
+                                self.mode = Mode::Text;
+                                self.emit_content_text(&chunk[..split], events);
+                                self.buf.push_str(&chunk[split..]);
+                                self.kinds.push_repeated(hold, provenance);
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                Mode::Reasoning if !chunk.is_empty() && !has_close_tag_candidate(chunk, b't') => {
+                    let safe = trim_trailing_newlines_len(chunk_bytes);
+                    if safe > 0 {
+                        self.emit_reasoning_text(&chunk[..safe], events);
+                    }
+                    if safe < chunk.len() {
+                        let tail = &chunk[safe..];
+                        self.buf.push_str(tail);
+                        self.kinds.push_repeated(tail.len(), provenance);
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        self.feed_into_slow(chunk, provenance, events)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn feed_into_slow(
+        &mut self,
+        chunk: &str,
+        provenance: Provenance,
+        events: &mut Vec<NativeEvent>,
+    ) -> Result<(), NativeParseError> {
+        let chunk_bytes = chunk.as_bytes();
+        // Common split-`<` case in code (`Vec<` followed by `u32>`): `self.buf`
+        // holds only a lone `<` that cannot combine with `chunk[0]` into a tag.
+        if self.buf.as_bytes() == b"<" && !chunk_bytes.is_empty() {
+            match self.mode {
+                Mode::QwenValue
+                    if chunk_bytes[0] != b'/' && !has_close_tag_candidate(chunk, b'p') =>
+                {
+                    if self.value_output.as_ref().is_some_and(|out| {
+                        matches!(
+                            out.kind,
+                            ValueOutputKind::String | ValueOutputKind::Buffered
+                        ) && !out.skip_leading_newline
+                    }) {
+                        self.buf.clear();
+                        self.kinds.clear();
+                        self.stream_value_chunk("<", events)?;
+                        return self.stream_value_chunk(chunk, events);
+                    }
+                }
+                Mode::GlmValue
+                    if chunk_bytes[0] != b'/' && !has_close_tag_candidate(chunk, b'a') =>
+                {
+                    if self.value_output.as_ref().is_some_and(|out| {
+                        matches!(
+                            out.kind,
+                            ValueOutputKind::String | ValueOutputKind::Buffered
+                        ) && !out.skip_leading_newline
+                    }) {
+                        self.buf.clear();
+                        self.kinds.clear();
+                        self.stream_value_chunk("<", events)?;
+                        return self.stream_value_chunk(chunk, events);
+                    }
+                }
+                Mode::DsmlValue
+                    if !matches!(chunk_bytes[0], b'/' | 0xEF) && !has_dsml_tag_candidate(chunk) =>
+                {
+                    if !self.emits_events() {
+                        self.buf.clear();
+                        self.kinds.clear();
+                        self.stream_value_chunk("<", events)?;
+                        return self.stream_value_chunk(chunk, events);
+                    }
+                    self.buf.push_str(chunk);
+                    let mut buf = std::mem::replace(&mut self.buf, BufCursor::new());
+                    let res = self.stream_value_chunk(&buf, events);
+                    buf.clear();
+                    self.buf = buf;
+                    self.kinds.clear();
+                    return res;
+                }
+                _ => {}
+            }
+        }
+        if self.mode == Mode::Reasoning
+            && !chunk.is_empty()
+            && !has_close_tag_candidate(chunk, b't')
+            && self
+                .buf
+                .as_bytes()
+                .iter()
+                .all(|&b| b == b'\n' || b == b'\r')
+        {
+            // Common multi-line reasoning case: `self.buf` only holds the
+            // trailing newline run from the previous chunk.
+            let safe = trim_trailing_newlines_len(chunk_bytes);
+            if safe == 0 {
+                self.buf.push_str(chunk);
+                self.kinds.push_repeated(chunk.len(), provenance);
+            } else {
+                let held_len = self.buf.len();
+                self.emit_reasoning_prefix(held_len, events);
+                self.emit_reasoning_text(&chunk[..safe], events);
+                if safe < chunk.len() {
+                    let tail = &chunk[safe..];
+                    self.buf.push_str(tail);
+                    self.kinds.push_repeated(tail.len(), provenance);
+                }
+            }
+            return Ok(());
+        }
+        // Held-header / held-lookahead O(1) bypass: when the buffer at fixpoint
+        // already begins with a provenance-verified opener whose step function
+        // can only advance on `>` (or on a DSML marker / lookahead bound),
+        // avoid rescanning the growing buffer O(N) on every incoming token.
+        let held_until_gt = !chunk.contains('>')
+            && match self.mode {
+                Mode::DsmlInvoke => DSML_PARAMETER_OPEN
+                    .iter()
+                    .any(|&opener| self.buf.starts_with(opener)),
+                Mode::DsmlValue => {
+                    (DSML_PARAMETER_OPEN
+                        .iter()
+                        .any(|&opener| self.buf.starts_with(opener))
+                        || DSML_INVOKE_OPEN
+                            .iter()
+                            .any(|&opener| self.buf.starts_with(opener)))
+                        && self.buf.len().saturating_add(chunk.len())
+                            <= self.config.max_arguments_bytes
+                }
+                Mode::DsmlOuter if !self.frame_text => {
+                    DSML_INVOKE_OPEN
+                        .iter()
+                        .any(|&opener| self.buf.starts_with(opener))
+                        && self
+                            .frame_prefix
+                            .len()
+                            .saturating_add(self.buf.len())
+                            .saturating_add(chunk.len())
+                            < self.dsml_lookahead_bound()
+                }
+                Mode::DsmlOuter => {
+                    DSML_INVOKE_OPEN
+                        .iter()
+                        .any(|&opener| self.buf.starts_with(opener))
+                        && self.buf.len().saturating_add(chunk.len()) < self.dsml_lookahead_bound()
+                }
+                Mode::Text if matches!(self.config.format, NativeToolFormat::Dsml { .. }) => {
+                    DSML_INVOKE_OPEN
+                        .iter()
+                        .any(|&opener| self.buf.starts_with(opener))
+                        && self.buf.len().saturating_add(chunk.len()) < self.dsml_lookahead_bound()
+                }
+                Mode::QwenCall => self.buf.starts_with("<function="),
+                Mode::QwenFunction => self.buf.starts_with("<parameter="),
+                Mode::QwenAfterFunction if self.frame_text => self.buf.starts_with("<function="),
+                _ => false,
+            };
+        // In DsmlTextInvoke, a buffer starting with `DSML_OUTER_OPEN` is held
+        // waiting for the nearest value/frame DSML marker (max 24 UTF-8 bytes)
+        // or `dsml_lookahead_bound()`. Skip rescanning when neither the 25-byte
+        // overlap tail nor `chunk` can start a DSML marker and the bound is not
+        // yet exceeded.
+        let held_text_invoke_outer = !held_until_gt
+            && self.mode == Mode::DsmlTextInvoke
+            && !has_dsml_tag_candidate(chunk)
+            && self.buf.len().saturating_add(chunk.len()) <= self.dsml_lookahead_bound()
+            && DSML_OUTER_OPEN
+                .iter()
+                .find(|&&opener| self.buf.starts_with(opener))
+                .is_some_and(|&opener| {
+                    let rest = opener.len();
+                    let tail_start = rest.max(self.buf.len().saturating_sub(25));
+                    !has_dsml_tag_candidate_bytes(&self.buf.as_bytes()[tail_start..])
+                });
         self.buf.push_str(chunk);
         self.kinds.push_repeated(chunk.len(), provenance);
-        let mut events = Vec::new();
+        if held_until_gt || held_text_invoke_outer {
+            return Ok(());
+        }
         loop {
-            if !self.step(&mut events)? {
+            if !self.step(events)? {
                 break;
             }
         }
-        Ok(events)
+        Ok(())
     }
 
     /// Remove the consumed prefix from the byte buffer and its provenance mask
@@ -707,6 +1438,11 @@ impl NativeParser {
     /// deciding whether a published `ToolBegin` is still provisional.
     #[must_use]
     pub fn is_complete(&self) -> bool {
+        // A held marker prefix is also unflushed: at a cap the stream has not
+        // published those bytes while `finish` would append them to content.
+        // A frame already published as text is not an open call: its outer
+        // close may simply be absent at EOS (the review's stream/body
+        // disagreement). `flush_final_text` publishes the held tail first.
         let text_frame =
             self.frame_text && matches!(self.mode, Mode::DsmlOuter | Mode::QwenAfterFunction);
         (!self.mode.in_tool_frame() || text_frame)
@@ -728,6 +1464,13 @@ impl NativeParser {
     #[must_use]
     pub fn has_unfinished_call(&self) -> bool {
         self.calls.iter().any(|call| !call.ended)
+    }
+
+    /// Whether the parser is still inside the reasoning block it began in
+    /// (`ParserConfig::starts_in_reasoning`): no reasoning close has completed.
+    #[must_use]
+    pub fn in_reasoning(&self) -> bool {
+        self.mode == Mode::Reasoning
     }
 
     /// The first tool-call mistake this parse passed through, if any.
@@ -1064,31 +1807,32 @@ impl NativeParser {
     fn step_text(&mut self, events: &mut Vec<NativeEvent>) -> Result<bool, NativeParseError> {
         let markers = text_markers(&self.config.format);
         if let Some((pos, len, index)) = find_marker(&self.buf, &self.kinds, markers) {
-            let opener = markers[index].to_owned();
+            let opener = markers[index];
             self.emit_content_prefix(pos, events);
             if matches!(self.config.format, NativeToolFormat::Dsml { .. })
-                && DSML_INVOKE_OPEN.contains(&opener.as_str())
+                && DSML_INVOKE_OPEN.contains(&opener)
             {
                 // A bare invoke is decided before its marker is consumed: the
                 // exact tag is held until its name proves it a call or text.
-                return self.step_dsml_bare_invoke(&opener, events);
+                return self.step_dsml_bare_invoke(opener, events);
             }
             self.drain_buf(len);
             match &self.config.format {
                 NativeToolFormat::QwenCoder { .. } if index == 0 => {
-                    self.begin_frame(&opener);
+                    self.begin_frame(opener);
                     self.mode = Mode::QwenCall;
                 }
                 NativeToolFormat::GlmArgumentTags if index == 0 => {
-                    self.begin_frame(&opener);
+                    self.begin_frame(opener);
                     self.name_buf.clear();
                     self.mode = Mode::GlmName;
                 }
-                NativeToolFormat::Dsml { .. } if DSML_OUTER_OPEN.contains(&opener.as_str()) => {
+                NativeToolFormat::Dsml { .. } if DSML_OUTER_OPEN.contains(&opener) => {
                     // Only an outer open marker enters a frame; every close in
                     // the text set starts with `</` and is drained below
-                    // without becoming content.
-                    self.begin_frame(&opener);
+                    // without becoming content, as the frozen TC-034 row
+                    // requires.
+                    self.begin_frame(opener);
                     self.dsml_invokes = 0;
                     self.dsml_bare_invoke = false;
                     self.mode = Mode::DsmlOuter;
@@ -1106,34 +1850,156 @@ impl NativeParser {
     /// Publish the append-only pieces of one argument value. The raw source is
     /// accumulated for the typed conversion at close; the JSON encoding of a
     /// string is published as the bytes arrive.
+    #[inline]
     fn stream_value_chunk(
         &mut self,
         chunk: &str,
         events: &mut Vec<NativeEvent>,
     ) -> Result<(), NativeParseError> {
-        self.raw.push_str(chunk);
-        if self.raw.len() > self.config.max_arguments_bytes {
+        let next_raw_len = self.raw_len.saturating_add(chunk.len());
+        if next_raw_len > self.config.max_arguments_bytes {
             return Err(self.fail_emit(OVER_BOUND));
         }
-        self.ensure_value_output(events);
-        self.account_streamed()?;
+        if self.value_output.is_none() {
+            self.init_value_output(events);
+        }
+        self.raw_len = next_raw_len;
+        let elide_raw = !self.emits_events()
+            && self
+                .value_output
+                .as_ref()
+                .is_some_and(|out| out.elide_raw && out.body.is_empty());
+        if elide_raw {
+            if self.config.max_call_bytes.is_some() {
+                self.account_streamed()?;
+            }
+            if !chunk.is_empty() {
+                let call_idx = self.value_output.as_ref().expect("value output").call;
+                self.push_string_body_discard(call_idx, chunk);
+            }
+            return Ok(());
+        }
+        self.raw.push_str(chunk);
+        if self.config.max_call_bytes.is_some() {
+            self.account_streamed()?;
+        }
         if chunk.is_empty() {
             return Ok(());
         }
+        if let Some(out) = self.value_output.as_mut() {
+            match out.kind {
+                ValueOutputKind::Buffered => return Ok(()),
+                ValueOutputKind::String if !out.skip_leading_newline => {
+                    let call_idx = out.call;
+                    // DSML literal: no wrapping newline; short coalesced chunks
+                    // publish directly as one fragment.
+                    if self.mode == Mode::DsmlValue
+                        && self.emit_mode == EmitMode::Coalesced
+                        && chunk.len() <= STRING_FRAGMENT_CHARS
+                        && out.body_chars == 0
+                    {
+                        self.push_string_fragment(chunk, events);
+                        return Ok(());
+                    }
+                    if out.hold_trailing_newline {
+                        let held = out.pending.take();
+                        let bytes = chunk.as_bytes();
+                        let last_b = bytes[bytes.len() - 1];
+                        let (last, last_ch) = if last_b < 0x80 {
+                            (bytes.len() - 1, last_b as char)
+                        } else {
+                            chunk
+                                .char_indices()
+                                .next_back()
+                                .expect("chunk is non-empty")
+                        };
+                        out.pending = Some(last_ch);
+                        let head = &chunk[..last];
+                        let held_count = usize::from(held.is_some());
+                        if self.emit_mode != EmitMode::Discard {
+                            if head.is_ascii()
+                                && out.body_chars + held_count + head.len() < STRING_FRAGMENT_CHARS
+                            {
+                                if let Some(ch) = held {
+                                    out.body.push(ch);
+                                }
+                                out.body.push_str(head);
+                                out.body_chars += held_count + head.len();
+                                return Ok(());
+                            }
+                        } else if out.body.is_empty()
+                            && out.body_chars + held_count + head.len() < STRING_FRAGMENT_CHARS
+                        {
+                            if let Some(head_esc) = ascii_json_body_len(head) {
+                                let held_len = held.map_or(0, char::len_utf8);
+                                let held_esc = held.map_or(0, json_char_len);
+                                out.body_chars += held_count + head.len();
+                                out.body_len += held_len + head.len();
+                                out.body_json_len += held_esc + head_esc;
+                                return Ok(());
+                            }
+                        }
+                        if let Some(ch) = held {
+                            let mut enc = [0u8; 4];
+                            self.push_string_body(call_idx, ch.encode_utf8(&mut enc), events);
+                        }
+                        if !head.is_empty() {
+                            self.push_string_body(call_idx, head, events);
+                        }
+                        return Ok(());
+                    }
+                    // Unwrapped string (GLM, non-wrapping Qwen, or long DSML):
+                    // inline-append into `out.body` when staying below one
+                    // 64-scalar fragment on non-partial-publish grammars.
+                    let publish_partial = self.emit_mode == EmitMode::Coalesced
+                        && matches!(self.config.format, NativeToolFormat::Dsml { .. });
+                    if !publish_partial {
+                        if self.emit_mode != EmitMode::Discard {
+                            if chunk.is_ascii()
+                                && out.body_chars + chunk.len() < STRING_FRAGMENT_CHARS
+                            {
+                                out.body.push_str(chunk);
+                                out.body_chars += chunk.len();
+                                return Ok(());
+                            }
+                        } else if out.body.is_empty()
+                            && out.body_chars + chunk.len() < STRING_FRAGMENT_CHARS
+                        {
+                            if let Some(esc) = ascii_json_body_len(chunk) {
+                                out.body_chars += chunk.len();
+                                out.body_len += chunk.len();
+                                out.body_json_len += esc;
+                                return Ok(());
+                            }
+                        }
+                    }
+                    self.push_string_body(call_idx, chunk, events);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        self.stream_value_chunk_slow(chunk, events);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn stream_value_chunk_slow(&mut self, chunk: &str, events: &mut Vec<NativeEvent>) {
         self.drain_held_wrap(events);
         let data = self.strip_leading_wrap(chunk);
         if data.is_empty() {
-            return Ok(());
+            return;
         }
         self.emit_or_hold_trailing(data, events);
-        Ok(())
     }
 
     /// Charge the bytes this value has already published plus the raw text a
     /// buffered kind holds back against the complete-call bound.
+    #[inline]
     fn account_streamed(&mut self) -> Result<(), NativeParseError> {
         let held = match self.value_output.as_ref().map(|out| out.kind) {
-            Some(ValueOutputKind::Buffered) => self.raw.len(),
+            Some(ValueOutputKind::Buffered) => self.raw_len,
             _ => 0,
         };
         let streamed = self.calls.last().map_or(0, |call| call.streamed);
@@ -1143,13 +2009,13 @@ impl NativeParser {
     /// Publish the char held from the previous chunk. It is wrapping only
     /// until the next byte proves it is content.
     fn drain_held_wrap(&mut self, events: &mut Vec<NativeEvent>) {
-        let pending = self
+        if let Some(ch) = self
             .value_output
             .as_mut()
-            .map(|out| std::mem::take(&mut out.pending))
-            .unwrap_or_default();
-        if !pending.is_empty() {
-            self.emit_value_content(&pending, events);
+            .and_then(|out| out.pending.take())
+        {
+            let mut enc = [0u8; 4];
+            self.emit_value_content(ch.encode_utf8(&mut enc), events);
         }
     }
 
@@ -1178,16 +2044,18 @@ impl NativeParser {
             self.emit_value_content(data, events);
             return;
         }
-        let last = data
-            .char_indices()
-            .next_back()
-            .map(|(index, _)| index)
-            .unwrap_or(0);
+        let bytes = data.as_bytes();
+        let last_b = bytes[bytes.len() - 1];
+        let (last, last_ch) = if last_b < 0x80 {
+            (bytes.len() - 1, last_b as char)
+        } else {
+            data.char_indices().next_back().expect("data is non-empty")
+        };
         if last > 0 {
             self.emit_value_content(&data[..last], events);
         }
         if let Some(out) = self.value_output.as_mut() {
-            out.pending.push_str(&data[last..]);
+            out.pending = Some(last_ch);
         }
     }
 
@@ -1204,10 +2072,15 @@ impl NativeParser {
             .get(key)
     }
 
+    #[inline(always)]
     fn ensure_value_output(&mut self, events: &mut Vec<NativeEvent>) {
-        if self.value_output.is_some() {
-            return;
+        if self.value_output.is_none() {
+            self.init_value_output(events);
         }
+    }
+
+    #[cold]
+    fn init_value_output(&mut self, events: &mut Vec<NativeEvent>) {
         let Some(index) = self.calls.len().checked_sub(1) else {
             return;
         };
@@ -1216,31 +2089,38 @@ impl NativeParser {
         // An explicitly typed non-string scalar is only final at close: the
         // schema conversion can turn `True` or `1` into `true`, so publishing
         // the raw text as a string early would pin the wrong JSON type.
-        let typed_buffer = self
-            .value_schema(index, &self.key)
-            .is_some_and(|node| ParameterSchema { node }.needs_close_buffer());
         let kind = if force_string {
             ValueOutputKind::String
-        } else if typed_buffer || matches!(self.config.format, NativeToolFormat::Dsml { .. }) {
+        } else if matches!(self.config.format, NativeToolFormat::Dsml { .. })
+            || self
+                .value_schema(index, &self.key)
+                .is_some_and(|node| ParameterSchema { node }.needs_close_buffer())
+        {
             ValueOutputKind::Buffered
         } else {
             ValueOutputKind::Probe
         };
-        let Some(call_state) = self.calls.get_mut(index) else {
-            return;
-        };
-        // The reference DSML encoder spaces the top level of the arguments
-        // object (`", "` and `": "`); Qwen and GLM write compact JSON.
+        let elide_raw = self.mask_only && !self.emits_events() && self.can_elide_raw(kind);
         let dsml = matches!(self.config.format, NativeToolFormat::Dsml { .. });
-        let key = serde_json::to_string(&self.key).unwrap_or_else(|_| "\"\"".into());
-        let delta = match (call_state.emitted_args, dsml) {
-            (0, false) => format!("{key}:"),
-            (0, true) => format!("{key}: "),
-            (_, false) => format!(",{key}:"),
-            (_, true) => format!(", {key}: "),
+        // DSML spaces the top level of the arguments object. Include both
+        // key quotes in the delimiters so the prefix is one owned event.
+        let prefix = match (self.calls[index].emitted_args, dsml) {
+            (0, _) => "\"",
+            (_, true) => ", \"",
+            (_, false) => ",\"",
         };
-        call_state.emitted_args += 1;
-        self.push_argument_fragment(index, &delta, events);
+        let suffix = if dsml { "\": " } else { "\":" };
+        self.calls[index].emitted_args += 1;
+        if self.emits_events() {
+            let mut delta = self.take_scratch();
+            delta.push_str(prefix);
+            push_escaped_json_string_body(&self.key, &mut delta);
+            delta.push_str(suffix);
+            self.push_argument_fragment_owned(index, delta, events);
+        } else {
+            self.calls[index].streamed +=
+                prefix.len() + json_string_body_len(&self.key) + suffix.len();
+        }
         let wrapping = matches!(
             self.config.format,
             NativeToolFormat::QwenCoder {
@@ -1252,11 +2132,14 @@ impl NativeParser {
             call: index,
             kind,
             probe: String::new(),
-            pending: String::new(),
+            pending: None,
             skip_leading_newline: wrapping,
             hold_trailing_newline: wrapping,
             body: String::new(),
             body_chars: 0,
+            body_len: 0,
+            body_json_len: 0,
+            elide_raw,
         });
         if kind == ValueOutputKind::String {
             self.push_argument_fragment(index, "\"", events);
@@ -1290,11 +2173,18 @@ impl NativeParser {
         match decision {
             ProbeDecision::Keep => {}
             ProbeDecision::String => {
+                let can_elide = self.mask_only
+                    && !self.emits_events()
+                    && self.can_elide_raw(ValueOutputKind::String);
                 let probe = {
                     let out = self.value_output.as_mut().expect("probe exists");
                     out.kind = ValueOutputKind::String;
+                    out.elide_raw = can_elide;
                     std::mem::take(&mut out.probe)
                 };
+                if can_elide {
+                    self.raw.clear();
+                }
                 self.push_argument_fragment(index, "\"", events);
                 self.push_string_body(index, &probe, events);
             }
@@ -1316,24 +2206,27 @@ impl NativeParser {
         self.flush_string_body(events);
         let out = self.value_output.take().expect("initialised above");
         let raw = std::mem::take(&mut self.raw);
-        let value = if out.kind == ValueOutputKind::String
-            && !matches!(
-                self.config.format,
-                NativeToolFormat::QwenCoder {
-                    wrapping_newlines: true,
-                    ..
-                }
-            )
-            && self.value_schema(out.call, key).is_none()
-        {
-            // Fast path for untyped string values (e.g. DSML `string="true"`
-            // parameters): move `raw` directly without two extra full copies.
-            Value::String(raw)
-        } else {
-            let text = self.value_text(&raw).to_owned();
-            self.convert_closed_value(&out, &raw, &text, key)
-        };
-        self.publish_closed_value(&out, &value, events);
+        let raw_flushed_json_len = std::mem::take(&mut self.raw_flushed_json_len);
+        self.raw_len = 0;
+        if self.mask_only {
+            let val_json_len = if out.elide_raw {
+                2usize.saturating_add(raw_flushed_json_len)
+            } else {
+                let value = self.convert_closed_value(&out, raw, key);
+                json_value_len(&value)
+            };
+            if let Some(call) = self.calls.get_mut(out.call) {
+                call.streamed += match out.kind {
+                    ValueOutputKind::String => 1,
+                    ValueOutputKind::Probe | ValueOutputKind::Buffered => val_json_len,
+                };
+            }
+            return Ok(Value::Number((val_json_len as u64).into()));
+        }
+        let value = self.convert_closed_value(&out, raw, key);
+        let val_json_len = self.publish_closed_value(&out, &value, raw_flushed_json_len, events);
+        debug_assert_eq!(val_json_len, json_value_len(&value));
+        self.last_closed_val_json_len = val_json_len;
         Ok(value)
     }
 
@@ -1341,14 +2234,15 @@ impl NativeParser {
     /// closing wrapping newline. A held byte of any other shape is content.
     fn flush_held_wrap(&mut self, events: &mut Vec<NativeEvent>) {
         let out = self.value_output.as_mut().expect("initialised above");
-        let pending = if out.hold_trailing_newline && out.pending == "\n" {
-            out.pending.clear();
-            String::new()
+        let pending = if out.hold_trailing_newline && out.pending == Some('\n') {
+            out.pending = None;
+            None
         } else {
-            std::mem::take(&mut out.pending)
+            out.pending.take()
         };
-        if !pending.is_empty() {
-            self.emit_value_content(&pending, events);
+        if let Some(ch) = pending {
+            let mut enc = [0u8; 4];
+            self.emit_value_content(ch.encode_utf8(&mut enc), events);
         }
     }
 
@@ -1364,35 +2258,32 @@ impl NativeParser {
     /// An explicitly typed non-string scalar was buffered for exactly this
     /// step; a String (including the token `null`) keeps its published wire
     /// form, and an untyped or empty schema keeps the typed heuristic.
-    fn convert_closed_value(
-        &mut self,
-        out: &ValueOutput,
-        raw: &str,
-        text: &str,
-        key: &str,
-    ) -> Value {
-        let value = match out.kind {
-            ValueOutputKind::String => Value::String(text.to_owned()),
-            _ => match self.config.format {
-                NativeToolFormat::QwenCoder { .. } => self.qwen_value(raw),
-                NativeToolFormat::GlmArgumentTags => self.glm_value(raw),
-                NativeToolFormat::Dsml { .. } => self.dsml_value(raw),
-            },
+    fn convert_closed_value(&mut self, out: &ValueOutput, raw: String, key: &str) -> Value {
+        let text = self.value_text(&raw);
+        if out.kind == ValueOutputKind::String {
+            // A second JSON decode can change even a string into a different
+            // string: a DSML literal containing `"x"` includes both quotes.
+            // The stream already published them; the buffered call must too.
+            return if text.len() == raw.len() {
+                Value::String(raw)
+            } else {
+                Value::String(text.to_owned())
+            };
+        }
+        let value = match self.config.format {
+            NativeToolFormat::QwenCoder { .. } => self.qwen_value(&raw),
+            NativeToolFormat::GlmArgumentTags => self.glm_value(&raw),
+            NativeToolFormat::Dsml { .. } => self.dsml_value(&raw),
         };
         let Some(node) = self.value_schema(out.call, key) else {
             return value;
         };
         let schema = ParameterSchema { node };
-        match (out.kind, value.is_string()) {
-            (ValueOutputKind::String, _) | (ValueOutputKind::Probe, true) => {
-                let converted = schema.coerce(text);
-                if converted.is_string() {
-                    converted
-                } else {
-                    value
-                }
-            }
-            _ => schema.coerce(text),
+        let converted = schema.coerce(text);
+        if out.kind == ValueOutputKind::Probe && value.is_string() && !converted.is_string() {
+            value
+        } else {
+            converted
         }
     }
 
@@ -1403,23 +2294,117 @@ impl NativeParser {
         &mut self,
         out: &ValueOutput,
         value: &Value,
+        raw_flushed_json_len: usize,
         events: &mut Vec<NativeEvent>,
-    ) {
-        let delta = match out.kind {
-            ValueOutputKind::String => "\"".to_owned(),
-            ValueOutputKind::Probe | ValueOutputKind::Buffered => {
-                serde_json::to_string(value).unwrap_or_else(|_| "null".into())
+    ) -> usize {
+        match out.kind {
+            ValueOutputKind::String => {
+                self.push_argument_fragment(out.call, "\"", events);
+                2usize.saturating_add(raw_flushed_json_len)
             }
-        };
-        self.push_argument_fragment(out.call, &delta, events);
+            ValueOutputKind::Probe | ValueOutputKind::Buffered => {
+                if !self.emits_events() {
+                    let len = compact_json_value_len(value);
+                    if let Some(call) = self.calls.get_mut(out.call) {
+                        call.streamed += len;
+                    }
+                    return len;
+                }
+                let mut delta = self.take_scratch();
+                push_compact_json_value(value, &mut delta);
+                let len = delta.len();
+                self.push_argument_fragment_owned(out.call, delta, events);
+                len
+            }
+        }
+    }
+
+    /// Zero-allocation `EmitMode::Discard` mirror of [`Self::push_string_body`]:
+    /// tracks exact 64-scalar flush cadence into `call.streamed` and
+    /// `raw_flushed_json_len` without copying into `out.body`.
+    #[inline]
+    fn push_string_body_discard(&mut self, index: usize, text: &str) {
+        if let Some(escaped) = ascii_json_body_len(text) {
+            let out = self.value_output.as_mut().expect("value output");
+            let total_chars = out.body_chars + text.len();
+            if total_chars < STRING_FRAGMENT_CHARS {
+                out.body_chars = total_chars;
+                out.body_len += text.len();
+                out.body_json_len += escaped;
+                return;
+            }
+            let rem_chars = total_chars % STRING_FRAGMENT_CHARS;
+            let flush_bytes = text.len() - rem_chars;
+            let (flushed_delta, rem_escaped) = if rem_chars == 0 {
+                (escaped, 0)
+            } else {
+                let rem_len = json_string_body_len(&text[flush_bytes..]);
+                (escaped - rem_len, rem_len)
+            };
+            let flushed = out.body_json_len + flushed_delta;
+            out.body_chars = rem_chars;
+            out.body_len = rem_chars;
+            out.body_json_len = rem_escaped;
+            self.raw_flushed_json_len = self.raw_flushed_json_len.saturating_add(flushed);
+            if let Some(call) = self.calls.get_mut(index) {
+                call.streamed += flushed;
+            }
+            return;
+        }
+        let mut rest = text;
+        while !rest.is_empty() {
+            let out = self.value_output.as_mut().expect("value output");
+            let need = STRING_FRAGMENT_CHARS - out.body_chars;
+            let mut count = 0usize;
+            let mut cut = rest.len();
+            for (i, _) in rest.char_indices() {
+                if count == need {
+                    cut = i;
+                    break;
+                }
+                count += 1;
+            }
+            let (piece, tail) = rest.split_at(cut);
+            let escaped = json_string_body_len(piece);
+            out.body_chars += count;
+            out.body_len += piece.len();
+            out.body_json_len += escaped;
+            if out.body_chars == STRING_FRAGMENT_CHARS {
+                let flushed = out.body_json_len;
+                out.body_chars = 0;
+                out.body_len = 0;
+                out.body_json_len = 0;
+                self.raw_flushed_json_len = self.raw_flushed_json_len.saturating_add(flushed);
+                if let Some(call) = self.calls.get_mut(index) {
+                    call.streamed += flushed;
+                }
+            }
+            rest = tail;
+        }
     }
 
     /// Cap each fragment in scalars so a UTF-8 character is never split.
     /// A DSML literal on the serving path is already a committed JSON string:
     /// a short, safe slice need not wait for 64 characters or a parameter close.
-    fn push_string_body(&mut self, _index: usize, text: &str, events: &mut Vec<NativeEvent>) {
+    fn push_string_body(&mut self, index: usize, text: &str, events: &mut Vec<NativeEvent>) {
+        if !self.emits_events()
+            && self
+                .value_output
+                .as_ref()
+                .is_some_and(|out| out.body.is_empty())
+        {
+            self.push_string_body_discard(index, text);
+            return;
+        }
         let publish_partial = self.emit_mode == EmitMode::Coalesced
             && matches!(self.config.format, NativeToolFormat::Dsml { .. });
+        if publish_partial
+            && text.len() <= STRING_FRAGMENT_CHARS
+            && self.value_output.as_ref().expect("value output").body_chars == 0
+        {
+            self.push_string_fragment(text, events);
+            return;
+        }
         let ascii = text.is_ascii();
         let mut rest = text;
         while !rest.is_empty() {
@@ -1470,6 +2455,7 @@ impl NativeParser {
     /// Publish one string fragment as the body of a JSON string (the quotes
     /// are already on the wire). Escaping is JSON's, so a fragment boundary is
     /// invisible in the joined deltas.
+    #[inline]
     fn push_string_fragment(&mut self, piece: &str, events: &mut Vec<NativeEvent>) {
         if piece.is_empty() {
             return;
@@ -1479,12 +2465,21 @@ impl NativeParser {
         };
         if !self.emits_events() {
             let escaped_len = json_string_body_len(piece);
+            self.raw_flushed_json_len = self.raw_flushed_json_len.saturating_add(escaped_len);
             if let Some(call) = self.calls.get_mut(index) {
                 call.streamed += escaped_len;
             }
             return;
         }
-        let body = escape_json_string_body(piece);
+        let mut body = self
+            .value_output
+            .as_mut()
+            .filter(|out| out.body.is_empty() && out.body.capacity() > 0)
+            .map(|out| std::mem::take(&mut out.body))
+            .unwrap_or_else(|| self.take_scratch());
+        body.reserve(piece.len());
+        push_escaped_json_string_body(piece, &mut body);
+        self.raw_flushed_json_len = self.raw_flushed_json_len.saturating_add(body.len());
         self.push_argument_fragment_owned(index, body, events);
     }
 
@@ -1496,9 +2491,24 @@ impl NativeParser {
         if out.body_chars == 0 {
             return;
         }
+        if !self.emits_events() && out.body.is_empty() {
+            let out = self.value_output.as_mut().expect("value output");
+            let call_idx = out.call;
+            let flushed = out.body_json_len;
+            out.body_chars = 0;
+            out.body_len = 0;
+            out.body_json_len = 0;
+            self.raw_flushed_json_len = self.raw_flushed_json_len.saturating_add(flushed);
+            if let Some(call) = self.calls.get_mut(call_idx) {
+                call.streamed += flushed;
+            }
+            return;
+        }
         let piece = {
             let out = self.value_output.as_mut().expect("value output");
             out.body_chars = 0;
+            out.body_len = 0;
+            out.body_json_len = 0;
             std::mem::take(&mut out.body)
         };
         self.push_string_fragment(&piece, events);
@@ -1512,20 +2522,24 @@ impl NativeParser {
             call.streamed += delta.len();
         }
         if self.emits_events() {
+            let mut payload = self.take_scratch();
+            payload.push_str(delta);
             events.push(NativeEvent::ToolArguments {
                 index,
-                delta: delta.to_owned(),
+                delta: payload,
             });
         }
     }
 
+    #[inline]
     fn push_argument_fragment_owned(
         &mut self,
         index: usize,
-        delta: String,
+        mut delta: String,
         events: &mut Vec<NativeEvent>,
     ) {
         if delta.is_empty() {
+            self.recycle_payload(&mut delta);
             return;
         }
         if let Some(call) = self.calls.get_mut(index) {
@@ -1533,6 +2547,8 @@ impl NativeParser {
         }
         if self.emits_events() {
             events.push(NativeEvent::ToolArguments { index, delta });
+        } else {
+            self.recycle_payload(&mut delta);
         }
     }
 
@@ -1582,11 +2598,18 @@ impl NativeParser {
             }
         }
         let index = self.calls.len();
-        let event_name = self.emits_events().then(|| name.clone());
+        let event_name = if self.emits_events() {
+            let mut payload = self.take_scratch();
+            payload.push_str(&name);
+            Some(payload)
+        } else {
+            None
+        };
         self.calls.push(CallState {
             name,
             content_offset: self.content.len(),
             args: Map::new(),
+            arg_json_lens: Vec::new(),
             arguments: None,
             ended: false,
             emitted_args: 0,
@@ -1607,10 +2630,29 @@ impl NativeParser {
         if call.ended {
             return Err(self.fail_emit(AMBIGUOUS));
         }
+        // DSML has already counted the exact escaped argument bytes except
+        // for `}`. An overwritten key was streamed twice but is retained once.
+        let dsml_len = (matches!(self.config.format, NativeToolFormat::Dsml { .. })
+            && call.emitted_args == call.args.len())
+        .then(|| call.streamed.saturating_add(1));
+        if self.mask_only {
+            let arguments_len =
+                dsml_len.unwrap_or_else(|| mask_arguments_len(&self.config.format, &call.args));
+            if arguments_len > self.config.max_arguments_bytes {
+                return Err(self.fail_emit(OVER_BOUND));
+            }
+            self.check_call_bound(arguments_len)?;
+            // Free closed call payloads immediately and keep at most one empty
+            // ended tombstone so `self.calls.is_empty()` preserves
+            // `allow_parallel == false` semantics without unbounded retention.
+            self.calls.truncate(1);
+            self.calls[0] = CallState::ended_tombstone();
+            return Ok(());
+        }
         let arguments = match self.config.format {
-            NativeToolFormat::Dsml { .. } => dsml_arguments(&call.args),
+            NativeToolFormat::Dsml { .. } => dsml_arguments(&call.args, dsml_len.unwrap_or(0)),
             NativeToolFormat::QwenCoder { .. } | NativeToolFormat::GlmArgumentTags => {
-                serde_json::to_string(&call.args).unwrap_or_else(|_| "{}".to_owned())
+                compact_arguments(&call.args)
             }
         };
         if arguments.len() > self.config.max_arguments_bytes {
@@ -1621,12 +2663,17 @@ impl NativeParser {
         // prefix at value start, then string fragments or one canonical typed
         // value at close). Only the object close remains here.
         if self.emits_events() {
+            let mut payload = self.take_scratch();
+            payload.push('}');
             events.push(NativeEvent::ToolArguments {
                 index,
-                delta: "}".to_owned(),
+                delta: payload,
             });
         }
         let call = &mut self.calls[index];
+        // The serialized object is the only argument payload needed after
+        // close. Drop the map's storage as well as its keys and value trees.
+        call.args = Map::new();
         call.arguments = Some(arguments);
         call.ended = true;
         if self.emits_events() {
@@ -1645,12 +2692,25 @@ impl NativeParser {
             return Err(self.fail_emit(DUPLICATE_PARAMETER));
         }
         self.key = key;
+        self.raw_len = 0;
+        self.raw_flushed_json_len = 0;
         Ok(())
     }
 
     fn push_argument(&mut self, key: String, value: Value) {
         if let Some(call) = self.calls.last_mut() {
-            call.args.insert(key, value);
+            if !self.mask_only && call.args.len() == call.arg_json_lens.len() {
+                let len = self.last_closed_val_json_len;
+                if let Some(pos) = call.args.keys().position(|k| k == &key) {
+                    call.args.insert(key, value);
+                    call.arg_json_lens[pos] = len;
+                } else {
+                    call.args.insert(key, value);
+                    call.arg_json_lens.push(len);
+                }
+            } else {
+                call.args.insert(key, value);
+            }
         }
     }
 
@@ -1709,18 +2769,20 @@ impl NativeParser {
             .find(|(_, ch)| !ch.is_whitespace())
             .map_or(self.buf.len(), |(index, _)| index);
         if bytes > 0 {
-            let whitespace = self.buf[..bytes].to_owned();
-            self.frame_prefix.push_str(&whitespace);
+            self.frame_prefix.push_str(&self.buf[..bytes]);
             self.drain_buf(bytes);
         }
     }
 
     /// Publish `text` as content according to [`Self::emit_mode`].
+    #[inline]
     fn emit_content_text(&mut self, text: &str, events: &mut Vec<NativeEvent>) {
         if text.is_empty() {
             return;
         }
-        self.content.push_str(text);
+        if !self.mask_only {
+            self.content.push_str(text);
+        }
         match self.emit_mode {
             EmitMode::PerChar => {
                 events.reserve(text.len());
@@ -1732,7 +2794,9 @@ impl NativeParser {
                 if let Some(NativeEvent::Content(prev)) = events.last_mut() {
                     prev.push_str(text);
                 } else {
-                    events.push(NativeEvent::Content(text.to_owned()));
+                    let mut payload = self.take_scratch();
+                    payload.push_str(text);
+                    events.push(NativeEvent::Content(payload));
                 }
             }
             EmitMode::Discard => {}
@@ -1789,48 +2853,14 @@ impl NativeParser {
         self.config.max_call_bytes.unwrap_or(DSML_MAX_CALL_BYTES)
     }
 
-    /// Decide one invoke tag. `attrs` is the parsed attribute list; when it
-    /// did not parse, `raw_attrs` is scanned only for a `name` so a declared
-    /// tool with broken attribute syntax stays a malformed-call error rather
-    /// than silently becoming text.
-    fn decide_dsml_invoke(
-        &mut self,
-        attrs: Option<&Attrs>,
-        raw_attrs: &str,
-    ) -> Result<DsmlInvokeDecision, NativeParseError> {
-        if let Some(attrs) = attrs {
-            if attrs.name_count > 1 {
-                return Err(self.fail_finish(CONTRADICTORY));
-            }
-            let Some(name) = attrs.name.as_deref().filter(|name| !name.is_empty()) else {
-                return Ok(DsmlInvokeDecision::TextFrame);
-            };
-            return if self.frame_name_is_call(name)? {
-                Ok(DsmlInvokeDecision::Call(name.to_owned()))
-            } else {
-                Ok(DsmlInvokeDecision::TextInvoke)
-            };
-        }
-        let Some(name) = lenient_attribute(raw_attrs, "name") else {
-            return Ok(DsmlInvokeDecision::TextFrame);
-        };
-        if name.is_empty() {
-            return Ok(DsmlInvokeDecision::TextFrame);
-        }
-        if self.frame_name_is_call(&name)? {
-            // A declared tool whose attribute list does not parse is a
-            // declared frame that broke the grammar: explicit error.
-            return Err(self.fail_emit(AMBIGUOUS));
-        }
-        Ok(DsmlInvokeDecision::TextInvoke)
-    }
-
     fn emit_content_prefix(&mut self, bytes: usize, events: &mut Vec<NativeEvent>) {
         if bytes == 0 {
             return;
         }
         let prefix = &self.buf[..bytes];
-        self.content.push_str(prefix);
+        if !self.mask_only {
+            self.content.push_str(prefix);
+        }
         match self.emit_mode {
             EmitMode::PerChar => {
                 events.reserve(prefix.len());
@@ -1842,7 +2872,9 @@ impl NativeParser {
                 if let Some(NativeEvent::Content(prev)) = events.last_mut() {
                     prev.push_str(prefix);
                 } else {
-                    events.push(NativeEvent::Content(prefix.to_owned()));
+                    let mut payload = self.scratch.pop().unwrap_or_default();
+                    payload.push_str(prefix);
+                    events.push(NativeEvent::Content(payload));
                 }
             }
             EmitMode::Discard => {}
@@ -1850,12 +2882,42 @@ impl NativeParser {
         self.drain_buf(bytes);
     }
 
+    #[inline]
+    fn emit_reasoning_text(&mut self, text: &str, events: &mut Vec<NativeEvent>) {
+        if text.is_empty() {
+            return;
+        }
+        if !self.mask_only {
+            self.reasoning.push_str(text);
+        }
+        match self.emit_mode {
+            EmitMode::PerChar => {
+                events.reserve(text.len());
+                for ch in text.chars() {
+                    events.push(NativeEvent::Reasoning(ch.to_string()));
+                }
+            }
+            EmitMode::Coalesced => {
+                if let Some(NativeEvent::Reasoning(prev)) = events.last_mut() {
+                    prev.push_str(text);
+                } else {
+                    let mut payload = self.take_scratch();
+                    payload.push_str(text);
+                    events.push(NativeEvent::Reasoning(payload));
+                }
+            }
+            EmitMode::Discard => {}
+        }
+    }
+
     fn emit_reasoning_prefix(&mut self, bytes: usize, events: &mut Vec<NativeEvent>) {
         if bytes == 0 {
             return;
         }
         let prefix = &self.buf[..bytes];
-        self.reasoning.push_str(prefix);
+        if !self.mask_only {
+            self.reasoning.push_str(prefix);
+        }
         match self.emit_mode {
             EmitMode::PerChar => {
                 events.reserve(prefix.len());
@@ -1867,7 +2929,10 @@ impl NativeParser {
                 if let Some(NativeEvent::Reasoning(prev)) = events.last_mut() {
                     prev.push_str(prefix);
                 } else {
-                    events.push(NativeEvent::Reasoning(prefix.to_owned()));
+                    // `prefix` borrows `self.buf`; take only the scratch field.
+                    let mut payload = self.scratch.pop().unwrap_or_default();
+                    payload.push_str(prefix);
+                    events.push(NativeEvent::Reasoning(payload));
                 }
             }
             EmitMode::Discard => {}
@@ -1896,26 +2961,21 @@ fn leading_whitespace_len(s: &str) -> usize {
         .map_or(s.len(), |(index, _)| index)
 }
 
-/// The marker length when `s` starts with a complete DSML invoke opener.
-fn dsml_invoke_open_len(s: &str) -> Option<usize> {
-    DSML_INVOKE_OPEN
+/// A complete control marker beginning at the cursor (not its BPE lookalike).
+fn dsml_marker_len(s: &str, kinds: &[Provenance], markers: &[&str]) -> Option<usize> {
+    markers
         .iter()
-        .find(|marker| s.starts_with(**marker))
+        .find(|marker| s.starts_with(**marker) && marker_matches(kinds, 0, marker))
         .map(|marker| marker.len())
 }
 
 /// Whether `s` is a proper prefix of any marker in `markers`: the bytes must
 /// be held because the next chunk may still prove one.
-fn is_partial_marker(s: &str, markers: &[&str]) -> bool {
+fn is_partial_marker(s: &str, kinds: &[Provenance], markers: &[&str]) -> bool {
     !s.is_empty()
         && markers
             .iter()
-            .any(|marker| marker.len() > s.len() && marker.starts_with(s))
-}
-
-/// Whether `s` is a proper prefix of any DSML invoke opener.
-fn is_partial_invoke_open(s: &str) -> bool {
-    is_partial_marker(s, DSML_INVOKE_OPEN)
+            .any(|marker| marker.len() > s.len() && partial_marker_fits(kinds, s, 0, marker))
 }
 
 /// One attribute value from a tag whose full attribute list may not parse.
@@ -1946,22 +3006,19 @@ fn lenient_attribute(mut s: &str, wanted: &str) -> Option<String> {
 /// What the bytes after a depth-zero DSML parameter close say. Whitespace is
 /// allowed between the close and a sibling or the invoke close; a partial
 /// marker at the end of the buffer needs more bytes.
-fn dsml_close_follower(s: &str) -> DsmlCloseFollower {
-    let s = s.trim_start();
+fn dsml_close_follower(s: &str, kinds: &[Provenance]) -> DsmlCloseFollower {
+    let ws = leading_whitespace_len(s);
+    let (s, kinds) = (&s[ws..], &kinds[ws..]);
     if s.is_empty() {
         return DsmlCloseFollower::NeedMore;
     }
-    if DSML_PARAMETER_OPEN
-        .iter()
-        .any(|marker| s.starts_with(marker))
-        || DSML_INVOKE_CLOSE.iter().any(|marker| s.starts_with(marker))
+    if dsml_marker_len(s, kinds, DSML_PARAMETER_OPEN).is_some()
+        || dsml_marker_len(s, kinds, DSML_INVOKE_CLOSE).is_some()
     {
         return DsmlCloseFollower::Ends;
     }
-    if DSML_PARAMETER_OPEN
-        .iter()
-        .any(|marker| marker.starts_with(s))
-        || DSML_INVOKE_CLOSE.iter().any(|marker| marker.starts_with(s))
+    if is_partial_marker(s, kinds, DSML_PARAMETER_OPEN)
+        || is_partial_marker(s, kinds, DSML_INVOKE_CLOSE)
     {
         return DsmlCloseFollower::NeedMore;
     }
@@ -1969,11 +3026,22 @@ fn dsml_close_follower(s: &str) -> DsmlCloseFollower {
 }
 
 /// Buffered helper: feed the whole text then finish.
-pub fn parse_native(config: ParserConfig, text: &str) -> Result<ParsedOutput, NativeParseError> {
+pub fn parse_native(
+    config: impl Into<Arc<ParserConfig>>,
+    text: &str,
+) -> Result<ParsedOutput, NativeParseError> {
     let mut parser = NativeParser::new(config);
     parser.emit_mode = EmitMode::Discard;
     parser.feed_with(text, Provenance::Either)?;
     parser.finish()
+}
+
+fn piece_kind(added: bool) -> Provenance {
+    if added {
+        Provenance::Added
+    } else {
+        Provenance::Plain
+    }
 }
 
 /// Buffered helper over decoded token pieces: each piece is fed with its own
@@ -1983,15 +3051,19 @@ pub fn parse_native_segments(
     config: ParserConfig,
     segments: &[crate::tokenizer::DecodedSegment],
 ) -> Result<ParsedOutput, NativeParseError> {
+    parse_native_pieces(config, segments.iter().map(|s| (s.text.as_str(), s.added)))
+}
+
+/// Buffered projection of borrowed visible text with token provenance.
+pub fn parse_native_pieces<'a>(
+    config: impl Into<Arc<ParserConfig>>,
+    pieces: impl Iterator<Item = (&'a str, bool)>,
+) -> Result<ParsedOutput, NativeParseError> {
     let mut parser = NativeParser::new(config);
     parser.emit_mode = EmitMode::Discard;
-    for segment in segments {
-        let provenance = if segment.added {
-            Provenance::Added
-        } else {
-            Provenance::Plain
-        };
-        parser.feed_with(&segment.text, provenance)?;
+    let mut events = Vec::new();
+    for (s, added) in pieces {
+        parser.feed_into(s, piece_kind(added), &mut events)?;
     }
     parser.finish()
 }
@@ -2010,51 +3082,58 @@ pub fn parse_native_tokens(
     parse_native_segments(config, &segments)
 }
 
-/// Serialize a DSML call's arguments with the reference encoder's top-level
-/// spacing: `", "` between properties and `": "` between a key and its value.
-/// Nested JSON values keep `serde_json`'s compact form, and the result is
-/// byte-identical to the concatenated streamed fragments. Insertion order is
-/// the call's own, so the buffered call and the streamed key prefixes agree.
-fn dsml_arguments(args: &Map<String, Value>) -> String {
-    let estimated: usize = args
-        .iter()
-        .map(|(k, v)| {
-            k.len()
-                + 8
-                + match v {
-                    Value::String(s) => s.len() + 2,
-                    _ => 16,
-                }
-        })
-        .sum();
-    let mut out = String::with_capacity(estimated.saturating_add(2));
+/// Serialize a call's top-level argument map using `pair_sep` between entries
+/// and `kv_sep` between keys and values, pre-sizing the output buffer and using
+/// SWAR string escaping for string values. Byte-identical to `serde_json` for
+/// `(",", ":")` and to the reference DSML encoder for `(", ", ": ")`.
+fn serialize_arguments_map(
+    args: &Map<String, Value>,
+    capacity: usize,
+    pair_sep: &str,
+    kv_sep: &str,
+) -> String {
+    let est = capacity.max(args.iter().fold(2usize, |acc, (k, v)| {
+        let v_est = match v {
+            Value::String(s) => s.len() + 2,
+            _ => 16,
+        };
+        acc.saturating_add(k.len() + v_est + 4 + pair_sep.len() + kv_sep.len())
+    }));
+    let mut out = String::with_capacity(est);
     out.push('{');
     let mut first = true;
     for (key, value) in args {
         if !first {
-            out.push_str(", ");
+            out.push_str(pair_sep);
         }
         first = false;
         out.push('"');
         push_escaped_json_string_body(key, &mut out);
-        out.push_str("\": ");
-        match value {
-            Value::String(s) => {
-                out.push('"');
-                push_escaped_json_string_body(s, &mut out);
-                out.push('"');
-            }
-            _ => {
-                out.push_str(&serde_json::to_string(value).unwrap_or_else(|_| "null".to_owned()));
-            }
-        }
+        out.push('"');
+        out.push_str(kv_sep);
+        push_compact_json_value(value, &mut out);
     }
     out.push('}');
     out
 }
 
+/// Serialize a DSML call's arguments with the reference encoder's top-level
+/// spacing: `", "` between properties and `": "` between a key and its value.
+/// Nested JSON values keep `serde_json`'s compact form, and the result is
+/// byte-identical to the concatenated streamed fragments. Insertion order is
+/// the call's own, so the buffered call and the streamed key prefixes agree.
+fn dsml_arguments(args: &Map<String, Value>, capacity: usize) -> String {
+    serialize_arguments_map(args, capacity, ", ", ": ")
+}
+
+/// Serialize a Qwen/GLM call's arguments in compact JSON (`","` and `":"`),
+/// byte-identical to `serde_json::to_string(args)`.
+fn compact_arguments(args: &Map<String, Value>) -> String {
+    serialize_arguments_map(args, 0, ",", ":")
+}
+
 /// Markers recognized in ordinary text. An outer open starts a tool frame; a
-/// stray close is suppressed after a completed frame.
+/// stray close is suppressed after a completed frame, preserving TC-034.
 fn text_markers(format: &NativeToolFormat) -> &'static [&'static str] {
     match format {
         NativeToolFormat::Dsml { .. } => DSML_TEXT_MARKERS,
@@ -2062,8 +3141,7 @@ fn text_markers(format: &NativeToolFormat) -> &'static [&'static str] {
     }
 }
 
-/// Byte span within `marker` that belongs to a special-token segment, computed
-/// once per marker check instead of re-searching on every character.
+/// Byte span within a grammar marker supplied by an added token.
 ///
 /// `<think>` and `</think>` are whole added tokens. Every DSML marker carries
 /// the `｜DSML｜` added token between its plain `<`/`</` and the rest of its
@@ -2073,68 +3151,51 @@ fn marker_special_span(marker: &str) -> Option<(usize, usize)> {
     if matches!(marker, "<think>" | "</think>") {
         return Some((0, marker.len()));
     }
+    let plain = if marker.starts_with("</") { 2 } else { 1 };
     marker
-        .find(DSML_TOKEN)
-        .map(|start| (start, start + DSML_TOKEN.len()))
+        .as_bytes()
+        .get(plain..)
+        .is_some_and(|tail| tail.starts_with(DSML_TOKEN.as_bytes()))
+        .then_some((plain, plain + DSML_TOKEN.len()))
 }
 
-/// Exact byte length of `piece` when encoded as a JSON string body (without
-/// outer quotes), matching `serde_json::to_string(piece).len() - 2`.
-fn json_string_body_len(piece: &str) -> usize {
-    let mut len = piece.len();
-    for &b in piece.as_bytes() {
-        if b < 0x20 {
-            len += match b {
-                b'\x08' | b'\t' | b'\n' | b'\x0c' | b'\r' => 1,
-                _ => 5,
-            };
-        } else if b == b'"' || b == b'\\' {
-            len += 1;
-        }
+/// Exact byte length of `serde_json::to_string(value).unwrap_or("null")`
+/// without allocating a temporary `String`.
+#[inline]
+fn json_value_len(value: &Value) -> usize {
+    compact_json_value_len(value)
+}
+
+/// Exact serialized byte length of a call's arguments object in `mask_only`
+/// mode, where each entry in `args` holds its serialized `Value` byte length
+/// as a `Value::Number(u64)`. Matches the serialized DSML arguments length
+/// and `serde_json::to_string(&args).len()` for Qwen/GLM identically.
+fn mask_arguments_len(format: &NativeToolFormat, args: &Map<String, Value>) -> usize {
+    if args.is_empty() {
+        return 2;
+    }
+    let (pair_sep, kv_sep) = match format {
+        NativeToolFormat::Dsml { .. } => (2usize, 2usize),
+        NativeToolFormat::QwenCoder { .. } | NativeToolFormat::GlmArgumentTags => (1usize, 1usize),
+    };
+    let mut len = 2usize.saturating_add(pair_sep.saturating_mul(args.len() - 1));
+    for (key, value) in args {
+        let val_len = usize::try_from(
+            value
+                .as_u64()
+                .expect("mask_only call.args values hold serialized byte lengths"),
+        )
+        .unwrap_or(usize::MAX);
+        len = len
+            .saturating_add(2)
+            .saturating_add(json_string_body_len(key))
+            .saturating_add(kv_sep)
+            .saturating_add(val_len);
     }
     len
 }
 
-/// Append `piece` as the escaped body of a JSON string directly into `out`,
-/// byte-identical to `serde_json::to_string(piece)` stripped of its outer `"`s.
-fn push_escaped_json_string_body(piece: &str, out: &mut String) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let bytes = piece.as_bytes();
-    let mut run_start = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b >= 0x20 && b != b'"' && b != b'\\' {
-            continue;
-        }
-        if run_start < i {
-            out.push_str(&piece[run_start..i]);
-        }
-        match b {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            0x08 => out.push_str("\\b"),
-            b'\t' => out.push_str("\\t"),
-            b'\n' => out.push_str("\\n"),
-            0x0c => out.push_str("\\f"),
-            b'\r' => out.push_str("\\r"),
-            _ => {
-                let esc = [
-                    b'\\',
-                    b'u',
-                    b'0',
-                    b'0',
-                    HEX[(b >> 4) as usize],
-                    HEX[(b & 0x0f) as usize],
-                ];
-                out.push_str(std::str::from_utf8(&esc).expect("ASCII hex escape"));
-            }
-        }
-        run_start = i + 1;
-    }
-    if run_start < bytes.len() {
-        out.push_str(&piece[run_start..]);
-    }
-}
-
+#[cfg(test)]
 /// Encode `piece` as the body of a JSON string (without surrounding quotes),
 /// byte-identical to `serde_json::to_string(piece)` stripped of its outer `"`s.
 fn escape_json_string_body(piece: &str) -> String {
@@ -2143,45 +3204,33 @@ fn escape_json_string_body(piece: &str) -> String {
     out
 }
 
-/// Whether one byte's provenance can stand in for a marker segment. A plain
-/// byte never satisfies a special span, and an added token never satisfies a
-/// plain segment; `Either` (text with no token boundaries) satisfies both.
+/// Check only the prefix of the marker covered by `kinds`. Each feed is a
+/// UTF-8 string with one provenance, so all bytes of a scalar agree. Check
+/// contiguous runs rather than decoding the static marker at every feed.
 #[inline]
-fn provenance_fits(kind: Provenance, special: bool) -> bool {
-    match kind {
-        Provenance::Either => true,
-        Provenance::Added => special,
-        Provenance::Plain => !special,
-    }
+fn marker_prefix_matches(kinds: &[Provenance], marker: &str) -> bool {
+    let Some((start, end)) = marker_special_span(marker) else {
+        return !kinds.contains(&Provenance::Added);
+    };
+    let (plain, rest) = kinds.split_at(start.min(kinds.len()));
+    let (added, suffix) = rest.split_at((end - start).min(rest.len()));
+    !plain.contains(&Provenance::Added)
+        && !added.contains(&Provenance::Plain)
+        && !suffix.contains(&Provenance::Added)
 }
 
 /// Whether `marker` occurs at `pos` with provenance matching every segment.
 fn marker_matches(kinds: &[Provenance], pos: usize, marker: &str) -> bool {
-    if pos + marker.len() > kinds.len() {
-        return false;
-    }
-    let span = marker_special_span(marker);
-    marker.char_indices().all(|(offset, _)| {
-        let special = span.is_some_and(|(start, end)| offset >= start && offset < end);
-        provenance_fits(kinds[pos + offset], special)
-    })
+    kinds
+        .get(pos..pos + marker.len())
+        .is_some_and(|prefix| marker_prefix_matches(prefix, marker))
 }
 
 /// Whether the buffer suffix at `index` is a provenance-compatible prefix of
 /// `marker`: a future chunk could still complete it as a control marker.
 fn partial_marker_fits(kinds: &[Provenance], s: &str, index: usize, marker: &str) -> bool {
     let suffix = &s[index..];
-    if !marker.starts_with(suffix) {
-        return false;
-    }
-    let span = marker_special_span(marker);
-    marker
-        .char_indices()
-        .take_while(|(offset, _)| *offset < suffix.len())
-        .all(|(offset, _)| {
-            let special = span.is_some_and(|(start, end)| offset >= start && offset < end);
-            provenance_fits(kinds[index + offset], special)
-        })
+    marker.starts_with(suffix) && marker_prefix_matches(&kinds[index..index + suffix.len()], marker)
 }
 
 /// Earliest provenance-matching marker starting at or before `max_start`,
@@ -2201,21 +3250,32 @@ fn find_marker_up_to<S: AsRef<str>>(
         .iter()
         .all(|m| m.as_ref().as_bytes().first() == Some(&b'<'))
     {
-        let search_end = if max_start >= s.len() {
-            s.len()
-        } else {
-            let mut end = (max_start + 1).min(s.len());
-            while end < s.len() && !s.is_char_boundary(end) {
-                end += 1;
-            }
-            end
-        };
+        let search_end = max_start.saturating_add(1).min(s.len());
+        let sb = s.as_bytes();
         let mut from = 0usize;
-        while let Some(rel) = s[from..search_end].find('<') {
-            let pos = from + rel;
-            if pos > max_start {
-                break;
+        if markers.len() == 1 {
+            let marker = markers[0].as_ref();
+            let mb = marker.as_bytes();
+            let next_byte = mb.get(1).copied();
+            while let Some(pos) = simd::find_lt_with_next(sb, from, search_end, next_byte) {
+                if sb[pos..].starts_with(mb) && marker_matches(kinds, pos, marker) {
+                    return Some((pos, marker.len(), 0));
+                }
+                from = pos + 1;
             }
+            return None;
+        }
+        let mut bits = [0u64; 4];
+        let mut has_len1 = false;
+        for m in markers {
+            let mb = m.as_ref().as_bytes();
+            if let Some(&b1) = mb.get(1) {
+                bits[(b1 >> 6) as usize] |= 1u64 << (b1 & 63);
+            } else {
+                has_len1 = true;
+            }
+        }
+        while let Some(pos) = simd::find_lt_with_mask(sb, from, search_end, &bits, has_len1) {
             let tail = &s[pos..];
             let mut best: Option<(usize, usize, usize)> = None;
             for (index, marker) in markers.iter().enumerate() {
@@ -2311,26 +3371,38 @@ fn safe_prefix_len<S: AsRef<str>>(s: &str, kinds: &[Provenance], markers: &[S]) 
     s.len()
 }
 
-/// Earliest marker in either list, plus which list matched (`true` for
-/// `first`).
-fn find_either_marker(
+/// Earliest marker in either list starting at or before `max_start`, plus
+/// which list matched (`true` for `first`).
+fn find_either_marker_up_to(
     s: &str,
     kinds: &[Provenance],
     first: &[&str],
     second: &[&str],
+    max_start: usize,
 ) -> Option<(usize, usize, bool)> {
     if first.is_empty() {
-        return find_marker(s, kinds, second).map(|(pos, len, _)| (pos, len, false));
+        return find_marker_up_to(s, kinds, second, max_start)
+            .map(|(pos, len, _)| (pos, len, false));
     }
     if second.is_empty() {
-        return find_marker(s, kinds, first).map(|(pos, len, _)| (pos, len, true));
+        return find_marker_up_to(s, kinds, first, max_start).map(|(pos, len, _)| (pos, len, true));
     }
     if first.iter().all(|m| m.as_bytes().first() == Some(&b'<'))
         && second.iter().all(|m| m.as_bytes().first() == Some(&b'<'))
     {
+        let search_end = max_start.saturating_add(1).min(s.len());
+        let sb = s.as_bytes();
+        let mut bits = [0u64; 4];
+        let mut has_len1 = false;
+        for &m in first.iter().chain(second) {
+            if let Some(&b1) = m.as_bytes().get(1) {
+                bits[(b1 >> 6) as usize] |= 1u64 << (b1 & 63);
+            } else {
+                has_len1 = true;
+            }
+        }
         let mut from = 0usize;
-        while let Some(rel) = s[from..].find('<') {
-            let pos = from + rel;
+        while let Some(pos) = simd::find_lt_with_mask(sb, from, search_end, &bits, has_len1) {
             let tail = &s[pos..];
             let mut best_first: Option<usize> = None;
             for &marker in first {
@@ -2360,18 +3432,30 @@ fn find_either_marker(
         }
         return None;
     }
-    let left = find_marker(s, kinds, first).map(|(pos, len, _)| (pos, len, true));
+    let left = find_marker_up_to(s, kinds, first, max_start).map(|(pos, len, _)| (pos, len, true));
     let right = match left {
         Some((0, _, _)) => None,
-        Some((lpos, _, _)) => {
-            find_marker_up_to(s, kinds, second, lpos - 1).map(|(pos, len, _)| (pos, len, false))
+        Some((lpos, _, _)) => find_marker_up_to(s, kinds, second, (lpos - 1).min(max_start))
+            .map(|(pos, len, _)| (pos, len, false)),
+        None => {
+            find_marker_up_to(s, kinds, second, max_start).map(|(pos, len, _)| (pos, len, false))
         }
-        None => find_marker(s, kinds, second).map(|(pos, len, _)| (pos, len, false)),
     };
     match (left, right) {
         (Some(left), Some(right)) => Some(if left.0 <= right.0 { left } else { right }),
         (left, right) => left.or(right),
     }
+}
+
+/// Earliest marker in either list, plus which list matched (`true` for
+/// `first`).
+fn find_either_marker(
+    s: &str,
+    kinds: &[Provenance],
+    first: &[&str],
+    second: &[&str],
+) -> Option<(usize, usize, bool)> {
+    find_either_marker_up_to(s, kinds, first, second, s.len())
 }
 
 /// `safe_prefix_len` over both marker lists. Taking the smaller hold point is
@@ -2490,24 +3574,41 @@ fn json_number_prefix(text: &str) -> bool {
     false
 }
 
-/// Index of the first `>` outside a quoted attribute value.
-fn find_tag_end(s: &str) -> Option<usize> {
-    let mut quote = None;
-    for (index, ch) in s.char_indices() {
-        match quote {
-            Some(open) => {
-                if ch == open {
-                    quote = None;
-                }
-            }
-            None => match ch {
-                '"' | '\'' => quote = Some(ch),
-                '>' => return Some(index),
-                _ => {}
-            },
+/// Index of the first `>` outside a quoted attribute value within the first
+/// `max_bytes` bytes of `s`.
+fn find_tag_end_up_to(s: &str, max_bytes: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let limit = bytes.len().min(max_bytes);
+    let mut quote = 0u8;
+    for (i, &b) in bytes[..limit].iter().enumerate() {
+        if tag_byte_closes(&mut quote, b) {
+            return Some(i);
         }
     }
     None
+}
+
+/// Index of the first `>` outside a quoted attribute value.
+fn find_tag_end(s: &str) -> Option<usize> {
+    find_tag_end_up_to(s, s.len())
+}
+
+fn tag_end_predicate() -> impl FnMut(char) -> bool {
+    let mut quote = 0;
+    move |ch| ch.is_ascii() && tag_byte_closes(&mut quote, ch as u8)
+}
+
+fn tag_byte_closes(quote: &mut u8, byte: u8) -> bool {
+    if *quote != 0 {
+        if *quote == byte {
+            *quote = 0;
+        }
+    } else if matches!(byte, b'"' | b'\'') {
+        *quote = byte;
+    } else {
+        return byte == b'>';
+    }
+    false
 }
 
 struct Attrs {
@@ -2527,22 +3628,7 @@ fn parse_attrs(mut s: &str) -> Option<Attrs> {
         if s.is_empty() {
             return Some(attrs);
         }
-        let eq = s.find('=')?;
-        let key = s[..eq].trim();
-        if key.is_empty() {
-            return None;
-        }
-        s = s[eq + 1..].trim_start();
-        let (value, rest) = if let Some(stripped) = s.strip_prefix('"') {
-            let end = stripped.find('"')?;
-            (&stripped[..end], &stripped[end + 1..])
-        } else if let Some(stripped) = s.strip_prefix('\'') {
-            let end = stripped.find('\'')?;
-            (&stripped[..end], &stripped[end + 1..])
-        } else {
-            let end = s.find(char::is_whitespace).unwrap_or(s.len());
-            (&s[..end], &s[end..])
-        };
+        let (key, value, rest) = dsml_candidates::attribute(s)?;
         match key {
             "name" => {
                 attrs.name_count += 1;
@@ -2625,6 +3711,11 @@ fn typed_value(text: &str) -> Result<Value, ()> {
     }
 }
 
+/// Decode a DSML value that must be exactly one JSON value, the way the
+/// official DSML parser does: inside a one-element array, so the value may
+/// nest at most 126 levels below it and nesting of 127 or more is not a value
+/// (official #364, `helios/src/output/dsml.rs:56-60`, serde_json's 128-level
+/// recursion bound). The other families keep serde_json's own bound.
 fn dsml_json_value(text: &str) -> Option<Value> {
     let [value] = serde_json::from_str::<[Value; 1]>(&format!("[{text}]")).ok()?;
     Some(value)
@@ -2991,6 +4082,130 @@ mod fast_path_tests {
     }
 
     #[test]
+    fn dsml_held_parameter_header_keeps_quoted_and_recovery_closes_distinct() {
+        let mut parser = NativeParser::new(ParserConfig::new(dsml_format(" ")));
+        parser
+            .feed("<｜DSML｜ calls><｜DSML｜ invoke name=\"run\"><｜DSML｜ parameter")
+            .unwrap();
+        // The first `>` is quoted. The opening tag has no `>` of its own,
+        // so only the provenance-matched parameter close can end the header.
+        for piece in [" name=\"p", ">q\"", " string=\"true\"", "value</"] {
+            assert!(parser.feed_kind(piece, false).unwrap().is_empty());
+        }
+        assert!(parser.feed_kind("｜DSML｜", true).unwrap().is_empty());
+        parser.feed_kind(" parameter>", false).unwrap();
+        parser.feed("</｜DSML｜ invoke></｜DSML｜ calls>").unwrap();
+        let out = parser.finish().unwrap();
+        assert_eq!(out.calls[0].arguments, r#"{"p>q": "value"}"#);
+    }
+
+    #[test]
+    fn dsml_short_publication_keeps_pending_body_and_scalar_boundaries() {
+        let mut parser = NativeParser::new(ParserConfig::new(dsml_format(" ")));
+        let opener = "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\">\
+                      <｜DSML｜ parameter name=\"cmd\" string=\"true\">";
+        // A non-coalesced feed holds a partial body. The next short feed
+        // must include it, not bypass it on the strength of its own length.
+        parser.feed(&format!("{opener}held")).unwrap();
+        let fragments = |events: Vec<NativeEvent>| {
+            events
+                .into_iter()
+                .map(|event| match event {
+                    NativeEvent::ToolArguments { delta, .. } => delta,
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            fragments(parser.feed_coalesced("\né").unwrap()),
+            ["held\\né"]
+        );
+        let at_cap = "é".repeat(STRING_FRAGMENT_CHARS / 2);
+        assert_eq!(fragments(parser.feed_coalesced(&at_cap).unwrap()), [at_cap]);
+        let over = "🙂".repeat(STRING_FRAGMENT_CHARS + 1);
+        assert_eq!(
+            fragments(parser.feed_coalesced(&over).unwrap()),
+            ["🙂".repeat(STRING_FRAGMENT_CHARS), "🙂".into()]
+        );
+    }
+
+    #[test]
+    fn dsml_argument_events_preserve_escaped_keys_and_typed_value_boundaries() {
+        let mut parser = NativeParser::new(ParserConfig::new(dsml_format(" ")));
+        let events = parser
+            .feed_coalesced(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\">\
+                 <｜DSML｜ parameter name='a\"\\é' string=\"true\">x</｜DSML｜ parameter>\
+                 <｜DSML｜ parameter name=\"n\" string=\"false\">[1, 2]</｜DSML｜ parameter>\
+                 </｜DSML｜ invoke></｜DSML｜ calls>",
+            )
+            .unwrap();
+        let deltas: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                NativeEvent::ToolArguments { index: 0, delta } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            deltas,
+            [
+                "{",
+                "\"a\\\"\\\\é\": ",
+                "\"",
+                "x",
+                "\"",
+                ", \"n\": ",
+                "[1,2]",
+                "}"
+            ]
+        );
+        assert_eq!(parser.finish().unwrap().calls[0].arguments, deltas.concat());
+    }
+
+    #[test]
+    fn recycled_dsml_publication_keeps_fragments_and_pending_bytes_separate() {
+        let mut parser = NativeParser::new(ParserConfig::new(dsml_format(" ")));
+        let mut events = parser
+            .feed_coalesced(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\">\
+             <｜DSML｜ parameter name=\"cmd\" string=\"true\">abcdefgh",
+            )
+            .unwrap();
+        let Some(NativeEvent::ToolArguments { delta, .. }) = events.last() else {
+            panic!("missing first string fragment");
+        };
+        let storage = delta.as_ptr();
+        parser.recycle_publication(&mut events);
+        assert!(events.is_empty());
+        parser.feed_coalesced_into("\"\n", &mut events).unwrap();
+        let [NativeEvent::ToolArguments { delta, .. }] = events.as_slice() else {
+            panic!("expected one escaped string fragment");
+        };
+        assert_eq!(delta, "\\\"\\n");
+        assert_eq!(delta.as_ptr(), storage);
+        parser.recycle_publication(&mut events);
+        // A non-coalesced feed now uses the body as a real (nonempty)
+        // partial fragment. Recycling must never overwrite such text.
+        parser.feed("held").unwrap();
+        parser.feed_coalesced_into("é", &mut events).unwrap();
+        assert!(
+            matches!(&events[..], [NativeEvent::ToolArguments { delta, .. }] if delta == "heldé")
+        );
+        parser.recycle_publication(&mut events);
+        parser
+            .feed_coalesced_into(
+                "</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+                &mut events,
+            )
+            .unwrap();
+        assert_eq!(
+            parser.finish().unwrap().calls[0].arguments,
+            "{\"cmd\": \"abcdefgh\\\"\\nheldé\"}"
+        );
+    }
+
+    #[test]
     fn escape_json_string_body_matches_serde_json_across_ascii_and_unicode() {
         for b in 0u8..=0x7f {
             let s = (b as char).to_string();
@@ -3065,6 +4280,34 @@ mod fast_path_tests {
         let kinds = vec![Provenance::Either; tail.len()];
         let safe = safe_prefix_len(&tail, &kinds, DSML_TEXT_MARKERS);
         assert_eq!(&tail[safe..], "<｜DSML");
+    }
+
+    #[test]
+    fn marker_provenance_checks_every_scalar_of_partial_and_complete_tags() {
+        use Provenance::{Added, Either, Plain};
+        for (marker, special) in [
+            ("<tool_call>", 0..0),
+            ("<think>", 0..7),
+            ("</think>", 0..8),
+            ("<｜DSML｜ invoke", 1..1 + DSML_TOKEN.len()),
+            ("</｜DSML｜ parameter>", 2..2 + DSML_TOKEN.len()),
+        ] {
+            for (at, ch) in marker.char_indices() {
+                for kind in [Plain, Added, Either] {
+                    let mut kinds = vec![Either; marker.len()];
+                    kinds[at..at + ch.len_utf8()].fill(kind);
+                    let fits = kind == Either || (kind == Added) == special.contains(&at);
+                    assert_eq!(marker_matches(&kinds, 0, marker), fits, "{marker}@{at}");
+                    for (end, _) in marker.char_indices() {
+                        assert_eq!(
+                            partial_marker_fits(&kinds[..end], &marker[..end], 0, marker),
+                            end <= at || fits,
+                            "{marker}@{at} prefix={end}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -3334,5 +4577,347 @@ mod fast_path_tests {
             .coerce(&raw_nested),
             ref_coerce(&nested_schema, &raw_nested)
         );
+    }
+
+    #[test]
+    fn mask_arguments_len_matches_dsml_and_compact_serializers_for_all_value_kinds() {
+        let mut real = Map::new();
+        let dsml = NativeToolFormat::Dsml {
+            tag_separator: " ".into(),
+        };
+        let qwen = NativeToolFormat::QwenCoder {
+            wrapping_newlines: true,
+            terminal_markers: Vec::new(),
+        };
+        assert_eq!(
+            mask_arguments_len(&dsml, &real),
+            dsml_arguments(&real, 0).len()
+        );
+        assert_eq!(
+            mask_arguments_len(&qwen, &real),
+            serde_json::to_string(&real).unwrap().len()
+        );
+
+        let entries: [(&str, Value); 8] = [
+            ("plain", Value::String("hello world".into())),
+            (
+                "esc\"key\\k\n",
+                Value::String("a\"b\\c\n\t\r\x08\x0c\x01日本語".into()),
+            ),
+            ("n", Value::Null),
+            ("t", Value::Bool(true)),
+            ("f", Value::Bool(false)),
+            ("num", serde_json::json!(-42.5)),
+            ("arr", serde_json::json!([1, "two", {"k": true}, null])),
+            ("obj", serde_json::json!({"nested": [10, 20], "s": "x\"y"})),
+        ];
+        let mut mask_map = Map::new();
+        for (k, v) in entries {
+            mask_map.insert(
+                k.to_owned(),
+                Value::Number((json_value_len(&v) as u64).into()),
+            );
+            real.insert(k.to_owned(), v);
+            assert_eq!(
+                mask_arguments_len(&dsml, &mask_map),
+                dsml_arguments(&real, 0).len(),
+                "DSML length mismatch after key {k:?}"
+            );
+            assert_eq!(
+                mask_arguments_len(&qwen, &mask_map),
+                serde_json::to_string(&real).unwrap().len(),
+                "compact length mismatch after key {k:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mask_only_parser_and_trial_clone_match_full_parser_every_transition_and_bound() {
+        let mut schemas = Map::new();
+        schemas.insert(
+            "write_file".to_owned(),
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                    "meta": {"type": "object"},
+                    "mixed": {"type": ["object", "string"]}
+                }
+            }),
+        );
+        let mut cfg = ParserConfig::new(NativeToolFormat::Dsml {
+            tag_separator: " ".into(),
+        });
+        cfg.starts_in_reasoning = true;
+        cfg.declared_tools = Some(vec!["write_file".to_owned()]);
+        cfg.schemas = Some(Arc::new(schemas));
+        cfg.max_call_bytes = Some(256 * 1024);
+        cfg.max_arguments_bytes = 256 * 1024;
+        let cfg = Arc::new(cfg);
+
+        let big_reasoning = "reasoning trace line with symbols <> and utf8 日本語\n".repeat(160);
+        let big_prose = "explanatory prose paragraph before calls.\n".repeat(120);
+        let big_code = "fn sample() { println!(\"hi\\n\\t\x01日本語\"); }\n".repeat(200);
+        let chunks: Vec<(&str, bool)> = vec![
+            (&big_reasoning, false),
+            ("</think>", true),
+            (&big_prose, false),
+            ("<", false),
+            ("｜DSML｜", true),
+            ("function_calls>\n<", false),
+            ("｜DSML｜", true),
+            ("invoke name=\"write_file\">\n<", false),
+            ("｜DSML｜", true),
+            (
+                "parameter name=\"path\" string=\"true\">src/lib.rs</",
+                false,
+            ),
+            ("｜DSML｜", true),
+            ("parameter>\n<", false),
+            ("｜DSML｜", true),
+            ("parameter name=\"content\" string=\"true\">", false),
+            (&big_code[..4096], false),
+            (&big_code[4096..], false),
+            ("</", false),
+            ("｜DSML｜", true),
+            ("parameter>\n<", false),
+            ("｜DSML｜", true),
+            (
+                "parameter name=\"meta\" string=\"false\">{\"lines\": 200, \"ok\": true}</",
+                false,
+            ),
+            ("｜DSML｜", true),
+            ("parameter>\n<", false),
+            ("｜DSML｜", true),
+            (
+                "parameter name=\"mixed\" string=\"true\">\"quoted\"</",
+                false,
+            ),
+            ("｜DSML｜", true),
+            ("parameter>\n</", false),
+            ("｜DSML｜", true),
+            ("invoke>\n<", false),
+            ("｜DSML｜", true),
+            ("invoke name=\"write_file\">\n<", false),
+            ("｜DSML｜", true),
+            (
+                "parameter name=\"path\" string=\"true\">src/main.rs</",
+                false,
+            ),
+            ("｜DSML｜", true),
+            ("parameter>\n</", false),
+            ("｜DSML｜", true),
+            ("invoke>\n</", false),
+            ("｜DSML｜", true),
+            ("function_calls>", false),
+        ];
+
+        let mut full = NativeParser::new(Arc::clone(&cfg));
+        full.emit_mode = EmitMode::Discard;
+        let mut mask = NativeParser::new_mask_only(Arc::clone(&cfg));
+
+        for (step, &(piece, added)) in chunks.iter().enumerate() {
+            let r_full = full.feed_kind(piece, added);
+            let r_mask = mask.feed_kind(piece, added);
+            assert_eq!(r_full.is_ok(), r_mask.is_ok(), "step {step}");
+            assert_eq!(full.mode, mask.mode, "mode mismatch at step {step}");
+            assert_eq!(
+                full.dsml_frame_open(),
+                mask.dsml_frame_open(),
+                "step {step}"
+            );
+            assert_eq!(
+                full.has_unfinished_call(),
+                mask.has_unfinished_call(),
+                "step {step}"
+            );
+            assert_eq!(
+                full.raw_len(),
+                mask.raw_len(),
+                "raw_len mismatch at step {step}"
+            );
+            assert!(
+                mask.content.is_empty(),
+                "mask_only must never retain content"
+            );
+            assert!(
+                mask.reasoning.is_empty(),
+                "mask_only must never retain reasoning"
+            );
+            assert!(
+                mask.calls.len() <= 2,
+                "mask_only must collapse closed calls"
+            );
+
+            if let (Some(fc), Some(mc)) = (full.calls.last(), mask.calls.last()) {
+                assert_eq!(fc.ended, mc.ended, "ended mismatch at step {step}");
+                if fc.ended {
+                    assert!(
+                        fc.args.is_empty(),
+                        "ended call retained args at step {step}"
+                    );
+                } else {
+                    assert_eq!(fc.streamed, mc.streamed, "streamed mismatch at step {step}");
+                    assert_eq!(
+                        fc.args.keys().collect::<Vec<_>>(),
+                        mc.args.keys().collect::<Vec<_>>(),
+                        "args keys mismatch at step {step}"
+                    );
+                }
+            }
+            if mask.value_output.as_ref().is_some_and(|out| out.elide_raw) {
+                assert!(
+                    mask.raw.is_empty(),
+                    "elided string raw must stay empty at step {step}"
+                );
+            }
+
+            // Fork trial clones from BOTH full and mask parsers and verify
+            // identical grammar/bound behavior across the remaining suffix.
+            let mut trial_full = full.clone_for_mask_trial();
+            let mut trial_mask = mask.clone_for_mask_trial();
+            assert!(trial_full.content.is_empty() && trial_full.reasoning.is_empty());
+            assert!(trial_full.calls.len() <= 1);
+            if trial_full
+                .value_output
+                .as_ref()
+                .is_some_and(|out| out.elide_raw)
+            {
+                assert!(trial_full.raw.is_empty());
+            }
+            let mut ref_clone = full.clone();
+            for &(tail_piece, tail_added) in &chunks[step + 1..] {
+                let a = ref_clone.feed_kind(tail_piece, tail_added);
+                let b = trial_full.feed_kind(tail_piece, tail_added);
+                let c = trial_mask.feed_kind(tail_piece, tail_added);
+                assert_eq!(a.is_ok(), b.is_ok(), "trial_full diverged from step {step}");
+                assert_eq!(a.is_ok(), c.is_ok(), "trial_mask diverged from step {step}");
+                assert_eq!(ref_clone.dsml_frame_open(), trial_full.dsml_frame_open());
+                assert_eq!(ref_clone.dsml_frame_open(), trial_mask.dsml_frame_open());
+            }
+        }
+    }
+
+    #[test]
+    fn mask_close_charges_the_final_object_after_a_dsml_key_overwrite() {
+        let text = "<｜DSML｜ calls><｜DSML｜ invoke name=\"run\">\
+            <｜DSML｜ parameter name=\"x\" string=\"true\">first</｜DSML｜ parameter>\
+            <｜DSML｜ parameter name=\"x\" string=\"true\">b</｜DSML｜ parameter>\
+            </｜DSML｜ invoke></｜DSML｜ calls>";
+        let bytes = r#"{"x": "b"}"#.len();
+        for (limit, accepted) in [(bytes, true), (bytes - 1, false)] {
+            let mut cfg = ParserConfig::new(NativeToolFormat::Dsml {
+                tag_separator: " ".into(),
+            });
+            cfg.reject_duplicate_parameters = false;
+            cfg.max_arguments_bytes = limit;
+            let mut full = NativeParser::new(cfg.clone());
+            let mut mask = NativeParser::new_mask_only(cfg);
+            assert_eq!(full.feed(text).is_ok(), accepted);
+            assert_eq!(mask.feed(text).is_ok(), accepted);
+        }
+    }
+
+    #[test]
+    fn mask_only_enforces_exact_max_arguments_bytes_and_max_call_bytes_boundaries() {
+        let make_cfg = |max_args: usize, max_call: Option<usize>, reject_dups: bool| {
+            let mut cfg = ParserConfig::new(NativeToolFormat::Dsml {
+                tag_separator: " ".into(),
+            });
+            cfg.declared_tools = Some(vec!["run".to_owned()]);
+            cfg.max_arguments_bytes = max_args;
+            cfg.max_call_bytes = max_call;
+            cfg.reject_duplicate_parameters = reject_dups;
+            Arc::new(cfg)
+        };
+
+        // Payload with escaped quotes/newlines crossing 64-char fragment cadence
+        // plus a second typed parameter and a duplicate-key overwrite case.
+        let body = "a\"b\\c\n".repeat(15); // 90 raw bytes, 135 escaped JSON bytes
+        let pieces: Vec<(&str, bool)> = vec![
+            ("<", false),
+            ("｜DSML｜", true),
+            ("function_calls><", false),
+            ("｜DSML｜", true),
+            ("invoke name=\"run\"><", false),
+            ("｜DSML｜", true),
+            ("parameter name=\"cmd\" string=\"true\">", false),
+            (&body[..30], false),
+            (&body[30..70], false),
+            (&body[70..], false),
+            ("</", false),
+            ("｜DSML｜", true),
+            ("parameter><", false),
+            ("｜DSML｜", true),
+            ("parameter name=\"n\" string=\"false\">[1,2,3]</", false),
+            ("｜DSML｜", true),
+            ("parameter></", false),
+            ("｜DSML｜", true),
+            ("invoke></", false),
+            ("｜DSML｜", true),
+            ("function_calls>", false),
+        ];
+
+        // Exact serialized DSML arguments length:
+        // `{"cmd": "` + 135 + `", "n": [1,2,3]}` = 9 + 135 + 15 = 159 bytes;
+        // call name `"run"` is 3 bytes -> total call bytes = 162.
+        for &(max_args, max_call) in &[
+            (159, Some(162)),
+            (158, Some(162)),
+            (159, Some(161)),
+            (89, None),
+            (90, Some(120)),
+            (200, Some(95)),
+        ] {
+            let cfg = make_cfg(max_args, max_call, true);
+            let mut full = NativeParser::new(Arc::clone(&cfg));
+            full.emit_mode = EmitMode::Discard;
+            let mut mask = NativeParser::new_mask_only(Arc::clone(&cfg));
+            let mut trial_from_mid = None;
+            let mut full_from_mid = None;
+
+            for (i, &(p, added)) in pieces.iter().enumerate() {
+                let rf = full.feed_kind(p, added);
+                let rm = mask.feed_kind(p, added);
+                assert_eq!(
+                    rf.is_ok(),
+                    rm.is_ok(),
+                    "max_args={max_args} max_call={max_call:?} diverged at piece {i}: full={rf:?} mask={rm:?}"
+                );
+                if i == 8 && rf.is_ok() {
+                    trial_from_mid = Some(full.clone_for_mask_trial());
+                    full_from_mid = Some(full.clone());
+                } else if let (Some(ref mut tf), Some(ref mut fm)) =
+                    (&mut trial_from_mid, &mut full_from_mid)
+                {
+                    assert_eq!(
+                        fm.feed_kind(p, added).is_ok(),
+                        tf.feed_kind(p, added).is_ok(),
+                        "mid-call trial_clone diverged at piece {i} (max_args={max_args} max_call={max_call:?})"
+                    );
+                }
+            }
+        }
+
+        // Verify allow_parallel=false discards a second call identically after
+        // mask_only collapses the first closed call to its ended tombstone.
+        let mut no_par = ParserConfig::new(NativeToolFormat::Dsml {
+            tag_separator: " ".into(),
+        });
+        no_par.declared_tools = Some(vec!["run".to_owned()]);
+        no_par.allow_parallel = false;
+        let no_par = Arc::new(no_par);
+        let two_calls = "<｜DSML｜function_calls>\
+            <｜DSML｜invoke name=\"run\"><｜DSML｜parameter name=\"a\" string=\"true\">1</｜DSML｜parameter></｜DSML｜invoke>\
+            <｜DSML｜invoke name=\"run\"><｜DSML｜parameter name=\"b\" string=\"true\">2</｜DSML｜parameter></｜DSML｜invoke>\
+            </｜DSML｜function_calls>";
+        let mut full = NativeParser::new(Arc::clone(&no_par));
+        full.emit_mode = EmitMode::Discard;
+        let mut mask = NativeParser::new_mask_only(no_par);
+        full.feed(two_calls).unwrap();
+        mask.feed(two_calls).unwrap();
+        assert_eq!(full.mode, mask.mode);
+        assert_eq!(mask.mode, Mode::Discard);
     }
 }

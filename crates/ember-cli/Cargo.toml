@@ -3,7 +3,7 @@ name = "ember-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "HTTP inference server for signed model packages"
+description = "Command-line inspector for Flare packages and graphs"
 
 [[bin]]
 name = "ember"
@@ -12,16 +12,21 @@ path = "src/main.rs"
 [features]
 default = []
 cuda = ["ember-cuda/cuda"]
-# Enables explicit test-only failure switches in diagnostic builds.
+# Honour the debug fault-injection switches (`EMBER_DEBUG_GATE_SKEW`). Off in
+# every shipped build, so a live command cannot arm them.
 fault-injection = []
 
 [dependencies]
 png = "0.17"
 base64 = "0.22"
-flate2.workspace = true
+flate2 = { workspace = true, features = ["zlib-rs"] }
 brotli.workspace = true
 zstd.workspace = true
 ember-core = { path = "../ember-core" }
+ember-ir = { path = "../ember-ir" }
+ember-ref = { path = "../ember-ref" }
+ember-export = { path = "../ember-export" }
+ember-repro = { path = "../ember-repro" }
 ember-cuda = { path = "../ember-cuda" }
 ember-capture = { path = "../ember-capture" }
 anyhow.workspace = true
@@ -33,11 +38,11 @@ sha2.workspace = true
 xxhash-rust.workspace = true
 thiserror.workspace = true
 libc = "0.2"
+memchr = "2"
 
 [dev-dependencies]
-ember-ref = { path = "../ember-ref" }
 # Test-only signer for the disposable signed-package fixtures in
-# `signed_fixture` (serving-path verification). The product
+# `signed_fixture` (B0.2 serving-path verification, docs/81). The product
 # build gains nothing: dev-dependencies never link into the binary.
 ed25519-dalek.workspace = true
 

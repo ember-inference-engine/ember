@@ -1,69 +1,31 @@
-//! NUMA placement of a `--gpus` world (`EMBER_NUMA_PLACEMENT`).
+//! NUMA placement of a `--gpus` world.
 //!
-//! Ember sets no CPU affinity by default, so on a two-socket host a rank
-//! thread, the driver context it creates and every pinned host buffer it
-//! allocates land on whichever node the scheduler picked at that moment
-//!. This module pins each rank thread to the
-//! CPUs of its card's NUMA node before the rank opens its context. Memory
-//! follows by first touch: the context's host structures, the mapped host
-//! allocations (`mmap` + `mlock` + `cuMemHostRegister`) and every
-//! `cuMemHostAlloc` arena are faulted in by the pinned rank thread, and the
-//! threads it spawns (Engram mailbox and gather workers, its front, its
-//! publisher) inherit the mask. No memory policy is set: `set_mempolicy` and
-//! `mbind` return EPERM in the containers Ember serves from.
+//! Without placement on a two-socket host, a rank thread, the driver context
+//! it creates and its pinned host buffers can land far from the card
+//! (`docs/numa-placement-998.md`). Each rank thread is therefore pinned to the
+//! CPUs of its card's NUMA node before opening its context. Memory follows by
+//! first touch: the context's host structures, the mapped host allocations
+//! (`mmap` + `mlock` + `cuMemHostRegister`) and every `cuMemHostAlloc` arena
+//! are faulted in by the pinned rank thread, and the threads it spawns (Engram
+//! mailbox and gather workers, its front, its publisher) inherit the mask. No
+//! memory policy is set: `set_mempolicy` and `mbind` return EPERM in the
+//! containers Ember serves from.
 //!
-//! - unset, empty, `0`, `off`: nothing is read and nothing is pinned (today).
-//! - `ranks`: each rank thread (and what it spawns) runs on its card's node.
-//! - `process`: `ranks`, plus every other thread of the process (the world
-//!   front, its dispatch and relays) on the union of the cards' nodes.
+//! Placement is a hint: a card whose node is unknown, a node with no CPU this
+//! process may use, or a refused affinity call leaves that thread unpinned
+//! with a warning; it never fails the boot.
 //!
-//! Any other value refuses the boot, so a typo cannot turn an A/B arm into
-//! the default. Placement is a hint: a card whose node is unknown, a node with
-//! no CPU this process may use, or a refused affinity call leaves that thread
-//! unpinned with a warning; it never fails the boot.
-//!
-//! `EMBER_ENGRAM_PLACEMENT=cards` is the Engram half and independent of the
-//! switch above: the Engram warm thread runs on the cards' node, so the plane
-//! pages it reads from disk are first-touched there (see
-//! `crate::engram_resident`). Same off forms, same refusal of anything else.
+//! Engram placement (`install_engram_placement`) runs the Engram warm thread on
+//! the cards' common NUMA node and re-homes off-node plane pages there
+//! (`RehomeBudget::ResidentSet`, see `crate::engram_resident`).
 
 use std::path::Path;
 
 use crate::engram_resident::EngramTarget;
+use ember_core::engram::resident::RehomeBudget;
 
 /// Highest CPU index a `cpu_set_t` can carry (`CPU_SETSIZE`).
 const MAX_CPUS: usize = 1024;
-
-/// The operator's choice, read once at boot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PlacementMode {
-    Off,
-    Ranks,
-    Process,
-}
-
-impl PlacementMode {
-    /// Parse the switch value; `None` is unset.
-    pub(crate) fn parse(value: Option<&str>) -> Result<Self, String> {
-        let value = value.map(|v| v.trim().to_ascii_lowercase());
-        match value.as_deref() {
-            None | Some("" | "0" | "off") => Ok(Self::Off),
-            Some("ranks") => Ok(Self::Ranks),
-            Some("process") => Ok(Self::Process),
-            Some(other) => Err(format!(
-                "EMBER_NUMA_PLACEMENT={other:?} is not one of off, ranks, process"
-            )),
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Ranks => "ranks",
-            Self::Process => "process",
-        }
-    }
-}
 
 /// One rank's card and the CPUs its thread is pinned to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,36 +43,24 @@ pub(crate) struct RankNode {
 /// The resolved placement of every rank of a `--gpus` world.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WorldPlacement {
-    pub(crate) mode: PlacementMode,
     /// Indexed by rank.
     pub(crate) ranks: Vec<RankNode>,
 }
 
 impl WorldPlacement {
-    /// Read `EMBER_NUMA_PLACEMENT` and resolve each card's node. `off` reads
-    /// no sysfs file and makes no driver call. An unrecognized value is the
-    /// error (a configuration refusal at the call site).
-    pub(crate) fn from_env(devices: &[i32]) -> Result<Self, String> {
-        let mode = PlacementMode::parse(std::env::var("EMBER_NUMA_PLACEMENT").ok().as_deref())?;
-        if mode == PlacementMode::Off {
-            return Ok(Self {
-                mode,
-                ranks: Vec::new(),
-            });
-        }
+    /// Resolve each card's NUMA node and allowed CPUs for per-rank pinning.
+    pub(crate) fn resolve_world(devices: &[i32]) -> Self {
         let allowed = allowed_cpus().unwrap_or_default();
-        Ok(Self::resolve(
-            mode,
+        Self::resolve(
             devices,
             |gpu| ember_cuda::Cuda::pci_bus_id(gpu).map_err(|e| format!("{e:#}")),
             Path::new("/sys"),
             &allowed,
-        ))
+        )
     }
 
     /// Resolve against a sysfs root and the CPUs the process may use.
     pub(crate) fn resolve(
-        mode: PlacementMode,
         devices: &[i32],
         bus_id: impl Fn(i32) -> Result<String, String>,
         sysfs: &Path,
@@ -120,24 +70,12 @@ impl WorldPlacement {
             .iter()
             .map(|&gpu| resolve_rank(gpu, &bus_id, sysfs, allowed))
             .collect();
-        Self { mode, ranks }
+        Self { ranks }
     }
 
-    /// The union of every pinned rank's CPUs, ascending.
-    fn union_cpus(&self) -> Vec<usize> {
-        let mut cpus: Vec<usize> = self
-            .ranks
-            .iter()
-            .flat_map(|r| r.cpus.iter().copied())
-            .collect();
-        cpus.sort_unstable();
-        cpus.dedup();
-        cpus
-    }
-
-    /// The boot line's detail, `None` when placement is off.
+    /// The boot line's detail.
     pub(crate) fn summary(&self) -> Option<String> {
-        if self.mode == PlacementMode::Off {
+        if self.ranks.is_empty() {
             return None;
         }
         let ranks: Vec<String> = self
@@ -157,20 +95,7 @@ impl WorldPlacement {
                 }
             })
             .collect();
-        let mut line = format!(
-            "EMBER_NUMA_PLACEMENT={}: {}",
-            self.mode.name(),
-            ranks.join("; ")
-        );
-        if self.mode == PlacementMode::Process {
-            let union = self.union_cpus();
-            if union.is_empty() {
-                line.push_str("; process unpinned (no rank resolved a node)");
-            } else {
-                line.push_str(&format!("; process cpus {}", format_cpulist(&union)));
-            }
-        }
-        Some(line)
+        Some(format!("ranks: {}", ranks.join("; ")))
     }
 
     /// Whether any rank was left unpinned (the boot line is then a warning).
@@ -178,46 +103,10 @@ impl WorldPlacement {
         self.ranks.iter().any(|r| r.skip.is_some())
     }
 
-    /// `process` mode: move every existing thread of the process onto the
-    /// union of the cards' nodes; threads created later inherit the calling
-    /// thread's mask. Other modes do nothing. Returns the number of threads
-    /// moved.
-    pub(crate) fn apply_process(&self) -> Result<usize, String> {
-        if self.mode != PlacementMode::Process {
-            return Ok(0);
-        }
-        let union = self.union_cpus();
-        if union.is_empty() {
-            return Ok(0);
-        }
-        let tasks = std::fs::read_dir("/proc/self/task")
-            .map_err(|e| format!("listing /proc/self/task: {e}"))?;
-        let mut moved = 0;
-        for task in tasks.flatten() {
-            let Some(tid) = task
-                .file_name()
-                .to_str()
-                .and_then(|t| t.parse::<i32>().ok())
-            else {
-                continue;
-            };
-            match set_affinity(tid, &union) {
-                Ok(()) => moved += 1,
-                // The thread exited between the listing and the call.
-                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
-                Err(e) => return Err(format!("thread {tid}: {e}")),
-            }
-        }
-        Ok(moved)
-    }
-
     /// Pin the calling thread, rank `rank`'s driver, to its card's node.
     /// Call it first in the rank thread, before the context exists. Returns
     /// the warning to print when the pin was refused.
     pub(crate) fn pin_rank(&self, rank: usize) -> Option<String> {
-        if self.mode == PlacementMode::Off {
-            return None;
-        }
         let r = self.ranks.get(rank)?;
         if r.cpus.is_empty() {
             return None;
@@ -232,42 +121,12 @@ impl WorldPlacement {
     }
 }
 
-/// The operator's `EMBER_ENGRAM_PLACEMENT` choice, read once at boot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EngramPlacement {
-    /// The warm runs wherever the scheduler puts it and reads pages where
-    /// they are (today).
-    Off,
-    /// The warm runs on the cards' node and re-homes off-node plane pages.
-    Cards,
-}
-
-impl EngramPlacement {
-    /// Parse the switch value; `None` is unset.
-    pub(crate) fn parse(value: Option<&str>) -> Result<Self, String> {
-        let value = value.map(|v| v.trim().to_ascii_lowercase());
-        match value.as_deref() {
-            None | Some("" | "0" | "off") => Ok(Self::Off),
-            Some("cards") => Ok(Self::Cards),
-            Some(other) => Err(format!(
-                "EMBER_ENGRAM_PLACEMENT={other:?} is not one of off, cards"
-            )),
-        }
-    }
-}
-
-/// Read `EMBER_ENGRAM_PLACEMENT`, resolve the cards' node and hand the target
-/// to the Engram warm before any rank calls `engram_resident::start`.
+/// Resolve the cards' common NUMA node and hand the target to the Engram warm
+/// before any rank calls `engram_resident::start`.
 ///
-/// Off (unset) reads no sysfs file, makes no driver call, prints nothing and
-/// installs nothing. An unrecognized value is the error (a configuration
-/// refusal at the call site). A target that does not resolve is a warning and
-/// leaves the warm where it is: placement is a hint, never a boot failure.
-pub(crate) fn install_engram_placement(devices: &[i32]) -> Result<(), String> {
-    let mode = EngramPlacement::parse(std::env::var("EMBER_ENGRAM_PLACEMENT").ok().as_deref())?;
-    if mode == EngramPlacement::Off {
-        return Ok(());
-    }
+/// A target that does not resolve is a warning and leaves the warm where it
+/// is: placement is a hint, never a boot failure.
+pub(crate) fn install_engram_placement(devices: &[i32]) {
     let allowed = allowed_cpus().unwrap_or_default();
     let target = resolve_engram_target(
         devices,
@@ -282,14 +141,13 @@ pub(crate) fn install_engram_placement(devices: &[i32]) -> Result<(), String> {
                 target.node,
                 format_cpulist(&target.cpus)
             );
-            crate::engram_resident::set_placement(Some(target));
+            crate::engram_resident::set_placement(Some((target, RehomeBudget::ResidentSet)));
         }
         Err(why) => {
             serve_err!("[  warn  ] Engram placement.  off: {why}");
             crate::engram_resident::set_placement(None);
         }
     }
-    Ok(())
 }
 
 /// The node every card sits on and its CPUs this process may use.
@@ -503,25 +361,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switch_accepts_three_modes_and_refuses_anything_else() {
-        for off in [None, Some(""), Some("0"), Some("off"), Some(" OFF ")] {
-            assert_eq!(PlacementMode::parse(off), Ok(PlacementMode::Off), "{off:?}");
-        }
-        assert_eq!(
-            PlacementMode::parse(Some("ranks")),
-            Ok(PlacementMode::Ranks)
-        );
-        assert_eq!(
-            PlacementMode::parse(Some("Process")),
-            Ok(PlacementMode::Process)
-        );
-        for typo in ["1", "on", "rank", "node", "true"] {
-            let error = PlacementMode::parse(Some(typo)).expect_err(typo);
-            assert!(error.contains("off, ranks, process"), "{error}");
-        }
-    }
-
-    #[test]
     fn driver_addresses_map_to_the_sysfs_name() {
         assert_eq!(sysfs_bdf("0000:81:00.0").as_deref(), Some("0000:81:00.0"));
         assert_eq!(
@@ -609,13 +448,7 @@ mod tests {
         let sysfs = fake_sysfs();
         // A cpuset that excludes CPU 15 and 31 (e.g. an IRQ core kept free).
         let allowed: Vec<usize> = (0..32).filter(|c| *c != 15 && *c != 31).collect();
-        let world = WorldPlacement::resolve(
-            PlacementMode::Ranks,
-            &[2, 0],
-            driver_address,
-            sysfs.path(),
-            &allowed,
-        );
+        let world = WorldPlacement::resolve(&[2, 0], driver_address, sysfs.path(), &allowed);
         for rank in &world.ranks {
             assert_eq!(rank.node, Some(1));
             assert_eq!(format_cpulist(&rank.cpus), "8-14,24-30");
@@ -624,21 +457,14 @@ mod tests {
         assert_eq!(world.ranks[0].bus_id.as_deref(), Some("0000:c1:00.0"));
         assert!(!world.degraded());
         let line = world.summary().expect("ranks prints a line");
-        assert!(line.starts_with("EMBER_NUMA_PLACEMENT=ranks: rank 0 gpu 2 0000:c1:00.0 node 1"));
-        assert!(!line.contains("process cpus"), "{line}");
+        assert!(line.starts_with("ranks: rank 0 gpu 2 0000:c1:00.0 node 1"));
     }
 
     #[test]
     fn a_card_without_a_node_or_address_stays_unpinned_and_says_why() {
         let sysfs = fake_sysfs();
         let allowed: Vec<usize> = (0..32).collect();
-        let world = WorldPlacement::resolve(
-            PlacementMode::Process,
-            &[0, 3, 9],
-            driver_address,
-            sysfs.path(),
-            &allowed,
-        );
+        let world = WorldPlacement::resolve(&[0, 3, 9], driver_address, sysfs.path(), &allowed);
         assert_eq!(world.ranks[0].skip, None);
         assert_eq!(world.ranks[1].cpus, Vec::<usize>::new());
         assert!(world.ranks[1]
@@ -652,8 +478,7 @@ mod tests {
             .unwrap()
             .contains("invalid device ordinal"));
         assert!(world.degraded());
-        let line = world.summary().expect("process prints a line");
-        assert!(line.ends_with("; process cpus 8-15,24-31"), "{line}");
+        let line = world.summary().expect("degraded world prints a line");
         assert!(line.contains("rank 1 gpu 3 0000:e1:00.0 unpinned (the card reports no NUMA node)"));
     }
 
@@ -661,13 +486,7 @@ mod tests {
     fn a_node_outside_the_cpuset_leaves_the_rank_unpinned() {
         let sysfs = fake_sysfs();
         let node0: Vec<usize> = (0..8).chain(16..24).collect();
-        let world = WorldPlacement::resolve(
-            PlacementMode::Ranks,
-            &[0],
-            driver_address,
-            sysfs.path(),
-            &node0,
-        );
+        let world = WorldPlacement::resolve(&[0], driver_address, sysfs.path(), &node0);
         assert!(world.ranks[0]
             .skip
             .as_deref()
@@ -675,17 +494,6 @@ mod tests {
             .contains("no CPU this process may use"));
         // Nothing to pin is not a refusal.
         assert_eq!(world.pin_rank(0), None);
-    }
-
-    #[test]
-    fn off_prints_nothing_and_pins_nothing() {
-        let world = WorldPlacement {
-            mode: PlacementMode::Off,
-            ranks: Vec::new(),
-        };
-        assert_eq!(world.summary(), None);
-        assert_eq!(world.pin_rank(0), None);
-        assert_eq!(world.apply_process(), Ok(0));
     }
 
     /// The pin the rank thread takes is the mask the kernel reports back, and
@@ -697,7 +505,6 @@ mod tests {
             let allowed = allowed_cpus().expect("sched_getaffinity");
             let first = allowed[0];
             let world = WorldPlacement {
-                mode: PlacementMode::Ranks,
                 ranks: vec![RankNode {
                     gpu: 0,
                     bus_id: None,
@@ -715,26 +522,6 @@ mod tests {
         })
         .join()
         .expect("rank thread");
-    }
-
-    #[test]
-    fn the_engram_switch_accepts_cards_and_refuses_anything_else() {
-        for off in [None, Some(""), Some("0"), Some("off"), Some(" Off\n")] {
-            assert_eq!(
-                EngramPlacement::parse(off),
-                Ok(EngramPlacement::Off),
-                "{off:?}"
-            );
-        }
-        assert_eq!(
-            EngramPlacement::parse(Some(" CARDS ")),
-            Ok(EngramPlacement::Cards)
-        );
-        for typo in ["1", "on", "card", "ranks", "node1", "true"] {
-            let error = EngramPlacement::parse(Some(typo)).expect_err(typo);
-            assert!(error.contains("off, cards"), "{error}");
-            assert!(error.contains("EMBER_ENGRAM_PLACEMENT"), "{error}");
-        }
     }
 
     #[test]

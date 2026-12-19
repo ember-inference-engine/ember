@@ -152,6 +152,8 @@ struct Opts {
     /// Optional byte length for the `"tokenizer"` asset (`0` keeps the tiny
     /// default JSON fixture).
     asset_bytes: usize,
+    /// Optional encoded `flare.runtime.Context` message for `RankBody` field 3.
+    rank_context: Option<Vec<u8>>,
 }
 
 impl Opts {
@@ -680,7 +682,7 @@ fn fixture(opts: &Opts) -> Fixture {
         put_msg(&mut execution, 4, b);
     }
     if opts.kv_plane {
-        // The payload-2 shape of a packager KV row: the allocation is
+        // The payload-2 shape of a flarepack KV row: the allocation is
         // runtime-sized (`nbytes == 0`, geometry in Sizing), the scheduler
         // row carries the pool capacity and a four-axis page shape, and
         // its reference has no offset field. No `cache.kv-*` alias row is
@@ -788,6 +790,9 @@ fn fixture(opts: &Opts) -> Fixture {
     let mut rank = Vec::new();
     put_u64(&mut rank, 1, 0);
     put_str(&mut rank, 2, "dep-0");
+    if let Some(ctx) = &opts.rank_context {
+        put_msg(&mut rank, 3, ctx);
+    }
     let mut reservation = Vec::new();
     put_u64(&mut reservation, 1, 0x1000);
     put_u64(&mut reservation, 2, weight_total + 0x10000);
@@ -1165,6 +1170,23 @@ fn auth_error(opts: &Opts) -> Error {
     }
 }
 
+/// The real `flare.manifest` tensor from the exported Gemma 4 E2B ABI5
+/// package. Only metadata is committed: the 9.3 GB payload is not.
+fn exported_manifest() -> Vec<u8> {
+    std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/abi5-gemma4-e2b-manifest.bin"
+    ))
+    .expect("exported ABI5 manifest fixture")
+}
+
+/// The development publisher's public key recorded with the export; its
+/// SHA-256 is the envelope signer (`c9600033…`).
+const EXPORTED_PUBLISHER: [u8; 32] = [
+    44, 16, 154, 93, 147, 47, 30, 246, 252, 202, 132, 158, 234, 196, 174, 68, 85, 159, 59, 57,
+    155, 40, 119, 114, 243, 162, 38, 14, 157, 39, 137, 19,
+];
+
 /// Flip one byte of a tensor in a package already on disk. Used to prove
 /// the fast path does not hash weights at admission and that the deferred
 /// pass does catch a later change.
@@ -1215,7 +1237,7 @@ fn authenticity_key() -> [u8; 32] {
 
 fn fixture_package(name: &str) -> Vec<u8> {
     std::fs::read(format!(
-        "{}/../../fixtures/packages/abi5-payload2-{name}.safetensors",
+        "{}/../../fixtures/abi5-payload2-{name}.safetensors",
         env!("CARGO_MANIFEST_DIR")
     ))
     .unwrap_or_else(|error| panic!("fixture {name}: {error}"))
@@ -1646,7 +1668,7 @@ const AUTH_CONTENT_ID_V2: &str =
 
 fn fixture_file(name: &str) -> Vec<u8> {
     std::fs::read(format!(
-        "{}/../../fixtures/packages/{name}",
+        "{}/../../fixtures/{name}",
         env!("CARGO_MANIFEST_DIR")
     ))
         .unwrap_or_else(|error| panic!("fixture {name}: {error}"))
@@ -1826,7 +1848,7 @@ fn mutate_second_rank_chunk(manifest: &[u8]) -> Vec<u8> {
 
 fn tp2_key() -> [u8; 32] {
     let raw = std::fs::read(format!(
-        "{}/../../fixtures/packages/publisher-abi5-fixture.json",
+        "{}/../../fixtures/publisher-abi5-fixture.json",
         env!("CARGO_MANIFEST_DIR")
     ))
     .unwrap();
@@ -1839,18 +1861,22 @@ fn tp2_key() -> [u8; 32] {
     }
     out
 }
-const TP4_T14_PRIMES: [u64; 24] = [
+
+/// Wave-6 Engram table 14 as its signed catalog declares it (`ember inspect
+/// --json`, `.payload2_engram`): 24 hash heads over 384,016,682 rows, head `h`
+/// owned by partition `h % 4` and packed in head order.
+const WAVE6_T14_PRIMES: [u64; 24] = [
     16000477, 16000487, 16000499, 16000507, 16000511, 16000573, 16000609, 16000627, 16000667,
     16000669, 16000693, 16000697, 16000711, 16000729, 16000759, 16000769, 16000781, 16000799,
     16000813, 16000819, 16000841, 16000877, 16000879, 16000889,
 ];
-const TP4_T14_OFFSETS: [u64; 24] = [
+const WAVE6_T14_OFFSETS: [u64; 24] = [
     0, 96003988, 192008122, 288012374, 16000477, 112004475, 208008621, 304012881, 32000988,
     128005048, 224009230, 320013508, 48001655, 144005717, 240009923, 336014205, 64002366,
     160006446, 256010682, 352014974, 80003147, 176007245, 272011495, 368015793,
 ];
 
-/// The four-rank table-14 staging `rank` plans: its own head partition, with its
+/// The Wave-6 table-14 staging `rank` plans: its own head partition, with its
 /// planes at the front of the payload image.
 ///
 /// **Fixture fidelity.** The table geometry is checkpoint-exact — 24 hash
@@ -1861,14 +1887,14 @@ const TP4_T14_OFFSETS: [u64; 24] = [
 /// Engram plane is used. `staged_heads` is `None` for the full 24-head layout
 /// and `Some(6)` for the rank-local compact layout, which is the only
 /// difference between the two fixtures.
-fn tp4_table14(rank: u32) -> Payload2EngramTable {
-    tp4_table14_with(rank, None)
+fn wave6_table14(rank: u32) -> Payload2EngramTable {
+    wave6_table14_with(rank, None)
 }
 
 /// The signed table-14 head packing: per-canonical-column offsets and the
 /// four rank spans `(first_row, rows)` in head order (rank `r` owns heads
 /// `r, r+4, …`).
-fn tp4_t14_layout() -> ([u64; 24], Vec<(u64, u64)>) {
+fn wave6_t14_layout() -> ([u64; 24], Vec<(u64, u64)>) {
     let mut offsets = [0u64; 24];
     let mut spans = Vec::new();
     let mut first_row = 0u64;
@@ -1876,21 +1902,21 @@ fn tp4_t14_layout() -> ([u64; 24], Vec<(u64, u64)>) {
         let mut rows = 0;
         for head in (partition..offsets.len()).step_by(4) {
             offsets[head] = first_row + rows;
-            rows += TP4_T14_PRIMES[head];
+            rows += WAVE6_T14_PRIMES[head];
         }
         spans.push((first_row, rows));
         first_row += rows;
     }
     assert_eq!(
-        offsets, TP4_T14_OFFSETS,
+        offsets, WAVE6_T14_OFFSETS,
         "head-order packing is the signed layout"
     );
     (offsets, spans)
 }
 
-/// [`tp4_table14`] with the rank's graph-declared compact staging width.
-fn tp4_table14_with(rank: u32, staged_heads: Option<usize>) -> Payload2EngramTable {
-    let (offsets, spans) = tp4_t14_layout();
+/// [`wave6_table14`] with the rank's graph-declared compact staging width.
+fn wave6_table14_with(rank: u32, staged_heads: Option<usize>) -> Payload2EngramTable {
+    let (offsets, spans) = wave6_t14_layout();
     let first_row: u64 = spans.iter().map(|span| span.1).sum();
     let (selected_first_row, selected_rows) = spans[rank as usize];
     Payload2EngramTable {
@@ -1915,10 +1941,10 @@ fn tp4_table14_with(rank: u32, staged_heads: Option<usize>) -> Payload2EngramTab
         ],
         row_layout: EngramRowLayout::classify(
             spans.iter().map(|span| span.1),
-            &TP4_T14_PRIMES,
+            &WAVE6_T14_PRIMES,
             &offsets,
         ),
-        primes: TP4_T14_PRIMES.to_vec(),
+        primes: WAVE6_T14_PRIMES.to_vec(),
         offsets: offsets.to_vec(),
         selected_rank: rank,
         selected_first_row,
@@ -2098,6 +2124,41 @@ fn read_asset_materializes_once_and_matches_repeated_read() {
     // Second read goes through the already-materialized synthetic image path.
     let second = pkg.read_asset("tokenizer").unwrap();
     assert_eq!(first, second);
+}
+
+#[test]
+fn read_asset_verified_concurrent_matches_package_read_asset() {
+    let key = signing_key().verifying_key().to_bytes();
+    let f = fixture(&Opts {
+        asset_bytes: 64 << 10,
+        ..Opts::good()
+    });
+    let (_dir, path) = write(&f.bytes);
+    let mut pkg = crate::Package::open(&path).unwrap();
+    let _ = pkg
+        .admit_payload2(
+            &key,
+            AdmissionOptions {
+                mode: AdmissionMode::Fast,
+                receipts: None,
+                defer: false,
+            },
+        )
+        .unwrap();
+    let p2 = pkg.payload2_shared().unwrap();
+
+    // First verified read runs on a background thread without `&mut Package`.
+    let bg_p2 = std::sync::Arc::clone(&p2);
+    let bg_bytes = std::thread::spawn(move || bg_p2.read_asset_verified("tokenizer").unwrap())
+        .join()
+        .unwrap();
+    assert_eq!(bg_bytes.len(), 64 << 10);
+
+    // Subsequent reads via both `Payload2::read_asset_verified` and
+    // `Package::read_asset` return the exact same verified bytes.
+    assert_eq!(p2.read_asset_verified("tokenizer").unwrap(), bg_bytes);
+    assert_eq!(pkg.read_asset("tokenizer").unwrap(), bg_bytes);
+    assert!(p2.read_asset_verified("no_such_asset").is_err());
 }
 
 #[test]

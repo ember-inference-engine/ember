@@ -3,11 +3,12 @@
 use super::join::{planned_turn, work_plan};
 use super::*;
 
-/// One 64-token rung over `[start, start + 64` that samples nothing, so a
+/// One 64-token rung over `[start, start + 64)` that samples nothing, so a
 /// CPU replay advances it without device work.
 fn rung(start: usize, sequence: i64) -> crate::contract_stage::Report {
     crate::contract_stage::Report {
         graph: "prefill64".to_string(),
+        bytes: 64,
         skipped: Vec::new(),
         sample: false,
         pending_input: false,
@@ -19,7 +20,7 @@ fn rung(start: usize, sequence: i64) -> crate::contract_stage::Report {
     }
 }
 
-/// A stored ladder of two rungs, `[0, 64` and `[64, 128`.
+/// A stored ladder of two rungs, `[0, 64)` and `[64, 128)`.
 fn two_rung_ladder() -> PrefillState {
     let mut state = pending_prefill_ladder(0, 64);
     state.reports.push(rung(64, 2));
@@ -31,7 +32,7 @@ fn joiner(slot: i64) -> Live {
     let mut lane = test_live(pair().0);
     lane.slot = slot;
     lane.streaming = false;
-    lane.ids = vec![7; 128];
+    lane.ids = vec![7; 128].into();
     lane.prefill = Some(Box::new(two_rung_ladder()));
     lane
 }
@@ -245,6 +246,7 @@ fn a_world_rank_fails_a_slice_turn_it_did_not_stage() {
 fn trailing_snapshot(at: usize, sequence: i64) -> crate::contract_stage::Report {
     crate::contract_stage::Report {
         graph: "snapshot1".to_string(),
+        bytes: 0,
         prompt_end: at,
         boundary: Some(at),
         ..rung(at, sequence)
@@ -275,7 +277,7 @@ fn silent_lane(conn: NetConn, grammar: bool, reports: Vec<crate::contract_stage:
     lane.streaming = false;
     lane.pending = -1;
     lane.generated = 0;
-    lane.ids = vec![7; reports.last().map_or(0, |report| report.prompt_end)];
+    lane.ids = vec![7; reports.last().map_or(0, |report| report.prompt_end)].into();
     let mut state = pending_prefill_ladder(0, 64);
     state.reports = reports;
     lane.prefill = Some(Box::new(state));
@@ -443,7 +445,7 @@ fn four_ranks_slice_an_mtp_join() {
                     joiner.slot = 1;
                     joiner.streaming = false;
                     joiner.budget = 4;
-                    joiner.ids = vec![7; 64];
+                    joiner.ids = vec![7; 64].into();
                     joiner.mtp_prefill = Some(Box::new(mtp_chunked_ladder(64, 0, 1, 1, 0, 64, 3)));
                     let mut joining = vec![joiner];
                     let mut lives = vec![{

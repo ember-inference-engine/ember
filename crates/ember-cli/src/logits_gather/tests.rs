@@ -603,6 +603,16 @@ fn a_speculative_graph_is_claimed_at_its_packed_width() {
     );
 }
 
+/// The target-only half of a packed graph: the verification head at
+/// `rows` with four sampler-tail consumers (one naming the last row's
+/// slice directly for tokens3..6), the 1-row sampling broadcast, and —
+/// measured by SPEC-GATHER-5 — a `Record::Bind` that sends
+/// [`PACKED_BIND_BYTES`] (8 x 517,120 B, the whole 8-row logits capacity)
+/// to `out+0` in tokens2..7 (records 1721/1729/1681/1649/1651/1683).
+/// Each graph's own gathered tensor is only `rows` x 517,120 B, so the
+/// bind covers the tensor and runs past its end; tokens8 has no such bind
+/// (its claim line reads 0 relocated bind(s)). No draft gather: the bind
+/// and tail tests need the target's record indices alone.
 fn packed_spec_graph(rows: u32, out: u64) -> Graph {
     let mut records = vec![Record::Node(node(0, gather_args(rows, out)))];
     for i in 0..4 {
@@ -665,6 +675,8 @@ fn packed_spec_graph_both(rows: u32) -> Graph {
     Graph { records }
 }
 
+/// The bind extent SPEC-GATHER-5 measured in every refusing packed width:
+/// 8 x 517,120 B, the whole 8-row logits capacity.
 const PACKED_BIND_BYTES: u64 = 8 * WORLD_ROW_BYTES;
 
 /// The measured packed bind: a copy of `size` bytes from `device-999` at

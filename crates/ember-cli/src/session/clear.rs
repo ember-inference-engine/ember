@@ -82,27 +82,18 @@ impl BootClear {
 
 /// Whether the declared KV planes are zeroed this boot.
 ///
-/// `boot`/`strict` always clear. `off` keeps the base loader's default (clear
-/// unless `EMBER_NO_ZERO_PLANES` is set), so selecting `off` does not silently
-/// drop the clears the loader performed before the hygiene flag existed.
-pub(crate) fn zero_declared_planes(hygiene: KvHygiene) -> bool {
-    zero_declared_planes_for(hygiene, std::env::var("EMBER_NO_ZERO_PLANES").is_ok())
-}
-
-pub(crate) fn zero_declared_planes_for(hygiene: KvHygiene, no_zero_planes: bool) -> bool {
-    hygiene.zeroes_at_boot() || !no_zero_planes
+/// Always `true`: declared KV planes are zeroed at boot regardless of
+/// `KvHygiene` mode.
+pub(crate) fn zero_declared_planes(_hygiene: KvHygiene) -> bool {
+    true
 }
 
 /// Whether the plan's arenas are zeroed this boot.
 ///
-/// `boot`/`strict` always clear. `off` keeps the base loader's default (clear
-/// unless `EMBER_NO_ZERO_ARENAS` is set).
-pub(crate) fn zero_arenas(hygiene: KvHygiene) -> bool {
-    zero_arenas_for(hygiene, std::env::var("EMBER_NO_ZERO_ARENAS").is_ok())
-}
-
-pub(crate) fn zero_arenas_for(hygiene: KvHygiene, no_zero_arenas: bool) -> bool {
-    hygiene.zeroes_at_boot() || !no_zero_arenas
+/// Always `true`: device scratch arenas are zeroed at boot regardless of
+/// `KvHygiene` mode.
+pub(crate) fn zero_arenas(_hygiene: KvHygiene) -> bool {
+    true
 }
 
 /// Whether an allocation is an arena the boot pass owns.
@@ -243,6 +234,92 @@ pub(crate) fn clear_scratch<D: ScratchClearDevice + ?Sized>(
     Ok((bytes, cleared))
 }
 
+/// Physical byte budget for a dedicated (`!aliased`) runtime-sized
+/// `continuations` pool backing only `min(pool_rows, rows.rows)` rows.
+///
+/// Returns `Some((backed_rows, backed_bytes))` when `state_rows` requests a
+/// dedicated state mapping and `state_pool` lives in a runtime-sized
+/// (`size == 0`) `continuations` allocation. Shared/aliased layouts,
+/// `state_rows == None`, and preloaded (`size > 0`) allocations return `None`
+/// and retain full-pool sizing.
+pub(super) fn dedicated_continuation_sizing(
+    plan: &ember_core::LoadPlan,
+    state_rows: Option<StateRows>,
+    geometry: Option<(u64, u64)>,
+    alignment: u64,
+) -> Result<Option<(u64, u64)>> {
+    let (Some(rows), Some((pool_rows, stride))) = (state_rows, geometry) else {
+        return Ok(None);
+    };
+    if rows.aliased {
+        return Ok(None);
+    }
+    let Some(pool) = plan.buffers.iter().find(|b| b.name == "state_pool") else {
+        return Ok(None);
+    };
+    let alloc_name = pool
+        .device
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("continuations");
+    if alloc_name != "continuations" {
+        return Ok(None);
+    }
+    let Some(allocation) = plan
+        .allocations
+        .iter()
+        .find(|a| a.name == alloc_name && a.va != 0 && a.memory != ember_core::Memory::Peer)
+    else {
+        return Ok(None);
+    };
+    if allocation.size != 0 {
+        return Ok(None);
+    }
+    let full_bytes = state_pool_bytes(plan);
+    let offset = pool.offset.unwrap_or(0);
+    let max_rows = pool_rows.min(full_bytes.saturating_sub(offset) / stride);
+    anyhow::ensure!(
+        max_rows >= rows.execution,
+        "the dedicated state mapping backs {max_rows} rows but execution needs {}",
+        rows.execution
+    );
+    let backed_rows = max_rows.min(rows.rows.max(rows.execution));
+    let raw_bytes = offset.saturating_add(backed_rows.saturating_mul(stride));
+    let alignment = alignment.max(1);
+    let backed_bytes = raw_bytes
+        .div_ceil(alignment)
+        .saturating_mul(alignment)
+        .min(full_bytes);
+    Ok(Some((backed_rows, backed_bytes)))
+}
+
+/// Shrink a mapped runtime-sized `continuations` entry (and its recorded range
+/// and byte total) to the dedicated row backing computed by
+/// [`dedicated_continuation_sizing`].
+pub(super) fn shrink_dedicated_continuations(layout: &mut PlaneLayout, backed_bytes: u64) {
+    let Some(entry) = layout
+        .entries
+        .iter_mut()
+        .find(|e| e.name == "continuations" && e.maps)
+    else {
+        return;
+    };
+    if backed_bytes >= entry.size {
+        return;
+    }
+    let saved = entry.size - backed_bytes;
+    entry.size = backed_bytes;
+    layout.declared.bytes = layout.declared.bytes.saturating_sub(saved);
+    if let Some(range) = layout
+        .declared
+        .ranges
+        .iter_mut()
+        .find(|(name, _, _)| name == "continuations")
+    {
+        range.2 = entry.va.saturating_add(backed_bytes);
+    }
+}
+
 /// Map the planes a package declares only by address.
 ///
 /// A foreign package carries no cache of its own: it declares `layer3.key` and friends
@@ -252,11 +329,49 @@ pub(crate) fn clear_scratch<D: ScratchClearDevice + ?Sized>(
 /// Without mapping them a foreign package faults on its first `kv_write_kernel`,
 /// because the plane addresses are baked into the graph's kernel arguments.
 ///
+/// Format the `[    NOTE  ] Cache.` clamp line, tagging multi-rank lines with
+/// `rank R/D: ` and noting the held headroom whenever it differs from the
+/// pre-graph 2 GiB [`PLANE_FREE_MARGIN`].
+pub(crate) fn format_cache_clamp_note(
+    rank_tag: Option<(usize, usize)>,
+    natural: u64,
+    free: u64,
+    chosen: u64,
+    free_margin: u64,
+) -> String {
+    const GIB: f64 = (1u64 << 30) as f64;
+    let prefix = format_rank_prefix(rank_tag);
+    if free_margin != PLANE_FREE_MARGIN {
+        format!(
+            "[    NOTE  ] Cache.  {prefix}{:.2} GiB of declared planes would not fit {:.2} GiB \
+             free; clamping the planes to {:.2} GiB ({:.2} GiB post-graph headroom held)",
+            natural as f64 / GIB,
+            free as f64 / GIB,
+            chosen as f64 / GIB,
+            free_margin as f64 / GIB,
+        )
+    } else {
+        format!(
+            "[    NOTE  ] Cache.  {prefix}{:.2} GiB of declared planes would not fit {:.2} GiB \
+             free; clamping the planes to {:.2} GiB",
+            natural as f64 / GIB,
+            free as f64 / GIB,
+            chosen as f64 / GIB,
+        )
+    }
+}
+
 /// A plane's scheduler capacity describes a whole card of concurrent requests
 /// (`[129787, 65536]` on the Qwen3.5 package, 8.5 GiB each, 102 GiB for twelve planes).
 /// A request addresses pages through `page_tables`, whose row shape (`shape.last()`)
 /// bounds how many it can name; mapping that many pages' worth per plane is the
 /// request's real need and keeps the twelve planes inside one card.
+///
+/// `free_margin` is the headroom withheld from `cuMemGetInfo()` on auto-clamped
+/// boots ([`PLANE_FREE_MARGIN`] before graph seeding, or
+/// [`cache_free_margin_for_boot`] once every boot graph is already resident).
+/// `rank_tag` tags multi-rank `Cache.` lines with `rank R/D: `.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn map_declared_planes(
     cuda: &ember_cuda::Cuda,
     plan: &ember_core::LoadPlan,
@@ -264,54 +379,65 @@ pub(crate) fn map_declared_planes(
     state_rows: Option<StateRows>,
     hygiene: KvHygiene,
     boot: &mut BootClear,
+    free_margin: u64,
+    rank_tag: Option<(usize, usize)>,
+    host_vmm_ctx: super::vmm_tier::HostVmmBootContext,
 ) -> Result<Declared> {
-    let cap_default: u64 = 2 << 30;
+    let rank_prefix = format_rank_prefix(rank_tag);
     let free = if budget == 0 {
         cuda.mem_info().ok().map(|(free, _total)| free)
     } else {
         None
     };
+    let cap_default = default_plane_cap_bytes(budget, free);
     let alignment = cuda.granularity()? as u64;
-    // Only the shared layout shrinks the dedicated reservation to its execution
-    // rows; a dedicated ring maps the whole state pool and must budget for it.
-    let fixed_state_bytes = state_rows
-        .filter(|rows| rows.aliased)
-        .and_then(|rows| {
-            plan.buffers
-                .iter()
-                .find(|b| b.name == "state_pool")
-                .filter(|b| b.shape.len() == 2)
-                .map(|b| {
-                    rows.execution
-                        .saturating_mul(b.shape[1])
-                        .div_ceil(alignment)
-                        * alignment
-                })
-        })
-        .unwrap_or_else(|| state_pool_bytes(plan));
-    let (mut cap, mut clamp) =
-        capped_plane_bytes_with_state(plan, cap_default, budget, free, fixed_state_bytes)?;
+    // Shared layouts back only execution rows physically; dedicated layouts
+    // back only `min(pool_rows, execution + configured_snapshots)` rows
+    // instead of the full declared state pool tail.
+    let geometry = state_rows
+        .map(|rows| state_pool_geometry(plan, rows.execution))
+        .transpose()?;
+    let dedicated = dedicated_continuation_sizing(plan, state_rows, geometry, alignment)?;
+    let fixed_state_bytes = if let Some((_, bytes)) = dedicated {
+        bytes
+    } else {
+        state_rows
+            .zip(geometry)
+            .filter(|(rows, _)| rows.aliased)
+            .map(|(rows, (_, stride))| (rows.execution * stride).div_ceil(alignment) * alignment)
+            .unwrap_or_else(|| state_pool_bytes(plan))
+    };
+    let (mut cap, mut clamp) = capped_plane_bytes_with_state_and_margin(
+        plan,
+        cap_default,
+        budget,
+        free,
+        fixed_state_bytes,
+        free_margin,
+    )?;
     let mut layout = declared_plane_layout(plan, cap);
-    let requested_rows = state_rows.map(|rows| rows.rows);
-    let pool_rows = plan
-        .buffers
-        .iter()
-        .find(|b| b.name == "state_pool")
-        .and_then(|b| b.shape.first().copied());
-    if let (Some(rows), Some(cap)) = (state_rows, pool_rows) {
-        anyhow::ensure!(
-            cap >= rows.execution,
-            "the state pool has {cap} row(s) but the execution block needs {}; \
-             this package cannot stage its live rows",
-            rows.execution
-        );
+    if let Some((_, backed_bytes)) = dedicated {
+        shrink_dedicated_continuations(&mut layout, backed_bytes);
     }
+    let pool_rows = match (state_rows, geometry) {
+        (Some(rows), Some((cap, stride))) if !rows.aliased => {
+            let cap = cap.min(dedicated_state_bytes(plan, &layout) / stride);
+            anyhow::ensure!(
+                cap >= rows.execution,
+                "the dedicated state mapping backs {cap} rows but execution needs {}",
+                rows.execution
+            );
+            Some(cap)
+        }
+        (_, geometry) => geometry.map(|(rows, _)| rows),
+    };
+    let requested_rows = state_rows.map(|rows| rows.rows);
     // The state pool is a fixed allocation: a declared ring longer than it is
     // addressed by rows that do not exist, so clip it here. The shared layout
     // applies the second bound (KV alias bytes); the dedicated fallback maps
     // the whole pool and can back exactly `pool_rows`.
-    let state_rows = state_rows.map(|rows| crate::session::StateRows {
-        rows: pool_rows.map_or(rows.rows, |cap| rows.rows.min(cap.max(rows.execution))),
+    let state_rows = state_rows.zip(pool_rows).map(|(rows, cap)| StateRows {
+        rows: rows.rows.min(cap),
         ..rows
     });
     let shared = state_rows
@@ -327,7 +453,7 @@ pub(crate) fn map_declared_planes(
                 if shared.rows < requested {
                     let execution = state_rows.map_or(0, |rows| rows.execution);
                     serve_out!(
-                        "[    NOTE  ] Cache.  snapshot ring clipped to {} rows of the {} \
+                        "[    NOTE  ] Cache.  {rank_prefix}snapshot ring clipped to {} rows of the {} \
                          declared: the state pool or the aliasing KV planes back {} whole \
                          rows at {} B per row",
                         shared.rows.saturating_sub(execution),
@@ -348,7 +474,7 @@ pub(crate) fn map_declared_planes(
             {
                 if rows.rows < requested {
                     serve_out!(
-                        "[    NOTE  ] Cache.  snapshot ring clipped to {} rows of the {} \
+                        "[    NOTE  ] Cache.  {rank_prefix}snapshot ring clipped to {} rows of the {} \
                          declared: the state pool maps {} row(s)",
                         rows.rows.saturating_sub(rows.execution),
                         requested.saturating_sub(rows.execution),
@@ -357,30 +483,37 @@ pub(crate) fn map_declared_planes(
                 }
             } else if state_rows.is_some_and(|rows| rows.aliased) {
                 serve_out!(
-                    "[    NOTE  ] Cache.  the KV planes cannot alias a shared ring; the \
+                    "[    NOTE  ] Cache.  {rank_prefix}the KV planes cannot alias a shared ring; the \
                      state pool backs {} dedicated rows",
                     pool_rows.unwrap_or(0)
                 );
             }
         }
     }
-    if shared.is_none() && fixed_state_bytes != state_pool_bytes(plan) {
+    if shared.is_none()
+        && state_rows.is_some_and(|rows| rows.aliased)
+        && fixed_state_bytes != state_pool_bytes(plan)
+    {
         // The reduced reservation was only a hypothesis. A full/unsafe alias
         // geometry must pay for the dedicated pool it is actually about to map.
-        (cap, clamp) = capped_plane_bytes(plan, cap_default, budget, free)?;
+        (cap, clamp) = capped_plane_bytes_with_state_and_margin(
+            plan,
+            cap_default,
+            budget,
+            free,
+            state_pool_bytes(plan),
+            free_margin,
+        )?;
         layout = declared_plane_layout(plan, cap);
     }
     if let Some((chosen, natural)) = clamp {
         serve_out!(
-            "[    NOTE  ] Cache.  {:.2} GiB of declared planes would not fit {:.2} GiB \
-             free; clamping the planes to {:.2} GiB",
-            natural as f64 / (1024.0 * 1024.0 * 1024.0),
-            free.unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0),
-            chosen as f64 / (1024.0 * 1024.0 * 1024.0)
+            "{}",
+            format_cache_clamp_note(rank_tag, natural, free.unwrap_or(0), chosen, free_margin)
         );
     }
-    for e in &layout.entries {
-        if std::env::var("EMBER_TRACE_PLAN").is_ok() {
+    if crate::serve_log::trace_plan_enabled() {
+        for e in &layout.entries {
             serve_err!(
                 "[plane] {} va={:#x} declared={} size={}",
                 e.name,
@@ -442,6 +575,8 @@ pub(crate) fn map_declared_planes(
             }
         }
         declared.pages = shared.pages;
+        declared.vram_pages = shared.pages;
+        declared.host_vmm_pages = 0;
         declared.bytes = shared
             .chunks
             .iter()
@@ -457,36 +592,262 @@ pub(crate) fn map_declared_planes(
             range.2 = continuation.va + shared.row_end;
         }
         serve_out!(
-            "[    OK    ] Cache.  {} snapshot rows alias KV pages; {} dedicated execution rows",
+            "[    OK    ] Cache.  {rank_prefix}{} snapshot rows alias KV pages; {} dedicated execution rows",
             declared.snapshot_pages.len(),
             execution
         );
     } else {
-        for e in &layout.entries {
-            if !e.maps {
-                continue;
-            }
-            cuda.map_at(e.va, e.size)
-                .with_context(|| format!("mapping {} ({} B) at {:#x}", e.name, e.size, e.va))?;
-            if zero {
-                boot.clear(cuda, e.va, e.size, &e.name)?;
+        let degree = crate::rank_group::installed().map_or(1, |world| world.degree());
+        let raw_host_vmm_cfg = super::vmm_tier::HostVmmTierConfig::from_env_with_default_auto(
+            host_vmm_ctx.allow_default_auto,
+        )?;
+        let auto_requested = raw_host_vmm_cfg.auto_budget;
+        let host_vmm_cfg =
+            raw_host_vmm_cfg.resolved_for_boot(degree, host_vmm_ctx.planned_engram_host_bytes);
+        let mut two_tier_mapped = false;
+        if auto_requested && !host_vmm_cfg.enabled() {
+            serve_out!(
+                "[    NOTE  ] Cache.  {rank_prefix}Host-NUMA VMM auto budget resolved to 0 GiB/rank \
+                 (insufficient host RAM headroom); staying pure VRAM"
+            );
+        }
+        if host_vmm_cfg.enabled() {
+            match cuda.supports_host_numa_vmm() {
+                Ok(true) => {
+                    let numa_id = match cuda.host_numa_id() {
+                        Ok(id) => id,
+                        Err(err) => {
+                            serve_err!(
+                                "[  warn  ] Cache.  {rank_prefix}Host-NUMA id query failed ({err}); \
+                                 using online NUMA node discovery / CU_MEM_LOCATION_TYPE_HOST"
+                            );
+                            None
+                        }
+                    };
+                    let host_gran = cuda.host_numa_granularity(numa_id).map(|g| g as u64);
+                    match host_gran {
+                        Ok(host_gran) => {
+                            let gran = alignment.max(host_gran).max(1);
+                            let raw_vram_kv_budget = layout
+                                .entries
+                                .iter()
+                                .filter(|e| e.maps && e.name != "continuations")
+                                .fold(0u64, |acc, e| acc.saturating_add(e.size));
+                            // Reserve owning-GPU MMU page-table headroom (`~2 MiB / GiB`
+                            // of Host-NUMA VMM) out of the VRAM KV budget so mapping
+                            // Host-NUMA VMM first never erodes `POST_GRAPH_FREE_MARGIN`.
+                            let mmu_pt_reserve = super::vmm_tier::host_vmm_mmu_pt_reserve_bytes(
+                                host_vmm_cfg.host_budget_bytes,
+                                gran,
+                            );
+                            let vram_kv_budget = raw_vram_kv_budget.saturating_sub(mmu_pt_reserve);
+                            let pt_reach = super::layout::vmm_physical_page_reach(plan);
+                            if let Some(tier_plan) = super::vmm_tier::plan_two_tier_vmm_extension(
+                                &layout.entries,
+                                vram_kv_budget,
+                                pt_reach,
+                                host_vmm_cfg,
+                                gran,
+                            )? {
+                                struct CudaVmmMapper<'a> {
+                                    cuda: &'a ember_cuda::Cuda,
+                                    boot: &'a mut BootClear,
+                                    numa_id: Option<i32>,
+                                }
+                                impl super::vmm_tier::VmmTierMapper for CudaVmmMapper<'_> {
+                                    fn map_vram_at(
+                                        &mut self,
+                                        va: u64,
+                                        bytes: u64,
+                                        label: &str,
+                                    ) -> Result<u64> {
+                                        self.cuda.map_at(va, bytes).with_context(|| {
+                                            format!(
+                                                "mapping VRAM tier {label} ({bytes} B) at {va:#x}"
+                                            )
+                                        })
+                                    }
+                                    fn map_host_numa_at(
+                                        &mut self,
+                                        va: u64,
+                                        bytes: u64,
+                                        label: &str,
+                                    ) -> Result<u64> {
+                                        self.cuda
+                                            .map_host_numa_at(va, bytes, self.numa_id)
+                                            .with_context(|| {
+                                                format!(
+                                                    "mapping Host-NUMA VMM tier {label} ({bytes} B, preferred_numa={:?}) at {va:#x}",
+                                                    self.numa_id
+                                                )
+                                            })
+                                    }
+                                    fn rollback_segment(
+                                        &mut self,
+                                        va: u64,
+                                        bytes: u64,
+                                        handle: u64,
+                                    ) {
+                                        self.cuda.unmap_vmm_segment(va, bytes, handle);
+                                    }
+                                    fn clear_range(
+                                        &mut self,
+                                        va: u64,
+                                        bytes: u64,
+                                        label: &str,
+                                    ) -> Result<()> {
+                                        self.boot.clear(self.cuda, va, bytes, label)
+                                    }
+                                }
+                                let mut mapper = CudaVmmMapper {
+                                    cuda,
+                                    boot,
+                                    numa_id,
+                                };
+                                match super::vmm_tier::execute_two_tier_vmm_map(
+                                    &tier_plan,
+                                    &mut declared,
+                                    zero,
+                                    &mut mapper,
+                                ) {
+                                    Ok(()) => {
+                                        // Map dedicated continuations only after two-tier KV
+                                        // succeeds so a rollback falls through cleanly to the
+                                        // pure-VRAM path without double-mapping continuations.
+                                        for e in &layout.entries {
+                                            if e.maps && e.name == "continuations" {
+                                                cuda.map_at(e.va, e.size).with_context(|| {
+                                                    format!(
+                                                        "mapping {} ({} B) at {:#x}",
+                                                        e.name, e.size, e.va
+                                                    )
+                                                })?;
+                                                if zero {
+                                                    boot.clear(cuda, e.va, e.size, &e.name)?;
+                                                }
+                                            }
+                                        }
+                                        const GIB: f64 = (1u64 << 30) as f64;
+                                        let budget_mode = if auto_requested {
+                                            format!(
+                                                " [auto={} GiB/rank]",
+                                                host_vmm_cfg.host_budget_bytes >> 30
+                                            )
+                                        } else {
+                                            String::new()
+                                        };
+                                        serve_out!(
+                                            "[    OK    ] Cache.  {rank_prefix}two-tier VMM{budget_mode}: {} VRAM + {} Host-NUMA = {} pages \
+                                             ({:.2} GiB VRAM [incl. {:.2} GiB pinned DSA index across {} plane(s), {:.0} MiB MMU PT headroom] + {:.2} GiB Host-NUMA across {} plane(s))",
+                                            tier_plan.vram_pages,
+                                            tier_plan.host_vmm_pages,
+                                            tier_plan.total_pages,
+                                            tier_plan.vram_bytes as f64 / GIB,
+                                            tier_plan.pinned_index_vram_bytes as f64 / GIB,
+                                            tier_plan.pinned_index_planes,
+                                            mmu_pt_reserve as f64 / (1024.0 * 1024.0),
+                                            tier_plan.host_vmm_bytes as f64 / GIB,
+                                            tier_plan.host_spilled_planes,
+                                        );
+                                        two_tier_mapped = true;
+                                    }
+                                    Err(err) => {
+                                        serve_err!(
+                                            "[  warn  ] Cache.  {rank_prefix}Host-NUMA VMM mapping failed ({err:#}); \
+                                             falling back cleanly to pure VRAM"
+                                        );
+                                    }
+                                }
+                            } else {
+                                let kv_count = layout
+                                    .entries
+                                    .iter()
+                                    .filter(|e| {
+                                        e.maps && e.name != "continuations" && e.unit_bytes > 0
+                                    })
+                                    .count();
+                                let min_reserved_pages = layout
+                                    .entries
+                                    .iter()
+                                    .filter(|e| {
+                                        e.maps && e.name != "continuations" && e.unit_bytes > 0
+                                    })
+                                    .map(|e| ((e.declared / gran) * gran) / e.unit_bytes)
+                                    .min()
+                                    .unwrap_or(0);
+                                serve_out!(
+                                    "[    NOTE  ] Cache.  {rank_prefix}Host-NUMA VMM planner stayed pure VRAM \
+                                     (host_budget={} MiB, vram_kv={} MiB, kv_planes={}, baseline_pages={}, \
+                                     max_reserved_pages={}, pt_reach={}, gran={} KiB)",
+                                    host_vmm_cfg.host_budget_bytes / (1024 * 1024),
+                                    vram_kv_budget / (1024 * 1024),
+                                    kv_count,
+                                    declared.pages,
+                                    min_reserved_pages,
+                                    pt_reach,
+                                    gran / 1024,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            serve_err!(
+                                "[  warn  ] Cache.  {rank_prefix}Host-NUMA VMM granularity query failed ({err}); \
+                                 falling back cleanly to pure VRAM"
+                            );
+                        }
+                    }
+                }
+                Ok(false) => {
+                    serve_out!(
+                        "[    NOTE  ] Cache.  {rank_prefix}Host-NUMA VMM requested ({} MiB) but device/driver \
+                         does not advertise HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED; staying pure VRAM",
+                        host_vmm_cfg.host_budget_bytes / (1024 * 1024)
+                    );
+                }
+                Err(err) => {
+                    serve_err!(
+                        "[  warn  ] Cache.  {rank_prefix}Host-NUMA VMM capability probe failed ({err}); \
+                         falling back to pure VRAM"
+                    );
+                }
             }
         }
-        // Dedicated snapshot rows: the state pool is mapped in full, so rows
-        // above the live lanes hold real bytes. An empty alias range means
-        // `snapshot_alias_at` returns `None` (no KV page backs the row), while
-        // the ring is still addressable and reserved by the prefix allocator.
+        if !two_tier_mapped {
+            for e in &layout.entries {
+                if !e.maps {
+                    continue;
+                }
+                cuda.map_at(e.va, e.size)
+                    .with_context(|| format!("mapping {} ({} B) at {:#x}", e.name, e.size, e.va))?;
+                if zero {
+                    boot.clear(cuda, e.va, e.size, &e.name)?;
+                }
+            }
+        }
+        // Dedicated snapshot rows: `continuations` maps only the backed rows
+        // (`min(pool_rows, execution + configured_snapshots)`), and
+        // `memory_capacity[0]` advertises that exact count. An empty alias
+        // range means `snapshot_alias_at` returns `None` (no KV page backs the
+        // row), while the ring stays addressable by the prefix allocator.
         if let Some(rows) = state_rows.filter(|rows| !rows.aliased) {
             declared.snapshot_row_lo = i64::try_from(rows.execution).unwrap_or(i64::MAX);
             let ring = rows.rows.saturating_sub(rows.execution);
             declared.snapshot_pages =
                 vec![u32::MAX..u32::MAX; usize::try_from(ring).unwrap_or(usize::MAX)];
-            serve_out!(
-                "[    OK    ] Cache.  {} snapshot rows use dedicated state ({}..={}); no KV aliases",
-                declared.snapshot_pages.len(),
-                rows.execution,
-                rows.rows.saturating_sub(1)
-            );
+            if ring == 0 {
+                serve_out!(
+                    "[    OK    ] Cache.  {rank_prefix}{} dedicated execution rows (0..={}); 0 snapshot rows",
+                    rows.execution,
+                    rows.execution.saturating_sub(1)
+                );
+            } else {
+                serve_out!(
+                    "[    OK    ] Cache.  {rank_prefix}{} snapshot rows use dedicated state ({}..={}); no KV aliases",
+                    declared.snapshot_pages.len(),
+                    rows.execution,
+                    rows.rows.saturating_sub(1)
+                );
+            }
         }
     }
     declared.limit_kv_planes();
@@ -639,12 +1000,12 @@ fn emit_plane_runs<D: KvClearDevice + ?Sized>(
             while offset < count {
                 let chunk = (count - offset).min(max_pages_per_call);
                 let chunk_start = start + offset;
-                let at = plane
+                let mut at = plane
                     .va
                     .checked_add(chunk_start.saturating_mul(plane.page_bytes))
                     .ok_or_else(|| anyhow::anyhow!("strict KV clear address overflows"))?;
-                let len = (chunk as usize) * page_bytes;
-                dispatch_clear(device, stream, at, len).with_context(|| {
+                let mut rem = (chunk as usize) * page_bytes;
+                let clear_context = || {
                     if chunk == 1 {
                         format!(
                             "clearing KV page {chunk_start} in the plane at {:#x}",
@@ -657,7 +1018,24 @@ fn emit_plane_runs<D: KvClearDevice + ?Sized>(
                             plane.va
                         )
                     }
-                })?;
+                };
+                if rem == 0 {
+                    dispatch_clear(device, stream, at, 0).with_context(clear_context)?;
+                } else {
+                    while rem > 0 {
+                        let seg_rem = usize::try_from(plane.segment_remaining_bytes(at))
+                            .unwrap_or(usize::MAX)
+                            .max(1);
+                        let piece = rem.min(seg_rem);
+                        dispatch_clear(device, stream, at, piece).with_context(clear_context)?;
+                        rem -= piece;
+                        if rem > 0 {
+                            at = at.checked_add(piece as u64).ok_or_else(|| {
+                                anyhow::anyhow!("strict KV clear address overflows")
+                            })?;
+                        }
+                    }
+                }
                 offset += chunk;
             }
         }
@@ -839,16 +1217,7 @@ fn clear_kv_page_span_impl<D: KvClearDevice + ?Sized>(
             .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| anyhow::anyhow!("strict KV clear length overflows usize"))?;
     }
-    for plane in planes {
-        let at = plane.va + first * plane.page_bytes;
-        let len = (pages * plane.page_bytes) as usize;
-        dispatch_clear(device, stream, at, len).with_context(|| {
-            format!(
-                "clearing KV pages {first}..{end} in the plane at {:#x}",
-                plane.va
-            )
-        })?;
-    }
+    emit_plane_runs(device, stream, planes, &[(first, pages)])?;
     Ok(pages)
 }
 
@@ -935,25 +1304,30 @@ pub(crate) fn write_page_table(s: &mut Session, pages: &[i32]) -> Result<()> {
     Ok(())
 }
 
-/// Write one request row of the target page table.
+/// Resolve the device VA and entry count for one request row of `page_tables`
+/// without issuing a synchronous legacy stream-0 copy.
 ///
-/// [`write_page_table`] is the single-request form: it fills the declared
-/// capacity starting at row 0. A batch lane must write only its own row, or a
-/// later lane's page window would overwrite every sibling's table. The row
-/// width comes from the declared shape, never from the whole capacity.
-pub(crate) fn write_page_table_row(s: &mut Session, slot: usize, pages: &[i32]) -> Result<()> {
+/// Returns `Ok(None)` when `pages` is empty or the package declares no
+/// `page_tables` scheduler buffer. Otherwise validates that row `slot` fits
+/// inside the declared `page_tables` capacity and returns `Ok(Some((va, entries)))`
+/// so the caller can pack and submit the row asynchronously on `self.stream`.
+pub(crate) fn page_table_row_target(
+    s: &Session,
+    slot: usize,
+    pages: &[i32],
+) -> Result<Option<(u64, usize)>> {
     if pages.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let Some(sched) = s.staging.scheduler_buffers.get("page_tables") else {
-        return Ok(());
+        return Ok(None);
     };
     let base_va = match &sched.base_va {
         Ok(va) => *va,
         Err(dev) => anyhow::bail!("unknown allocation {dev} for page_tables"),
     };
     let Some(buffer) = s.staging.plan_buffers.get("page_tables") else {
-        return Ok(());
+        return Ok(None);
     };
     let entries = buffer
         .shape
@@ -968,19 +1342,77 @@ pub(crate) fn write_page_table_row(s: &mut Session, slot: usize, pages: &[i32]) 
             buffer.capacity
         );
     }
-    let dst = base_va + at as u64;
+    Ok(Some((base_va + at as u64, entries)))
+}
+
+/// Write the little-endian byte image of one page-table row (`pages` from entry
+/// 0 and `-1i32` / `0xFF` bytes past its end) directly into `dst` (which must
+/// have length `entries * 4`), avoiding any intermediate heap allocation.
+pub(crate) fn fill_page_table_row_bytes(pages: &[i32], entries: usize, dst: &mut [u8]) {
+    let total = entries * 4;
+    debug_assert_eq!(dst.len(), total);
+    let take = pages.len().min(entries);
+    let prefix_bytes = take * 4;
     #[cfg(target_endian = "little")]
-    if pages.len() >= entries {
-        s.cuda
-            .copy_htod(dst, i32_slice_as_le_bytes(&pages[..entries]))
-            .with_context(|| format!("staging page_tables row {slot}"))?;
-        return Ok(());
+    {
+        if take > 0 {
+            dst[..prefix_bytes].copy_from_slice(i32_slice_as_le_bytes(&pages[..take]));
+        }
     }
-    let bytes = page_table_row_bytes(pages, entries);
-    s.cuda
-        .copy_htod(dst, &bytes)
-        .with_context(|| format!("staging page_tables row {slot}"))?;
-    Ok(())
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (chunk, &value) in dst[..prefix_bytes].chunks_exact_mut(4).zip(&pages[..take]) {
+            chunk.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    dst[prefix_bytes..total].fill(0xFF);
+}
+
+/// Write bytes `[byte_lo .. byte_lo + dst.len())` of one padded page-table row
+/// (`pages` from entry 0, `-1i32` / `0xFF` bytes past its end up to
+/// `entries * 4`) directly into `dst`, avoiding any full-row staging copy when
+/// only a prefix or interior delta differs from device memory.
+pub(crate) fn fill_page_table_row_subrange(
+    pages: &[i32],
+    entries: usize,
+    byte_lo: usize,
+    dst: &mut [u8],
+) {
+    let total = entries * 4;
+    let byte_hi = byte_lo + dst.len();
+    debug_assert!(byte_hi <= total);
+    if dst.is_empty() {
+        return;
+    }
+    let take = pages.len().min(entries);
+    let prefix_bytes = take * 4;
+    let active_hi = byte_hi.min(prefix_bytes);
+    if byte_lo < active_hi {
+        let active_len = active_hi - byte_lo;
+        #[cfg(target_endian = "little")]
+        {
+            let src = i32_slice_as_le_bytes(&pages[..take]);
+            dst[..active_len].copy_from_slice(&src[byte_lo..active_hi]);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut out_pos = 0usize;
+            let mut cur = byte_lo;
+            while cur < active_hi {
+                let word = pages[cur / 4].to_le_bytes();
+                let in_word = cur % 4;
+                let copy = (4 - in_word).min(active_hi - cur);
+                dst[out_pos..out_pos + copy].copy_from_slice(&word[in_word..in_word + copy]);
+                out_pos += copy;
+                cur += copy;
+            }
+        }
+        if active_len < dst.len() {
+            dst[active_len..].fill(0xFF);
+        }
+    } else {
+        dst.fill(0xFF);
+    }
 }
 
 /// Little-endian byte image of one page-table row: `pages` from entry 0 and
@@ -1094,4 +1526,209 @@ pub(crate) fn write_buffer_i64s(s: &mut Session, name: &str, values: &[i64]) -> 
     }
     s.cuda.copy_htod(va, &bytes)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod dedicated_continuation_tests {
+    use super::*;
+    use ember_core::plan::{Allocation, BufferBinding, LoadPlan};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const ALIGN: u64 = 2 * MIB;
+    const ROW: u64 = 3_043_840;
+    const POOL_ROWS: u64 = 577;
+    const FULL_STATE: u64 = POOL_ROWS * ROW;
+
+    fn dsv41_wide_plan() -> LoadPlan {
+        let widths = [
+            18_432u64, 4_352, 18_432, 4_352, 18_432, 4_352, 36_864, 8_704,
+        ];
+        let declared_pages = 895_973u64;
+        let mut allocations = Vec::new();
+        let mut buffers = Vec::new();
+        for (i, width) in widths.iter().enumerate() {
+            let name = format!("kv-{i}");
+            allocations.push(Allocation {
+                name: name.clone(),
+                va: 0x1000 + i as u64 * 0x200000,
+                size: 0,
+                declared: ALIGN,
+                storage: String::new(),
+                extents: 0,
+                stored: 0,
+                arena: 0,
+                memory: ember_core::Memory::Device,
+            });
+            buffers.push(BufferBinding {
+                name: format!("cache.{i}"),
+                capacity: declared_pages * width,
+                dtype: "u8".to_string(),
+                shape: vec![declared_pages, *width],
+                device: None,
+                offset: None,
+                arena_selector: Some(name),
+            });
+        }
+        allocations.push(Allocation {
+            name: "continuations".to_string(),
+            va: 0x9_0000_0000,
+            size: 0,
+            declared: ALIGN,
+            storage: String::new(),
+            extents: 0,
+            stored: 0,
+            arena: 0,
+            memory: ember_core::Memory::Device,
+        });
+        buffers.push(BufferBinding {
+            name: "state_pool".to_string(),
+            capacity: FULL_STATE,
+            dtype: "u8".to_string(),
+            shape: vec![POOL_ROWS, ROW],
+            device: None,
+            offset: None,
+            arena_selector: None,
+        });
+        buffers.push(BufferBinding {
+            name: "page_tables".to_string(),
+            capacity: 64 * 8_192 * 4,
+            dtype: "int32".to_string(),
+            shape: vec![64, 8_192],
+            device: None,
+            offset: None,
+            arena_selector: None,
+        });
+        LoadPlan {
+            reservations: Vec::new(),
+            allocations,
+            model_bytes: 0,
+            stored_bytes: 0,
+            modules: 0,
+            kernels: 0,
+            graphs: 0,
+            concurrency: 64,
+            state_pool_bytes: FULL_STATE,
+            scheduler_buffers: buffers.len(),
+            buffers,
+            violations: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn dedicated_continuation_sizing_backs_only_needed_rows_and_expands_kv_planes() {
+        let p = dsv41_wide_plan();
+        let page_bytes = 113_920u64;
+        // Anchor the clamp at 88,250 baseline KV pages while retaining the full
+        // 2 GiB plane margin; using `reserved_pool_bytes_with_state` makes the
+        // incremental delta test invariant to whether the snapshot-pool double
+        // charge has already been fixed.
+        let base_reserve = reserved_pool_bytes_with_state(&p, FULL_STATE);
+        let chosen = 88_250u64 * page_bytes + base_reserve;
+        let free = chosen + PLANE_FREE_MARGIN;
+        let (base_cap, _) =
+            capped_plane_bytes_with_state(&p, 2 * GIB, 0, Some(free), FULL_STATE).unwrap();
+        let base_layout = declared_plane_layout(&p, base_cap);
+        assert_eq!(base_layout.declared.pages, 88_250);
+
+        // Verify the exact backed rows, 2 MiB-aligned continuation mapping,
+        // range/byte shrinking, and KV page gains across wide/unified shapes.
+        let cases = [
+            // (execution, configured_snapshots, expected_rows, expected_aligned_bytes, expected_kv_pages_delta)
+            (65u64, 0u64, 65u64, 199_229_440u64, 13_668u64),
+            (65, 32, 97, 295_698_432, 12_821),
+            (65, 65, 130, 396_361_728, 11_937),
+            (129, 32, 161, 490_733_568, 11_109),
+            (65, 512, 577, FULL_STATE, 0),
+            // Requests beyond `pool_rows` clip to `pool_rows` (`min(pool_rows, ...)`).
+            (65, 1024, 577, FULL_STATE, 0),
+        ];
+
+        for (execution, snapshots, expected_rows, expected_bytes, expected_delta) in cases {
+            let sr = Some(StateRows {
+                execution,
+                rows: execution + snapshots,
+                aliased: false,
+            });
+            let geom = Some(state_pool_geometry(&p, execution).unwrap());
+            let (backed_rows, backed_bytes) = dedicated_continuation_sizing(&p, sr, geom, ALIGN)
+                .unwrap()
+                .expect("dedicated runtime-sized continuations");
+            assert_eq!(
+                backed_rows, expected_rows,
+                "exec={execution} snap={snapshots}"
+            );
+            assert_eq!(
+                backed_bytes, expected_bytes,
+                "exec={execution} snap={snapshots}"
+            );
+            assert!(backed_bytes >= backed_rows * ROW);
+            assert!(backed_bytes <= FULL_STATE);
+
+            let (cap, clamp) =
+                capped_plane_bytes_with_state(&p, 2 * GIB, 0, Some(free), backed_bytes).unwrap();
+            assert_eq!(clamp.map(|(c, _)| c), Some(chosen));
+            let mut layout = declared_plane_layout(&p, cap);
+            shrink_dedicated_continuations(&mut layout, backed_bytes);
+
+            let cont = layout
+                .entries
+                .iter()
+                .find(|e| e.name == "continuations")
+                .unwrap();
+            assert_eq!(cont.size, backed_bytes);
+            assert_eq!(
+                layout
+                    .declared
+                    .ranges
+                    .iter()
+                    .find(|(n, _, _)| n == "continuations"),
+                Some(&("continuations".to_string(), cont.va, cont.va + backed_bytes))
+            );
+            assert_eq!(dedicated_state_bytes(&p, &layout) / ROW, backed_rows);
+            assert_eq!(
+                layout.declared.pages - base_layout.declared.pages,
+                expected_delta,
+                "exec={execution} snap={snapshots}"
+            );
+        }
+    }
+
+    #[test]
+    fn dedicated_continuation_sizing_skips_aliased_and_preloaded_pools() {
+        let mut p = dsv41_wide_plan();
+        let geom = Some(state_pool_geometry(&p, 65).unwrap());
+
+        // Aliased shared layouts are sized by `shared_cache_layout`, not here.
+        let aliased = Some(StateRows {
+            execution: 65,
+            rows: 97,
+            aliased: true,
+        });
+        assert_eq!(
+            dedicated_continuation_sizing(&p, aliased, geom, ALIGN).unwrap(),
+            None
+        );
+        assert_eq!(
+            dedicated_continuation_sizing(&p, None, None, ALIGN).unwrap(),
+            None
+        );
+
+        // Preloaded `continuations` (`size > 0`) keeps its preloaded extent.
+        p.allocations
+            .iter_mut()
+            .find(|a| a.name == "continuations")
+            .unwrap()
+            .size = FULL_STATE;
+        let dedicated = Some(StateRows {
+            execution: 65,
+            rows: 97,
+            aliased: false,
+        });
+        assert_eq!(
+            dedicated_continuation_sizing(&p, dedicated, geom, ALIGN).unwrap(),
+            None
+        );
+    }
 }

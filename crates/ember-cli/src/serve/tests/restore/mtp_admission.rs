@@ -19,7 +19,7 @@ fn storing_lane() -> (Serving, Live, TcpStream) {
     state.reports[1].boundary = Some(PROMPT);
     let (conn, client) = pair();
     let mut lane = test_live(conn);
-    lane.ids = vec![0; PROMPT];
+    lane.ids = vec![0; PROMPT].into();
     lane.budget = state.budget;
     lane.resume = state.resume;
     lane.mtp_prefill = Some(Box::new(state));
@@ -125,7 +125,38 @@ fn a_refused_final_snapshot_keeps_the_published_sidecar_on_every_rank() {
 
 #[test]
 fn a_single_rank_refused_final_snapshot_emits_no_admission() {
-    let (mut serving, mut lane, client) = storing_lane();
+    let (serving, lane, client) = storing_lane();
+    assert_local_snapshot_refusal(serving, lane, client);
+}
+
+#[test]
+fn dp_ep_refused_final_snapshot_emits_no_admission() {
+    four_ranks(|serving, lane, client| {
+        let world = serving.rank_world().unwrap();
+        world
+            .install_parallelism(
+                ember_core::ParallelismContract::dp_ep(
+                    4,
+                    ember_core::EpCodec::Mxfp8,
+                    ember_core::EpCodec::Mxfp8,
+                    ember_core::EpExpertLayout::Interleaved,
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let hooks = crate::serve::tests::gate_degrade::rank_hooks(
+            &world,
+            serving.rank,
+            &Default::default(),
+        );
+        crate::serve::sim4::with_hooks(hooks, || {
+            assert_local_snapshot_refusal(serving, lane, client)
+        });
+    });
+}
+
+fn assert_local_snapshot_refusal(mut serving: Serving, mut lane: Live, client: TcpStream) {
     wrong_endpoint(&mut serving, &lane, 1, 1);
     serving.prefill_step(&mut lane).unwrap();
     assert!(lane.mtp_prefill.as_ref().unwrap().admission.is_some());

@@ -18,17 +18,29 @@ use anyhow::{Context, Result};
 
 use ember_core::{Frame, FrameWrite, LoadPlan, ModelContract, StageCtx};
 
+pub(crate) mod deferred_local;
+pub(crate) mod dual_checkpoint;
+#[cfg(test)]
+pub(crate) use chunk::smallest_decode as smallest_decode_for_test;
+#[cfg(test)]
+mod packed_lane_tests;
 mod prefill_pipe;
 mod publisher;
 
-pub use publisher::{
-    default_ladder_publisher, mtp_ladder_closes_after_snapshot, mtp_media_prefill_ladder,
-    mtp_prefill_ladder,
+pub use publisher::{default_ladder_publisher, mtp_media_prefill_ladder};
+pub(crate) use publisher::{
+    default_ladder_publisher_cached, mtp_ladder_closes_after_snapshot_cached,
+    mtp_prefill_ladder_cached,
 };
+#[cfg(test)]
+pub use publisher::{mtp_ladder_closes_after_snapshot, mtp_prefill_ladder};
 #[rustfmt::skip]
 mod audio;
 #[rustfmt::skip]
 mod batch;
+mod compiled_cache;
+#[cfg(test)]
+mod compiled_cache_tests;
 #[rustfmt::skip]
 mod chunk;
 #[rustfmt::skip]
@@ -43,8 +55,13 @@ mod terminal;
 pub(crate) use self::audio::*;
 pub(crate) use self::batch::*;
 pub(crate) use self::chunk::*;
+pub(crate) use self::compiled_cache::CompiledContractCache;
 pub(crate) use self::defaults::*;
+pub(crate) use self::deferred_local::DeferredLocalLaunches;
 pub(crate) use self::plan::*;
+#[cfg(test)]
+pub(crate) use self::terminal::terminal_39dbfb93_contract;
+pub(crate) use self::terminal::TERMINAL_PREFILL_MIN_TOKENS;
 pub(crate) use self::vision::*;
 pub(crate) use self::window::*;
 
@@ -52,7 +69,7 @@ pub(crate) use self::window::*;
 #[derive(Debug)]
 pub struct Report {
     pub graph: String,
-    #[cfg(test)]
+    pub bytes: usize,
     pub skipped: Vec<String>,
     /// Whether this launch samples a token. The planner computes it from the
     /// graph kind and window: a prefill only samples on its final chunk, while
@@ -111,6 +128,8 @@ pub(crate) mod kind {
     /// its pending page when it names one.
     pub const MIXED: u64 = 9;
     pub const SCORED_PREFILL: u64 = 12;
+    /// `GraphOperation::TERMINAL_PREFILL` (14): the prefill that completes
+    /// every continuation state. See [`super::is_ladder_prefill`].
     pub const TERMINAL_PREFILL: u64 = ember_core::contract::TERMINAL_PREFILL;
 
     /// `PREFILL` or `TERMINAL_PREFILL`: an operation that stages a prompt
@@ -164,6 +183,12 @@ pub(crate) fn payload2(package: &Path) -> Option<Arc<ember_core::Payload2>> {
 
 /// The declarations a package carries in its manifest tail, read once.
 ///
+/// One read of the tail (up to 8 MiB) feeds three parses: the model contract,
+/// the frontend settings and the serving contract. A server takes ownership of
+/// this at boot and passes it to every request; reading it per request cost
+/// about 220 ms of a 270 ms short request on the reference package
+/// (`docs/60-performance-evidence.md`).
+#[derive(Clone)]
 pub struct PackageContracts {
     /// The package this was read from, for errors and diagnostics.
     pub path: std::path::PathBuf,
@@ -192,7 +217,7 @@ pub struct PackageContracts {
 ///
 /// Without the surface, `request_audio` refuses every audio request by name
 /// (`the package has no audio surface`) before a ladder is built, and
-/// `smallest_decode` keeps the records out of the text ladder. packaged's
+/// `smallest_decode` keeps the records out of the text ladder. flarepack's
 /// `--include-audio` packages are exactly this shape: five `audio64..750`
 /// contracts, no `AudioCapacity` (the upstream `ModelContract` has no audio
 /// field), and no audio `GraphOperation` either (upstream reserves 13), so
@@ -220,6 +245,14 @@ fn validate_audio_graphs(model: &ModelContract) -> Result<()> {
 
 /// A vision package must declare a positive per-request image bound.
 ///
+/// `max_images` is the only aggregate bound checked before an image is read or
+/// decoded (`docs/75`). A package that declares a VISION graph but omits field 2
+/// parses as `max_images = 0`, which no longer means "no limit": with no count
+/// bound the raw pass would read and decode one entry per JSON entry, reopening
+/// the allocation amplification #76 closed. Refuse such a package at boot rather
+/// than serve it with an unbounded image list. A package without a VISION graph
+/// may omit the field; its images are bounded to one and refused after
+/// preprocessing by the missing-graph check.
 fn validate_vision_capacity(model: &ModelContract) -> Result<()> {
     if model.graphs.iter().any(|graph| graph.kind == kind::VISION) && model.vision.max_images == 0 {
         anyhow::bail!(
@@ -374,6 +407,12 @@ impl PackageContracts {
         Ok(cache as usize)
     }
 
+    /// The package's declared page size, at least one token.
+    #[must_use]
+    pub fn page_tokens(&self) -> usize {
+        self.model.cache.page_tokens.max(1) as usize
+    }
+
     /// The package's own stop ids, so `finish_reason` can tell a stop from a cap.
     #[must_use]
     pub fn eos_ids(&self) -> Vec<u32> {
@@ -432,7 +471,7 @@ pub struct Resume {
 /// request's KV overwriting the other's) and the same state row. A scheduler hands
 /// each admitted request its own window instead.
 #[derive(Clone, Debug)]
-pub struct Placement {
+pub struct Placement<'a> {
     /// The request slot this request occupies. The runtime keys its per-slot state by
     /// it - pending token, completion record, page-table row - so a second request
     /// prefilled at slot 0 is not a second request to the scheduler: its decode row
@@ -456,7 +495,9 @@ pub struct Placement {
     /// (decode appends a growth page at each page boundary); [`validated_page_window`]
     /// refuses a lease shorter than the prompt or one naming an id outside the mapped
     /// planes, rather than staging a table the request cannot use.
-    pub pages: Vec<i32>,
+    pub pages: &'a [i32],
+    /// Pages every KV plane of this boot backs, when the boot mapped its own planes.
+    /// `page_window` refuses a request that would name a page past it (`docs/43`).
     pub backed_pages: Option<u64>,
     /// The vision feature slot this request leased. One request owns one slot for
     /// all of its images; a request with no image stages `-1`. `feature_slots`
@@ -476,14 +517,14 @@ pub struct Placement {
     pub eos_count: Option<usize>,
 }
 
-impl Default for Placement {
+impl Default for Placement<'_> {
     fn default() -> Self {
         Self {
             slot: 0,
             state_slot: 1,
             execution_rows: 1,
             page_base: 0,
-            pages: Vec::new(),
+            pages: &[],
             backed_pages: None,
             feature_slot: 0,
             audio_feature_slot: 0,
@@ -527,6 +568,13 @@ mod multi_image_admission_tests;
 #[rustfmt::skip]
 #[cfg(test)]
 mod payload2_contract_tests;
+
+#[rustfmt::skip]
+#[cfg(test)]
+mod speculative_batch_tests;
+
+#[cfg(test)]
+mod upcast_rung_tests;
 
 /// A CPU stand-in for the sampler path of a package whose decode graph names
 /// `request_pending_token` as its next-token input (the DSV41 shape).

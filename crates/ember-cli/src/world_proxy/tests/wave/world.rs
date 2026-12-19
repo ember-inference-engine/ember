@@ -17,6 +17,13 @@ pub(super) fn identical_rank_bodies_and_record_digests_publish_rank_zero() {
     assert!(world.abort_reason().is_none());
 }
 
+/// #464 review 3262, blocker 1: a two-rank world completes several waves with
+/// the front's own untagged reads between them. Every successful wave makes
+/// the front read `/internal/record` on each rank (`dispatch_wave`'s record
+/// witness), and `GET /v1/models`, `GET /` and `GET /metrics` are the other
+/// routes it writes untagged to the rank ports. A seam that refuses every
+/// untagged row aborts the world on the first cohort and answers those routes
+/// 400; the rank dispatch must refuse only the untagged *generation* cohort.
 #[test]
 pub(super) fn a_two_rank_world_serves_the_fronts_reads_between_waves() {
     let (port0, counts0) = seam_rank("aa");
@@ -33,6 +40,8 @@ pub(super) fn a_two_rank_world_serves_the_fronts_reads_between_waves() {
                 headers: Vec::new(),
                 body: b"{\"prompt\":\"hello\"}".to_vec(),
                 stream: false,
+                body_affinity_hash: None,
+                body_content_prefixes: None,
             },
             head_at: Instant::now(),
             _lane: crate::serve::drain::Lane::untracked(),

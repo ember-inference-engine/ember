@@ -4,6 +4,10 @@
 //! whole line first and then write it under one process-wide lock
 //! ([`ember_core::log`]).  This keeps the `[ batch ]` trace parseable when the
 //! driver merges stdout and stderr onto one pipe.
+//!
+//! The trace text is frozen: `[ batch ] enqueue offset_us <digits>` is matched
+//! by `tools/concurrent_gate.py`'s `TRACE_ENQUEUE_RE`.  Do not add fields to
+//! this line; the driver's fields are part of the pre-registration.
 
 use std::fmt;
 use std::sync::OnceLock;
@@ -14,14 +18,82 @@ fn env_flag(cell: &'static OnceLock<bool>, key: &str) -> bool {
     *cell.get_or_init(|| std::env::var_os(key).is_some())
 }
 
-fn trace_plan_enabled() -> bool {
+pub(crate) fn trace_plan_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    env_flag(&ENABLED, "EMBER_TRACE_PLAN")
+    *ENABLED.get_or_init(|| std::env::var_os("EMBER_TRACE_PLAN").is_some())
 }
 
 fn trace_ladder_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     env_flag(&ENABLED, "EMBER_TRACE_LADDER")
+}
+
+/// Cached process-lifetime check for `EMBER_TRACE_PLE`.
+#[inline]
+pub(crate) fn trace_ple_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("EMBER_TRACE_PLE").is_some())
+}
+
+/// Cached process-lifetime check for `EMBER_TRACE_RESUME`.
+#[inline]
+pub(crate) fn trace_resume_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("EMBER_TRACE_RESUME").is_some())
+}
+
+/// Cached process-lifetime check for `EMBER_TRACE_IMAGE`.
+#[inline]
+pub(crate) fn trace_image_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("EMBER_TRACE_IMAGE").is_some())
+}
+
+/// Cached process-lifetime check for `EMBER_TRACE_COMPLETION`.
+#[inline]
+pub(crate) fn trace_completion_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("EMBER_TRACE_COMPLETION").is_some())
+}
+
+/// Cached process-lifetime read for `EMBER_TRACE_WORDS`.
+#[inline]
+pub(crate) fn trace_words_env() -> Option<&'static str> {
+    static VALUE: OnceLock<Option<String>> = OnceLock::new();
+    VALUE
+        .get_or_init(|| std::env::var("EMBER_TRACE_WORDS").ok())
+        .as_deref()
+}
+
+/// Cached process-lifetime check for `EMBER_TRACE_HEADS`.
+#[inline]
+pub(crate) fn trace_heads_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("EMBER_TRACE_HEADS").is_some())
+}
+
+/// Cached process-lifetime read for `EMBER_DUMP_NODE`.
+#[inline]
+pub(crate) fn dump_node_env() -> Option<&'static str> {
+    static VALUE: OnceLock<Option<String>> = OnceLock::new();
+    VALUE
+        .get_or_init(|| std::env::var("EMBER_DUMP_NODE").ok())
+        .as_deref()
+}
+
+/// Cached process-lifetime check for `EMBER_DUMP_NODE`.
+#[inline]
+pub(crate) fn dump_node_enabled() -> bool {
+    dump_node_env().is_some()
+}
+
+/// Cached process-lifetime read for `EMBER_DUMP_BUFFER`.
+#[inline]
+pub(crate) fn dump_buffer_env() -> Option<&'static str> {
+    static VALUE: OnceLock<Option<String>> = OnceLock::new();
+    VALUE
+        .get_or_init(|| std::env::var("EMBER_DUMP_BUFFER").ok())
+        .as_deref()
 }
 
 /// Write one whole line to stdout.
@@ -61,6 +133,11 @@ pub(crate) fn trace_arms_enabled() -> bool {
 
 /// One dense decode step's width and duration, for replay attribution.
 ///
+/// `tools/replay-anatomy.py` pairs this line with the plan's lane count so a
+/// replay can price a step by cover width. For a step `decode_dense_wave`
+/// launches, the duration is the one that path already measures for the cost
+/// policy. A prefetched step times its drain for this trace or for opt-in
+/// calibration; tracing alone never adds a sample to the policy.
 pub(crate) fn trace_dense_step(rank: usize, wave: u64, step: i64, lanes: usize, us: u64) {
     if trace_batch_enabled() {
         out(format_args!(
@@ -72,6 +149,13 @@ pub(crate) fn trace_dense_step(rank: usize, wave: u64, step: i64, lanes: usize, 
 /// One session-cache store a completed full prefill suppressed, for replay
 /// attribution.
 ///
+/// `tools/replay-anatomy.py` groups the four ranks' lines by
+/// `(wave, reason)` inside one 50 ms window and reports the unique events next
+/// to the hit share, so a replay can attribute a drop to the gate that caused
+/// it. `reason` is the stable label behind
+/// `ember_session_store_suppressed_total{reason}`. Behind `EMBER_TRACE_PLAN`:
+/// the default boot stays silent and pays only the cached switch read on a
+/// store that a session cache already suppressed.
 pub(crate) fn trace_store_suppressed(rank: usize, wave: u64, snapshot: i64, reason: &str) {
     if trace_plan_enabled() {
         out(format_args!(
@@ -82,6 +166,11 @@ pub(crate) fn trace_store_suppressed(rank: usize, wave: u64, snapshot: i64, reas
 
 /// One join the world demoted from a cache hit to a full prefill.
 ///
+/// Emitted where the demotion actually runs, so the line count is one per join
+/// per rank. `total` is that rank's [`crate::serve::Metrics::session_world_misses`]
+/// after this event. `tools/replay-anatomy.py` groups the ranks' lines by
+/// `(wave, slot)` inside one 50 ms window. Behind `EMBER_TRACE_PLAN`; the
+/// periodic default summary line is unchanged.
 pub(crate) fn trace_world_miss(rank: usize, wave: u64, slot: i64, total: u64) {
     if trace_plan_enabled() {
         out(format_args!(
@@ -178,6 +267,61 @@ pub(crate) fn api_name(path: &str) -> &'static str {
     }
 }
 
+/// Format the once-per-boot `[    OK    ] Sampling.` line from the effective
+/// [`ember_core::SamplingPolicy`] (package-declared `DefaultSamplingParameters`
+/// when present, else `generation_config.json`/CLI fallback) so every
+/// `server.log` records the served defaults and clamp/pin ranges directly.
+pub(crate) fn format_sampling_boot_line(
+    policy: &ember_core::SamplingPolicy,
+    greedy: bool,
+) -> String {
+    let s = &policy.defaults;
+    let mode = if policy.pinned {
+        "declared"
+    } else {
+        "fallback"
+    };
+    let ranges = if !policy.pinned {
+        "unpinned".to_string()
+    } else {
+        let r = &s.ranges;
+        let mut parts = Vec::new();
+        fn push_range<T: std::fmt::Display>(
+            parts: &mut Vec<String>,
+            name: &str,
+            range: Option<ember_core::manifest::SamplingRange<T>>,
+        ) {
+            if let Some(bound) = range {
+                parts.push(format!("{name}={}..={}", bound.min, bound.max));
+            }
+        }
+        push_range(&mut parts, "T", r.temperature);
+        push_range(&mut parts, "top_k", r.top_k);
+        push_range(&mut parts, "top_p", r.top_p);
+        push_range(&mut parts, "min_p", r.min_p);
+        push_range(&mut parts, "rep", r.repetition_penalty);
+        push_range(&mut parts, "pres", r.presence_penalty);
+        push_range(&mut parts, "freq", r.frequency_penalty);
+        if parts.is_empty() {
+            "ranges all-pinned".to_string()
+        } else {
+            format!("ranges {}", parts.join(" "))
+        }
+    };
+    let greedy_suffix = if greedy { " · --greedy" } else { "" };
+    format!(
+        "[    OK    ] Sampling.  {mode} · T={} top_p={} top_k={} min_p={} rep={} pres={} freq={} seed={} · {ranges}{greedy_suffix}",
+        s.temperature,
+        s.top_p,
+        s.top_k,
+        s.min_p,
+        s.repeat_penalty,
+        s.presence_penalty,
+        s.frequency_penalty,
+        s.seed,
+    )
+}
+
 /// What the client asked for, never its text: the request-shape facts the
 /// JSONL log and a failure bundle's header both carry.
 ///
@@ -198,6 +342,12 @@ pub(crate) struct RequestShape {
     pub(crate) ignore_eos: bool,
     pub(crate) temperature: Option<f64>,
     pub(crate) top_p: Option<f64>,
+    pub(crate) top_k: Option<i64>,
+    pub(crate) min_p: Option<f64>,
+    pub(crate) repetition_penalty: Option<f64>,
+    pub(crate) presence_penalty: Option<f64>,
+    pub(crate) frequency_penalty: Option<f64>,
+    pub(crate) seed: Option<u64>,
     /// How many tools the request declared (server tools excluded).
     pub(crate) tools_declared: u32,
     /// The kind of `tool_choice`: `auto`, `none`, `required`, `function` or
@@ -218,6 +368,12 @@ impl Default for RequestShape {
             ignore_eos: false,
             temperature: None,
             top_p: None,
+            top_k: None,
+            min_p: None,
+            repetition_penalty: None,
+            presence_penalty: None,
+            frequency_penalty: None,
+            seed: None,
             tools_declared: 0,
             tool_choice: None,
             thinking: false,
@@ -276,6 +432,18 @@ impl RequestShape {
                 .unwrap_or(false),
             temperature: body.get("temperature").and_then(serde_json::Value::as_f64),
             top_p: body.get("top_p").and_then(serde_json::Value::as_f64),
+            top_k: body.get("top_k").and_then(serde_json::Value::as_i64),
+            min_p: body.get("min_p").and_then(serde_json::Value::as_f64),
+            repetition_penalty: body
+                .get("repetition_penalty")
+                .and_then(serde_json::Value::as_f64),
+            presence_penalty: body
+                .get("presence_penalty")
+                .and_then(serde_json::Value::as_f64),
+            frequency_penalty: body
+                .get("frequency_penalty")
+                .and_then(serde_json::Value::as_f64),
+            seed: body.get("seed").and_then(serde_json::Value::as_u64),
             tools_declared: body
                 .get("tools")
                 .and_then(serde_json::Value::as_array)
@@ -350,6 +518,11 @@ pub(crate) struct RequestExtras<'a> {
     pub(crate) tool_calls: u32,
     pub(crate) tool_calls_parsed: u32,
     pub(crate) status: u16,
+    /// `None` for an ordinary success. A fatal class names a failed/cut turn;
+    /// `tool_frame_unstructured_as_text`, `tool_frame_undeclared_as_text`,
+    /// `native_tool_malformed` and `native_tool_capped` name a model
+    /// tool-call mistake the turn passed
+    /// through with a normal 200 answer (`docs/997` §2).
     pub(crate) error_class: Option<&'a str>,
     pub(crate) stream_cut: bool,
     /// The failure bundle this turn wrote, by file name; `None` when none was.
@@ -374,6 +547,18 @@ pub(crate) struct RequestExtras<'a> {
     /// end under `--exact-continue`. Request-side only; the `[ request ]`
     /// line does not carry it.
     pub(crate) reply_continue_hit: bool,
+    /// Dual-mode execution mode (`narrow`, `wide`, `narrow_to_wide`,
+    /// `wide_to_narrow`), or `None` when dual-mode is inactive.
+    pub(crate) exec_mode: Option<&'static str>,
+    /// Where `cached_tokens` came from (`local`, `peer_p2p`, `host_tier`, or `none`).
+    pub(crate) prefix_source: &'static str,
+    /// Why this turn did not reuse the longest available prefix, or `None`.
+    pub(crate) prefix_miss_reason: Option<&'static str>,
+    /// Longest matching prefix checkpoint (in tokens) held on any sibling DP
+    /// rank at admission when `prefilled_tokens > 0` under dual-mode.
+    pub(crate) peer_best_tokens: Option<u64>,
+    /// Sibling DP rank holding `peer_best_tokens`, when `peer_best_tokens > 0`.
+    pub(crate) peer_best_rank: Option<usize>,
 }
 
 impl<'a> RequestExtras<'a> {
@@ -395,6 +580,11 @@ impl<'a> RequestExtras<'a> {
             frame_markers: 0,
             shape: RequestShape::default(),
             reply_continue_hit: false,
+            exec_mode: None,
+            prefix_source: "none",
+            prefix_miss_reason: None,
+            peer_best_tokens: None,
+            peer_best_rank: None,
         }
     }
 }
@@ -422,7 +612,7 @@ pub(crate) struct FrameFacts<'a> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct RequestRecord<'a> {
     pub(crate) rank: usize,
-    /// The front's request identity ([`crate::serve::ChunkMeta::id`]).
+    /// The public envelope's ID, or the engine ID for an API without one.
     pub(crate) id: &'a str,
     pub(crate) prompt: u64,
     /// Prompt tokens restored from the session cache.
@@ -488,6 +678,11 @@ impl RequestRecord<'_> {
 
     /// The one line per finished request, default on.
     ///
+    /// `tools/request-metrics.py` parses this exact text and the unit fixture
+    /// pins it: change both together. Every field is a `key value` pair so a
+    /// reader can ignore a future field it does not know. A request that ran
+    /// a degraded decode step appends `gate_degrades N gate_degrade_reason R`;
+    /// every other line is unchanged.
     pub(crate) fn line(&self) -> String {
         let mut line = format!(
             "[ request ] rank {} id {} prompt {} cached {} prefill {} prefill_us {} \
@@ -535,14 +730,20 @@ pub(crate) fn request_done(record: &RequestRecord<'_>) {
     out(format_args!("{line}"));
 }
 
-/// The optional `X-Session-Id` header groups related request log entries.
+/// The session header a client used, if any.
+///
+/// `X-Agent-Replay-Session` is the recorder's header; `X-Session-Id` is the
+/// generic spelling a harness may send. Both are only a grouping key for the
+/// digest - no prompt text and no credential.
 pub(crate) fn session_header(headers: &str) -> Option<&str> {
     for line in headers.lines() {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
         let name = name.trim();
-        if name.eq_ignore_ascii_case("x-session-id") {
+        if name.eq_ignore_ascii_case("x-agent-replay-session")
+            || name.eq_ignore_ascii_case("x-session-id")
+        {
             let value = value.trim();
             if !value.is_empty() {
                 return Some(value);
@@ -835,6 +1036,10 @@ mod tests {
         );
     }
 
+    /// The session-cache lines are new observables only when
+    /// `EMBER_TRACE_PLAN` is on: the default boot must not gain a line, and
+    /// the exact field order is the contract `tools/replay-anatomy.py` reads.
+    /// The child runs the production emitters and format strings.
     #[test]
     fn the_session_cache_trace_is_silent_without_the_switch() {
         if std::env::var_os("EMBER_SESSION_TRACE_CHILD").is_some() {
@@ -888,6 +1093,12 @@ mod tests {
             "ignore_eos": true,
             "temperature": 0.2,
             "top_p": 0.9,
+            "top_k": -1,
+            "min_p": 0.05,
+            "repetition_penalty": 1.05,
+            "presence_penalty": 0.1,
+            "frequency_penalty": 0.2,
+            "seed": 42,
             "tools": [
                 {"type": "function", "function": {"name": "a"}},
                 {"type": "function", "function": {"name": "b"}},
@@ -903,6 +1114,12 @@ mod tests {
         assert!(shape.ignore_eos);
         assert_eq!(shape.temperature, Some(0.2));
         assert_eq!(shape.top_p, Some(0.9));
+        assert_eq!(shape.top_k, Some(-1));
+        assert_eq!(shape.min_p, Some(0.05));
+        assert_eq!(shape.repetition_penalty, Some(1.05));
+        assert_eq!(shape.presence_penalty, Some(0.1));
+        assert_eq!(shape.frequency_penalty, Some(0.2));
+        assert_eq!(shape.seed, Some(42));
         assert_eq!(shape.tools_declared, 2);
         assert_eq!(shape.tool_choice, Some("function"));
         assert!(shape.thinking);
@@ -916,6 +1133,12 @@ mod tests {
             "ignore_eos",
             "temperature",
             "top_p",
+            "top_k",
+            "min_p",
+            "repetition_penalty",
+            "presence_penalty",
+            "frequency_penalty",
+            "seed",
             "tools_declared",
             "tool_choice",
             "thinking",
@@ -945,6 +1168,14 @@ mod tests {
 
         let absent = super::RequestShape::from_body("completions", &serde_json::json!({}), None);
         assert_eq!(absent.max_tokens, None);
+        assert_eq!(absent.temperature, None);
+        assert_eq!(absent.top_p, None);
+        assert_eq!(absent.top_k, None);
+        assert_eq!(absent.min_p, None);
+        assert_eq!(absent.repetition_penalty, None);
+        assert_eq!(absent.presence_penalty, None);
+        assert_eq!(absent.frequency_penalty, None);
+        assert_eq!(absent.seed, None);
         assert!(!absent.stream);
         assert_eq!(absent.tools_declared, 0);
         assert_eq!(absent.tool_choice, None);
@@ -994,6 +1225,54 @@ mod tests {
             Some(0),
         );
         assert_eq!(zero.max_tokens, Some(0));
+    }
+
+    #[test]
+    fn format_sampling_boot_line_distinguishes_declared_ranges_and_fallback() {
+        use ember_core::manifest::{Sampling, SamplingRange, SamplingRanges};
+        use ember_core::SamplingPolicy;
+
+        let dsv41 = SamplingPolicy::package(Sampling {
+            seed: 0,
+            temperature: 1.0,
+            top_k: -1,
+            top_p: 1.0,
+            min_p: 0.0,
+            repeat_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            ranges: SamplingRanges {
+                temperature: Some(SamplingRange {
+                    min: 0.01,
+                    max: 2.0,
+                }),
+                repetition_penalty: Some(SamplingRange { min: 1.0, max: 1.1 }),
+                ..SamplingRanges::default()
+            },
+        });
+        assert_eq!(
+            super::format_sampling_boot_line(&dsv41, false),
+            "[    OK    ] Sampling.  declared · T=1 top_p=1 top_k=-1 min_p=0 rep=1 pres=0 freq=0 seed=0 · ranges T=0.01..=2 rep=1..=1.1"
+        );
+        assert!(super::format_sampling_boot_line(&dsv41, true).ends_with(" · --greedy"));
+
+        let pinned = SamplingPolicy::package(Sampling {
+            top_k: -1,
+            top_p: 1.0,
+            ..Sampling::default()
+        });
+        assert!(super::format_sampling_boot_line(&pinned, false).ends_with(" · ranges all-pinned"));
+
+        let fallback = SamplingPolicy::fallback(Sampling {
+            temperature: 0.7,
+            top_p: 0.95,
+            top_k: 20,
+            ..Sampling::default()
+        });
+        assert_eq!(
+            super::format_sampling_boot_line(&fallback, false),
+            "[    OK    ] Sampling.  fallback · T=0.7 top_p=0.95 top_k=20 min_p=0 rep=1 pres=0 freq=0 seed=0 · unpinned"
+        );
     }
 
     /// CPU cost of the shape read. Not part of the default suite: run

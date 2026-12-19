@@ -1,9 +1,18 @@
+//! The prefix-cache correctness model — docs/54 in executable form.
 //!
 //! Pure std-only: no CUDA, no `Session`, no package. Everything here models a
 //! decision the server makes in `serve.rs` and cites the line it mirrors, so
 //! the model cannot drift silently from the code it constrains. The two
 //! policies are:
 //!
+//! * [`SoundTable`] — the contract docs/54 proposes: identity covers tokens,
+//!   render and images; an entry is stored only when the snapshot row really
+//!   captured the advertised endpoint; row and page ownership are audited
+//!   before every restore.
+//! * [`LegacyTable`] — today's `serve.rs` behaviour, reproduced exactly
+//!   (byte-token identity, store-after-any-request, clear-on-store, batch
+//!   hits admitted, batch writes never invalidate), so every recorded
+//!   wrong-resume class stays reproducible as a failing soundness audit.
 //!
 //! [`Sim`] is the ground truth both are judged against: it tracks which
 //! request last wrote each KV page and what each snapshot row really holds,
@@ -23,8 +32,15 @@ pub struct Prompt {
     pub render: RenderIdentity,
     /// Identified images, in prompt order. Empty when the request has none.
     pub images: Vec<ImageSpan>,
+    /// The request carried images the caller could not identify (no span, no
+    /// pixel digest). The ids cannot tell two pictures apart, so admission
+    /// refuses with [`Refusal::ImageIdentity`] rather than risking a restore of
+    /// another picture's KV (D1/D8). `docs/68` H1 makes this a boot-side
+    /// capability: once the processor hands over spans and digests, the caller
+    /// sets this to `false` and fills `images`.
     pub images_unknown: bool,
-    /// The package's validated number of tokens per cache page.
+    /// The package's declared page size (`contract_stage::page_tokens`,
+    /// `contracts.page_tokens()` at boot).
     pub page_tokens: u32,
 }
 
@@ -59,6 +75,14 @@ pub enum Endpoint {
     Unwritten,
 }
 
+/// What the runtime can prove about snapshot-row storage. The measured
+/// behaviour (docs/29 §9: a row written by one request answered another's
+/// continuation; the packager's `dst=18` finding) is [`NewestSnapshotOnly`]:
+/// a later snapshot can occupy the rows an earlier slot still names, so any
+/// write invalidates every entry. [`PerSlot`] is what Phase 2 of docs/54 needs
+/// proven before the cache may hold more than the newest entry — today
+/// `remember_prefix` implements it by clearing on every request
+/// (`remember_prefix`'s clear).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum RowAliasing {
@@ -73,6 +97,11 @@ pub enum RowAliasing {
 /// whole difference between this model and optimism.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Capabilities {
+    /// A batched restore adopts the cached entry's actual page chain while every
+    /// live lane holds a non-overlapping lease. This is opt-in and must be backed
+    /// by a measurement of the serving integration (docs/68 §12, docs/69). The
+    /// default remains false: without that evidence **no** batch lane may restore,
+    /// lane 0 included (I7).
     pub batch_restore_rebinds_pages: bool,
     /// The package carries a partial tail page (`partial_prefix_state`, b12x
     /// upstream candidate 0004), so a checkpoint may end inside a page
@@ -84,6 +113,10 @@ pub struct Capabilities {
 
 /// Which serving path admitted the request.
 ///
+/// The path decides the **live state row** — `1` on the single path
+/// (`Placement::default`'s `state_slot`), `1 + lane` in a batch
+/// (`Live::state_slot = 1 + i`) — and where the batch capability is checked (I7).
+/// A lane index alone cannot stand in for it: batch lane 0 is not the single path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum Path {
@@ -103,6 +136,15 @@ impl Path {
 
 /// Which continuation mode produced an entry's state row.
 ///
+/// The KV bytes are the same in both modes; the *checkpoint* is not. An `--mtp`
+/// prefill is the publisher's absorbing operation, so its snapshot row carries
+/// the recipe's complete continuation state (state + saved hidden vector),
+/// while ordinary execution omits those draft-state updates. A row written by
+/// one mode is therefore not a checkpoint the other can restore, and entries
+/// are separated by mode exactly as serving separates them in the cache
+/// namespace (`serve::cache::cache_namespace`, docs/442 §4.3). Draft width,
+/// concurrency and the verification policy are policy inside one mode and do
+/// not change it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ContinuationMode {
     /// Ordinary execution: the dense ladder wrote the row.
@@ -124,6 +166,15 @@ impl ContinuationMode {
 
 /// The execution arm whose prefill staged a checkpoint's state row.
 ///
+/// The mode is a boot fact; the arm is a per-request policy inside one boot
+/// (`serve::mtp_speculation_arm`) and it changes what the row holds. A
+/// speculative lane's prefill is the publisher's absorbing operation: its
+/// launches stage the catalogue's execution block and its state transfer copies
+/// the recipe's draft-state regions. The dense arm stages one row and omits
+/// those draft-state updates. The transfer moves the row as the *writer* staged
+/// it, so a checkpoint is not portable across the arms: a speculative restore of
+/// a dense-staged row would read a block the dense arm never wrote (#567 review
+/// round 3, docs/442 §4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateArm {
     /// The dense ladder wrote the row (ordinary execution).
@@ -147,6 +198,7 @@ impl StateArm {
 /// Request facts that decide whether its snapshot may become an entry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Request {
+    /// The request itself restored a cached prefix (I4, docs/29 §9).
     pub resumed: bool,
     /// The continuation mode this request ran and may read. An entry of the
     /// other mode is not a candidate: its checkpoint holds a different state.
@@ -160,6 +212,10 @@ pub struct Request {
 /// * the **snapshot** ring — `2..=slot_hi` as `serve` builds the package's
 ///   declared ring.
 ///
+/// They are the same pool, so they must be **disjoint**, and today they are
+/// not (D11): with `--max-batch 2`, lane 1's live row is 2 — the very row lane
+/// 0's snapshot just wrote. Lane 1's state write destroys lane 0's snapshot,
+/// and a later restore of it reads another request's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rows {
     /// Live state rows, `[lo, hi]` inclusive.
@@ -170,6 +226,8 @@ pub struct Rows {
 
 #[allow(dead_code)]
 impl Rows {
+    /// The numbering `serve.rs` assigns today: live `1..=max_batch`, ring
+    /// `2..=snapshots`. Overlaps for every `max_batch >= 2` (D11).
     pub fn serve_today(max_batch: usize, snapshots: i64) -> Self {
         Self {
             live: (1, max_batch.max(1) as i64),
@@ -182,6 +240,10 @@ impl Rows {
     /// `2..=snapshots`; every larger batch trades that many snapshot rows for
     /// live ones.
     ///
+    /// Fallible, and it never widens the declared end (D12): a package that
+    /// declares fewer than `max_batch + 2` snapshot rows cannot host the ring
+    /// above the live rows. Clamping the end up to the start fabricated a row
+    /// the pool does not back, and the disjointness check then accepted it.
     pub fn reserved(max_batch: usize, snapshots: i64) -> Result<Self, RowRoleError> {
         let live_hi = max_batch.max(1) as i64;
         let rows = Self {
@@ -192,6 +254,9 @@ impl Rows {
         // ring start is an inverted range — illegal, not "empty" — and `check`
         // names it rather than pretending no ring was requested.
         rows.check()?;
+        // Two ring rows, or I8 has nothing to prefer and `alloc_slot_avoiding`
+        // cannot keep its promise. Inversion was refused above, so `<=` here is
+        // exactly "one row".
         if rows.snapshot.1 <= rows.snapshot.0 {
             return Err(RowRoleError::NoRoom {
                 live_hi,
@@ -225,12 +290,18 @@ impl Rows {
     }
 }
 
+/// A boot whose row roles cannot be served: a row range is inverted (D12), the
+/// two roles overlap (D11), or the pool cannot reserve the ring above the live
+/// rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowRoleError {
     /// `lo > hi` in one of the ranges. An inclusive row range has no "empty"
     /// spelling, so this is an illegal boot, not a ring of zero rows.
     Inverted { rows: Rows },
+    /// A row carries both roles (D11).
     Overlap { rows: Rows },
+    /// The package does not declare two snapshot rows above the live rows:
+    /// `1 + max_batch` must leave at least two ring rows (I8 needs two).
     NoRoom { live_hi: i64, snapshot_hi: i64 },
 }
 
@@ -268,10 +339,17 @@ impl std::error::Error for RowRoleError {}
 ///
 /// Built from what `serve`/`session` already know at boot — no new parser:
 ///
+/// | field | boot source |
+/// |---|---|
+/// | `page_tokens` | `contract_stage::page_tokens(package)` = `ModelContract.cache.page_tokens` (`contracts.page_tokens()` at boot) |
+/// | `snapshot_rows` | `serving_identity(package)`'s snapshot count (the package ring) |
+/// | `max_batch` | `--max-batch` clamped to the plan's `concurrency` (the `--max-batch` clamp) |
+/// | `pages_per_request` | `backed / plan.concurrency`, else `page_tables` shape[1] / `plan.concurrency` (`Serving::pages_per_request`) |
+/// | `backed_pages` | `session::Declared::backed().pages` — the pages this boot mapped (docs/43) |
 ///
 /// Two rules make it a valid geometry, and both are checked here rather than
 /// discovered per request: the live rows and the snapshot ring must be disjoint
-///, and the ring must keep at least two rows above the live rows.
+/// (I9), and the ring must keep at least two rows above the live rows (I8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Geometry {
     pub page_tokens: u32,
@@ -292,6 +370,11 @@ pub struct Geometry {
 #[allow(dead_code)]
 pub enum GeometryFault {
     Rows(RowRoleError),
+    /// `ModelContract.cache.page_tokens` and `ServingContract.page_tokens`
+    /// disagree. Page ids are physical, so the boot must not pick one silently
+    /// (`docs/68` H0): the cache contract's value is the one `serve` stages
+    /// today (`contract_stage::page_tokens`), and a mismatch is a package defect
+    /// to raise with the packager.
     PageTokens {
         cache: u32,
         serving: u32,
@@ -321,6 +404,9 @@ impl Geometry {
     /// (`ModelContract.cache.page_tokens` and `ServingContract.page_tokens`),
     /// and they must agree — see [`GeometryFault::PageTokens`].
     ///
+    /// `snapshot_rows` is the package's declared ring end (`slot_hi`), not its
+    /// start: the contract reserves `1..=max_batch` for live state rows and
+    /// starts the ring at `max_batch + 1` (D11/I9).
     pub fn build(
         cache_page_tokens: u32,
         serving_page_tokens: u32,
@@ -355,6 +441,8 @@ impl Geometry {
         backed_pages: Option<u64>,
     ) -> Result<Self, RowRoleError> {
         let max_batch = max_batch.max(1);
+        // `Rows::reserved` is fallible for the same reasons the boot is (D12):
+        // an inverted ring, an overlap, or one ring row.
         let rows = Rows::reserved(max_batch, snapshot_rows)?;
         Ok(Self {
             page_tokens: page_tokens.max(1),
@@ -365,11 +453,18 @@ impl Geometry {
         })
     }
 
+    /// The page-rounded prefix a cache-able request splits at and advertises:
+    /// `(len - 1) / page * page`. It leaves at least one token to prefill (a hit
+    /// that consumes the whole prompt has no suffix to sample from), and it is
+    /// the number `remember_prefix` computes and `plan_ladder` splits at, which
+    /// is why one function owns it now (`docs/68` H3).
     pub fn span(&self, prompt_len: usize) -> usize {
         prompt_len.saturating_sub(1) / self.page_tokens.max(1) as usize
             * self.page_tokens.max(1) as usize
     }
 
+    /// Pages a request's whole window covers — prompt **and** answer, which is
+    /// what `check_page_window` bounds (docs/43).
     pub fn window_pages(&self, prompt_len: usize, budget: u32) -> u64 {
         (prompt_len as u64)
             .saturating_add(budget as u64)
@@ -385,13 +480,27 @@ pub enum Refusal {
     /// Identity mismatch over the cached span: tokens, render, or an image
     /// the span touches. Also the cold-cache answer.
     Identity,
+    /// The prompt continues an entry written by the other continuation mode;
+    /// that checkpoint's draft state is not this request's, so it is not a
+    /// candidate (docs/442 §4.3).
     Mode,
+    /// The prompt continues an entry the *dense* arm staged, and this request
+    /// may run the speculative arm: the checkpoint holds ordinary-execution
+    /// bytes, not the execution block a speculative restore reads (docs/442
+    /// §4.3).
     Arm,
+    /// The boot's clamped cache cannot back the request's whole window
+    /// (`check_page_window`, `check_page_window`; docs/43) — a hit is
+    /// not exempt.
     ContextLimit,
+    /// The entry names a row that no longer holds the advertised endpoint —
+    /// the slot-5 shape of docs/29 §9.
     StaleRow { slot: i64 },
     /// The KV pages under the prefix were rewritten after the snapshot (a
     /// batch lane, or a later request at page base 0).
     AliasedPages,
+    /// A batch lane may not restore unless the caller explicitly enables a
+    /// measured page-rebinding capability — lane 0 included (I7).
     BatchRestoreUnsupported,
     /// The lane is outside the live-row range this boot reserved.
     NoSuchLane { lane: usize, max_batch: usize },
@@ -402,6 +511,7 @@ pub enum Refusal {
 }
 
 impl Refusal {
+    /// A stable, low-cardinality label for `prefix_misses{reason}` (S6).
     pub fn code(self) -> &'static str {
         match self {
             Refusal::Identity => "identity",
@@ -477,16 +587,30 @@ impl Entry {
     }
 }
 
+/// Why the store did or did not take the snapshot (`docs/68` H5). The hook
+/// exposes this as its `miss` outcome, and a runtime can label
+/// `prefix_store_suppressed{reason}` from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreOutcome {
     /// The row audited true and the entry is in the table.
     Stored,
+    /// The request itself restored: a post-restore snapshot is one restore
+    /// removed from a prefill (I4, docs/29 §9).
     Resumed,
+    /// The ladder's last executed snapshot was not a split: a closing or
+    /// unwritten row is not a checkpoint (I2/D2).
     NotSplit,
+    /// The split's consumption is not the page-rounded span this package can
+    /// restore (and it carries no partial tail page) (I2).
     NotAWholeSpan,
     /// The span is zero: a hit that consumes the whole prompt has no suffix.
     EmptySpan,
+    /// The row does not hold the advertised span at the generation (I3).
     RowMismatch,
+    /// The prompt carried images the caller could not identify, so no entry it
+    /// leaves is safe to restore (D1/D8): the ids cannot tell two pictures
+    /// apart, and a span stored from them would advertise a prefix nothing can
+    /// prove.
     UnidentifiedImage,
     /// Capacity admission refused the store: one entry alone is larger than the
     /// cache (`EntryTooLarge`), or pinned entries left no victim to make room
@@ -624,8 +748,40 @@ impl CacheMetrics {
 
 /// The proposed cache: identity-keyed, endpoint-verified, ownership-audited.
 ///
+/// Invariants (docs/54; each pinned by a test in this file):
 ///
+/// * **I1 identity** — a hit requires token, render and image equality over
+///   the cached span.
+/// * **I2 wholeness** — a hit's endpoint is page-aligned and leaves a suffix
+///   (`stage::hit_is_whole`), unless the package carries a partial tail page.
+/// * **I3 verified endpoint** — an entry is stored only when the row's last
+///   *executed* snapshot captured exactly the advertised consumption at the
+///   recorded generation (checked at store time *and* at every restore).
+/// * **I4 no restore-after-restore** — a request that itself restored never
+///   stores (docs/29: the `'The '` answer).
+/// * **I5 invalidation** — a snapshot write invalidates per the pool's
+///   aliasing; `Unwritten` is not a write and invalidates nothing.
+/// * **I6 budget** — a hit still passes `check_page_window` for the whole
+///   request against the pages this boot backs.
+/// * **I7 measured batch rebind** — a batch lane restores only when the caller
+///   opts into a measured page-rebind implementation; the default refuses, and
+///   lane 0 is still a batch lane, not the single path.
+/// * **I8 row preference** — a hit prefers a snapshot row other than the one it
+///   restores (hit rate, not correctness).
+/// * **I9 row-role disjointness** — a boot's live state rows and its snapshot
+///   ring do not overlap, and a hit names both without mixing them (D11).
 ///
+/// **Eviction policy** (docs/88). Capacity is counted in whole KV pages; an
+/// entry costs the pages of the span it advertises. When admission of a new
+/// entry needs room, the victim is the **least-recently-used unpinned entry**
+/// (`Entry::last_used`, ties by insertion `Entry::seq`), so the order is
+/// deterministic for a given operation sequence. Capacity selection and
+/// explicit `evict` never remove a pinned entry: they skip it
+/// (`pinned_avoided`) or refuse (`PinDuringEviction`). A pinned entry can still
+/// be *invalidated* — a snapshot write into its row, a ring row reused by
+/// `alloc_slot`, or `forget` — because those are ownership facts about the
+/// pool, not policy choices; invalidation drops the pins with the entry and is
+/// not counted as an eviction.
 #[derive(Debug, Clone, Copy)]
 struct SlotMeta {
     pages: u64,
@@ -700,7 +856,7 @@ impl SoundTable {
     /// `serve` builds it from the package's declared ring.
     pub fn new(slot_lo: i64, slot_hi: i64, row_aliasing: RowAliasing) -> Self {
         debug_assert!(slot_lo > 1, "live row 1 must sit below the ring");
-        debug_assert!(slot_hi - slot_lo >= 1, "the ring needs two rows");
+        debug_assert!(slot_hi - slot_lo >= 1, "the ring needs two rows (I8)");
         Self {
             entries: VecDeque::new(),
             slot_meta: HashMap::new(),
@@ -727,6 +883,8 @@ impl SoundTable {
         }
     }
 
+    /// Bound the table by [`Capacity`]; without this the snapshot ring is its
+    /// only bound (every pre-docs/88 fixture).
     pub fn with_capacity(mut self, capacity: Capacity) -> Self {
         self.capacity = Some(capacity);
         self
@@ -790,6 +948,9 @@ impl SoundTable {
         }
     }
 
+    /// Verify a granted hit's source is still resident. An evicted prefix is
+    /// refused explicitly, never served or rebuilt (a resumed request stores
+    /// nothing, I4); the pin taken before the restore closes the window.
     pub fn restore(&self, hit: &Hit) -> Result<(), CacheError> {
         let resident = self
             .slot_meta
@@ -924,7 +1085,7 @@ impl SoundTable {
     }
 
     /// A table for `max_batch` concurrent paths whose row roles must not
-    /// overlap. Returns [`RowRoleError`] for the numbering `serve` uses
+    /// overlap (I9). Returns [`RowRoleError`] for the numbering `serve` uses
     /// today as soon as `max_batch >= 2`, for an inverted ring, and for a ring
     /// with fewer than two rows; `Rows::reserved` is the fixed numbering and is
     /// fallible for the same reasons.
@@ -939,6 +1100,10 @@ impl SoundTable {
             snapshot: (slot_lo, slot_hi),
         };
         rows.check()?;
+        // The ring-size floor is part of the boot: `SoundTable::new` only has a
+        // debug assertion, so a release build would otherwise accept a one-row
+        // (or empty) ring and break I8's promise. Inversion was refused by
+        // `check`, so `<=` is exactly "one row".
         if slot_hi <= slot_lo {
             return Err(RowRoleError::NoRoom {
                 live_hi: rows.live.1,
@@ -951,6 +1116,9 @@ impl SoundTable {
         Ok(table)
     }
 
+    /// A table for a validated boot geometry (`docs/68` H0). The only
+    /// constructor production should use: it cannot be built with overlapping
+    /// row roles or a ring too small for I8.
     pub fn from_geometry(
         geometry: &Geometry,
         row_aliasing: RowAliasing,
@@ -989,6 +1157,9 @@ impl SoundTable {
     /// overwritten by this request's own snapshot.
     pub fn alloc_slot(&mut self) -> i64 {
         let slot = self.next_slot;
+        // Ring ownership, not a policy eviction: the row is about to be
+        // overwritten, so even a pinned entry cannot survive it and the
+        // removal is not counted in the eviction metrics (docs/88).
         self.take_entry(slot);
         self.advance();
         slot
@@ -1006,6 +1177,8 @@ impl SoundTable {
         self.slot_hi - self.slot_lo + 1
     }
 
+    /// I8: the row for a request's own closing snapshot, preferring a row other
+    /// than the one its restore read.
     ///
     /// Not a correctness rule — the restore's destination is the live state row
     /// (`LiveStateRow`, `LiveStateRow`) and its source is `prefix_slot`
@@ -1060,9 +1233,14 @@ impl SoundTable {
         caps: &Capabilities,
         pool: &dyn Pool,
     ) -> Result<Hit, Refusal> {
+        // D1/D8: ids cannot tell two pictures apart, so an unidentifiable
+        // image request has no safe hit.
         if prompt.images_unknown {
             return Err(Refusal::ImageIdentity);
         }
+        // I7: a batched restore needs the caller's measured page-rebind
+        // capability. Without that opt-in every batch lane declines; lane 0 is
+        // not mistaken for the single path.
         let state_slot = match path {
             Path::Single => 1,
             Path::Batch { lane } => {
@@ -1078,6 +1256,8 @@ impl SoundTable {
                 1 + lane as i64
             }
         };
+        // I9: a live row may not be a snapshot row (D11). `with_batch` refuses
+        // such a boot outright; this is the seam that would see it first.
         //
         // It cannot fire on a client request: `lane < self.max_batch` was
         // refused just above, so `state_slot = 1 + lane <= self.max_batch`;
@@ -1116,6 +1296,7 @@ impl SoundTable {
             if wrong_arm && (best.is_some() || other_mode || other_arm) {
                 continue;
             }
+            // I2: check cheap wholeness predicate before O(T) prefix comparison.
             let per = entry.identity.page_tokens.max(1);
             if !ember_core::stage::hit_is_whole(
                 len as u64,
@@ -1153,8 +1334,13 @@ impl SoundTable {
         let prefix_slot = entry.slot;
         let prefix_seq = entry.seq;
         let page_tokens = entry.identity.page_tokens;
+        // I3: the row must still hold exactly the advertised span at the
+        // recorded generation.
         audit_row(pool, prefix_slot, prefix_len, entry.generation)?;
+        // I5: no page under the prefix may have been rewritten since the
+        // entry's snapshot.
         audit_pages(pool, prefix_len, page_tokens, entry.tick)?;
+        // I6: a hit is not exempt from the boot's page bound.
         crate::contract_stage::check_page_window(
             page_tokens,
             prompt.tokens.len(),
@@ -1181,7 +1367,20 @@ impl SoundTable {
         })
     }
 
+    /// Store what a finished request really left behind (I2, I3, I4, I5).
     ///
+    /// `endpoint` is what the ladder's last *executed* snapshot captured,
+    /// `req` the request facts that decide whether the snapshot is usable and
+    /// `caps` the package's capabilities. `arm` is the arm whose prefill staged
+    /// the row this snapshot wrote: the entry records it, because a
+    /// continuation-mode request may only restore a row the speculative arm
+    /// staged (#567 review round 3). The entry's tick is the sim's current
+    /// tick — the caller stores immediately after the snapshot, and deriving it
+    /// removes one way to be told a lie. The advertised length is the
+    /// page-rounded prefix `remember_prefix`
+    /// claims (`remember_prefix`'s page-rounded span) — or, with a partial tail page, exactly the
+    /// split's `consumed` — and the row is audited here as well as at the next
+    /// admission, so the store cannot be told a lie about what it holds.
     #[allow(clippy::too_many_arguments)]
     pub fn record(
         &mut self,
@@ -1202,12 +1401,18 @@ impl SoundTable {
             req.mode == ContinuationMode::Mtp || arm == StateArm::Dense,
             "an ordinary-mode checkpoint was staged by the speculative arm"
         );
+        // I5 is about *writes*: a request that executed a snapshot invalidates
+        // per the pool rule, and one that never snapshotted invalidates nothing.
         if !matches!(endpoint, Endpoint::Unwritten) {
             self.note_snapshot_write(slot);
         }
+        // I4: a snapshot written by a request whose live row came from a
+        // restore is one restore removed from a prefill (docs/29 §9).
         if req.resumed {
             return StoreOutcome::Resumed;
         }
+        // D1/D8: an unidentifiable image request stores nothing, because the
+        // entry it left could never be proven to match another picture.
         if prompt.images_unknown {
             return StoreOutcome::UnidentifiedImage;
         }
@@ -1216,6 +1421,9 @@ impl SoundTable {
         let Endpoint::Split { consumed } = endpoint else {
             return StoreOutcome::NotSplit;
         };
+        // I2: the advertised span. With a partial tail page the split's own
+        // endpoint is the span; without it the span must be the page-rounded
+        // prefix the runtime can restore.
         let advertised = if caps.partial_pages {
             if consumed == 0 || consumed >= prompt.tokens.len() {
                 return StoreOutcome::EmptySpan;
@@ -1226,6 +1434,9 @@ impl SoundTable {
         } else {
             return StoreOutcome::NotAWholeSpan;
         };
+        // I3 at store time: the row must hold exactly this span at this
+        // generation. A Closing endpoint, an Unwritten row, or a row another
+        // write already moved is not a checkpoint.
         if audit_row(pool, slot, advertised, generation).is_err() {
             return StoreOutcome::RowMismatch;
         }
@@ -1278,11 +1489,20 @@ impl SoundTable {
     /// the pool). Unlike [`SoundTable::note_snapshot_write`] this is targeted, so
     /// it does not depend on the pool's aliasing rule.
     ///
+    /// The hook's `evict` is its only caller, and the hook is test-gated until the
+    /// runtime wires its events (`docs/68` §10.3); the allow is about that, not
+    /// about an unused method.
     #[allow(dead_code)]
     pub fn forget(&mut self, slot: i64) {
         self.take_entry(slot);
     }
 
+    /// Invalidation on a snapshot write into `slot` (I5). The batch path
+    /// must call this for every lane snapshot — the write invalidates
+    /// entries even when the writing request stores nothing. This is an
+    /// ownership invalidation, not an eviction: it cannot be refused by a pin
+    /// (the pool has already overwritten the row) and it is not counted in the
+    /// eviction metrics.
     pub fn note_snapshot_write(&mut self, slot: i64) {
         match self.row_aliasing {
             RowAliasing::PerSlot => {
@@ -1324,12 +1544,22 @@ struct RowState {
 
 /// What the cache asks the pool, and nothing else.
 ///
+/// This is the seam `serve`/`session` implement: the runtime already knows every
+/// write it stages — a prefill chunk writes the pages of its window, a snapshot
+/// writes its row at its consumption under the request's generation, a live
+/// state command writes its lane's row (`LiveStateRow`, `LiveStateRow`) —
+/// and the cache must not guess any of it. [`Sim`] is the test implementation;
+/// the integration patch's `Ledger` is the serving one (docs/68).
 ///
 /// The model only ever reads, so a boot can hand it an immutable view of the
 /// ledger it maintains. Ticks are the pool's own clock: monotonic, opaque, and
 /// the only ordering the page audit needs.
 pub trait Pool {
+    /// Tokens one KV page holds in this pool. An entry recorded under another
+    /// geometry names pages that do not exist (`docs/54` I5).
     fn page_tokens(&self) -> u32;
+    /// Pages this boot actually backs, when it mapped KV planes of its own
+    /// (`session::Declared::backed`, docs/43). `None` = nothing to bound.
     fn backed_pages(&self) -> Option<u64>;
     /// What snapshot `row` holds: `(consumed, generation)`, if anything.
     fn snapshot_row(&self, row: i64) -> Option<(i64, i64)>;
@@ -1339,6 +1569,9 @@ pub trait Pool {
     fn clock(&self) -> u64;
 }
 
+/// I3 against the pool: `row` holds the advertised span at the recorded
+/// generation. A row written at another consumption (docs/29: slot 5 at 124, a
+/// restore declaring 64) or another generation is stale.
 pub fn audit_row(
     pool: &dyn Pool,
     slot: i64,
@@ -1351,6 +1584,11 @@ pub fn audit_row(
     }
 }
 
+/// I5 against the pool: every page under the prefix holds KV no later than the
+/// entry's snapshot (docs/27: "a resume copies the state row and not the KV
+/// pages", so page ownership *is* correctness). A page written after `tick` —
+/// by a batch lane, or a later request at page base 0 — makes the restore
+/// aliased.
 ///
 /// The entry's page geometry is also checked against the pool's: a package
 /// whose page size changed (a different pack, or a re-cut) makes every stored
@@ -1375,11 +1613,21 @@ pub fn audit_pages(
 
 /// The pool ledger **production** keeps, beside the pool it describes.
 ///
+/// `serve` stages every write the cache must know about, so it can record it
+/// here at staging time (`docs/68` H7): a launch writes the pages its token span
+/// covers, a snapshot writes its row at its consumption under the request's
+/// generation, and a request boundary bumps the clock. Bounded by the pages the
+/// boot backs (docs/43) — one `u64` per page id — plus one entry per snapshot row.
 ///
 /// This is deliberately a *record*, not a source of truth: it cannot tell the
 /// cache anything the runtime did not stage, which is why the audit at admission
 /// is what makes reuse safe rather than the bookkeeping alone.
 ///
+/// `backed_pages = None` means the boot mapped no plane of its own (`docs/43`):
+/// there is **no page bound**, so every page a launch stages is recorded. Only
+/// pages actually written take space, and a bounded boot drops a write past the
+/// pages it backs — `check_page_window` has already refused such a request, and
+/// recording it would claim memory nobody mapped.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct Ledger {
@@ -1393,6 +1641,8 @@ pub struct Ledger {
 
 #[allow(dead_code)]
 impl Ledger {
+    /// A ledger over the pages this boot mapped. `None` = it mapped none, so
+    /// there is no page bound to enforce (`docs/43`).
     pub fn new(page_tokens: u32, backed_pages: Option<u64>) -> Self {
         Self {
             page_tokens: page_tokens.max(1),
@@ -1410,6 +1660,11 @@ impl Ledger {
         self.tick
     }
 
+    /// The pages a token span writes, as page ids: a request or lane whose page
+    /// window starts at `page_base` and stages tokens `[start, end)` writes pages
+    /// `page_base + start / page_tokens ..= page_base + (end - 1) / page_tokens`
+    /// (`docs/68` H7 — the base is part of the formula because a batch lane owns a
+    /// window that does not start at page 0).
     ///
     /// Pages past the backed count are not recorded: `check_page_window` already
     /// refused such a request, and recording them would claim memory nobody mapped.
@@ -1452,6 +1707,10 @@ impl Pool for Ledger {
     }
 }
 
+/// The pool ledger as a test double: when each KV page was last written, what
+/// each snapshot row holds, and who last wrote each live state row. `serve.rs`
+/// keeps no such ledger — that is precisely the gap docs/54 closes; `Sim`
+/// exists so both policies can be judged against the same physical truth.
 #[cfg(test)]
 pub struct Sim {
     page_tokens: u32,
@@ -1459,6 +1718,9 @@ pub struct Sim {
     /// Last write tick per page id.
     pages: BTreeMap<u64, u64>,
     rows: BTreeMap<i64, RowState>,
+    /// Live state rows: which lane last wrote them, at what tick. The live rows
+    /// and the snapshot ring are one pool (`Live::state_slot = 1 + i` vs 1714-1723), so this
+    /// ledger is what makes a role collision visible (D11).
     live: BTreeMap<i64, (usize, u64)>,
     tick: u64,
 }
@@ -1499,6 +1761,10 @@ impl Sim {
         );
     }
 
+    /// A request's live state write into `row` (the restore's destination and
+    /// every snapshot's source). The live rows and the snapshot ring are the
+    /// same pool, so a write into a row that holds a snapshot **destroys** it —
+    /// D11, and the reason the two roles must be disjoint.
     pub fn live_state(&mut self, row: i64, lane: usize) {
         self.tick += 1;
         self.rows.remove(&row);
@@ -1520,10 +1786,12 @@ impl Sim {
         self.rows.get(&slot).map(|r| (r.consumed, r.generation))
     }
 
+    /// I3 against this ledger (see [`audit_row`]).
     fn audit_row(&self, slot: i64, consumed: usize, generation: i64) -> Result<(), Refusal> {
         audit_row(self, slot, consumed, generation)
     }
 
+    /// I5 against this ledger (see [`audit_pages`]).
     fn audit_pages(&self, consumed: usize, page_tokens: u32, tick: u64) -> Result<(), Refusal> {
         audit_pages(self, consumed, page_tokens, tick)
     }
@@ -1706,6 +1974,7 @@ fn split_ladder_end(usable: usize, prompt_len: usize, ran_trailing: bool) -> End
 #[cfg(test)]
 mod tests;
 
+/// docs/88: the eviction policy, its typed refusals and its accounting.
 #[rustfmt::skip]
 #[cfg(test)]
 mod eviction_tests;

@@ -1,3 +1,11 @@
+//! Recorded-input checks for Ember's sampling resolution (`docs/1096`).
+//!
+//! The expected rows and the grid digest were recorded from the resolver at
+//! the commit before the rewrite (`upstream/main` `1ebee050`) over the same
+//! public inputs; they are not recomputed here. The invariant sweep is written
+//! from the contract, not from the implementation, so a wrong clamp or pin
+//! fails even where the recorded digest would change.
+
 use ember_core::manifest::{Sampling, SamplingRange, SamplingRanges};
 use ember_core::{continuation_seed, ResolvedSampling, SamplingPolicy, SamplingRequest};
 

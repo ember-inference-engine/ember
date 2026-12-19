@@ -14,7 +14,7 @@ fn the_unversioned_chat_completions_path_names_the_one_chat_handler() {
     let mut serving = replay_dsv41_serving(&tokens, false);
     serving.api_keys = Some(std::sync::Arc::new(api_keys::ApiKeys::from_plain("secret")));
     let body = serde_json::to_vec(&serde_json::json!({
-        "model": "replay-model",
+        "model": "deepseek-flash",
         "messages": [{"role": "user", "content": "hi"}],
         "max_tokens": 4,
     }))
@@ -37,6 +37,11 @@ fn the_unversioned_chat_completions_path_names_the_one_chat_handler() {
     );
 }
 
+/// The batch seam admits the alias under the same request rules as the
+/// canonical spelling. `prepare_batch_lane` serves every lane of a tagged wave
+/// and every untagged wave of more than one job, so a rule keyed on the raw
+/// spelling would refuse omp's `tools` turns on `/chat/completions` only when
+/// requests overlap.
 #[test]
 fn the_batch_seam_applies_the_chat_rules_to_the_unversioned_path() {
     let (_tokenizer, ids) = replay_tokenizer();
@@ -63,7 +68,7 @@ fn the_batch_seam_applies_the_chat_rules_to_the_unversioned_path() {
         (
             "tools",
             serde_json::json!({
-                "model": "replay-model",
+                "model": "deepseek-flash",
                 "max_tokens": 4,
                 "messages": user,
                 "tools": [{"type": "function", "function": {
@@ -74,7 +79,7 @@ fn the_batch_seam_applies_the_chat_rules_to_the_unversioned_path() {
         (
             "response_format",
             serde_json::json!({
-                "model": "replay-model",
+                "model": "deepseek-flash",
                 "max_tokens": 4,
                 "messages": user,
                 "response_format": {"type": "json_schema", "json_schema": {
@@ -85,7 +90,7 @@ fn the_batch_seam_applies_the_chat_rules_to_the_unversioned_path() {
         ),
         (
             "empty messages",
-            serde_json::json!({"model": "replay-model", "max_tokens": 4, "messages": []}),
+            serde_json::json!({"model": "deepseek-flash", "max_tokens": 4, "messages": []}),
         ),
     ] {
         let canonical = outcome("/v1/chat/completions", &body);

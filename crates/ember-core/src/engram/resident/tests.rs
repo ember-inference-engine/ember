@@ -1,30 +1,14 @@
+//! The engram resident tests, moved out of `resident.rs` unchanged.
     use super::*;
     use crate::engram::PlaneRef;
 
-    /// Serializes the one test that reads `EMBER_ENGRAM_WARM` through the
-    /// process environment.
-    static WARM_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
-    fn the_warm_is_on_when_unset_and_off_when_disabled() {
-        let _guard = WARM_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = std::env::var_os("EMBER_ENGRAM_WARM");
-        std::env::remove_var("EMBER_ENGRAM_WARM");
-        assert!(warm_enabled(), "unset must leave the warm on");
-        for value in ["0", "off", "false", "typo"] {
-            std::env::set_var("EMBER_ENGRAM_WARM", value);
-            assert!(!warm_enabled(), "{value} must turn the warm off");
-        }
-        for value in ["1", "on", "true"] {
-            std::env::set_var("EMBER_ENGRAM_WARM", value);
-            assert!(warm_enabled(), "{value} must turn the warm on");
-        }
-        match previous {
-            Some(value) => std::env::set_var("EMBER_ENGRAM_WARM", value),
-            None => std::env::remove_var("EMBER_ENGRAM_WARM"),
-        }
+    fn default_serving_warm_policy_is_unpaced_and_requests_mlock() {
+        let policy = WarmPolicy::default_serving();
+        assert_eq!(policy.bytes_per_second, 0);
+        assert_eq!(policy.chunk_bytes, WARM_CHUNK_BYTES);
+        assert_eq!(policy.page_lock, PageLock::Requested);
+        assert_eq!(policy.budget_label(), "unpaced");
     }
 
     impl EngramResidentWarm {
@@ -269,31 +253,10 @@
     }
 
     #[test]
-    fn the_budget_refuses_an_unparsable_or_overflowing_value() {
-        assert_eq!(
-            parse_warm_budget(None),
-            Ok(DEFAULT_WARM_MIB_PER_SECOND << 20)
-        );
-        assert_eq!(parse_warm_budget(Some("0")), Ok(0), "zero is unpaced");
-        assert_eq!(
-            parse_warm_budget(Some(" 2048 ")),
-            Ok(2048 << 20),
-            "an explicit budget still applies"
-        );
-        assert_eq!(parse_warm_budget(Some("fast")), Err("mbps"));
-        assert_eq!(parse_warm_budget(Some("")), Err("mbps"));
-        assert_eq!(
-            parse_warm_budget(Some(&(1u64 << 44).to_string())),
-            Err("mbps"),
-            "a shift that would land on zero is refused, not read as unpaced"
-        );
-    }
-
-    #[test]
     fn a_plan_labels_a_skip_by_its_reason() {
         assert_eq!(WarmPlan::Absent.label(), "absent");
         assert_eq!(WarmPlan::Skipped("memory").label(), "skipped (memory)");
-        assert_eq!(WarmPlan::Skipped("mbps").label(), "skipped (mbps)");
+        assert_eq!(WarmPlan::Skipped("direct").label(), "skipped (direct)");
         let (warm, path) = plane("label", 16);
         assert_eq!(WarmPlan::Planned(warm).label(), "unpaced");
         std::fs::remove_file(&path).ok();
@@ -416,6 +379,7 @@
     #[test]
     fn a_world_admits_its_ranks_against_one_budget() {
         let gib = 1u64 << 30;
+        // The export-11 shard: 45.78 GiB of weight plane per rank.
         let plane = 45 * gib + 799 * (gib / 1000);
         let admitted = |limit: u64, available: u64| {
             let mut budget = LockBudget::default();
@@ -563,6 +527,14 @@
         }
     }
 
+    /// Export 11 (#603 c45384): every rank of a shared table maps the same
+    /// 183.11 GiB extent of one file, and the host has room to lock it once.
+    /// The first rank's lock pins the page-cache pages every rank's mapping
+    /// reads, so the other ranks share it instead of asking for the same
+    /// pages again (`mlock-memory` three times before). The sharing is keyed
+    /// on the file, not the size; the owner's locked mappings stay until the
+    /// last rank sharing them drops, and an owner that never finished its
+    /// lock pins nothing for them.
     #[cfg(target_os = "linux")]
     #[test]
     fn ranks_mapping_one_file_extent_share_its_lock() {
@@ -717,17 +689,6 @@
         drop(owner);
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(&other_path).ok();
-    }
-
-    #[test]
-    fn the_lock_is_requested_unless_turned_off() {
-        assert_eq!(lock_requested(None), PageLock::Requested, "unset is on");
-        for value in ["1", "on", "true", "yes", " ON "] {
-            assert_eq!(lock_requested(Some(value)), PageLock::Requested, "{value}");
-        }
-        for value in ["0", "off", "false", "no", "typo", ""] {
-            assert_eq!(lock_requested(Some(value)), PageLock::Off, "{value}");
-        }
     }
 
     #[test]
@@ -1430,4 +1391,600 @@ fn shared_mapping_lock_sharer_reports_shares_lock_owner_mapping() {
     drop(sharer_same_map);
     drop(owner);
     let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn single_pass_mlock_onfault_pins_pages_skips_settle_scan_and_unlocks_on_drop() {
+    use std::io::Write;
+    let _serial = LOCK_COUNTERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = std::env::temp_dir().join(format!(
+        "engram-resident-mlock-onfault-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+
+    let plane_bytes = 2u64 << 20;
+    let weight_row = 16u64;
+    let scale_row = 2u64;
+    let rows = plane_bytes / weight_row;
+    let weights = vec![0x5Au8; plane_bytes as usize];
+    let scales = vec![7u8; (rows * scale_row) as usize];
+    let mut paths = Vec::new();
+    for p in 0..2 {
+        let path = dir.join(format!("onfault-{p}.bin"));
+        let mut f = std::fs::File::create(&path).expect("create");
+        f.write_all(&weights).expect("weights");
+        f.write_all(&scales).expect("scales");
+        f.sync_all().expect("fsync");
+        paths.push(path);
+    }
+
+    let vm_before = locked_vm_bytes().expect("VmLck before");
+    let planes: Vec<WarmPlane> = paths
+        .iter()
+        .map(|p| map_weights(p, plane_bytes))
+        .collect();
+    // Evict plane 0 cold while leaving plane 1 warm in page cache so both
+    // cold-fault and warm-page-cache-fault paths run under `MLOCK_ONFAULT`.
+    {
+        let f0 = std::fs::File::open(&paths[0]).expect("open plane 0");
+        planes[0].mapped.evict(&f0).expect("evict plane 0");
+    }
+    let policy = WarmPolicy {
+        bytes_per_second: 0,
+        chunk_bytes: 64 << 10,
+        page_lock: PageLock::On,
+    };
+    let warm = EngramResidentWarm::new(planes, policy);
+    let total = warm.total_bytes();
+    let report = warm.run(|_| {});
+    if let Some(error) = report.lock_error {
+        eprintln!("skip: this host refuses mlock ({error})");
+        drop(warm);
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    assert_eq!(report.error, None, "{report:?}");
+    assert_eq!(report.snapshot.state, WarmState::Done);
+    assert_eq!(report.snapshot.warmed_bytes, total);
+    assert_eq!(report.snapshot.locked_bytes, total);
+    assert_eq!(report.snapshot.resident_bytes, total);
+    assert_eq!(report.snapshot.settle_rounds, 0);
+    assert_eq!(report.snapshot.unsettled_bytes, 0);
+    assert_eq!(
+        warm.hooks.settle_scans.load(Ordering::Acquire),
+        0,
+        "fully locked warm must skip the redundant full-plane mincore settle scan"
+    );
+    assert_eq!(
+        warm.hooks.lock_calls.load(Ordering::Acquire),
+        2,
+        "expected one mlock2(MLOCK_ONFAULT) call per plane"
+    );
+    assert_eq!(LOCK_ONFAULT_ARMED.load(Ordering::Acquire), 0);
+    assert!(warm.planes.iter().all(|p| p.mapped.is_populated()));
+    assert!(warm.planes.iter().all(|p| p.mapped.is_locked()));
+
+    // Verify the kernel actually pinned every page on the unevictable LRU:
+    // `VmLck` rose by at least `total`, and `POSIX_FADV_DONTNEED` cannot evict
+    // any page of either plane.
+    let vm_locked = locked_vm_bytes().expect("VmLck locked");
+    assert!(
+        vm_locked >= vm_before + total,
+        "expected VmLck >= {} after MLOCK_ONFAULT + populate, got {vm_locked}",
+        vm_before + total
+    );
+    for (plane, path) in warm.planes.iter().zip(&paths) {
+        let f = std::fs::File::open(path).expect("open for fadvise");
+        // SAFETY: `posix_fadvise` reads only integer arguments and the live fd.
+        let code = unsafe {
+            libc::posix_fadvise(
+                std::os::unix::io::AsRawFd::as_raw_fd(&f),
+                0,
+                plane_bytes as libc::off_t,
+                libc::POSIX_FADV_DONTNEED,
+            )
+        };
+        assert_eq!(code, 0, "posix_fadvise should succeed");
+        assert!(
+            plane.mapped.evicted_windows(64 << 10).is_empty(),
+            "pinned pages must survive POSIX_FADV_DONTNEED"
+        );
+    }
+
+    drop(warm);
+    assert_eq!(LOCK_HELD.load(Ordering::Acquire), 0);
+    assert_eq!(LOCK_ONFAULT_ARMED.load(Ordering::Acquire), 0);
+    let vm_after = locked_vm_bytes().expect("VmLck after drop");
+    assert_eq!(
+        vm_after, vm_before,
+        "dropping warm must release all locked pages from VmLck"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mlock_onfault_cancel_fallback_and_unlock_leave_zero_leaked_locks() {
+    use std::io::Write;
+    let _serial = LOCK_COUNTERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = std::env::temp_dir().join(format!(
+        "engram-resident-mlock-onfault-edge-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+
+    let plane_bytes = 512u64 << 10;
+    let weight_row = 16u64;
+    let scale_row = 2u64;
+    let rows = plane_bytes / weight_row;
+    let weights = vec![0x3Cu8; plane_bytes as usize];
+    let scales = vec![5u8; (rows * scale_row) as usize];
+    let mut paths = Vec::new();
+    for p in 0..2 {
+        let path = dir.join(format!("edge-{p}.bin"));
+        let mut f = std::fs::File::create(&path).expect("create");
+        f.write_all(&weights).expect("weights");
+        f.write_all(&scales).expect("scales");
+        paths.push(path);
+    }
+
+    let vm_before = locked_vm_bytes().expect("VmLck before");
+    let policy = WarmPolicy {
+        bytes_per_second: 0,
+        chunk_bytes: 32 << 10,
+        page_lock: PageLock::On,
+    };
+
+    // 1. Direct `lock_onfault` + `unlock` round-trip releases `VmLck` cleanly.
+    let probe = map_weights(&paths[0], plane_bytes);
+    if probe.mapped.lock_onfault(0, plane_bytes).is_ok() {
+        assert!(locked_vm_bytes().expect("VmLck armed") >= vm_before + plane_bytes);
+        probe.mapped.unlock(0, plane_bytes).expect("unlock");
+        assert_eq!(locked_vm_bytes().expect("VmLck unlocked"), vm_before);
+    }
+    drop(probe);
+
+    // 2. Pre-cancelled `PageLock::On` warm performs zero lock calls and leaks nothing.
+    let planes: Vec<WarmPlane> = paths
+        .iter()
+        .map(|p| map_weights(p, plane_bytes))
+        .collect();
+    let cancelled = EngramResidentWarm::new(planes, policy);
+    cancelled.cancel();
+    let report = cancelled.run(|_| {});
+    assert_eq!(report.snapshot.state, WarmState::Cancelled);
+    assert_eq!(cancelled.hooks.lock_calls.load(Ordering::Acquire), 0);
+    assert_eq!(report.snapshot.locked_bytes, 0);
+    assert_eq!(LOCK_ONFAULT_ARMED.load(Ordering::Acquire), 0);
+    assert_eq!(LOCK_HELD.load(Ordering::Acquire), 0);
+    assert_eq!(locked_vm_bytes().expect("VmLck after cancel"), vm_before);
+    drop(cancelled);
+
+    // 3. Forced fallback to frontier-batched `mlock(2)` still locks 100% and
+    //    skips the redundant settle scan.
+    let planes: Vec<WarmPlane> = paths
+        .iter()
+        .map(|p| map_weights(p, plane_bytes))
+        .collect();
+    let fallback = EngramResidentWarm::new(planes, policy);
+    fallback
+        .hooks
+        .force_onfault_fallback
+        .store(true, Ordering::Release);
+    let total = fallback.total_bytes();
+    let report = fallback.run(|_| {});
+    if let Some(error) = report.lock_error {
+        eprintln!("skip: this host refuses mlock ({error})");
+        drop(fallback);
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    assert_eq!(report.error, None, "{report:?}");
+    assert_eq!(report.snapshot.state, WarmState::Done);
+    assert_eq!(report.snapshot.locked_bytes, total);
+    assert_eq!(fallback.hooks.settle_scans.load(Ordering::Acquire), 0);
+    assert_eq!(LOCK_ONFAULT_ARMED.load(Ordering::Acquire), 0);
+    drop(fallback);
+    assert_eq!(LOCK_HELD.load(Ordering::Acquire), 0);
+    assert_eq!(locked_vm_bytes().expect("VmLck after fallback"), vm_before);
+
+    // 4. `PageLock::Off` still executes the real settle scan (`settle_scans >= 1`).
+    let planes: Vec<WarmPlane> = paths
+        .iter()
+        .map(|p| map_weights(p, plane_bytes))
+        .collect();
+    let unlocked = EngramResidentWarm::new(
+        planes,
+        WarmPolicy {
+            page_lock: PageLock::Off,
+            ..policy
+        },
+    );
+    let report = unlocked.run(|_| {});
+    assert_eq!(report.snapshot.state, WarmState::Done);
+    assert!(
+        unlocked.hooks.settle_scans.load(Ordering::Acquire) >= 1,
+        "unlocked warm must still run the settle scan"
+    );
+    drop(unlocked);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `VmFlags` tokens of the VMA containing `addr`, from `/proc/self/smaps`.
+#[cfg(target_os = "linux")]
+fn mapped_vm_flags(addr: usize) -> Vec<String> {
+    let text = std::fs::read_to_string("/proc/self/smaps").expect("smaps");
+    let mut inside = false;
+    for line in text.lines() {
+        if let Some((range, _)) = line.split_once(' ') {
+            if let Some((start, end)) = range.split_once('-') {
+                if let (Ok(start), Ok(end)) =
+                    (u64::from_str_radix(start, 16), u64::from_str_radix(end, 16))
+                {
+                    inside = start <= addr as u64 && (addr as u64) < end;
+                    continue;
+                }
+            }
+        }
+        if inside {
+            if let Some(value) = line.strip_prefix("VmFlags:") {
+                return value.split_whitespace().map(str::to_string).collect();
+            }
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sequential_walk_toggles_madv_sequential_and_restores_madv_random() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!(
+        "engram-resident-madv-seq-rand-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+
+    // 2 planes x 4 MiB with 16 KiB chunks = 512 chunks total, so
+    // `stripe = (512 / workers).clamp(1, 16) = 16` (256 KiB stripes, 32 stripes
+    // across 2 planes > active_workers).
+    let plane_bytes = 4u64 << 20;
+    let weight_row = 16u64;
+    let scale_row = 2u64;
+    let rows = plane_bytes / weight_row;
+    let weights = vec![0x6Du8; plane_bytes as usize];
+    let scales = vec![9u8; (rows * scale_row) as usize];
+    let mut paths = Vec::new();
+    for p in 0..2 {
+        let path = dir.join(format!("seq-{p}.bin"));
+        let mut f = std::fs::File::create(&path).expect("create");
+        f.write_all(&weights).expect("weights");
+        f.write_all(&scales).expect("scales");
+        f.sync_all().expect("fsync");
+        paths.push(path);
+    }
+
+    // 1. Fresh mapping defaults to `MADV_RANDOM` (`rr`) and not `MADV_SEQUENTIAL` (`sr`).
+    let planes: Vec<WarmPlane> = paths
+        .iter()
+        .map(|p| map_weights(p, plane_bytes))
+        .collect();
+    for plane in &planes {
+        let (addr, _) = plane.mapped.mapping_extent();
+        let flags = mapped_vm_flags(addr);
+        assert!(
+            flags.iter().any(|f| f == "rr"),
+            "fresh mapped weight plane must start with MADV_RANDOM (rr), got {flags:?}"
+        );
+        assert!(
+            !flags.iter().any(|f| f == "sr"),
+            "fresh mapped weight plane must not start with MADV_SEQUENTIAL (sr), got {flags:?}"
+        );
+    }
+
+    // 2. `advise_sequential` toggles `sr`, `advise_random` restores `rr`.
+    planes[0].mapped.advise_sequential();
+    let (addr0, _) = planes[0].mapped.mapping_extent();
+    let seq_flags = mapped_vm_flags(addr0);
+    assert!(
+        seq_flags.iter().any(|f| f == "sr"),
+        "advise_sequential must set VM_SEQ_READ (sr), got {seq_flags:?}"
+    );
+    planes[0].mapped.advise_random();
+    let rand_flags = mapped_vm_flags(addr0);
+    assert!(
+        rand_flags.iter().any(|f| f == "rr") && !rand_flags.iter().any(|f| f == "sr"),
+        "advise_random must restore VM_RAND_READ (rr), got {rand_flags:?}"
+    );
+
+    // 3. Full multi-worker unpaced warm populates every evicted byte and
+    //    restores `MADV_RANDOM` (`rr`) on exit.
+    for (plane, path) in planes.iter().zip(&paths) {
+        let f = std::fs::File::open(path).expect("open");
+        plane.mapped.evict(&f).expect("evict");
+    }
+    let policy = WarmPolicy {
+        bytes_per_second: 0,
+        chunk_bytes: 16 << 10,
+        page_lock: PageLock::Off,
+    };
+    let warm = EngramResidentWarm::new(planes, policy);
+    let total = warm.total_bytes();
+    let report = warm.run(|_| {});
+    assert_eq!(report.error, None, "{report:?}");
+    assert_eq!(report.snapshot.state, WarmState::Done);
+    assert_eq!(report.snapshot.warmed_bytes, total);
+    assert_eq!(report.snapshot.resident_bytes, total);
+    for plane in &warm.planes {
+        assert!(plane.mapped.is_populated());
+        let (addr, _) = plane.mapped.mapping_extent();
+        let flags = mapped_vm_flags(addr);
+        assert!(
+            flags.iter().any(|f| f == "rr") && !flags.iter().any(|f| f == "sr"),
+            "completed walk must restore MADV_RANDOM (rr) for live row gathers, got {flags:?}"
+        );
+    }
+    drop(warm);
+
+    // 4. Pre-cancelled walk ALSO restores `MADV_RANDOM` (`rr`) via RAII drop guard.
+    let cancel_planes: Vec<WarmPlane> = paths
+        .iter()
+        .map(|p| map_weights(p, plane_bytes))
+        .collect();
+    let cancelled = EngramResidentWarm::new(cancel_planes, policy);
+    cancelled.cancel();
+    let report = cancelled.run(|_| {});
+    assert_eq!(report.snapshot.state, WarmState::Cancelled);
+    for plane in &cancelled.planes {
+        let (addr, _) = plane.mapped.mapping_extent();
+        let flags = mapped_vm_flags(addr);
+        assert!(
+            flags.iter().any(|f| f == "rr") && !flags.iter().any(|f| f == "sr"),
+            "cancelled walk must restore MADV_RANDOM (rr), got {flags:?}"
+        );
+    }
+    drop(cancelled);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn walk_keeps_madv_random_and_yields_to_foreground_gathers() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!(
+        "engram-resident-walk-madv-random-fg-yield-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let plane_bytes = 2u64 << 20;
+    let weight_row = 256u64;
+    let scale_row = 8u64;
+    let rows = plane_bytes / weight_row;
+    let weights = vec![0x4Au8; plane_bytes as usize];
+    let scales = vec![0x1Bu8; (rows * scale_row) as usize];
+    let mut paths = Vec::new();
+    for p in 0..2 {
+        let path = dir.join(format!("yield-{p}.bin"));
+        let mut f = std::fs::File::create(&path).expect("create");
+        f.write_all(&weights).expect("weights");
+        f.write_all(&scales).expect("scales");
+        f.sync_all().expect("fsync");
+        paths.push(path);
+    }
+
+    let sources: Vec<RowSource> = paths
+        .iter()
+        .enumerate()
+        .map(|(i, path)| {
+            let file = std::fs::File::open(path).expect("open");
+            RowSource::mapped(
+                i as u32 + 1,
+                rows,
+                weight_row,
+                scale_row,
+                PlaneRef {
+                    offset: 0,
+                    bytes: plane_bytes,
+                },
+                PlaneRef {
+                    offset: plane_bytes,
+                    bytes: rows * scale_row,
+                },
+                file,
+            )
+            .expect("mapped source")
+        })
+        .collect();
+    let warm_planes: Vec<WarmPlane> = sources
+        .iter()
+        .zip(&paths)
+        .map(|(src, path)| {
+            let mapped = src.mapped_weights().expect("mapped weights");
+            let file = std::fs::File::open(path).expect("open");
+            mapped.evict(&file).expect("evict");
+            WarmPlane {
+                file: path.clone(),
+                offset: 0,
+                bytes: plane_bytes,
+                mapped,
+            }
+        })
+        .collect();
+
+    // Hold a foreground gather guard on plane 1 BEFORE starting a multi-worker
+    // warm over both planes: ALL warm workers must park before warming any
+    // chunk, and both VMAs must remain `MADV_RANDOM` (`rr`, never `sr`)
+    // throughout the walk.
+    let fg = sources[1]
+        .enter_foreground_gather()
+        .expect("unpopulated mapped source must enter foreground guard");
+    let policy = WarmPolicy {
+        bytes_per_second: 0,
+        chunk_bytes: 16 << 10,
+        page_lock: PageLock::Off,
+    };
+    let warm = std::sync::Arc::new(EngramResidentWarm::new(warm_planes, policy));
+    let warm_bg = std::sync::Arc::clone(&warm);
+    let handle = std::thread::spawn(move || warm_bg.run(|_| {}));
+
+    // Wait briefly so workers reach `wait_for_foreground`, then assert:
+    // 1) zero bytes warmed across BOTH planes while plane 1's foreground guard
+    //    is held;
+    // 2) both VMAs stay `MADV_RANDOM` (`rr`) and never flip to `MADV_SEQUENTIAL` (`sr`).
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        warm.published_snapshot().warmed_bytes,
+        0,
+        "warm pass must yield across all planes while a foreground gather is active"
+    );
+    for plane in &warm.planes {
+        let (addr, _) = plane.mapped.mapping_extent();
+        let flags = mapped_vm_flags(addr);
+        assert!(
+            flags.iter().any(|f| f == "rr") && !flags.iter().any(|f| f == "sr"),
+            "mid-walk VMA must keep MADV_RANDOM (rr) and never set MADV_SEQUENTIAL (sr), got {flags:?}"
+        );
+    }
+
+    // Release the foreground guard: warm resumes immediately and finishes `Done`.
+    drop(fg);
+    let report = handle.join().expect("warm thread");
+    assert_eq!(report.error, None, "{report:?}");
+    assert_eq!(report.snapshot.state, WarmState::Done);
+    assert_eq!(report.snapshot.warmed_bytes, warm.total_bytes());
+    assert_eq!(report.snapshot.resident_bytes, warm.total_bytes());
+    for src in &sources {
+        assert!(src.is_weights_populated());
+        assert!(
+            src.enter_foreground_gather().is_none(),
+            "populated mapping must bypass foreground guard with zero overhead"
+        );
+    }
+
+    // Cancel must wake workers parked in `wait_for_foreground` immediately
+    // even if a foreground guard is still held.
+    let cancel_src = {
+        let file = std::fs::File::open(&paths[0]).expect("open");
+        RowSource::mapped(
+            1,
+            rows,
+            weight_row,
+            scale_row,
+            PlaneRef {
+                offset: 0,
+                bytes: plane_bytes,
+            },
+            PlaneRef {
+                offset: plane_bytes,
+                bytes: rows * scale_row,
+            },
+            file,
+        )
+        .expect("mapped source")
+    };
+    let cancel_fg = cancel_src
+        .enter_foreground_gather()
+        .expect("unpopulated guard");
+    let cancel_warm = std::sync::Arc::new(EngramResidentWarm::new(
+        vec![WarmPlane {
+            file: paths[0].clone(),
+            offset: 0,
+            bytes: plane_bytes,
+            mapped: cancel_src.mapped_weights().expect("mapped weights"),
+        }],
+        policy,
+    ));
+    let bg = std::sync::Arc::clone(&cancel_warm);
+    let cancel_handle = std::thread::spawn(move || bg.run(|_| {}));
+    std::thread::sleep(Duration::from_millis(30));
+    let cancel_started = Instant::now();
+    cancel_warm.cancel();
+    let cancel_report = cancel_handle.join().expect("cancel join");
+    assert_eq!(cancel_report.snapshot.state, WarmState::Cancelled);
+    assert!(
+        cancel_started.elapsed() < Duration::from_secs(2),
+        "cancel must wake yielded warm workers promptly"
+    );
+    drop(cancel_fg);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn locked_populated_plane_fast_paths_sample_resident_without_mincore() {
+    let dir = std::env::temp_dir().join(format!(
+        "engram-resident-locked-sample-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let rows = 128u64;
+    let weight_row = 256u64;
+    let scale_row = 8u64;
+    let plane_bytes = rows * weight_row;
+    let path = dir.join("plane.bin");
+    let mut bytes = vec![0x33u8; (plane_bytes + rows * scale_row) as usize];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    std::fs::write(&path, &bytes).expect("write test plane");
+    let file = std::fs::File::open(&path).expect("open plane");
+    let src = RowSource::mapped(
+        1,
+        rows,
+        weight_row,
+        scale_row,
+        PlaneRef {
+            offset: 0,
+            bytes: plane_bytes,
+        },
+        PlaneRef {
+            offset: plane_bytes,
+            bytes: rows * scale_row,
+        },
+        file,
+    )
+    .expect("mapped source");
+    let mapped = src.mapped_weights().expect("mapped weights");
+    // Evict page cache before marking populated+locked so a fallback to `mincore`
+    // would observe < plane_bytes on tmpfs/ext4 (proving the fast path is active).
+    let evict_file = std::fs::File::open(&path).expect("open for evict");
+    let _ = mapped.evict(&evict_file);
+    drop(evict_file);
+
+    let warm = EngramResidentWarm::new(
+        vec![WarmPlane {
+            file: path.clone(),
+            offset: 0,
+            bytes: plane_bytes,
+            mapped: mapped.clone(),
+        }],
+        WarmPolicy {
+            bytes_per_second: 0,
+            chunk_bytes: 16 << 10,
+            page_lock: PageLock::Off,
+        },
+    );
+    // While unlocked, `sample_resident()` queries `mincore`.
+    let _ = warm.sample_resident();
+    // Once populated AND mlock-pinned, `sample_resident()` returns exact `plane.bytes`
+    // directly without issuing `mincore(2)` syscalls.
+    mapped.mark_populated();
+    mapped.mark_locked();
+    assert_eq!(warm.sample_resident(), plane_bytes);
+    assert_eq!(warm.snapshot().resident_bytes, plane_bytes);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

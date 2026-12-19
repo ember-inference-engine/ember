@@ -2,14 +2,17 @@
 resolver = "2"
 members = [
     "crates/ember-core",
+    "crates/ember-ir",
     "crates/ember-ref",
+    "crates/ember-export",
+    "crates/ember-repro",
     "crates/ember-cuda",
     "crates/ember-capture",
     "crates/ember-cli",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/ember-inference-engine/ember"
@@ -32,14 +35,16 @@ brotli = "8"
 clap = { version = "4", features = ["derive"] }
 regex = "1"
 
-# minijinja's stock string/sequence repetition operators allocate before any
-# filter can see them. The vendored copy carries only the operator byte/element
-# limits recorded in vendor/minijinja/EMBER-FORK.md.
+# Review 2040 / B9: minijinja's stock string/sequence repetition operators
+# allocate before any filter can see them. The vendored copy carries only the
+# operator byte/element limits documented in
+# docs/108-chat-template-resource-boundary.md; see vendor/minijinja/EMBER-FORK.md.
 [patch.crates-io]
 minijinja = { path = "vendor/minijinja" }
 
 # Every `unsafe` block, `unsafe fn` body and `unsafe impl` must carry a
 # `// SAFETY:` comment naming the invariant and where it is established.
-# Every production site must carry one; this makes the count unable to grow.
+# The audit at david/ember#415 found 62 production sites without one; this
+# makes the count unable to grow again.
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"

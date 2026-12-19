@@ -1,5 +1,21 @@
 //! Opt-in host-side timing for the serving path (`EMBER_TRACE_HOST=1`).
 //!
+//! A decode "round" is one batch step: plan, stage, gated launch, device wait,
+//! readback, and the per-lane commit/publication tail. `EMBER_PROFILE_STEPS`
+//! already records the device-side phases of a dense round; this module records
+//! the same round with the *publication* split (visible-token decode, SSE
+//! render, writer enqueue) and a `host_us` that excludes the device wait.
+//!
+//! The dense step, the speculative group, the split-verifier and the narrow
+//! speculative decode rounds are all traced: a dense step times its own
+//! phases, while the others open with [`begin_round`], report each device wait
+//! with [`note_sync`], and close with [`record_wall`].
+//! The switch alone therefore yields one line per round on a DP4-EP4 boot,
+//! whose decode runs the speculative and narrow arms rather than dense steps.
+//! The CPU front-load cell drives the production front and protocol path with
+//! a stubbed device, so `sync_us` is the stub and `host_us` is what the host
+//! actually paid.
+//!
 //! Off by default. Disabled, [`record`] does nothing, and the only cost on a
 //! publication is one atomic load in [`enabled`] before a clock is read.
 //!
@@ -63,6 +79,9 @@ impl RoundSample {
         self.host_us().saturating_add(self.sync_us)
     }
 
+    /// Host time per streaming lane. A flat host does not grow with cohort
+    /// width; a serialised per-lane loop grows this number. Test-only: the
+    /// production trace line carries totals and the load cell divides.
     #[cfg(test)]
     pub(crate) fn host_per_lane_us(&self) -> f64 {
         if self.lanes == 0 {
@@ -106,6 +125,8 @@ fn enabled() -> bool {
     }
 }
 
+/// Whether host timing is armed: the environment switch is on, or a test cell
+/// has asked for a capture. Callers read this once before taking a clock.
 pub(crate) fn armed() -> bool {
     enabled() || capturing()
 }
@@ -115,6 +136,58 @@ thread_local! {
     static PUBLICATION_US: Cell<u64> = const { Cell::new(0) };
     /// Frame handoff inside the round's publication.
     static SINK_US: Cell<u64> = const { Cell::new(0) };
+    /// Device-stream waits inside the round this thread served.
+    static SYNC_US: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Reset this thread's round accumulators before a round's device waits and
+/// publication tail.
+///
+/// A dense step times its phases inline and opens with [`begin_publication`].
+/// A speculative or narrow round waits for the device inside helpers that do
+/// not return their spans to the caller, so those seams report every wait with
+/// [`note_sync`] and the round opens here instead.
+pub(crate) fn begin_round() {
+    if !armed() {
+        return;
+    }
+    PUBLICATION_US.with(|value| value.set(0));
+    SINK_US.with(|value| value.set(0));
+    SYNC_US.with(|value| value.set(0));
+}
+
+/// Account one device-stream wait of the open round.
+pub(crate) fn note_sync(us: u64) {
+    if !armed() {
+        return;
+    }
+    SYNC_US.with(|value| value.set(value.get().saturating_add(us)));
+}
+
+/// The device wait accumulated since [`begin_round`].
+pub(crate) fn sync_totals() -> u64 {
+    if !armed() {
+        return 0;
+    }
+    SYNC_US.with(Cell::get)
+}
+
+/// Record a round from its whole span and its accumulated device wait.
+///
+/// The host components the caller measured keep their names; host time they do
+/// not cover is charged to `plan_us`, so `host_us() + sync_us == wall_us` for
+/// every round that opens with [`begin_round`] and closes here. A caller that
+/// can split its own plan/stage/gate/read/commit passes them and leaves
+/// `plan_us` zero.
+pub(crate) fn record_wall(mut sample: RoundSample, wall_us: u64) {
+    let measured = sample
+        .stage_us
+        .saturating_add(sample.build_us)
+        .saturating_add(sample.gate_us)
+        .saturating_add(sample.read_us)
+        .saturating_add(sample.commit_us);
+    sample.plan_us = wall_us.saturating_sub(sample.sync_us.saturating_add(measured));
+    record(sample);
 }
 
 /// Reset the publication counters before a round's commit tail.
@@ -151,6 +224,9 @@ pub(crate) fn publication_totals() -> (u64, u64) {
     (PUBLICATION_US.with(Cell::get), SINK_US.with(Cell::get))
 }
 
+/// Process user+system CPU in microseconds, all threads. Used by the
+/// front-load cell to price the poll front and relay threads, which the
+/// serving thread's own phase clocks cannot see.
 pub(crate) fn process_cpu_us() -> u64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: `getrusage` writes one `libc::rusage` for RUSAGE_SELF into the
@@ -339,5 +415,41 @@ mod tests {
         assert_eq!(turns.len(), 0, "no turn was recorded");
         let (again, _) = take_capture();
         assert!(again.is_empty(), "take drains the capture");
+    }
+
+    #[test]
+    fn a_wall_round_charges_every_unmeasured_host_microsecond_to_the_plan() {
+        // Both the accumulators and the capture queue are process-wide, so run
+        // this read in a child with no sibling test recording on the thread.
+        if !crate::serve::tests::run_isolated_test() {
+            return;
+        }
+        start_capture();
+        begin_round();
+        note_sync(700);
+        note_sync(100);
+        record_wall(
+            RoundSample {
+                rank: 1,
+                lanes: 4,
+                stage_us: 100,
+                sync_us: sync_totals(),
+                read_us: 50,
+                commit_us: 40,
+                ..RoundSample::default()
+            },
+            1_000,
+        );
+        let (rounds, _) = take_capture();
+        assert_eq!(rounds.len(), 1, "one captured round");
+        let sample = &rounds[0];
+        assert_eq!(sample.sync_us, 800, "both waits belong to the round");
+        assert_eq!(sample.plan_us, 10, "the host remainder is the plan");
+        assert_eq!(sample.host_us(), 200);
+        assert_eq!(
+            sample.total_us(),
+            1_000,
+            "host plus wait is the round's own span"
+        );
     }
 }

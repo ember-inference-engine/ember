@@ -86,10 +86,20 @@ impl PrefixIdentity {
 
     /// Token, render and image continuation over an explicit span.
     fn continues_span(&self, tokens: &[u32], render: RenderIdentity, images: &[ImageSpan]) -> bool {
+        self.continues_span_filtered(tokens, render, images, || false)
+    }
+
+    fn continues_span_filtered(
+        &self,
+        tokens: &[u32],
+        render: RenderIdentity,
+        images: &[ImageSpan],
+        diverges: impl FnOnce() -> bool,
+    ) -> bool {
         let len = self.tokens.len();
         if tokens.len() <= len
             || render != self.render
-            || !fast_slice_eq_u32(&tokens[..len], &self.tokens)
+            || !fast_slice_eq_u32_filtered(&tokens[..len], &self.tokens, diverges)
         {
             return false;
         }
@@ -104,10 +114,18 @@ impl PrefixIdentity {
     }
 }
 
-/// Exact `u32` slice equality that rejects shared-system-prefix mismatches in
-/// O(1) by probing the tail and midpoint before scanning from index 0.
+/// Two-stage exact `u32` slice equality: probes the tail and midpoint first
+/// (one cache line, zero secondary pointer chases), then invokes the lazy O(1)
+/// `diverges` predicate (e.g. a cumulative `BlockChain` digest check) before
+/// falling back to a full `left == right` scan when both tail and midpoint
+/// match (such as prompts sharing >50% system/tool context and a common
+/// closing chat-template suffix).
 #[inline]
-pub(crate) fn fast_slice_eq_u32(left: &[u32], right: &[u32]) -> bool {
+pub(crate) fn fast_slice_eq_u32_filtered(
+    left: &[u32],
+    right: &[u32],
+    diverges: impl FnOnce() -> bool,
+) -> bool {
     let len = left.len();
     if len != right.len() {
         return false;
@@ -118,17 +136,26 @@ pub(crate) fn fast_slice_eq_u32(left: &[u32], right: &[u32]) -> bool {
     if left[len - 1] != right[len - 1] || left[len >> 1] != right[len >> 1] {
         return false;
     }
+    if diverges() {
+        return false;
+    }
     left == right
 }
 
-/// Exact `u32` prefix check with O(1) tail/midpoint rejection before scanning
-/// shared system+tool prefixes.
+/// Two-stage exact `u32` prefix check with a lazy O(1) `diverges` predicate
+/// evaluated only when both tail and midpoint probes match.
 #[inline]
-pub(crate) fn fast_starts_with_u32(tokens: &[u32], prefix: &[u32]) -> bool {
+pub(crate) fn fast_starts_with_u32_filtered(
+    tokens: &[u32],
+    prefix: &[u32],
+    diverges: impl FnOnce() -> bool,
+) -> bool {
     let len = prefix.len();
-    tokens.len() >= len && fast_slice_eq_u32(&tokens[..len], prefix)
+    tokens.len() >= len && fast_slice_eq_u32_filtered(&tokens[..len], prefix, diverges)
 }
 
+// ---------------------------------------------------------------------------
+// PX1: the package/namespace layer above [`PrefixIdentity`].
 //
 // `PrefixIdentity` answers "same token/render/image span". It cannot answer
 // "same model": two packages, two weight revisions, two tokenizers, two
@@ -192,6 +219,124 @@ impl ContentIdentityKind {
     }
 }
 
+/// Domain separator appended to a boot's serving namespace when a request
+/// supplies a non-empty `cache_salt` (JSON `"cache_salt"` and/or
+/// `X-Ember-Cache-Salt` header).
+///
+/// The suffix is always followed by exactly 64 lowercase hexadecimal digits
+/// from [`CacheSalt::to_hex`], so it can never collide with
+/// `CONTINUATION_NAMESPACE_SUFFIX` (`#continuation`) or an arbitrary operator
+/// `--namespace`.
+pub(crate) const CACHE_SALT_NAMESPACE_PREFIX: &str = "#salt:";
+
+/// Domain-separated SHA-256 digest of a request-level `cache_salt`.
+///
+/// An absent or empty salt is represented as `None` so the default unsalted
+/// path hashes and compares byte-identically to a boot without `cache_salt`.
+/// Keeping the fixed-size digest as a `Copy` value avoids heap allocations on
+/// the serving hot path while isolating resident prefix cache, host tier,
+/// shared host tier, reply continuation, cold-pioneer coalescing, dual-mode
+/// cross-rank hydration, and DP-EP content-prefix routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CacheSalt([u8; 32]);
+
+impl CacheSalt {
+    /// Hash a non-empty raw `cache_salt` string into a domain-separated
+    /// digest. Returns `None` for `""` so an empty salt matches omitted.
+    #[must_use]
+    pub fn from_raw(raw: &str) -> Option<Self> {
+        if raw.is_empty() {
+            return None;
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(b"ember-cache-salt-v1");
+        hasher.update((raw.len() as u64).to_le_bytes());
+        hasher.update(raw.as_bytes());
+        Some(Self(hasher.finalize().into()))
+    }
+
+    /// Combine an outer transport/proxy salt (`X-Ember-Cache-Salt`) with an
+    /// optional inner request-body salt (`"cache_salt"`).
+    ///
+    /// When only one side is present, returns that side unchanged so single-
+    /// source callers keep exact parity (`X-Ember-Cache-Salt: a` equals JSON
+    /// `"cache_salt": "a"`). When both are present, hashes both in order so a
+    /// client body can sub-partition within a proxy-injected tenant salt but
+    /// can never escape it.
+    #[must_use]
+    pub fn combine(outer: Option<Self>, inner: Option<Self>) -> Option<Self> {
+        match (outer, inner) {
+            (None, None) => None,
+            (Some(s), None) | (None, Some(s)) => Some(s),
+            (Some(outer), Some(inner)) => {
+                let mut hasher = Sha256::new();
+                hasher.update(b"ember-cache-salt-combine-v1");
+                hasher.update(outer.0);
+                hasher.update(inner.0);
+                Some(Self(hasher.finalize().into()))
+            }
+        }
+    }
+
+    /// Raw 32-byte digest.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Format as 64 lowercase hex digits.
+    #[must_use]
+    pub fn to_hex(self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(64);
+        for b in self.0 {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    /// Parse exact 64 lowercase hex digits produced by [`Self::to_hex`].
+    #[must_use]
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        let bytes = hex.as_bytes();
+        if bytes.len() != 64 {
+            return None;
+        }
+        fn nibble(b: u8) -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                _ => None,
+            }
+        }
+        let mut out = [0u8; 32];
+        for (i, chunk) in bytes.chunks_exact(2).enumerate() {
+            let hi = nibble(chunk[0])?;
+            let lo = nibble(chunk[1])?;
+            out[i] = (hi << 4) | lo;
+        }
+        Some(Self(out))
+    }
+
+    /// Dual-mode whole-block digest domain for this optional salt: `[0u8; 32]`
+    /// when unsalted (byte-identical to `DUAL_MODE_DIGEST_DOMAIN`), or a
+    /// domain-separated digest when salted so same-salt peers keep cross-rank
+    /// P2P hydration while distinct/unsalted peers never collide.
+    #[must_use]
+    pub fn dual_mode_domain(salt: Option<Self>) -> [u8; 32] {
+        match salt {
+            None => [0u8; 32],
+            Some(s) => {
+                let mut hasher = Sha256::new();
+                hasher.update(b"ember-dual-mode-salt-v1");
+                hasher.update(s.0);
+                hasher.finalize().into()
+            }
+        }
+    }
+}
+
 /// The serving namespace a package was opened under (the publisher namespace
 /// or the boot's `--namespace` override). The namespace derives package
 /// resource keys and isolates serving state, so equal token bytes under two
@@ -202,6 +347,37 @@ pub struct CacheNamespace(String);
 impl CacheNamespace {
     pub fn new(namespace: impl Into<String>) -> Self {
         Self(namespace.into())
+    }
+
+    /// Derive the effective namespace string for a boot's base namespace and
+    /// optional request `cache_salt`. Unsalted requests keep `base` verbatim.
+    #[must_use]
+    pub fn with_cache_salt(base: &str, salt: Option<CacheSalt>) -> String {
+        match salt {
+            None => base.to_string(),
+            Some(salt) => format!("{base}{CACHE_SALT_NAMESPACE_PREFIX}{}", salt.to_hex()),
+        }
+    }
+
+    /// Extract the request `cache_salt` encoded at the tail of this namespace,
+    /// or `None` for an unsalted namespace.
+    #[must_use]
+    pub fn cache_salt(&self) -> Option<CacheSalt> {
+        let (_, hex) = self.0.rsplit_once(CACHE_SALT_NAMESPACE_PREFIX)?;
+        CacheSalt::from_hex(hex)
+    }
+
+    /// Whether this namespace equals `base` or is a valid `#salt:<64hex>` child
+    /// derived directly from `base`.
+    #[must_use]
+    pub fn belongs_to_base(&self, base: &str) -> bool {
+        self.0 == base
+            || self
+                .0
+                .strip_prefix(base)
+                .and_then(|rest| rest.strip_prefix(CACHE_SALT_NAMESPACE_PREFIX))
+                .and_then(CacheSalt::from_hex)
+                .is_some()
     }
 
     /// The namespace string, for a caller that must fold it into a digest.
@@ -260,6 +436,8 @@ impl AdapterIdentity {
 /// entry can never be restored by `legacy`/`off` and vice versa.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EngramIdentity {
+    /// Entries written before #434's host-staging retirement. Kept as a
+    /// distinct tag so an old entry can never match a `full`/`skip` boot.
     #[default]
     Legacy,
     /// `--engram full`: the captured mailbox handshake on every launch.
@@ -452,6 +630,13 @@ impl PackageIdentity {
         self.prefix.tokens.len()
     }
 
+    /// The request-level [`CacheSalt`] encoded in this key's serving namespace,
+    /// or `None` when unsalted.
+    #[must_use]
+    pub fn cache_salt(&self) -> Option<CacheSalt> {
+        self.namespace.as_ref().and_then(CacheNamespace::cache_salt)
+    }
+
     /// A stable digest of every KV-changing field except the token ids.
     ///
     /// The block-chain index is keyed on this domain: two chains may be
@@ -556,14 +741,32 @@ impl PackageIdentity {
 
     /// Exact key equality against a borrowed live token slice, avoiding a
     /// per-admission `Vec<u32>` copy of the live prompt.
+    #[cfg(test)]
     pub fn compare_with_tokens(&self, live_meta: &Self, live_tokens: &[u32]) -> KeyCheck {
+        self.compare_with_tokens_filtered(live_meta, live_tokens, || false)
+    }
+
+    /// Exact key equality against a borrowed live token slice with a lazy O(1)
+    /// whole-block divergence check (`diverges`).
+    ///
+    /// Model-layer identity checks still run first so every non-prefix refusal
+    /// code is preserved verbatim; `diverges` is evaluated only after the fast
+    /// tail/midpoint token probes pass, avoiding both unnecessary `BlockChain`
+    /// pointer chases on distinct tails and O(L) token scans when >50% prefix
+    /// and closing chat-template suffix match.
+    pub(crate) fn compare_with_tokens_filtered(
+        &self,
+        live_meta: &Self,
+        live_tokens: &[u32],
+        diverges: impl FnOnce() -> bool,
+    ) -> KeyCheck {
         if let Some(check) = self.model_mismatch(live_meta) {
             return check;
         }
         if self.prefix.render != live_meta.prefix.render
             || self.prefix.page_tokens != live_meta.prefix.page_tokens
             || self.prefix.images != live_meta.prefix.images
-            || !fast_slice_eq_u32(&self.prefix.tokens, live_tokens)
+            || !fast_slice_eq_u32_filtered(&self.prefix.tokens, live_tokens, diverges)
         {
             return KeyCheck::Miss(KeyField::Prefix);
         }
@@ -582,7 +785,19 @@ impl PackageIdentity {
 
     /// Span-aware comparison against a borrowed live token slice, avoiding a
     /// per-admission `Vec<u32>` copy of the live prompt.
+    #[cfg(test)]
     pub fn continues_with_tokens(&self, live_meta: &Self, live_tokens: &[u32]) -> KeyCheck {
+        self.continues_with_tokens_filtered(live_meta, live_tokens, || false)
+    }
+
+    /// Span-aware comparison against a borrowed live token slice with a lazy
+    /// O(1) whole-block divergence check (`diverges`).
+    pub(crate) fn continues_with_tokens_filtered(
+        &self,
+        live_meta: &Self,
+        live_tokens: &[u32],
+        diverges: impl FnOnce() -> bool,
+    ) -> KeyCheck {
         if let Some(check) = self.model_mismatch(live_meta) {
             return check;
         }
@@ -592,15 +807,23 @@ impl PackageIdentity {
         if self.prefix.page_tokens != live_meta.prefix.page_tokens {
             return KeyCheck::Miss(KeyField::Prefix);
         }
-        if self.prefix.continues_span(
+        if self.prefix.continues_span_filtered(
             live_tokens,
             live_meta.prefix.render,
             &live_meta.prefix.images,
+            diverges,
         ) {
             KeyCheck::Match
         } else {
             KeyCheck::Miss(KeyField::Prefix)
         }
+    }
+
+    /// Whether every model-layer identity field agrees between `self` and
+    /// `live` (`model_mismatch(live).is_none()`).
+    #[inline]
+    pub(crate) fn model_matches(&self, live: &Self) -> bool {
+        self.model_mismatch(live).is_none()
     }
 
     /// The model-layer gate shared by [`compare`](Self::compare) and

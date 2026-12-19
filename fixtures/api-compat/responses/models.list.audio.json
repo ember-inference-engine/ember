@@ -1,0 +1,62 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "org/checkpoint",
+      "object": "model",
+      "created": 1700000000,
+      "owned_by": "local",
+      "root": "org/checkpoint",
+      "parent": null,
+      "max_model_len": 131072,
+      "context_window": 131072,
+      "permission": [
+        {
+          "id": "modelperm-1700000000-0",
+          "object": "model_permission",
+          "created": 1700000000,
+          "allow_create_engine": false,
+          "allow_sampling": true,
+          "allow_logprobs": true,
+          "allow_search_indices": false,
+          "allow_view": true,
+          "allow_fine_tuning": false,
+          "organization": "*",
+          "group": null,
+          "is_blocking": false
+        }
+      ],
+      "flare": {
+        "vocab_size": 151936,
+        "max_top_logprobs": 20,
+        "max_concurrency": 4,
+        "prefill_chunk_size": 128,
+        "default_max_tokens": 64,
+        "sampling_defaults": {
+          "temperature": 0.7,
+          "top_p": 0.95,
+          "top_k": 20
+        },
+        "sampling_declared": true,
+        "greedy": false,
+        "sampling_ranges": {
+          "temperature": [0.0, 2.0],
+          "top_p": [0.0, 1.0],
+          "top_k": [0, 1000000]
+        },
+        "max_images_per_prompt": 2,
+        "max_image_tokens_per_prompt": 4096,
+        "image_feature_window_tokens": 4096,
+        "max_image_tokens_per_image": 4096,
+        "max_image_pixels": 16777216,
+        "max_image_bytes": 268435456,
+        "input_modalities": ["text", "image", "audio"],
+        "output_modalities": ["text"],
+        "tools": true,
+        "structured_output": true,
+        "engram": "full",
+        "engram_conformant": true
+      }
+    }
+  ]
+}

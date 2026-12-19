@@ -26,7 +26,7 @@
 //! rank's installed plan replaced by the all-dense plan. The degrade arm
 //! asserts the world either continues with the dense reference's tokens on
 //! every rank or fails closed on every rank; a mixed outcome is the split.
-//! That arm is active only on a head that carries the pre-staging
+//! That arm is active only on a head that carries #854's pre-staging
 //! agreement: on main `decode_step_ready` takes the scripted replay before it
 //! reads the installed plan, so every seed is skipped and the smoke is
 //! `#[ignore]`d rather than advertising a green check of an inert path.
@@ -262,7 +262,7 @@ impl World {
                 let mut lane = test_live(conn.lane());
                 lane.slot = index as i64;
                 lane.budget = 4096;
-                lane.ids = vec![1; 512];
+                lane.ids = vec![1; 512].into();
                 lane_pool.push(lane);
             }
             ranks.push(RankSim {
@@ -307,7 +307,7 @@ impl World {
                 prior: rng.chance(30),
             };
             let now = Instant::now();
-            // A rank's clock/sample age is the divergence input: the same
+            // A rank's clock/sample age is the #850 divergence input: the same
             // record is fresh on some ranks and past its TTL on another.
             let age_bias = rng.below(34);
             let mut costs = RoundCosts::new().freeze_at(now);
@@ -359,7 +359,7 @@ impl World {
             return;
         };
         lane.slot = plan.slot;
-        lane.ids = vec![1; plan.prompt];
+        lane.ids = vec![1; plan.prompt].into();
         lane.budget = plan.budget;
         lane.resume.generation = plan.generation;
         lane.resume.prefix_len = if rng.chance(40) {
@@ -409,7 +409,7 @@ fn reset_lane(lane: &mut Live) {
     lane.mtp = None;
     lane.mtp_prefill = None;
     lane.prefill = None;
-    lane.ids.clear();
+    lane.ids = Default::default();
     lane.out.clear();
     lane.pages.clear();
     lane.pool_lease = None;
@@ -1101,6 +1101,8 @@ fn run_seed_traced(
     None
 }
 
+/// The PR gate: a small, deterministic seed band. A mismatch prints its seed
+/// and the four choices; the test fails with the first one.
 #[test]
 fn mask_world_fuzz_smoke() {
     let _serial = fuzz_gate_serial();
@@ -1144,11 +1146,11 @@ fn mask_world_fuzz_smoke() {
     }
 }
 
-/// The lone-lane coverage check: run it on the head, where the plan
+/// The lone-lane coverage check: run it on the #855 head, where the plan
 /// carries one round on every rank. Ignored on main, where the same band finds
-/// the pre- split; the decision sweep already reports that count.
+/// the pre-#855 split; the decision sweep already reports that count.
 #[test]
-#[ignore = "lone-lane vote: run with the lone-round gate with --ignored"]
+#[ignore = "lone-lane vote: run on #855 with --ignored"]
 fn mask_world_lone_smoke() {
     let mut world = World::new();
     let mut coverage = Coverage::default();
@@ -1726,12 +1728,12 @@ fn check_degrade_seed(seed: u64) -> Result<Option<bool>> {
 /// head either continues on dense (the GATE DEGRADE path) or fails closed
 /// before any launch; both are uniform and split-free.
 ///
-/// Ignored on main: without the pre-staging agreement `decode_step_ready`
+/// Ignored on main: without #854's pre-staging agreement `decode_step_ready`
 /// takes the scripted replay before it reads the installed plan, so every seed
-/// is skipped. Run it with `--ignored` on the / heads, where it
+/// is skipped. Run it with `--ignored` on the #854/#855 heads, where it
 /// verifies the degrade path.
 #[test]
-#[ignore = "needs the pre-staging agreement"]
+#[ignore = "needs the pre-staging agreement (#854); inactive on main"]
 fn mask_world_degrade_smoke() {
     for seed in 0..4 {
         check_degrade_seed(3_000_000 + seed).unwrap_or_else(|error| panic!("{error:#}"));

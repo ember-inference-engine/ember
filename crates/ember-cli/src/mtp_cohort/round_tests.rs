@@ -1,4 +1,7 @@
 //! Deterministic property tests for the bounded whole-wave round planner.
+//!
+//! These are unit tests of the pure planner (`super`), not of the serving
+//! boundary. Every timing is a fixture input; no test claims a device receipt.
 
 use super::*;
 
@@ -93,10 +96,16 @@ fn input_with_alpha<'a, 'curve>(
     }
 }
 
-fn coverage(groups: &[Group]) -> u64 {
-    groups.iter().fold(0u64, |mask, group| mask | group.mask)
+fn coverage(groups: &[Group]) -> LaneMask {
+    groups
+        .iter()
+        .fold(LaneMask::EMPTY, |mask, group| mask | group.mask)
 }
 
+/// Eight, sixteen and thirty-two live lanes all get one complete packed
+/// partition: no lane is left out, and the price is the sum of the groups' own
+/// measured walls. These are the widths nobody has designed (the ticket's
+/// 8/16/32), and this pins the all-lane denominator.
 #[test]
 fn a_complete_sweep_prices_eight_sixteen_and_thirty_two_lanes() {
     for lanes in [8usize, 16, 32] {
@@ -115,7 +124,7 @@ fn a_complete_sweep_prices_eight_sixteen_and_thirty_two_lanes() {
             plan_round(&input(&wave, &shapes, &dense, false)).expect("a complete partition plans");
         assert!(!plan.dense);
         assert_eq!(plan.groups.len(), lanes / 8);
-        let mut mask = 0u64;
+        let mut mask = LaneMask::EMPTY;
         for group in &plan.groups {
             assert_eq!(group.kind, GroupKind::Packed);
             assert_eq!(group.shape, Some(0));
@@ -209,9 +218,8 @@ fn a_lane_at_the_wait_bound_goes_first_in_the_packed_cohort() {
     assert_eq!(plan.groups.len(), 2, "{:?}", plan.groups);
     assert_eq!(plan.groups[0].kind, GroupKind::Packed);
     assert_eq!(plan.groups[0].mask, 0b0011);
-    assert_ne!(
-        plan.groups[0].mask & 1,
-        0,
+    assert!(
+        plan.groups[0].mask.contains(0),
         "the starved lane is in the cohort"
     );
     assert_eq!(plan.groups[1].kind, GroupKind::WidthOne);
@@ -912,7 +920,7 @@ fn a_bounded_sweep_keeps_a_complete_partition_at_every_width() {
                     assert_eq!(group.shape, None);
                     assert!(group.lengths.iter().all(|&length| length <= 1));
                     for (position, lane) in wave.iter().enumerate() {
-                        if group.mask & (1u64 << position) != 0 {
+                        if group.mask.contains(position) {
                             assert!(!lane.width_one);
                         }
                     }
@@ -920,7 +928,7 @@ fn a_bounded_sweep_keeps_a_complete_partition_at_every_width() {
                 GroupKind::WidthOne => {
                     assert!(group.shape.is_some());
                     for (position, lane) in wave.iter().enumerate() {
-                        if group.mask & (1u64 << position) != 0 {
+                        if group.mask.contains(position) {
                             assert!(lane.speculable);
                         }
                     }
@@ -930,14 +938,14 @@ fn a_bounded_sweep_keeps_a_complete_partition_at_every_width() {
                     let graph = shapes[index];
                     assert!(lanes <= graph.batch);
                     for (position, lane) in wave.iter().enumerate() {
-                        if group.mask & (1u64 << position) != 0 {
+                        if group.mask.contains(position) {
                             assert!(lane.speculable);
                             assert!(!lane.width_one);
                         }
                     }
                     if !graph.device_prefix {
                         let rows: usize = (0..n)
-                            .filter(|&position| group.mask & (1u64 << position) != 0)
+                            .filter(|&position| group.mask.contains(position))
                             .map(|position| group.lengths[position])
                             .sum();
                         assert!(rows <= graph.packed);
@@ -958,7 +966,7 @@ fn a_bounded_sweep_keeps_a_complete_partition_at_every_width() {
             if lane.width_one {
                 assert!(
                     plan.groups.iter().any(|group| {
-                        group.kind == GroupKind::WidthOne && group.mask & (1u64 << position) != 0
+                        group.kind == GroupKind::WidthOne && group.mask.contains(position)
                     }),
                     "pinned lane {position} at width one"
                 );
@@ -966,7 +974,7 @@ fn a_bounded_sweep_keeps_a_complete_partition_at_every_width() {
             if !lane.speculable {
                 assert!(
                     plan.groups.iter().any(|group| {
-                        group.kind == GroupKind::Dense && group.mask & (1u64 << position) != 0
+                        group.kind == GroupKind::Dense && group.mask.contains(position)
                     }),
                     "no-sidecar lane {position} dense"
                 );
@@ -981,7 +989,7 @@ fn a_bounded_sweep_keeps_a_complete_partition_at_every_width() {
             {
                 assert!(
                     !plan.groups.iter().any(|group| {
-                        group.kind == GroupKind::Dense && group.mask & (1u64 << position) != 0
+                        group.kind == GroupKind::Dense && group.mask.contains(position)
                     }),
                     "scenario {scenario}: forced lane {position} was demoted"
                 );
@@ -996,7 +1004,7 @@ fn a_bounded_sweep_keeps_a_complete_partition_at_every_width() {
             }
             if wave.iter().all(|lane| lane.speculable) {
                 let width_one = WidthOne::new(&input, n);
-                if let Some(micros) = width_one.wall[n] {
+                if let Some(micros) = width_one.wall(n) {
                     assert!(
                         plan.rate + 1e-6 >= n as f64 * 1e6 / micros as f64,
                         "scenario {scenario}: cheaper than the all-width-one cover"
@@ -1013,6 +1021,11 @@ fn a_bounded_sweep_keeps_a_complete_partition_at_every_width() {
 // tests exercise the pure chooser; they do not claim a device receipt or a
 // native P.
 
+/// Four lawful lanes with a cold P8 rung, a measured P13 and a measured P20:
+/// the policy takes P8 even though both wider rungs carry a wall. This is the
+/// boundary against #1004's measured-rate ranking (which would compare walls
+/// and could take a wider rung) and against the forecast P20 the shipping
+/// masked-cohort planner mostly chose in the measured C4 trace.
 #[test]
 fn c4_policy_takes_the_cold_eight_row_rung_over_measured_wider_rungs() {
     let curves = repeated_curves(0.5, 7, 4);
@@ -1172,4 +1185,84 @@ fn c4_policy_does_not_rank_the_dense_cover() {
         .expect("the C4 plan is not a dense candidate");
     assert_eq!(plan.groups[0].kind, GroupKind::Packed);
     assert!(!plan.dense);
+}
+
+/// Slice 3 (`docs/history/step-law-roof-998.md`): `plan_round` covers 128,
+/// 256, and 512 live lanes across packed, width-one (`step > 255`), and dense
+/// paths with zero overlaps and zero 8-bit `Slot::tie` or `WidthOne::step`
+/// truncation.
+#[test]
+fn plan_round_partitions_128_256_and_512_lanes_with_exact_mask_and_width_one_steps() {
+    for &live in &[128usize, 256, 320, 512] {
+        let curves: Vec<Vec<f64>> = (0..live)
+            .map(|lane| {
+                let base = if lane >= 256 { 0.90 } else { 0.40 };
+                curve(base, 8)
+            })
+            .collect();
+        let wave: Vec<WaveLane<'_>> = curves.iter().map(|c| wave_lane(c.as_slice(), 8)).collect();
+        let shapes = [
+            shape(live, 8, live * 4, false, Some(22_000)),
+            shape(live, 1, live, true, Some(18_000)),
+        ];
+        let dense = no_dense(live);
+        let plan =
+            plan_round(&input(&wave, &shapes, &dense, false)).expect("wide wave plans cleanly");
+        assert_eq!(coverage(&plan.groups), LaneMask::all(live));
+        assert_eq!(plan.groups.len(), 1);
+        assert_eq!(plan.groups[0].kind, GroupKind::Packed);
+        assert_eq!(plan.groups[0].lengths.iter().sum::<usize>(), live * 4);
+        if live > 256 {
+            let high_rows: usize = plan.groups[0].lengths[256..].iter().sum();
+            let low_rows: usize = plan.groups[0].lengths[..256].iter().sum();
+            assert!(
+                high_rows as f64 / (live - 256) as f64 > low_rows as f64 / 256.0 + 1.0,
+                "Slot::tie must preserve lanes >= 256"
+            );
+        }
+
+        // Also exercise `WidthOne::step > 255` (all lanes pinned to width one).
+        let pinned_wave: Vec<WaveLane<'_>> = curves
+            .iter()
+            .map(|c| WaveLane {
+                width_one: true,
+                ..wave_lane(c.as_slice(), 8)
+            })
+            .collect();
+        let w1_plan = plan_round(&input(&pinned_wave, &shapes, &dense, false))
+            .expect("pinned 512-lane wave plans width-one without u8 step wrap");
+        assert_eq!(coverage(&w1_plan.groups), LaneMask::all(live));
+        assert_eq!(w1_plan.groups.len(), 1);
+        assert_eq!(w1_plan.groups[0].kind, GroupKind::WidthOne);
+        assert_eq!(w1_plan.groups[0].mask.count_ones() as usize, live);
+    }
+}
+
+#[test]
+fn c4_policy_plans_export2_w6_reserving_rung_and_prefers_wider_width_on_equal_packed() {
+    let curves = repeated_curves(0.65, 5, 4);
+    let wave_lanes = lanes(&curves, 6);
+    let w6_shapes = [
+        shape(4, 6, 5, true, None),
+        shape(4, 6, 8, true, None),
+        shape(4, 6, 13, true, Some(11_000)),
+    ];
+    let plan = plan_c4_round(&input(&wave_lanes, &w6_shapes, &no_dense(4), true), 256)
+        .expect("Export 2+ W=6/D=5 C4 reserving rung plans");
+    assert_eq!(plan.groups.len(), 1);
+    assert_eq!(plan.groups[0].kind, GroupKind::Packed);
+    assert_eq!(plan.groups[0].shape, Some(1), "P8 is the smallest >= 8");
+    assert_eq!(plan.groups[0].lengths, [6, 6, 6, 6]);
+
+    // On a mixed [1, 6, 8] catalogue with equal P=8 rungs, prefer the wider W=8 capture.
+    let curves8 = repeated_curves(0.65, 7, 4);
+    let wave_lanes8 = lanes(&curves8, 8);
+    let mixed_shapes = [shape(4, 6, 8, true, None), shape(4, 8, 8, true, None)];
+    let mixed_plan = plan_c4_round(&input(&wave_lanes8, &mixed_shapes, &no_dense(4), true), 256)
+        .expect("mixed W=6/W=8 catalogue plans");
+    assert_eq!(
+        mixed_plan.groups[0].shape,
+        Some(1),
+        "W=8 wins over W=6 at equal P=8"
+    );
 }

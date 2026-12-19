@@ -9,7 +9,8 @@
 //! * the **live-lane distribution** (successful world rounds by the live-lane
 //!   count at round start);
 //! * the **shape mix** at each count (one dense key, or the executed signed
-//!   graph's `B`/`W`/`P`);
+//!   graph's `B`/`W`/`P`, suffixed `v`/`p` for a split verifier/proposal
+//!   because those can sign the same extents as a fused graph);
 //! * committed **tokens per launch** and per **signed packed row**;
 //! * the share of **probe rounds** and of rounds whose executed plan was
 //!   priced in the previous round's **device window**.
@@ -55,7 +56,12 @@
 //! so summing four ranks would multiply every numerator and denominator; a
 //! follower has `None` and emits no `ember_planner_*` series (not zeros). A
 //! rank-local single-request `run_mtp` boot is also rank 0 and feeds the same
-//! transaction one round at a time.
+//! transaction one round at a time. On a DP-EP boot the wave elects one signed
+//! graph for every owner but each rank submits its own lanes, so the leader's
+//! row is keyed by its own live-lane count and its token totals are the
+//! leader's committed share; the graph may be wider than that count (padded),
+//! which `tokens/packed row` prices as the leader's utilisation of the rows it
+//! allocated.
 //!
 //! The hot path is two `Cell`-sized flags per round, one bounded `Vec` scan per
 //! launch, and no per-round allocation once the lane row's shape keys exist;
@@ -68,7 +74,6 @@
 //! per-round records are kept or written.
 
 use super::*;
-use std::fmt::Write as _;
 
 // `Shape`, `ShapeKey` and `write_shape_metric` are shared with
 // `device_perf`: the round-time and launch-count families must label a launch
@@ -201,16 +206,13 @@ impl PlannerSummary {
         packed: usize,
         tokens: usize,
         probe: bool,
+        family: ShapeFamily,
     ) {
         if self.pending_lanes == 0 || batch == 0 || width == 0 {
             return;
         }
         self.pending.push(PendingLaunch {
-            shape: Shape::Spec(ShapeKey {
-                batch,
-                width,
-                packed,
-            }),
+            shape: Shape::split(family, batch, width, packed),
             tokens: u64::try_from(tokens).unwrap_or(u64::MAX),
         });
         self.pending_probe |= probe;
@@ -285,68 +287,82 @@ impl PlannerSummary {
         if !self.any() {
             return;
         }
+        let write_lane_u64 = |body: &mut String, prefix: &str, lanes: usize, value: u64| {
+            body.push_str(prefix);
+            protocols::push_u64_str(body, lanes as u64);
+            body.push_str("\"} ");
+            protocols::push_u64_str(body, value);
+            body.push('\n');
+        };
+        let write_lane_f64 = |body: &mut String, prefix: &str, lanes: usize, value: f64| {
+            body.push_str(prefix);
+            protocols::push_u64_str(body, lanes as u64);
+            body.push_str("\"} ");
+            protocols::push_f64_fixed6_str(body, value);
+            body.push('\n');
+        };
         body.push_str(
             "# HELP ember_planner_world_rounds_total Successful world decode rounds by the live-lane count at round start (rank 0 only; a failed round is excluded).\n\
              # TYPE ember_planner_world_rounds_total counter\n",
         );
         for (lanes, row) in self.rows() {
-            writeln!(
+            write_lane_u64(
                 body,
-                "ember_planner_world_rounds_total{{lanes=\"{lanes}\"}} {}",
-                row.rounds
-            )
-            .expect("write to String");
+                "ember_planner_world_rounds_total{lanes=\"",
+                lanes,
+                row.rounds,
+            );
         }
         body.push_str(
             "# HELP ember_planner_probe_rounds_total Successful rounds in which at least one committed speculative launch was an unmeasured/exploration probe.\n\
              # TYPE ember_planner_probe_rounds_total counter\n",
         );
         for (lanes, row) in self.rows() {
-            writeln!(
+            write_lane_u64(
                 body,
-                "ember_planner_probe_rounds_total{{lanes=\"{lanes}\"}} {}",
-                row.probe_rounds
-            )
-            .expect("write to String");
+                "ember_planner_probe_rounds_total{lanes=\"",
+                lanes,
+                row.probe_rounds,
+            );
         }
         body.push_str(
             "# HELP ember_planner_device_window_rounds_total Successful rounds whose executed plan was priced during the previous round's device window.\n\
              # TYPE ember_planner_device_window_rounds_total counter\n",
         );
         for (lanes, row) in self.rows() {
-            writeln!(
+            write_lane_u64(
                 body,
-                "ember_planner_device_window_rounds_total{{lanes=\"{lanes}\"}} {}",
-                row.device_window_rounds
-            )
-            .expect("write to String");
+                "ember_planner_device_window_rounds_total{lanes=\"",
+                lanes,
+                row.device_window_rounds,
+            );
         }
         body.push_str(
             "# HELP ember_planner_probe_round_share Probe rounds divided by successful world rounds at this live-lane count (a known zero when the denominator is non-zero).\n\
              # TYPE ember_planner_probe_round_share gauge\n",
         );
         for (lanes, row) in self.rows() {
-            writeln!(
+            write_lane_f64(
                 body,
-                "ember_planner_probe_round_share{{lanes=\"{lanes}\"}} {:.6}",
-                row.probe_rounds as f64 / row.rounds as f64
-            )
-            .expect("write to String");
+                "ember_planner_probe_round_share{lanes=\"",
+                lanes,
+                row.probe_rounds as f64 / row.rounds as f64,
+            );
         }
         body.push_str(
             "# HELP ember_planner_device_window_round_share Device-window rounds divided by successful world rounds at this live-lane count (a known zero when the denominator is non-zero).\n\
              # TYPE ember_planner_device_window_round_share gauge\n",
         );
         for (lanes, row) in self.rows() {
-            writeln!(
+            write_lane_f64(
                 body,
-                "ember_planner_device_window_round_share{{lanes=\"{lanes}\"}} {:.6}",
-                row.device_window_rounds as f64 / row.rounds as f64
-            )
-            .expect("write to String");
+                "ember_planner_device_window_round_share{lanes=\"",
+                lanes,
+                row.device_window_rounds as f64 / row.rounds as f64,
+            );
         }
         body.push_str(
-            "# HELP ember_planner_launch_shapes_total Committed launch groups by live-lane count and signed shape: dense, or b<B>w<W>p<P> for an executed speculative graph (signed batch B, verification width W, packed row budget P).\n\
+            "# HELP ember_planner_launch_shapes_total Committed launch groups by live-lane count and signed shape: dense, or b<B>w<W>p<P> for an executed speculative graph (signed batch B, verification width W, packed row budget P). A split verifier appends v and a split proposal p, because either can sign a fused graph's extents.\n\
              # TYPE ember_planner_launch_shapes_total counter\n",
         );
         for (lanes, shape, tally) in self.shape_series() {
@@ -392,12 +408,12 @@ impl PlannerSummary {
         );
         for (lanes, row) in self.rows() {
             if row.spec_launches != 0 {
-                writeln!(
+                write_lane_f64(
                     body,
-                    "ember_planner_tokens_per_spec_launch{{lanes=\"{lanes}\"}} {:.6}",
-                    row.spec_tokens as f64 / row.spec_launches as f64
-                )
-                .expect("write to String");
+                    "ember_planner_tokens_per_spec_launch{lanes=\"",
+                    lanes,
+                    row.spec_tokens as f64 / row.spec_launches as f64,
+                );
             }
         }
         body.push_str(
@@ -406,14 +422,144 @@ impl PlannerSummary {
         );
         for (lanes, row) in self.rows() {
             if row.packed_rows != 0 {
-                writeln!(
+                write_lane_f64(
                     body,
-                    "ember_planner_tokens_per_packed_row{{lanes=\"{lanes}\"}} {:.6}",
-                    row.spec_tokens as f64 / row.packed_rows as f64
-                )
-                .expect("write to String");
+                    "ember_planner_tokens_per_packed_row{lanes=\"",
+                    lanes,
+                    row.spec_tokens as f64 / row.packed_rows as f64,
+                );
             }
         }
+    }
+
+    /// Append the same series directly into a compact JSON object buffer whose
+    /// closing `}` has not yet been written (zero DOM and zero per-series
+    /// `String` allocations).
+    pub(crate) fn write_json_entries(&self, out: &mut String, has_existing_fields: bool) -> bool {
+        let mut has_fields = has_existing_fields;
+        let write_lane_u64 =
+            |out: &mut String, has_fields: &mut bool, prefix: &str, lanes: usize, value: u64| {
+                if *has_fields {
+                    out.push(',');
+                }
+                *has_fields = true;
+                out.push_str(prefix);
+                protocols::push_u64_str(out, lanes as u64);
+                out.push_str("\\\"}\":");
+                protocols::push_u64_str(out, value);
+            };
+        let write_lane_f64 =
+            |out: &mut String, has_fields: &mut bool, prefix: &str, lanes: usize, value: f64| {
+                if *has_fields {
+                    out.push(',');
+                }
+                *has_fields = true;
+                out.push_str(prefix);
+                protocols::push_u64_str(out, lanes as u64);
+                out.push_str("\\\"}\":");
+                protocols::push_json_f64_str(out, value);
+            };
+        for (lanes, row) in self.rows() {
+            write_lane_u64(
+                out,
+                &mut has_fields,
+                "\"ember_planner_world_rounds_total{lanes=\\\"",
+                lanes,
+                row.rounds,
+            );
+            write_lane_u64(
+                out,
+                &mut has_fields,
+                "\"ember_planner_probe_rounds_total{lanes=\\\"",
+                lanes,
+                row.probe_rounds,
+            );
+            write_lane_u64(
+                out,
+                &mut has_fields,
+                "\"ember_planner_device_window_rounds_total{lanes=\\\"",
+                lanes,
+                row.device_window_rounds,
+            );
+            write_lane_f64(
+                out,
+                &mut has_fields,
+                "\"ember_planner_probe_round_share{lanes=\\\"",
+                lanes,
+                row.probe_rounds as f64 / row.rounds as f64,
+            );
+            write_lane_f64(
+                out,
+                &mut has_fields,
+                "\"ember_planner_device_window_round_share{lanes=\\\"",
+                lanes,
+                row.device_window_rounds as f64 / row.rounds as f64,
+            );
+            if row.spec_launches != 0 {
+                write_lane_f64(
+                    out,
+                    &mut has_fields,
+                    "\"ember_planner_tokens_per_spec_launch{lanes=\\\"",
+                    lanes,
+                    row.spec_tokens as f64 / row.spec_launches as f64,
+                );
+            }
+            if row.packed_rows != 0 {
+                write_lane_f64(
+                    out,
+                    &mut has_fields,
+                    "\"ember_planner_tokens_per_packed_row{lanes=\\\"",
+                    lanes,
+                    row.spec_tokens as f64 / row.packed_rows as f64,
+                );
+            }
+        }
+        let write_shape_u64 = |out: &mut String,
+                               has_fields: &mut bool,
+                               prefix: &str,
+                               lanes: usize,
+                               shape: Shape,
+                               value: u64| {
+            if *has_fields {
+                out.push(',');
+            }
+            *has_fields = true;
+            out.push_str(prefix);
+            protocols::push_u64_str(out, lanes as u64);
+            out.push_str("\\\",shape=\\\"");
+            shape.write_key(out);
+            out.push_str("\\\"}\":");
+            protocols::push_u64_str(out, value);
+        };
+        for (lanes, shape, tally) in self.shape_series() {
+            write_shape_u64(
+                out,
+                &mut has_fields,
+                "\"ember_planner_launch_shapes_total{lanes=\\\"",
+                lanes,
+                shape,
+                tally.launches,
+            );
+            write_shape_u64(
+                out,
+                &mut has_fields,
+                "\"ember_planner_launch_tokens_total{lanes=\\\"",
+                lanes,
+                shape,
+                tally.tokens,
+            );
+            if tally.packed_rows != 0 {
+                write_shape_u64(
+                    out,
+                    &mut has_fields,
+                    "\"ember_planner_launch_packed_rows_total{lanes=\\\"",
+                    lanes,
+                    shape,
+                    tally.packed_rows,
+                );
+            }
+        }
+        has_fields
     }
 
     /// Add the same series to the JSON document. Keys use the labelled
@@ -538,9 +684,10 @@ impl Serving {
         packed: usize,
         tokens: usize,
         probe: bool,
+        family: ShapeFamily,
     ) {
         if let Some(summary) = self.planner_summary.as_mut() {
-            summary.note_spec(batch, width, packed, tokens, probe);
+            summary.note_spec(batch, width, packed, tokens, probe, family);
         }
     }
 
@@ -567,8 +714,8 @@ mod tests {
     fn a_successful_round_is_grouped_by_live_lane_count_and_signed_shape() {
         let mut summary = PlannerSummary::default();
         summary.begin_round(4);
-        summary.note_spec(4, 8, 32, 5, false);
-        summary.note_spec(4, 1, 4, 1, false);
+        summary.note_spec(4, 8, 32, 5, false, ShapeFamily::Fused);
+        summary.note_spec(4, 1, 4, 1, false, ShapeFamily::Fused);
         summary.note_dense(4);
         summary.finish_round(true);
         let text = body(&summary);
@@ -624,18 +771,52 @@ mod tests {
         );
     }
 
+    /// A package can sign a fused graph and a split verifier with the same
+    /// `(B, W, P)`. The committed launches are different graphs, so their
+    /// yield must not share a bucket.
+    #[test]
+    fn a_split_verifier_and_a_fused_graph_with_the_same_extents_keep_their_own_yield() {
+        let mut summary = PlannerSummary::default();
+        summary.begin_round(6);
+        summary.note_spec(6, 8, 48, 7, false, ShapeFamily::Fused);
+        summary.note_spec(6, 8, 48, 9, false, ShapeFamily::Verify);
+        summary.finish_round(true);
+        let text = body(&summary);
+        assert!(
+            text.contains("ember_planner_launch_shapes_total{lanes=\"6\",shape=\"b6w8p48\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("ember_planner_launch_shapes_total{lanes=\"6\",shape=\"b6w8p48v\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("ember_planner_launch_tokens_total{lanes=\"6\",shape=\"b6w8p48\"} 7"),
+            "{text}"
+        );
+        assert!(
+            text.contains("ember_planner_launch_tokens_total{lanes=\"6\",shape=\"b6w8p48v\"} 9"),
+            "{text}"
+        );
+        // The lane row still prices both committed launches together.
+        assert!(
+            text.contains("ember_planner_tokens_per_spec_launch{lanes=\"6\"} 8.000000"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn a_failed_round_contributes_no_launch_token_or_share() {
         let mut summary = PlannerSummary::default();
         summary.begin_round(8);
-        summary.note_spec(8, 8, 64, 9, true);
+        summary.note_spec(8, 8, 64, 9, true, ShapeFamily::Fused);
         summary.finish_round(false);
         assert!(
             body(&summary).is_empty(),
             "a failed round is not a zero row"
         );
         summary.begin_round(8);
-        summary.note_spec(8, 8, 64, 9, false);
+        summary.note_spec(8, 8, 64, 9, false, ShapeFamily::Fused);
         summary.finish_round(true);
         let text = body(&summary);
         assert!(
@@ -656,14 +837,14 @@ mod tests {
     fn probe_and_device_window_shares_use_successful_rounds_as_the_denominator() {
         let mut summary = PlannerSummary::default();
         summary.begin_round(8);
-        summary.note_spec(8, 8, 64, 7, true);
+        summary.note_spec(8, 8, 64, 7, true, ShapeFamily::Fused);
         summary.finish_round(true);
         summary.begin_round(8);
-        summary.note_spec(8, 8, 64, 8, false);
+        summary.note_spec(8, 8, 64, 8, false, ShapeFamily::Fused);
         summary.note_device_window();
         summary.finish_round(true);
         summary.begin_round(8);
-        summary.note_spec(8, 8, 64, 9, false);
+        summary.note_spec(8, 8, 64, 9, false, ShapeFamily::Fused);
         summary.finish_round(false);
         let text = body(&summary);
         assert!(
@@ -697,7 +878,7 @@ mod tests {
         let mut summary = PlannerSummary::default();
         for _ in 0..100 {
             summary.begin_round(16);
-            summary.note_spec(16, 8, 128, 4, false);
+            summary.note_spec(16, 8, 128, 4, false, ShapeFamily::Fused);
             summary.finish_round(true);
         }
         assert_eq!(summary.lanes[16].shapes.len(), 1);
@@ -751,7 +932,7 @@ mod tests {
     fn the_metrics_wrappers_add_the_series_only_when_a_leader_summary_exists() {
         let mut summary = PlannerSummary::default();
         summary.begin_round(4);
-        summary.note_spec(4, 8, 32, 2, false);
+        summary.note_spec(4, 8, 32, 2, false, ShapeFamily::Fused);
         summary.finish_round(true);
         let text = metrics_body_serving_with_summary(
             &Metrics::default(),
@@ -795,7 +976,7 @@ mod tests {
     fn a_live_width_above_the_compact_mask_keeps_its_own_row() {
         let mut summary = PlannerSummary::default();
         summary.begin_round(65);
-        summary.note_spec(65, 1, 65, 3, false);
+        summary.note_spec(65, 1, 65, 3, false, ShapeFamily::Fused);
         summary.finish_round(true);
         let text = body(&summary);
         assert!(
@@ -814,13 +995,13 @@ mod tests {
     fn a_narrower_round_after_a_wide_one_does_not_truncate_the_wide_row() {
         let mut summary = PlannerSummary::default();
         summary.begin_round(65);
-        summary.note_spec(65, 1, 65, 3, false);
+        summary.note_spec(65, 1, 65, 3, false, ShapeFamily::Fused);
         summary.finish_round(true);
         summary.begin_round(1);
-        summary.note_spec(1, 8, 8, 2, false);
+        summary.note_spec(1, 8, 8, 2, false, ShapeFamily::Fused);
         summary.finish_round(true);
         summary.begin_round(65);
-        summary.note_spec(65, 1, 65, 4, false);
+        summary.note_spec(65, 1, 65, 4, false, ShapeFamily::Fused);
         summary.finish_round(true);
         assert_eq!(summary.lanes.len(), 66, "the 65 row was retained");
         assert_eq!(summary.lanes[65].rounds, 2);
@@ -850,13 +1031,13 @@ mod tests {
         let mut one = PlannerSummary::default();
         for _ in 0..1_000 {
             one.begin_round(8);
-            one.note_spec(8, 8, 64, 9, false);
+            one.note_spec(8, 8, 64, 9, false, ShapeFamily::Fused);
             one.finish_round(true);
         }
         let started = Instant::now();
         for _ in 0..ROUNDS {
             one.begin_round(8);
-            one.note_spec(8, 8, 64, 9, false);
+            one.note_spec(8, 8, 64, 9, false, ShapeFamily::Fused);
             one.finish_round(true);
         }
         let one_ns = started.elapsed().as_secs_f64() * 1e9 / ROUNDS as f64;
@@ -864,9 +1045,9 @@ mod tests {
         let mut several = PlannerSummary::default();
         for _ in 0..1_000 {
             several.begin_round(8);
-            several.note_spec(8, 8, 64, 9, false);
-            several.note_spec(4, 8, 32, 5, false);
-            several.note_spec(2, 1, 2, 1, true);
+            several.note_spec(8, 8, 64, 9, false, ShapeFamily::Fused);
+            several.note_spec(4, 8, 32, 5, false, ShapeFamily::Fused);
+            several.note_spec(2, 1, 2, 1, true, ShapeFamily::Fused);
             several.note_dense(2);
             several.note_device_window();
             several.finish_round(true);
@@ -874,9 +1055,9 @@ mod tests {
         let started = Instant::now();
         for _ in 0..ROUNDS {
             several.begin_round(8);
-            several.note_spec(8, 8, 64, 9, false);
-            several.note_spec(4, 8, 32, 5, false);
-            several.note_spec(2, 1, 2, 1, true);
+            several.note_spec(8, 8, 64, 9, false, ShapeFamily::Fused);
+            several.note_spec(4, 8, 32, 5, false, ShapeFamily::Fused);
+            several.note_spec(2, 1, 2, 1, true, ShapeFamily::Fused);
             several.note_dense(2);
             several.note_device_window();
             several.finish_round(true);

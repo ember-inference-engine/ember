@@ -1,3 +1,4 @@
+//! The `lookahead` streaming tests; split out of `lookahead.rs` unchanged.
 use super::*;
 
 /// The production Chat route reports the reference `completion_tokens_details`
@@ -7,9 +8,16 @@ use super::*;
 #[test]
 fn production_chat_reasoning_usage_matches_buffered_and_sse() {
     let (_tokenizer, ids) = replay_tokenizer();
-    for (text, reasoning, answer) in [
-        ("reason</think>answer", 14u64, "answer"),
-        ("answer", 0, "answer"),
+    for (text, enable_thinking, reasoning, expected_reasoning, answer) in [
+        (
+            "reason</think>answer",
+            true,
+            14u64,
+            Some("reason"),
+            "answer",
+        ),
+        ("thought", true, 7u64, Some("thought"), ""),
+        ("answer", false, 0u64, None, "answer"),
     ] {
         let tokens = text.chars().map(|ch| ids[&ch]).collect::<Vec<_>>();
         let mut serving = replay_serving(false, &tokens, true);
@@ -18,7 +26,7 @@ fn production_chat_reasoning_usage_matches_buffered_and_sse() {
             "/v1/chat/completions",
             serde_json::json!({
                 "messages": [{"role": "user", "content": "hi"}],
-                "enable_thinking": true,
+                "enable_thinking": enable_thinking,
                 "max_tokens": 32,
                 "stream_options": {"include_usage": true}
             }),
@@ -40,30 +48,23 @@ fn production_chat_reasoning_usage_matches_buffered_and_sse() {
             buffered["choices"][0]["message"]["content"], answer,
             "{text}"
         );
-        // The stream and the buffered body publish the same two regions:
-        // `reasoning_content` for the preamble and `content` for the answer.
-        // Before the plain sink published the whole visible
-        // prefix, marker included, as content.
+        // The stream and the buffered body publish the same two regions in
+        // every case: closed thinking, unclosed prompt-opened thinking, and
+        // non-thinking answers (#2008).
         let streamed_reasoning: String = frames
             .iter()
             .filter_map(|frame| frame["choices"][0]["delta"]["reasoning_content"].as_str())
             .collect();
-        let expected_reasoning = buffered["choices"][0]["message"]
+        let buffered_reasoning = buffered["choices"][0]["message"]
             .get("reasoning_content")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        if reasoning > 0 {
-            assert_eq!(content, answer, "{text}");
-            assert_eq!(streamed_reasoning, expected_reasoning, "{text}");
-        } else {
-            // A turn that opened thinking and never closed it is the one
-            // deliberate stream/buffered difference: the first-token rule
-            // published the preamble as reasoning before the close was
-            // known, and a byte cannot be retracted.
-            assert_eq!(content, "", "{text}: {frames:?}");
-            assert_eq!(streamed_reasoning, answer, "{text}");
-            assert!(expected_reasoning.is_empty(), "{text}");
-        }
+            .and_then(|value| value.as_str());
+        assert_eq!(buffered_reasoning, expected_reasoning, "{text}: {buffered}");
+        assert_eq!(content, answer, "{text}: {frames:?}");
+        assert_eq!(
+            streamed_reasoning,
+            expected_reasoning.unwrap_or(""),
+            "{text}: {frames:?}"
+        );
         assert!(!content.contains("</think>"), "{text}: {content:?}");
         // The first delta carries the assistant role, whichever region it
         // opens.
@@ -72,19 +73,6 @@ fn production_chat_reasoning_usage_matches_buffered_and_sse() {
             "{text}: {frames:?}"
         );
         assert_eq!(finish.as_deref(), Some("stop"), "{text}");
-        if reasoning > 0 {
-            assert_eq!(
-                buffered["choices"][0]["message"]["reasoning_content"], "reason",
-                "{text}"
-            );
-        } else {
-            assert!(
-                buffered["choices"][0]["message"]
-                    .get("reasoning_content")
-                    .is_none(),
-                "an ordinary answer publishes no reasoning: {text}"
-            );
-        }
         let streamed_usage = frames
             .iter()
             .rev()
@@ -99,14 +87,11 @@ fn production_chat_reasoning_usage_matches_buffered_and_sse() {
     }
 }
 
-/// A turn that never closes keeps its bytes: at finalisation the marker
-/// holdback and `trim_end` release the suffix they withheld, so when no
-/// client stop string cuts the turn the concatenation of the stream's
-/// `reasoning_content` and `content` equals the buffered
-/// `reasoning_content + content` byte for byte. The region assignment of
-/// an unclosed turn stays the documented divergence (the stream published
-/// it as reasoning); only the bytes are not dropped. The stop-string case
-/// is pinned separately by
+/// A turn that never closes keeps its bytes and its region assignment: at
+/// finalisation the marker holdback and `trim_end` release the suffix they
+/// withheld, and both buffered and streamed replies report the unclosed
+/// thinking bytes in `reasoning_content` with empty `content` (#2008). The
+/// stop-string case is pinned separately by
 /// `production_chat_stream_stop_string_cuts_an_unclosed_thinking_turn`.
 #[test]
 fn production_chat_stream_releases_the_withheld_thinking_suffix() {
@@ -120,8 +105,8 @@ fn production_chat_stream_releases_the_withheld_thinking_suffix() {
             "answer",
         ),
         ("a</think>b", "a", "b", "a", "b"),
-        ("ans</thi", "ans</thi", "", "", "ans</thi"),
-        ("ans ", "ans ", "", "", "ans "),
+        ("ans</thi", "ans</thi", "", "ans</thi", ""),
+        ("ans ", "ans ", "", "ans ", ""),
     ] {
         let tokens = text.chars().map(|ch| ids[&ch]).collect::<Vec<_>>();
         let mut serving = replay_serving(false, &tokens, true);
@@ -175,11 +160,11 @@ fn production_chat_stream_releases_the_withheld_thinking_suffix() {
 
 /// A client stop string that cuts an unclosed-thinking turn breaks the
 /// byte equality: the optimistic publication had already sent the stop as
-/// `reasoning_content` before finalisation applied the cut. Pins the
-/// current behaviour recorded: the stream is `ansSTOP`
-/// while the buffered body is `content: "ans"` with no reasoning. A byte
-/// once sent cannot be retracted, so equality holds only when no stop
-/// string cuts the turn.
+/// `reasoning_content` before finalisation applied the cut. Both transports
+/// assign the unclosed text to `reasoning_content` with empty `content`:
+/// the stream sent `ansSTOP` while the buffered body cuts at the stop to
+/// `reasoning_content: "ans"`. A byte once sent cannot be retracted, so
+/// equality holds only when no stop string cuts the turn.
 #[test]
 fn production_chat_stream_stop_string_cuts_an_unclosed_thinking_turn() {
     let (_tokenizer, ids) = replay_tokenizer();
@@ -196,10 +181,14 @@ fn production_chat_stream_stop_string_cuts_an_unclosed_thinking_turn() {
         }),
     );
     let message = &buffered["choices"][0]["message"];
-    assert_eq!(message["content"], "ans", "{message}");
-    assert!(
-        message.get("reasoning_content").is_none(),
-        "an unclosed text-marker turn has no buffered reasoning: {message}"
+    assert_eq!(message["content"], "", "{message}");
+    assert_eq!(
+        message["reasoning_content"], "ans",
+        "the buffered body cuts unclosed reasoning at the stop string: {message}"
+    );
+    assert_eq!(
+        buffered["usage"]["completion_tokens_details"]["reasoning_tokens"],
+        3
     );
     let reasoning: String = frames
         .iter()
@@ -230,6 +219,11 @@ fn production_chat_stream_stop_string_cuts_an_unclosed_thinking_turn() {
     assert_eq!(finish.as_deref(), Some("stop"), "{frames:?}");
 }
 
+/// The ticket's wire contract for a streamed chat answer: SSE headers, a
+/// role-carrying first delta, one chunk per delta, the terminal finish
+/// chunk, the usage chunk under `include_usage`, and `[DONE]` last. Drives
+/// the production `handle_request` over a loopback pair with the scripted
+/// engine (no GPU).
 #[test]
 fn production_chat_stream_is_sse_with_role_finish_usage_and_done() {
     let (_tokenizer, ids) = replay_tokenizer();
@@ -490,7 +484,7 @@ fn a_full_stream_queue_cancels_the_batch_lane() {
     }
 }
 
-/// A fake-engine HTTP server for the acceptance transcript. It
+/// A fake-engine HTTP server for the acceptance transcript (docs/321). It
 /// serves two requests through the production `handle_request` with the
 /// scripted engine and no GPU, prints `READY <port>`, and returns. Run it
 /// with
@@ -505,6 +499,8 @@ fn fake_engine_stream_probe_server() {
     let (_tokenizer, ids) = replay_tokenizer();
     let tokens: Vec<u32> = "the sea.".chars().map(|ch| ids[&ch]).collect();
     let mut serving = replay_serving(false, &tokens, true);
+    // The ticket's benchmark request carries `ignore_eos`; the probe boot
+    // accepts it exactly as a `--allow-ignore-eos` GPU boot would.
     serving.allow_ignore_eos = true;
     println!("READY {port}");
     std::io::stdout().flush().expect("flush");
@@ -565,9 +561,14 @@ fn chat_reply_reasoning_usage_is_per_lane() {
     let (tokenizer, ids) = replay_tokenizer();
     let mut serving = replay_serving(false, &[], true);
     serving.render.enable_thinking = Some(true);
-    let request = serde_json::json!({
+    let reasoning_request = serde_json::json!({
         "messages": [{"role": "user", "content": "hi"}],
         "enable_thinking": true,
+        "max_tokens": 32
+    });
+    let plain_request = serde_json::json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "enable_thinking": false,
         "max_tokens": 32
     });
     let resume = crate::contract_stage::Resume {
@@ -587,7 +588,7 @@ fn chat_reply_reasoning_usage_is_per_lane() {
     let reasoning = chat_reply(
         &serving,
         &tokenizer,
-        &request,
+        &reasoning_request,
         "chatcmpl-a",
         &RequestStamp::now(),
         &prompt,
@@ -606,13 +607,32 @@ fn chat_reply_reasoning_usage_is_per_lane() {
     let plain = chat_reply(
         &serving,
         &tokenizer,
-        &request,
+        &plain_request,
         "chatcmpl-b",
         &RequestStamp::now(),
         &prompt,
         &plain_ids,
         &resume,
         true,
+        EosPolicy::default(),
+        plain_ids.len(),
+        None,
+        &[],
+        0.0,
+        &media,
+    )
+    .unwrap()
+    .body;
+    let unclosed = chat_reply(
+        &serving,
+        &tokenizer,
+        &reasoning_request,
+        "chatcmpl-c",
+        &RequestStamp::now(),
+        &prompt,
+        &plain_ids,
+        &resume,
+        false,
         EosPolicy::default(),
         plain_ids.len(),
         None,
@@ -630,6 +650,16 @@ fn chat_reply_reasoning_usage_is_per_lane() {
         plain["usage"]["completion_tokens_details"]["reasoning_tokens"],
         0
     );
+    assert_eq!(
+        unclosed["usage"]["completion_tokens_details"]["reasoning_tokens"],
+        6
+    );
+    assert_eq!(unclosed["choices"][0]["message"]["content"], "");
+    assert_eq!(
+        unclosed["choices"][0]["message"]["reasoning_content"],
+        "answer"
+    );
+    assert_eq!(unclosed["choices"][0]["finish_reason"], "length");
     assert_eq!(
         reasoning["choices"][0]["message"]["content"], "answer",
         "the reasoning lane's answer is its own"

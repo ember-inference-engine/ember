@@ -1,6 +1,7 @@
 //! Batched decode, prefill and speculative staging. Moved out of
 //! `contract_stage.rs` unchanged.
 use super::*;
+use ember_core::stage_contract::SlotMask;
 /// One lane of a batched launch: the request's own slot, state row, position, the
 /// token it just sampled and the pages it owns.
 ///
@@ -151,7 +152,7 @@ pub fn decode_batch_refs(
         seq,
         staging,
         padded_submission_rows,
-        0,
+        SlotMask::EMPTY,
     )
 }
 
@@ -224,7 +225,7 @@ pub(crate) fn decode_batch_compiled_refs_skip_grammar(
     seq: i64,
     staging: DecodeStaging,
     padded_submission_rows: bool,
-    skip_grammar_slots: u64,
+    skip_grammar_slots: SlotMask,
 ) -> Result<(Frame, Report)> {
     let model = &pkg.model;
     let contract = &model.graphs[compiled.contract_idx];
@@ -356,6 +357,7 @@ pub(crate) fn decode_batch_compiled_refs_skip_grammar(
     if !planned.skipped.is_empty() && crate::serve::trace_ladder_enabled() {
         serve_out!("[  warn  ] Batch.   {graph} skipped {:?}", planned.skipped);
     }
+    let bytes = planned.total_bytes();
     let mut writes = planned.writes;
     for w in &mut writes {
         w.launch = 0;
@@ -380,7 +382,7 @@ pub(crate) fn decode_batch_compiled_refs_skip_grammar(
         },
         Report {
             graph: graph.to_string(),
-            #[cfg(test)]
+            bytes,
             skipped: planned.skipped,
             sample: true,
             pending_input: consumes_pending,
@@ -411,7 +413,7 @@ pub fn decode_batch_refs_skip_grammar(
     seq: i64,
     staging: DecodeStaging,
     padded_submission_rows: bool,
-    skip_grammar_slots: u64,
+    skip_grammar_slots: SlotMask,
 ) -> Result<(Frame, Report)> {
     let model = &pkg.model;
     let frontend = &pkg.frontend;
@@ -568,6 +570,7 @@ pub fn decode_batch_refs_skip_grammar(
     if !planned.skipped.is_empty() && crate::serve::trace_ladder_enabled() {
         serve_out!("[  warn  ] Batch.   {graph} skipped {:?}", planned.skipped);
     }
+    let bytes = planned.total_bytes();
     let mut writes = planned.writes;
     for w in &mut writes {
         w.launch = 0;
@@ -604,7 +607,7 @@ pub fn decode_batch_refs_skip_grammar(
         },
         Report {
             graph: graph.to_string(),
-            #[cfg(test)]
+            bytes,
             skipped: planned.skipped,
             sample: true,
             pending_input: consumes_pending_page(contract),
@@ -615,6 +618,1136 @@ pub fn decode_batch_refs_skip_grammar(
             boundary: None,
         },
     ))
+}
+
+/// Borrowed view of one lane inside a multi-request packed prefill launch
+/// (`packed_prefill{B}x{P}` encoder or `terminal_packed_prefill{B}x{P}`
+/// sampling launch).
+#[derive(Clone, Copy, Debug)]
+pub struct PrefillBatchLaneRef<'a> {
+    pub slot: i64,
+    pub state_slot: i64,
+    pub generation: i64,
+    /// Prompt tokens already consumed before this chunk (`prompt_start`).
+    pub consumed: i64,
+    /// Prompt token slice for this chunk (`&ids[prompt_start..prompt_end]`).
+    pub tokens: &'a [u32],
+    /// Physical KV pages owned by this lane.
+    pub pages: &'a [i32],
+    /// Whether this lane samples on this launch (`sample_enabled` row).
+    pub sample: bool,
+    pub sampling: &'a ember_core::stage::Sampling,
+    pub budget: u32,
+    pub eos_count: usize,
+}
+
+/// Stage one multi-request packed prefill launch (`batch_capacity > 1`).
+///
+/// Every `REQUEST_ROW` input (page tables, state-row blocks, grammar masks) is
+/// staged at each lane's physical `slot`; every `SUBMISSION_ROW` array is
+/// staged at compact indices `0..lanes.len()` and padded out to request
+/// capacity (`padded_submission_rows: true`) so dead rows never inherit stale
+/// slot IDs or query lengths; `PACKED_TOKEN` inputs concatenate each lane's
+/// chunk tokens and mRoPE positions back-to-back.
+///
+/// Refuses before launch if any required `SUBMISSION_ROW`, `PACKED_TOKEN`, or
+/// `REQUEST_ROW` input cannot fit its declared buffer, or if sampling lanes
+/// disagree on a graph-shared sampling/budget input.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_batch(
+    pkg: &PackageContracts,
+    plan: &LoadPlan,
+    graph: &str,
+    lanes: &[PrefillBatchLaneRef<'_>],
+    eos: &[u32],
+    seq: i64,
+    execution_rows: u64,
+    skip_grammar_slots: SlotMask,
+) -> Result<(Frame, Report)> {
+    let model = &pkg.model;
+    let frontend = &pkg.frontend;
+    let contract = model
+        .graphs
+        .iter()
+        .find(|c| c.name == graph)
+        .with_context(|| format!("the package declares no graph named {graph}"))?;
+    anyhow::ensure!(
+        kind::is_prefill(contract.kind),
+        "{graph}: expected a prefill graph contract, got kind {}",
+        contract.kind
+    );
+    if lanes.is_empty() {
+        anyhow::bail!("a packed prefill launch needs at least one lane");
+    }
+    if let Some(bad) = lanes.iter().find(|l| l.tokens.is_empty()) {
+        anyhow::bail!(
+            "{graph}: packed prefill lane at slot {} carries zero tokens",
+            bad.slot
+        );
+    }
+    let any_sampling = lanes.iter().any(|l| l.sample);
+    if any_sampling {
+        let shared = shared_sampling_inputs(contract);
+        if !shared.is_empty() {
+            let first = lanes.iter().find(|l| l.sample).unwrap_or(&lanes[0]);
+            if lanes
+                .iter()
+                .filter(|l| l.sample)
+                .any(|l| !l.sampling.same_distribution(first.sampling) || l.budget != first.budget)
+            {
+                anyhow::bail!(
+                    "{graph}: lanes disagree on sampling or budget while the graph shares \
+                     {shared:?}"
+                );
+            }
+        }
+    }
+    let empty: [u32; 0] = [];
+    let empty_pages: [i32; 0] = [];
+    let core_lanes: Vec<ember_core::stage_contract::Lane<'_>> = lanes
+        .iter()
+        .map(|l| ember_core::stage_contract::Lane {
+            slot: l.slot,
+            generation: l.generation,
+            consumed: l.consumed,
+            pending: -1,
+            tokens: l.tokens,
+            pages: l.pages,
+            state_slot: l.state_slot,
+            seed: l.sampling.seed,
+            top_k: l.sampling.top_k,
+            sample: l.sample,
+            eos_count: l.eos_count,
+        })
+        .collect();
+    let first_sampling = lanes.iter().find(|l| l.sample).unwrap_or(&lanes[0]);
+    let ctx = StageCtx {
+        lanes: &core_lanes,
+        compact_request_rows: false,
+        padded_submission_rows: true,
+        slot: 0,
+        generation: 1,
+        seq,
+        tokens: &empty,
+        prompt: &empty,
+        positions_start: 0,
+        consumed: 0,
+        snapshot_consumed: 0,
+        pending: -1,
+        pages: &empty_pages,
+        state_slot: 1,
+        execution_rows: execution_rows.max(1),
+        snapshot_slot: 2,
+        prefix_slot: 1,
+        concurrency: plan.concurrency.max(1),
+        cache: Some(&model.cache),
+        image: None,
+        images: &[],
+        feature_slot: -1,
+        feature_offset: 0,
+        image_token: frontend
+            .image
+            .and_then(|i| i.image_token_id)
+            .or(model.frontend.image_token.map(|t| t as u32))
+            .unwrap_or(ember_core::stage::IMAGE_TOKEN),
+        audio: None,
+        audio_feature_slot: -1,
+        audio_feature_offset: 0,
+        audio_token: 0,
+        sampling: first_sampling.sampling,
+        max_new_tokens: first_sampling.budget,
+        eos_ids: eos,
+        eos_count: first_sampling.eos_count,
+        sample: any_sampling,
+        grammar: None,
+    };
+    let planned = ember_core::stage_contract::plan_graph_skip_resident_masks(
+        contract,
+        plan,
+        &ctx,
+        0,
+        skip_grammar_slots,
+    );
+    if let Some(reason) = planned.capacity_refused() {
+        anyhow::bail!("{graph}: {reason}");
+    }
+    if let Some(skipped) = planned.skipped.iter().find(|name| {
+        contract.inputs.iter().any(|input| {
+            &input.name == *name
+                && matches!(
+                    input.indexing,
+                    ember_core::stage_contract::indexing::SUBMISSION_ROW
+                        | ember_core::stage_contract::indexing::PACKED_TOKEN
+                        | ember_core::stage_contract::indexing::REQUEST_ROW
+                )
+        })
+    }) {
+        anyhow::bail!("{graph}: required packed prefill input {skipped} could not be staged");
+    }
+    let bytes = planned.total_bytes();
+    let mut writes = planned.writes;
+    for w in &mut writes {
+        w.launch = 0;
+    }
+    if any_sampling && !consumes_pending_page(contract) {
+        if let Some(capacity) = plan
+            .buffers
+            .iter()
+            .find(|b| b.name == "request_pending_token")
+            .map(|b| b.capacity)
+        {
+            for lane in lanes.iter().filter(|l| l.sample) {
+                if let Some(write) = sampler_sentinel_write_for_capacity(capacity, 0, lane.slot) {
+                    writes.push(write);
+                }
+            }
+        }
+    }
+    let total_tokens: usize = lanes.iter().map(|l| l.tokens.len()).sum();
+    Ok((
+        Frame {
+            writes,
+            host: Vec::new(),
+            launch_streams: vec![None, None],
+            launches: 1,
+            unresolved: Vec::new(),
+        },
+        Report {
+            graph: graph.to_string(),
+            bytes,
+            skipped: planned.skipped,
+            sample: any_sampling,
+            pending_input: consumes_pending_page(contract),
+            prompt_start: 0,
+            prompt_end: total_tokens,
+            frame: ember_core::stage_contract::completion_frame(plan, seq),
+            sequence: seq,
+            boundary: None,
+        },
+    ))
+}
+
+/// One lane's contract inputs for a lockstep batched exact-resume launch
+/// (`narrow-resume{B}`). Each lane already restored its full prompt and
+/// saved normalized `last_hidden` via `restore*`, so the resume graph stages
+/// zero prompt tokens and samples token 1 at `consumed`.
+#[derive(Clone, Copy)]
+pub struct ResumeBatchLaneRef<'a> {
+    pub slot: i64,
+    pub state_slot: i64,
+    pub generation: i64,
+    pub consumed: i64,
+    pub pages: &'a [i32],
+    pub sampling: &'a ember_core::stage::Sampling,
+    pub budget: u32,
+    pub eos_count: usize,
+}
+
+/// Stage a multi-lane lockstep exact-resume launch (`narrow-resume{B}`) across
+/// `lanes` using `plan_graph_skip_resident_masks`.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn resume_batch(
+    pkg: &PackageContracts,
+    plan: &LoadPlan,
+    graph: &str,
+    lanes: &[ResumeBatchLaneRef<'_>],
+    eos: &[u32],
+    seq: i64,
+    execution_rows: u64,
+    skip_grammar_slots: SlotMask,
+) -> Result<(Frame, Report)> {
+    let model = &pkg.model;
+    let frontend = &pkg.frontend;
+    let contract = model
+        .graphs
+        .iter()
+        .find(|c| c.name == graph)
+        .with_context(|| format!("the package declares no graph named {graph}"))?;
+    anyhow::ensure!(
+        contract.kind == kind::RESUME,
+        "{graph}: expected a resume graph contract (kind {}), got kind {}",
+        kind::RESUME,
+        contract.kind
+    );
+    if lanes.is_empty() {
+        anyhow::bail!("a batched resume launch needs at least one lane");
+    }
+    let shared = shared_sampling_inputs(contract);
+    if !shared.is_empty() && lanes.len() > 1 {
+        let first = &lanes[0];
+        if lanes[1..]
+            .iter()
+            .any(|l| !l.sampling.same_distribution(first.sampling) || l.budget != first.budget)
+        {
+            anyhow::bail!(
+                "{graph}: lanes disagree on sampling or budget while the graph shares {shared:?}"
+            );
+        }
+    }
+    let empty: [u32; 0] = [];
+    let core_lanes: Vec<ember_core::stage_contract::Lane<'_>> = lanes
+        .iter()
+        .map(|l| ember_core::stage_contract::Lane {
+            slot: l.slot,
+            generation: l.generation,
+            consumed: l.consumed,
+            pending: -1,
+            tokens: &empty,
+            pages: l.pages,
+            state_slot: l.state_slot,
+            seed: l.sampling.seed,
+            top_k: l.sampling.top_k,
+            sample: true,
+            eos_count: l.eos_count,
+        })
+        .collect();
+    let first = &lanes[0];
+    let ctx = StageCtx {
+        lanes: &core_lanes,
+        compact_request_rows: false,
+        padded_submission_rows: true,
+        slot: first.slot,
+        generation: first.generation,
+        seq,
+        tokens: &empty,
+        prompt: &empty,
+        positions_start: usize::try_from(first.consumed).unwrap_or(0),
+        consumed: first.consumed,
+        snapshot_consumed: first.consumed,
+        pending: -1,
+        pages: first.pages,
+        state_slot: first.state_slot,
+        execution_rows: execution_rows.max(1),
+        snapshot_slot: first.state_slot,
+        prefix_slot: -1,
+        concurrency: plan.concurrency.max(1),
+        cache: Some(&model.cache),
+        image: None,
+        images: &[],
+        feature_slot: -1,
+        feature_offset: 0,
+        image_token: frontend
+            .image
+            .and_then(|i| i.image_token_id)
+            .or(model.frontend.image_token.map(|t| t as u32))
+            .unwrap_or(ember_core::stage::IMAGE_TOKEN),
+        audio: None,
+        audio_feature_slot: -1,
+        audio_feature_offset: 0,
+        audio_token: 0,
+        sampling: first.sampling,
+        max_new_tokens: first.budget,
+        eos_ids: eos,
+        eos_count: first.eos_count,
+        sample: true,
+        grammar: None,
+    };
+    let planned = ember_core::stage_contract::plan_graph_skip_resident_masks(
+        contract,
+        plan,
+        &ctx,
+        0,
+        skip_grammar_slots,
+    );
+    if let Some(reason) = planned.capacity_refused() {
+        anyhow::bail!("{graph}: {reason}");
+    }
+    if let Some(skipped) = planned.skipped.iter().find(|name| {
+        contract.inputs.iter().any(|input| {
+            &input.name == *name
+                && matches!(
+                    input.indexing,
+                    ember_core::stage_contract::indexing::SUBMISSION_ROW
+                        | ember_core::stage_contract::indexing::REQUEST_ROW
+                )
+        })
+    }) {
+        anyhow::bail!("{graph}: required batched resume input {skipped} could not be staged");
+    }
+    let bytes = planned.total_bytes();
+    let mut writes = planned.writes;
+    for w in &mut writes {
+        w.launch = 0;
+    }
+    if !consumes_pending_page(contract) {
+        if let Some(capacity) = plan
+            .buffers
+            .iter()
+            .find(|b| b.name == "request_pending_token")
+            .map(|b| b.capacity)
+        {
+            for lane in lanes {
+                if let Some(write) = sampler_sentinel_write_for_capacity(capacity, 0, lane.slot) {
+                    writes.push(write);
+                }
+            }
+        }
+    }
+    Ok((
+        Frame {
+            writes,
+            host: Vec::new(),
+            launch_streams: vec![None, None],
+            launches: 1,
+            unresolved: Vec::new(),
+        },
+        Report {
+            graph: graph.to_string(),
+            bytes,
+            skipped: planned.skipped,
+            sample: true,
+            pending_input: consumes_pending_page(contract),
+            prompt_start: 0,
+            prompt_end: 0,
+            frame: ember_core::stage_contract::completion_frame(plan, seq),
+            sequence: seq,
+            boundary: None,
+        },
+    ))
+}
+
+/// Stage one single-lane prefill rung for an alternate compatible `graph`
+/// (e.g. DP4-EP4 prefill rung up-casting from `prefill128` into a sibling
+/// rank's elected `terminal_prefill1024`), matching [`super::plan`] single-lane
+/// `StageCtx` staging verbatim (`lanes: &[]`).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_single_rung(
+    pkg: &PackageContracts,
+    plan: &LoadPlan,
+    graph: &str,
+    lane: &PrefillBatchLaneRef<'_>,
+    prompt: &[u32],
+    eos: &[u32],
+    seq: i64,
+    execution_rows: u64,
+) -> Result<(Frame, Report)> {
+    let model = &pkg.model;
+    let frontend = &pkg.frontend;
+    let contract = model
+        .graphs
+        .iter()
+        .find(|c| c.name == graph)
+        .with_context(|| format!("the package declares no graph named {graph}"))?;
+    anyhow::ensure!(
+        kind::is_prefill(contract.kind),
+        "{graph}: expected a prefill graph contract, got kind {}",
+        contract.kind
+    );
+    if lane.tokens.is_empty() {
+        anyhow::bail!(
+            "{graph}: single-lane prefill rung at slot {} carries zero tokens",
+            lane.slot
+        );
+    }
+    let positions_start = usize::try_from(lane.consumed).unwrap_or(0);
+    let ctx = StageCtx {
+        lanes: &[],
+        compact_request_rows: false,
+        padded_submission_rows: false,
+        slot: lane.slot,
+        generation: lane.generation,
+        seq,
+        tokens: lane.tokens,
+        prompt,
+        positions_start,
+        consumed: lane.consumed,
+        snapshot_consumed: lane.consumed,
+        pending: -1,
+        pages: lane.pages,
+        state_slot: lane.state_slot,
+        execution_rows: execution_rows.max(1),
+        snapshot_slot: 2,
+        prefix_slot: 1,
+        concurrency: plan.concurrency.max(1),
+        cache: Some(&model.cache),
+        image: None,
+        images: &[],
+        feature_slot: -1,
+        feature_offset: 0,
+        image_token: frontend
+            .image
+            .and_then(|i| i.image_token_id)
+            .or(model.frontend.image_token.map(|t| t as u32))
+            .unwrap_or(ember_core::stage::IMAGE_TOKEN),
+        audio: None,
+        audio_feature_slot: -1,
+        audio_feature_offset: 0,
+        audio_token: 0,
+        sampling: lane.sampling,
+        max_new_tokens: lane.budget,
+        eos_ids: eos,
+        eos_count: lane.eos_count,
+        sample: lane.sample,
+        grammar: None,
+    };
+    let planned = ember_core::stage_contract::plan_graph(contract, plan, &ctx, 0);
+    if let Some(reason) = planned.capacity_refused() {
+        anyhow::bail!("{graph}: {reason}");
+    }
+    if let Some(skipped) = planned.skipped.iter().find(|name| {
+        contract.inputs.iter().any(|input| {
+            &input.name == *name
+                && matches!(
+                    input.indexing,
+                    ember_core::stage_contract::indexing::SUBMISSION_ROW
+                        | ember_core::stage_contract::indexing::PACKED_TOKEN
+                        | ember_core::stage_contract::indexing::REQUEST_ROW
+                )
+        })
+    }) {
+        anyhow::bail!("{graph}: required prefill input {skipped} could not be staged");
+    }
+    let bytes = planned.total_bytes();
+    let mut writes = planned.writes;
+    for w in &mut writes {
+        w.launch = 0;
+    }
+    if lane.sample && !consumes_pending_page(contract) {
+        if let Some(capacity) = plan
+            .buffers
+            .iter()
+            .find(|b| b.name == "request_pending_token")
+            .map(|b| b.capacity)
+        {
+            if let Some(write) = sampler_sentinel_write_for_capacity(capacity, 0, lane.slot) {
+                writes.push(write);
+            }
+        }
+    }
+    Ok((
+        Frame {
+            writes,
+            host: Vec::new(),
+            launch_streams: vec![None, None],
+            launches: 1,
+            unresolved: Vec::new(),
+        },
+        Report {
+            graph: graph.to_string(),
+            bytes,
+            skipped: planned.skipped,
+            sample: lane.sample,
+            pending_input: consumes_pending_page(contract),
+            prompt_start: positions_start,
+            prompt_end: positions_start.saturating_add(lane.tokens.len()),
+            frame: ember_core::stage_contract::completion_frame(plan, seq),
+            sequence: seq,
+            boundary: None,
+        },
+    ))
+}
+
+/// Pre-compiled counterpart of [`prefill_batch`] backed by
+/// [`CompiledContractCache`], eliminating per-cohort linear scans over
+/// `model.graphs`, `plan.buffers`, `plan.allocations`, `cache.page_tables`,
+/// `request_pending_token`, and `completion_records`, and avoiding heap
+/// `Vec<Lane>` allocation for `<= 32` lanes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prefill_batch_compiled(
+    cache: &mut CompiledContractCache,
+    pkg: &PackageContracts,
+    plan: &LoadPlan,
+    graph: &str,
+    lanes: &[PrefillBatchLaneRef<'_>],
+    eos: &[u32],
+    seq: i64,
+    execution_rows: u64,
+    skip_grammar_slots: SlotMask,
+) -> Result<(Frame, Report)> {
+    let model = &pkg.model;
+    let (image_token, pending_token_capacity, entry) =
+        cache.get_or_compile_named_with_meta(pkg, plan, graph)?;
+    let contract = &model.graphs[entry.contract_idx];
+    let has_shared_sampling = entry.has_shared_sampling;
+    let consumes_pending = entry.consumes_pending;
+    let frame_idx = entry.compiled.completion_frame(seq);
+    anyhow::ensure!(
+        kind::is_prefill(contract.kind),
+        "{graph}: expected a prefill graph contract, got kind {}",
+        contract.kind
+    );
+    if lanes.is_empty() {
+        anyhow::bail!("a packed prefill launch needs at least one lane");
+    }
+    if let Some(bad) = lanes.iter().find(|l| l.tokens.is_empty()) {
+        anyhow::bail!(
+            "{graph}: packed prefill lane at slot {} carries zero tokens",
+            bad.slot
+        );
+    }
+    let any_sampling = lanes.iter().any(|l| l.sample);
+    if any_sampling && has_shared_sampling {
+        let first = lanes.iter().find(|l| l.sample).unwrap_or(&lanes[0]);
+        if lanes
+            .iter()
+            .filter(|l| l.sample)
+            .any(|l| !l.sampling.same_distribution(first.sampling) || l.budget != first.budget)
+        {
+            let shared = shared_sampling_inputs(contract);
+            anyhow::bail!(
+                "{graph}: lanes disagree on sampling or budget while the graph shares \
+                 {shared:?}"
+            );
+        }
+    }
+    let empty: [u32; 0] = [];
+    let empty_pages: [i32; 0] = [];
+    fn prefill_core_lane<'a>(l: &PrefillBatchLaneRef<'a>) -> ember_core::stage_contract::Lane<'a> {
+        ember_core::stage_contract::Lane {
+            slot: l.slot,
+            generation: l.generation,
+            consumed: l.consumed,
+            pending: -1,
+            tokens: l.tokens,
+            pages: l.pages,
+            state_slot: l.state_slot,
+            seed: l.sampling.seed,
+            top_k: l.sampling.top_k,
+            sample: l.sample,
+            eos_count: l.eos_count,
+        }
+    }
+    const INLINE_LANES: usize = 32;
+    let mut stack_lanes = [ember_core::stage_contract::Lane {
+        slot: 0,
+        generation: 0,
+        consumed: 0,
+        pending: -1,
+        tokens: &empty,
+        pages: &empty_pages,
+        state_slot: 0,
+        seed: 0,
+        top_k: 0,
+        sample: false,
+        eos_count: 0,
+    }; INLINE_LANES];
+    let heap_lanes: Vec<ember_core::stage_contract::Lane<'_>>;
+    let core_lanes: &[ember_core::stage_contract::Lane<'_>] = if lanes.len() <= INLINE_LANES {
+        for (dst, lane) in stack_lanes.iter_mut().zip(lanes) {
+            *dst = prefill_core_lane(lane);
+        }
+        &stack_lanes[..lanes.len()]
+    } else {
+        heap_lanes = lanes.iter().map(prefill_core_lane).collect();
+        &heap_lanes
+    };
+    let first_sampling = lanes.iter().find(|l| l.sample).unwrap_or(&lanes[0]);
+    let ctx = StageCtx {
+        lanes: core_lanes,
+        compact_request_rows: false,
+        padded_submission_rows: true,
+        slot: 0,
+        generation: 1,
+        seq,
+        tokens: &empty,
+        prompt: &empty,
+        positions_start: 0,
+        consumed: 0,
+        snapshot_consumed: 0,
+        pending: -1,
+        pages: &empty_pages,
+        state_slot: 1,
+        execution_rows: execution_rows.max(1),
+        snapshot_slot: 2,
+        prefix_slot: 1,
+        concurrency: plan.concurrency.max(1),
+        cache: Some(&model.cache),
+        image: None,
+        images: &[],
+        feature_slot: -1,
+        feature_offset: 0,
+        image_token,
+        audio: None,
+        audio_feature_slot: -1,
+        audio_feature_offset: 0,
+        audio_token: 0,
+        sampling: first_sampling.sampling,
+        max_new_tokens: first_sampling.budget,
+        eos_ids: eos,
+        eos_count: first_sampling.eos_count,
+        sample: any_sampling,
+        grammar: None,
+    };
+    let planned = entry.compiled.plan_graph_skip_resident_masks(
+        contract,
+        plan,
+        &ctx,
+        0,
+        skip_grammar_slots,
+    );
+    if let Some(reason) = planned.capacity_refused() {
+        anyhow::bail!("{graph}: {reason}");
+    }
+    if let Some(skipped) = planned.skipped.iter().find(|name| {
+        contract.inputs.iter().any(|input| {
+            &input.name == *name
+                && matches!(
+                    input.indexing,
+                    ember_core::stage_contract::indexing::SUBMISSION_ROW
+                        | ember_core::stage_contract::indexing::PACKED_TOKEN
+                        | ember_core::stage_contract::indexing::REQUEST_ROW
+                )
+        })
+    }) {
+        anyhow::bail!("{graph}: required packed prefill input {skipped} could not be staged");
+    }
+    let bytes = planned.total_bytes();
+    let mut writes = planned.writes;
+    for w in &mut writes {
+        w.launch = 0;
+    }
+    if any_sampling && !consumes_pending {
+        if let Some(capacity) = pending_token_capacity {
+            for lane in lanes.iter().filter(|l| l.sample) {
+                if let Some(write) = sampler_sentinel_write_for_capacity(capacity, 0, lane.slot) {
+                    writes.push(write);
+                }
+            }
+        }
+    }
+    let total_tokens: usize = lanes.iter().map(|l| l.tokens.len()).sum();
+    Ok((
+        Frame {
+            writes,
+            host: Vec::new(),
+            launch_streams: vec![None, None],
+            launches: 1,
+            unresolved: Vec::new(),
+        },
+        Report {
+            graph: graph.to_string(),
+            bytes,
+            skipped: planned.skipped,
+            sample: any_sampling,
+            pending_input: consumes_pending,
+            prompt_start: 0,
+            prompt_end: total_tokens,
+            frame: frame_idx,
+            sequence: seq,
+            boundary: None,
+        },
+    ))
+}
+
+/// Pre-compiled counterpart of [`resume_batch`] backed by
+/// [`CompiledContractCache`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resume_batch_compiled(
+    cache: &mut CompiledContractCache,
+    pkg: &PackageContracts,
+    plan: &LoadPlan,
+    graph: &str,
+    lanes: &[ResumeBatchLaneRef<'_>],
+    eos: &[u32],
+    seq: i64,
+    execution_rows: u64,
+    skip_grammar_slots: SlotMask,
+) -> Result<(Frame, Report)> {
+    let model = &pkg.model;
+    let (image_token, pending_token_capacity, entry) =
+        cache.get_or_compile_named_with_meta(pkg, plan, graph)?;
+    let contract = &model.graphs[entry.contract_idx];
+    let has_shared_sampling = entry.has_shared_sampling;
+    let consumes_pending = entry.consumes_pending;
+    let frame_idx = entry.compiled.completion_frame(seq);
+    anyhow::ensure!(
+        contract.kind == kind::RESUME,
+        "{graph}: expected a resume graph contract (kind {}), got kind {}",
+        kind::RESUME,
+        contract.kind
+    );
+    if lanes.is_empty() {
+        anyhow::bail!("a batched resume launch needs at least one lane");
+    }
+    if has_shared_sampling && lanes.len() > 1 {
+        let first = &lanes[0];
+        if lanes[1..]
+            .iter()
+            .any(|l| !l.sampling.same_distribution(first.sampling) || l.budget != first.budget)
+        {
+            let shared = shared_sampling_inputs(contract);
+            anyhow::bail!(
+                "{graph}: lanes disagree on sampling or budget while the graph shares {shared:?}"
+            );
+        }
+    }
+    let empty: [u32; 0] = [];
+    let empty_pages: [i32; 0] = [];
+    fn resume_core_lane<'a>(
+        l: &ResumeBatchLaneRef<'a>,
+        empty: &'a [u32],
+    ) -> ember_core::stage_contract::Lane<'a> {
+        ember_core::stage_contract::Lane {
+            slot: l.slot,
+            generation: l.generation,
+            consumed: l.consumed,
+            pending: -1,
+            tokens: empty,
+            pages: l.pages,
+            state_slot: l.state_slot,
+            seed: l.sampling.seed,
+            top_k: l.sampling.top_k,
+            sample: true,
+            eos_count: l.eos_count,
+        }
+    }
+    const INLINE_LANES: usize = 32;
+    let mut stack_lanes = [ember_core::stage_contract::Lane {
+        slot: 0,
+        generation: 0,
+        consumed: 0,
+        pending: -1,
+        tokens: &empty,
+        pages: &empty_pages,
+        state_slot: 0,
+        seed: 0,
+        top_k: 0,
+        sample: true,
+        eos_count: 0,
+    }; INLINE_LANES];
+    let heap_lanes: Vec<ember_core::stage_contract::Lane<'_>>;
+    let core_lanes: &[ember_core::stage_contract::Lane<'_>] = if lanes.len() <= INLINE_LANES {
+        for (dst, lane) in stack_lanes.iter_mut().zip(lanes) {
+            *dst = resume_core_lane(lane, &empty);
+        }
+        &stack_lanes[..lanes.len()]
+    } else {
+        heap_lanes = lanes
+            .iter()
+            .map(|lane| resume_core_lane(lane, &empty))
+            .collect();
+        &heap_lanes
+    };
+    let first = &lanes[0];
+    let ctx = StageCtx {
+        lanes: core_lanes,
+        compact_request_rows: false,
+        padded_submission_rows: true,
+        slot: first.slot,
+        generation: first.generation,
+        seq,
+        tokens: &empty,
+        prompt: &empty,
+        positions_start: usize::try_from(first.consumed).unwrap_or(0),
+        consumed: first.consumed,
+        snapshot_consumed: first.consumed,
+        pending: -1,
+        pages: first.pages,
+        state_slot: first.state_slot,
+        execution_rows: execution_rows.max(1),
+        snapshot_slot: first.state_slot,
+        prefix_slot: -1,
+        concurrency: plan.concurrency.max(1),
+        cache: Some(&model.cache),
+        image: None,
+        images: &[],
+        feature_slot: -1,
+        feature_offset: 0,
+        image_token,
+        audio: None,
+        audio_feature_slot: -1,
+        audio_feature_offset: 0,
+        audio_token: 0,
+        sampling: first.sampling,
+        max_new_tokens: first.budget,
+        eos_ids: eos,
+        eos_count: first.eos_count,
+        sample: true,
+        grammar: None,
+    };
+    let planned = entry.compiled.plan_graph_skip_resident_masks(
+        contract,
+        plan,
+        &ctx,
+        0,
+        skip_grammar_slots,
+    );
+    if let Some(reason) = planned.capacity_refused() {
+        anyhow::bail!("{graph}: {reason}");
+    }
+    if let Some(skipped) = planned.skipped.iter().find(|name| {
+        contract.inputs.iter().any(|input| {
+            &input.name == *name
+                && matches!(
+                    input.indexing,
+                    ember_core::stage_contract::indexing::SUBMISSION_ROW
+                        | ember_core::stage_contract::indexing::REQUEST_ROW
+                )
+        })
+    }) {
+        anyhow::bail!("{graph}: required batched resume input {skipped} could not be staged");
+    }
+    let bytes = planned.total_bytes();
+    let mut writes = planned.writes;
+    for w in &mut writes {
+        w.launch = 0;
+    }
+    if !consumes_pending {
+        if let Some(capacity) = pending_token_capacity {
+            for lane in lanes {
+                if let Some(write) = sampler_sentinel_write_for_capacity(capacity, 0, lane.slot) {
+                    writes.push(write);
+                }
+            }
+        }
+    }
+    Ok((
+        Frame {
+            writes,
+            host: Vec::new(),
+            launch_streams: vec![None, None],
+            launches: 1,
+            unresolved: Vec::new(),
+        },
+        Report {
+            graph: graph.to_string(),
+            bytes,
+            skipped: planned.skipped,
+            sample: true,
+            pending_input: consumes_pending,
+            prompt_start: 0,
+            prompt_end: 0,
+            frame: frame_idx,
+            sequence: seq,
+            boundary: None,
+        },
+    ))
+}
+
+/// Pre-compiled counterpart of [`prefill_single_rung`] backed by
+/// [`CompiledContractCache`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prefill_single_rung_compiled(
+    cache: &mut CompiledContractCache,
+    pkg: &PackageContracts,
+    plan: &LoadPlan,
+    graph: &str,
+    lane: &PrefillBatchLaneRef<'_>,
+    prompt: &[u32],
+    eos: &[u32],
+    seq: i64,
+    execution_rows: u64,
+) -> Result<(Frame, Report)> {
+    let model = &pkg.model;
+    let (image_token, pending_token_capacity, entry) =
+        cache.get_or_compile_named_with_meta(pkg, plan, graph)?;
+    let contract = &model.graphs[entry.contract_idx];
+    let consumes_pending = entry.consumes_pending;
+    let frame_idx = entry.compiled.completion_frame(seq);
+    anyhow::ensure!(
+        kind::is_prefill(contract.kind),
+        "{graph}: expected a prefill graph contract, got kind {}",
+        contract.kind
+    );
+    if lane.tokens.is_empty() {
+        anyhow::bail!(
+            "{graph}: single-lane prefill rung at slot {} carries zero tokens",
+            lane.slot
+        );
+    }
+    let positions_start = usize::try_from(lane.consumed).unwrap_or(0);
+    let ctx = StageCtx {
+        lanes: &[],
+        compact_request_rows: false,
+        padded_submission_rows: false,
+        slot: lane.slot,
+        generation: lane.generation,
+        seq,
+        tokens: lane.tokens,
+        prompt,
+        positions_start,
+        consumed: lane.consumed,
+        snapshot_consumed: lane.consumed,
+        pending: -1,
+        pages: lane.pages,
+        state_slot: lane.state_slot,
+        execution_rows: execution_rows.max(1),
+        snapshot_slot: 2,
+        prefix_slot: 1,
+        concurrency: plan.concurrency.max(1),
+        cache: Some(&model.cache),
+        image: None,
+        images: &[],
+        feature_slot: -1,
+        feature_offset: 0,
+        image_token,
+        audio: None,
+        audio_feature_slot: -1,
+        audio_feature_offset: 0,
+        audio_token: 0,
+        sampling: lane.sampling,
+        max_new_tokens: lane.budget,
+        eos_ids: eos,
+        eos_count: lane.eos_count,
+        sample: lane.sample,
+        grammar: None,
+    };
+    let planned =
+        entry
+            .compiled
+            .plan_graph_skip_resident_masks(contract, plan, &ctx, 0, SlotMask::EMPTY);
+    if let Some(reason) = planned.capacity_refused() {
+        anyhow::bail!("{graph}: {reason}");
+    }
+    if let Some(skipped) = planned.skipped.iter().find(|name| {
+        contract.inputs.iter().any(|input| {
+            &input.name == *name
+                && matches!(
+                    input.indexing,
+                    ember_core::stage_contract::indexing::SUBMISSION_ROW
+                        | ember_core::stage_contract::indexing::PACKED_TOKEN
+                        | ember_core::stage_contract::indexing::REQUEST_ROW
+                )
+        })
+    }) {
+        anyhow::bail!("{graph}: required prefill input {skipped} could not be staged");
+    }
+    let bytes = planned.total_bytes();
+    let mut writes = planned.writes;
+    for w in &mut writes {
+        w.launch = 0;
+    }
+    if lane.sample && !consumes_pending {
+        if let Some(capacity) = pending_token_capacity {
+            if let Some(write) = sampler_sentinel_write_for_capacity(capacity, 0, lane.slot) {
+                writes.push(write);
+            }
+        }
+    }
+    Ok((
+        Frame {
+            writes,
+            host: Vec::new(),
+            launch_streams: vec![None, None],
+            launches: 1,
+            unresolved: Vec::new(),
+        },
+        Report {
+            graph: graph.to_string(),
+            bytes,
+            skipped: planned.skipped,
+            sample: lane.sample,
+            pending_input: consumes_pending,
+            prompt_start: positions_start,
+            prompt_end: positions_start.saturating_add(lane.tokens.len()),
+            frame: frame_idx,
+            sequence: seq,
+            boundary: None,
+        },
+    ))
+}
+
+/// Validate a single-lane prefill rung in `O(1)` with zero `FrameWrite` heap
+/// allocations whenever `graph` is `DirectPrefillPlan`-eligible, returning
+/// `(Frame::default(), Report, /*deferred=*/ true)` with exact `report.bytes`.
+///
+/// Falls back cleanly to [`prefill_single_rung_compiled`] (returning
+/// `(Frame, Report, false)` or propagating the staging refusal error) whenever
+/// `direct_single_prefill_bytes_infallibly` returns `None`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stage_single_prefill_rung_compiled_deferred(
+    cache: &mut CompiledContractCache,
+    pkg: &PackageContracts,
+    plan: &LoadPlan,
+    graph: &str,
+    lane: &PrefillBatchLaneRef<'_>,
+    prompt: &[u32],
+    eos: &[u32],
+    seq: i64,
+    execution_rows: u64,
+) -> Result<(Frame, Report, bool)> {
+    let model = &pkg.model;
+    let (image_token, pending_token_capacity, entry) =
+        cache.get_or_compile_named_with_meta(pkg, plan, graph)?;
+    let contract = &model.graphs[entry.contract_idx];
+    let consumes_pending = entry.consumes_pending;
+    anyhow::ensure!(
+        kind::is_prefill(contract.kind),
+        "{graph}: expected a prefill graph contract, got kind {}",
+        contract.kind
+    );
+    if lane.tokens.is_empty() {
+        anyhow::bail!(
+            "{graph}: single-lane prefill rung at slot {} carries zero tokens",
+            lane.slot
+        );
+    }
+    let positions_start = usize::try_from(lane.consumed).unwrap_or(0);
+    let ctx = StageCtx {
+        lanes: &[],
+        compact_request_rows: false,
+        padded_submission_rows: false,
+        slot: lane.slot,
+        generation: lane.generation,
+        seq,
+        tokens: lane.tokens,
+        prompt,
+        positions_start,
+        consumed: lane.consumed,
+        snapshot_consumed: lane.consumed,
+        pending: -1,
+        pages: lane.pages,
+        state_slot: lane.state_slot,
+        execution_rows: execution_rows.max(1),
+        snapshot_slot: 2,
+        prefix_slot: 1,
+        concurrency: plan.concurrency.max(1),
+        cache: Some(&model.cache),
+        image: None,
+        images: &[],
+        feature_slot: -1,
+        feature_offset: 0,
+        image_token,
+        audio: None,
+        audio_feature_slot: -1,
+        audio_feature_offset: 0,
+        audio_token: 0,
+        sampling: lane.sampling,
+        max_new_tokens: lane.budget,
+        eos_ids: eos,
+        eos_count: lane.eos_count,
+        sample: lane.sample,
+        grammar: None,
+    };
+    let emit_pending_sentinel =
+        lane.sample && !consumes_pending && pending_token_capacity.is_some();
+    let pages_ok = !lane.pages.is_empty() || !entry.compiled.direct_prefill_has_page_table();
+    if pages_ok {
+        if let Some(total_bytes) = entry
+            .compiled
+            .direct_single_prefill_bytes_infallibly(&ctx, emit_pending_sentinel)
+        {
+            let frame_idx = cache.completion_frame(seq);
+            let report = Report {
+                graph: graph.to_string(),
+                bytes: total_bytes,
+                skipped: Vec::new(),
+                sample: lane.sample,
+                pending_input: consumes_pending,
+                prompt_start: positions_start,
+                prompt_end: positions_start.saturating_add(lane.tokens.len()),
+                frame: frame_idx,
+                sequence: seq,
+                boundary: None,
+            };
+            return Ok((Frame::default(), report, true));
+        }
+    }
+    let (frame, report) = prefill_single_rung_compiled(
+        cache,
+        pkg,
+        plan,
+        graph,
+        lane,
+        prompt,
+        eos,
+        seq,
+        execution_rows,
+    )?;
+    Ok((frame, report, false))
 }
 
 /// One lane's exact speculative submission: the completion row key, committed
@@ -698,14 +1831,14 @@ pub fn speculative_round(
         sampling,
         eos,
         execution_rows,
-        0,
+        SlotMask::EMPTY,
     )
 }
 
 /// [`speculative_round`] that skips authoring unconstrained
 /// `sampling_grammar_mask` rows for physical request slots whose bit is set in
-/// `skip_unconstrained_grammar_slots` (slots `< 64`). Passing `0` is
-/// byte-identical to [`speculative_round`].
+/// `skip_unconstrained_grammar_slots` (slots `< 512`). Passing
+/// [`SlotMask::EMPTY`] is byte-identical to [`speculative_round`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn speculative_round_skip_resident_masks(
     pkg: &PackageContracts,
@@ -717,7 +1850,7 @@ pub(crate) fn speculative_round_skip_resident_masks(
     sampling: &ember_core::stage::Sampling,
     eos: &[u32],
     execution_rows: u64,
-    skip_unconstrained_grammar_slots: u64,
+    skip_unconstrained_grammar_slots: SlotMask,
 ) -> Result<(Frame, Report)> {
     let model = &pkg.model;
     let contract = model
@@ -799,6 +1932,7 @@ pub(crate) fn speculative_round_skip_resident_masks(
             planned.skipped.join(", ")
         );
     }
+    let bytes = planned.total_bytes();
     let mut writes = planned.writes;
     for write in &mut writes {
         write.launch = 0;
@@ -813,13 +1947,132 @@ pub(crate) fn speculative_round_skip_resident_masks(
         },
         Report {
             graph: graph.to_string(),
-            #[cfg(test)]
+            bytes,
             skipped: planned.skipped,
             sample: true,
             pending_input: consumes_pending_page(contract),
             prompt_start: 0,
             prompt_end: 0,
             frame: ember_core::stage_contract::completion_frame(plan, seq),
+            sequence: seq,
+            boundary: None,
+        },
+    ))
+}
+
+/// Compiled equivalent of [`speculative_round_skip_resident_masks`] using
+/// [`CompiledContractCache`] to eliminate per-round graph-table scans,
+/// `PlanLookup` `HashMap` construction, and `completion_records` /
+/// `consumes_pending_page` scans on single-request C=1 MTP rounds.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn speculative_round_compiled_skip_resident_masks(
+    cache: &mut CompiledContractCache,
+    pkg: &PackageContracts,
+    plan: &LoadPlan,
+    graph: &str,
+    lane: SpecStageLane<'_>,
+    seq: i64,
+    budget: u32,
+    sampling: &ember_core::stage::Sampling,
+    eos: &[u32],
+    execution_rows: u64,
+    skip_unconstrained_grammar_slots: SlotMask,
+) -> Result<(Frame, Report)> {
+    let model = &pkg.model;
+    let (image_token, _pending_cap, entry) =
+        cache.get_or_compile_named_with_meta(pkg, plan, graph)?;
+    let contract = &model.graphs[entry.contract_idx];
+    let consumes_pending = entry.consumes_pending;
+    let frame_idx = entry.compiled.completion_frame(seq);
+    if contract.kind != kind::SPECULATIVE {
+        anyhow::bail!(
+            "{graph} has operation {}, not a complete speculative operation",
+            contract.kind
+        );
+    }
+    if lane.length == 0 {
+        anyhow::bail!("a speculative round needs a positive reserved length");
+    }
+    let overflow_placeholders =
+        (lane.length > SPECULATIVE_ZERO_TOKENS.len()).then(|| vec![0u32; lane.length]);
+    let placeholders: &[u32] = SPECULATIVE_ZERO_TOKENS
+        .get(..lane.length)
+        .unwrap_or_else(|| overflow_placeholders.as_deref().expect("overflow"));
+    let empty: [u32; 0] = [];
+    let ctx = StageCtx {
+        lanes: &[],
+        compact_request_rows: false,
+        padded_submission_rows: false,
+        slot: lane.slot,
+        generation: lane.generation,
+        seq,
+        tokens: placeholders,
+        prompt: &empty,
+        positions_start: lane.consumed as usize,
+        consumed: lane.consumed,
+        snapshot_consumed: lane.consumed,
+        pending: lane.pending,
+        pages: lane.pages,
+        state_slot: lane.state_slot,
+        execution_rows: execution_rows.max(1),
+        snapshot_slot: 2,
+        prefix_slot: 1,
+        concurrency: plan.concurrency.max(1),
+        cache: Some(&model.cache),
+        image: None,
+        images: &[],
+        feature_slot: -1,
+        feature_offset: 0,
+        image_token,
+        audio: None,
+        audio_feature_slot: -1,
+        audio_feature_offset: 0,
+        audio_token: 0,
+        sampling,
+        max_new_tokens: budget,
+        eos_ids: eos,
+        eos_count: lane.eos_count,
+        sample: true,
+        grammar: None,
+    };
+    let planned = entry.compiled.plan_graph_skip_resident_masks(
+        contract,
+        plan,
+        &ctx,
+        0,
+        skip_unconstrained_grammar_slots,
+    );
+    if let Some(reason) = planned.capacity_refused() {
+        anyhow::bail!("{graph}: {reason}");
+    }
+    if !planned.skipped.is_empty() {
+        anyhow::bail!(
+            "{graph}: speculative inputs [{}] cannot be staged",
+            planned.skipped.join(", ")
+        );
+    }
+    let bytes = planned.total_bytes();
+    let mut writes = planned.writes;
+    for write in &mut writes {
+        write.launch = 0;
+    }
+    Ok((
+        Frame {
+            writes,
+            host: Vec::new(),
+            launch_streams: vec![None, None],
+            launches: 1,
+            unresolved: Vec::new(),
+        },
+        Report {
+            graph: graph.to_string(),
+            bytes,
+            skipped: planned.skipped,
+            sample: true,
+            pending_input: consumes_pending,
+            prompt_start: 0,
+            prompt_end: 0,
+            frame: frame_idx,
             sequence: seq,
             boundary: None,
         },
@@ -868,7 +2121,7 @@ pub fn speculative_batch(
         sampling,
         eos,
         execution_rows,
-        0,
+        SlotMask::EMPTY,
     )
 }
 
@@ -906,17 +2159,25 @@ pub(crate) fn with_validated_spec_stage_ctx<R>(
     }
     let mut overflow_placeholders: Vec<Vec<u32>> = Vec::new();
     let mut total_rows = 0usize;
-    let mut seen_slots_mask = 0u64;
+    let mut seen_slots_mask = SlotMask::EMPTY;
     let mut seen_high_slots: Option<std::collections::HashSet<i64>> = None;
+    let is_split_verify = ember_core::mtp::SplitSpecGraph::from_name(
+        ember_core::strip_logical_decode_graph_prefix(graph),
+    )
+    .is_some_and(|s| s.phase == ember_core::mtp::SplitPhase::Verify);
+    let lane_limit = if is_split_verify && spec.width > spec.drafts.saturating_add(1) {
+        spec.width
+    } else {
+        spec.lane_limit()
+    };
     for (row, lane) in lanes.iter().enumerate() {
         if lane.length == 0 {
             anyhow::bail!("speculative lane {row} has no reserved inputs");
         }
-        if lane.length > spec.lane_limit() {
+        if lane.length > lane_limit {
             anyhow::bail!(
-                "speculative lane {row} reserves {} input(s), past {graph}'s {} lane limit",
+                "speculative lane {row} reserves {} input(s), past {graph}'s {lane_limit} lane limit",
                 lane.length,
-                spec.lane_limit()
             );
         }
         if lane.row != row {
@@ -931,10 +2192,10 @@ pub(crate) fn with_validated_spec_stage_ctx<R>(
                 lane.slot
             );
         }
-        let duplicate = if lane.slot < 64 {
-            let bit = 1u64 << (lane.slot as u32);
-            let dup = (seen_slots_mask & bit) != 0;
-            seen_slots_mask |= bit;
+        let duplicate = if (lane.slot as u64) < SlotMask::CAPACITY as u64 {
+            let slot = lane.slot as usize;
+            let dup = seen_slots_mask.contains(slot);
+            seen_slots_mask.set(slot);
             dup
         } else {
             !seen_high_slots
@@ -1079,7 +2340,7 @@ pub(crate) fn speculative_batch_compiled_with_resident_masks(
     sampling: &ember_core::stage::Sampling,
     eos: &[u32],
     execution_rows: u64,
-    skip_unconstrained_grammar_slots: u64,
+    skip_unconstrained_grammar_slots: SlotMask,
 ) -> Result<(Frame, Report)> {
     if compiled.graph_kind() != kind::SPECULATIVE {
         anyhow::bail!(
@@ -1116,6 +2377,7 @@ pub(crate) fn speculative_batch_compiled_with_resident_masks(
                     planned.skipped.join(", ")
                 );
             }
+            let bytes = planned.total_bytes();
             let mut writes = planned.writes;
             for write in &mut writes {
                 write.launch = 0;
@@ -1130,7 +2392,7 @@ pub(crate) fn speculative_batch_compiled_with_resident_masks(
                 },
                 Report {
                     graph: graph.to_string(),
-                    #[cfg(test)]
+                    bytes,
                     skipped: planned.skipped,
                     sample: true,
                     pending_input: compiled.consumes_pending(),
@@ -1147,8 +2409,8 @@ pub(crate) fn speculative_batch_compiled_with_resident_masks(
 
 /// [`speculative_batch`] that skips authoring unconstrained
 /// `sampling_grammar_mask` rows for physical request slots whose bit is set in
-/// `skip_unconstrained_grammar_slots` (slots `< 64`). Passing `0` is
-/// byte-identical to [`speculative_batch`].
+/// `skip_unconstrained_grammar_slots` (slots `< 512`). Passing
+/// [`SlotMask::EMPTY`] is byte-identical to [`speculative_batch`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn speculative_batch_with_resident_masks(
     pkg: &PackageContracts,
@@ -1160,7 +2422,7 @@ pub(crate) fn speculative_batch_with_resident_masks(
     sampling: &ember_core::stage::Sampling,
     eos: &[u32],
     execution_rows: u64,
-    skip_unconstrained_grammar_slots: u64,
+    skip_unconstrained_grammar_slots: SlotMask,
 ) -> Result<(Frame, Report)> {
     let model = &pkg.model;
     let contract = model
@@ -1177,7 +2439,8 @@ pub(crate) fn speculative_batch_with_resident_masks(
     if lanes.is_empty() {
         anyhow::bail!("a speculative wave needs at least one lane");
     }
-    let spec = ember_core::mtp::SpecGraph::from_any_name(graph)
+    let base_name = ember_core::strip_logical_decode_graph_prefix(graph);
+    let spec = ember_core::mtp::SpecGraph::from_any_name(base_name)
         .map(|(_, spec)| spec)
         .with_context(|| format!("{graph} is not a captured speculative graph"))?;
     let device_prefix = contract
@@ -1213,6 +2476,7 @@ pub(crate) fn speculative_batch_with_resident_masks(
                     planned.skipped.join(", ")
                 );
             }
+            let bytes = planned.total_bytes();
             let mut writes = planned.writes;
             for write in &mut writes {
                 write.launch = 0;
@@ -1227,7 +2491,7 @@ pub(crate) fn speculative_batch_with_resident_masks(
                 },
                 Report {
                     graph: graph.to_string(),
-                    #[cfg(test)]
+                    bytes,
                     skipped: planned.skipped,
                     sample: true,
                     pending_input: consumes_pending_page(contract),
@@ -1246,6 +2510,14 @@ pub(crate) fn speculative_batch_with_resident_masks(
 /// submission: `SamplingSeed` (22), `SamplingParameters` (23), `SamplingTopK` (24)
 /// and `MaxNewTokens` (25).
 ///
+/// `SamplingSeed` (22) and `SamplingTopK` (24) are per-lane in the official
+/// packer (`helios/src/model/packing.rs:670-671`, commit `18b16e17`) and are
+/// staged per active row by `stage_contract::batched_values`, so they are not
+/// in this list. `SamplingParameters` (23) is the six-float block and
+/// `MaxNewTokens` (25) is the budget: each is one staged value every row reads.
+/// No package in the store binds them on a batched decode today
+/// (`admission_parameters` and friends are written per lane by each lane's own
+/// `init` launch); this is the tripwire for a package that does.
 pub fn shared_sampling_inputs(contract: &ember_core::GraphContract) -> Vec<&str> {
     const SHARED: [u64; 2] = [23, 25];
     contract
@@ -1275,7 +2547,7 @@ pub fn shared_sampling_conflict(
     shared_sampling_conflict_refs(contract, &refs)
 }
 
-fn has_shared_sampling_input(contract: &ember_core::GraphContract) -> bool {
+pub(crate) fn has_shared_sampling_input(contract: &ember_core::GraphContract) -> bool {
     contract.inputs.iter().any(|i| matches!(i.source, 23 | 25))
 }
 
@@ -1304,6 +2576,13 @@ pub fn shared_sampling_conflict_refs(
 
 /// Whether the package's batched decode graphs bind a shared sampling input.
 ///
+/// Computed once at boot so the HTTP admission seam can reject a request whose
+/// settings disagree with the lanes already admitted (`docs/48-batch-mixed-settings.md`).
+/// The batched decode graph is the narrowest text `decodeN`; a package exported
+/// speculative-only declares none and batches every step on its speculative
+/// graphs, so those answer instead (`docs/design/mtp-only-packages.md`). A
+/// package with neither answers `true`: refusing mixed settings on a package
+/// with nothing to stage is harmless, staging them shared is not.
 pub fn decode_binds_shared_sampling(pkg: &PackageContracts) -> bool {
     let model = &pkg.model;
     if let Some(graph) =
@@ -1392,4 +2671,75 @@ mod batch_fastpath_tests {
         assert!(conflict.contains("in_1, in_2"));
     }
 
+    #[test]
+    fn compiled_dense_batch_matches_uncompiled_frame_and_report_byte_for_byte() {
+        let (pkg, plan) = crate::contract_spec::measured_gb202();
+        let graph = pkg
+            .model
+            .graphs
+            .iter()
+            .find(|g| g.kind == kind::DECODE)
+            .expect("gb202 decode graph")
+            .name
+            .clone();
+        let compiled = CompiledDenseGraph::compile(&pkg, &plan, &graph).unwrap();
+        let sampling = ember_core::stage::Sampling::default();
+        let toks: Vec<[u32; 1]> = (0..4).map(|i| [100 + i]).collect();
+        let pages: Vec<Vec<i32>> = (0..4i32)
+            .map(|i| (0..8i32).map(|p| i * 16 + p).collect())
+            .collect();
+        let lanes: Vec<BatchLaneRef<'_>> = (0..4)
+            .map(|i| BatchLaneRef {
+                slot: i as i64,
+                state_slot: 1 + i as i64,
+                generation: 1,
+                consumed: 32 + i as i64,
+                pending: 100 + i as i64,
+                tokens: &toks[i],
+                pages: &pages[i],
+                sampling: &sampling,
+                budget: 128,
+            })
+            .collect();
+        for padded in [false, true] {
+            for skip_mask in [SlotMask::EMPTY, SlotMask::ALL] {
+                let (ref_fr, ref_rep) = decode_batch_refs_skip_grammar(
+                    &pkg,
+                    &plan,
+                    &graph,
+                    &lanes,
+                    &sampling,
+                    128,
+                    &[2],
+                    42,
+                    DecodeStaging::PhysicalSlot,
+                    padded,
+                    skip_mask,
+                )
+                .unwrap();
+                let (got_fr, got_rep) = decode_batch_compiled_refs_skip_grammar(
+                    &compiled,
+                    &pkg,
+                    &plan,
+                    &graph,
+                    &lanes,
+                    &sampling,
+                    128,
+                    &[2],
+                    42,
+                    DecodeStaging::PhysicalSlot,
+                    padded,
+                    skip_mask,
+                )
+                .unwrap();
+                assert_eq!(got_fr.writes, ref_fr.writes);
+                assert_eq!(got_rep.graph, ref_rep.graph);
+                assert_eq!(got_rep.bytes, ref_rep.bytes);
+                assert_eq!(got_rep.skipped, ref_rep.skipped);
+                assert_eq!(got_rep.pending_input, ref_rep.pending_input);
+                assert_eq!(got_rep.frame, ref_rep.frame);
+                assert_eq!(got_rep.sequence, ref_rep.sequence);
+            }
+        }
+    }
 }

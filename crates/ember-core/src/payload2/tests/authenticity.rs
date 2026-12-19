@@ -210,7 +210,7 @@ fn the_signed_two_rank_fixture_is_refused_before_authentication() {
 
 #[test]
 fn the_unextended_two_rank_fixture_is_refused_before_authentication() {
-    // `inspect` without a publisher never entered
+    // Review 2139 residual: `inspect` without a publisher never entered
     // `recompute_content_id` when the package declared no content id, so
     // an unextended two-rank envelope printed a read-only manifest view.
     // The rank boundary is a package-shape fact, not a declared-id fact;
@@ -292,7 +292,7 @@ fn the_unextended_two_rank_fixture_is_refused_before_authentication() {
 
 #[test]
 fn a_multi_rank_signature_failure_keeps_its_named_domain() {
-    // Required signature/parent failures to keep precedence
+    // Review 2139 required signature/parent failures to keep precedence
     // over the subset refusal. Move the guard after signature/commitment
     // verification; a corrupt rank-1 signature must still be named as a
     // signature failure, not silently converted into a rank refusal.
@@ -809,7 +809,7 @@ fn v1_and_v2_declarations_keep_the_full_streaming_pass() {
     }
 }
 
-/// The 1 GiB synthetic from packager the harness: a v2.1 package whose
+/// The 1 GiB synthetic from flarepack #169's harness: a v2.1 package whose
 /// weight body is 1 GiB. The cheap admission must read only the signed
 /// table and the witness windows, while `authenticate` must stream the
 /// whole payload. Ignored by default because it allocates 1 GiB; run with
@@ -846,6 +846,29 @@ fn a_one_gib_v21_package_admits_without_streaming_its_weights() {
         p2.full_pass_bytes()
     );
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn the_exported_abi5_manifest_passes_the_signed_schema_before_payload_lookup() {
+    // The real Gemma 4 E2B export's manifest only; its 9.3 GB payload is
+    // not committed. Authentication must accept the signed package,
+    // deployment and rank bodies and then fail on the missing payload
+    // location, never on a schema rule.
+    let manifest = exported_manifest();
+    let mut locations = Vec::new();
+    put_u64(&mut locations, 1, FORMAT_VERSION as u64);
+    let bytes = build_container(&manifest, &locations, None, &[]);
+    let (_dir, path) = write(&bytes);
+    let mut pkg = crate::Package::open(&path).expect("real manifest parses");
+    let error = pkg
+        .verify_serving(&EXPORTED_PUBLISHER)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("no location") || error.contains("which the container does not hold"),
+        "{error}"
+    );
+    assert!(!pkg.payload2_shared().unwrap().is_authenticated());
 }
 
 #[test]

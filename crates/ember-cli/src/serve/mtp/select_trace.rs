@@ -26,6 +26,10 @@ impl Serving {
                 .is_some_and(crate::mtp_serve::SpeculativeCatalog::host_staged_engram),
             prior_packed: crate::mtp_serve::ROUND_COST_PRIOR_PACKED,
             decision_id: None,
+            sa_extension_depth: self
+                .mtp_catalog
+                .as_ref()
+                .map_or(0, crate::mtp_serve::SpeculativeCatalog::sa_extension_depth),
         };
         let trace = crate::planner_ledger::select::SelectTrace::next(
             crate::planner_ledger::select::context(),
@@ -79,7 +83,7 @@ impl Serving {
 
     /// The historical narrow-lane decision, with the exact round it priced.
     ///
-    /// This is the measured-window rule. The serving path calls it only
+    /// This is the #823 measured-window rule. The serving path calls it only
     /// on the **leader**, at one instant frozen for the legacy decision, and
     /// the plan carries its graph, mask and lengths to every rank. It never runs
     /// on a follower, so the 30 s TTL of one rank's table cannot make it take
@@ -144,6 +148,7 @@ impl Serving {
             host_staged_engram: catalog.host_staged_engram(),
             prior_packed: crate::mtp_serve::ROUND_COST_PRIOR_PACKED,
             decision_id: None,
+            sa_extension_depth: catalog.sa_extension_depth(),
         };
         // Freeze the boundary's routing facts and every selector input before
         // the kernel runs. The replay reruns this same kernel on this record.
@@ -339,10 +344,10 @@ impl Serving {
     /// The sidecar-preserving deterministic partition, shared by production
     /// and the replay. `cover` selects the would-be-dense width-one cover.
     pub(crate) fn partition_cohort_plan(&self, live: &[Live], cover: bool) -> CohortPlan {
-        // One stack array per partition; only a wave larger than the cohort
-        // cap (the unpriced cover can be) allocates, and only a traced
+        // One 64-lane stack array per partition for C1–C64 waves; waves wider
+        // than `INLINE_WAVE_LANES` spill cleanly to heap, and only a traced
         // decision materializes the Vec the JSON snapshot needs.
-        let mut stack = [false; crate::mtp_serve::MAX_COHORT_LANES];
+        let mut stack = [false; crate::mtp_cohort::INLINE_WAVE_LANES];
         let mut heap: Vec<bool> = Vec::new();
         let sidecar: &[bool] = if live.len() <= stack.len() {
             for (slot, lane) in stack.iter_mut().zip(live) {
@@ -366,6 +371,10 @@ impl Serving {
                 .is_some_and(crate::mtp_serve::SpeculativeCatalog::host_staged_engram),
             prior_packed: crate::mtp_serve::ROUND_COST_PRIOR_PACKED,
             decision_id: None,
+            sa_extension_depth: self
+                .mtp_catalog
+                .as_ref()
+                .map_or(0, crate::mtp_serve::SpeculativeCatalog::sa_extension_depth),
         };
         let ledger = crate::planner_ledger::enabled();
         let decision_id = if ledger {
@@ -494,7 +503,7 @@ impl Serving {
                 .iter()
                 .all(|group| group.kind == CohortKind::Dense);
             let mut groups: Vec<crate::planner_ledger::select::MtpSelectedGroup> = Vec::new();
-            let mut mask = 0u64;
+            let mut mask = crate::mtp_cohort::LaneMask::EMPTY;
             let mut lengths = vec![0usize; lanes.len()];
             let mut submitted: Vec<usize> = Vec::new();
             let mut total_rows = 0usize;
@@ -505,9 +514,7 @@ impl Serving {
                     None => vec![1; positions.len()],
                 };
                 let rows = group_lengths.iter().sum::<usize>();
-                let group_mask = positions
-                    .iter()
-                    .fold(0u64, |mask, &position| mask | (1u64 << position.min(63)));
+                let group_mask = crate::planner_ledger::select::lane_mask_from_positions(positions);
                 mask |= group_mask;
                 total_rows += rows;
                 for (row, &position) in positions.iter().enumerate() {

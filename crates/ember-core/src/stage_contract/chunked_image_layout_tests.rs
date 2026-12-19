@@ -1,3 +1,4 @@
+//! The `stage_contract` chunked image-layout tests, moved out of `stage_contract.rs` unchanged.
     use super::*;
     use crate::vision::{ImagePositions, VisionInputs};
 

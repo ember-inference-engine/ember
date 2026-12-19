@@ -5,12 +5,14 @@
 //! and the CPU replay is the only caller. No production selection reads it.
 #![allow(dead_code)]
 
+use crate::mtp_cohort::LaneMask;
 use crate::mtp_serve::{
     NamedSpecGraph, RoundCosts, SelectionCatalog, ServingLane, ServingLaneSnapshot,
     VerificationPolicy,
 };
 use crate::planner_ledger::select::{
-    selected_plan, MtpDecisionInput, MtpSelect, MtpSelectedGroup, MtpSelectedPlan,
+    lane_mask_from_positions, selected_plan, MtpDecisionInput, MtpSelect, MtpSelectedGroup,
+    MtpSelectedPlan,
 };
 use anyhow::{bail, Result};
 
@@ -55,6 +57,7 @@ pub(crate) fn replay_select(input: &MtpDecisionInput) -> Result<MtpSelect> {
         host_staged_engram: input.catalog.host_staged_engram,
         prior_packed: input.prior.prior_packed,
         decision_id: None,
+        sa_extension_depth: 0,
     };
     let lanes = lanes_from(input);
     let policy = input.policy.to_policy();
@@ -215,7 +218,7 @@ fn replay_partition(
         (0..input.route.sidecar.len()).collect()
     };
     let mut selected: Vec<MtpSelectedGroup> = Vec::new();
-    let mut mask = 0u64;
+    let mut mask = LaneMask::EMPTY;
     let mut lengths = vec![0usize; compact.len()];
     let mut submitted: Vec<usize> = Vec::new();
     let mut total_rows = 0usize;
@@ -224,11 +227,15 @@ fn replay_partition(
         let positions: Vec<usize> = group
             .positions
             .iter()
-            .filter_map(|position| compact.iter().position(|&p| p == *position))
-            .collect::<Vec<usize>>();
-        let group_mask = positions
-            .iter()
-            .fold(0u64, |mask, &position| mask | (1u64 << position.min(63)));
+            .filter_map(|position| {
+                if cover {
+                    compact.binary_search(position).ok()
+                } else {
+                    (*position < compact.len()).then_some(*position)
+                }
+            })
+            .collect();
+        let group_mask = lane_mask_from_positions(&positions);
         mask |= group_mask;
         match &group.plan {
             Some(plan) => {
@@ -307,4 +314,167 @@ fn replay_partition(
             })
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planner_ledger::select::{
+        MtpCatalogSnapshot, MtpDenseSnapshot, MtpGraphSnapshot, MtpPolicySnapshot,
+        MtpPriorSnapshot, MtpRouteSnapshot,
+    };
+
+    #[test]
+    fn selected_plan_preserves_u64_json_below_64_and_exact_512_mask() {
+        let graph = ember_core::mtp::SpecGraph::from_name("speculative64x1").unwrap();
+        let named = NamedSpecGraph {
+            name: "speculative64x1".into(),
+            graph,
+            device_prefix: false,
+            draft_bindings: false,
+            state_rows_per_request: 1,
+            draft_cursor_lag: None,
+        };
+        let low_plan = crate::mtp_serve::RoundPlan {
+            named: named.clone(),
+            lengths: vec![Some(1); 64],
+            submitted: vec![0, 3, 63],
+            total_rows: 3,
+            width_reason: None,
+            probe: false,
+            ledger_decision: None,
+        };
+        let low_selected = selected_plan(&low_plan, 3.0, Some(100), Some(30_000.0));
+        let expected_low = 1u64 | (1u64 << 3) | (1u64 << 63);
+        assert_eq!(low_selected.mask, expected_low);
+        let low_json: serde_json::Value = serde_json::to_value(&low_selected).unwrap();
+        assert_eq!(low_json["mask"], serde_json::json!(expected_low));
+        let low_rt: MtpSelectedPlan = serde_json::from_value(low_json).unwrap();
+        assert_eq!(low_rt, low_selected);
+
+        let wide_positions = vec![0, 63, 64, 128, 255, 256, 511];
+        let wide_plan = crate::mtp_serve::RoundPlan {
+            named,
+            lengths: vec![Some(1); 512],
+            submitted: wide_positions.clone(),
+            total_rows: wide_positions.len(),
+            width_reason: None,
+            probe: false,
+            ledger_decision: None,
+        };
+        let wide_selected = selected_plan(&wide_plan, 7.0, Some(200), Some(35_000.0));
+        assert_eq!(
+            wide_selected.mask.iter_ones().collect::<Vec<_>>(),
+            wide_positions
+        );
+        let wide_json: serde_json::Value = serde_json::to_value(&wide_selected).unwrap();
+        assert!(
+            wide_json["mask"].is_array(),
+            "wide mask must serialize as word array"
+        );
+        let wide_rt: MtpSelectedPlan = serde_json::from_value(wide_json).unwrap();
+        assert_eq!(wide_rt, wide_selected);
+    }
+
+    #[test]
+    fn replay_partition_preserves_masks_across_260_lanes_and_cover() {
+        let sidecar: Vec<bool> = (0..260).map(|idx| idx % 4 != 0).collect();
+        let make_input = |site: &str, branch: &str| MtpDecisionInput {
+            decision_id: 42,
+            rank: 0,
+            step: 7,
+            world_round: 3,
+            attempt: 1,
+            site: site.to_string(),
+            route: MtpRouteSnapshot {
+                branch: branch.to_string(),
+                live: sidecar.len(),
+                mask_limit: 512,
+                wide_floor: 4,
+                c4: false,
+                wide: false,
+                deterministic: true,
+                dense_decode: false,
+                no_sidecar: false,
+                sidecar: sidecar.clone(),
+                pinned: Vec::new(),
+                prior_pin: None,
+                calibration: None,
+            },
+            policy: MtpPolicySnapshot {
+                draft_tokens: 7,
+                adaptive: true,
+                max_verification_tokens: 512,
+                alpha_bits: u64::from(1.0f32.to_bits()),
+            },
+            catalog: MtpCatalogSnapshot {
+                host_staged_engram: false,
+                max_batch: 64,
+                max_drafts: 7,
+                graphs: vec![
+                    MtpGraphSnapshot {
+                        name: "speculative64x1".into(),
+                        batch: 64,
+                        width: 1,
+                        packed: 64,
+                        drafts: 1,
+                        device_prefix: false,
+                        draft_bindings: false,
+                        state_rows_per_request: 1,
+                        draft_cursor_lag: None,
+                    },
+                    MtpGraphSnapshot {
+                        name: "speculative1x1".into(),
+                        batch: 1,
+                        width: 1,
+                        packed: 1,
+                        drafts: 1,
+                        device_prefix: false,
+                        draft_bindings: false,
+                        state_rows_per_request: 1,
+                        draft_cursor_lag: None,
+                    },
+                ],
+            },
+            lanes: Vec::new(),
+            costs: None,
+            dense: MtpDenseSnapshot::default(),
+            prior: MtpPriorSnapshot {
+                prior_packed: 0,
+                prior_override: None,
+                forecast_prior_bits: Vec::new(),
+                calibrated_one_lane_graph: None,
+            },
+            pricing: None,
+        };
+
+        // Full deterministic partition covers all 260 live positions without min(63) clamp.
+        let det = replay_select(&make_input("deterministic", "deterministic")).unwrap();
+        let det_plan = det.plan.as_ref().expect("partition plan");
+        assert_eq!(det_plan.mask, LaneMask::all(260));
+        let mut union = LaneMask::EMPTY;
+        for group in &det_plan.groups {
+            assert!(
+                !union.intersects(group.mask),
+                "partition groups must have disjoint lane masks"
+            );
+            union |= group.mask;
+        }
+        assert_eq!(union, LaneMask::all(260));
+        assert!(det_plan.groups.iter().any(|g| g.mask.contains(259)));
+        let det_rt: MtpSelect =
+            serde_json::from_str(&serde_json::to_string(&det).unwrap()).unwrap();
+        assert_eq!(det_rt, det);
+
+        // Cover partition compacts to the 195 sidecar lanes (0..195).
+        let cover_len = sidecar.iter().filter(|&&has| has).count();
+        assert_eq!(cover_len, 195);
+        let cover = replay_select(&make_input("cover", "deterministic_cover")).unwrap();
+        let cover_plan = cover.plan.as_ref().expect("cover plan");
+        assert_eq!(cover_plan.mask, LaneMask::all(cover_len));
+        assert!(cover_plan.groups.iter().any(|g| g.mask.contains(194)));
+        let cover_rt: MtpSelect =
+            serde_json::from_str(&serde_json::to_string(&cover).unwrap()).unwrap();
+        assert_eq!(cover_rt, cover);
+    }
 }

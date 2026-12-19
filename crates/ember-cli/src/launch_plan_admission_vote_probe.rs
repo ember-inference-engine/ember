@@ -1,5 +1,9 @@
 //! The CPU price probe for folding the admission vote into the step-0 plan
 //! report (slack row 11), tested beside `launch_plan`.
+//!
+//! It lives in its own file so the planner's module file stays under the
+//! 5,000-line guard (`tools/check-file-size.sh`). `launch_plan.rs` declares
+//! the module with `#[path]`.
 
 use super::*;
 use ember_cuda::{BatchFingerprint, LaunchGate, LaunchIdentity};
@@ -35,6 +39,10 @@ fn median(mut values: Vec<u128>) -> u128 {
     values[values.len() / 2]
 }
 
+/// Price the two admission exchanges: the launch-gate vote then the
+/// step-0 plan report, versus the report alone. One rank finishes its
+/// admission `SKEW` late, which is the c26711 shape (one rank votes in
+/// 10 us, the others wait ~2.4 ms).
 #[test]
 #[ignore = "CPU price probe for slack row 11"]
 fn the_vote_wait_moves_to_the_admission_report() {

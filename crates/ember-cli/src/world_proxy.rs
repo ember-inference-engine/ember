@@ -76,6 +76,8 @@ use self::verdict::*;
 use self::wave::*;
 use self::wire::*;
 
+#[cfg(target_os = "linux")]
+mod accept_mux;
 #[rustfmt::skip]
 mod admission;
 mod client_capture;
@@ -83,9 +85,14 @@ mod client_capture;
 mod cohort_gate;
 #[cfg(test)]
 pub(crate) use cohort_gate::{hold_initial_cohort, initial_cohort};
+mod dp_ep;
+mod dp_ep_queue;
 mod health;
+mod json_scan;
+mod metrics;
 #[rustfmt::skip]
 mod relay;
+mod relay_mux;
 #[cfg(test)]
 mod tests;
 #[rustfmt::skip]
@@ -94,6 +101,8 @@ mod verdict;
 mod wave;
 #[rustfmt::skip]
 mod wire;
+#[cfg(test)]
+pub(crate) use admission::run_listener;
 pub(crate) use admission::{run, GatherPolicy};
 #[cfg(test)]
 pub(crate) use verdict::{bodies_agree, sse_responses_agree};
@@ -142,6 +151,13 @@ fn idle_gather() -> Duration {
 /// The wave front's adaptive quiet gap: after an arrival the front keeps
 /// collecting while the next head arrives sooner than this.
 ///
+/// A closed-loop benchmark client re-posts one client every 125-300 us
+/// (`docs/379` §3), so 700 us is 2.3x the widest measured inter-post gap:
+/// client jitter below that does not split a cohort. The cost is the front's
+/// only added first-token wait: a lone request pays exactly one quiet gap,
+/// which is 1.3 ms less than the 2 ms idle gather it replaces. A post that
+/// arrives between one and two quiet gaps after the last one now starts the
+/// next cohort instead of joining this one.
 pub(crate) const WAVE_QUIET_GAP: Duration = Duration::from_micros(700);
 /// The wave front's adaptive cap, measured from the first arrival of the
 /// cohort: no gather stays open longer than this, however steady the posts.

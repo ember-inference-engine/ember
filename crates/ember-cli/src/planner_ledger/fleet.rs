@@ -454,32 +454,6 @@ fn finish_local() -> FleetStats {
     })
 }
 
-/// The per-thread stream used by the root recorder. It serializes one record
-/// through a hard byte allowance rather than an unbounded temporary buffer.
-pub(crate) struct BudgetWriter<'a> {
-    inner: &'a mut std::io::BufWriter<File>,
-    remaining: u64,
-    used: u64,
-    exhausted: bool,
-}
-
-impl Write for BudgetWriter<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if (buf.len() as u64) > self.remaining {
-            self.exhausted = true;
-            return Err(io::Error::other("fleet segment byte budget exhausted"));
-        }
-        let written = self.inner.write(buf)?;
-        self.remaining = self.remaining.saturating_sub(written as u64);
-        self.used = self.used.saturating_add(written as u64);
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
 pub(crate) struct Sealed {
     pub(crate) bytes: u64,
     pub(crate) decisions: u64,
@@ -498,6 +472,7 @@ struct Row<'a, T> {
 /// reporting an error first.
 pub(crate) struct FleetStream {
     output: std::io::BufWriter<File>,
+    scratch: Vec<u8>,
     started: Instant,
     next: u64,
     trace_ns: u64,
@@ -517,6 +492,7 @@ impl FleetStream {
     pub(crate) fn new(file: File, limit_bytes: u64, _max_cpu_ns: u64) -> Self {
         Self {
             output: std::io::BufWriter::with_capacity(128 * 1024, file),
+            scratch: Vec::with_capacity(64 * 1024),
             started: Instant::now(),
             next: 0,
             trace_ns: 0,
@@ -554,9 +530,32 @@ impl FleetStream {
         bail!("fleet segment discarded")
     }
 
-    /// Serialize one row through a byte allowance. The row is never buffered
-    /// whole: an oversized payload stops `serde_json` at the first write that
-    /// would cross the segment reservation.
+    fn commit_scratch(
+        &mut self,
+        kind: &str,
+        formatted: bool,
+        used: u64,
+        budget_hit: bool,
+    ) -> Result<()> {
+        self.bytes = self.bytes.saturating_add(used);
+        if !formatted {
+            return self.fail(if budget_hit { Abort::Budget } else { Abort::Io });
+        }
+        if self.output.write_all(&self.scratch).is_err() {
+            return self.fail(Abort::Io);
+        }
+        self.next = self.next.saturating_add(1);
+        self.note_kind(kind);
+        if let Some(failure) = self.failure {
+            return self.fail(failure);
+        }
+        Ok(())
+    }
+
+    /// Serialize one row through a hard byte allowance in a reusable scratch
+    /// buffer, then flush the completed line to the underlying `BufWriter` in
+    /// one call. An oversized payload stops at the first write that would
+    /// cross the segment reservation without growing past `remaining`.
     pub(crate) fn record<T: Serialize>(&mut self, kind: &str, data: T) -> Result<()> {
         if let Some(failure) = self.failure {
             return self.fail(failure);
@@ -568,29 +567,44 @@ impl FleetStream {
             kind,
             data,
         };
-        let mut budget = BudgetWriter {
-            inner: &mut self.output,
-            remaining,
-            used: 0,
-            exhausted: false,
-        };
-        let mut written = serde_json::to_writer(&mut budget, &row).is_ok();
-        if written {
-            written = budget.write_all(b"\n").is_ok();
+        let mut budget = super::json_wire::BudgetVecWriter::new(&mut self.scratch, remaining);
+        let mut formatted = serde_json::to_writer(&mut budget, &row).is_ok();
+        if formatted {
+            formatted = budget.write_all(b"\n").is_ok();
         }
-        let used = budget.used;
-        let budget_hit = budget.exhausted;
-        self.bytes = self.bytes.saturating_add(used);
-        if written {
-            self.next = self.next.saturating_add(1);
-            self.note_kind(kind);
-            if let Some(failure) = self.failure {
-                return self.fail(failure);
-            }
-            Ok(())
-        } else {
-            self.fail(if budget_hit { Abort::Budget } else { Abort::Io })
+        let used = budget.used();
+        let budget_hit = budget.exhausted();
+        self.commit_scratch(kind, formatted, used, budget_hit)
+    }
+
+    /// Stream one row's JSON payload directly into the bounded scratch buffer
+    /// without intermediate snapshot allocations or `serde_json::Value` trees.
+    pub(crate) fn record_raw(
+        &mut self,
+        kind: &str,
+        write_data: impl FnOnce(&mut super::json_wire::BudgetVecWriter<'_>) -> io::Result<()>,
+    ) -> Result<()> {
+        if let Some(failure) = self.failure {
+            return self.fail(failure);
         }
+        let remaining = self.limit_bytes.saturating_sub(self.bytes);
+        let elapsed_ns = self.started.elapsed().as_nanos() as u64;
+        let mut budget = super::json_wire::BudgetVecWriter::new(&mut self.scratch, remaining);
+        let formatted = (|| -> io::Result<()> {
+            budget.write_all(b"{\"seq\":")?;
+            super::json_wire::write_u64(&mut budget, self.next)?;
+            budget.write_all(b",\"elapsed_ns\":")?;
+            super::json_wire::write_u64(&mut budget, elapsed_ns)?;
+            budget.write_all(b",\"kind\":")?;
+            super::json_wire::write_json_str(&mut budget, kind)?;
+            budget.write_all(b",\"data\":")?;
+            write_data(&mut budget)?;
+            budget.write_all(b"}\n")
+        })()
+        .is_ok();
+        let used = budget.used();
+        let budget_hit = budget.exhausted();
+        self.commit_scratch(kind, formatted, used, budget_hit)
     }
 
     fn note_kind(&mut self, kind: &str) {

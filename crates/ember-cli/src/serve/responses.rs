@@ -4,12 +4,12 @@ use super::*;
 /// The buffered answer and stop fields for one Messages request.
 pub(crate) fn messages_answer(
     tokenizer: &ember_core::Tokenizer,
-    request: &protocols::MessagesRequest,
+    stop_sequences: &[String],
     out: &[u32],
     stopped_by_id: bool,
 ) -> Result<(String, &'static str, Option<String>)> {
     let (_, visible) = split_answer(tokenizer, out)?;
-    if let Some((cut, stop)) = cut_at_stop_string(&request.stop_sequences, &visible) {
+    if let Some((cut, stop)) = cut_at_stop_string(stop_sequences, &visible) {
         return Ok((
             visible[..cut].to_string(),
             "stop_sequence",
@@ -24,15 +24,18 @@ pub(crate) fn messages_answer(
     Ok((visible, reason, None))
 }
 
-/// A validated `/v1/messages` request and the identity its response carries.
+/// Messages reply state. The validated history belongs only to the canonical
+/// prompt, never to the plan cloned across reply lanes.
 #[derive(Clone)]
 pub(crate) struct MessagesPlan {
     pub(crate) id: String,
-    pub(crate) request: protocols::MessagesRequest,
+    pub(crate) stop_sequences: Vec<String>,
 }
 
 #[cfg(test)]
-pub(crate) fn messages_plan(body: &serde_json::Value) -> Result<MessagesPlan, ProtocolError> {
+pub(crate) fn messages_plan(
+    body: &serde_json::Value,
+) -> Result<(serde_json::Value, MessagesPlan), ProtocolError> {
     messages_plan_stamped(body, &RequestStamp::now(), false)
 }
 
@@ -40,18 +43,21 @@ pub(crate) fn messages_plan_stamped(
     body: &serde_json::Value,
     stamp: &RequestStamp,
     deepseek_surface: bool,
-) -> Result<MessagesPlan, ProtocolError> {
-    let request = protocols::parse_messages_with_surface(body, true, deepseek_surface)?;
-    if protocols::messages_has_image(&request) {
-        return Err(ProtocolError::bad_request(
-            "image content is not supported on /v1/messages; use /v1/chat/completions",
-        ));
+) -> Result<(serde_json::Value, MessagesPlan), ProtocolError> {
+    if let Err(message) = parse_cache_salt_json(body) {
+        return Err(ProtocolError::bad_request(message));
     }
+    let (mut canonical, stop_sequences) =
+        protocols::parse_messages_to_chat_body(body, true, deepseek_surface)?;
     let (id, _) = stamp.request_id("msg");
-    Ok(MessagesPlan { id, request })
+    let plan = MessagesPlan { id, stop_sequences };
+    TestControls::carry(body, &mut canonical);
+    carry_cache_salt(body, &mut canonical);
+    Ok((canonical, plan))
 }
 
 /// Buffered Anthropic `message` object.
+#[cfg(test)]
 pub(crate) fn messages_reply(
     plan: &MessagesPlan,
     model: &str,
@@ -62,7 +68,7 @@ pub(crate) fn messages_reply(
     stopped_by_id: bool,
 ) -> Result<serde_json::Value> {
     let (answer, stop_reason, stop_sequence) =
-        messages_answer(tokenizer, &plan.request, out, stopped_by_id)?;
+        messages_answer(tokenizer, &plan.stop_sequences, out, stopped_by_id)?;
     let usage = protocols::messages_usage(ids.len() as u64, out.len() as u64, cached as u64);
     Ok(protocols::messages_response(
         &plan.id,
@@ -466,7 +472,11 @@ pub(crate) fn responses_chat_body(
             }
         };
     }
+    if let Err(message) = parse_cache_salt_json(original) {
+        return Err(ProtocolError::bad_request(message));
+    }
     TestControls::carry(original, &mut body);
+    carry_cache_salt(original, &mut body);
     let plan = ResponsesPlan {
         id: new_responses_id(stamp),
         created_at: responses_now(stamp),
@@ -489,23 +499,779 @@ pub(crate) fn responses_now(stamp: &RequestStamp) -> u64 {
 /// Parse and validate a Responses request, then tokenize it through the same
 /// template path as chat. Every error returned here can still be answered with a
 /// status line, because no SSE header has been committed.
+#[cfg(test)]
 pub(crate) fn responses_input(
     serving: &Serving,
     tokenizer: &ember_core::Tokenizer,
     body: &serde_json::Value,
     stamp: &RequestStamp,
 ) -> Result<(serde_json::Value, ChatInput, ResponsesPlan), ProtocolError> {
+    responses_input_with(serving, tokenizer, body, stamp)
+}
+
+fn parse_responses_content_direct(
+    value: &serde_json::Value,
+    role: &str,
+    images: &mut Vec<serde_json::Value>,
+) -> Option<String> {
+    use serde_json::Value;
+    if value.is_null() {
+        return Some(String::new());
+    }
+    if let Some(text) = value.as_str() {
+        return Some(text.to_string());
+    }
+    let parts = value.as_array()?;
+    let mut text = String::new();
+    for part in parts {
+        let obj = part.as_object()?;
+        let mut kind: Option<&str> = None;
+        let mut part_text: Option<&str> = None;
+        let mut part_image: Option<&Value> = None;
+        for (k, v) in obj {
+            match k.as_str() {
+                "type" => kind = v.as_str(),
+                "text" => part_text = v.as_str(),
+                "image_url" => part_image = Some(v),
+                _ => {}
+            }
+        }
+        match kind? {
+            "text" | "input_text" | "output_text" => {
+                let s = part_text?;
+                if text.is_empty() {
+                    text = s.to_string();
+                } else {
+                    text.push_str(s);
+                }
+            }
+            "image_url" => {
+                let url = part_image?.get("url")?.as_str()?;
+                if role != "user" || url.starts_with("http://") || url.starts_with("https://") {
+                    return None;
+                }
+                text.push_str(&ember_core::chat::image_placeholder(images.len()));
+                images.push(Value::String(url.to_string()));
+            }
+            "input_image" => {
+                let url = part_image?.as_str()?;
+                if role != "user" || url.starts_with("http://") || url.starts_with("https://") {
+                    return None;
+                }
+                text.push_str(&ember_core::chat::image_placeholder(images.len()));
+                images.push(Value::String(url.to_string()));
+            }
+            _ => return None,
+        }
+    }
+    Some(text)
+}
+
+pub(crate) fn responses_chat_tool_from_flat(tool: &serde_json::Value) -> serde_json::Value {
+    use serde_json::{Map, Value};
+    let mut function = tool.as_object().expect("validated function tool").clone();
+    let kind = function.remove("type").expect("validated tool type");
+    let mut entry = Map::with_capacity(2);
+    entry.insert("type".into(), kind);
+    entry.insert("function".into(), Value::Object(function));
+    Value::Object(entry)
+}
+
+/// Single-pass fused parser + chat-body builder for `/v1/responses`.
+///
+/// Scans top-level keys once, converts `input` straight into chat `messages`
+/// without allocating intermediate `ResponsesInputItem`/`ResponsesContent`
+/// trees or shifting `messages` for leading system text, and reuses validated
+/// flat tool menus through [`protocols::lookup_or_validate_responses_tools`].
+/// Any cold/unsupported control or validation error bails to the exact 4-step
+/// reference pipeline so refusal precedence is mathematically preserved.
+#[cfg(test)]
+pub(crate) fn responses_parse_and_build_chat(
+    body: &serde_json::Value,
+    stamp: &RequestStamp,
+) -> Result<(serde_json::Value, ResponsesPlan), ProtocolError> {
+    if let Some(fast) = try_responses_parse_and_build_chat(body, stamp) {
+        return Ok(fast);
+    }
+    responses_parse_and_build_chat_slow(body, stamp)
+}
+
+fn responses_parse_and_build_chat_slow(
+    body: &serde_json::Value,
+    stamp: &RequestStamp,
+) -> Result<(serde_json::Value, ResponsesPlan), ProtocolError> {
     responses_body_control_errors(body)?;
     let request = protocols::parse_responses(body)?;
     responses_serving_errors(&request)?;
-    let (chat, plan) = responses_chat_body(request, body, stamp)?;
-    let input = chat_input(serving, tokenizer, &chat, "/v1/responses").map_err(|error| {
-        if let Some(refusal) = error.downcast_ref::<crate::grammar_serve::GrammarRefusal>() {
-            return ProtocolError::bad_request_code(refusal.code(), refusal.message());
+    responses_chat_body(request, body, stamp)
+}
+
+const RESPONSES_SAMPLING_KEYS: [&str; 10] = [
+    "seed",
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "frequency_penalty",
+    "presence_penalty",
+    "repetition_penalty",
+    "stop",
+    "thinking",
+];
+
+/// Validated top-level `/v1/responses` controls shared between full-DOM
+/// [`try_responses_parse_and_build_chat`] and the zero-DOM raw-byte prefix
+/// cache so both paths enforce identical control semantics.
+pub(super) struct ResponsesFastControls<'a> {
+    pub(super) instructions: &'a str,
+    pub(super) raw_input: Option<&'a serde_json::Value>,
+    pub(super) max_output_tokens: Option<u64>,
+    pub(super) stream: bool,
+    pub(super) raw_metadata: Option<&'a serde_json::Value>,
+    pub(super) raw_tool_choice: Option<&'a serde_json::Value>,
+    pub(super) tool_choice: ResponsesToolChoice,
+    pub(super) raw_parallel_tool_calls: Option<&'a serde_json::Value>,
+    pub(super) parallel_tool_calls: bool,
+    pub(super) raw_tools: Option<&'a serde_json::Value>,
+    pub(super) raw_ember_test: Option<&'a serde_json::Value>,
+    pub(super) raw_cache_salt: Option<&'a serde_json::Value>,
+    pub(super) sampling: [Option<&'a serde_json::Value>; 10],
+}
+
+/// Validate all top-level `/v1/responses` controls in a single scan without
+/// inspecting `input` items or `tools` entries. Any unsupported control,
+/// `text.format != "text"`, `tool_choice: Custom`, or invalid scalar returns
+/// `None` so callers fail closed to the exact slow path.
+pub(super) fn parse_responses_fast_controls(
+    body: &serde_json::Value,
+) -> Option<ResponsesFastControls<'_>> {
+    use serde_json::Value;
+
+    let object = body.as_object()?;
+    let mut raw_instructions: Option<&Value> = None;
+    let mut raw_input: Option<&Value> = None;
+    let mut raw_max_output_tokens: Option<&Value> = None;
+    let mut raw_stream: Option<&Value> = None;
+    let mut raw_metadata: Option<&Value> = None;
+    let mut raw_tool_choice: Option<&Value> = None;
+    let mut raw_parallel_tool_calls: Option<&Value> = None;
+    let mut raw_tools: Option<&Value> = None;
+    let mut raw_text: Option<&Value> = None;
+    let mut raw_ember_test: Option<&Value> = None;
+    let mut raw_cache_salt: Option<&Value> = None;
+    let mut sampling: [Option<&Value>; 10] = [None; 10];
+
+    for (k, v) in object {
+        match k.as_str() {
+            "instructions" => raw_instructions = Some(v),
+            "input" => raw_input = Some(v),
+            "max_output_tokens" => raw_max_output_tokens = Some(v),
+            "stream" => raw_stream = Some(v),
+            "metadata" => raw_metadata = Some(v),
+            "tool_choice" => raw_tool_choice = Some(v),
+            "parallel_tool_calls" => raw_parallel_tool_calls = Some(v),
+            "tools" => raw_tools = Some(v),
+            "text" => raw_text = Some(v),
+            "seed" => sampling[0] = Some(v),
+            "temperature" => sampling[1] = Some(v),
+            "top_p" => sampling[2] = Some(v),
+            "top_k" => sampling[3] = Some(v),
+            "min_p" => sampling[4] = Some(v),
+            "frequency_penalty" => sampling[5] = Some(v),
+            "presence_penalty" => sampling[6] = Some(v),
+            "repetition_penalty" => sampling[7] = Some(v),
+            "stop" => sampling[8] = Some(v),
+            "thinking" => sampling[9] = Some(v),
+            "ember_test" => raw_ember_test = Some(v),
+            "cache_salt" => {
+                if !v.is_null() && !v.is_string() {
+                    return None;
+                }
+                raw_cache_salt = Some(v);
+            }
+            "prompt"
+            | "max_tokens"
+            | "max_completion_tokens"
+            | "stop_token_ids"
+            | "stop_token_sequences"
+            | "return_token_ids"
+            | "response_format"
+            | "prompt_cache_key"
+            | "stream_options"
+            | "reasoning"
+            | "logprobs"
+            | "prompt_logprobs"
+            | "top_logprobs"
+            | "context_management" => {
+                if !v.is_null() {
+                    return None;
+                }
+            }
+            "ignore_eos"
+            | "continue_final_message"
+            | "return_tokens_as_token_ids"
+            | "logit_bias"
+            | "guided_json"
+            | "previous_response_id"
+            | "conversation"
+            | "background"
+            | "store"
+            | "audio"
+            | "mcp_servers"
+            | "container"
+            | "prediction"
+            | "max_tool_calls" => {
+                if !v.is_null() && *v != Value::Bool(false) {
+                    return None;
+                }
+            }
+            "truncation" => {
+                if !v.is_null() && v.as_str() != Some("disabled") {
+                    return None;
+                }
+            }
+            "service_tier" => {
+                if !v.is_null() && !matches!(v.as_str(), Some("auto" | "default")) {
+                    return None;
+                }
+            }
+            "include" | "logprob_token_ids" => {
+                if !v.is_null() && !matches!(v, Value::Array(arr) if arr.is_empty()) {
+                    return None;
+                }
+            }
+            "n" | "best_of" => {
+                if !v.is_null() && v.as_u64() != Some(1) {
+                    return None;
+                }
+            }
+            _ => {}
         }
-        protocol_input_refusal(&error)
-            .unwrap_or_else(|| ProtocolError::bad_request(safe_request_message(&error)))
-    })?;
+    }
+
+    if let Some(text_val) = raw_text.filter(|v| !v.is_null()) {
+        let text_obj = text_val.as_object()?;
+        if text_obj.get("verbosity").is_some_and(|v| !v.is_null()) {
+            return None;
+        }
+        if let Some(fmt) = text_obj.get("format").filter(|v| !v.is_null()) {
+            if fmt.get("type").and_then(Value::as_str) != Some("text") {
+                return None;
+            }
+        }
+    }
+
+    let instructions = match raw_instructions.filter(|v| !v.is_null()) {
+        None => "",
+        Some(v) => v.as_str()?,
+    };
+    let max_output_tokens = match raw_max_output_tokens.filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let limit = v.as_u64()?;
+            if limit == 0 || limit > i32::MAX as u64 {
+                return None;
+            }
+            Some(limit)
+        }
+    };
+    let stream = match raw_stream {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        _ => return None,
+    };
+    let tool_choice = protocols::parse_responses_tool_choice_fast(raw_tool_choice).ok()?;
+    if matches!(tool_choice, ResponsesToolChoice::Custom(_)) {
+        return None;
+    }
+    let ptc = match raw_parallel_tool_calls {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        _ => return None,
+    };
+    let disable_parallel = protocols::disable_parallel_tool_use_fast(raw_tool_choice).ok()?;
+    let parallel_tool_calls = ptc && !disable_parallel;
+
+    Some(ResponsesFastControls {
+        instructions,
+        raw_input,
+        max_output_tokens,
+        stream,
+        raw_metadata,
+        raw_tool_choice,
+        tool_choice,
+        raw_parallel_tool_calls,
+        parallel_tool_calls,
+        raw_tools,
+        raw_ember_test,
+        raw_cache_salt,
+        sampling,
+    })
+}
+
+/// Translate a slice of Responses `input` items directly into canonical chat
+/// `messages`.
+///
+/// When `is_suffix` is true, `items` is an appended tail after an already
+/// admitted non-empty prefix: any `system`/`developer` role fails closed, and
+/// any `function_call` encountered while `messages` is still empty fails closed
+/// when `prefix_absorbs_fc` is true (because the full path would coalesce or
+/// attach it onto the prefix's last message).
+pub(super) fn translate_responses_input_items(
+    items: &[serde_json::Value],
+    system: &mut String,
+    messages: &mut Vec<serde_json::Value>,
+    images: &mut Vec<serde_json::Value>,
+    non_system_count: &mut usize,
+    prefix_absorbs_fc: bool,
+    is_suffix: bool,
+) -> Option<()> {
+    use serde_json::{Map, Value};
+
+    let flush_system = |system: &mut String, messages: &mut Vec<Value>| {
+        if !system.is_empty() {
+            let mut turn = Map::with_capacity(2);
+            turn.insert("role".into(), Value::String("system".into()));
+            turn.insert("content".into(), Value::String(std::mem::take(system)));
+            messages.push(Value::Object(turn));
+        }
+    };
+
+    let mut idx = 0usize;
+    while idx < items.len() {
+        let obj = items[idx].as_object()?;
+        let mut kind: Option<&Value> = None;
+        let mut has_namespace = false;
+        let mut has_chat_tool_key = false;
+        let mut role: Option<&str> = None;
+        let mut content: Option<&Value> = None;
+        let mut call_id: Option<&str> = None;
+        let mut name: Option<&str> = None;
+        let mut arguments: Option<&Value> = None;
+        let mut output: Option<&Value> = None;
+
+        for (ik, iv) in obj {
+            match ik.as_str() {
+                "type" => kind = Some(iv),
+                "namespace" if !iv.is_null() => has_namespace = true,
+                "tool_calls" | "function_call" | "tool_call_id" if !iv.is_null() => {
+                    has_chat_tool_key = true;
+                }
+                "role" => role = iv.as_str(),
+                "content" => content = Some(iv),
+                "call_id" => call_id = iv.as_str(),
+                "name" => name = iv.as_str(),
+                "arguments" => arguments = Some(iv),
+                "output" => output = Some(iv),
+                _ => {}
+            }
+        }
+
+        let kind_str = match kind {
+            None => "message",
+            Some(v) => v.as_str()?,
+        };
+        if has_namespace {
+            return None;
+        }
+        match kind_str {
+            "message" => {
+                if has_chat_tool_key {
+                    return None;
+                }
+                let role = role?;
+                if !matches!(role, "system" | "developer" | "user" | "assistant") {
+                    return None;
+                }
+                if is_suffix && matches!(role, "system" | "developer") {
+                    return None;
+                }
+                let text =
+                    parse_responses_content_direct(content.unwrap_or(&Value::Null), role, images)?;
+                if !text.is_empty() {
+                    if matches!(role, "system" | "developer") {
+                        if *non_system_count > 0 {
+                            return None;
+                        }
+                        if system.is_empty() {
+                            *system = text;
+                        } else {
+                            system.push_str("\n\n");
+                            system.push_str(&text);
+                        }
+                    } else {
+                        if *non_system_count == 0 {
+                            flush_system(system, messages);
+                        }
+                        let mut turn = Map::with_capacity(2);
+                        turn.insert("role".into(), Value::String(role.to_string()));
+                        turn.insert("content".into(), Value::String(text));
+                        messages.push(Value::Object(turn));
+                        *non_system_count += 1;
+                    }
+                }
+                idx += 1;
+            }
+            "function_call" => {
+                if is_suffix && prefix_absorbs_fc && messages.is_empty() {
+                    return None;
+                }
+                let mut calls = Vec::new();
+                let push_call = |calls: &mut Vec<Value>,
+                                 cid: Option<&str>,
+                                 cname: Option<&str>,
+                                 cargs: Option<&Value>|
+                 -> Option<()> {
+                    let cid = cid.filter(|s| !s.is_empty())?;
+                    let cname = cname.filter(|s| !s.is_empty())?;
+                    let parsed_args =
+                        protocols::parse_tool_arguments_fast(cargs.unwrap_or(&Value::Null)).ok()?;
+                    let mut func = Map::with_capacity(2);
+                    func.insert("name".into(), Value::String(cname.to_string()));
+                    func.insert("arguments".into(), parsed_args);
+                    let mut call = Map::with_capacity(3);
+                    call.insert("type".into(), Value::String("function".into()));
+                    call.insert("id".into(), Value::String(cid.to_string()));
+                    call.insert("function".into(), Value::Object(func));
+                    calls.push(Value::Object(call));
+                    Some(())
+                };
+                push_call(&mut calls, call_id, name, arguments)?;
+                idx += 1;
+                while idx < items.len() {
+                    let next_obj = items[idx].as_object()?;
+                    let mut next_kind: Option<&Value> = None;
+                    let mut next_ns = false;
+                    let mut next_cid: Option<&str> = None;
+                    let mut next_name: Option<&str> = None;
+                    let mut next_args: Option<&Value> = None;
+                    for (ik, iv) in next_obj {
+                        match ik.as_str() {
+                            "type" => next_kind = Some(iv),
+                            "namespace" if !iv.is_null() => next_ns = true,
+                            "call_id" => next_cid = iv.as_str(),
+                            "name" => next_name = iv.as_str(),
+                            "arguments" => next_args = Some(iv),
+                            _ => {}
+                        }
+                    }
+                    let is_fc = match next_kind {
+                        None => false,
+                        Some(v) => v.as_str()? == "function_call",
+                    };
+                    if !is_fc {
+                        break;
+                    }
+                    if next_ns {
+                        return None;
+                    }
+                    push_call(&mut calls, next_cid, next_name, next_args)?;
+                    idx += 1;
+                }
+                if let Some(previous) = messages
+                    .last_mut()
+                    .filter(|m| m["role"] == "assistant" && m.get("tool_calls").is_none())
+                {
+                    previous["tool_calls"] = Value::Array(calls);
+                } else {
+                    if *non_system_count == 0 {
+                        flush_system(system, messages);
+                    }
+                    let mut turn = Map::with_capacity(3);
+                    turn.insert("role".into(), Value::String("assistant".into()));
+                    turn.insert("content".into(), Value::Null);
+                    turn.insert("tool_calls".into(), Value::Array(calls));
+                    messages.push(Value::Object(turn));
+                    *non_system_count += 1;
+                }
+            }
+            "function_call_output" => {
+                let out_val = output.filter(|v| !v.is_null())?;
+                let cid = call_id.filter(|s| !s.is_empty())?;
+                let text = parse_responses_content_direct(out_val, "tool", images)?;
+                if *non_system_count == 0 {
+                    flush_system(system, messages);
+                }
+                let mut turn = Map::with_capacity(3);
+                turn.insert("role".into(), Value::String("tool".into()));
+                turn.insert("tool_call_id".into(), Value::String(cid.to_string()));
+                turn.insert("content".into(), Value::String(text));
+                messages.push(Value::Object(turn));
+                *non_system_count += 1;
+                idx += 1;
+            }
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+/// Assemble the canonical chat body and [`ResponsesPlan`] from already
+/// validated [`ResponsesFastControls`], messages, images, and cached tools.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_responses_chat_and_plan(
+    controls: &ResponsesFastControls<'_>,
+    messages: Vec<serde_json::Value>,
+    images: Vec<serde_json::Value>,
+    cached_tools: Option<Arc<protocols::CachedResponsesTools>>,
+    raw_tools_present: bool,
+    elide_chat_tools: bool,
+    chat_tools_override: Option<&[serde_json::Value]>,
+    stamp: &RequestStamp,
+) -> Option<(serde_json::Value, ResponsesPlan)> {
+    use serde_json::{Map, Number, Value};
+
+    let mut chat = Map::with_capacity(14);
+    chat.insert("stream".into(), Value::Bool(controls.stream));
+    chat.insert("messages".into(), Value::Array(messages));
+    if raw_tools_present && !elide_chat_tools {
+        let chat_tools = if let Some(prebuilt) = chat_tools_override {
+            prebuilt.to_vec()
+        } else {
+            match cached_tools.as_ref() {
+                Some(cached) => cached
+                    .echo_tools
+                    .iter()
+                    .map(responses_chat_tool_from_flat)
+                    .collect(),
+                None => Vec::new(),
+            }
+        };
+        chat.insert("tools".into(), Value::Array(chat_tools));
+    }
+    if !controls.parallel_tool_calls
+        || controls
+            .raw_parallel_tool_calls
+            .is_some_and(Value::is_boolean)
+    {
+        chat.insert(
+            "parallel_tool_calls".into(),
+            Value::Bool(controls.parallel_tool_calls),
+        );
+    }
+    if let Some(limit) = controls.max_output_tokens {
+        chat.insert("max_tokens".into(), Value::Number(limit.into()));
+    }
+    if !images.is_empty() {
+        chat.insert("images".into(), Value::Array(images));
+    }
+    for (i, key) in RESPONSES_SAMPLING_KEYS.iter().enumerate() {
+        let Some(value) = controls.sampling[i] else {
+            continue;
+        };
+        if i != 0 && value.is_null() {
+            continue;
+        }
+        let mapped = if matches!(i, 1 | 2 | 4 | 5 | 6 | 7) {
+            value
+                .as_f64()
+                .and_then(Number::from_f64)
+                .map(Value::Number)
+                .unwrap_or_else(|| value.clone())
+        } else {
+            value.clone()
+        };
+        chat.insert((*key).into(), mapped);
+    }
+    if controls.raw_tool_choice.is_some_and(|v| !v.is_null()) {
+        let choice_val = match &controls.tool_choice {
+            ResponsesToolChoice::Auto => Value::String("auto".into()),
+            ResponsesToolChoice::None => Value::String("none".into()),
+            ResponsesToolChoice::Required => Value::String("required".into()),
+            ResponsesToolChoice::Function(name) => {
+                let mut fn_obj = Map::with_capacity(1);
+                fn_obj.insert("name".into(), Value::String(name.clone()));
+                let mut outer = Map::with_capacity(2);
+                outer.insert("type".into(), Value::String("function".into()));
+                outer.insert("function".into(), Value::Object(fn_obj));
+                Value::Object(outer)
+            }
+            ResponsesToolChoice::Custom(_) => return None,
+        };
+        chat.insert("tool_choice".into(), choice_val);
+    }
+    if let Some(ember_test) = controls.raw_ember_test {
+        chat.insert("ember_test".into(), ember_test.clone());
+    }
+    if let Some(cache_salt) = controls.raw_cache_salt.filter(|v| !v.is_null()) {
+        chat.insert(CACHE_SALT_FIELD.into(), cache_salt.clone());
+    }
+
+    let plan = ResponsesPlan {
+        id: new_responses_id(stamp),
+        created_at: responses_now(stamp),
+        metadata: controls
+            .raw_metadata
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new())),
+        tools: cached_tools.map(|c| Arc::clone(&c.echo_tools)),
+        parallel_tool_calls: controls.parallel_tool_calls,
+        tool_choice: controls.tool_choice.clone(),
+    };
+    Some((Value::Object(chat), plan))
+}
+
+fn try_responses_parse_and_build_chat_with_tools(
+    body: &serde_json::Value,
+    stamp: &RequestStamp,
+) -> Option<(
+    serde_json::Value,
+    ResponsesPlan,
+    Option<Arc<protocols::CachedResponsesTools>>,
+)> {
+    use serde_json::{Map, Value};
+
+    let controls = parse_responses_fast_controls(body)?;
+    let raw_tools_present = controls.raw_tools.is_some_and(|v| !v.is_null());
+    let cached_tools = if raw_tools_present {
+        let entries = controls.raw_tools?.as_array()?;
+        if entries.is_empty() {
+            protocols::validate_cached_tool_choice(&controls.tool_choice, None).ok()?;
+            None
+        } else {
+            let cached = protocols::lookup_or_validate_responses_tools(entries).ok()?;
+            if !cached.all_functions {
+                return None;
+            }
+            protocols::validate_cached_tool_choice(&controls.tool_choice, Some(&cached)).ok()?;
+            Some(cached)
+        }
+    } else {
+        protocols::validate_cached_tool_choice(&controls.tool_choice, None).ok()?;
+        None
+    };
+
+    let input_val = controls.raw_input.filter(|v| !v.is_null())?;
+    let mut system = controls.instructions.to_string();
+    let mut images: Vec<Value> = Vec::new();
+    let mut messages: Vec<Value>;
+    let mut non_system_count = 0usize;
+
+    if let Some(text) = input_val.as_str() {
+        messages = Vec::with_capacity(2);
+        if !text.is_empty() {
+            if !system.is_empty() {
+                let mut turn = Map::with_capacity(2);
+                turn.insert("role".into(), Value::String("system".into()));
+                turn.insert("content".into(), Value::String(std::mem::take(&mut system)));
+                messages.push(Value::Object(turn));
+            }
+            let mut turn = Map::with_capacity(2);
+            turn.insert("role".into(), Value::String("user".into()));
+            turn.insert("content".into(), Value::String(text.to_string()));
+            messages.push(Value::Object(turn));
+            non_system_count = 1;
+        }
+    } else {
+        let items = input_val.as_array()?;
+        messages = Vec::with_capacity(items.len() + usize::from(!system.is_empty()));
+        translate_responses_input_items(
+            items,
+            &mut system,
+            &mut messages,
+            &mut images,
+            &mut non_system_count,
+            false,
+            false,
+        )?;
+    }
+
+    if non_system_count == 0 {
+        return None;
+    }
+
+    let (chat, plan) = build_responses_chat_and_plan(
+        &controls,
+        messages,
+        images,
+        cached_tools.clone(),
+        raw_tools_present,
+        false,
+        None,
+        stamp,
+    )?;
+    Some((chat, plan, cached_tools))
+}
+
+#[cfg(test)]
+fn try_responses_parse_and_build_chat(
+    body: &serde_json::Value,
+    stamp: &RequestStamp,
+) -> Option<(serde_json::Value, ResponsesPlan)> {
+    try_responses_parse_and_build_chat_with_tools(body, stamp).map(|(chat, plan, _)| (chat, plan))
+}
+
+/// Map a `chat_input_with_raw` error on `/v1/responses` into the exact
+/// [`ProtocolError`] shape returned by [`responses_input_with`].
+pub(super) fn map_responses_chat_error(error: anyhow::Error) -> ProtocolError {
+    if let Some(refusal) = error.downcast_ref::<crate::grammar_serve::GrammarRefusal>() {
+        return ProtocolError::bad_request_code(refusal.code(), refusal.message());
+    }
+    protocol_input_refusal(&error)
+        .unwrap_or_else(|| ProtocolError::bad_request(safe_request_message(&error)))
+}
+
+/// Result of [`responses_input_with_raw`] carrying the optional cache record
+/// hints produced on a cold fast-path admission.
+pub(crate) struct ResponsesInputWithRaw {
+    pub(crate) chat: serde_json::Value,
+    pub(crate) input: ChatInput,
+    pub(crate) plan: ResponsesPlan,
+    pub(crate) hint: Option<super::raw_body_cache::RawRecordHint>,
+    pub(crate) cached_tools: Option<Arc<protocols::CachedResponsesTools>>,
+    pub(crate) fast_ok: bool,
+}
+
+pub(crate) fn responses_input_with_raw<C: super::dp_ep_prep::ChatInputContext>(
+    ctx: &C,
+    tokenizer: &ember_core::Tokenizer,
+    body: &serde_json::Value,
+    stamp: &RequestStamp,
+    record_raw_hint: bool,
+) -> Result<ResponsesInputWithRaw, ProtocolError> {
+    let (chat, plan, cached_tools, fast_ok) = if let Some((chat, plan, tools)) =
+        try_responses_parse_and_build_chat_with_tools(body, stamp)
+    {
+        (chat, plan, tools, true)
+    } else {
+        let (chat, plan) = responses_parse_and_build_chat_slow(body, stamp)?;
+        (chat, plan, None, false)
+    };
+    let (input, hint) = match chat_input_with_raw(
+        ctx,
+        tokenizer,
+        &chat,
+        "/v1/responses",
+        None,
+        record_raw_hint && fast_ok,
+    )
+    .map_err(map_responses_chat_error)?
+    {
+        super::raw_body_cache::ChatInputRawOutcome::Admitted(input, hint) => (input, hint),
+        super::raw_body_cache::ChatInputRawOutcome::Fallback => {
+            unreachable!("full responses path never returns Fallback")
+        }
+    };
+    Ok(ResponsesInputWithRaw {
+        chat,
+        input,
+        plan,
+        hint,
+        cached_tools,
+        fast_ok,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn responses_input_with<C: super::dp_ep_prep::ChatInputContext>(
+    ctx: &C,
+    tokenizer: &ember_core::Tokenizer,
+    body: &serde_json::Value,
+    stamp: &RequestStamp,
+) -> Result<(serde_json::Value, ChatInput, ResponsesPlan), ProtocolError> {
+    let (chat, plan) = responses_parse_and_build_chat(body, stamp)?;
+    let input = chat_input_with(ctx, tokenizer, &chat, "/v1/responses")
+        .map_err(map_responses_chat_error)?;
     // The canonical chat body leaves with the input: a batch lane reads its
     // `stop` list from the same document its prompt was rendered through.
     Ok((chat, input, plan))
@@ -525,9 +1291,9 @@ pub(crate) const RESPONSES_TEXT_MARKERS: [&str; 2] = ["</think>", "<｜end▁of�
 ///
 /// This is the spelling used by the marker *stripper* (thinking off) and by the
 /// hold-back prefix search. The reasoning boundary uses the shared
-/// [`ember_core::reasoning::reasoning_close`], which also rejects a backtick
-/// citation and a closed-fence example and, when ids are available, a marker
-/// spelled by ordinary tokens.
+/// [`ember_core::reasoning::reasoning_close`], which also rejects an exact
+/// single-backtick citation and, when ids are available, a marker spelled by
+/// ordinary tokens.
 pub(crate) fn earliest_text_marker(text: &str) -> Option<(usize, usize)> {
     RESPONSES_TEXT_MARKERS
         .iter()
@@ -725,15 +1491,6 @@ const fn max_str_len(items: &[&str]) -> usize {
 }
 
 const MAX_RESPONSES_MARKER_LEN: usize = max_str_len(&RESPONSES_TEXT_MARKERS);
-const MAX_NATIVE_PREAMBLE_LEN: usize = {
-    let a = MAX_RESPONSES_MARKER_LEN;
-    let b = max_str_len(&NATIVE_TOOL_MARKERS);
-    if a > b {
-        a
-    } else {
-        b
-    }
-};
 
 /// The start of a suffix that could still become a text close marker. Those
 /// bytes are withheld until the marker completes (or the stream finalises), so
@@ -767,35 +1524,17 @@ pub(crate) fn held_marker_prefix(text: &str) -> Option<usize> {
     None
 }
 
-/// The bytes a live native preamble withholds: the longest suffix that is a
-/// proper prefix of a close marker or of a tool marker. A native lane cannot
-/// publish either as reasoning: the first one to complete ends the region, and
-/// a tool marker must reach the parser intact.
+/// Whole-prefix oracle for the incremental native scanner and publication tests.
+#[cfg(test)]
 pub(crate) fn held_native_preamble(text: &str) -> usize {
-    if MAX_NATIVE_PREAMBLE_LEN <= 1 || text.is_empty() {
-        return 0;
-    }
-    debug_assert!(RESPONSES_TEXT_MARKERS
+    RESPONSES_TEXT_MARKERS
         .iter()
-        .chain(NATIVE_TOOL_MARKERS.iter())
-        .all(|m| m.as_bytes().first() == Some(&b'<')));
-    let bytes = text.as_bytes();
-    let start = bytes.len().saturating_sub(MAX_NATIVE_PREAMBLE_LEN - 1);
-    let tail = &bytes[start..];
-    for (rel, &b) in tail.iter().enumerate() {
-        if b != b'<' {
-            continue;
-        }
-        let suffix = &tail[rel..];
-        if RESPONSES_TEXT_MARKERS
-            .iter()
-            .chain(NATIVE_TOOL_MARKERS.iter())
-            .any(|marker| suffix.len() < marker.len() && marker.as_bytes().starts_with(suffix))
-        {
-            return tail.len() - rel;
-        }
-    }
-    0
+        .chain(&NATIVE_TOOL_MARKERS)
+        .flat_map(|&marker| (1..marker.len()).filter_map(move |end| marker.get(..end)))
+        .filter(|prefix| text.ends_with(prefix))
+        .map(str::len)
+        .max()
+        .unwrap_or(0)
 }
 
 /// The answer text and whether the output budget ended it. Mirrors `chat_reply`:
@@ -896,7 +1635,7 @@ pub(crate) fn responses_stream_delta(
 
 /// A Responses failure after the SSE header is committed is a terminal
 /// `response.failed` event under the 200 stream, never a silent close
-///. Returns whether every frame was written.
+/// (`docs/73`, streaming failure rule). Returns whether every frame was written.
 ///
 /// Callers must still return the error after emitting: `dispatch_outcome`
 /// counts the failed request once, and the serve loop's `Err` arm updates
@@ -917,12 +1656,10 @@ pub(crate) fn write_responses_failure(
         return false;
     };
     conn.stream_failure_sent = true;
-    for frame in state.finish(ResponsesStatus::Failed, None, Some(error)) {
-        if write_sse_frame(conn, &frame).is_err() {
-            return false;
-        }
-    }
-    true
+    protocols::with_wire_buf(|buf| {
+        state.write_finish_with_error_into(ResponsesStatus::Failed, None, Some(&error), buf);
+        write_sse_bytes(conn, buf).is_ok()
+    })
 }
 
 /// A mid-stream Messages failure. Anthropic names the error frame; closing the
@@ -952,17 +1689,41 @@ pub(crate) fn write_messages_failure_after_start(
     let Some(state) = stream else {
         return false;
     };
-    for frame in state.start() {
-        if write_sse_frame(conn, &frame).is_err() {
-            return false;
-        }
+    let ok = protocols::with_wire_buf(|buf| {
+        state.write_start_into(buf);
+        write_sse_bytes(conn, buf).is_ok()
+    });
+    if !ok {
+        return false;
     }
     write_messages_failure(conn, err)
+}
+
+/// Responses usage counters for one reply.
+pub(crate) fn responses_usage_counts_for(
+    tokenizer: &ember_core::Tokenizer,
+    ids: &[u32],
+    out: &[u32],
+    cached_tokens: u64,
+    reasoning_expected: bool,
+) -> protocols::ResponsesUsage {
+    let reasoning_tokens = if reasoning_expected {
+        reasoning_token_count(tokenizer, out, true) as u64
+    } else {
+        0
+    };
+    protocols::ResponsesUsage {
+        input_tokens: ids.len() as u64,
+        output_tokens: out.len() as u64,
+        cached_tokens,
+        reasoning_tokens,
+    }
 }
 
 /// Responses usage for one reply. Both serving modes call this single helper so a
 /// buffered body and its terminal `response.completed`/`.incomplete` frame can
 /// never attribute different reasoning tokens.
+#[cfg(test)]
 pub(crate) fn responses_usage_for(
     tokenizer: &ember_core::Tokenizer,
     ids: &[u32],
@@ -970,16 +1731,12 @@ pub(crate) fn responses_usage_for(
     cached_tokens: u64,
     reasoning_expected: bool,
 ) -> serde_json::Value {
-    let reasoning_tokens = if reasoning_expected {
-        reasoning_token_count(tokenizer, out, true) as u64
-    } else {
-        0
-    };
+    let counts = responses_usage_counts_for(tokenizer, ids, out, cached_tokens, reasoning_expected);
     protocols::responses_usage(
-        ids.len() as u64,
-        out.len() as u64,
-        cached_tokens,
-        reasoning_tokens,
+        counts.input_tokens,
+        counts.output_tokens,
+        counts.cached_tokens,
+        counts.reasoning_tokens,
     )
 }
 
@@ -1000,13 +1757,15 @@ pub(super) fn finish_responses_turn(
     stopped: bool,
     reasoning_expected: bool,
     grammar_tool: bool,
-    native_tool: bool,
+    native_config: Option<Arc<ember_core::tool_parser::ParserConfig>>,
+    streamed: Option<super::chat::StreamedFinish<'_>>,
     stream: Option<&mut ResponsesStream>,
+    direct_wire: bool,
 ) -> Result<LaneFinished> {
     use serde_json::Value;
-    let (mut calls, mut text, incomplete, usage, layout, anomaly, stopped_by_string) =
-        if native_tool || grammar_tool {
-            let mut turn = project_chat_choice(
+    let (mut calls, mut text, incomplete, usage_counts, layout, anomaly, stopped_by_string) =
+        if native_config.is_some() || grammar_tool {
+            let mut turn = super::chat::project_chat_choice_with_streamed(
                 serving,
                 tokenizer,
                 req,
@@ -1018,6 +1777,10 @@ pub(super) fn finish_responses_turn(
                 &[],
                 true,
                 &responses_stop_strings(req),
+                native_config,
+                reasoning_expected,
+                streamed,
+                None,
             )?;
             let calls = match turn.message.get_mut("tool_calls").map(Value::take) {
                 Some(Value::Array(calls)) => calls,
@@ -1032,12 +1795,12 @@ pub(super) fn finish_responses_turn(
                 calls,
                 text,
                 turn.finish == "length",
-                protocols::responses_usage(
-                    ids.len() as u64,
-                    out.len() as u64,
-                    cached,
-                    turn.reasoning_tokens,
-                ),
+                protocols::ResponsesUsage {
+                    input_tokens: ids.len() as u64,
+                    output_tokens: out.len() as u64,
+                    cached_tokens: cached,
+                    reasoning_tokens: turn.reasoning_tokens,
+                },
                 turn.layout,
                 turn.anomaly,
                 turn.stopped_by_string,
@@ -1049,7 +1812,7 @@ pub(super) fn finish_responses_turn(
                 Vec::new(),
                 Some(text),
                 no_string_stop && !stopped,
-                responses_usage_for(tokenizer, ids, out, cached, reasoning_expected),
+                responses_usage_counts_for(tokenizer, ids, out, cached, reasoning_expected),
                 ToolItemLayout::default(),
                 None,
                 !no_string_stop,
@@ -1060,6 +1823,168 @@ pub(super) fn finish_responses_turn(
     } else {
         (ResponsesStatus::Completed, ResponsesItemStatus::Completed)
     };
+    let finish = if incomplete { "length" } else { "stop" }.to_string();
+
+    if direct_wire {
+        let has_tools = plan.tools.as_deref().is_some_and(|t| !t.is_empty());
+        if let Some(state) = stream {
+            let mut tail_bytes = Vec::with_capacity(512);
+            if grammar_tool {
+                for (i, call) in calls.iter().enumerate() {
+                    let function = &call["function"];
+                    state.write_begin_function_into(
+                        call["id"].as_str().context("missing call id")?,
+                        function["name"].as_str().context("missing function name")?,
+                        &mut tail_bytes,
+                    );
+                    state.write_function_delta_into(
+                        i,
+                        function["arguments"]
+                            .as_str()
+                            .context("missing arguments")?,
+                        &mut tail_bytes,
+                    );
+                    state.write_end_function_into(i, &mut tail_bytes);
+                }
+                if let Some(text) = text.as_deref().filter(|s| !s.is_empty()) {
+                    state.write_delta_into(text, &mut tail_bytes);
+                }
+            } else if let Some(text) = text {
+                state.set_text(text);
+            }
+            state.write_finish_into(status, Some(usage_counts), &mut tail_bytes);
+            let tool_calls = state.finished_tool_calls();
+            let frame_markers = if has_tools {
+                state
+                    .finished_message_text()
+                    .map_or(0, super::native::count_frame_markers)
+            } else {
+                0
+            };
+            return Ok(LaneFinished {
+                body: Value::Null,
+                raw_body: None,
+                finish,
+                stopped_by_string,
+                tail: None,
+                tail_bytes: Some(tail_bytes),
+                anomaly,
+                deferred_prompt_token_ids: false,
+                deferred_logprobs_json: None,
+                tool_calls_override: Some(tool_calls),
+                frame_markers_override: Some(frame_markers),
+                reasoning_tokens_override: Some(usage_counts.reasoning_tokens),
+            });
+        }
+        let tool_calls = u32::try_from(calls.len()).unwrap_or(u32::MAX);
+        let frame_markers = if has_tools {
+            text.as_deref()
+                .map_or(0, super::native::count_frame_markers)
+        } else {
+            0
+        };
+        let mut wire_bytes = Vec::with_capacity(512);
+        protocols::write_responses_response_into(
+            &mut wire_bytes,
+            &plan.id,
+            plan.created_at,
+            &chunk.model,
+            status,
+            Some(usage_counts),
+            &plan.metadata,
+            plan.parallel_tool_calls,
+            &plan.tool_choice,
+            plan.tools.as_ref(),
+            None,
+            |buf| -> Result<()> {
+                if calls.is_empty() {
+                    protocols::write_responses_text_item_into(
+                        buf,
+                        &plan.id,
+                        0,
+                        item_status,
+                        text.as_deref().unwrap_or_default(),
+                        None,
+                    );
+                } else {
+                    let mut output_index = 0usize;
+                    for i in 0..=calls.len() {
+                        if i == layout.content_index {
+                            if let Some(text_str) = text.as_deref() {
+                                if output_index > 0 {
+                                    buf.push(b',');
+                                }
+                                protocols::write_responses_text_item_into(
+                                    buf,
+                                    &plan.id,
+                                    output_index,
+                                    item_status,
+                                    text_str,
+                                    None,
+                                );
+                                output_index += 1;
+                            }
+                        }
+                        if let Some(call) = calls.get(i) {
+                            let call_id = call["id"]
+                                .as_str()
+                                .context("invalid projected function call")?;
+                            let function = &call["function"];
+                            let name = function["name"]
+                                .as_str()
+                                .context("invalid projected function call")?;
+                            let arguments = function["arguments"]
+                                .as_str()
+                                .context("invalid projected function call")?;
+                            let call_status = if i < layout.completed_calls {
+                                ResponsesItemStatus::Completed
+                            } else {
+                                ResponsesItemStatus::Incomplete
+                            };
+                            if output_index > 0 {
+                                buf.push(b',');
+                            }
+                            protocols::write_responses_function_call_item_into(
+                                buf,
+                                &plan.id,
+                                output_index,
+                                call_status,
+                                call_id,
+                                name,
+                                None,
+                                arguments,
+                            );
+                            output_index += 1;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        let raw_body =
+            String::from_utf8(wire_bytes).expect("direct Responses JSON wire is valid UTF-8");
+        return Ok(LaneFinished {
+            body: Value::Null,
+            raw_body: Some(raw_body),
+            finish,
+            stopped_by_string,
+            tail: None,
+            tail_bytes: None,
+            anomaly,
+            deferred_prompt_token_ids: false,
+            deferred_logprobs_json: None,
+            tool_calls_override: Some(tool_calls),
+            frame_markers_override: Some(frame_markers),
+            reasoning_tokens_override: Some(usage_counts.reasoning_tokens),
+        });
+    }
+
+    let usage = protocols::responses_usage(
+        usage_counts.input_tokens,
+        usage_counts.output_tokens,
+        usage_counts.cached_tokens,
+        usage_counts.reasoning_tokens,
+    );
     let respond = |output: &[Value]| {
         protocols::responses_response(
             &plan.id,
@@ -1157,11 +2082,17 @@ pub(super) fn finish_responses_turn(
     };
     Ok(LaneFinished {
         body,
-        finish: if incomplete { "length" } else { "stop" }.into(),
+        raw_body: None,
+        finish,
         stopped_by_string,
         tail,
+        tail_bytes: None,
         anomaly,
         deferred_prompt_token_ids: false,
+        deferred_logprobs_json: None,
+        tool_calls_override: None,
+        frame_markers_override: None,
+        reasoning_tokens_override: None,
     })
 }
 
@@ -1266,28 +2197,6 @@ mod tests {
                         .any(|marker| suffix.len() < marker.len() && marker.starts_with(suffix))
                 })
         };
-        let ref_held_native = |text: &str| -> usize {
-            let longest = RESPONSES_TEXT_MARKERS
-                .iter()
-                .chain(NATIVE_TOOL_MARKERS.iter())
-                .map(|m| m.len())
-                .max()
-                .unwrap_or(0);
-            let mut start = text.len().saturating_sub(longest.saturating_sub(1));
-            while start < text.len() && !text.is_char_boundary(start) {
-                start += 1;
-            }
-            (start..text.len())
-                .filter(|at| text.is_char_boundary(*at))
-                .find(|at| {
-                    let suffix = &text[*at..];
-                    RESPONSES_TEXT_MARKERS
-                        .iter()
-                        .chain(NATIVE_TOOL_MARKERS.iter())
-                        .any(|marker| suffix.len() < marker.len() && marker.starts_with(suffix))
-                })
-                .map_or(0, |at| text.len() - at)
-        };
 
         let samples = [
             "",
@@ -1305,17 +2214,27 @@ mod tests {
             "dsml <｜DSM",
             "dsml <｜DSML｜",
             "very long prefix with multibyte 漢字漢字漢字漢字漢字<｜end",
+            "mixed <｜end▁of▁tt <<tool_call> and then <｜DSML｜",
+            "<｜DSML｜ and then <tool_call>",
         ];
         for s in samples {
+            let mut preamble = NativePreambleScan::default();
             for end in 0..=s.len() {
                 if !s.is_char_boundary(end) {
                     continue;
                 }
                 let sub = &s[..end];
                 assert_eq!(held_marker_prefix(sub), ref_held_marker(sub), "sub={sub:?}");
+                let (tool, hold) = preamble.update(sub, None);
+                let first = NATIVE_TOOL_MARKERS.iter().filter_map(|m| sub.find(m)).min();
+                assert_eq!(tool, first, "sub={sub:?}");
                 assert_eq!(
-                    held_native_preamble(sub),
-                    ref_held_native(sub),
+                    hold,
+                    if first.is_none() {
+                        held_native_preamble(sub)
+                    } else {
+                        0
+                    },
                     "sub={sub:?}"
                 );
                 assert_eq!(
@@ -1325,5 +2244,279 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn responses_parse_and_build_chat_matches_slow_pipeline_byte_for_byte() {
+        use serde_json::json;
+        protocols::clear_responses_tools_cache();
+        let stamp = RequestStamp::from_headers("x-ember-request-stamp: 67000000.abcdef\r\n");
+        let tools_20: Vec<serde_json::Value> = (0..20)
+            .map(|i| {
+                json!({
+                    "type": "function",
+                    "name": format!("tool_{i}"),
+                    "description": format!("Tool {i}"),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "line": {"type": "integer"}
+                        },
+                        "required": ["path"]
+                    }
+                })
+            })
+            .collect();
+
+        let valid_cases = [
+            json!({
+                "input": "hello world",
+                "instructions": "You are helpful.",
+                "stream": true,
+                "max_output_tokens": 128
+            }),
+            json!({
+                "instructions": "Base instruction",
+                "input": [
+                    {"role": "developer", "content": "Dev rule"},
+                    {"role": "system", "content": ""},
+                    {"role": "user", "content": [
+                        {"type": "input_text", "text": "Inspect "},
+                        {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+                        {"type": "text", "text": " please"}
+                    ]},
+                    {"role": "assistant", "content": "Checking"},
+                    {"type": "function_call", "call_id": "c1", "name": "tool_0", "arguments": "{\"path\":\"a.rs\"}"},
+                    {"type": "function_call", "call_id": "c2", "name": "tool_1", "arguments": {"path": "b.rs", "line": 4}},
+                    {"type": "function_call_output", "call_id": "c1", "output": "ok1"},
+                    {"type": "function_call_output", "call_id": "c2", "output": [{"type": "output_text", "text": "ok"}, {"type": "text", "text": "2"}]},
+                    {"type": "function_call", "call_id": "c3", "name": "tool_2", "arguments": "{\"path\":\"c.rs\"}"},
+                    {"type": "function_call_output", "call_id": "c3", "output": "done"},
+                    {"role": "user", "content": "Summarize"}
+                ],
+                "tools": tools_20,
+                "tool_choice": {"type": "function", "name": "tool_0", "disable_parallel_tool_use": true},
+                "parallel_tool_calls": true,
+                "temperature": 1,
+                "top_p": 0.95,
+                "top_k": 40,
+                "min_p": 0,
+                "frequency_penalty": 0,
+                "presence_penalty": 0,
+                "repetition_penalty": 1,
+                "seed": null,
+                "stop": ["END"],
+                "thinking": false,
+                "metadata": {"req": "r1"},
+                "store": false,
+                "truncation": "disabled",
+                "service_tier": "auto",
+                "include": [],
+                "n": 1,
+                "best_of": 1,
+                "text": {"format": {"type": "text"}},
+                "ember_test": {"session_cache": false}
+            }),
+            // Warm cache hit with same 20 tools + metadata: null + empty tools array case.
+            json!({
+                "input": [{"type": "function_call", "call_id": "c0", "name": "tool_0", "arguments": "{}"}],
+                "instructions": "Sys before call",
+                "tools": tools_20,
+                "metadata": null
+            }),
+            json!({
+                "input": [{"role": "user", "content": "no tools"}],
+                "tools": [],
+                "tool_choice": "none"
+            }),
+        ];
+
+        let mut cached_arc: Option<Arc<[serde_json::Value]>> = None;
+        for (idx, body) in valid_cases.iter().enumerate() {
+            let (fast_chat, fast_plan) =
+                responses_parse_and_build_chat(body, &stamp).expect("fast ok");
+            let (slow_chat, slow_plan) =
+                responses_parse_and_build_chat_slow(body, &stamp).expect("slow ok");
+            assert_eq!(
+                serde_json::to_string(&fast_chat).unwrap(),
+                serde_json::to_string(&slow_chat).unwrap(),
+                "chat JSON byte parity failed on case {idx}"
+            );
+            assert_eq!(fast_plan.id, slow_plan.id);
+            assert_eq!(fast_plan.created_at, slow_plan.created_at);
+            assert_eq!(fast_plan.metadata, slow_plan.metadata);
+            assert_eq!(fast_plan.parallel_tool_calls, slow_plan.parallel_tool_calls);
+            assert_eq!(fast_plan.tool_choice, slow_plan.tool_choice);
+            assert_eq!(fast_plan.tools.as_deref(), slow_plan.tools.as_deref());
+            if idx == 1 {
+                cached_arc = fast_plan.tools.clone();
+            } else if idx == 2 {
+                assert!(
+                    Arc::ptr_eq(
+                        cached_arc.as_ref().unwrap(),
+                        fast_plan.tools.as_ref().unwrap()
+                    ),
+                    "second request with identical 20 tools must share Arc via ResponsesToolsCache"
+                );
+            }
+        }
+
+        // Refusal & multi-error precedence parity against the slow 4-step pipeline.
+        let error_cases = [
+            json!("not-an-object"),
+            json!({"prompt": "p", "input": 123}),
+            json!({"max_tokens": 10, "store": true, "input": "x"}),
+            json!({"text": {"verbosity": "low"}, "input": "x", "tools": "bad"}),
+            json!({"reasoning": {"effort": "high"}, "input": "x", "top_logprobs": 5}),
+            json!({"input": "", "instructions": "only sys"}),
+            json!({"input": [{"role": "user", "content": "hi"}, {"role": "system", "content": "late"}]}),
+            json!({"input": [{"role": "assistant", "content": [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}]}]}),
+            json!({"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "https://example.com/a.png"}]}]}),
+            json!({"input": [{"role": "tool", "content": "x"}]}),
+            json!({"input": [{"role": "user", "content": "x", "tool_calls": []}]}),
+            json!({"input": [{"type": "function_call", "call_id": "c1", "name": "f", "namespace": "ns", "arguments": "{}"}]}),
+            json!({"input": [{"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"}, 42]}),
+            json!({"input": [{"type": "reasoning", "summary": [{"text": "t"}]}]}),
+            json!({"input": "x", "tools": [{"type": "custom", "name": "c"}]}),
+            json!({"input": "x", "tools": [{"type": "function", "name": "dup"}, {"type": "function", "name": "dup"}]}),
+            json!({"input": "x", "tools": [], "tool_choice": "required"}),
+            json!({"input": "x", "text": {"format": {"type": "json_object"}}}),
+            json!({"input": "x", "top_logprobs": 0}),
+            json!({"input": "x", "ignore_eos": true}),
+            json!({"input": "x", "n": 2}),
+        ];
+        for (idx, body) in error_cases.iter().enumerate() {
+            let fast = responses_parse_and_build_chat(body, &stamp)
+                .err()
+                .expect("fast error");
+            let slow = responses_parse_and_build_chat_slow(body, &stamp)
+                .err()
+                .expect("slow error");
+            assert_eq!(fast, slow, "refusal mismatch on error case {idx}: {body}");
+        }
+    }
+
+    #[test]
+    fn finish_responses_turn_direct_wire_matches_dom_for_buffered_and_streaming() {
+        let serving = crate::serve::tests::replay_dsv41_serving(&[], false);
+        let tok = test_tokenizer();
+        let stamp = RequestStamp::from_headers("x-ember-request-stamp: 67000001.fedcba\r\n");
+        let chunk = ChunkMeta::stamped("m", &stamp);
+        let raw_tools = [serde_json::json!({
+            "type": "function",
+            "name": "read_file",
+            "parameters": {"type": "object", "properties": {"p": {"type": "string"}}}
+        })];
+        let cached = protocols::lookup_or_validate_responses_tools(&raw_tools).unwrap();
+        let plan = ResponsesPlan {
+            id: "resp_fin1".into(),
+            created_at: 1_700_000_001,
+            metadata: serde_json::json!({"turn": 1}),
+            tools: Some(Arc::clone(&cached.echo_tools)),
+            parallel_tool_calls: true,
+            tool_choice: protocols::ResponsesToolChoice::Auto,
+        };
+        let req = serde_json::json!({"messages": [{"role": "user", "content": "hi"}]});
+        let ids = [1u32, 2, 3, 4];
+        let out = [1u32, 10, 6, 2]; // "plan</think>\nanswer" -> reasoning + "answer"
+
+        // 1. Buffered parity.
+        let dom_buf = finish_responses_turn(
+            &serving, &tok, &plan, &chunk, &stamp, &req, &ids, &out, 2, true, true, false, None,
+            None, None, false,
+        )
+        .unwrap();
+        let wire_buf = finish_responses_turn(
+            &serving, &tok, &plan, &chunk, &stamp, &req, &ids, &out, 2, true, true, false, None,
+            None, None, true,
+        )
+        .unwrap();
+        assert_eq!(
+            wire_buf.raw_body.as_deref().unwrap(),
+            serde_json::to_string(&dom_buf.body).unwrap()
+        );
+        assert_eq!(wire_buf.finish, dom_buf.finish);
+        assert_eq!(
+            wire_buf.tool_calls_override.unwrap(),
+            crate::serve_log::reply_tool_calls(&dom_buf.body)
+        );
+        assert_eq!(
+            wire_buf.frame_markers_override.unwrap(),
+            super::native::reply_frame_markers(&dom_buf.body)
+        );
+        assert_eq!(
+            wire_buf.reasoning_tokens_override.unwrap(),
+            crate::serve_log::reply_reasoning_tokens(&dom_buf.body)
+        );
+
+        // 2. Streaming parity.
+        let mut dom_stream = plan.stream(&chunk.model);
+        let mut wire_stream = plan.stream(&chunk.model);
+        let mut dom_bytes = Vec::new();
+        for f in dom_stream.delta("answer") {
+            f.render_into(&mut dom_bytes);
+        }
+        let mut wire_bytes = Vec::new();
+        wire_stream.write_delta_into("answer", &mut wire_bytes);
+        let dom_done = finish_responses_turn(
+            &serving,
+            &tok,
+            &plan,
+            &chunk,
+            &stamp,
+            &req,
+            &ids,
+            &out,
+            2,
+            false,
+            true,
+            false,
+            None,
+            None,
+            Some(&mut dom_stream),
+            false,
+        )
+        .unwrap();
+        for f in dom_done.tail.as_ref().unwrap() {
+            f.render_into(&mut dom_bytes);
+        }
+        let wire_done = finish_responses_turn(
+            &serving,
+            &tok,
+            &plan,
+            &chunk,
+            &stamp,
+            &req,
+            &ids,
+            &out,
+            2,
+            false,
+            true,
+            false,
+            None,
+            None,
+            Some(&mut wire_stream),
+            true,
+        )
+        .unwrap();
+        wire_bytes.extend_from_slice(wire_done.tail_bytes.as_ref().unwrap());
+        assert_eq!(
+            String::from_utf8(wire_bytes).unwrap(),
+            String::from_utf8(dom_bytes).unwrap()
+        );
+        assert_eq!(wire_done.finish, dom_done.finish);
+        assert_eq!(
+            wire_done.tool_calls_override.unwrap(),
+            crate::serve_log::reply_tool_calls(&dom_done.body)
+        );
+        assert_eq!(
+            wire_done.frame_markers_override.unwrap(),
+            super::native::reply_frame_markers(&dom_done.body)
+        );
+        assert_eq!(
+            wire_done.reasoning_tokens_override.unwrap(),
+            crate::serve_log::reply_reasoning_tokens(&dom_done.body)
+        );
     }
 }

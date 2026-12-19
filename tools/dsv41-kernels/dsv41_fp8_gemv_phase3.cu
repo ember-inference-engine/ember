@@ -2,7 +2,7 @@
 //
 // The batched GEMV computes rows = lanes × m against one weight plane.
 // Its per-lane arithmetic and reduction order match the batch-1 control
-// included below.
+// included below. Both are used by the multi-row decode coherence harness.
 #ifndef DSV41_FP8_GEMV_PHASE3_CU
 #define DSV41_FP8_GEMV_PHASE3_CU
 

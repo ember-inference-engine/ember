@@ -1,3 +1,13 @@
+//! ROUND ACCOUNT (#998 "name the rest"): one multi-lane round's step record
+//! partitions the host wall between two completion returns into named spans.
+//!
+//! Four real ranks over one [`crate::rank_group::RankWorld`] run legacy exact
+//! rounds on the CPU replay (`replay_exact_round`: the real step-plan board,
+//! stage agreement, cohort vote and launch gate) at 4, 8, 16 and 32 lanes.
+//! Every record's `acct_*_us` fields sum to its `acct_wall_us` and each
+//! boundary closes exactly one cycle. Scripted clock samples on the last
+//! round distinguish local agreement work from time awaiting a late peer.
+//! `--nocapture` prints rank 0's steady medians from the unmodified clocks.
 use super::gate_degrade::{catalog_of, matrix_lane, rank_hooks, world_serving, LaunchLog};
 use super::*;
 use crate::serve::round_account::{RoundClock, SPANS};
@@ -289,6 +299,9 @@ fn a_one_lane_pipelined_round_names_its_spans() {
             .spec_queue
             .test_reads
             .push_back(pipelined_read(&lane, &mut device, &plan));
+        // The final cycle includes the preceding round's commit tail. Give
+        // these two rounds a fixed cost per span; the earlier cycles remain
+        // real samples for the optional receipt below.
         if step == ROUNDS - 1 {
             clock(&serving).set_test_tick(Duration::from_micros(1));
         }

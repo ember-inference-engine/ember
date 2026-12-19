@@ -68,6 +68,7 @@ fn a_single_request_round_publishes_plan_progress() {
             None,
             0,
             false,
+            false,
             TestControls::default(),
             &mut prof,
         )
@@ -240,8 +241,8 @@ fn continuous_admission_reuses_an_mtp_lanes_hole_without_renumbering() {
 /// of `lives`.
 ///
 /// `Generation[slot]` is the per-slot row epoch and the runtime publishes a
-/// completion row only for a command whose epoch advances it
-/// "only admission advances that array"; "a reused generation
+/// completion row only for a command whose epoch advances it (docs/28
+/// "only admission advances that array"; docs/72 §3.2 "a reused generation
 /// … is when the maintenance kernel stops publishing"). A slot that was
 /// freed by a retiring lane already holds that lane's last epoch, so a
 /// joiner's epoch must come from the freed slot's own counter. The batch
@@ -319,7 +320,7 @@ fn a_joiner_takes_the_freed_slots_epoch_not_a_survivors() {
 /// admission is slot-dense, but a finished lane is removed from `lives`
 /// without renumbering and the next mid-wave arrival takes the lowest free
 /// physical slot (`free_slot_for_lanes`), so `lives[slot]` names a
-/// survivor. This is the earlier checker's wave shape: slots 0 and 2 live, slot 1
+/// survivor. This is the reviewer's wave shape: slots 0 and 2 live, slot 1
 /// freed with its device epoch at 4 and slot 2's counter at 1. The pre-fix
 /// admission issued slot 2's next epoch (2) for slot 1, so the row could
 /// not publish; the fixed admission issues slot 1's own 5.
@@ -406,7 +407,7 @@ fn a_non_advancing_epoch_is_counted_and_named() {
         serving.metrics.admission_generation_regressions, 0,
         "a slot's own issuer always advances"
     );
-    // A value below the last epoch handed to this slot is the
+    // A value below the last epoch handed to this slot is the docs/384
     // condition: the device has already passed it, so the row cannot be
     // admitted and its sampling prefill publishes nothing.
     serving.generations.insert(0, 2);
@@ -418,7 +419,7 @@ fn a_non_advancing_epoch_is_counted_and_named() {
 /// of the membership world. Each rank holds one survivor in physical slot 1
 /// and admits the joiner into the freed slot 0; the freed slot's device
 /// epoch is already 4 while the survivor's counter is 1. Both ranks must
-///  and agree. A position lookup drew the survivor's 1 and issued 2
+/// issue 5 and agree. A position lookup drew the survivor's 1 and issued 2
 /// on both ranks — an epoch the device had passed, which is exactly the
 /// rank-identical silent prefill the GPU swarm reports.
 #[test]
@@ -548,7 +549,7 @@ fn every_rank_gives_a_joiner_the_freed_slots_epoch() {
     );
 }
 
-/// known risk 1: an explicit continuous boot that installs no world
+/// FLIPCHECK risk 1: an explicit continuous boot that installs no world
 /// front must refuse typed, not print a note and run the pre-continuous
 /// path. A `--gpus` boot (one or more devices) installs its front before
 /// the check and returns through that branch; an installed same-process
@@ -571,7 +572,7 @@ fn a_continuous_boot_without_a_world_front_is_refused_typed() {
     );
 }
 
-/// known risk 5, four-rank loop form: a vision row arrives as a join
+/// FLIPCHECK risk 5, four-rank loop form: a vision row arrives as a join
 /// while a continuous wave is live and join work never runs dry — the
 /// waiting join cohort is exactly what kept the wave alive before this
 /// fix. Four real `Serving` ranks drive the production `handle_batch`
@@ -608,7 +609,7 @@ fn four_ranks_serve_a_parked_vision_row_under_a_never_empty_live_set() {
         .iter()
         .map(|ch| ids[&ch.chars().next().unwrap()])
         .collect();
-    let image = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/api/quad64.png");
+    let image = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/quad64.png");
     let media_body = serde_json::to_vec(&serde_json::json!({
         "messages": [{"role": "user", "content": "describe"}],
         "images": [image],
@@ -797,7 +798,7 @@ fn four_ranks_serve_a_parked_vision_row_under_a_never_empty_live_set() {
     }
 }
 
-/// The idle stop: a rank whose last wave ended with a prefetched
+/// The idle stop #561: a rank whose last wave ended with a prefetched
 /// successor still armed. `fence_wave_end` waits on that launch's device
 /// event; a successor blocked behind a device-side wait never completes
 /// and `cuEventSynchronize` cannot be woken by SIGINT. Ranks 0-2, with no
@@ -832,7 +833,7 @@ fn sigint_stops_a_four_rank_world_with_an_armed_prefetch_fence() {
     // SAFETY: `pre_exec` runs in the forked child before exec; the only
     // operation is `signal(2)`, which is async-signal-safe. It reproduces
     // the inherited SIG_IGN a background job of a non-interactive shell
-    // receives, the launch condition.
+    // receives, the #500 launch condition.
     unsafe {
         use std::os::unix::process::CommandExt;
         command.pre_exec(|| {
@@ -923,8 +924,9 @@ fn sigint_fence_child() {
     if std::env::var_os("EMBER_SIGINT_FENCE_CHILD").is_none() {
         return;
     }
-    let world = crate::rank_group::install(vec![0, 1, 2, 3], std::time::Duration::from_secs(5))
-        .expect("a four-rank world");
+    let world =
+        crate::rank_group::install(vec![0, 1, 2, 3], std::time::Duration::from_secs(5), false)
+            .expect("a four-rank world");
     shutdown::install().expect("the SIGINT handler");
     let barrier = Arc::new(std::sync::Barrier::new(5));
     let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
@@ -970,7 +972,7 @@ fn sigint_fence_child() {
     let _ = std::io::stdout().flush();
 }
 
-/// The blocker 1, at the H1 fence: a SIGINT that arrives
+/// The #563 review 3469 blocker 1, at the H1 fence: a SIGINT that arrives
 /// *after* `fence_prefetch_naming` has entered its wait must still end that
 /// wait. The old shape checked the flag once at entry and then blocked in
 /// `cuEventSynchronize`, which cannot be woken: the rank reached the 10 s
@@ -1021,12 +1023,12 @@ fn a_sigint_that_arrives_inside_the_h1_fence_still_ends_it() {
     );
 }
 
-/// The blocker 2: a stop that abandons a launch frees
+/// The #563 review 3469 blocker 2: a stop that abandons a launch frees
 /// neither its host staging frame (the source of its queued
 /// `copy_htod_async` calls) nor the pages its rows name.
 ///
 /// The signal is requested *before* the fence runs, so this drives the
-/// entry path the earlier check names, where the old code took the record and
+/// entry path the review names, where the old code took the record and
 /// dropped it: the frame went back to the allocator while the driver could
 /// still read it, and the lane's lease returned its pages to the pool.
 #[test]
@@ -1066,7 +1068,7 @@ fn a_stop_before_the_h1_fence_leaks_its_staging_frame_and_its_pages() {
     );
 }
 
-///  /3612 NOTE: the H1 fence's `event: None` arm still
+/// #563 review 3604/3612 NOTE: the H1 fence's `event: None` arm still
 /// called `sync_serving_stream()` under a stop.
 ///
 /// A synchronous launch records no completion event, so the old arm's only
@@ -1119,6 +1121,13 @@ fn a_stop_with_an_eventless_launch_does_not_fence_the_stream() {
     );
 }
 
+/// Default-path stop seam: a real SIGINT with no speculative launch in
+/// flight. The seam must take `upstream/main`'s disposition exactly — no
+/// Engram abort, no transfer-stream wait. The child arms a ticket and drives
+/// the production `fence_all_inflight` after the signal; the ticket is the
+/// witness for both abort forms (the synced one clears the ledger, the stop
+/// one also marks the planes unproven), so an armed ticket with
+/// `UNPROVEN=false` proves neither ran.
 #[test]
 fn a_stop_with_no_spec_launch_takes_no_engram_abort() {
     let (lines, status) = run_sigint_child(
@@ -1174,7 +1183,7 @@ fn no_spec_stop_fence_child() {
     let _ = std::io::stdout().flush();
 }
 
-///  a stop that skips the Engram transfer-stream wait must
+/// #563 review 3499: a stop that skips the Engram transfer-stream wait must
 /// leak the staging planes, not free them.
 ///
 /// [`Serving::abandon_unproven_launch`] clears the Mailbox ledger with
@@ -1248,10 +1257,10 @@ fn a_stop_that_skips_the_engram_sync_leaks_the_staging_planes() {
     );
 }
 
-/// A SIGINT stop leaks the session and the Engram delivery whole
+/// A SIGINT stop leaks the session and the Engram delivery whole (#563
 /// follow-up).
 ///
-/// After the `[ STOP ] Rank.` line a rank's only remaining work is the
+/// After the `[  STOP  ] Rank.` line a rank's only remaining work is the
 /// field drops. `SessionSlot` would drop the session, which runs `Drop for
 /// Cuda` -> `cuCtxDestroy_v2` over the package's whole mapping, modules
 /// and built graph execs; `MailboxDelivery` would join its mailbox workers,
@@ -1308,6 +1317,99 @@ fn a_sigint_stop_leaks_the_session_and_the_engram_delivery_before_teardown() {
 }
 
 #[test]
+fn stop_disposition_also_leaks_spec_timeline_event_pool() {
+    let build_witnessed_serving = |stop: bool| {
+        let pool = TimelineEventPool::probe();
+        let overflow_w = std::rc::Rc::new(());
+        let masks_w = std::rc::Rc::new(());
+        let wave_ahead_w = std::rc::Rc::new(());
+        let wave_upload_w = std::rc::Rc::new(());
+        let prefill_upload_w = std::rc::Rc::new(());
+        let prefill_upload_alt_w = std::rc::Rc::new(());
+        let local_state_burst_w = std::rc::Rc::new(());
+        let wide_stage_w = std::rc::Rc::new(());
+
+        let mut serving = replay_serving(false, &[], false);
+        serving.spec_timeline_event_pool = Some(std::rc::Rc::clone(&pool));
+        let mut overflow =
+            crate::serve::SnapshotOverflow::new(8, 4, 100, &[8], 256).expect("overflow tier");
+        overflow.leak_witness = Some(std::rc::Rc::clone(&overflow_w));
+        serving.overflow = Some(overflow);
+        serving.pending_page = Some(ember_cuda::Pinned::new(64).expect("pending page pinned"));
+        let words = serving.tokenizer.id_bound().div_ceil(32).max(1);
+        let mut masks = crate::serve::mtp::packed_mask::PackedMasks::for_boot_with_width_one(
+            Some(crate::packed_mask_contract::Layout {
+                batch: 4,
+                depth: 3,
+                width: 4,
+                words,
+                drafts_va: 1024,
+                mask_va: 2048,
+            }),
+            true,
+            true,
+            &serving.tokenizer,
+        )
+        .expect("packed masks")
+        .expect("packed masks enabled");
+        masks.set_leak_witness_for_test(std::rc::Rc::clone(&masks_w));
+        serving.packed_masks = Some(masks);
+        serving.wave_ahead.leak_witness = Some(std::rc::Rc::clone(&wave_ahead_w));
+        serving.wave_upload.leak_witness = Some(std::rc::Rc::clone(&wave_upload_w));
+        serving.prefill_upload.leak_witness = Some(std::rc::Rc::clone(&prefill_upload_w));
+        serving.prefill_upload_alt.leak_witness = Some(std::rc::Rc::clone(&prefill_upload_alt_w));
+        serving.local_state_burst.leak_witness = Some(std::rc::Rc::clone(&local_state_burst_w));
+        serving.wide_stage.leak_witness = Some(std::rc::Rc::clone(&wide_stage_w));
+        serving.stop_disposition = stop;
+        drop(serving);
+
+        let expected = if stop { 2 } else { 1 };
+        let mode = if stop {
+            "stop/world-abort disposition must leak"
+        } else {
+            "normal serving drop must release"
+        };
+        assert_eq!(
+            std::rc::Rc::strong_count(&pool),
+            expected,
+            "{mode} spec_timeline_event_pool"
+        );
+        for (name, witness) in [
+            ("overflow", overflow_w),
+            ("packed_masks.staging", masks_w),
+            ("wave_ahead", wave_ahead_w),
+            ("wave_upload", wave_upload_w),
+            ("prefill_upload", prefill_upload_w),
+            ("prefill_upload_alt", prefill_upload_alt_w),
+            ("local_state_burst", local_state_burst_w),
+            ("wide_stage", wide_stage_w),
+        ] {
+            assert_eq!(std::rc::Rc::strong_count(&witness), expected, "{mode} {name}");
+        }
+    };
+
+    build_witnessed_serving(true);
+    // Control: a normal drop releases every owner cleanly.
+    build_witnessed_serving(false);
+}
+
+/// The stop joins the mailbox workers; a leaked thread is not terminal.
+///
+/// #603's receipt (c26322) is exit 0, no forced-130 FAIL line, and 26.26 s
+/// SIGINT→exit. Those facts put `_exit(0)` inside the 10 s bound — the
+/// watchdog sets 130 at the bound — so the residual wall time is after the
+/// clean exit, where `exit_group` waits for every remaining thread and no
+/// Ember bound can see the wait. #602's stop leaked the Engram delivery,
+/// which also left its workers running: one parked in a cold row gather
+/// (this receipt's own first rung took 59.1 s) or one the stop cancelled
+/// but never joined holds the process open after the drain has proven
+/// itself. The stop must join them; only the pinned planes and the
+/// consumer events stay leaked.
+///
+/// The stand-in worker is the thread half of a table (`Pinned` needs a
+/// device). It sets its flag only after its channel closes, which the join
+/// is what makes happen.
+#[test]
 fn a_sigint_stop_joins_the_mailbox_workers_before_the_process_exits() {
     let (delivery, exited) = crate::engram_delivery::MailboxDelivery::with_test_worker();
     let mut serving = replay_serving(false, &[], false);
@@ -1333,15 +1435,15 @@ fn a_sigint_stop_joins_the_mailbox_workers_before_the_process_exits() {
     );
 }
 
-///   (a test host): once this branch is merged, the warm-restart
+/// #563 review 3566 (ubuntu-4): once this branch is merged, the warm-restart
 /// park is on the stop path of a rank whose last fence abandoned a launch.
 /// [`Serving::park_warm_restart`] fenced the serving stream
 /// (`stream_sync(self.stream)` and `stream_sync(0)`) before it even computed
 /// its cutoff. After [`Serving::abandon_unproven_launch`] that fence is
 /// `cuStreamSynchronize` on a launch the driver may never retire, so the
-/// rank that had just printed `[ STOP ] Rank.` blocks until the watchdog's
-/// `_exit(130)`: the acceptance ("idle SIGINT exits 0") fails in the
-/// `--warm-restart-dir` configuration, and the stop-path rule is false
+/// rank that had just printed `[  STOP  ] Rank.` blocks until the watchdog's
+/// `_exit(130)`: #561's acceptance ("idle SIGINT exits 0") fails in the
+/// `--warm-restart-dir` configuration, and §6.5's stop-path rule is false
 /// two lines into the park.
 ///
 /// The guard is before the park reads the model session, so a CPU boot
@@ -1400,7 +1502,7 @@ fn a_park_after_an_unproven_launch_stop_fences_nothing_and_keeps_the_store() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The blocker: a SIGINT during an active wave must
+/// The #563 review 3465 blocker: a SIGINT during an active wave must
 /// abandon the wave as a unit, not let it decode another step.
 ///
 /// On the world-less `--admission wave` path nothing fails the next step —
@@ -1450,7 +1552,7 @@ fn a_sigint_stop_abandons_a_worldless_wave_before_its_next_decode_step() {
 }
 
 /// A SIGINT during an active completion group must abandon the group
-/// before its next decode step.
+/// before its next decode step (#563, review 3604/3612/3642).
 ///
 /// `drive_completion_group` is the second production wave driver. Its inner
 /// loop used to exit only on `lives.is_empty()` or `group.cancelled`, so a
@@ -1777,7 +1879,7 @@ fn early_admission_publishes_first_token_before_trailing_snapshot() {
         "messages": [{"role": "user", "content": "hi"}],
         "stream": true,
         "stop": ["STOP"]
-    });
+    }).into();
     assert!(crate::serve::begin_lane_stream(&mut live).expect("begin sse stream"));
     // Drain the initial 200 OK SSE header before publishing the admission token.
     let header_bytes = read_until_contains(&mut client, "\r\n\r\n");

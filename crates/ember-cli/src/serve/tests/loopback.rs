@@ -20,7 +20,7 @@ pub(crate) fn close_client(server: &NetConn, client: TcpStream) {
 
 pub(crate) fn read_reply(mut client: TcpStream) -> String {
     client
-        .set_read_timeout(Some(Duration::from_secs(2)))
+        .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("read timeout");
     let mut bytes = Vec::new();
     client

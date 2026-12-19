@@ -11,7 +11,9 @@ use ember_core::logprobs::TokenLogprob;
 const HOLDBACK_CORPUS: &str = include_str!("holdback_corpus.tsv");
 const EXTEND_CORPUS: &str = include_str!("extend_corpus.tsv");
 
+/// Recorded from the pre-rewrite tree (base `1ebee050`).
 const HOLDBACK_GRID_DIGEST: u64 = 0x1652_fda1_575f_3aaa;
+/// Recorded from the pre-rewrite tree (base `1ebee050`).
 const EXTEND_GRID_DIGEST: u64 = 0xaf6e_d48e_321a_3704;
 
 #[derive(Clone, Debug)]

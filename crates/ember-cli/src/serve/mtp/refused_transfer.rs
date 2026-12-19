@@ -6,7 +6,7 @@ impl Serving {
     /// row is usable or the rung is not a state transfer.
     ///
     /// This is the dense `state_transfer_facts`/`state_transfer_refusal` pair
-    /// applied to **every** MTP rung, not only the admission
+    /// (`docs/405` §1.3) applied to **every** MTP rung, not only the admission
     /// prefill: the init, restore and snapshot rungs each publish a row this
     /// request must own before the next launch reads the state it wrote. A
     /// restore that answered with another endpoint, or status 2 at the wrong
@@ -21,7 +21,7 @@ impl Serving {
     /// The row comes from [`Self::mtp_rung_header`]: the rung's own frame **and
     /// the ladder's own physical slot**. The completion table is per slot, so a
     /// lane at slot ≥ 1 that read the table's base validated its restore
-    /// against lane 0's record. A copy the
+    /// against lane 0's record (#567 review BLOCKER at `2be69af0`). A copy the
     /// request would refuse is copied again first ([`settle_state_transfer_row`]).
     #[cfg(test)]
     pub(crate) fn mtp_state_transfer_refusal(
@@ -40,65 +40,184 @@ impl Serving {
     /// Every other caller passes [`ReadFaultPolicy::Fatal`]
     /// and keeps the read error terminal: an unplanned ladder that locally
     /// retired a restore would skip rungs its peers still launch.
+    #[cfg(test)]
     pub(crate) fn mtp_state_transfer_refusal_with(
         &self,
         state: &MtpPrefillState,
         k: usize,
         read_fault: ReadFaultPolicy,
     ) -> Result<Option<(u64, StateTransferRefusal)>> {
-        let Some(report) = state.reports.get(k) else {
-            return Ok(None);
+        mtp_state_transfer_refusal_impl(
+            self.s.session.as_ref(),
+            &self.contracts,
+            self.stream,
+            self.rank,
+            self.generation,
+            self.rank_world().as_deref(),
+            #[cfg(test)]
+            self.scripted.as_ref(),
+            state,
+            k,
+            read_fault,
+            true,
+            None,
+        )
+    }
+
+    /// Production caller of [`mtp_state_transfer_refusal_impl`]: consumes any
+    /// stream-ordered `CompletionHeader` read-ahead enqueued on `self.stream`
+    /// before the rung's single stream sync, falling back to synchronous read
+    /// if absent or unsettled.
+    pub(crate) fn mtp_state_transfer_refusal_ahead(
+        &mut self,
+        state: &MtpPrefillState,
+        k: usize,
+        read_fault: ReadFaultPolicy,
+    ) -> Result<Option<(u64, StateTransferRefusal)>> {
+        let rank_world = self.rank_world();
+        let ahead = self.wave_ahead.take_transfer_header();
+        mtp_state_transfer_refusal_impl(
+            self.s.session.as_ref(),
+            &self.contracts,
+            self.stream,
+            self.rank,
+            self.generation,
+            rank_world.as_deref(),
+            #[cfg(test)]
+            self.scripted.as_ref(),
+            state,
+            k,
+            read_fault,
+            true,
+            ahead,
+        )
+    }
+
+    /// Same as [`Self::mtp_state_transfer_refusal_ahead`], using an explicit
+    /// per-lane stream-ordered read-ahead slot (for multi-lane DP-EP local
+    /// state-transfer bursts).
+    ///
+    /// Pass `allow_device_recopy = false` when a later launch in the same
+    /// unsynced burst wrote to the same completion frame: device memory for
+    /// this lane's row has already been zeroed by `_complete`, so `ahead` is
+    /// the only valid copy of this launch's completion header.
+    pub(crate) fn mtp_state_transfer_refusal_with_ahead(
+        &self,
+        state: &MtpPrefillState,
+        k: usize,
+        read_fault: ReadFaultPolicy,
+        allow_device_recopy: bool,
+        ahead: Option<(
+            crate::session::readback::Ahead,
+            &mut Option<ember_cuda::Pinned>,
+        )>,
+    ) -> Result<Option<(u64, StateTransferRefusal)>> {
+        let rank_world = self.rank_world();
+        mtp_state_transfer_refusal_impl(
+            self.s.session.as_ref(),
+            &self.contracts,
+            self.stream,
+            self.rank,
+            self.generation,
+            rank_world.as_deref(),
+            #[cfg(test)]
+            self.scripted.as_ref(),
+            state,
+            k,
+            read_fault,
+            allow_device_recopy,
+            ahead,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mtp_state_transfer_refusal_impl(
+    session: Option<&crate::Session>,
+    contracts: &crate::contract_stage::PackageContracts,
+    stream: u64,
+    rank: usize,
+    generation: u64,
+    rank_world: Option<&crate::rank_group::RankWorld>,
+    #[cfg(test)] scripted: Option<&ScriptedRun>,
+    state: &MtpPrefillState,
+    k: usize,
+    read_fault: ReadFaultPolicy,
+    allow_device_recopy: bool,
+    ahead: Option<(
+        crate::session::readback::Ahead,
+        &mut Option<ember_cuda::Pinned>,
+    )>,
+) -> Result<Option<(u64, StateTransferRefusal)>> {
+    let Some(report) = state.reports.get(k) else {
+        return Ok(None);
+    };
+    let generated = state.reports[..k.min(state.reports.len())]
+        .iter()
+        .filter(|report| report.sample)
+        .count();
+    let Some((kind, facts)) =
+        state_transfer_facts(&contracts.model.graphs, report, &state.resume, generated)
+    else {
+        return Ok(None);
+    };
+    // Keep recopies stream-ordered on `stream`, and allow at most one
+    // independent producer-stream fresh-`Pinned` copy if sentinel words still
+    // exhaust unlanded, even when semantic settlement re-reads a landed stale
+    // row several times.
+    let allow_recovery = std::cell::Cell::new(stream != 0);
+    let first = mtp_rung_header(
+        session,
+        rank,
+        stream,
+        #[cfg(test)]
+        scripted,
+        state.slot,
+        k,
+        report,
+        kind,
+        facts,
+        read_fault,
+        &allow_recovery,
+        ahead,
+    );
+    let settled = if allow_device_recopy {
+        let reread = || {
+            mtp_rung_header(
+                session,
+                rank,
+                stream,
+                #[cfg(test)]
+                scripted,
+                state.slot,
+                k,
+                report,
+                kind,
+                facts,
+                read_fault,
+                &allow_recovery,
+                None,
+            )
         };
-        // The row reports the request's own generated count at this rung, not
-        // a constant zero. Every sampling launch of the prefill prefix
-        // publishes one token, so the count is the sampling reports before
-        // `k`: 0 at an init, a restore or a store-boundary snapshot, and 1 at
-        // the prompt-end snapshot that follows the admission-sampling prefill.
-        // The dense loop passes the same live count, and
-        // the scheduler compares the row against
-        // `request.generated_tokens`. A constant 0 refused the publisher
-        // frame's legitimate prompt-end snapshot: a single lane ended before
-        // decode, and a cross-rank world suppressed the checkpoint and decoded
-        // without a sidecar.
-        let generated = state.reports[..k.min(state.reports.len())]
-            .iter()
-            .filter(|report| report.sample)
-            .count();
-        let Some((kind, facts)) = state_transfer_facts(
-            &self.contracts.model.graphs,
-            report,
-            &state.resume,
-            generated,
-        ) else {
-            return Ok(None);
-        };
-        // At most one independent producer-stream copy, even if semantic
-        // settlement re-reads a landed but stale row several times.
-        let writer = std::cell::Cell::new(Some(self.stream));
-        let restore_writer = (kind == crate::contract_stage::kind::RESTORE
-            && read_fault == ReadFaultPolicy::Vote)
-            .then_some(&writer);
-        let read = || self.mtp_rung_header(state.slot, k, report, kind, facts, restore_writer);
-        let copy = settle_state_transfer_row(kind, &state.resume, facts, read(), read)
-            .with_context(|| format!("the {} MTP completion row could not be read", report.graph));
-        let refusal = match copy {
-            Ok(row) => state_transfer_refusal(kind, &state.resume, &row, facts),
-            Err(error) => {
-                // Failure-only evidence: one probe line for the exact
-                // completion-header transport fault, on every caller. It
-                // never feeds bytes back or changes the decision below.
-                if kind == crate::contract_stage::kind::RESTORE
-                    && self.s.session.is_some()
-                    && crate::session::readback::diagnose::completion_unlanded(&error)
-                {
+        settle_state_transfer_row_no_retry(kind, &state.resume, facts, first, reread)
+    } else {
+        first
+    };
+    let copy = settled
+        .with_context(|| format!("the {} MTP completion row could not be read", report.graph));
+    let refusal = match copy {
+        Ok(row) => state_transfer_refusal_no_retry(kind, &state.resume, &row, facts),
+        Err(error) => {
+            if crate::session::readback::diagnose::completion_unlanded(&error) {
+                if let Some(s) = session {
                     use crate::session::readback::diagnose::{
                         diagnose_completion_row, CompletionExpected,
                     };
                     diagnose_completion_row(
-                        &self.s,
-                        self.stream,
+                        s,
+                        stream,
                         &CompletionExpected {
-                            rank: self.rank,
+                            rank,
                             graph: &report.graph,
                             kind,
                             frame: report.frame,
@@ -111,111 +230,111 @@ impl Serving {
                     )
                     .with_context(|| {
                         format!(
-                            "diagnosing the {} MTP restore after {error:#}",
+                            "diagnosing the {} MTP transfer after {error:#}",
                             report.graph
                         )
                     })?;
                 }
-                if read_fault != ReadFaultPolicy::Vote
-                    || kind != crate::contract_stage::kind::RESTORE
-                {
-                    return Err(error);
-                }
-                let Some(refusal) = StateTransferRefusal::completion_header_read_fault(&error)
-                else {
-                    return Err(error);
-                };
-                serve_err!(
-                    "[  warn  ] Prefix.  rank {} lane {}: {error:#}",
-                    self.rank,
-                    state.slot
-                );
-                Some(refusal)
             }
-        };
-        if kind == crate::contract_stage::kind::RESTORE && read_fault == ReadFaultPolicy::Vote {
-            if let Some(world) = self.rank_world().filter(|world| world.degree() > 1) {
-                let key = crate::rank_group::RestoreVoteKey {
-                    wave: self.generation,
-                    slot: state.slot,
-                    frame: report.frame,
-                    sequence: report.sequence,
-                };
-                // Readable bytes can still belong to another request. The
-                // leader may publish at the sampling rung, before the next
-                // step plan, so every rank must accept the restored state.
-                if !world.agree_restore_header(self.rank, key, refusal.is_none())? {
-                    return Ok(Some((kind, StateTransferRefusal::WorldUnvalidated)));
-                }
+            if read_fault != ReadFaultPolicy::Vote || kind != crate::contract_stage::kind::RESTORE {
+                return Err(error);
             }
-        }
-        Ok(refusal.map(|reason| (kind, reason)))
-    }
-
-    /// The completion header the `k`th rung of a staged MTP ladder published.
-    ///
-    /// The table is per *physical slot* (`session::read_record_header`'s doc):
-    /// a lane staged with `Placement.slot = s` writes row `s`, so reading the
-    /// table's base for a lane at slot 1 reads lane 0's record - a row the
-    /// publisher may have cleared, or another live request's sample. The rung's
-    /// `Report::frame` names the frame and `state.slot` names the row; both come
-    /// from the launch, never from a constant.
-    ///
-    /// A CPU replay has no frame: the script supplies the same rows keyed by
-    /// `(launch, slot)`, and a rung the script leaves out carries the row its
-    /// launch would have published (the facts' own attribution at status 2).
-    fn mtp_rung_header(
-        &self,
-        slot: i64,
-        k: usize,
-        report: &crate::contract_stage::Report,
-        kind: u64,
-        facts: ember_core::completion::StateTransferFacts,
-        restore_writer: Option<&std::cell::Cell<Option<u64>>>,
-    ) -> Result<ember_core::completion::RecordHeader> {
-        // The CPU replay has no `Session`, so the readback double names the
-        // graph instead: the injection stands in for a `read_record_header_at`
-        // whose completion-header copy never settled. One shot.
-        #[cfg(test)]
-        if let Some(error) = crate::serve::sim4::maybe_completion_unsettled(&report.graph) {
-            return Err(error);
-        }
-        #[cfg(test)]
-        if let Some(script) = self.scripted.as_ref() {
-            let row = script
-                .next_prefill_row(k, slot)
-                .map(|row| crate::serve::sim4::maybe_refused_row(kind, row))
-                .unwrap_or(ember_core::completion::RecordHeader {
-                    generation: facts.generation,
-                    sequence: facts.sequence,
-                    consumed: facts.consumed,
-                    generated: facts.generated,
-                    sampled: -1,
-                    status: 2,
-                    error: 0,
-                    reserved: 0,
-                });
-            // The device read decodes the copied words (`read_header`); a
-            // scripted copy is held to the same check, so a zeroed copy fails
-            // the way the device's does.
-            row.check()
-                .map_err(ember_core::completion::ReadFault::Record)?;
-            return Ok(row);
-        }
-        #[cfg(not(test))]
-        let _ = (k, kind, facts);
-        if let Some(writer) = restore_writer {
-            return crate::session::read_mtp_restore_header_at(
-                &self.s,
-                report.frame,
-                slot,
-                self.rank,
-                writer,
+            let Some(refusal) = StateTransferRefusal::completion_header_read_fault(&error) else {
+                return Err(error);
+            };
+            serve_err!(
+                "[  warn  ] Prefix.  rank {} lane {}: {error:#}",
+                rank,
+                state.slot
             );
+            Some(refusal)
         }
-        crate::session::read_record_header_at(&self.s, report.frame, slot)
+    };
+    if kind == crate::contract_stage::kind::RESTORE && read_fault == ReadFaultPolicy::Vote {
+        if let Some(world) =
+            rank_world.filter(|world| world.degree() > 1 && !world.parallelism().is_dp_ep())
+        {
+            let key = crate::rank_group::RestoreVoteKey {
+                wave: generation,
+                slot: state.slot,
+                frame: report.frame,
+                sequence: report.sequence,
+            };
+            if !world.agree_restore_header(rank, key, refusal.is_none())? {
+                return Ok(Some((kind, StateTransferRefusal::WorldUnvalidated)));
+            }
+        }
     }
+    Ok(refusal.map(|reason| (kind, reason)))
+}
 
+#[allow(clippy::too_many_arguments)]
+fn mtp_rung_header(
+    session: Option<&crate::Session>,
+    rank: usize,
+    stream: u64,
+    #[cfg(test)] scripted: Option<&ScriptedRun>,
+    slot: i64,
+    k: usize,
+    report: &crate::contract_stage::Report,
+    kind: u64,
+    facts: ember_core::completion::StateTransferFacts,
+    read_fault: ReadFaultPolicy,
+    allow_recovery: &std::cell::Cell<bool>,
+    ahead: Option<(
+        crate::session::readback::Ahead,
+        &mut Option<ember_cuda::Pinned>,
+    )>,
+) -> Result<ember_core::completion::RecordHeader> {
+    #[cfg(test)]
+    if let Some(error) = crate::serve::sim4::maybe_completion_unsettled(&report.graph) {
+        return Err(error);
+    }
+    #[cfg(test)]
+    if let Some(script) = scripted {
+        let row = script
+            .next_prefill_row(k, slot)
+            .map(|row| crate::serve::sim4::maybe_refused_row(kind, row))
+            .unwrap_or(ember_core::completion::RecordHeader {
+                generation: facts.generation,
+                sequence: facts.sequence,
+                consumed: facts.consumed,
+                generated: facts.generated,
+                sampled: -1,
+                status: 2,
+                error: 0,
+                reserved: 0,
+            });
+        row.check()
+            .map_err(ember_core::completion::ReadFault::Record)?;
+        return Ok(row);
+    }
+    #[cfg(not(test))]
+    let _ = (k, facts);
+    let s = session.context("a GPU session is required outside a scripted CPU replay")?;
+    if kind == crate::contract_stage::kind::RESTORE && read_fault == ReadFaultPolicy::Vote {
+        return crate::session::read_mtp_restore_header_at_or_ahead(
+            s,
+            report.frame,
+            slot,
+            rank,
+            stream,
+            allow_recovery,
+            ahead,
+        );
+    }
+    crate::session::readback::read_record_header_on_stream_or_ahead(
+        s,
+        report.frame,
+        slot,
+        rank,
+        stream,
+        allow_recovery,
+        ahead,
+    )
+}
+
+impl Serving {
     /// The refusal decision for one MTP state-transfer row, given the launch's
     /// graph kind (the caller has already established that the rung carries a
     /// state row).
@@ -233,7 +352,7 @@ impl Serving {
     ) -> Option<(u64, StateTransferRefusal)> {
         let (_, facts) =
             state_transfer_facts(&self.contracts.model.graphs, report, resume, generated)?;
-        state_transfer_refusal(kind, resume, row, facts).map(|refusal| (kind, refusal))
+        state_transfer_refusal_no_retry(kind, resume, row, facts).map(|refusal| (kind, refusal))
     }
 
     /// Apply one refused MTP state-transfer row on the single-request path.
@@ -266,20 +385,18 @@ impl Serving {
         // The request's `--exact-continue` render evidence, so a re-planned
         // full prefill stores the same boundary the admitted ladder would have.
         exact_end_ok: bool,
+        // Whether the prompt carries a shared session head, so a re-planned
+        // full prefill (`prefix_len == 0`) checkpoints `session_boundary` even
+        // at `budget == 1`.
+        shared_head: bool,
     ) -> Result<MtpPrefillState> {
         if refusal.kind == crate::contract_stage::kind::RESTORE && state.resume.prefix_len > 0 {
             self.metrics.prefix_refused_restores =
                 self.metrics.prefix_refused_restores.saturating_add(1);
+            self.note_mtp_single_restore_refusal(state, window, &refusal.graph, &refusal.refusal);
             self.invalidate_prefix_entry(
                 state.resume.prefix_slot,
                 "refused restore completion record",
-            );
-            serve_err!(
-                "[  warn  ] Prefix.  MTP lane {} refused a restore hit: {}; \
-                 (ember_prefix_refused_restores_total={})",
-                state.slot,
-                refusal.refusal,
-                self.metrics.prefix_refused_restores
             );
             if self.kv_pool.is_none() {
                 serve_err!(
@@ -291,12 +408,15 @@ impl Serving {
                     prefix_len: 0,
                     ..state.resume
                 };
+                let replan_exact_end =
+                    self.keeps_exact_end(exact_end_ok, shared_head, session_boundary, 0);
+                let replan_cold_shared = self.is_cold_shared_head(shared_head, session_boundary, 0);
                 let store_boundary = self.mtp_request_store_boundary(
                     ids.len(),
                     session_boundary,
                     0,
                     bypass_cache,
-                    self.prefix_exact(exact_end_ok),
+                    self.prefix_exact_for_budget(replan_exact_end, budget, replan_cold_shared),
                 );
                 let mut restaged = self.stage_mtp_lane(
                     ids,

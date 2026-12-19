@@ -1,3 +1,17 @@
+//! The world-agreed no-join word (#998).
+//!
+//! A steady round whose boundary decision is empty and whose membership is
+//! inert publishes a word for the next step. Every rank that reads the same
+//! word skips the boundary with the same empty decision; a join announced
+//! before the first rank reads it retires the word and the next step takes the
+//! real boundary. These tests drive the protocol directly, with the same
+//! plan-board ordering the production caller has: one barrier per step.
+//!
+//! The matrix is widths 1..=32 at four ranks (every legal lane count into a
+//! 64-slot window) plus degrees 1, 2, 3, 5, 8, 16 and 32 at widths 1 and 32,
+//! so a one-token join and a full-width join are both covered at every rank
+//! count the coordinator supports.
+
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex};

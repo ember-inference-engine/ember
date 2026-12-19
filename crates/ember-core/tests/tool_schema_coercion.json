@@ -1,0 +1,3050 @@
+[
+  {
+    "schema": {
+      "type": "string"
+    },
+    "raw": "true",
+    "arguments": "{\"value\":\"true\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "string"
+    },
+    "raw": "1",
+    "arguments": "{\"value\":\"1\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "string"
+    },
+    "raw": "+1",
+    "arguments": "{\"value\":\"+1\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "string"
+    },
+    "raw": "1.5",
+    "arguments": "{\"value\":\"1.5\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "string"
+    },
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {
+      "type": "string"
+    },
+    "raw": "01",
+    "arguments": "{\"value\":\"01\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "string"
+    },
+    "raw": "null",
+    "arguments": "{\"value\":\"null\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "string"
+    },
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":\"{\\\"a\\\":null,\\\"b\\\":\\\"true\\\",\\\"c\\\":[1,\\\"null\\\"],\\\"d\\\":{\\\"e\\\":\\\"2.5\\\"}}\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "string"
+    },
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":\"[true,false,true]\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "string"
+    },
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "string"
+    },
+    "raw": " 42 ",
+    "arguments": "{\"value\":\" 42 \"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "string"
+    },
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":\"18446744073709551616\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "boolean"
+    },
+    "raw": "true",
+    "arguments": "{\"value\":true}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "boolean"
+    },
+    "raw": "1",
+    "arguments": "{\"value\":true}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "boolean"
+    },
+    "raw": "+1",
+    "arguments": "{\"value\":\"+1\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "boolean"
+    },
+    "raw": "1.5",
+    "arguments": "{\"value\":1.5}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "boolean"
+    },
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {
+      "type": "boolean"
+    },
+    "raw": "01",
+    "arguments": "{\"value\":\"01\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "boolean"
+    },
+    "raw": "null",
+    "arguments": "{\"value\":null}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "boolean"
+    },
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "boolean"
+    },
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":[true,false,true]}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "boolean"
+    },
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "boolean"
+    },
+    "raw": " 42 ",
+    "arguments": "{\"value\":42}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "boolean"
+    },
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":1.8446744073709552e+19}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "integer"
+    },
+    "raw": "true",
+    "arguments": "{\"value\":true}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "integer"
+    },
+    "raw": "1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "integer"
+    },
+    "raw": "+1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "integer"
+    },
+    "raw": "1.5",
+    "arguments": "{\"value\":1.5}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "integer"
+    },
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {
+      "type": "integer"
+    },
+    "raw": "01",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "integer"
+    },
+    "raw": "null",
+    "arguments": "{\"value\":null}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "integer"
+    },
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "integer"
+    },
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":[true,false,true]}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "integer"
+    },
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "integer"
+    },
+    "raw": " 42 ",
+    "arguments": "{\"value\":42}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "integer"
+    },
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":1.8446744073709552e+19}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number"
+    },
+    "raw": "true",
+    "arguments": "{\"value\":true}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number"
+    },
+    "raw": "1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number"
+    },
+    "raw": "+1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number"
+    },
+    "raw": "1.5",
+    "arguments": "{\"value\":1.5}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number"
+    },
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {
+      "type": "number"
+    },
+    "raw": "01",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number"
+    },
+    "raw": "null",
+    "arguments": "{\"value\":null}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number"
+    },
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number"
+    },
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":[true,false,true]}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number"
+    },
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number"
+    },
+    "raw": " 42 ",
+    "arguments": "{\"value\":42}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number"
+    },
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":1.8446744073709552e+19}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "null"
+    },
+    "raw": "true",
+    "arguments": "{\"value\":true}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "null"
+    },
+    "raw": "1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "null"
+    },
+    "raw": "+1",
+    "arguments": "{\"value\":\"+1\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "null"
+    },
+    "raw": "1.5",
+    "arguments": "{\"value\":1.5}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "null"
+    },
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {
+      "type": "null"
+    },
+    "raw": "01",
+    "arguments": "{\"value\":\"01\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "null"
+    },
+    "raw": "null",
+    "arguments": "{\"value\":null}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "null"
+    },
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "null"
+    },
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":[true,false,true]}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "null"
+    },
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "null"
+    },
+    "raw": " 42 ",
+    "arguments": "{\"value\":42}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "null"
+    },
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":1.8446744073709552e+19}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object"
+    },
+    "raw": "true",
+    "arguments": "{\"value\":true}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object"
+    },
+    "raw": "1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object"
+    },
+    "raw": "+1",
+    "arguments": "{\"value\":\"+1\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object"
+    },
+    "raw": "1.5",
+    "arguments": "{\"value\":1.5}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object"
+    },
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {
+      "type": "object"
+    },
+    "raw": "01",
+    "arguments": "{\"value\":\"01\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object"
+    },
+    "raw": "null",
+    "arguments": "{\"value\":null}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object"
+    },
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object"
+    },
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":[true,false,true]}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object"
+    },
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object"
+    },
+    "raw": " 42 ",
+    "arguments": "{\"value\":\" 42 \"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object"
+    },
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":1.8446744073709552e+19}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array"
+    },
+    "raw": "true",
+    "arguments": "{\"value\":true}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array"
+    },
+    "raw": "1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array"
+    },
+    "raw": "+1",
+    "arguments": "{\"value\":\"+1\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array"
+    },
+    "raw": "1.5",
+    "arguments": "{\"value\":1.5}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array"
+    },
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {
+      "type": "array"
+    },
+    "raw": "01",
+    "arguments": "{\"value\":\"01\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array"
+    },
+    "raw": "null",
+    "arguments": "{\"value\":null}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array"
+    },
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array"
+    },
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":[true,false,true]}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array"
+    },
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array"
+    },
+    "raw": " 42 ",
+    "arguments": "{\"value\":\" 42 \"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array"
+    },
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":1.8446744073709552e+19}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "string",
+        "boolean"
+      ]
+    },
+    "raw": "true",
+    "arguments": "{\"value\":true}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "string",
+        "boolean"
+      ]
+    },
+    "raw": "1",
+    "arguments": "{\"value\":true}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "string",
+        "boolean"
+      ]
+    },
+    "raw": "+1",
+    "arguments": "{\"value\":\"+1\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "string",
+        "boolean"
+      ]
+    },
+    "raw": "1.5",
+    "arguments": "{\"value\":\"1.5\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "string",
+        "boolean"
+      ]
+    },
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {
+      "type": [
+        "string",
+        "boolean"
+      ]
+    },
+    "raw": "01",
+    "arguments": "{\"value\":\"01\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "string",
+        "boolean"
+      ]
+    },
+    "raw": "null",
+    "arguments": "{\"value\":\"null\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "string",
+        "boolean"
+      ]
+    },
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":\"{\\\"a\\\":null,\\\"b\\\":\\\"true\\\",\\\"c\\\":[1,\\\"null\\\"],\\\"d\\\":{\\\"e\\\":\\\"2.5\\\"}}\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "string",
+        "boolean"
+      ]
+    },
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":\"[true,false,true]\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "string",
+        "boolean"
+      ]
+    },
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "string",
+        "boolean"
+      ]
+    },
+    "raw": " 42 ",
+    "arguments": "{\"value\":\" 42 \"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "string",
+        "boolean"
+      ]
+    },
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":\"18446744073709551616\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "integer",
+        "string"
+      ]
+    },
+    "raw": "true",
+    "arguments": "{\"value\":\"true\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "integer",
+        "string"
+      ]
+    },
+    "raw": "1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "integer",
+        "string"
+      ]
+    },
+    "raw": "+1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "integer",
+        "string"
+      ]
+    },
+    "raw": "1.5",
+    "arguments": "{\"value\":\"1.5\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "integer",
+        "string"
+      ]
+    },
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {
+      "type": [
+        "integer",
+        "string"
+      ]
+    },
+    "raw": "01",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "integer",
+        "string"
+      ]
+    },
+    "raw": "null",
+    "arguments": "{\"value\":\"null\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "integer",
+        "string"
+      ]
+    },
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":\"{\\\"a\\\":null,\\\"b\\\":\\\"true\\\",\\\"c\\\":[1,\\\"null\\\"],\\\"d\\\":{\\\"e\\\":\\\"2.5\\\"}}\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "integer",
+        "string"
+      ]
+    },
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":\"[true,false,true]\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "integer",
+        "string"
+      ]
+    },
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "integer",
+        "string"
+      ]
+    },
+    "raw": " 42 ",
+    "arguments": "{\"value\":42}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "integer",
+        "string"
+      ]
+    },
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":\"18446744073709551616\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "number",
+        "string"
+      ]
+    },
+    "raw": "true",
+    "arguments": "{\"value\":\"true\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "number",
+        "string"
+      ]
+    },
+    "raw": "1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "number",
+        "string"
+      ]
+    },
+    "raw": "+1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "number",
+        "string"
+      ]
+    },
+    "raw": "1.5",
+    "arguments": "{\"value\":1.5}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "number",
+        "string"
+      ]
+    },
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {
+      "type": [
+        "number",
+        "string"
+      ]
+    },
+    "raw": "01",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "number",
+        "string"
+      ]
+    },
+    "raw": "null",
+    "arguments": "{\"value\":\"null\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "number",
+        "string"
+      ]
+    },
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":\"{\\\"a\\\":null,\\\"b\\\":\\\"true\\\",\\\"c\\\":[1,\\\"null\\\"],\\\"d\\\":{\\\"e\\\":\\\"2.5\\\"}}\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "number",
+        "string"
+      ]
+    },
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":\"[true,false,true]\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "number",
+        "string"
+      ]
+    },
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "number",
+        "string"
+      ]
+    },
+    "raw": " 42 ",
+    "arguments": "{\"value\":42}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "number",
+        "string"
+      ]
+    },
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":1.8446744073709552e+19}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "enum": [
+        1,
+        "a",
+        true,
+        null
+      ]
+    },
+    "raw": "true",
+    "arguments": "{\"value\":true}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "enum": [
+        1,
+        "a",
+        true,
+        null
+      ]
+    },
+    "raw": "1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "enum": [
+        1,
+        "a",
+        true,
+        null
+      ]
+    },
+    "raw": "+1",
+    "arguments": "{\"value\":\"+1\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "enum": [
+        1,
+        "a",
+        true,
+        null
+      ]
+    },
+    "raw": "1.5",
+    "arguments": "{\"value\":1.5}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "enum": [
+        1,
+        "a",
+        true,
+        null
+      ]
+    },
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {
+      "enum": [
+        1,
+        "a",
+        true,
+        null
+      ]
+    },
+    "raw": "01",
+    "arguments": "{\"value\":\"01\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "enum": [
+        1,
+        "a",
+        true,
+        null
+      ]
+    },
+    "raw": "null",
+    "arguments": "{\"value\":null}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "enum": [
+        1,
+        "a",
+        true,
+        null
+      ]
+    },
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "enum": [
+        1,
+        "a",
+        true,
+        null
+      ]
+    },
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":[true,false,true]}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "enum": [
+        1,
+        "a",
+        true,
+        null
+      ]
+    },
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "enum": [
+        1,
+        "a",
+        true,
+        null
+      ]
+    },
+    "raw": " 42 ",
+    "arguments": "{\"value\":\" 42 \"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "enum": [
+        1,
+        "a",
+        true,
+        null
+      ]
+    },
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":1.8446744073709552e+19}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "string",
+      "enum": [
+        1
+      ]
+    },
+    "raw": "true",
+    "arguments": "{\"value\":\"true\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "string",
+      "enum": [
+        1
+      ]
+    },
+    "raw": "1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "string",
+      "enum": [
+        1
+      ]
+    },
+    "raw": "+1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "string",
+      "enum": [
+        1
+      ]
+    },
+    "raw": "1.5",
+    "arguments": "{\"value\":\"1.5\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "string",
+      "enum": [
+        1
+      ]
+    },
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {
+      "type": "string",
+      "enum": [
+        1
+      ]
+    },
+    "raw": "01",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "string",
+      "enum": [
+        1
+      ]
+    },
+    "raw": "null",
+    "arguments": "{\"value\":\"null\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "string",
+      "enum": [
+        1
+      ]
+    },
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":\"{\\\"a\\\":null,\\\"b\\\":\\\"true\\\",\\\"c\\\":[1,\\\"null\\\"],\\\"d\\\":{\\\"e\\\":\\\"2.5\\\"}}\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "string",
+      "enum": [
+        1
+      ]
+    },
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":\"[true,false,true]\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "string",
+      "enum": [
+        1
+      ]
+    },
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "string",
+      "enum": [
+        1
+      ]
+    },
+    "raw": " 42 ",
+    "arguments": "{\"value\":42}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "string",
+      "enum": [
+        1
+      ]
+    },
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":\"18446744073709551616\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "true",
+    "arguments": "{\"value\":\"true\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "+1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "1.5",
+    "arguments": "{\"value\":\"1.5\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "01",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "null",
+    "arguments": "{\"value\":\"null\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":\"{\\\"a\\\":null,\\\"b\\\":\\\"true\\\",\\\"c\\\":[1,\\\"null\\\"],\\\"d\\\":{\\\"e\\\":\\\"2.5\\\"}}\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":\"[true,false,true]\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": " 42 ",
+    "arguments": "{\"value\":42}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":\"18446744073709551616\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "true",
+    "arguments": "{\"value\":true}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "1",
+    "arguments": "{\"value\":true}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "+1",
+    "arguments": "{\"value\":\"+1\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "1.5",
+    "arguments": "{\"value\":\"1.5\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "01",
+    "arguments": "{\"value\":\"01\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "null",
+    "arguments": "{\"value\":\"null\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":\"{\\\"a\\\":null,\\\"b\\\":\\\"true\\\",\\\"c\\\":[1,\\\"null\\\"],\\\"d\\\":{\\\"e\\\":\\\"2.5\\\"}}\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":\"[true,false,true]\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": " 42 ",
+    "arguments": "{\"value\":\" 42 \"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":\"18446744073709551616\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "allOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "true",
+    "arguments": "{\"value\":\"true\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "allOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "allOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "+1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "allOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "1.5",
+    "arguments": "{\"value\":\"1.5\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "allOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {
+      "allOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "01",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "allOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "null",
+    "arguments": "{\"value\":\"null\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "allOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":\"{\\\"a\\\":null,\\\"b\\\":\\\"true\\\",\\\"c\\\":[1,\\\"null\\\"],\\\"d\\\":{\\\"e\\\":\\\"2.5\\\"}}\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "allOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":\"[true,false,true]\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "allOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "allOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": " 42 ",
+    "arguments": "{\"value\":42}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "allOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":\"18446744073709551616\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "b": {
+          "type": "boolean"
+        },
+        "c": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "d": {
+          "type": "object",
+          "properties": {
+            "e": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    "raw": "true",
+    "arguments": "{\"value\":true}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "b": {
+          "type": "boolean"
+        },
+        "c": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "d": {
+          "type": "object",
+          "properties": {
+            "e": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    "raw": "1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "b": {
+          "type": "boolean"
+        },
+        "c": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "d": {
+          "type": "object",
+          "properties": {
+            "e": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    "raw": "+1",
+    "arguments": "{\"value\":\"+1\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "b": {
+          "type": "boolean"
+        },
+        "c": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "d": {
+          "type": "object",
+          "properties": {
+            "e": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    "raw": "1.5",
+    "arguments": "{\"value\":1.5}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "b": {
+          "type": "boolean"
+        },
+        "c": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "d": {
+          "type": "object",
+          "properties": {
+            "e": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "b": {
+          "type": "boolean"
+        },
+        "c": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "d": {
+          "type": "object",
+          "properties": {
+            "e": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    "raw": "01",
+    "arguments": "{\"value\":\"01\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "b": {
+          "type": "boolean"
+        },
+        "c": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "d": {
+          "type": "object",
+          "properties": {
+            "e": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    "raw": "null",
+    "arguments": "{\"value\":null}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "b": {
+          "type": "boolean"
+        },
+        "c": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "d": {
+          "type": "object",
+          "properties": {
+            "e": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":{\"a\":\"null\",\"b\":true,\"c\":[\"1\",\"null\"],\"d\":{\"e\":2.5}}}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "b": {
+          "type": "boolean"
+        },
+        "c": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "d": {
+          "type": "object",
+          "properties": {
+            "e": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":[true,false,true]}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "b": {
+          "type": "boolean"
+        },
+        "c": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "d": {
+          "type": "object",
+          "properties": {
+            "e": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "b": {
+          "type": "boolean"
+        },
+        "c": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "d": {
+          "type": "object",
+          "properties": {
+            "e": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    "raw": " 42 ",
+    "arguments": "{\"value\":\" 42 \"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "b": {
+          "type": "boolean"
+        },
+        "c": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "d": {
+          "type": "object",
+          "properties": {
+            "e": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":1.8446744073709552e+19}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array",
+      "items": {
+        "type": "boolean"
+      }
+    },
+    "raw": "true",
+    "arguments": "{\"value\":true}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array",
+      "items": {
+        "type": "boolean"
+      }
+    },
+    "raw": "1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array",
+      "items": {
+        "type": "boolean"
+      }
+    },
+    "raw": "+1",
+    "arguments": "{\"value\":\"+1\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array",
+      "items": {
+        "type": "boolean"
+      }
+    },
+    "raw": "1.5",
+    "arguments": "{\"value\":1.5}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array",
+      "items": {
+        "type": "boolean"
+      }
+    },
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {
+      "type": "array",
+      "items": {
+        "type": "boolean"
+      }
+    },
+    "raw": "01",
+    "arguments": "{\"value\":\"01\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array",
+      "items": {
+        "type": "boolean"
+      }
+    },
+    "raw": "null",
+    "arguments": "{\"value\":null}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array",
+      "items": {
+        "type": "boolean"
+      }
+    },
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array",
+      "items": {
+        "type": "boolean"
+      }
+    },
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":[true,false,true]}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array",
+      "items": {
+        "type": "boolean"
+      }
+    },
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array",
+      "items": {
+        "type": "boolean"
+      }
+    },
+    "raw": " 42 ",
+    "arguments": "{\"value\":\" 42 \"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "array",
+      "items": {
+        "type": "boolean"
+      }
+    },
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":1.8446744073709552e+19}",
+    "anomaly": null
+  },
+  {
+    "schema": {},
+    "raw": "true",
+    "arguments": "{\"value\":true}",
+    "anomaly": null
+  },
+  {
+    "schema": {},
+    "raw": "1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {},
+    "raw": "+1",
+    "arguments": "{\"value\":\"+1\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {},
+    "raw": "1.5",
+    "arguments": "{\"value\":1.5}",
+    "anomaly": null
+  },
+  {
+    "schema": {},
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {},
+    "raw": "01",
+    "arguments": "{\"value\":\"01\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {},
+    "raw": "null",
+    "arguments": "{\"value\":null}",
+    "anomaly": null
+  },
+  {
+    "schema": {},
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}}",
+    "anomaly": null
+  },
+  {
+    "schema": {},
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":[true,false,true]}",
+    "anomaly": null
+  },
+  {
+    "schema": {},
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {},
+    "raw": " 42 ",
+    "arguments": "{\"value\":\" 42 \"}",
+    "anomaly": null
+  },
+  {
+    "schema": {},
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":1.8446744073709552e+19}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "custom",
+      "enum": [
+        true
+      ]
+    },
+    "raw": "true",
+    "arguments": "{\"value\":true}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "custom",
+      "enum": [
+        true
+      ]
+    },
+    "raw": "1",
+    "arguments": "{\"value\":true}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "custom",
+      "enum": [
+        true
+      ]
+    },
+    "raw": "+1",
+    "arguments": "{\"value\":\"+1\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "custom",
+      "enum": [
+        true
+      ]
+    },
+    "raw": "1.5",
+    "arguments": "{\"value\":1.5}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "custom",
+      "enum": [
+        true
+      ]
+    },
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {
+      "type": "custom",
+      "enum": [
+        true
+      ]
+    },
+    "raw": "01",
+    "arguments": "{\"value\":\"01\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "custom",
+      "enum": [
+        true
+      ]
+    },
+    "raw": "null",
+    "arguments": "{\"value\":null}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "custom",
+      "enum": [
+        true
+      ]
+    },
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "custom",
+      "enum": [
+        true
+      ]
+    },
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":[true,false,true]}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "custom",
+      "enum": [
+        true
+      ]
+    },
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "custom",
+      "enum": [
+        true
+      ]
+    },
+    "raw": " 42 ",
+    "arguments": "{\"value\":42}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "custom",
+      "enum": [
+        true
+      ]
+    },
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":1.8446744073709552e+19}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [],
+      "enum": [
+        true
+      ]
+    },
+    "raw": "true",
+    "arguments": "{\"value\":true}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [],
+      "enum": [
+        true
+      ]
+    },
+    "raw": "1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [],
+      "enum": [
+        true
+      ]
+    },
+    "raw": "+1",
+    "arguments": "{\"value\":\"+1\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [],
+      "enum": [
+        true
+      ]
+    },
+    "raw": "1.5",
+    "arguments": "{\"value\":1.5}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [],
+      "enum": [
+        true
+      ]
+    },
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {
+      "type": [],
+      "enum": [
+        true
+      ]
+    },
+    "raw": "01",
+    "arguments": "{\"value\":\"01\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [],
+      "enum": [
+        true
+      ]
+    },
+    "raw": "null",
+    "arguments": "{\"value\":null}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [],
+      "enum": [
+        true
+      ]
+    },
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [],
+      "enum": [
+        true
+      ]
+    },
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":[true,false,true]}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [],
+      "enum": [
+        true
+      ]
+    },
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [],
+      "enum": [
+        true
+      ]
+    },
+    "raw": " 42 ",
+    "arguments": "{\"value\":\" 42 \"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [],
+      "enum": [
+        true
+      ]
+    },
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":1.8446744073709552e+19}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "boolean",
+        "string"
+      ],
+      "enum": [
+        null
+      ]
+    },
+    "raw": "true",
+    "arguments": "{\"value\":true}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "boolean",
+        "string"
+      ],
+      "enum": [
+        null
+      ]
+    },
+    "raw": "1",
+    "arguments": "{\"value\":true}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "boolean",
+        "string"
+      ],
+      "enum": [
+        null
+      ]
+    },
+    "raw": "+1",
+    "arguments": "{\"value\":\"+1\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "boolean",
+        "string"
+      ],
+      "enum": [
+        null
+      ]
+    },
+    "raw": "1.5",
+    "arguments": "{\"value\":\"1.5\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "boolean",
+        "string"
+      ],
+      "enum": [
+        null
+      ]
+    },
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {
+      "type": [
+        "boolean",
+        "string"
+      ],
+      "enum": [
+        null
+      ]
+    },
+    "raw": "01",
+    "arguments": "{\"value\":\"01\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "boolean",
+        "string"
+      ],
+      "enum": [
+        null
+      ]
+    },
+    "raw": "null",
+    "arguments": "{\"value\":null}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "boolean",
+        "string"
+      ],
+      "enum": [
+        null
+      ]
+    },
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":\"{\\\"a\\\":null,\\\"b\\\":\\\"true\\\",\\\"c\\\":[1,\\\"null\\\"],\\\"d\\\":{\\\"e\\\":\\\"2.5\\\"}}\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "boolean",
+        "string"
+      ],
+      "enum": [
+        null
+      ]
+    },
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":\"[true,false,true]\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "boolean",
+        "string"
+      ],
+      "enum": [
+        null
+      ]
+    },
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "boolean",
+        "string"
+      ],
+      "enum": [
+        null
+      ]
+    },
+    "raw": " 42 ",
+    "arguments": "{\"value\":\" 42 \"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": [
+        "boolean",
+        "string"
+      ],
+      "enum": [
+        null
+      ]
+    },
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":\"18446744073709551616\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number",
+      "anyOf": [
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "true",
+    "arguments": "{\"value\":\"true\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number",
+      "anyOf": [
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number",
+      "anyOf": [
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "+1",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number",
+      "anyOf": [
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "1.5",
+    "arguments": "{\"value\":1.5}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number",
+      "anyOf": [
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "1e999",
+    "arguments": "{\"value\":\"1e999\"}",
+    "anomaly": "MalformedArguments"
+  },
+  {
+    "schema": {
+      "type": "number",
+      "anyOf": [
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "01",
+    "arguments": "{\"value\":1}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number",
+      "anyOf": [
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "null",
+    "arguments": "{\"value\":\"null\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number",
+      "anyOf": [
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "{\"a\":null,\"b\":\"true\",\"c\":[1,\"null\"],\"d\":{\"e\":\"2.5\"}}",
+    "arguments": "{\"value\":\"{\\\"a\\\":null,\\\"b\\\":\\\"true\\\",\\\"c\\\":[1,\\\"null\\\"],\\\"d\\\":{\\\"e\\\":\\\"2.5\\\"}}\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number",
+      "anyOf": [
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "[true,false,true]",
+    "arguments": "{\"value\":\"[true,false,true]\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number",
+      "anyOf": [
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "hello",
+    "arguments": "{\"value\":\"hello\"}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number",
+      "anyOf": [
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": " 42 ",
+    "arguments": "{\"value\":42}",
+    "anomaly": null
+  },
+  {
+    "schema": {
+      "type": "number",
+      "anyOf": [
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "raw": "18446744073709551616",
+    "arguments": "{\"value\":1.8446744073709552e+19}",
+    "anomaly": null
+  }
+]

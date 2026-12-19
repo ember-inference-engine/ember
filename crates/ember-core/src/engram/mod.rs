@@ -12,8 +12,13 @@
 //!| `engram_compressed_vocab_size` | 99,092 compressed ids over a token map |
 //!| `engram_pad_id` | 2 — the n-gram pad is `token_map[2]`, not the tokenizer eos |
 //!
-//! The hash follows `inference/engram.py::NgramHashState.forward`. Unlike PLE
-//! (GPU-mailed EOS-XOR keys, one table, segment reset) in every named
+//! The reference hash is the checkpoint's rule
+//! `inference/engram.py::NgramHashState.forward` (recovered at
+//! `/models/deepseek-ai/DeepSeek-V4.1-Flash-1017/inference/engram.py`).
+//! Ember's own implementation of that rule lives in
+//! `tools/engram-v41/reference.py` and regenerates the golden vectors. It
+//! differs from the Qwen PLE reader (`crate::ple`,
+//! GPU-mailed EOS-XOR keys, one table, segment reset) in every named
 //! dimension: tokens are compressed through a signed token map before
 //! hashing, look-back stops at the sequence start and at DEAD tokens and
 //! never spans one, there is no EOS/segment reset, and both layers' tables
@@ -28,15 +33,21 @@
 
 mod facts;
 mod hash;
+pub mod placement;
 pub mod resident;
 mod source;
 mod stage;
 
 pub use crate::payload2::EngramRowLayout;
 pub use hash::{CompiledEngramHasher, EngramHasher, DEAD, DEAD_ROW};
+pub use placement::{
+    EngramPlacementPlan, EngramPlacementPolicy, TableBacking, TablePlacement,
+    AUTO_HYBRID_MIN_WEIGHT_BYTES,
+};
 pub use resident::{EngramResidentWarm, WarmPlan};
 pub use source::{
-    fetch_rows_via_package, MappedWeights, RowPins, RowReadPool, RowSource, RunRead,
+    fetch_rows_via_package, thread_major_faults, ForegroundGatherGuard, MappedWeights,
+    PopulatedPlaneSlices, RowPins, RowReadPool, RowSource, RunRead, SharedBackingKey,
     SharedEngramPlanes, SourceStats,
 };
 pub use stage::{LaunchStaging, MailboxStaging, MailboxTableStaging, TableStaging};
@@ -535,7 +546,7 @@ fn convert_table(
             "Engram table {} selects rows [{}, {}) outside its {} row(s)",
             table.layer,
             table.selected_first_row,
-            table.selected_first_row + table.selected_rows,
+            u128::from(table.selected_first_row) + u128::from(table.selected_rows),
             table.rows
         )));
     }
@@ -552,15 +563,12 @@ fn convert_table(
         ("weights", weights, weight_row),
         ("scales", scales, scale_row),
     ] {
-        if plane.bytes != table.selected_rows * row_bytes {
+        let expected_bytes = u128::from(table.selected_rows) * u128::from(row_bytes);
+        if u128::from(plane.bytes) != expected_bytes {
             return Err(Error::Manifest(format!(
-                "Engram table {} {label} plane carries {} B; {} selected row(s) need {} B \
-                 ({row_bytes} B/row, encoding {:?})",
-                table.layer,
-                plane.bytes,
-                table.selected_rows,
-                table.selected_rows * row_bytes,
-                encoding
+                "Engram table {} {label} plane carries {} B; {} selected row(s) need \
+                 {expected_bytes} B ({row_bytes} B/row, encoding {:?})",
+                table.layer, plane.bytes, table.selected_rows, encoding
             )));
         }
         let Some(end) = plane.end() else {
@@ -766,9 +774,9 @@ fn convert_table(
 ///
 /// The split is the reference's: scales are small enough to keep in host RAM
 /// (6.14 GB for the 384 M-row V4.1 tables), while the 196.6 GB weight planes
-/// are read-only memory mappings by default, falling back to direct I/O on a
-/// memory-short host; `EMBER_ENGRAM_DIRECT=1`/`EMBER_ENGRAM_RESIDENT=0` force
-/// the direct path. Opening this reads only the scales; `weight_bytes_read`
+/// are read-only memory mappings by default, automatically spilling overflowing
+/// tables to direct I/O on a memory-short host (or when `--engram-ram-budget`
+/// caps host RAM). Opening this reads only the scales; `weight_bytes_read`
 /// proves it by reporting the zero weight bytes read during construction, and
 /// `mapped_weight_bytes` how much of the weight plane is mapped.
 ///
@@ -781,14 +789,18 @@ pub struct EngramBootSources {
     pub sources: Vec<RowSource>,
     /// Bytes read to make every scale plane resident.
     pub scale_bytes_read: u64,
-    /// Bytes of the resident scales held in 2 MiB hugetlb pages: 0 when
-    /// `EMBER_ENGRAM_SCALES_HUGETLB` is off or the pool was short.
+    /// Bytes of the resident scales held in 2 MiB hugetlb/THP pages: 0 when
+    /// 2 MiB pages could not be confirmed by the kernel.
     pub scale_huge_bytes: u64,
     /// Bytes of weight planes read while opening. Always zero: row reads
     /// happen only inside a request, and a mapping is not a read.
     pub weight_bytes_read: u64,
     /// Bytes of weight planes served from read-only mappings across tables.
     pub mapped_weight_bytes: u64,
+    /// Bytes of weight planes routed to direct disk I/O across tables.
+    pub disk_weight_bytes: u64,
+    /// Per-table RAM vs disk placement plan applied at open time.
+    pub placement: EngramPlacementPlan,
     /// The boot's residency plan. `Skipped` names why a boot with an Engram
     /// catalog does not populate its row source.
     pub resident: resident::WarmPlan,
@@ -805,24 +817,45 @@ impl EngramBootSources {
 
     /// Open one row source per catalog table in parallel across tables,
     /// optionally deduplicating identical read-only weight mappings and
-    /// resident scale planes across ranks via `shared`.
-    ///
-    /// Preserves exact catalog table order and deterministic lowest-table-index
-    /// error precedence.
+    /// resident scale planes across ranks via `shared` under default auto-fit
+    /// placement.
     pub fn open_shared(
         p2: &crate::payload2::Payload2,
         catalog: &EngramCatalog,
         shared: Option<&SharedEngramPlanes>,
     ) -> crate::Result<Self> {
+        let policy = EngramPlacementPolicy::default();
+        Self::open_shared_with_policy(p2, catalog, shared, &policy)
+    }
+
+    /// Open one row source per catalog table in parallel under an explicit
+    /// [`EngramPlacementPolicy`], preserving exact catalog table order and
+    /// deterministic lowest-table-index error precedence.
+    pub fn open_shared_with_policy(
+        p2: &crate::payload2::Payload2,
+        catalog: &EngramCatalog,
+        shared: Option<&SharedEngramPlanes>,
+        policy: &EngramPlacementPolicy,
+    ) -> crate::Result<Self> {
+        let placement = match shared {
+            Some(cache) => {
+                let (avail, cgroup) = cache.host_memory_snapshot();
+                EngramPlacementPlan::plan_for_host(catalog, policy, avail, cgroup)?
+            }
+            None => EngramPlacementPlan::plan_auto(catalog, policy)?,
+        };
         struct OpenedTable {
             source: RowSource,
             scale_resident: u64,
             scale_huge: u64,
             weight_read: u64,
             mapped_weight: u64,
+            disk_weight: u64,
         }
         let open_one = |table: &EngramTable| -> crate::Result<OpenedTable> {
-            let (mut source, pre_resident) = RowSource::for_payload2_shared(p2, table, shared)?;
+            let backing = placement.backing_for_layer(table.layer);
+            let (mut source, pre_resident) =
+                RowSource::for_payload2_shared_with_backing(p2, table, shared, backing)?;
             let (scale_resident, weight_read) = if pre_resident {
                 let len = source.scales_len();
                 if len != table.scales.bytes {
@@ -861,12 +894,14 @@ impl EngramBootSources {
             };
             let scale_huge = source.scales_huge_bytes();
             let mapped_weight = source.mapped_weight_bytes;
+            let disk_weight = table.weights.bytes.saturating_sub(mapped_weight);
             Ok(OpenedTable {
                 source,
                 scale_resident,
                 scale_huge,
                 weight_read,
                 mapped_weight,
+                disk_weight,
             })
         };
 
@@ -893,12 +928,14 @@ impl EngramBootSources {
         let mut scale_huge_bytes = 0u64;
         let mut weight_bytes_read = 0u64;
         let mut mapped_weight_bytes = 0u64;
+        let mut disk_weight_bytes = 0u64;
         for result in results {
             let opened = result?;
             scale_bytes_read += opened.scale_resident;
             scale_huge_bytes += opened.scale_huge;
             weight_bytes_read += opened.weight_read;
             mapped_weight_bytes += opened.mapped_weight;
+            disk_weight_bytes += opened.disk_weight;
             sources.push(opened.source);
         }
         let resident = resident::plan(p2, catalog, &sources)?;
@@ -908,6 +945,8 @@ impl EngramBootSources {
             scale_huge_bytes,
             weight_bytes_read,
             mapped_weight_bytes,
+            disk_weight_bytes,
+            placement,
             resident,
         })
     }
@@ -1278,7 +1317,7 @@ mod tests {
         );
     }
 
-    /// four-rank's TP4 Engram layout (hyperflare-recipes
+    /// Wave-6's TP4 Engram layout (hyperflare-recipes
     /// `components/embedding_partition.py`): rank `r` owns heads `r, r+W, …`,
     /// packed in head order from its partition's first row. Returns each
     /// rank's `(first_row, rows)` and every head's global offset.
@@ -1320,7 +1359,7 @@ mod tests {
     }
 
     #[test]
-    fn tp4_partition_reproduces_the_signed_tp4_offsets() {
+    fn wave6_partition_reproduces_the_signed_tp4_offsets() {
         // Layer 1 of voipmonitor's gb202 TP4 package (HF rev 72a332e7): the
         // signed primes, offsets and shard rows. Stock Ember refused it
         // because head 1 starts at row 96_001_386, past rank 0's partition.
@@ -1433,5 +1472,24 @@ mod tests {
         let error = EngramCatalog::from_staged(&staged, golden_payload_len(&staged))
             .expect_err("a rank with no head");
         assert!(error.to_string().contains("owns no hash head"), "{error}");
+    }
+
+    #[test]
+    fn convert_table_rejects_overflowing_selection_and_byte_extents_without_panicking() {
+        let (rows_1, rows_14) = golden_rows();
+        let mut staged = golden_staged(rows_1, rows_14);
+        staged.tables[0].selected_first_row = u64::MAX - 4;
+        staged.tables[0].selected_rows = 16;
+        let err = EngramCatalog::from_staged(&staged, golden_payload_len(&staged))
+            .expect_err("overflowing selected_first_row + selected_rows must error cleanly");
+        assert!(err.to_string().contains("outside its"), "{err}");
+
+        let mut staged2 = golden_staged(rows_1, rows_14);
+        staged2.tables[0].rows = u64::MAX;
+        staged2.tables[0].selected_first_row = 0;
+        staged2.tables[0].selected_rows = u64::MAX;
+        let err2 = EngramCatalog::from_staged(&staged2, golden_payload_len(&staged2))
+            .expect_err("overflowing selected_rows * row_bytes must error cleanly");
+        assert!(err2.to_string().contains("weights plane carries"), "{err2}");
     }
 }

@@ -69,12 +69,22 @@ impl HeadArrivals {
     /// request is queued for the collector (or the read failed), so the count
     /// never outlives the handoff. Only generation routes are announced:
     /// `/health` and `/metrics` never join a wave.
+    #[cfg(not(target_os = "linux"))]
     pub(super) fn announce(&self, generation: bool) -> Option<HeadGuard<'_>> {
         if !generation {
             return None;
         }
         self.outstanding.fetch_add(1, Ordering::SeqCst);
         Some(HeadGuard(self))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn announce_owned(self: &Arc<Self>, generation: bool) -> Option<HeadArcGuard> {
+        if !generation {
+            return None;
+        }
+        self.outstanding.fetch_add(1, Ordering::SeqCst);
+        Some(HeadArcGuard(Arc::clone(self)))
     }
 
     pub(super) fn outstanding(&self) -> usize {
@@ -84,9 +94,22 @@ impl HeadArrivals {
 
 /// Releases one [`HeadArrivals`] announcement, including on a read error or
 /// unwind: a stuck count would hold every later gather open to its cap.
+#[cfg(not(target_os = "linux"))]
 pub(super) struct HeadGuard<'a>(&'a HeadArrivals);
 
+#[cfg(not(target_os = "linux"))]
 impl Drop for HeadGuard<'_> {
+    fn drop(&mut self) {
+        self.0.outstanding.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Owned counterpart of [`HeadGuard`] for the Linux non-blocking accept reader.
+#[cfg(target_os = "linux")]
+pub(super) struct HeadArcGuard(Arc<HeadArrivals>);
+
+#[cfg(target_os = "linux")]
+impl Drop for HeadArcGuard {
     fn drop(&mut self) {
         self.0.outstanding.fetch_sub(1, Ordering::SeqCst);
     }
@@ -113,6 +136,7 @@ pub(crate) fn run(
     gather: GatherPolicy,
     admission: crate::continuous::AdmissionMode,
     max_queue: usize,
+    overlay: Option<&crate::overlay::Overlay>,
 ) -> anyhow::Result<()> {
     if internal_ports.len() != world.degree() {
         anyhow::bail!(
@@ -126,6 +150,74 @@ pub(crate) fn run(
     world.drain().set_world_front();
     wait_ready(internal_ports, &world)?;
     let listener = crate::serve::bind_serving_listener(bind, port)?;
+    run_bound(
+        listener,
+        bind,
+        port,
+        internal_ports,
+        world,
+        max_batch,
+        wave_width,
+        gather,
+        admission,
+        max_queue,
+        overlay,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_listener(
+    listener: TcpListener,
+    internal_ports: &[u16],
+    world: Arc<RankWorld>,
+    max_batch: usize,
+    wave_width: usize,
+    gather: GatherPolicy,
+    admission: crate::continuous::AdmissionMode,
+    max_queue: usize,
+) -> anyhow::Result<()> {
+    if internal_ports.len() != world.degree() {
+        anyhow::bail!(
+            "the world proxy has {} port(s) for {} ranks",
+            internal_ports.len(),
+            world.degree()
+        );
+    }
+    let addr = listener
+        .local_addr()
+        .map_err(|error| anyhow::anyhow!("reading the serving listener's address: {error}"))?;
+    world.drain().set_world_front();
+    wait_ready(internal_ports, &world)?;
+    run_bound(
+        listener,
+        &addr.ip().to_string(),
+        addr.port(),
+        internal_ports,
+        world,
+        max_batch,
+        wave_width,
+        gather,
+        admission,
+        max_queue,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bound(
+    listener: TcpListener,
+    bind: &str,
+    port: u16,
+    internal_ports: &[u16],
+    world: Arc<RankWorld>,
+    max_batch: usize,
+    wave_width: usize,
+    gather: GatherPolicy,
+    admission: crate::continuous::AdmissionMode,
+    max_queue: usize,
+    overlay: Option<&crate::overlay::Overlay>,
+) -> anyhow::Result<()> {
     let self_test_bound = listener
         .local_addr()
         .map_err(|error| anyhow::anyhow!("reading the serving listener's address: {error}"))?;
@@ -139,6 +231,33 @@ pub(crate) fn run(
     // run the whole path. Arm before the accept loop starts.
     if let Some(state) = world.self_test() {
         crate::serve::self_test::start_driver(state, self_test_bound, world.degree());
+    }
+    // Every rank's overlay preflight succeeded before `wait_ready` returned and
+    // this listener bound; print the one world-wide line a served experimental
+    // overlay must leave in the boot log.
+    if let Some(overlay) = overlay {
+        crate::overlay_boot::log_boot_line(overlay);
+    }
+    if world.parallelism().is_dp_ep() {
+        serve_out!(
+            "[    OK    ] Parallelism.  {} · {} independent KV pools · lockstep DP-EP {} router",
+            world.parallelism().summary(),
+            internal_ports.len(),
+            if admission.is_continuous() {
+                "continuous-refill"
+            } else {
+                "wave"
+            },
+        );
+        return super::dp_ep::run_dp_ep(
+            listener,
+            internal_ports.to_vec(),
+            world,
+            max_batch,
+            max_queue,
+            gather,
+            admission,
+        );
     }
     serve_out!(
         "[    OK    ] Gather.  {}",
@@ -302,7 +421,19 @@ pub(super) fn run_wave(
             );
             return Ok(());
         }
+        // A wave front stops only because its world stopped, not because the
+        // workload finished. Returning Ok here made the process exit 0 after
+        // every rank had failed (`wave 41 delivered 23 of 27 lanes`, #360 §4).
+        // Keep the cause and fail the front so `main` exits non-zero. The
+        // caller in `serve.rs` owns the one loud `[  FAIL  ] Serve.` line for
+        // the returned error; each rank side logs its own `[  FAIL  ] Rank.`
+        // line.
         if let Some(reason) = world.abort_reason() {
+            // The accept loop served its bounded failed-health window and
+            // returned; join it, then wake and join every parked worker so no
+            // sink clone can hand over another lane during the drain. Only
+            // then is `rx` complete and W43's retryable 503 the answer for
+            // every queued lane (a bare FIN before this change).
             if let Some(handle) = accept.take() {
                 let _ = handle.join();
             }
@@ -354,6 +485,10 @@ impl InflightBudget {
 
     pub(super) fn load(&self) -> usize {
         self.count.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn count_ref(&self) -> &AtomicUsize {
+        &self.count
     }
 
     pub(super) fn add(&self, lanes: usize) {
@@ -583,6 +718,9 @@ pub(super) fn run_continuous(
                     }
                     let reason = format!("cohort announcement failed: {error}");
                     world.abort(0, reason.clone());
+                    // The cohort never reached a rank: its lanes are queued at
+                    // the front, so the abort answers each typed instead of
+                    // dropping them (W43).
                     publish_queued_abort(&mut wave, &reason);
                     exit_error = Some(anyhow::anyhow!(reason));
                     break;
@@ -676,6 +814,11 @@ pub(super) fn run_continuous(
             return Ok(());
         }
         if let Some(reason) = world.abort_reason() {
+            // A non-shutdown world abort: the accept loop is serving its
+            // bounded failed-health window and every dispatch has joined.
+            // Wait for that window, wake and join the parked workers (so no
+            // sink clone survives), then answer every lane that never reached
+            // a cohort with W43's retryable 503 in its own envelope.
             if let Some(handle) = accept.take() {
                 let _ = handle.join();
             }
@@ -807,12 +950,14 @@ pub(super) fn collect_join_wave<I: WaveIo>(
 }
 
 /// The accept loop's sink. `wave` mode keeps the unbounded channel exactly as
-/// before; `continuous` mode uses a bounded channel whose `try_send` is the
-/// front's queue bound.
+/// before; TP4 `continuous` mode uses a bounded channel; DP-EP `continuous`
+/// mode uses [`super::dp_ep_queue::DpEpAdmissionSender`] for contested
+/// warm-continuation prioritization and dead-client pruning under saturation.
 #[derive(Clone)]
 pub(super) enum IncomingSink {
     Unbounded(std::sync::mpsc::Sender<Incoming>),
     Bounded(std::sync::mpsc::SyncSender<Incoming>),
+    DpEp(super::dp_ep_queue::DpEpAdmissionSender),
 }
 
 impl IncomingSink {
@@ -826,6 +971,7 @@ impl IncomingSink {
                 std::sync::mpsc::TrySendError::Full(item) => Box::new(item),
                 std::sync::mpsc::TrySendError::Disconnected(item) => Box::new(item),
             }),
+            Self::DpEp(tx) => tx.try_push(item),
         }
     }
 }
@@ -866,6 +1012,110 @@ impl ClientStream {
             Self::Tcp(stream, _) => stream.try_clone().ok(),
             #[cfg(test)]
             Self::Sink(_) => None,
+        }
+    }
+
+    /// Raw socket descriptor for `poll(2)` disconnect watching while relaying
+    /// a rank response. `None` for the test sink.
+    #[cfg(unix)]
+    pub(super) fn raw_tcp_fd(&self) -> Option<std::os::fd::RawFd> {
+        match self {
+            Self::Tcp(stream, _) => Some(std::os::fd::AsRawFd::as_raw_fd(stream)),
+            #[cfg(test)]
+            Self::Sink(_) => None,
+        }
+    }
+
+    /// Whether the client TCP socket has already closed or reset. Always
+    /// `false` for the in-memory test sink (whose cancellation is observed on
+    /// write).
+    pub(super) fn peer_closed(&self) -> bool {
+        match self {
+            Self::Tcp(stream, _) => super::wave::peer_closed(stream),
+            #[cfg(test)]
+            Self::Sink(_) => false,
+        }
+    }
+
+    /// Bound slow/stalled client socket writes so one stalled reader cannot pin
+    /// a relay thread or its DP-EP lane lease indefinitely.
+    pub(super) fn set_write_timeout(&self, timeout: Option<Duration>) {
+        match self {
+            Self::Tcp(stream, _) => {
+                let _ = stream.set_write_timeout(timeout);
+            }
+            #[cfg(test)]
+            Self::Sink(_) => {}
+        }
+    }
+
+    /// Non-blocking write that preserves socket blocking flags (`MSG_DONTWAIT |
+    /// MSG_NOSIGNAL` on Unix) and accounts for accepted bytes in `WireBytes`.
+    /// `WouldBlock` and `Interrupted` are NOT marked as capture failures.
+    pub(super) fn write_nonblocking(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(stream, capture) => {
+                #[cfg(unix)]
+                {
+                    use std::os::fd::AsRawFd;
+                    #[cfg(target_os = "linux")]
+                    let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+                    #[cfg(not(target_os = "linux"))]
+                    let flags = libc::MSG_DONTWAIT;
+                    // SAFETY: `stream` is an open socket fd and `buf` is valid for `buf.len()` bytes.
+                    let n = unsafe {
+                        libc::send(
+                            stream.as_raw_fd(),
+                            buf.as_ptr().cast::<libc::c_void>(),
+                            buf.len(),
+                            flags,
+                        )
+                    };
+                    if n >= 0 {
+                        let written = n as usize;
+                        capture.written(buf, written);
+                        Ok(written)
+                    } else {
+                        let error = std::io::Error::last_os_error();
+                        if !matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) {
+                            capture.failed();
+                        }
+                        Err(error)
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    match stream.write(buf) {
+                        Ok(n) => {
+                            capture.written(buf, n);
+                            Ok(n)
+                        }
+                        Err(error) => {
+                            if !matches!(
+                                error.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                            ) {
+                                capture.failed();
+                            }
+                            Err(error)
+                        }
+                    }
+                }
+            }
+            #[cfg(test)]
+            Self::Sink(sink) => sink.write(buf),
+        }
+    }
+
+    /// Record a write/stall failure in the capture buffer (for timeout or zero-byte writes).
+    pub(super) fn mark_capture_failed(&mut self) {
+        match self {
+            Self::Tcp(_, capture) => capture.failed(),
+            #[cfg(test)]
+            Self::Sink(_) => {}
         }
     }
 
@@ -916,6 +1166,9 @@ impl Write for ClientStream {
     }
 }
 
+/// One client request that is ready to join a wave.
+/// Whether the boot self-test currently owns the generation surface. Its
+/// warm-up requests are internal traffic and must not enter the cell journal.
 fn self_test_window(world: &RankWorld) -> bool {
     crate::serve::self_test::window_active(world.self_test().map(AsRef::as_ref))
 }
@@ -943,6 +1196,16 @@ impl Drop for Incoming {
             return;
         };
         let captured = self.stream.take_captured();
+        self.write_capture(capture, captured);
+    }
+}
+
+impl Incoming {
+    pub(super) fn write_capture(
+        &mut self,
+        capture: super::client_capture::IncomingCapture,
+        captured: (Vec<u8>, bool),
+    ) {
         super::client_capture::finish(
             &capture.journal,
             &capture.capture_id,
@@ -968,21 +1231,98 @@ impl Drop for Incoming {
 /// read side, which makes the blocked read return EOF and lets the worker's
 /// existing error branch answer the typed `503 server_shutdown`. It then joins
 /// the workers, so the sink has no live clones and the drain sees every lane.
-#[derive(Default)]
+/// Upper bound on concurrent HTTP-accept reader worker threads in the world
+/// proxy. Bounds thread count to O(1) across C1–C2048 cold arrival storms
+/// instead of spawning one OS thread per accepted TCP connection (`#2008`).
+pub(super) const MAX_ACCEPT_WORKERS: usize = 32;
+pub(super) const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct AcceptPoolState {
+    queue: std::collections::VecDeque<Box<dyn FnOnce() + Send + 'static>>,
+    spawned: usize,
+    active: usize,
+    next_worker_id: usize,
+    stopped: bool,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+pub(super) struct AcceptPool {
+    max_workers: usize,
+    state: Mutex<AcceptPoolState>,
+    wake: std::sync::Condvar,
+}
+
+impl AcceptPool {
+    fn new(max_workers: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_workers: max_workers.max(1),
+            state: Mutex::new(AcceptPoolState {
+                queue: std::collections::VecDeque::new(),
+                spawned: 0,
+                active: 0,
+                next_worker_id: 0,
+                stopped: false,
+                handles: Vec::new(),
+            }),
+            wake: std::sync::Condvar::new(),
+        })
+    }
+}
+
+struct ActiveWorkerGuard<'a>(&'a AcceptPool);
+
+impl Drop for ActiveWorkerGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.active = st.active.saturating_sub(1);
+        if st.stopped && st.queue.is_empty() {
+            self.0.wake.notify_all();
+        }
+    }
+}
+
 pub(super) struct AcceptedConnections {
     pub(super) next: AtomicU64,
     /// Duplicates of the accepted sockets, keyed by an accept id. A duplicate
     /// keeps the socket addressable after the worker's own fd is gone; the
     /// guard removes it when the worker returns.
     pub(super) open: Mutex<std::collections::HashMap<u64, TcpStream>>,
-    pub(super) workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    pub(super) pool: Arc<AcceptPool>,
+    #[cfg(target_os = "linux")]
+    pub(super) reader: super::accept_mux::AcceptReader,
     /// A fixture may end its failed-health window when its prequeued probes
     /// are exhausted instead of racing the process clock.
     #[cfg(test)]
     pub(super) failed_window_queued_only: bool,
 }
 
+impl Default for AcceptedConnections {
+    fn default() -> Self {
+        Self {
+            next: AtomicU64::new(0),
+            open: Mutex::new(std::collections::HashMap::new()),
+            pool: AcceptPool::new(MAX_ACCEPT_WORKERS),
+            #[cfg(target_os = "linux")]
+            reader: super::accept_mux::AcceptReader::default(),
+            #[cfg(test)]
+            failed_window_queued_only: false,
+        }
+    }
+}
+
 impl AcceptedConnections {
+    #[cfg(test)]
+    pub(super) fn with_max_workers(max_workers: usize) -> Self {
+        Self {
+            pool: AcceptPool::new(max_workers),
+            ..Default::default()
+        }
+    }
+
     /// Track a duplicate of `stream` for this connection. `None` means the
     /// duplicate failed; the connection is still served, but the stop cannot
     /// wake its read.
@@ -1012,45 +1352,119 @@ impl AcceptedConnections {
         })
     }
 
-    pub(super) fn spawn(&self, worker: impl FnOnce() + Send + 'static) {
-        let handle = std::thread::spawn(worker);
-        let mut workers = self
-            .workers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A finished but unjoined handle keeps its thread stack and TCB mapped
-        // until the process exits (glibc frees them at join/detach). This
-        // registry is process-lifetime, so reaping here is what keeps a
-        // long-lived front's bookkeeping bounded by the **live** workers; a
-        // dropped finished handle detaches the exited thread and releases its
-        // stack, while every live handle stays joinable for `stop`.
-        workers.retain(|worker| !worker.is_finished());
-        workers.push(handle);
+    fn spawn_pool_worker(&self, st: &mut AcceptPoolState) -> std::io::Result<()> {
+        let worker_id = st.next_worker_id;
+        st.next_worker_id = st.next_worker_id.wrapping_add(1);
+        let pool = Arc::clone(&self.pool);
+        match std::thread::Builder::new()
+            .name(format!("world-accept-{worker_id}"))
+            .spawn(move || loop {
+                let task = {
+                    let mut st = pool
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    loop {
+                        if let Some(task) = st.queue.pop_front() {
+                            st.active += 1;
+                            break Some(task);
+                        }
+                        if st.stopped {
+                            st.spawned = st.spawned.saturating_sub(1);
+                            break None;
+                        }
+                        st = pool
+                            .wake
+                            .wait(st)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                };
+                let Some(task) = task else {
+                    break;
+                };
+                let _active = ActiveWorkerGuard(&pool);
+                task();
+            }) {
+            Ok(handle) => {
+                st.spawned += 1;
+                st.handles.push(handle);
+                Ok(())
+            }
+            Err(err) => {
+                serve_err!(
+                    "[  warn  ] World front accept: failed to spawn worker \
+                     world-accept-{worker_id} (pool {}/{}): {err}",
+                    st.spawned,
+                    self.pool.max_workers
+                );
+                Err(err)
+            }
+        }
     }
 
-    /// Test seam: `(tracked, live)` worker handles.
+    /// Submit a task to the bounded accept worker pool. Returns `Err(worker)`
+    /// without enqueueing if no worker thread exists and creating the first
+    /// worker thread fails (so callers on the accept loop can fail fast with
+    /// `503` instead of blocking the accept loop or stealing another task).
+    pub(super) fn try_spawn<F>(&self, worker: F) -> std::result::Result<(), F>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let mut st = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.stopped {
+            return Err(worker);
+        }
+        if st.spawned == 0 && self.spawn_pool_worker(&mut st).is_err() {
+            return Err(worker);
+        }
+        st.queue.push_back(Box::new(worker));
+        let idle = st.spawned.saturating_sub(st.active);
+        if st.queue.len() > idle && st.spawned < self.pool.max_workers {
+            let _ = self.spawn_pool_worker(&mut st);
+        }
+        self.pool.wake.notify_one();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn spawn(&self, worker: impl FnOnce() + Send + 'static) {
+        if let Err(worker) = self.try_spawn(worker) {
+            worker();
+        }
+    }
+
+    /// Test seam: `(spawned, active)` pool + accept-reader counts.
     #[cfg(test)]
     pub(super) fn worker_counts(&self) -> (usize, usize) {
-        let workers = self
-            .workers
+        let st = self
+            .pool
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (
-            workers.len(),
-            workers
-                .iter()
-                .filter(|worker| !worker.is_finished())
-                .count(),
-        )
+        let (mut spawned, mut active) = (st.spawned, st.active);
+        drop(st);
+        #[cfg(target_os = "linux")]
+        {
+            let (rs, ra) = self.reader.counts();
+            spawned += rs;
+            active += ra;
+        }
+        (spawned, active)
     }
 
-    /// Unblock every parked worker, then join all of them.
+    /// Unblock every parked worker, drain queued tasks, then join all pool threads.
     ///
     /// Called after the accept loop returned, so no worker can be spawned
     /// concurrently. Waking reads with `SHUT_RD` is what makes the drain
     /// exhaustive: every worker either handed its lane to the sink or answered
     /// its own socket, and no sink clone survives this call.
     pub(super) fn stop(&self) {
+        #[cfg(target_os = "linux")]
+        self.reader.stop();
         {
             let open = self
                 .open
@@ -1060,13 +1474,17 @@ impl AcceptedConnections {
                 let _ = stream.shutdown(std::net::Shutdown::Read);
             }
         }
-        let workers: Vec<_> = self
-            .workers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain(..)
-            .collect();
-        for worker in workers {
+        let handles: Vec<_> = {
+            let mut st = self
+                .pool
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.stopped = true;
+            self.pool.wake.notify_all();
+            std::mem::take(&mut st.handles)
+        };
+        for worker in handles {
             let _ = worker.join();
         }
     }
@@ -1098,7 +1516,7 @@ impl Drop for ConnectionGuard {
 /// inside the stop bound. A write that cannot make progress for the same bound
 /// is dropped: the process is exiting, and the failed answer is best-effort
 /// once the client stops reading.
-const FAILED_HEALTH_IO: Duration = Duration::from_millis(250);
+pub(super) const FAILED_HEALTH_IO: Duration = Duration::from_millis(250);
 
 /// Answer requests for the bounded window after a non-shutdown world abort.
 ///
@@ -1256,221 +1674,120 @@ pub(super) fn accept_loop(
         let ports = ports.clone();
         let world = Arc::clone(&world);
         let guard = connections.track(&stream);
-        let connections = Arc::clone(&connections);
         #[cfg(test)]
         let initial_cohort = initial_cohort.clone();
-        connections.spawn(move || {
-            // Removes the stop-time duplicate when this worker returns; the
-            // stop only needs it while the worker is parked in a read.
-            let _guard = guard;
+        #[cfg(target_os = "linux")]
+        {
+            let job = super::accept_mux::AcceptHttpJob {
+                stream,
+                ports,
+                world,
+                sink,
+                heads,
+                guard,
+                connections: Arc::clone(&connections),
+                #[cfg(test)]
+                initial_cohort,
+            };
+            if let Err(mut job) = connections.reader.submit(job) {
+                let _ = job.stream.set_nonblocking(false);
+                let _ = job.stream.set_write_timeout(Some(FAILED_HEALTH_IO));
+                write_json_error(
+                    &mut job.stream,
+                    503,
+                    "service_unavailable",
+                    "world front accept reader unavailable; retry shortly",
+                );
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let connections_for_worker = Arc::clone(&connections);
             let mut stream = stream;
             let _ = stream.set_nodelay(true);
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-            // A stalled reader must not pin the relay thread forever: the
-            // streamed frames share the kernel send buffer, and a write that
-            // makes no progress for `STREAM_WRITE_TIMEOUT` turns into a
-            // client-gone cancellation instead of an unbounded stall.
+            let _ = stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT));
             let _ = stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT));
-            let head = match read_client_head(&mut stream) {
-                Ok(head) => head,
-                Err(e) => {
-                    if crate::serve::shutdown::requested() {
-                        // The stop truncated this read; the request was never
-                        // admitted, so the typed shutdown is the answer.
-                        write_json_error(
-                            &mut stream,
-                            503,
-                            crate::serve::shutdown::CODE,
-                            crate::serve::shutdown::MESSAGE,
-                        );
+            let fallback_stream = stream.try_clone().ok();
+            let task = move || {
+                let _guard = guard;
+                let mut stream = stream;
+                let head = match read_client_head(&mut stream) {
+                    Ok(head) => head,
+                    Err(e) => {
+                        if crate::serve::shutdown::requested() {
+                            write_json_error(
+                                &mut stream,
+                                503,
+                                crate::serve::shutdown::CODE,
+                                crate::serve::shutdown::MESSAGE,
+                            );
+                            return;
+                        }
+                        if let Some(reason) = world.abort_reason() {
+                            write_abort_json_error(&mut stream, "rank_world_aborted", &reason);
+                            return;
+                        }
+                        let (code, kind) = read_failure_status(&e);
+                        write_json_error(&mut stream, code, kind, &e.to_string());
                         return;
                     }
-                    if let Some(reason) = world.abort_reason() {
-                        write_abort_json_error(&mut stream, "rank_world_aborted", &reason);
+                };
+                let announced = heads
+                    .as_ref()
+                    .and_then(|heads| heads.announce(head.request.is_generation()));
+                let lane_protocol = crate::protocols::WireProtocol::from_path(&head.request.path);
+                let (request, head_at) = match read_client_body(&mut stream, head) {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
+                        if crate::serve::shutdown::requested() {
+                            write_json_error(
+                                &mut stream,
+                                503,
+                                crate::serve::shutdown::CODE,
+                                crate::serve::shutdown::MESSAGE,
+                            );
+                            return;
+                        }
+                        if let Some(reason) = world.abort_reason() {
+                            write_lane_abort_error(
+                                &mut stream,
+                                lane_protocol,
+                                "rank_world_aborted",
+                                &reason,
+                            );
+                            return;
+                        }
+                        let (code, kind) = read_failure_status(&e);
+                        write_json_error(&mut stream, code, kind, &e.to_string());
                         return;
                     }
-                    // A head carries the declared length, so the same typed
-                    // bound answers here as on the body read: one refusal
-                    // contract whatever byte the front stopped at.
-                    let (code, kind) = read_failure_status(&e);
-                    write_json_error(&mut stream, code, kind, &e.to_string());
-                    return;
-                }
-            };
-            // An arrival counts here, at the head, not when the body is
-            // complete: the gather must bridge a body read rather than close
-            // the cohort on it. `/health` and other non-generation routes are
-            // never announced; they do not join a wave.
-            let announced = heads
-                .as_ref()
-                .and_then(|heads| heads.announce(head.request.is_generation()));
-            // The route's envelope is needed on the abort branch, which
-            // consumes `head` with the body read: an Anthropic lane's client
-            // parses `{"type":"error"}`, not the front's body.
-            let lane_protocol = crate::protocols::WireProtocol::from_path(&head.request.path);
-            let (mut request, head_at) = match read_client_body(&mut stream, head) {
-                Ok(parsed) => parsed,
-                Err(e) => {
-                    if crate::serve::shutdown::requested() {
-                        write_json_error(
-                            &mut stream,
-                            503,
-                            crate::serve::shutdown::CODE,
-                            crate::serve::shutdown::MESSAGE,
-                        );
-                        return;
-                    }
-                    if let Some(reason) = world.abort_reason() {
-                        write_lane_abort_error(
-                            &mut stream,
-                            lane_protocol,
-                            "rank_world_aborted",
-                            &reason,
-                        );
-                        return;
-                    }
-                    let (code, kind) = read_failure_status(&e);
-                    write_json_error(&mut stream, code, kind, &e.to_string());
-                    return;
-                }
-            };
-            // Wave membership is the front's to mint. A client header with the
-            // same name must never reach a rank: it could make that rank hold a
-            // phantom wave or abort the world at the gate.
-            request.headers.retain(|(name, _)| {
-                !name.eq_ignore_ascii_case(WAVE_ID_HEADER)
-                    && !name.eq_ignore_ascii_case(WAVE_LANE_HEADER)
-                    && !name.eq_ignore_ascii_case(WAVE_LANES_HEADER)
-                    && !name.eq_ignore_ascii_case(STAMP_HEADER)
-            });
-            // The drain gate (`serve/drain.rs`) is the world front's: the rank
-            // fronts behind it never refuse a lane this front admitted.
-            let drain = world.drain();
-            let route = request.path.split('?').next().unwrap_or(&request.path);
-            if route == crate::serve::drain::ADMIN_PATH {
-                let authorization = request
-                    .headers
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-                    .map(|(_, value)| value.as_str());
-                let answer = drain.admin(&request.method, authorization);
-                let _ =
-                    stream.write_all(crate::serve::drain::http_response(&answer, "").as_bytes());
-                let _ = stream.flush();
-                return;
-            }
-            if route == "/health" && crate::serve::shutdown::requested() {
-                // Answered here: a stopping world must not forward a probe to
-                // ranks that are finishing their last lanes. A draining world
-                // still relays it, so the 503 keeps the ranks' merged fields.
-                let answer = drain.health(false, String::new);
-                let _ =
-                    stream.write_all(crate::serve::drain::http_response(&answer, "").as_bytes());
-                let _ = stream.flush();
-                return;
-            }
-            if drain.refuses(&request.path) {
-                let protocol = crate::protocols::WireProtocol::from_path(route);
-                let refusal = crate::serve::drain::refusal_response(drain, protocol, "");
-                let _ = stream.write_all(refusal.as_bytes());
-                let _ = stream.flush();
-                return;
-            }
-            // The boot self-test's gate: while the window is open, a
-            // generation request without the driver's nonce is refused here,
-            // before any rank sees it. `/health` and `/metrics` are not
-            // generation routes and pass.
-            if let Some(refusal) = crate::serve::self_test::refusal_for_pairs(
-                world.self_test().map(|state| state.as_ref()),
-                &request.method,
-                &request.path,
-                &request.headers,
-            ) {
-                let _ = stream.write_all(refusal.as_bytes());
-                let _ = stream.flush();
-                return;
-            }
-            if !request.is_generation() {
-                let _lane = (!crate::serve::drain::exempt(&request.path)).then(|| drain.lane());
-                if let Err(e) = handle_parsed(&mut stream, request, &ports, &world) {
-                    serve_err!("[  warn  ] World front: {e}");
-                }
-                return;
-            }
-            // Both admission modes share the same seam: the request enters the
-            // cohort queue exactly as the client sent it. The dispatcher relays
-            // a chat-completion or Anthropic Messages lane's SSE frames live and
-            // withholds only its commit block until every rank agrees; a
-            // streamed Responses or NDJSON body is buffered there.
-            //
-            // The self-test's own warm-up traffic is not client work. It is
-            // gated before this seam, and its window would otherwise put the
-            // driver's prompts in the same private journal as the cells'.
-            let capture = (!self_test_window(&world))
-                .then(|| world.request_journal())
-                .flatten()
-                .map(|journal| {
-                    let authenticated = super::client_capture::authenticated(&world, &request);
-                    super::client_capture::IncomingCapture::new(
-                        journal,
-                        authenticated,
-                        &request.path,
-                    )
-                });
-            let sent = sink.send(Incoming {
-                stream: ClientStream::tcp(stream, capture.is_some()),
-                request,
-                head_at,
-                _lane: drain.lane(),
-                capture,
-            });
-            #[cfg(test)]
-            if sent.is_ok() {
-                if let Some(gate) = initial_cohort {
-                    gate.queued();
-                }
-            }
-            // The announcement bridges only the body read: retire it after the
-            // handoff so a queued lane is never counted as still on its way.
-            drop(announced);
-            if let Err(mut item) = sent {
-                let shutdown = crate::serve::shutdown::requested();
-                let aborted = world.abort_reason();
-                let protocol = crate::protocols::WireProtocol::from_path(&item.request.path);
-                match &mut item.stream {
-                    ClientStream::Tcp(stream, _) if shutdown => {
-                        write_json_error(
-                            stream,
-                            503,
-                            crate::serve::shutdown::CODE,
-                            crate::serve::shutdown::MESSAGE,
-                        );
-                        super::client_capture::mark(&mut item, "shutdown", false);
-                    }
-                    ClientStream::Tcp(stream, _) if aborted.is_some() => {
-                        write_lane_abort_error(
-                            stream,
-                            protocol,
-                            "rank_world_aborted",
-                            aborted.as_deref().unwrap_or("the world aborted"),
-                        );
-                        super::client_capture::mark(&mut item, "world_abort", false);
-                    }
-                    ClientStream::Tcp(stream, _) => {
-                        write_json_error(
-                            stream,
-                            429,
-                            "queue_full",
-                            "the world front's admission queue is full; retry after \
-                             in-flight requests finish",
-                        );
-                        super::client_capture::mark(&mut item, "queue_full", false);
-                    }
+                };
+                finish_accepted_request(
+                    stream,
+                    request,
+                    head_at,
+                    announced,
+                    None,
+                    ports,
+                    world,
+                    sink,
+                    &connections_for_worker,
                     #[cfg(test)]
-                    ClientStream::Sink(_) => {}
+                    initial_cohort,
+                );
+            };
+            if connections.try_spawn(task).is_err() {
+                if let Some(mut s) = fallback_stream {
+                    let _ = s.set_write_timeout(Some(FAILED_HEALTH_IO));
+                    write_json_error(
+                        &mut s,
+                        503,
+                        "service_unavailable",
+                        "world front accept workers unavailable; retry shortly",
+                    );
                 }
             }
-        });
+        }
     }
     if !crate::serve::shutdown::requested() {
         return;
@@ -1492,6 +1809,208 @@ pub(super) fn accept_loop(
                 );
             }
             Err(_) => return,
+        }
+    }
+}
+
+/// Route a completely read HTTP request after head + body parsing.
+///
+/// Generation requests are handed straight to `sink` (non-blocking) with their
+/// `announced` guard released immediately afterward. Non-generation routes
+/// (`/health`, `/metrics`, `/internal/*`) are dispatched onto `connections`'s
+/// bounded `AcceptPool` on Linux so blocking rank loopback RPCs never stall the
+/// single `world-accept-io` epoll reader thread.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_accepted_request<A>(
+    mut stream: TcpStream,
+    mut request: Request,
+    head_at: Instant,
+    announced: Option<A>,
+    guard: Option<ConnectionGuard>,
+    ports: Vec<u16>,
+    world: Arc<RankWorld>,
+    sink: IncomingSink,
+    connections: &Arc<AcceptedConnections>,
+    #[cfg(test)] initial_cohort: Option<Arc<super::cohort_gate::CohortGate>>,
+) {
+    // Wave membership is the front's to mint. A client header with the
+    // same name must never reach a rank: it could make that rank hold a
+    // phantom wave or abort the world at the gate.
+    request.headers.retain(|(name, _)| {
+        !name.eq_ignore_ascii_case(WAVE_ID_HEADER)
+            && !name.eq_ignore_ascii_case(WAVE_LANE_HEADER)
+            && !name.eq_ignore_ascii_case(WAVE_LANES_HEADER)
+            && !name.eq_ignore_ascii_case(STAMP_HEADER)
+            && !name.eq_ignore_ascii_case(crate::serve::dp_ep_wave::DP_EP_JOIN_HEADER)
+    });
+    // The drain gate (`serve/drain.rs`) is the world front's: the rank
+    // fronts behind it never refuse a lane this front admitted.
+    let drain = world.drain();
+    let route = request.path.split('?').next().unwrap_or(&request.path);
+    if route == crate::serve::drain::ADMIN_PATH {
+        let authorization = request
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(_, value)| value.as_str());
+        let answer = drain.admin(&request.method, authorization);
+        let _ = stream.set_write_timeout(Some(FAILED_HEALTH_IO));
+        let _ = stream.write_all(crate::serve::drain::http_response(&answer, "").as_bytes());
+        let _ = stream.flush();
+        drop(announced);
+        drop(guard);
+        return;
+    }
+    if route == "/health" && crate::serve::shutdown::requested() {
+        // Answered here: a stopping world must not forward a probe to
+        // ranks that are finishing their last lanes. A draining world
+        // still relays it, so the 503 keeps the ranks' merged fields.
+        let answer = drain.health(false, String::new);
+        let _ = stream.set_write_timeout(Some(FAILED_HEALTH_IO));
+        let _ = stream.write_all(crate::serve::drain::http_response(&answer, "").as_bytes());
+        let _ = stream.flush();
+        drop(announced);
+        drop(guard);
+        return;
+    }
+    if drain.refuses(&request.path) {
+        let protocol = crate::protocols::WireProtocol::from_path(route);
+        let refusal = crate::serve::drain::refusal_response(drain, protocol, "");
+        let _ = stream.set_write_timeout(Some(FAILED_HEALTH_IO));
+        let _ = stream.write_all(refusal.as_bytes());
+        let _ = stream.flush();
+        drop(announced);
+        drop(guard);
+        return;
+    }
+    // The boot self-test's gate: while the window is open, a
+    // generation request without the driver's nonce is refused here,
+    // before any rank sees it. `/health` and `/metrics` are not
+    // generation routes and pass.
+    if let Some(refusal) = crate::serve::self_test::refusal_for_pairs(
+        world.self_test().map(|state| state.as_ref()),
+        &request.method,
+        &request.path,
+        &request.headers,
+    ) {
+        let _ = stream.set_write_timeout(Some(FAILED_HEALTH_IO));
+        let _ = stream.write_all(refusal.as_bytes());
+        let _ = stream.flush();
+        drop(announced);
+        drop(guard);
+        return;
+    }
+    if !request.is_generation() {
+        drop(announced);
+        #[cfg(target_os = "linux")]
+        {
+            let fallback_stream = stream.try_clone().ok();
+            let task = move || {
+                let _guard = guard;
+                let mut stream = stream;
+                let drain = world.drain();
+                let _lane = (!crate::serve::drain::exempt(&request.path)).then(|| drain.lane());
+                if let Err(e) = handle_parsed(&mut stream, request, &ports, &world) {
+                    serve_err!("[  warn  ] World front: {e}");
+                }
+            };
+            if connections.try_spawn(task).is_err() {
+                if let Some(mut s) = fallback_stream {
+                    let _ = s.set_write_timeout(Some(FAILED_HEALTH_IO));
+                    write_json_error(
+                        &mut s,
+                        503,
+                        "service_unavailable",
+                        "world front accept workers unavailable; retry shortly",
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = connections;
+            let _guard = guard;
+            let _lane = (!crate::serve::drain::exempt(&request.path)).then(|| drain.lane());
+            if let Err(e) = handle_parsed(&mut stream, request, &ports, &world) {
+                serve_err!("[  warn  ] World front: {e}");
+            }
+        }
+        return;
+    }
+    // Both admission modes share the same seam: the request enters the
+    // cohort queue exactly as the client sent it. The dispatcher relays
+    // a chat-completion or Anthropic Messages lane's SSE frames live and
+    // withholds only its commit block until every rank agrees; a
+    // streamed Responses or NDJSON body is buffered there.
+    //
+    // The self-test's own warm-up traffic is not client work. It is
+    // gated before this seam, and its window would otherwise put the
+    // driver's prompts in the same private journal as the cells'.
+    let capture = (!self_test_window(&world))
+        .then(|| world.request_journal())
+        .flatten()
+        .map(|journal| {
+            let authenticated = super::client_capture::authenticated(&world, &request);
+            super::client_capture::IncomingCapture::new(journal, authenticated, &request.path)
+        });
+    let sent = sink.send(Incoming {
+        stream: ClientStream::tcp(stream, capture.is_some()),
+        request,
+        head_at,
+        _lane: drain.lane(),
+        capture,
+    });
+    #[cfg(test)]
+    if sent.is_ok() {
+        if let Some(gate) = initial_cohort {
+            gate.queued();
+        }
+    }
+    // The announcement bridges only the body read: retire it after the
+    // handoff so a queued lane is never counted as still on its way.
+    drop(announced);
+    drop(guard);
+    if let Err(mut item) = sent {
+        // The continuous front's queue bound is full, or the front is
+        // stopping. A shutdown is one typed refusal; a world abort
+        // that closed the collector's channel is W43's retryable abort
+        // in the lane's envelope; a live front answers 429 instead of
+        // growing the accept-side queue.
+        let shutdown = crate::serve::shutdown::requested();
+        let aborted = world.abort_reason();
+        let protocol = crate::protocols::WireProtocol::from_path(&item.request.path);
+        item.stream.set_write_timeout(Some(FAILED_HEALTH_IO));
+        match &mut item.stream {
+            ClientStream::Tcp(stream, _) if shutdown => {
+                write_json_error(
+                    stream,
+                    503,
+                    crate::serve::shutdown::CODE,
+                    crate::serve::shutdown::MESSAGE,
+                );
+                super::client_capture::mark(&mut item, "shutdown", false);
+            }
+            ClientStream::Tcp(stream, _) if aborted.is_some() => {
+                write_lane_abort_error(
+                    stream,
+                    protocol,
+                    "rank_world_aborted",
+                    aborted.as_deref().unwrap_or("the world aborted"),
+                );
+                super::client_capture::mark(&mut item, "world_abort", false);
+            }
+            ClientStream::Tcp(stream, _) => {
+                write_json_error(
+                    stream,
+                    429,
+                    "queue_full",
+                    "the world front's admission queue is full; retry after \
+                     in-flight requests finish",
+                );
+                super::client_capture::mark(&mut item, "queue_full", false);
+            }
+            #[cfg(test)]
+            ClientStream::Sink(_) => {}
         }
     }
 }

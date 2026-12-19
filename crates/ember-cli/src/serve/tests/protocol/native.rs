@@ -76,7 +76,7 @@ fn native_long_response_call_ids_match_buffered_capped_and_streamed() {
 
             let (conn, client) = pair();
             let mut live = test_live(conn);
-            live.req = request.clone();
+            live.req = request.clone().into();
             live.chunk.id = response_id.clone();
             live.native = Some(NativeStream::new(config.clone(), &response_id));
             live.out = fixture.chars().map(|ch| char_ids[&ch]).collect();
@@ -184,8 +184,8 @@ fn native_stopped_wire_reply_matches_schema_typed_sse_argument_prefix() {
     let (tokenizer, char_ids) = char_tokenizer(fixture);
     let (conn, client) = pair();
     let mut live = test_live(conn);
-    live.req = native_tool_request(true, "auto");
-    live.req["tools"][0]["function"]["parameters"]["properties"] =
+    live.req = native_tool_request(true, "auto").into();
+    std::sync::Arc::get_mut(&mut live.req).unwrap()["tools"][0]["function"]["parameters"]["properties"] =
         serde_json::json!({"flag": {"type": "boolean"}});
     let mut serving = replay_serving(false, &[], false);
     serving.chat = native_qwen_frontend();
@@ -218,6 +218,8 @@ fn native_stopped_wire_reply_matches_schema_typed_sse_argument_prefix() {
         &[],
         0.0,
         &crate::modality::MediaSpans::default(),
+        live.native.as_ref().map(|s| s.parser.shared_config()),
+        live.reasoning_expected,
     )
     .expect("buffered EOS after the parameter closed");
     drop(live);
@@ -239,6 +241,98 @@ fn native_stopped_wire_reply_matches_schema_typed_sse_argument_prefix() {
         wire.anomaly,
         Some(ember_core::tool_parser::NativeAnomaly::StoppedIncompleteCall)
     );
+}
+
+#[test]
+fn buffered_dsml_preserves_plain_sibling_text_but_rejects_a_real_duplicate() {
+    const PREAMBLE: &str = "consider <｜DSML｜ calls> as text";
+    const OPEN: &str = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n<｜DSML｜ parameter name=\"q\" string=\"true\">A";
+    const SIBLING: &str = "</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"q\" string=\"true\">";
+    const CLOSE: &str = "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    let (tokenizer, _) = replay_tokenizer();
+    let plain = |text: &str| -> Vec<u32> {
+        text.chars()
+            .flat_map(|ch| tokenizer.encode(ch.encode_utf8(&mut [0; 4])).unwrap())
+            .collect()
+    };
+    let reply = |real_sibling: bool, with_close: bool, stop: &str| {
+        let mut ids = plain(PREAMBLE);
+        if with_close {
+            ids.extend(plain("</think>\n\n"));
+        }
+        ids.extend(tokenizer.encode(OPEN).unwrap());
+        ids.extend(if real_sibling {
+            tokenizer.encode(SIBLING).unwrap()
+        } else {
+            plain(SIBLING)
+        });
+        ids.extend(tokenizer.encode(&format!("BC{CLOSE}STOP tail")).unwrap());
+        let mut serving = replay_dsv41_serving(&ids, true);
+        serving.backed.as_mut().unwrap().pages = 256;
+        let body = serde_json::json!({
+            "messages": [{"role": "user", "content": "look it up"}],
+            "tools": [{"type":"function","function":{"name":"lookup","parameters":{
+                "type":"object","properties":{"q":{"type":"string"}}}}}],
+            "thinking": {"type": "enabled"},
+            "max_tokens": 400, "stop": stop
+        });
+        let (server, client) = pair();
+        let _ = serving.handle(
+            server.stream,
+            "POST".into(),
+            "/v1/chat/completions".into(),
+            serde_json::to_vec(&body).unwrap(),
+            String::new(),
+            Some(std::time::Instant::now()),
+        );
+        read_reply(client)
+    };
+
+    let complete = reply(false, true, "STOP");
+    assert!(
+        status_line(&complete).starts_with("HTTP/1.1 200"),
+        "{complete}"
+    );
+    let choice = &json_body(&complete)["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    let message = &choice["message"];
+    assert_eq!(message["reasoning_content"], PREAMBLE);
+    assert!(message["content"].is_null());
+    let calls = message["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["function"]["name"], "lookup");
+    let args: serde_json::Value =
+        serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args, serde_json::json!({"q":format!("A{SIBLING}BC")}));
+
+    // Without a reasoning close only the real opener ends the preamble.
+    // Stopping inside the value must replay its literal bytes, not its tags.
+    let partial = reply(false, false, "C</");
+    assert!(
+        status_line(&partial).starts_with("HTTP/1.1 200"),
+        "{partial}"
+    );
+    let choice = &json_body(&partial)["choices"][0];
+    assert_eq!(choice["finish_reason"], "length");
+    assert_eq!(choice["message"]["reasoning_content"], PREAMBLE);
+    let args = &choice["message"]["tool_calls"][0]["function"]["arguments"];
+    let quoted = serde_json::to_string(&format!("A{SIBLING}B")).unwrap();
+    assert_eq!(
+        args.as_str().unwrap(),
+        format!("{{\"q\": {}", &quoted[..quoted.len() - 1])
+    );
+
+    let duplicate = reply(true, true, "STOP");
+    assert!(
+        status_line(&duplicate).starts_with("HTTP/1.1 500"),
+        "{duplicate}"
+    );
+    let error = &json_body(&duplicate)["error"];
+    assert_eq!(error["code"], "native_tool_frame_malformed");
+    assert!(error["message"]
+        .as_str()
+        .unwrap()
+        .contains("duplicate parameter"));
 }
 
 /// A client stop can cut inside a native tool call. The surviving fragment is
@@ -314,6 +408,8 @@ fn native_cap_keeps_a_prose_answer() {
 
 #[test]
 fn native_parallel_opt_out_keeps_the_first_call_and_refusals_are_typed() {
+    // Official #333: `parallel_tool_calls: false` discards the second call
+    // and completes normally with the first.
     let two = format!("{}\n{}", qwen_one_call(), qwen_one_call());
     let (finish, message, _) = native_tool_reply(
         &native_qwen_frontend(),
@@ -441,7 +537,7 @@ fn native_history_renders_through_the_glm_template_not_im_start() {
     assert!(!rendered.contains("<|im_start|>"), "{rendered}");
 }
 
-/// The explicit `tools: []` refusal is the
+/// Review 2114: docs/114 §4's explicit `tools: []` refusal is the
 /// `chat_input` check, extracted so it is executable without a device.
 #[test]
 fn chat_input_refuses_empty_tools_only_on_a_native_package() {
@@ -467,7 +563,7 @@ fn chat_input_refuses_empty_tools_only_on_a_native_package() {
     );
 }
 
-/// `parallel_tool_calls: false` owns the first system turn.
+/// Review 2114: `parallel_tool_calls: false` owns the first system turn.
 #[test]
 fn parallel_tool_calls_false_states_the_policy_in_the_first_system_turn() {
     let request = serde_json::json!({
@@ -516,7 +612,7 @@ fn parallel_tool_calls_false_states_the_policy_in_the_first_system_turn() {
     assert_eq!(untouched[0].role, "user");
 }
 
-/// The single-request sink used by `handle()` must own a
+/// Review 2114 B2: the single-request sink used by `handle()` must own a
 /// native lane. This drives that sink (not `chat_reply()`) with the exact
 /// production parser configuration and asserts that no marker byte is
 /// published as content, the argument fragments are incremental, and their
@@ -1063,7 +1159,7 @@ fn a_stopped_incomplete_frame_streaming_lane_publishes_one_request_line_and_its_
     let (conn, client) = pair();
     let mut live = test_live(conn);
     live.sink.begin_sse().expect("SSE header");
-    live.req = native_tool_request(true, "auto");
+    live.req = native_tool_request(true, "auto").into();
     // The last fixture token is held back: the record must report the
     // published prefix, not the whole prompt fixture.
     let published = ids.len() - 1;
@@ -1146,7 +1242,7 @@ fn a_stopped_incomplete_frame_streaming_lane_publishes_one_request_line_and_its_
 
 /// A buffered (non-streaming) lane that fails publishes no record: the
 /// client receives the JSON error body, so no token ever reached it and
-/// the request belongs to `ember_errors_total` only
+/// the request belongs to `ember_errors_total` only (docs/35
 /// `ember_requests_total`).
 #[test]
 fn a_failed_buffered_lane_publishes_no_request_record() {
@@ -1266,7 +1362,7 @@ fn native_stream_publishes_incremental_arguments_and_no_terminal_blob() {
     let ids: Vec<u32> = fixture.chars().map(|ch| char_ids[&ch]).collect();
     let (conn, client) = pair();
     let mut live = test_live(conn);
-    live.req = native_tool_request(true, "auto");
+    live.req = native_tool_request(true, "auto").into();
     live.out = ids;
     let mut config = ember_core::tool_parser::ParserConfig::new(
         ember_core::tool_parser::NativeToolFormat::QwenCoder {
@@ -1343,7 +1439,7 @@ fn native_stream_publishes_incremental_arguments_and_no_terminal_blob() {
 
 #[test]
 fn native_scalar_whitespace_is_identical_buffered_and_streamed() {
-    // Exact fixture: the trailing space commits a string,
+    // Review 2029's exact fixture: the trailing space commits a string,
     // so buffered and SSE must both reconstruct `{"n":"42 "}`. The old
     // close re-parsed the raw bytes and silently published the number 42.
     let fixture = "<tool_call>\n<function=lookup>\n<parameter=n>\n42 \n</parameter>\n</function>\n</tool_call>";
@@ -1352,7 +1448,7 @@ fn native_scalar_whitespace_is_identical_buffered_and_streamed() {
     let ids: Vec<u32> = fixture.chars().map(|ch| char_ids[&ch]).collect();
     let (conn, client) = pair();
     let mut live = test_live(conn);
-    live.req = native_tool_request(true, "auto");
+    live.req = native_tool_request(true, "auto").into();
     live.out = ids;
     let mut config = ember_core::tool_parser::ParserConfig::new(
         ember_core::tool_parser::NativeToolFormat::QwenCoder {

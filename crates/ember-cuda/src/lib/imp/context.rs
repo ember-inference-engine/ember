@@ -79,6 +79,19 @@ impl Cuda {
         }
     }
 
+    /// Count process-visible ordinals (after CUDA masking/remapping), without
+    /// opening a context or substituting physical device IDs.
+    pub fn visible_device_count() -> anyhow::Result<usize> {
+        let mut count = 0;
+        // SAFETY: cuInit takes no pointer and cuDeviceGetCount writes one int
+        // into a live local without retaining it.
+        unsafe {
+            check("cuInit", sys::cuInit(0))?;
+            check("cuDeviceGetCount", sys::cuDeviceGetCount(&mut count))?;
+        }
+        Ok(usize::try_from(count)?)
+    }
+
     /// The driver's PCI address of ordinal `index`
     /// (`[domain]:[bus]:[device].[function]`, hex). It opens no context, so a
     /// caller can place a thread on the card's NUMA node before the rank
@@ -106,6 +119,25 @@ impl Cuda {
     /// Create and configure the package-owned context, matching the
     /// official runtime's initialization order: flags, limits, then cache.
     pub fn new_configured(index: i32, context: &CudaContext) -> anyhow::Result<Self> {
+        Self::new_configured_with_stack_policy(index, context, false)
+    }
+
+    /// Create and configure the package-owned context while deferring
+    /// `CU_LIMIT_STACK_SIZE` (`id == 0`) so automatic ELF64 cubin stack-limit
+    /// analysis can set the final limit before any module loads without
+    /// pre-sizing the context at the package's inflated default.
+    pub fn new_configured_defer_stack_limit(
+        index: i32,
+        context: &CudaContext,
+    ) -> anyhow::Result<Self> {
+        Self::new_configured_with_stack_policy(index, context, true)
+    }
+
+    fn new_configured_with_stack_policy(
+        index: i32,
+        context: &CudaContext,
+        defer_stack_limit: bool,
+    ) -> anyhow::Result<Self> {
         context.validate()?;
         // SAFETY: `context.validate()` refused cache modes and limit ids the
         // enum conversions below do not have (the `unreachable!` arms are
@@ -141,6 +173,12 @@ impl Cuda {
                 serial_build: Mutex::new(None),
             };
             for limit in &context.limits {
+                // Defer `CU_LIMIT_STACK_SIZE` until ELF64 cubin analysis decides
+                // the final bound so the driver never pre-sizes the per-thread
+                // local-memory stack pool at the inflated default.
+                if defer_stack_limit && limit.id == ember_core::stack_limit::STACK_LIMIT_ID {
+                    continue;
+                }
                 let id = match limit.id {
                     0 => sys::CUlimit::CU_LIMIT_STACK_SIZE,
                     1 => sys::CUlimit::CU_LIMIT_PRINTF_FIFO_SIZE,
@@ -170,5 +208,41 @@ impl Cuda {
     /// Monotonic identifier unique to this [`Cuda`] context instance.
     pub fn instance_id(&self) -> u64 {
         self.instance_id
+    }
+
+    /// Update `CU_LIMIT_STACK_SIZE` (bytes per hardware thread) on this
+    /// context.
+    pub fn set_stack_limit(&self, bytes: usize) -> anyhow::Result<()> {
+        // SAFETY: `self.ctx` is the live CUDA context bound to this thread;
+        // `CU_LIMIT_STACK_SIZE` takes a scalar byte count and retains no
+        // host pointer.
+        unsafe {
+            check(
+                "cuCtxSetLimit",
+                sys::cuCtxSetLimit(sys::CUlimit::CU_LIMIT_STACK_SIZE, bytes),
+            )
+        }
+    }
+
+    /// Read one loaded kernel's static per-thread local-memory bytes via
+    /// `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES`.
+    pub fn function_local_bytes(&self, f: &Function) -> anyhow::Result<u32> {
+        // SAFETY: `f.0` is a `CUfunction` returned by `cuModuleGetFunction`
+        // on a module loaded in this context; `cuFuncGetAttribute` writes one
+        // `c_int` into the live local and retains no pointer.
+        unsafe {
+            let mut value = 0i32;
+            check(
+                "cuFuncGetAttribute",
+                sys::cuFuncGetAttribute(
+                    &mut value,
+                    sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES,
+                    f.0,
+                ),
+            )?;
+            u32::try_from(value).map_err(|_| {
+                anyhow::anyhow!("CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES {value} is not a valid u32")
+            })
+        }
     }
 }

@@ -27,6 +27,10 @@ impl Serving {
         // (`ChatInput::exact_end_ok`): the ladder may checkpoint the prompt's
         // exact end instead of the session split.
         exact_end_ok: bool,
+        // True when the request carries a cold shared head below
+        // `session_boundary`, so `budget == 1` must still checkpoint
+        // `session_boundary` instead of private prompt end.
+        cold_shared_head: bool,
         test: TestControls,
     ) -> Result<StagedContract> {
         let budget = budget.max(1) as u32;
@@ -71,7 +75,7 @@ impl Serving {
         // boot with both caches off takes: no session split rung, while the
         // package's ordinary closing snapshots stay. Its reserved snapshot row
         // is released unused by the finalizer.
-        let (names, windows) = self.plan_ladder(
+        let (names, windows) = self.plan_ladder_cached(
             ids.len(),
             budget,
             resume,
@@ -81,6 +85,7 @@ impl Serving {
             !self.world,
             session_boundary,
             exact_end_ok,
+            cold_shared_head,
             test.bypasses_cache(),
             // This path runs the whole planned ladder, decodes included.
             true,
@@ -128,16 +133,20 @@ impl Serving {
         // Build the ladder before touching device state: `ContextStage` is a
         // request refusal and must not depend on a strict clear or page-table
         // write having happened first.
-        // `--snapshot-overflow`: a hit on a virtual row stages its restore
-        // through the turn's own destination row (`stage_overflow_restore`);
-        // the request keeps the entry's virtual slot for its finalizer.
-        // Hoisted above the plan borrow: the translation needs `&mut self`.
+        // `--snapshot-overflow`: translate virtual overflow restore/snapshot
+        // slots to valid physical `state_pool` indices (staging through the
+        // carved transfer row when `snapshot_slot` is virtual, or preserving
+        // `stage_overflow_restore` when physical). The request keeps its
+        // logical virtual slots for finalization.
         let mut staged = *resume;
-        self.stage_overflow_restore(&mut staged);
+        let virtual_transfers = self.stage_overflow_transfers(&mut staged)?;
+        let elide_neutral_hist = !self.deterministic;
         let (frame, reports) = {
-            let plan = self.load_plan();
-            crate::contract_stage::ladder_with_audio(
-                &self.contracts,
+            let backed_pages = self.backed_pages();
+            let (contracts, plan, _, cache) = self.contract_stage_parts();
+            crate::contract_stage::ladder_with_audio_compiled_serving(
+                cache,
+                contracts,
                 plan,
                 &refs,
                 ids,
@@ -149,11 +158,12 @@ impl Serving {
                 &windows,
                 crate::contract_stage::Placement {
                     page_base: resume.page_base,
-                    pages: window.clone(),
-                    backed_pages: self.backed_pages(),
+                    pages: &window,
+                    backed_pages,
                     feature_slot,
                     ..crate::contract_stage::Placement::default()
                 },
+                elide_neutral_hist,
             )?
         };
         prof.add("ladder_build", us(t_ladder));
@@ -169,7 +179,11 @@ impl Serving {
             crate::session::write_page_table(&mut self.s, &window)?;
         }
         prof.add("page_table", us(t));
-        Ok(StagedContract { frame, reports })
+        Ok(StagedContract {
+            frame,
+            reports,
+            virtual_transfers,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -200,6 +214,10 @@ impl Serving {
         // The same request's `--exact-continue` render evidence, for the same
         // re-plan.
         exact_end_ok: bool,
+        // Whether the prompt carries a shared session head (`session_boundary`
+        // ahead of private turn content), so a refused-restore full-prefill
+        // re-plan still checkpoints `session_boundary` even at `budget == 1`.
+        shared_head: bool,
         // The request-level test switches. `forces_dense` suppresses the
         // one-lane arm calibration below: a request forced onto the dense arm
         // for a test must not feed its timing into the next request's choice.
@@ -311,6 +329,7 @@ impl Serving {
         let StagedContract {
             frame: mut fr,
             mut reports,
+            mut virtual_transfers,
         } = staged.ok_or_else(|| {
             anyhow::anyhow!("a contract request reached run_contract without its staged prefill")
         })?;
@@ -338,8 +357,9 @@ impl Serving {
         let mut holdback = TokenHoldback::new(token_stops);
         // Every token this request sampled, including a terminal stop id that
         // the answer vector deliberately omits. Usage and Ollama's `eval_count`
-        // count generated tokens, not only published text.
+        // count generated tokens, not only published text (`docs/99`).
         let mut generated = 0usize;
+        let mut live_cached_credited = false;
         // The last page boundary this request's snapshot row holds. A session
         // ladder writes it at the prefill split and nowhere else; the finalizer
         // may grow an entry only to it.
@@ -358,9 +378,8 @@ impl Serving {
         let mut refused: Option<StateTransferRefusal> = None;
         let mut launch_index = fr.launch_index();
         let mut extra_writes: Vec<ember_core::FrameWrite> = Vec::with_capacity(4);
-        let skip_staging = std::env::var_os("EMBER_SKIP_STAGING").is_some();
-        let trace_resume = std::env::var("EMBER_TRACE_RESUME").is_ok();
-        let trace_words = std::env::var("EMBER_TRACE_WORDS").ok();
+        let trace_resume = crate::serve_log::trace_resume_enabled();
+        let trace_words = crate::serve_log::trace_words_env();
         'attempts: loop {
             let mut failed = false;
             // A retry re-runs the ladder from init; do not carry forced progress
@@ -375,7 +394,7 @@ impl Serving {
                 // board must see this rank's progress, not a dead one.
                 self.note_plan_progress();
                 // Profiling (`EMBER_PROFILE`): one window per launch, host-side work
-                // before the launch call.
+                // before the launch call (docs/60).
                 let t_stage = std::time::Instant::now();
                 let builds_before = self.graph_builds;
                 let mut htod = staging::StagedCounts::default();
@@ -449,16 +468,11 @@ impl Serving {
                 // retain their host pointers. Same-stream FIFO preserves staging order.
                 self.wave_resident.invalidate();
                 let base_indices = launch_index.indices(k);
-                let mut stage_writes = Vec::with_capacity(base_indices.len() + extra_writes.len());
-                unskipped_into(
-                    base_indices
-                        .iter()
-                        .map(|&i| &fr.writes[i])
-                        .chain(extra_writes.iter()),
-                    &self.s.dir,
-                    skip_staging,
-                    &mut stage_writes,
-                );
+                let stage_writes: Vec<&ember_core::frame::FrameWrite> = base_indices
+                    .iter()
+                    .map(|&i| &fr.writes[i])
+                    .chain(extra_writes.iter())
+                    .collect();
                 let mut contract_stage = std::mem::take(&mut self.contract_stage);
                 let counts = staging::stage_launch_block_pinned(
                     &mut contract_stage,
@@ -493,7 +507,7 @@ impl Serving {
                 // `EMBER_TRACE_WORDS=buffer[+off],...` prints what the launch will read,
                 // per launch: the state machine's arguments are written by the runtime and
                 // by earlier launches, so the value at instantiation proves nothing.
-                if let Some(spec) = trace_words.as_deref() {
+                if let Some(spec) = trace_words {
                     let mut line = format!("[ words ] {:<14}", report.graph);
                     for part in spec.split(',').filter(|p| !p.trim().is_empty()) {
                         let part = part.trim();
@@ -561,20 +575,6 @@ impl Serving {
                         &lanes,
                     )?;
                 }
-                let t_launch = std::time::Instant::now();
-                // The always-on device/wall account puts a CUDA-event pair
-                // around this one launch; `EMBER_PROFILE` reads the same pair.
-                // A failed staging/build above creates none, so a request that
-                // fails cannot leak events; a CPU replay has no session and
-                // takes the plain path.
-                self.timeline_launch.set(None);
-                let events = if self.s.session.is_some() {
-                    self.arm_spec_launch_events()
-                } else {
-                    None
-                };
-                // The closing event is recorded only when the launch was accepted, and
-                // the result is kept so the pair is destroyed before it propagates.
                 let (engram_tokens, engram_live) =
                     if self.engram_full() && self.engram_consumes(&report.graph) {
                         let tokens = self.engram_rows_for(&report.graph)?;
@@ -582,6 +582,29 @@ impl Serving {
                     } else {
                         (0, 0)
                     };
+                let t_launch = std::time::Instant::now();
+                // The always-on device/wall account puts a CUDA-event pair
+                // around this one launch; `EMBER_PROFILE` reads the same pair.
+                // A failed staging/build/engram-lookup above creates none, so
+                // a request that fails cannot leak events or leave
+                // `timeline_launch` armed; a CPU replay has no session and
+                // takes the plain path.
+                self.timeline_launch.set(None);
+                let events = if self.s.session.is_some() {
+                    self.arm_spec_launch_events()
+                } else {
+                    None
+                };
+                let (virtual_restore, virtual_snapshot) = virtual_transfers.resolve_for_graph(
+                    &self.contracts.model.graphs,
+                    &report.graph,
+                    report.boundary,
+                );
+                if let Some((vsrc, xfer)) = virtual_restore {
+                    self.enqueue_virtual_overflow_restore(vsrc, xfer)?;
+                }
+                // The closing event is recorded only when the launch was accepted, and
+                // the result is kept so the pair is destroyed before it propagates.
                 let (launched, _ticket) = match self.launch_with_engram(
                     exec,
                     &report.graph,
@@ -590,11 +613,18 @@ impl Serving {
                     engram_live,
                 ) {
                     Ok(ticket) => {
-                        match self.sync_stream_bounded("serve launch", Some((report.frame, 0))) {
-                            Ok(()) => (Ok(()), ticket),
-                            // Keep the ticket for the `finish_engram_after`
-                            // below: a failed wait still owns it.
-                            Err(error) => (Err(error), ticket),
+                        let copy_res = match virtual_snapshot {
+                            Some((vdst, xfer)) => {
+                                self.enqueue_virtual_overflow_snapshot(vdst, xfer)
+                            }
+                            None => Ok(()),
+                        };
+                        match (
+                            copy_res,
+                            self.sync_stream_bounded("serve launch", Some((report.frame, 0))),
+                        ) {
+                            (Ok(()), Ok(())) => (Ok(()), ticket),
+                            (Err(error), _) | (_, Err(error)) => (Err(error), ticket),
                         }
                     }
                     Err(error) => (Err(error), None),
@@ -640,6 +670,22 @@ impl Serving {
                     }
                 }
                 self.finish_engram_after(launched)?;
+                if report.prompt_end > report.prompt_start {
+                    self.metrics.phase.live_tokens().record_prefill(
+                        report.prompt_end.saturating_sub(report.prompt_start) as u64,
+                    );
+                }
+                if !live_cached_credited
+                    && report.sample
+                    && resume.prefix_len > 0
+                    && !report.graph.starts_with("decode")
+                {
+                    live_cached_credited = true;
+                    self.metrics
+                        .phase
+                        .live_tokens()
+                        .record_cached_prompt(resume.prefix_len as u64);
+                }
                 if let Some(log) = self.step_log.as_mut() {
                     if report.prompt_end > report.prompt_start {
                         log.record_contract_prefill(
@@ -665,7 +711,18 @@ impl Serving {
                 // different frame's row.
                 let transfer =
                     state_transfer_facts(&self.contracts.model.graphs, report, &resume, generated);
-                let read = || crate::session::read_record_header_at(&self.s, report.frame, 0);
+                let allow_recovery = std::cell::Cell::new(self.stream != 0);
+                let read = || {
+                    crate::session::readback::read_record_header_on_stream_or_ahead(
+                        &self.s,
+                        report.frame,
+                        0,
+                        self.rank,
+                        self.stream,
+                        &allow_recovery,
+                        None,
+                    )
+                };
                 // A state row this request would refuse, or one whose header
                 // does not decode, is copied again before the status and the
                 // refusal below read it.
@@ -684,10 +741,10 @@ impl Serving {
                 // request's generation and submission sequence, the endpoint it
                 // consumed to, and the `-1` sentinel for the sampled id. The
                 // official runtime validates every init/restore/snapshot row this
-                // way; Ember checked only
+                // way (`helios/src/scheduler.rs:2381-2397`); Ember checked only
                 // `status == 3`, so a restore row left at another endpoint with
                 // status 2 passed and the suffix then prefilled at the wrong
-                // position. A refused restore is a refused hit, not
+                // position (#402 row 27). A refused restore is a refused hit, not
                 // a failed request: the request re-plans as a full prefill over
                 // its own window (see the `refused` branch after this loop). Any
                 // other refused state launch ends the request here - nothing after
@@ -868,6 +925,7 @@ impl Serving {
                     // forced cursor and skip answer/stop/grammar handling.
                     forced_at += 1;
                     generated += 1;
+                    self.metrics.phase.live_tokens().record_decode(1);
                     last_sample = i64::from(input);
                     continue;
                 }
@@ -876,6 +934,7 @@ impl Serving {
                 // is what put `<|im_end|>` at the end of every reply.
                 let t_sink = std::time::Instant::now();
                 let before = out.len();
+                let gen_before = generated;
                 let (hit_stop, sampled, terminal_counted) = if let Some(publication) = publication {
                     if publication.entries.len() != publication.tokens.len() {
                         return Err(LogprobHttpError::invalid_output(
@@ -1041,6 +1100,10 @@ impl Serving {
                         stopped = true;
                     }
                 }
+                self.metrics
+                    .phase
+                    .live_tokens()
+                    .record_decode(generated.saturating_sub(gen_before) as u64);
                 if super::trace_ladder_enabled() {
                     serve_out!(
                     "[    OK    ] Serve.  launch {}/{} {:<16} out={} pending={last_sample} rec={:?}",
@@ -1127,9 +1190,13 @@ impl Serving {
                     prefix_len: 0,
                     ..resume
                 };
+                let replan_exact_end =
+                    self.keeps_exact_end(exact_end_ok, shared_head, session_boundary, 0);
+                let replan_cold_shared = self.is_cold_shared_head(shared_head, session_boundary, 0);
                 let StagedContract {
                     frame: replanned,
                     reports: replanned_reports,
+                    virtual_transfers: replanned_transfers,
                 } = self.stage_contract_prefill(
                     ids,
                     i64::from(budget),
@@ -1146,12 +1213,14 @@ impl Serving {
                     &[],
                     prof,
                     session_boundary,
-                    exact_end_ok,
+                    replan_exact_end,
+                    replan_cold_shared,
                     test,
                 )?;
                 fr = replanned;
                 launch_index = fr.launch_index();
                 reports = replanned_reports;
+                virtual_transfers = replanned_transfers;
                 attempt = 0;
                 out.clear();
                 generated = 0;
@@ -1225,7 +1294,7 @@ impl Serving {
 /// must use this value and not the admitted one. `hit_refused` says the hit's
 /// ticket closed as a release rather than as a hit or a miss: a hit ticket may
 /// only be reported as a hit (`prefix_hook` I4), and the full prefill that
-/// replaced it still offers its own store.
+/// replaced it still offers its own store (docs/405 §1.4).
 pub(crate) struct ContractRun {
     pub(crate) out: Vec<u32>,
     pub(crate) stopped: bool,
@@ -1266,13 +1335,17 @@ pub(crate) fn engram_tokens_for(
             if contract.kind != crate::contract_stage::kind::SPECULATIVE {
                 return None;
             }
-            ember_core::mtp::SpecGraph::from_any_name(graph).and_then(|(phase, spec)| {
+            let logical = ember_core::strip_logical_decode_graph_prefix(graph);
+            ember_core::mtp::SpecGraph::from_any_name(logical).and_then(|(phase, spec)| {
                 matches!(phase, None | Some(ember_core::mtp::SplitPhase::Verify))
                     .then(|| u64::try_from(spec.packed).ok())
                     .flatten()
             })
         })
-        .or_else(|| crate::decode_batch::graph_width(graph).map(u64::from))
+        .or_else(|| {
+            let logical = ember_core::strip_logical_decode_graph_prefix(graph);
+            crate::decode_batch::graph_width(logical).map(u64::from)
+        })
         .and_then(|rows| usize::try_from(rows).ok())
         .filter(|rows| *rows > 0)
         .ok_or_else(|| {

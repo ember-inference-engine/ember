@@ -109,7 +109,7 @@ fn plan_graph_skip_resident_masks_omits_only_unconstrained_resident_slots() {
 
     // Skip slots 0 and 2: only slot 1's grammar mask remains, `skipped` stays
     // empty, and every other write matches `plan_graph` byte-for-byte.
-    let skip_mask = (1u64 << 0) | (1u64 << 2);
+    let skip_mask = SlotMask::bit(0) | SlotMask::bit(2);
     let skipped = plan_graph_skip_resident_masks(&g, &plan, &c, 0, skip_mask);
     assert!(skipped.skipped.is_empty(), "{:?}", skipped.skipped);
     let mask_offsets: Vec<u64> = skipped
@@ -195,7 +195,7 @@ fn plan_graph_skip_resident_masks_single_lane_omits_only_unconstrained_resident_
 
     // Matching slot-0 bit omits only `sampling_grammar_mask`; every other write
     // matches `plan_graph` byte-for-byte and `skipped` stays empty.
-    let skipped = plan_graph_skip_resident_masks(&g, &plan, &c, 0, 1u64 << 0);
+    let skipped = plan_graph_skip_resident_masks(&g, &plan, &c, 0, SlotMask::bit(0));
     assert!(skipped.skipped.is_empty(), "{:?}", skipped.skipped);
     assert!(
         skipped
@@ -212,7 +212,7 @@ fn plan_graph_skip_resident_masks_single_lane_omits_only_unconstrained_resident_
     assert_eq!(non_mask_skip, non_mask_full);
 
     // Non-matching slot bit leaves the mask untouched.
-    let other_slot = plan_graph_skip_resident_masks(&g, &plan, &c, 0, 1u64 << 1);
+    let other_slot = plan_graph_skip_resident_masks(&g, &plan, &c, 0, SlotMask::bit(1));
     assert_eq!(other_slot.writes, full.writes);
 
     // Constrained grammar never skips.
@@ -220,7 +220,7 @@ fn plan_graph_skip_resident_masks_single_lane_omits_only_unconstrained_resident_
     let mut constrained_ctx = c.clone();
     constrained_ctx.grammar = Some((&constrained_words, true));
     assert_eq!(
-        plan_graph_skip_resident_masks(&g, &plan, &constrained_ctx, 0, 1u64 << 0).writes,
+        plan_graph_skip_resident_masks(&g, &plan, &constrained_ctx, 0, SlotMask::bit(0)).writes,
         plan_graph(&g, &plan, &constrained_ctx, 0).writes
     );
 
@@ -228,7 +228,107 @@ fn plan_graph_skip_resident_masks_single_lane_omits_only_unconstrained_resident_
     let mut compact_ctx = c.clone();
     compact_ctx.compact_request_rows = true;
     assert_eq!(
-        plan_graph_skip_resident_masks(&g, &plan, &compact_ctx, 0, 1u64 << 0).writes,
+        plan_graph_skip_resident_masks(&g, &plan, &compact_ctx, 0, SlotMask::bit(0)).writes,
         plan_graph(&g, &plan, &compact_ctx, 0).writes
     );
+}
+
+#[test]
+fn plan_graph_skip_resident_masks_covers_all_512_slots_and_compiled_parity() {
+    let mut g = graph(8);
+    g.inputs = vec![
+        input("query_lengths", 1, indexing::SUBMISSION_ROW),
+        input("row_slot_ids", 2, indexing::SUBMISSION_ROW),
+        input("row_generations", 3, indexing::SUBMISSION_ROW),
+        input("live_rows", 4, indexing::SCALAR),
+        input("sample_enabled", 6, indexing::SUBMISSION_ROW),
+        input("request_state_rows", 15, indexing::REQUEST_ROW),
+        input("page_tables", 14, indexing::REQUEST_ROW),
+        input("sampling_grammar_mask", 29, indexing::REQUEST_ROW),
+    ];
+    let cap_slots: u64 = 520;
+    let plan = plan_with(vec![
+        buffer("query_lengths", "int64", cap_slots * 8, &[cap_slots]),
+        buffer("row_slot_ids", "int32", cap_slots * 4, &[cap_slots]),
+        buffer("row_generations", "int64", cap_slots * 8, &[cap_slots]),
+        buffer("live_rows", "int32", 4, &[1]),
+        buffer("sample_enabled", "int32", cap_slots * 4, &[cap_slots]),
+        buffer(
+            "request_state_rows",
+            "int64",
+            cap_slots * 8 * 8,
+            &[cap_slots, 8],
+        ),
+        buffer("page_tables", "int32", cap_slots * 16 * 4, &[cap_slots, 16]),
+        buffer(
+            "sampling_grammar_mask",
+            "int32",
+            cap_slots * 16 * 4,
+            &[cap_slots, 16],
+        ),
+    ]);
+    let cache = crate::contract::CacheContract {
+        page_tokens: 16,
+        regions: 1,
+        page_tables: vec![crate::contract::PageTableView {
+            buffer: "page_tables".into(),
+            page_offset: 0,
+        }],
+    };
+    let toks = [0u32; 2];
+    let pages = [0i32, 1];
+    // Include boundary slots across all 8 u64 words plus out-of-range slot 512.
+    let slot_ids = [0i64, 63, 64, 127, 128, 255, 256, 511, 512];
+    let lanes: Vec<Lane<'_>> = slot_ids
+        .iter()
+        .map(|&slot| Lane {
+            slot,
+            generation: 1,
+            consumed: 4,
+            pending: 42,
+            tokens: &toks,
+            pages: &pages,
+            state_slot: slot + 1,
+            seed: 0,
+            top_k: 20,
+            sample: true,
+            eos_count: 1,
+        })
+        .collect();
+    let empty: [u32; 0] = [];
+    let empty_pages: [i32; 0] = [];
+    let s = sampling();
+    let mut c = ctx(&empty, &empty_pages, &s);
+    c.lanes = &lanes;
+    c.cache = Some(&cache);
+    c.sample = true;
+
+    let compiled = CompiledGraphStage::compile(&g, &plan, Some(&cache));
+    let mut skip = SlotMask::EMPTY;
+    for s_id in [0usize, 64, 128, 256, 511, 512] {
+        skip.set(s_id);
+    }
+    let ref_plan = plan_graph_skip_resident_masks(&g, &plan, &c, 0, skip);
+    let comp_plan = compiled.plan_graph_skip_resident_masks(&g, &plan, &c, 0, skip);
+    assert_eq!(comp_plan.writes, ref_plan.writes);
+    assert!(ref_plan.skipped.is_empty());
+
+    // Slots 0, 64, 128, 256, 511 are skipped; 63, 127, 255, and out-of-range 512 remain.
+    let kept_slots: Vec<u64> = ref_plan
+        .writes
+        .iter()
+        .filter(|w| w.buffer == "sampling_grammar_mask")
+        .map(|w| w.offset / 64)
+        .collect();
+    assert_eq!(kept_slots, vec![63, 127, 255, 512]);
+
+    // SlotMask::ALL skips every slot < 512 and leaves slot 512 untouched.
+    let all_plan = compiled.plan_graph_skip_resident_masks(&g, &plan, &c, 0, SlotMask::ALL);
+    let kept_all: Vec<u64> = all_plan
+        .writes
+        .iter()
+        .filter(|w| w.buffer == "sampling_grammar_mask")
+        .map(|w| w.offset / 64)
+        .collect();
+    assert_eq!(kept_all, vec![512]);
 }

@@ -1,6 +1,28 @@
 //! CPU cost of the resident checkpoint planner.
 //!
+//! The ticket this harness answers is "snapshot planning must not be
+//! super-linear in the number of resident checkpoints". The serving store is
+//! bounded today by the package's snapshot ring (192 rows in the DSV41
+//! package), but the planner must stay honest if a package declares more. The
+//! harness builds the real geometry (128-token pages, eight checkpoints per
+//! conversation, each checkpoint a parent-linked child) at 100, 1,000, 5,000
+//! and 20,000 entries and times every planner call on the request path:
+//! admission (index rebuild + lookup), restore choice, publish (parent search +
+//! checkpoint insert), ring allocation, eviction and the per-wave metrics view.
+//!
 //! Run with:
+//!
+//! ```text
+//! RUST_MIN_STACK=33554432 cargo test --bin ember --release \
+//!     cache_planning_cost_at_four_store_sizes -- --ignored --nocapture
+//! ```
+//!
+//! The rows print as CSV; each call is repeated and the smallest sample is
+//! reported, because the harness itself allocates between samples and a cold
+//! page fault is not a planner cost. `publish`/`slot` mutate the store, so they
+//! are timed once per size. No assertion is made on wall time: the test asserts
+//! the fixture is the shape the numbers claim (entry count, chain depth, pages)
+//! and prints the table for the ticket.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::time::Instant;
@@ -50,14 +72,21 @@ fn page_ids(lease: &ember_core::page_pool::PageLease) -> Vec<i32> {
 /// `pages` names the whole composed span, exactly as
 /// `insert_checkpoint_releasing` stores it.
 fn build(n: usize) -> Fixture {
-    assert!(n >= CHAIN_LEN, "at least one whole conversation");
+    build_with_chain(n, CHAIN_LEN)
+}
+
+/// [`build`] with an explicit conversation length, so a harness can time a
+/// branch that still fits the per-conversation budget
+/// ([`CHECKPOINTS_PER_CONVERSATION`]) instead of one that must retire.
+fn build_with_chain(n: usize, chain_len: usize) -> Fixture {
+    assert!(n >= chain_len, "at least one whole conversation");
     let boot = test_boot(0x11, PAGE_TOKENS as u32);
     let page = PAGE_TOKENS;
     let system: Vec<u32> = (0..SYSTEM_TOKENS as u32).collect();
-    let conversations = n.div_ceil(CHAIN_LEN);
+    let conversations = n.div_ceil(chain_len);
     let pool = PagePool::new(
         conversations
-            .saturating_mul(CHAIN_LEN)
+            .saturating_mul(chain_len)
             .saturating_mul(TURN_TOKENS / page + 1)
             .saturating_add(1024),
     );
@@ -75,7 +104,7 @@ fn build(n: usize) -> Fixture {
         let mut composed_pages: Vec<i32> = Vec::new();
         let mut parent: Option<i64> = None;
         let mut previous_span = 0usize;
-        for turn in 0..CHAIN_LEN {
+        for turn in 0..chain_len {
             if built == n {
                 break;
             }
@@ -124,13 +153,14 @@ fn build(n: usize) -> Fixture {
                     stored_turns: 0,
                     had_child: false,
                     shared_or_forked: false,
+                    reused: false,
                 }),
             });
             next_seq += 1;
             previous_span = span;
             parent = Some(entry_slot);
             last_slot = entry_slot;
-            if turn == CHAIN_LEN - 1 {
+            if turn == chain_len - 1 {
                 hit_slot = entry_slot;
                 hit = tokens.clone();
                 hit.extend((0..1024u32).map(|at| 0x7000_0000u32.wrapping_add(at)));
@@ -416,6 +446,91 @@ fn cache_planning_cost_at_four_store_sizes() {
             "{size},{admission:.1},{restore:.1},{miss:.1},{publish:.1},{slot_alloc:.1},\
              {slot_reclaim:.1},{evict_index:.1},{evict_take:.1},{metrics:.1}"
         );
+        drop(fixture);
+    }
+}
+
+/// Store one checkpoint under a branch that still fits
+/// [`CHECKPOINTS_PER_CONVERSATION`]: the production sequence's per-branch
+/// budget check must prove fit without building the retirement graph. The
+/// lease and key are built outside the timer and the inserted child is popped
+/// again (returning its pages) so every sample starts from the same store; the
+/// smallest of five samples filters the allocator's first-touch cost.
+fn fitting_publish_us(fixture: &mut Fixture) -> f64 {
+    let (parent_slot, parent_pages, mut tokens) = {
+        let parent = fixture.cached.front().expect("a conversation tip");
+        (
+            parent.slot,
+            parent.stored_pages,
+            parent.key.prefix.tokens.clone(),
+        )
+    };
+    let parent_span = tokens.len();
+    tokens.extend((0..TURN_TOKENS as u32).map(|at| 0x9100_0000u32.wrapping_add(at)));
+    let new_pages = tokens.len() / PAGE_TOKENS;
+    assert_eq!(parent_span / PAGE_TOKENS, parent_pages);
+    let owned = new_pages - parent_pages;
+    let key_tokens = tokens.clone();
+    let mut best = f64::INFINITY;
+    for sample in 0..5u64 {
+        let mut lease = fixture
+            .pool
+            .lease(new_pages)
+            .expect("bench page pool has a fitting-tail lease");
+        let mut page_ids: Vec<i32> = vec![0; parent_pages];
+        page_ids.extend(page_ids_from_lease(&lease, parent_pages, owned));
+        let key = fixture.boot.key(key_tokens.clone(), test_render());
+        let mut released = Vec::new();
+        let started = Instant::now();
+        let outcome = insert_checkpoint_releasing(
+            &mut fixture.cached,
+            PAGE_TOKENS,
+            None,
+            u64::MAX,
+            key,
+            fixture.next_seq as i64 + 2_000_000 + sample as i64,
+            Some(parent_slot),
+            0,
+            page_ids,
+            Some(&mut lease),
+            parent_pages,
+            new_pages,
+            StateArm::Dense,
+            CHECKPOINTS_PER_CONVERSATION,
+            &mut fixture.next_seq,
+            &mut fixture.hook,
+            &mut released,
+        );
+        best = best.min(started.elapsed().as_secs_f64() * 1_000_000.0);
+        assert_eq!(outcome, StoreOutcome::Stored);
+        assert!(
+            released.is_empty(),
+            "a branch inside the budget retires nothing"
+        );
+        // The insert pushes the child to the front; drop it so the next
+        // sample stores under the same parent and returns its pages.
+        let child = fixture.cached.pop_front().expect("the inserted child");
+        assert_eq!(
+            child.slot,
+            fixture.next_seq as i64 - 1 + 2_000_000 + sample as i64
+        );
+    }
+    best
+}
+
+/// The cost of a store on a branch that fills the budget exactly (sixteen
+/// checkpoints, the head excluded), which is the longest committed agent
+/// session: the parent walk plus the fit proof, and nothing else.
+const FITTING_CHAIN: usize = CHECKPOINTS_PER_CONVERSATION;
+
+#[test]
+#[ignore = "CPU planner-cost table; run explicitly with --ignored --nocapture"]
+fn cache_fitting_branch_store_cost() {
+    println!("entries,fitting_publish_us");
+    for size in SIZES {
+        let mut fixture = build_with_chain(size, FITTING_CHAIN);
+        let fitting = fitting_publish_us(&mut fixture);
+        println!("{size},{fitting:.2}");
         drop(fixture);
     }
 }

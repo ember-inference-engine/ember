@@ -81,10 +81,10 @@ impl TableStaging {
         self.hash_words.extend_from_slice(&other.hash_words);
     }
 
-    /// Slice token positions `[start, end` out of this compact staging.
+    /// Slice token positions `[start, end)` out of this compact staging.
     ///
     /// The layout is `[position][column]`, so a ladder chunk that consumed
-    /// rows `[start, end` of the prompt is one contiguous byte range per
+    /// rows `[start, end)` of the prompt is one contiguous byte range per
     /// buffer. This is what lets one submitted gather produce a whole
     /// prompt's rows and each prefill launch stage only its own chunk.
     #[must_use]
@@ -116,7 +116,7 @@ impl TableStaging {
 }
 
 impl LaunchStaging {
-    /// Slice token positions `[start, end` out of every table's staging.
+    /// Slice token positions `[start, end)` out of every table's staging.
     #[must_use]
     pub fn slice_positions(&self, catalog: &EngramCatalog, start: usize, end: usize) -> Self {
         let mut tables = Vec::with_capacity(self.tables.len());
@@ -163,9 +163,9 @@ impl LaunchStaging {
     ) -> TableStaging {
         // `DEAD_ROW as i64` is -1, the id the device publishes for a head
         // this rank does not own.
-        let mut hash_words = Vec::with_capacity(row_ids.len() * 8);
-        for &row in &row_ids {
-            hash_words.extend_from_slice(&(row as i64).to_le_bytes());
+        let mut hash_words = vec![0u8; row_ids.len() * 8];
+        for (dst, &row) in hash_words.chunks_exact_mut(8).zip(&row_ids) {
+            dst.copy_from_slice(&(row as i64).to_le_bytes());
         }
         debug_assert_eq!(row_ids.len() % heads.max(1), 0);
         TableStaging {

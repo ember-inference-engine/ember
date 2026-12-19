@@ -21,9 +21,16 @@ impl Serving {
 
     /// Whether the C4 policy owns this exact wave.
     ///
-    /// The verifier and B4/W8/P8 capability are resolved at boot. This adds the
-    /// per-wave gates: exactly four live lanes, mask/adaptive/draft enabled, a
-    /// captured four-row width-8 rung that the boot can launch, and four
+    /// The verifier and B4 reserving capability (on `W = 8` catalogues strictly
+    /// the exact `B4/W8/P8/D7` capture, i.e.
+    /// `(packed, drafts) == (C4_POLICY_MIN_PACKED_ROWS, 7)`; on non-`W8`
+    /// catalogues at `W >= C4_POLICY_MIN_WIDTH`—Export 2+ `W = 6 / D = 5`,
+    /// intermediate `W = 7 / D = 6`, or wider `W > 8`—any device-prefix B4
+    /// reserving rung with `P >= C4_POLICY_MIN_PACKED_ROWS` within the
+    /// verification budget and exact `drafts == (W - 1).min(P - 1)`) are
+    /// resolved at boot. This adds the per-wave gates: exactly four live lanes,
+    /// mask/adaptive/draft enabled, a captured four-row draft-bearing rung
+    /// (`width >= C4_POLICY_MIN_WIDTH`) that the boot can launch, and four
     /// lawful lanes (sidecar installed, not pinned to width one, one legal
     /// transition).
     pub(in crate::serve) fn c4_policy_applies(&self, live: &[Live]) -> bool {
@@ -42,10 +49,12 @@ impl Serving {
             })
     }
 
-    /// A captured exact four-row width-8 draft-bearing rung the C4 planner can
-    /// launch under this boot's width and row budget. Keeping this check here,
-    /// before the floor moves, means a package without the rung keeps its
-    /// historical plan instead of entering a wide report it cannot price.
+    /// A captured exact four-row draft-bearing rung (`width >= 6`, covering
+    /// Export 2+ `W = 6 / D = 5`, `W = 8 / D = 7`, and wider `W > 8` ladders)
+    /// the C4 planner can launch under this boot's width and row budget.
+    /// Keeping this check here, before the floor moves, means a package without
+    /// the rung keeps its historical plan instead of entering a wide report it
+    /// cannot price.
     fn c4_rung_available(&self) -> bool {
         let Some(catalog) = self.mtp_catalog.as_ref() else {
             return false;
@@ -59,12 +68,14 @@ impl Serving {
         !catalog.host_staged_engram()
             && catalog.planning_graphs().iter().any(|named| {
                 let graph = named.graph;
-                graph.batch == crate::mtp_cohort::round::C4_POLICY_LANES
-                    && graph.width == crate::mtp_cohort::round::C4_POLICY_WIDTH
-                    && graph.width <= max_width
-                    && graph.drafts > 0
-                    && graph.packed > crate::mtp_cohort::round::C4_POLICY_LANES
-                    && (budget == 0 || graph.packed <= budget)
+                crate::mtp_cohort::round::c4_rung_launchable(
+                    graph.batch,
+                    graph.width,
+                    graph.drafts,
+                    graph.packed,
+                    max_width,
+                    budget,
+                )
             })
     }
 }

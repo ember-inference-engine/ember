@@ -47,7 +47,7 @@ use crate::pb::{fields, Val};
 pub const SPECULATIVE_PREFIX_LIMIT: u64 = 40;
 /// The one buffer an upstream packed speculative graph binds as source 40.
 pub const SPECULATIVE_PREFIX_LIMIT_BUFFER: &str = "speculative_prefix_limits";
-/// Upstream `ValueSource::PROMPT_LOOKAHEAD_TOKEN`:
+/// Upstream `ValueSource::PROMPT_LOOKAHEAD_TOKEN` (hyperflare-inference #566):
 /// the prompt tokens after a prefill lane's current chunk, read by the graph's
 /// advisory Engram prefetch publisher. Ember does not consume that mailbox, so
 /// it stages the contract's "no following chunk" value (see
@@ -61,7 +61,7 @@ pub const PROMPT_LOOKAHEAD_LENGTH: u64 = 42;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphContract {
     pub name: String,
-    /// Field 8: the graph's operation `INIT`, `PREFILL`, `SNAPSHOT`,...,
+    /// Field 8: the graph's operation (`INIT`, `PREFILL`, `SNAPSHOT`, ...,
     /// `AUDIO`). The staging code needs it because a `Constant` source means
     /// different values for an init and a snapshot, and an audio tower carries
     /// no prompt tokens of its own.
@@ -212,6 +212,10 @@ pub fn kind_name(v: u64) -> &'static str {
     }
 }
 
+/// `GraphOperation::RESUME`: resumes a restored exact-prefix session to sample
+/// its first output token without re-running prompt prefill.
+pub const RESUME_OPERATION: u64 = 6;
+
 /// `GraphOperation::TERMINAL_PREFILL`: the prefill that completes every
 /// continuation state (all layers, sampling, the resume hidden vector and the
 /// draft context). An export that declares it may make its ordinary
@@ -258,8 +262,8 @@ pub struct VisionCapacity {
 
 /// `AudioCapacity`: the request-owned mel staging and published feature arena.
 ///
-/// This is Ember's versioned runtime contract for the buffers packager already
-/// emits. Current packager does not emit this block; an audio graph without it
+/// This is Ember's versioned runtime contract for the buffers flarepack already
+/// emits. Current flarepack does not emit this block; an audio graph without it
 /// is not servable. Fields 2..=8 mirror `AudioPlan`; fields 9..=11 carry the
 /// checkpoint's audio span markers so the prompt and scatter agree.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -403,6 +407,8 @@ pub struct FrontendContract {
     pub image_patch: Option<u64>,
     pub image_pool: Option<u64>,
     pub image_soft_tokens: Option<u64>,
+    /// The begin/end image delimiter token ids (`f2.f9.5/.6`, or
+    /// `f2.f11.5/.6` in the patched v6 schema).
     pub boi_token: Option<u64>,
     pub eoi_token: Option<u64>,
 }
@@ -565,8 +571,8 @@ impl DeepseekRowMajorImage {
 /// side, a non-zero minimum pixel budget, `max_pixels >= min_pixels`, finite
 /// means, finite positive standard deviations, and three non-empty, pairwise
 /// distinct envelope tokens. It does **not** require an identity
-/// normalisation: its own CLIP test uses `mean = [0.48145466,...]` and
-/// `std = [0.26862954,...]`.
+/// normalisation: its own CLIP test uses `mean = [0.48145466, ...]` and
+/// `std = [0.26862954, ...]`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PatchMergeImage {
     pub patch_size: u32,
@@ -617,7 +623,7 @@ impl PatchMergeImage {
 
 /// The local format-6 Gemma 4 dialect that reuses oneof field 9.
 ///
-/// The packager v6 writer encodes `patch_size = 16`, puts the patch area in
+/// The flarepack v6 writer encodes `patch_size = 16`, puts the patch area in
 /// field 2, and puts `largest patch count * patch area` in field 3. That is not
 /// the upstream `PatchMergeImageSettings` contract above (which requires patch
 /// 14 and reads field 2 as `min_pixels`); the shape is recognised only when
@@ -1115,7 +1121,7 @@ fn image_settings_of(body: &[u8]) -> Option<ImageSettings> {
     }
     // Otherwise field 9 is one of the two v6 encodings. The pinned upstream
     // `PatchMergeImageSettings` reads fields 1-8 with field 2 as `min_pixels`.
-    // The local packager writer reuses the shape for Gemma 4 with patch 16
+    // The local flarepack writer reuses the shape for Gemma 4 with patch 16
     // and field 2 = patch area; that dialect is recognised only by both.
     let patch_size = u32::try_from(get(1).unwrap_or(0)).unwrap_or(u32::MAX);
     let min_pixels = get(2).unwrap_or(0);
@@ -1967,7 +1973,7 @@ fn graph_of_body(body: &[u8]) -> Option<GraphContract> {
     })?;
     let name = name?;
     // A `GraphContract` with no field-2 bindings is legal protobuf
-    // (`repeated ValueBinding inputs = 2;`), and packager writes exactly that
+    // (`repeated ValueBinding inputs = 2;`), and flarepack writes exactly that
     // for an audio tower: the recovered `runtime_package.proto` has no audio
     // `ValueSource`, so there is no source to name. The record still carries its
     // name and its operation (field 8). Requiring an input here split P2's

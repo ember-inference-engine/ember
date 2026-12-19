@@ -778,7 +778,7 @@ use std::collections::BTreeSet;
 
     #[test]
     fn shared_va_mode_still_refuses_unbacked_peer_mapping() {
-        // `shared_va_across_ranks` skipped the whole world check,
+        // Review 2266: `shared_va_across_ranks` skipped the whole world check,
         // so an unbacked PEER mapping was accepted in the ABI5/rank-check
         // mode. Only same-process VA disjointness may be skipped.
         let unbacked_peer = RankSchedule {

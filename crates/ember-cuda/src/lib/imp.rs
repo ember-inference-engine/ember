@@ -35,8 +35,667 @@ pub use context::Cuda;
 
     #[derive(Debug, Clone, Copy)]
     pub struct Module(pub sys::CUmodule);
+    // SAFETY: `CUmodule` is an opaque driver-owned handle tied to the
+    // creating `CUcontext`. Transferring the handle across threads within the
+    // lifetime of that context does not dereference host memory or touch
+    // unsynchronized Rust state.
+    unsafe impl Send for Module {}
+    // SAFETY: once loaded, a `CUmodule` handle is immutable for the lifetime
+    // of its `CUcontext`, and CUDA's `cuModuleGetFunction` /
+    // `cuModuleGetGlobal_v2` are thread-safe read-only lookups on the handle.
+    unsafe impl Sync for Module {}
     #[derive(Debug, Clone, Copy)]
     pub struct Function(pub sys::CUfunction);
+    // SAFETY: `CUfunction` is an opaque driver-owned handle tied to an
+    // immutable loaded `CUmodule` in the creating `CUcontext`. Moving the
+    // handle across threads within that context's lifetime does not
+    // dereference host memory or touch unsynchronized Rust state.
+    unsafe impl Send for Function {}
+    // SAFETY: `CUfunction` is immutable once resolved from its loaded module;
+    // concurrent `cuFuncGetParamCount`, `cuFuncGetParamInfo`, and
+    // `cuGraphAddKernelNode_v2` calls on distinct `CUgraph`s are thread-safe
+    // in the CUDA driver API, and dynamic-smem writes are synchronized by the
+    // caller.
+    unsafe impl Sync for Function {}
+
+    /// Lifetime-bound, `Send` capability for loading cubins and resolving
+    /// module globals on a helper thread concurrently with weight DMA on the
+    /// owning rank thread.
+    pub struct BootModuleContext<'a> {
+        ctx: u64,
+        _owner: std::marker::PhantomData<&'a Cuda>,
+    }
+
+    // SAFETY: `BootModuleContext<'a>` borrows `&'a Cuda`, so the underlying
+    // `CUcontext` outlives the handle and cannot be destroyed while it exists.
+    // Its methods bind `self.ctx` on the calling thread via
+    // `with_context_on_this_thread` and invoke only driver-synchronized module
+    // entry points (`cuModuleLoadData`, `cuModuleGetGlobal_v2`), never touching
+    // `Cuda`'s `!Sync` `Cell` fields or `copy_order`.
+    unsafe impl Send for BootModuleContext<'_> {}
+
+    /// Guarded handle valid only inside [`BootModuleContext::with_bound`],
+    /// proving that the owning rank's `CUcontext` is current on this thread.
+    pub struct BoundModuleLoader<'a> {
+        _marker: std::marker::PhantomData<(*const (), &'a ())>,
+    }
+
+    impl BootModuleContext<'_> {
+        /// Bind the owning rank's CUDA context on the calling thread for the
+        /// duration of `f` and expose [`BoundModuleLoader`] for cubin loading
+        /// and module-global resolution.
+        pub fn with_bound<R>(
+            &self,
+            f: impl FnOnce(&BoundModuleLoader<'_>) -> R,
+        ) -> anyhow::Result<R> {
+            // SAFETY: `self._owner` borrows `&'a Cuda`, so `self.ctx` stays
+            // alive and undestroyed until this call returns.
+            unsafe {
+                crate::with_context_on_this_thread(self.ctx, || {
+                    let loader = BoundModuleLoader {
+                        _marker: std::marker::PhantomData,
+                    };
+                    f(&loader)
+                })
+            }
+        }
+    }
+
+    impl BoundModuleLoader<'_> {
+        pub fn set_stack_limit(&self, bytes: usize) -> anyhow::Result<()> {
+            // SAFETY: `BoundModuleLoader` only exists inside
+            // `BootModuleContext::with_bound`, where the owning `CUcontext` is
+            // current on this thread; `CU_LIMIT_STACK_SIZE` takes a scalar byte
+            // count and retains no host pointer.
+            unsafe {
+                check(
+                    "cuCtxSetLimit",
+                    sys::cuCtxSetLimit(sys::CUlimit::CU_LIMIT_STACK_SIZE, bytes),
+                )
+            }
+        }
+
+        pub fn load_module(&self, image: &[u8]) -> anyhow::Result<Module> {
+            // SAFETY: `BoundModuleLoader` only exists inside
+            // `BootModuleContext::with_bound`, where the owning `CUcontext` is
+            // current on this thread; `image` lives for the whole call and
+            // `cuModuleLoadData` copies the image without retaining the slice.
+            unsafe {
+                let mut m: sys::CUmodule = std::ptr::null_mut();
+                check(
+                    "cuModuleLoadData",
+                    sys::cuModuleLoadData(&mut m, image.as_ptr() as *const _),
+                )?;
+                Ok(Module(m))
+            }
+        }
+
+        pub fn module_global(&self, module: &Module, name: &str) -> anyhow::Result<(u64, usize)> {
+            let c = std::ffi::CString::new(name)?;
+            // SAFETY: `BoundModuleLoader` proves the owning `CUcontext` is
+            // current on this thread; `module.0` is a loaded handle, `c` is a
+            // live NUL-terminated string, and both outputs are live locals.
+            unsafe {
+                let mut address: sys::CUdeviceptr = 0;
+                let mut bytes = 0usize;
+                check(
+                    "cuModuleGetGlobal_v2",
+                    sys::cuModuleGetGlobal_v2(&mut address, &mut bytes, module.0, c.as_ptr()),
+                )?;
+                Ok((address as u64, bytes))
+            }
+        }
+    }
+
+    /// Lifetime-bound, `Send + Sync` capability for constructing and
+    /// instantiating distinct `CUgraph` handles on scoped worker threads
+    /// sharing the owning rank's `CUcontext`, overlapping CPU/driver graph
+    /// construction, instantiation, and template destruction with foreground
+    /// `cuGraphUpload`, copy-order registration, and VRAM-margin accounting on
+    /// the owning rank thread.
+    ///
+    /// Refused at construction ([`Cuda::boot_graph_context`]) whenever
+    /// `EMBER_PROFILER_SAFE` is enabled so CUPTI node tracing stays serialized.
+    /// Never exposes stream submission or `Cuda`'s `!Sync` `Cell` fields /
+    /// `copy_order`.
+    #[derive(Clone, Copy)]
+    pub struct BootGraphContext<'a> {
+        ctx: u64,
+        _owner: std::marker::PhantomData<&'a Cuda>,
+    }
+
+    // SAFETY: `BootGraphContext<'a>` borrows `&'a Cuda`, so the underlying
+    // `CUcontext` outlives the handle and cannot be destroyed while it exists.
+    // Its methods bind `self.ctx` on the calling thread via
+    // `with_context_on_this_thread` and invoke only driver-thread-safe
+    // per-`CUgraph` construction / read-only function query entry points,
+    // never touching `Cuda`'s `!Sync` `Cell` fields, `copy_order`, or
+    // `param_widths`.
+    unsafe impl Send for BootGraphContext<'_> {}
+    // SAFETY: `BootGraphContext` holds only an immutable `u64` context handle
+    // and `PhantomData<&'a Cuda>`; sharing `&BootGraphContext` across scoped
+    // worker threads binds `self.ctx` per calling thread and only touches
+    // distinct `CUgraph` handles created by each worker.
+    unsafe impl Sync for BootGraphContext<'_> {}
+
+    /// Guarded handle valid only inside [`BootGraphContext::with_bound`],
+    /// proving that the owning rank's `CUcontext` is current on this thread.
+    pub struct BoundGraphBuilder<'a> {
+        ctx: u64,
+        _marker: std::marker::PhantomData<(*const (), &'a ())>,
+    }
+
+    impl BootGraphContext<'_> {
+        /// Bind the owning rank's CUDA context on the calling thread for the
+        /// duration of `f` and expose [`BoundGraphBuilder`] for uninstantiated
+        /// `CUgraph` construction.
+        pub fn with_bound<R>(
+            &self,
+            f: impl FnOnce(&BoundGraphBuilder<'_>) -> R,
+        ) -> anyhow::Result<R> {
+            // SAFETY: `self._owner` borrows `&'a Cuda`, so `self.ctx` stays
+            // alive and undestroyed until this call returns.
+            unsafe {
+                crate::with_context_on_this_thread(self.ctx, || {
+                    let builder = BoundGraphBuilder {
+                        ctx: self.ctx,
+                        _marker: std::marker::PhantomData,
+                    };
+                    f(&builder)
+                })
+            }
+        }
+    }
+
+    impl BoundGraphBuilder<'_> {
+        pub fn function(&self, module: &Module, name: &str) -> anyhow::Result<Function> {
+            function_raw(module, name)
+        }
+
+        pub fn func_param_info(
+            &self,
+            f: &Function,
+            index: usize,
+        ) -> anyhow::Result<Option<(usize, usize)>> {
+            func_param_info_raw(f, index)
+        }
+
+        /// Query `f`'s parameter widths directly from the driver without
+        /// touching `Cuda::param_widths`. Callers cache the result once per
+        /// catalog row in a thread-safe table.
+        pub fn parameter_widths_uncached(&self, f: &Function) -> anyhow::Result<Arc<[usize]>> {
+            let count = param_count_raw(f)?;
+            let mut widths = Vec::with_capacity(count);
+            for index in 0..count {
+                widths.push(param_info_raw(f, index)?.1);
+            }
+            Ok(widths.into())
+        }
+
+        /// Raise the dynamic shared memory ceiling for `f`. Callers must
+        /// serialize writes to the same function handle.
+        pub fn set_max_dynamic_smem(&self, f: &Function, bytes: u32) -> anyhow::Result<()> {
+            set_max_dynamic_smem_raw(f, bytes)
+        }
+
+        pub fn graph_create(&self) -> anyhow::Result<u64> {
+            // SAFETY: `BoundGraphBuilder` proves the owning `CUcontext` is
+            // current on this thread; `cuGraphCreate` writes one handle into
+            // the live local `g` and reads only the scalar flags argument.
+            unsafe {
+                let mut g: sys::CUgraph = std::ptr::null_mut();
+                check("cuGraphCreate", sys::cuGraphCreate(&mut g, 0))?;
+                Ok(g as u64)
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn graph_add_kernel_ref(
+            &self,
+            graph: u64,
+            deps: &[u64],
+            func: &Function,
+            grid: [u32; 3],
+            block: [u32; 3],
+            smem: u32,
+            args: AlignedArgRef<'_>,
+            widths: &[usize],
+        ) -> anyhow::Result<u64> {
+            graph_add_kernel_raw(graph, deps, func, grid, block, smem, args, widths)
+        }
+
+        pub fn graph_set_kernel_attribute(
+            &self,
+            node: u64,
+            id: u64,
+            value: &[u8],
+        ) -> anyhow::Result<()> {
+            graph_set_kernel_attribute_raw(node, id, value)
+        }
+
+        pub fn graph_add_memcpy(
+            &self,
+            graph: u64,
+            deps: &[u64],
+            dst: u64,
+            src: u64,
+            len: u64,
+        ) -> anyhow::Result<u64> {
+            graph_add_memcpy_raw(graph, deps, dst, src, len)
+        }
+
+        pub fn graph_add_memset(
+            &self,
+            graph: u64,
+            deps: &[u64],
+            dst: u64,
+            params: MemsetParams,
+        ) -> anyhow::Result<u64> {
+            graph_add_memset_raw(self.ctx as sys::CUcontext, graph, deps, dst, params)
+        }
+
+        pub fn graph_add_empty(&self, graph: u64, deps: &[u64]) -> anyhow::Result<u64> {
+            graph_add_empty_raw(graph, deps)
+        }
+
+        pub fn graph_add_event_wait(
+            &self,
+            graph: u64,
+            deps: &[u64],
+            event: u64,
+        ) -> anyhow::Result<u64> {
+            graph_add_event_wait_raw(graph, deps, event)
+        }
+
+        pub fn graph_add_dependency(&self, graph: u64, from: u64, to: u64) -> anyhow::Result<()> {
+            crate::graph_add_dependency_raw(graph, from, to)
+        }
+
+        pub fn graph_add_dependencies(
+            &self,
+            graph: u64,
+            from: &[u64],
+            to: &[u64],
+        ) -> anyhow::Result<()> {
+            crate::graph_add_dependencies_raw(graph, from, to)
+        }
+
+        pub fn graph_instantiate_with_flags(&self, graph: u64, flags: u64) -> anyhow::Result<u64> {
+            graph_instantiate_with_flags_raw(graph, flags)
+        }
+
+        pub fn graph_exec_destroy(&self, exec: u64) -> anyhow::Result<()> {
+            graph_exec_destroy_raw(exec)
+        }
+
+        pub fn graph_destroy(&self, graph: u64) -> anyhow::Result<()> {
+            // SAFETY: `graph` is a handle from `cuGraphCreate` that has not
+            // been destroyed; `cuGraphDestroy` releases it and takes no pointer.
+            unsafe { check("cuGraphDestroy", sys::cuGraphDestroy(graph as sys::CUgraph)) }
+        }
+    }
+
+    pub(super) fn graph_instantiate_with_flags_raw(graph: u64, flags: u64) -> anyhow::Result<u64> {
+        // SAFETY: `graph` is a graph handle this crate created and has not
+        // destroyed; `exec` is a live output local; `flags` is the
+        // package-validated word (bits `0x1|0x8`) or launch-flag policy value.
+        // The driver reads no Rust memory.
+        unsafe {
+            let mut exec: sys::CUgraphExec = std::ptr::null_mut();
+            check(
+                "cuGraphInstantiateWithFlags",
+                sys::cuGraphInstantiateWithFlags(&mut exec, graph as sys::CUgraph, flags),
+            )?;
+            Ok(exec as u64)
+        }
+    }
+
+    pub(super) fn graph_exec_destroy_raw(exec: u64) -> anyhow::Result<()> {
+        // SAFETY: `exec` is a handle from `cuGraphInstantiateWithFlags` that
+        // has not been destroyed; the call releases it and takes no pointer.
+        unsafe {
+            check(
+                "cuGraphExecDestroy",
+                sys::cuGraphExecDestroy(exec as sys::CUgraphExec),
+            )
+        }
+    }
+
+    fn function_raw(module: &Module, name: &str) -> anyhow::Result<Function> {
+        // `CString::new` refuses an interior NUL, so `c` is a valid
+        // NUL-terminated name for the whole call.
+        let c = std::ffi::CString::new(name)?;
+        // SAFETY: `module.0` is a handle from `load_module` and `c` is a
+        // live NUL-terminated string; `f` is a live output local. The driver
+        // copies the name and retains no pointer.
+        unsafe {
+            let mut f: sys::CUfunction = std::ptr::null_mut();
+            check(
+                "cuModuleGetFunction",
+                sys::cuModuleGetFunction(&mut f, module.0, c.as_ptr()),
+            )?;
+            Ok(Function(f))
+        }
+    }
+
+    fn func_param_info_raw(f: &Function, index: usize) -> anyhow::Result<Option<(usize, usize)>> {
+        // SAFETY: `f.0` is a function handle from `cuModuleGetFunction` for a
+        // module this context loaded; `offset` and `size` are live output
+        // locals for this call. The driver writes at most those two `usize`s
+        // and retains neither.
+        unsafe {
+            let mut offset = 0usize;
+            let mut size = 0usize;
+            let status = sys::cuFuncGetParamInfo(f.0, index, &mut offset, &mut size);
+            if status == sys::CUresult::CUDA_SUCCESS {
+                Ok(Some((offset, size)))
+            } else if status == sys::CUresult::CUDA_ERROR_INVALID_VALUE {
+                Ok(None)
+            } else {
+                check("cuFuncGetParamInfo", status)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn param_count_raw(f: &Function) -> anyhow::Result<usize> {
+        // SAFETY: `f.0` is a function handle from `cuModuleGetFunction` and
+        // `n` is a live `usize` local the driver writes.
+        unsafe {
+            let mut n = 0usize;
+            check("cuFuncGetParamCount", sys::cuFuncGetParamCount(f.0, &mut n))?;
+            Ok(n)
+        }
+    }
+
+    fn param_info_raw(f: &Function, i: usize) -> anyhow::Result<(usize, usize)> {
+        // SAFETY: `f` is a function handle this crate obtained from
+        // `cuModuleGetFunction` and has not released; `off` and `size` are
+        // live locals the driver writes one word each.
+        unsafe {
+            let mut off = 0usize;
+            let mut size = 0usize;
+            check(
+                "cuFuncGetParamInfo",
+                sys::cuFuncGetParamInfo(f.0, i, &mut off, &mut size),
+            )?;
+            Ok((off, size))
+        }
+    }
+
+    fn set_max_dynamic_smem_raw(f: &Function, bytes: u32) -> anyhow::Result<()> {
+        // SAFETY: `f.0` is a live `CUfunction` handle from
+        // `cuModuleGetFunction` and the attribute id is the constant
+        // `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`. Both are
+        // scalars: the driver reads no Rust memory and retains no pointer.
+        // A `bytes` above `i32::MAX` is not representable in the driver's
+        // `int` argument; both in-tree callers refuse a shared size above
+        // 48 KiB before calling.
+        unsafe {
+            check(
+                "cuFuncSetAttribute",
+                sys::cuFuncSetAttribute(
+                    f.0,
+                    sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    bytes as std::os::raw::c_int,
+                ),
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn graph_add_kernel_raw(
+        graph: u64,
+        deps: &[u64],
+        func: &Function,
+        grid: [u32; 3],
+        block: [u32; 3],
+        smem: u32,
+        args: AlignedArgRef<'_>,
+        widths: &[usize],
+    ) -> anyhow::Result<u64> {
+        check_argument_lengths(widths, args.lengths())?;
+        args.with_pointers(|params| {
+            with_dep_nodes(deps, |dep_ptr, dep_len| {
+                // SAFETY: every handle (`graph`, `deps`, `func.0`) is a value
+                // this crate obtained from the driver and has not released;
+                // `dep_ptr` is null when `dep_len == 0` or points to `dep_len`
+                // live `CUgraphNode` handles for this call; `params` is a live
+                // slice of `args.lengths().len()` pointers, at least the
+                // function's parameter count (checked above), and every
+                // pointed-to block is at least the parameter width the driver
+                // copies (checked above). The driver copies the values during
+                // this call and retains neither `params` nor the pointers;
+                // `args` outlives the call.
+                unsafe {
+                    let mut node: sys::CUgraphNode = std::ptr::null_mut();
+                    let p = sys::CUDA_KERNEL_NODE_PARAMS {
+                        ctx: std::ptr::null_mut(),
+                        kern: std::ptr::null_mut(),
+                        func: func.0,
+                        gridDimX: grid[0],
+                        gridDimY: grid[1],
+                        gridDimZ: grid[2],
+                        blockDimX: block[0],
+                        blockDimY: block[1],
+                        blockDimZ: block[2],
+                        sharedMemBytes: smem,
+                        kernelParams: params.as_mut_ptr(),
+                        extra: std::ptr::null_mut(),
+                    };
+                    check(
+                        "cuGraphAddKernelNode",
+                        sys::cuGraphAddKernelNode_v2(
+                            &mut node,
+                            graph as sys::CUgraph,
+                            dep_ptr,
+                            dep_len,
+                            &p,
+                        ),
+                    )?;
+                    Ok(node as u64)
+                }
+            })
+        })
+    }
+
+    fn graph_set_kernel_attribute_raw(node: u64, id: u64, value: &[u8]) -> anyhow::Result<()> {
+        let id = u32::try_from(id)
+            .map_err(|_| anyhow::anyhow!("graph node attribute id {id} exceeds u32"))?;
+        // Map the captured integer to the driver's enum **without** a
+        // `transmute`: `CUkernelNodeAttrID` is a Rust enum, and integers
+        // outside its variants (the old 0..=18 guard let 15 through) make an
+        // invalid value, which is immediate undefined behaviour. The package's
+        // attribute index is untrusted input.
+        let attr = match id {
+            0 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_IGNORE,
+            1 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+            2 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
+            3 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_SYNCHRONIZATION_POLICY,
+            4 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
+            5 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE,
+            6 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+            7 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_EVENT,
+            8 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_PRIORITY,
+            9 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_MEM_SYNC_DOMAIN_MAP,
+            10 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_MEM_SYNC_DOMAIN,
+            11 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
+            12 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_LAUNCH_COMPLETION_EVENT,
+            13 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_DEVICE_UPDATABLE_KERNEL_NODE,
+            14 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+            16 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_NVLINK_UTIL_CENTRIC_SCHEDULING,
+            17 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_PORTABLE_CLUSTER_SIZE_MODE,
+            18 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_SHARED_MEMORY_MODE,
+            other => anyhow::bail!(
+                "graph node attribute id {other} is not a CUDA 13.4 launch attribute"
+            ),
+        };
+        let mut words = [0u64; 8];
+        let n = value.len().min(64);
+        // SAFETY: `value` is valid for `value.len()` and `n <= value.len()`;
+        // `words` is a live 64-byte array and `n <= 64`. The two ranges do not
+        // overlap because one is the package's buffer and the other a local.
+        // The remaining bytes stay zero.
+        unsafe {
+            std::ptr::copy_nonoverlapping(value.as_ptr(), words.as_mut_ptr().cast::<u8>(), n);
+        }
+        // SAFETY: `node` was returned by `cuGraphAddKernelNode` for a graph
+        // this crate owns, `attr` is a valid enum variant (mapped above), and
+        // `words` is 8-byte aligned and all 64 bytes initialized. The driver
+        // copies the value; it does not retain the pointer.
+        unsafe {
+            check(
+                "cuGraphKernelNodeSetAttribute",
+                sys::cuGraphKernelNodeSetAttribute(
+                    node as sys::CUgraphNode,
+                    attr,
+                    words.as_ptr().cast(),
+                ),
+            )
+        }
+    }
+
+    fn graph_add_memcpy_raw(
+        graph: u64,
+        deps: &[u64],
+        dst: u64,
+        src: u64,
+        len: u64,
+    ) -> anyhow::Result<u64> {
+        with_dep_nodes(deps, |dep_ptr, dep_len| {
+            // SAFETY: `node` is a live output local; `dep_ptr` is null when
+            // `dep_len == 0` or points to `dep_len` live node handles for this
+            // call; `p` is a fully initialized `CUDA_MEMCPY3D` naming device
+            // addresses in this context. The driver copies the descriptor and
+            // retains no pointer.
+            unsafe {
+                let mut node: sys::CUgraphNode = std::ptr::null_mut();
+                let p = sys::CUDA_MEMCPY3D {
+                    srcXInBytes: 0,
+                    srcY: 0,
+                    srcZ: 0,
+                    srcLOD: 0,
+                    srcMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+                    srcHost: std::ptr::null(),
+                    srcDevice: src as sys::CUdeviceptr,
+                    srcArray: std::ptr::null_mut(),
+                    srcPitch: 0,
+                    srcHeight: 0,
+                    dstXInBytes: 0,
+                    dstY: 0,
+                    dstZ: 0,
+                    dstLOD: 0,
+                    dstMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+                    dstHost: std::ptr::null_mut(),
+                    dstDevice: dst as sys::CUdeviceptr,
+                    dstArray: std::ptr::null_mut(),
+                    dstPitch: 0,
+                    dstHeight: 0,
+                    WidthInBytes: len as usize,
+                    Height: 1,
+                    Depth: 1,
+                    reserved0: std::ptr::null_mut(),
+                    reserved1: std::ptr::null_mut(),
+                };
+                check(
+                    "cuGraphAddMemcpyNode",
+                    sys::cuGraphAddMemcpyNode(
+                        &mut node,
+                        graph as sys::CUgraph,
+                        dep_ptr,
+                        dep_len,
+                        &p,
+                        std::ptr::null_mut(),
+                    ),
+                )?;
+                Ok(node as u64)
+            }
+        })
+    }
+
+    fn graph_add_memset_raw(
+        ctx: sys::CUcontext,
+        graph: u64,
+        deps: &[u64],
+        dst: u64,
+        params: MemsetParams,
+    ) -> anyhow::Result<u64> {
+        with_dep_nodes(deps, |dep_ptr, dep_len| {
+            // SAFETY: `node` is a live output local; `dep_ptr` is null when
+            // `dep_len == 0` or points to `dep_len` live node handles for this
+            // call; `p` is a fully initialized memset descriptor over a device
+            // address this context owns, and `ctx` is its current context. The
+            // driver copies `p`.
+            unsafe {
+                let mut node: sys::CUgraphNode = std::ptr::null_mut();
+                let p = sys::CUDA_MEMSET_NODE_PARAMS {
+                    dst: dst as sys::CUdeviceptr,
+                    pitch: params.pitch as usize,
+                    value: params.value,
+                    elementSize: params.element_size,
+                    width: params.width as usize,
+                    height: params.height as usize,
+                };
+                check(
+                    "cuGraphAddMemsetNode",
+                    sys::cuGraphAddMemsetNode(
+                        &mut node,
+                        graph as sys::CUgraph,
+                        dep_ptr,
+                        dep_len,
+                        &p,
+                        ctx,
+                    ),
+                )?;
+                Ok(node as u64)
+            }
+        })
+    }
+
+    fn graph_add_empty_raw(graph: u64, deps: &[u64]) -> anyhow::Result<u64> {
+        with_dep_nodes(deps, |dep_ptr, dep_len| {
+            // SAFETY: `graph` and every entry of `deps` are handles this crate
+            // obtained for the same graph/context; `dep_ptr` is null when
+            // `dep_len == 0` or points to `dep_len` live handles for this
+            // call, and `node` is a live output local.
+            unsafe {
+                let mut node: sys::CUgraphNode = std::ptr::null_mut();
+                check(
+                    "cuGraphAddEmptyNode",
+                    sys::cuGraphAddEmptyNode(
+                        &mut node,
+                        graph as sys::CUgraph,
+                        dep_ptr,
+                        dep_len,
+                    ),
+                )?;
+                Ok(node as u64)
+            }
+        })
+    }
+
+    fn graph_add_event_wait_raw(graph: u64, deps: &[u64], event: u64) -> anyhow::Result<u64> {
+        with_dep_nodes(deps, |dep_ptr, dep_len| {
+            // SAFETY: `graph`, `deps`, and `event` are handles this crate owns
+            // and has not destroyed; `dep_ptr` is null when `dep_len == 0` or
+            // points to `dep_len` live handles for this call, and `node` is a
+            // live output local. The driver retains none of the Rust pointers.
+            unsafe {
+                let mut node: sys::CUgraphNode = std::ptr::null_mut();
+                check(
+                    "cuGraphAddEventWaitNode",
+                    sys::cuGraphAddEventWaitNode(
+                        &mut node,
+                        graph as sys::CUgraph,
+                        dep_ptr,
+                        dep_len,
+                        event as sys::CUevent,
+                    ),
+                )?;
+                Ok(node as u64)
+            }
+        })
+    }
 
     impl Function {
         /// The handle as a `usize`, for the parameter-width cache. The driver
@@ -179,6 +838,303 @@ pub use context::Cuda;
             prop.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
             prop.location.__bindgen_anon_1.id = self.device;
             prop
+        }
+
+        fn host_vmm_prop(loc: HostVmmLocation) -> sys::CUmemAllocationProp {
+            // SAFETY: `CUmemAllocationProp` is a plain-C aggregate whose
+            // all-zero bit pattern is valid; all location and allocation-type
+            // fields the CUDA driver reads are assigned immediately below.
+            // `requestedHandleTypes` stays 0 as required for
+            // `CU_MEM_LOCATION_TYPE_HOST` and `CU_MEM_LOCATION_TYPE_HOST_NUMA`.
+            let mut prop: sys::CUmemAllocationProp = unsafe { std::mem::zeroed() };
+            prop.type_ = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
+            match loc {
+                HostVmmLocation::NumaNode(id) => {
+                    prop.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_HOST_NUMA;
+                    prop.location.__bindgen_anon_1.id = id.max(0);
+                }
+                HostVmmLocation::HostAny => {
+                    prop.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_HOST;
+                    prop.location.__bindgen_anon_1.id = 0;
+                }
+            }
+            prop
+        }
+
+        fn explicit_host_numa_location(numa_id: Option<i32>) -> HostVmmLocation {
+            match numa_id {
+                Some(id) if id >= 0 => HostVmmLocation::NumaNode(id),
+                _ => discover_host_vmm_candidates(None)
+                    .into_iter()
+                    .next()
+                    .unwrap_or(HostVmmLocation::NumaNode(0)),
+            }
+        }
+
+        /// Whether this device and driver support Host-NUMA CUDA Virtual Memory
+        /// Management (`cuMemCreate` with `CU_MEM_LOCATION_TYPE_HOST_NUMA` /
+        /// `CU_MEM_LOCATION_TYPE_HOST`).
+        pub fn supports_host_numa_vmm(&self) -> anyhow::Result<bool> {
+            // SAFETY: both `cuDeviceGetAttribute` calls write one `i32` into a
+            // live local variable for `self.device`; no pointer escapes.
+            unsafe {
+                let mut vmm = 0i32;
+                check(
+                    "cuDeviceGetAttribute(VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED)",
+                    sys::cuDeviceGetAttribute(
+                        &mut vmm,
+                        sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
+                        self.device,
+                    ),
+                )?;
+                let mut host_numa = 0i32;
+                check(
+                    "cuDeviceGetAttribute(HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED)",
+                    sys::cuDeviceGetAttribute(
+                        &mut host_numa,
+                        sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
+                        self.device,
+                    ),
+                )?;
+                Ok(vmm != 0 && host_numa != 0)
+            }
+        }
+
+        /// The host NUMA node closest to this GPU (`CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID`),
+        /// or `None` when the driver reports `-1` (no NUMA affinity).
+        pub fn host_numa_id(&self) -> anyhow::Result<Option<i32>> {
+            // SAFETY: `cuDeviceGetAttribute` writes one `i32` into the live
+            // local `id` for `self.device`; no pointer is retained.
+            unsafe {
+                let mut id = -1i32;
+                check(
+                    "cuDeviceGetAttribute(HOST_NUMA_ID)",
+                    sys::cuDeviceGetAttribute(
+                        &mut id,
+                        sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID,
+                        self.device,
+                    ),
+                )?;
+                Ok((id >= 0).then_some(id))
+            }
+        }
+
+        fn host_vmm_granularity_for(&self, loc: HostVmmLocation) -> anyhow::Result<usize> {
+            // SAFETY: `prop` is a fully initialized `CUmemAllocationProp` for an
+            // explicit Host-NUMA node or `HOST`, and both outputs are live `usize`
+            // locals read/written solely during the synchronous driver calls.
+            unsafe {
+                let mut min = 0usize;
+                let mut recommended = 0usize;
+                let prop = Self::host_vmm_prop(loc);
+                check(
+                    "cuMemGetAllocationGranularity(host_vmm, MINIMUM)",
+                    sys::cuMemGetAllocationGranularity(
+                        &mut min,
+                        &prop,
+                        sys::CUmemAllocationGranularity_flags::CU_MEM_ALLOC_GRANULARITY_MINIMUM,
+                    ),
+                )?;
+                check(
+                    "cuMemGetAllocationGranularity(host_vmm, RECOMMENDED)",
+                    sys::cuMemGetAllocationGranularity(
+                        &mut recommended,
+                        &prop,
+                        sys::CUmemAllocationGranularity_flags::CU_MEM_ALLOC_GRANULARITY_RECOMMENDED,
+                    ),
+                )?;
+                Ok(recommended.min(2 * 1024 * 1024).max(min))
+            }
+        }
+
+        /// Minimum/recommended allocation granularity across all explicit
+        /// Host-NUMA / `HOST` VMM candidate locations (capped at 2 MiB when
+        /// recommended exceeds 2 MiB, never below min). Taking the maximum over
+        /// succeeding candidates ensures planned segment sizes satisfy every
+        /// fallback location.
+        pub fn host_numa_granularity(&self, numa_id: Option<i32>) -> anyhow::Result<usize> {
+            let candidates = discover_host_vmm_candidates(numa_id);
+            let mut max_gran: Option<usize> = None;
+            let mut errors: Vec<String> = Vec::new();
+            for loc in candidates {
+                match self.host_vmm_granularity_for(loc) {
+                    Ok(g) => max_gran = Some(max_gran.map_or(g, |cur| cur.max(g))),
+                    Err(err) => errors.push(format!("{loc}: {err:#}")),
+                }
+            }
+            max_gran.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cuMemGetAllocationGranularity failed for all host VMM candidates: {}",
+                    errors.join("; ")
+                )
+            })
+        }
+
+        fn create_host_vmm_exact(
+            &self,
+            size: u64,
+            loc: HostVmmLocation,
+        ) -> anyhow::Result<u64> {
+            let gran = self.host_vmm_granularity_for(loc)? as u64;
+            anyhow::ensure!(
+                size > 0 && size.is_multiple_of(gran),
+                "host VMM granularity {gran} B does not divide segment size {size} B for {loc}"
+            );
+            let _gate = HOST_VMM_CREATE_GATE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // SAFETY: `handle` is a live local written by `cuMemCreate`, `prop`
+            // is a fully initialized explicit `HOST_NUMA` or `HOST`
+            // `CUmemAllocationProp` (never `HOST_NUMA_CURRENT`), and `size` is a
+            // nonzero multiple of the driver granularity on 64-bit.
+            unsafe {
+                let mut handle: sys::CUmemGenericAllocationHandle = 0;
+                let prop = Self::host_vmm_prop(loc);
+                let rc = sys::cuMemCreate(&mut handle, size as usize, &prop, 0);
+                if rc != sys::CUresult::CUDA_SUCCESS {
+                    let label = format!("cuMemCreate({loc})");
+                    check(&label, rc)?;
+                }
+                Ok(handle as u64)
+            }
+        }
+
+        /// Create a Host-NUMA VMM physical allocation (`CU_MEM_LOCATION_TYPE_HOST_NUMA`
+        /// with an explicit non-negative node ID) with no virtual range mapped yet.
+        pub fn create_host_numa(&self, size: u64, numa_id: Option<i32>) -> anyhow::Result<u64> {
+            let loc = Self::explicit_host_numa_location(numa_id);
+            let gran = self.host_vmm_granularity_for(loc)? as u64;
+            let rounded = size.div_ceil(gran) * gran;
+            self.create_host_vmm_exact(rounded, loc)
+        }
+
+        /// Unmap a previously mapped virtual memory range (`cuMemUnmap`).
+        pub fn unmap(&self, va: u64, bytes: u64) -> anyhow::Result<()> {
+            // SAFETY: `va`/`bytes` name a granularity-aligned mapping owned by
+            // this context; `cuMemUnmap` removes only the VA backing and retains
+            // no host pointer.
+            unsafe { check("cuMemUnmap", sys::cuMemUnmap(va as sys::CUdeviceptr, bytes as usize)) }
+        }
+
+        /// Release a physical VMM allocation handle (`cuMemRelease`).
+        pub fn release_handle(&self, handle: u64) -> anyhow::Result<()> {
+            // SAFETY: `handle` is an opaque allocation handle returned by
+            // `cuMemCreate` that the caller owns exclusively.
+            unsafe {
+                check(
+                    "cuMemRelease",
+                    sys::cuMemRelease(handle as sys::CUmemGenericAllocationHandle),
+                )
+            }
+        }
+
+        fn set_host_vmm_access(
+            &self,
+            va: u64,
+            bytes: u64,
+            loc: HostVmmLocation,
+        ) -> anyhow::Result<()> {
+            let dev_desc = sys::CUmemAccessDesc {
+                location: self.prop().location,
+                flags: sys::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+            };
+            let host_desc = sys::CUmemAccessDesc {
+                location: Self::host_vmm_prop(loc).location,
+                flags: sys::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+            };
+            let both = [dev_desc, host_desc];
+            // SAFETY: `both` is a stack array of 2 initialized `CUmemAccessDesc`
+            // entries read only for the duration of `cuMemSetAccess`; `va`/`bytes`
+            // name a mapping this context owns.
+            let both_rc = unsafe {
+                sys::cuMemSetAccess(va as sys::CUdeviceptr, bytes as usize, both.as_ptr(), both.len())
+            };
+            if both_rc == sys::CUresult::CUDA_SUCCESS {
+                return Ok(());
+            }
+            // Fall back to owning-device-only access if the driver rejects the
+            // explicit host access descriptor.
+            // SAFETY: `dev_desc` is a single initialized `CUmemAccessDesc` read
+            // only for the duration of `cuMemSetAccess`.
+            unsafe {
+                check(
+                    "cuMemSetAccess(host_vmm, device)",
+                    sys::cuMemSetAccess(va as sys::CUdeviceptr, bytes as usize, &dev_desc, 1),
+                )
+            }
+        }
+
+        /// Grant read/write access on a Host-NUMA VMM range strictly to this
+        /// owning GPU (and its host NUMA location when supported), never to peer
+        /// GPUs. Peer ranks never BAR1-P2P into another rank's Host-NUMA KV
+        /// pages (`clamp_peer_rank_memory_to_vram_tier`), and omitting peer
+        /// descriptors cuts GPU MMU page-table VRAM overhead by `world_size`x
+        /// while avoiding peer-access refusals on PCIe/multi-socket topologies.
+        pub fn set_host_numa_access(
+            &self,
+            va: u64,
+            bytes: u64,
+            numa_id: Option<i32>,
+        ) -> anyhow::Result<()> {
+            self.set_host_vmm_access(va, bytes, Self::explicit_host_numa_location(numa_id))
+        }
+
+        /// Create a Host-NUMA / Host VMM allocation of `size` bytes, map it at
+        /// `va`, and grant read/write access to this owning GPU.
+        ///
+        /// Never passes `CU_MEM_LOCATION_TYPE_HOST_NUMA_CURRENT` to
+        /// `cuMemCreate` (forbidden by `cuda.h`, returning
+        /// `CUDA_ERROR_INVALID_VALUE`). Instead tries the GPU's preferred NUMA
+        /// node first, then remaining online NUMA nodes ordered by available
+        /// memory, and finally non-NUMA-pinned `CU_MEM_LOCATION_TYPE_HOST`,
+        /// preserving all per-candidate driver errors if every candidate fails.
+        pub fn map_host_numa_at(
+            &self,
+            va: u64,
+            size: u64,
+            numa_id: Option<i32>,
+        ) -> anyhow::Result<u64> {
+            let candidates = discover_host_vmm_candidates_for_size(numa_id, size);
+            let mut allocated: Option<(u64, HostVmmLocation)> = None;
+            let mut errors: Vec<String> = Vec::new();
+            for loc in candidates {
+                match self.create_host_vmm_exact(size, loc) {
+                    Ok(handle) => {
+                        allocated = Some((handle, loc));
+                        break;
+                    }
+                    Err(err) => {
+                        if let HostVmmLocation::NumaNode(node) = loc {
+                            note_exhausted_host_numa_node(node, size);
+                        }
+                        errors.push(format!("{loc}: {err:#}"));
+                    }
+                }
+            }
+            let Some((handle, winning_loc)) = allocated else {
+                anyhow::bail!(
+                    "host VMM allocation ({size} B) failed across all candidates: {}",
+                    errors.join("; ")
+                );
+            };
+            if let Err(err) = self.map_handle(handle, va, size, 0) {
+                let _ = self.release_handle(handle);
+                return Err(err);
+            }
+            if let Err(err) = self.set_host_vmm_access(va, size, winning_loc) {
+                let _ = self.unmap(va, size);
+                let _ = self.release_handle(handle);
+                return Err(err);
+            }
+            Ok(handle)
+        }
+
+        /// Roll back a single granularity-aligned VMM segment (VRAM or
+        /// Host-NUMA) previously mapped by [`Self::map_at`] or
+        /// [`Self::map_host_numa_at`].
+        pub fn unmap_vmm_segment(&self, va: u64, bytes: u64, handle: u64) {
+            let _ = self.unmap(va, bytes);
+            let _ = self.release_handle(handle);
         }
 
         /// Reserve a virtual range at a hint (`0` = anywhere). Returns the base.
@@ -396,7 +1352,8 @@ pub use context::Cuda;
         }
 
         /// Create a physical allocation of `size` and map it at exactly `va`.
-        /// Returns the handle so it can be released later.
+        /// Returns the handle so it can be released later (cleaning up partial
+        /// mappings/handles on any error).
         pub fn map_at(
             &self,
             va: u64,
@@ -405,8 +1362,15 @@ pub use context::Cuda;
             let gran = self.granularity()? as u64;
             let rounded = size.div_ceil(gran) * gran;
             let handle = self.create(rounded)?;
-            self.map_handle(handle, va, rounded, 0)?;
-            self.set_access(va, rounded)?;
+            if let Err(err) = self.map_handle(handle, va, rounded, 0) {
+                let _ = self.release_handle(handle);
+                return Err(err);
+            }
+            if let Err(err) = self.set_access(va, rounded) {
+                let _ = self.unmap(va, rounded);
+                let _ = self.release_handle(handle);
+                return Err(err);
+            }
             Ok(handle as sys::CUmemGenericAllocationHandle)
         }
 
@@ -485,7 +1449,7 @@ pub use context::Cuda;
             // PORTABLE | DEVICEMAP: the device must be able to address it.
             const CU_MEMHOSTREGISTER_PORTABLE: u32 = 2;
             const CU_MEMHOSTREGISTER_DEVICEMAP: u32 = 1;
-            // SAFETY: the range [va, va+size is the live anonymous mapping
+            // SAFETY: the range [va, va+size) is the live anonymous mapping
             // just created above (the address equality check is what proves it
             // is at `va`), is page aligned, and stays mapped for the life of
             // the process. `cuMemHostRegister_v2` locks and pins it; it copies
@@ -611,6 +1575,53 @@ pub use context::Cuda;
             }
         }
 
+        /// Asynchronous peer-to-peer device copy ordered on `stream`
+        /// (`cuMemcpyPeerAsync`).
+        ///
+        /// Both contexts (`dst_ctx`, `src_ctx`) must be retained by this
+        /// process (from [`Self::context_handle`]) and `dst`/`src` must name
+        /// mapped ranges of `bytes` in their respective contexts. Used by
+        /// dual-mode serving to mirror KV pages and continuation rows across
+        /// ranks without staging through host memory.
+        pub fn copy_peer_async(
+            &self,
+            stream: u64,
+            dst: u64,
+            dst_ctx: u64,
+            src: u64,
+            src_ctx: u64,
+            bytes: usize,
+        ) -> anyhow::Result<()> {
+            if !crate::validate_copy_peer_async_args(dst, dst_ctx, src, src_ctx, bytes)? {
+                return Ok(());
+            }
+            // Peer DMA uses the Copy Engine: fail closed after a faulted
+            // peer-copy epoch and register `stream` so any subsequent
+            // `peer_bind` graph drains prior peer copies before launching.
+            // Non-peer-bind graphs skip `drain_host_copies`, keeping Phase-1
+            // background mirroring overlapped.
+            self.note_host_copy(stream)?;
+            // SAFETY: `dst`/`src` name mapped device ranges of `bytes` in
+            // `dst_ctx`/`src_ctx` (opaque `CUcontext` handles produced by
+            // `context_handle` and kept alive for the session), and `stream`
+            // is a driver stream handle from `stream_create`; the driver
+            // executes the peer copy asynchronously on `stream` and retains no
+            // Rust pointer.
+            unsafe {
+                check(
+                    "cuMemcpyPeerAsync",
+                    sys::cuMemcpyPeerAsync(
+                        dst as sys::CUdeviceptr,
+                        dst_ctx as sys::CUcontext,
+                        src as sys::CUdeviceptr,
+                        src_ctx as sys::CUcontext,
+                        bytes,
+                        stream as sys::CUstream,
+                    ),
+                )
+            }
+        }
+
         /// Make `stream` wait for everything recorded before `event`.
         pub fn stream_wait_event(&self, stream: u64, event: u64) -> anyhow::Result<()> {
             // SAFETY: both operands are driver handles produced by
@@ -683,46 +1694,14 @@ pub use context::Cuda;
             f: &Function,
             index: usize,
         ) -> anyhow::Result<Option<(usize, usize)>> {
-            // SAFETY: `f.0` is a function handle from `cuModuleGetFunction`
-            // for a module this context loaded; `offset` and `size` are live
-            // output locals for this call. The driver writes at most those two
-            // `usize`s and retains neither.
-            unsafe {
-                let mut offset = 0usize;
-                let mut size = 0usize;
-                let status = sys::cuFuncGetParamInfo(f.0, index, &mut offset, &mut size);
-                if status == sys::CUresult::CUDA_SUCCESS {
-                    Ok(Some((offset, size)))
-                } else if status == sys::CUresult::CUDA_ERROR_INVALID_VALUE {
-                    Ok(None)
-                } else {
-                    check("cuFuncGetParamInfo", status)?;
-                    Ok(None)
-                }
-            }
+            func_param_info_raw(f, index)
         }
 
         /// Raise the dynamic shared memory ceiling for a function. Without
         /// this the driver rejects any node asking for more than 48 KiB
         /// (`cuGraphAddKernelNode: invalid argument`).
         pub fn set_max_dynamic_smem(&self, f: &Function, bytes: u32) -> anyhow::Result<()> {
-            // SAFETY: `f.0` is a live `CUfunction` handle from
-            // `cuModuleGetFunction` and the attribute id is the constant
-            // `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`. Both are
-            // scalars: the driver reads no Rust memory and retains no pointer.
-            // A `bytes` above `i32::MAX` is not representable in the driver's
-            // `int` argument; both in-tree callers refuse a shared size above
-            // 48 KiB before calling.
-            unsafe {
-                check(
-                    "cuFuncSetAttribute",
-                    sys::cuFuncSetAttribute(
-                        f.0,
-                        sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                        bytes as std::os::raw::c_int,
-                    ),
-                )
-            }
+            set_max_dynamic_smem_raw(f, bytes)
         }
 
         pub fn graph_create(&self) -> anyhow::Result<u64> {
@@ -795,55 +1774,14 @@ pub use context::Cuda;
             cached_widths: Option<&[usize]>,
         ) -> anyhow::Result<u64> {
             match cached_widths {
-                Some(widths) => check_argument_lengths(widths, args.lengths())?,
+                Some(widths) => {
+                    graph_add_kernel_raw(graph, deps, func, grid, block, smem, args, widths)
+                }
                 None => {
                     let widths = self.parameter_widths(func)?;
-                    check_argument_lengths(&widths, args.lengths())?;
+                    graph_add_kernel_raw(graph, deps, func, grid, block, smem, args, &widths)
                 }
             }
-            args.with_pointers(|params| {
-                with_dep_nodes(deps, |dep_ptr, dep_len| {
-                    // SAFETY: every handle (`graph`, `deps`, `func.0`) is a
-                    // value this crate obtained from the driver and has not
-                    // released; `dep_ptr` is null when `dep_len == 0` or points
-                    // to `dep_len` live `CUgraphNode` handles for this call;
-                    // `params` is a live slice of `args.lengths().len()`
-                    // pointers, at least the function's parameter count
-                    // (checked above), and every pointed-to block is at least
-                    // the parameter width the driver copies (checked above).
-                    // The driver copies the values during this call and retains
-                    // neither `params` nor the pointers; `args` outlives the
-                    // call.
-                    unsafe {
-                        let mut node: sys::CUgraphNode = std::ptr::null_mut();
-                        let p = sys::CUDA_KERNEL_NODE_PARAMS {
-                            ctx: std::ptr::null_mut(),
-                            kern: std::ptr::null_mut(),
-                            func: func.0,
-                            gridDimX: grid[0],
-                            gridDimY: grid[1],
-                            gridDimZ: grid[2],
-                            blockDimX: block[0],
-                            blockDimY: block[1],
-                            blockDimZ: block[2],
-                            sharedMemBytes: smem,
-                            kernelParams: params.as_mut_ptr(),
-                            extra: std::ptr::null_mut(),
-                        };
-                        check(
-                            "cuGraphAddKernelNode",
-                            sys::cuGraphAddKernelNode_v2(
-                                &mut node,
-                                graph as sys::CUgraph,
-                                dep_ptr,
-                                dep_len,
-                                &p,
-                            ),
-                        )?;
-                        Ok(node as u64)
-                    }
-                })
-            })
         }
 
         /// Apply one of a kernel node's captured launch attributes, exactly as
@@ -857,59 +1795,7 @@ pub use context::Cuda;
             id: u64,
             value: &[u8],
         ) -> anyhow::Result<()> {
-            let id = u32::try_from(id)
-                .map_err(|_| anyhow::anyhow!("graph node attribute id {id} exceeds u32"))?;
-            // Map the captured integer to the driver's enum **without** a
-            // `transmute`: `CUkernelNodeAttrID` is a Rust enum, and integers
-            // outside its variants (the old 0..=18 guard let 15 through) make
-            // an invalid value, which is immediate undefined behaviour. The
-            // package's attribute index is untrusted input.
-            let attr = match id {
-                0 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_IGNORE,
-                1 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW,
-                2 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
-                3 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_SYNCHRONIZATION_POLICY,
-                4 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
-                5 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE,
-                6 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
-                7 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_EVENT,
-                8 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_PRIORITY,
-                9 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_MEM_SYNC_DOMAIN_MAP,
-                10 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_MEM_SYNC_DOMAIN,
-                11 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
-                12 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_LAUNCH_COMPLETION_EVENT,
-                13 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_DEVICE_UPDATABLE_KERNEL_NODE,
-                14 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
-                16 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_NVLINK_UTIL_CENTRIC_SCHEDULING,
-                17 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_PORTABLE_CLUSTER_SIZE_MODE,
-                18 => sys::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_SHARED_MEMORY_MODE,
-                other => anyhow::bail!(
-                    "graph node attribute id {other} is not a CUDA 13.4 launch attribute"
-                ),
-            };
-            let mut words = [0u64; 8];
-            let n = value.len().min(64);
-            // SAFETY: `value` is valid for `value.len()` and `n <= value.len()`;
-            // `words` is a live 64-byte array and `n <= 64`. The two ranges do
-            // not overlap because one is the package's buffer and the other a
-            // local. The remaining bytes stay zero.
-            unsafe {
-                std::ptr::copy_nonoverlapping(value.as_ptr(), words.as_mut_ptr().cast::<u8>(), n);
-            }
-            // SAFETY: `node` was returned by `cuGraphAddKernelNode` for a graph
-            // this crate owns, `attr` is a valid enum variant (mapped above),
-            // and `words` is 8-byte aligned and all 64 bytes initialized. The
-            // driver copies the value; it does not retain the pointer.
-            unsafe {
-                check(
-                    "cuGraphKernelNodeSetAttribute",
-                    sys::cuGraphKernelNodeSetAttribute(
-                        node as sys::CUgraphNode,
-                        attr,
-                        words.as_ptr().cast(),
-                    ),
-                )
-            }
+            graph_set_kernel_attribute_raw(node, id, value)
         }
 
         pub fn graph_add_memcpy(
@@ -920,55 +1806,7 @@ pub use context::Cuda;
             src: u64,
             len: u64,
         ) -> anyhow::Result<u64> {
-            with_dep_nodes(deps, |dep_ptr, dep_len| {
-                // SAFETY: `node` is a live output local; `dep_ptr` is null when
-                // `dep_len == 0` or points to `dep_len` live node handles for
-                // this call; `p` is a fully initialized `CUDA_MEMCPY3D` naming
-                // device addresses in this context. The driver copies the
-                // descriptor and retains no pointer.
-                unsafe {
-                    let mut node: sys::CUgraphNode = std::ptr::null_mut();
-                    let p = sys::CUDA_MEMCPY3D {
-                        srcXInBytes: 0,
-                        srcY: 0,
-                        srcZ: 0,
-                        srcLOD: 0,
-                        srcMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
-                        srcHost: std::ptr::null(),
-                        srcDevice: src as sys::CUdeviceptr,
-                        srcArray: std::ptr::null_mut(),
-                        srcPitch: 0,
-                        srcHeight: 0,
-                        dstXInBytes: 0,
-                        dstY: 0,
-                        dstZ: 0,
-                        dstLOD: 0,
-                        dstMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
-                        dstHost: std::ptr::null_mut(),
-                        dstDevice: dst as sys::CUdeviceptr,
-                        dstArray: std::ptr::null_mut(),
-                        dstPitch: 0,
-                        dstHeight: 0,
-                        WidthInBytes: len as usize,
-                        Height: 1,
-                        Depth: 1,
-                        reserved0: std::ptr::null_mut(),
-                        reserved1: std::ptr::null_mut(),
-                    };
-                    check(
-                        "cuGraphAddMemcpyNode",
-                        sys::cuGraphAddMemcpyNode(
-                            &mut node,
-                            graph as sys::CUgraph,
-                            dep_ptr,
-                            dep_len,
-                            &p,
-                            std::ptr::null_mut(),
-                        ),
-                    )?;
-                    Ok(node as u64)
-                }
-            })
+            graph_add_memcpy_raw(graph, deps, dst, src, len)
         }
 
         /// A graph memset node. Every field of the signed record is passed
@@ -984,58 +1822,11 @@ pub use context::Cuda;
             dst: u64,
             params: MemsetParams,
         ) -> anyhow::Result<u64> {
-            with_dep_nodes(deps, |dep_ptr, dep_len| {
-                // SAFETY: `node` is a live output local; `dep_ptr` is null when
-                // `dep_len == 0` or points to `dep_len` live node handles for
-                // this call; `p` is a fully initialized memset descriptor over
-                // a device address this context owns, and `self.ctx` is its
-                // current context. The driver copies `p`.
-                unsafe {
-                    let mut node: sys::CUgraphNode = std::ptr::null_mut();
-                    let p = sys::CUDA_MEMSET_NODE_PARAMS {
-                        dst: dst as sys::CUdeviceptr,
-                        pitch: params.pitch as usize,
-                        value: params.value,
-                        elementSize: params.element_size,
-                        width: params.width as usize,
-                        height: params.height as usize,
-                    };
-                    check(
-                        "cuGraphAddMemsetNode",
-                        sys::cuGraphAddMemsetNode(
-                            &mut node,
-                            graph as sys::CUgraph,
-                            dep_ptr,
-                            dep_len,
-                            &p,
-                            self.ctx as sys::CUcontext,
-                        ),
-                    )?;
-                    Ok(node as u64)
-                }
-            })
+            graph_add_memset_raw(self.ctx, graph, deps, dst, params)
         }
 
         pub fn graph_add_empty(&self, graph: u64, deps: &[u64]) -> anyhow::Result<u64> {
-            with_dep_nodes(deps, |dep_ptr, dep_len| {
-                // SAFETY: `graph` and every entry of `deps` are handles this
-                // crate obtained for the same graph/context; `dep_ptr` is null
-                // when `dep_len == 0` or points to `dep_len` live handles for
-                // this call, and `node` is a live output local.
-                unsafe {
-                    let mut node: sys::CUgraphNode = std::ptr::null_mut();
-                    check(
-                        "cuGraphAddEmptyNode",
-                        sys::cuGraphAddEmptyNode(
-                            &mut node,
-                            graph as sys::CUgraph,
-                            dep_ptr,
-                            dep_len,
-                        ),
-                    )?;
-                    Ok(node as u64)
-                }
-            })
+            graph_add_empty_raw(graph, deps)
         }
 
         /// `cuGraphAddEventWaitNode`: the captured wait on the Engram ready
@@ -1046,27 +1837,7 @@ pub use context::Cuda;
             deps: &[u64],
             event: u64,
         ) -> anyhow::Result<u64> {
-            with_dep_nodes(deps, |dep_ptr, dep_len| {
-                // SAFETY: `graph`, `deps`, and `event` are handles this crate
-                // owns and has not destroyed; `dep_ptr` is null when
-                // `dep_len == 0` or points to `dep_len` live handles for this
-                // call, and `node` is a live output local. The driver retains
-                // none of the Rust pointers.
-                unsafe {
-                    let mut node: sys::CUgraphNode = std::ptr::null_mut();
-                    check(
-                        "cuGraphAddEventWaitNode",
-                        sys::cuGraphAddEventWaitNode(
-                            &mut node,
-                            graph as sys::CUgraph,
-                            dep_ptr,
-                            dep_len,
-                            event as sys::CUevent,
-                        ),
-                    )?;
-                    Ok(node as u64)
-                }
-            })
+            graph_add_event_wait_raw(graph, deps, event)
         }
 
         /// Instantiate with the flags the package's own `GraphIndex.flags`
@@ -1083,18 +1854,7 @@ pub use context::Cuda;
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();
-            // SAFETY: `graph` is a graph handle this crate created and has not
-            // destroyed; `exec` is a live output local; `flags` is the
-            // package-validated word (bits `0x1|0x8`). The driver reads no
-            // Rust memory.
-            unsafe {
-                let mut exec: sys::CUgraphExec = std::ptr::null_mut();
-                check(
-                    "cuGraphInstantiateWithFlags",
-                    sys::cuGraphInstantiateWithFlags(&mut exec, graph as sys::CUgraph, flags),
-                )?;
-                Ok(exec as u64)
-            }
+            graph_instantiate_with_flags_raw(graph, flags)
         }
 
         pub fn graph_instantiate(&self, graph: u64) -> anyhow::Result<u64> {
@@ -1107,19 +1867,7 @@ pub use context::Cuda;
                 .take();
             let policy = launch_flags()?;
             let flags = policy.graph_instantiate_flags();
-            // SAFETY: `graph` is a graph handle this crate created and has not
-            // destroyed, `exec` is a live output local, and `flags` is the
-            // current launch-flag word. The driver reads no Rust memory.
-            unsafe {
-                let mut exec: sys::CUgraphExec = std::ptr::null_mut();
-                check(
-                    "cuGraphInstantiateWithFlags",
-                    // CU_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH = 0x1, the
-                    // signed package's graph.flags value.
-                    sys::cuGraphInstantiateWithFlags(&mut exec, graph as sys::CUgraph, flags),
-                )?;
-                Ok(exec as u64)
-            }
+            graph_instantiate_with_flags_raw(graph, flags)
         }
 
         /// Upload an instantiated graph to the device before its first launch.
@@ -1133,19 +1881,31 @@ pub use context::Cuda;
         /// request's first launch is a hit. Downloads the graph's kernel
         /// parameters only; it executes no node.
         ///
+        /// Enqueue an asynchronous upload of `exec` onto `stream` without
+        /// synchronizing. Callers must synchronize `stream` before destroying
+        /// `exec` or launching it from a different stream.
+        pub fn graph_upload_async(&self, exec: u64, stream: u64) -> anyhow::Result<()> {
+            // SAFETY: `exec` is a live handle from `cuGraphInstantiateWithFlags`
+            // that has not been destroyed; `stream` is a live handle from
+            // `stream_create` or 0 (the legacy default stream). `cuGraphUpload`
+            // reads no Rust memory.
+            unsafe {
+                check(
+                    "cuGraphUpload",
+                    sys::cuGraphUpload(exec as sys::CUgraphExec, stream as sys::CUstream),
+                )
+            }
+        }
+
         /// The upload is asynchronous on `stream`; the call synchronises it so
         /// a later launch on another stream cannot race a partly uploaded
         /// executable. A failure is the caller's to report: the graph is still
         /// valid and its first launch falls back to the lazy upload.
         pub fn graph_upload(&self, exec: u64, stream: u64) -> anyhow::Result<()> {
-            // SAFETY: `exec` is a handle from `cuGraphInstantiateWithFlags` that
-            // has not been destroyed; `stream` is a handle from `stream_create`
-            // or 0 (the legacy default stream). Both calls read no Rust memory.
+            self.graph_upload_async(exec, stream)?;
+            // SAFETY: `stream` is a live handle from `stream_create` or 0 (the
+            // legacy default stream); `cuStreamSynchronize` reads no Rust memory.
             unsafe {
-                check(
-                    "cuGraphUpload",
-                    sys::cuGraphUpload(exec as sys::CUgraphExec, stream as sys::CUstream),
-                )?;
                 check(
                     "cuStreamSynchronize",
                     sys::cuStreamSynchronize(stream as sys::CUstream),
@@ -1222,6 +1982,13 @@ pub use context::Cuda;
                 .map(|_| ())
         }
 
+        /// Launch a strictly rank-local graph on `stream` without entering the
+        /// multi-rank [`LaunchGate`], failing closed if `exec` binds peer VRAM.
+        pub fn graph_launch_local(&self, exec: u64, stream: u64) -> anyhow::Result<()> {
+            self.graph_launch_local_observed(exec, stream, None, None)
+                .map(|_| ())
+        }
+
         pub fn stream_sync(&self, stream: u64) -> anyhow::Result<()> {
             // SAFETY: `stream` is a handle from `stream_create`; the call waits
             // on it and reads no Rust memory.
@@ -1237,6 +2004,23 @@ pub use context::Cuda;
                 }
             }
             result
+        }
+
+        /// Whether everything queued on `stream` has completed.
+        ///
+        /// Nonblocking `cuStreamQuery` probe: returns `Ok(true)` once the
+        /// stream is idle, `Ok(false)` on `CUDA_ERROR_NOT_READY`, and
+        /// propagates any sticky stream/device error without allocating or
+        /// recording a driver event.
+        pub fn stream_query(&self, stream: u64) -> anyhow::Result<bool> {
+            // SAFETY: `stream` is a live handle in this context (or 0 for the
+            // legacy stream); `cuStreamQuery` only reads its completion state.
+            let rc = unsafe { sys::cuStreamQuery(stream as sys::CUstream) };
+            if rc == sys::CUresult::CUDA_ERROR_NOT_READY {
+                return Ok(false);
+            }
+            check("cuStreamQuery", rc)?;
+            Ok(true)
         }
 
         /// `cuStreamWaitValue32_v2` with `CU_STREAM_WAIT_VALUE_EQ`: the host
@@ -1299,7 +2083,7 @@ pub use context::Cuda;
             Ok(true)
         }
 
-        // The event calls the opt-in profiler needs, plus
+        // The event calls the opt-in profiler needs (`EMBER_PROFILE`, docs/60), plus
         // the ones the upload pipeline uses to know when a staging slot is free. A
         // profile puts a GPU-side clock around a graph launch without changing
         // launch order.
@@ -1373,29 +2157,12 @@ pub use context::Cuda;
         /// `cuFuncGetParamCount` — the same source the runtime validates the
         /// catalog against.
         pub fn param_count(&self, f: &Function) -> anyhow::Result<usize> {
-            // SAFETY: `f.0` is a function handle from `cuModuleGetFunction` and
-            // `n` is a live `usize` local the driver writes.
-            unsafe {
-                let mut n = 0usize;
-                check("cuFuncGetParamCount", sys::cuFuncGetParamCount(f.0, &mut n))?;
-                Ok(n)
-            }
+            param_count_raw(f)
         }
 
         /// `cuFuncGetParamInfo(i)` -> (offset, size) in the parameter blob.
         pub fn param_info(&self, f: &Function, i: usize) -> anyhow::Result<(usize, usize)> {
-            // SAFETY: `f` is a function handle this crate obtained from
-            // `cuModuleGetFunction` and has not released; `off` and `size` are
-            // live locals the driver writes one word each.
-            unsafe {
-                let mut off = 0usize;
-                let mut size = 0usize;
-                check(
-                    "cuFuncGetParamInfo",
-                    sys::cuFuncGetParamInfo(f.0, i, &mut off, &mut size),
-                )?;
-                Ok((off, size))
-            }
+            param_info_raw(f, i)
         }
 
         /// The widths the driver reads for `f`'s parameters, in order.
@@ -1445,20 +2212,7 @@ pub use context::Cuda;
         }
 
         pub fn function(&self, module: &Module, name: &str) -> anyhow::Result<Function> {
-            // `CString::new` refuses an interior NUL, so `c` is a valid
-            // NUL-terminated name for the whole call.
-            let c = std::ffi::CString::new(name)?;
-            // SAFETY: `module.0` is a handle from `load_module` and `c` is a
-            // live NUL-terminated string; `f` is a live output local. The driver
-            // copies the name and retains no pointer.
-            unsafe {
-                let mut f: sys::CUfunction = std::ptr::null_mut();
-                check(
-                    "cuModuleGetFunction",
-                    sys::cuModuleGetFunction(&mut f, module.0, c.as_ptr()),
-                )?;
-                Ok(Function(f))
-            }
+            function_raw(module, name)
         }
 
         /// The device address and declared size of a module-scope global.
@@ -1477,6 +2231,32 @@ pub use context::Cuda;
                 )?;
                 Ok((address as u64, bytes))
             }
+        }
+
+        /// Borrow a lifetime-bound, `Send` module-loading capability for this
+        /// context so boot cubin loads can overlap weight DMA on a scoped
+        /// helper thread.
+        pub fn boot_module_context(&self) -> BootModuleContext<'_> {
+            BootModuleContext {
+                ctx: self.context_handle(),
+                _owner: std::marker::PhantomData,
+            }
+        }
+
+        /// Borrow a lifetime-bound, `Send + Sync` capability for building
+        /// uninstantiated `CUgraph` templates on scoped worker threads sharing
+        /// this rank's `CUcontext`.
+        ///
+        /// Returns `None` when `EMBER_PROFILER_SAFE` is enabled so CUPTI's
+        /// node-level graph trace remains strictly serialized.
+        pub fn boot_graph_context(&self) -> Option<BootGraphContext<'_>> {
+            if profiler_safe_enabled() {
+                return None;
+            }
+            Some(BootGraphContext {
+                ctx: self.context_handle(),
+                _owner: std::marker::PhantomData,
+            })
         }
     }
 

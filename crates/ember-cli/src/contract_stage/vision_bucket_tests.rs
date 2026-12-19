@@ -64,6 +64,10 @@ fn preprocess(pkg: &PackageContracts, side: usize) -> ember_core::VisionInputs {
 /// upscales every input onto the largest graph. 256 -> 261, 384 -> 1026,
 /// 512 -> 1026, 768 -> 4104.
 ///
+/// The ticket expected 384x384 to select `vision261`. It cannot: 384x384 is
+/// 576 patches and `vision261`'s kernels process 261 patch rows (`widen`
+/// grid 783 = 3 * 261, `pool_pos` grid 29 = 261 / 9). Feeding it a 576-row
+/// image would truncate the image, so the >= rule correctly picks 1026.
 #[test]
 fn the_image_resolution_selects_the_smallest_bucket_at_or_above_its_patches() {
     let pkg = package(
@@ -94,6 +98,24 @@ fn the_image_resolution_selects_the_smallest_bucket_at_or_above_its_patches() {
             "{side}px stages the whole graph bucket"
         );
     }
+}
+
+/// The exact `ModelIndex.f8` body from the P9 format-6 package
+/// (`fixtures/format6-p9-f8.bin`, 133 B): the v6 `PatchMergeImageSettings`.
+const P9_F8: &[u8] = include_bytes!("../../../../fixtures/format6-p9-f8.bin");
+
+/// P9's own image fields produce 256 tokens for 768 px; the legacy read gives 1.
+#[test]
+fn the_p9_format6_image_block_derives_256_tokens_for_a_768_image() {
+    let mut pkg = package(&[261, 1026, 4104], &["vision4104"]);
+    pkg.model.frontend.image_layout = Some(9);
+    pkg.frontend =
+        ember_core::FrontendSettings::parse_record(P9_F8).expect("P9 frontend settings");
+    let geometry = image_geometry(&pkg).unwrap().expect("Gemma 4 front end");
+    let rgb = vec![0u8; 768 * 768 * 3];
+    let v = preprocess_image(&pkg, &rgb, 768, 768, Some(geometry), (0, 0)).unwrap();
+    assert_eq!((v.num_patches, v.image_tokens), (2304, 256));
+    assert!(pkg.frontend.image.expect("image").gemma4.is_none());
 }
 
 /// The patched v6 package carries layout/preparation 11 and the profile in

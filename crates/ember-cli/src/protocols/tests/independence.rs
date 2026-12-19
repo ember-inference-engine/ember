@@ -533,7 +533,7 @@ fn expected_prompts(prompt: &Value) -> Vec<CompletionPrompt> {
 
 fn completion_request_fixtures() -> Vec<std::path::PathBuf> {
     let directory =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/api/requests");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/api-compat/requests");
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&directory)
         .unwrap_or_else(|error| panic!("read {}: {error}", directory.display()))
         .map(|entry| entry.expect("a directory entry").path())

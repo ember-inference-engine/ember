@@ -1,4 +1,24 @@
+//! The boot's first wave against a later one (#998, FIRST WAVE).
 //!
+//! Before #1100 a lone MTP lane whose budget prepares a successor it cannot
+//! queue (`LengthOverCeiling`) stalled its step 0 for `MAILBOX_TIMEOUT` on the
+//! boot's first wave, and took 7.3 ms on waves 4 and 5 of the same boot
+//! (c56205). The successor S's ticket was armed at its stage, so the table's
+//! worker was parked on S's ring sequence, and the transfer stream's head was
+//! the `stream_wait_value32` on S's staging flag ([`enqueue_frame_copy`]).
+//! Step 0 then settled the running round R on the serving thread
+//! (`settle_spec_round` → `read_spec_round` → `copy_spec_round`, the
+//! unqueued branch): the completion table through the readback arena, then
+//! the pending page. On a boot's first speculative round both are first uses.
+//! The arena grows from the prefill's 4 KiB to 16 KiB for the 6,144 B table
+//! ([`arena_growth`]: `cuMemHostAlloc`, then `cuMemFreeHost` of the old
+//! arena), and the pending page is allocated ([`pending_page_allocates`]). A
+//! page-locked allocation is a device-wide synchronization, so the host waited
+//! for the transfer stream. The stream waited for the worker, the worker
+//! waited for S's graph, and the host launches S only after step 0. The
+//! worker's timeout broke that cycle, and S's launch at step 1 read the
+//! timeout. On a later wave both buffers are already sized, nothing
+//! synchronizes, and the same refusal settles at once.
 //!
 //! The sizing rules are production's, and so are the worker, the delivery
 //! and the ring handshake. Two things are stand-ins. The device-wide sync is
@@ -12,7 +32,10 @@ use super::*;
 use crate::session::pending_page_allocates;
 use crate::session::readback::arena_growth;
 
+/// gb202's `completion_records`, `int64[2, 16, 24]`
+/// (`docs/92-mtp-acceptance.md` §2.3).
 const COMPLETION_TABLE_BYTES: usize = 2 * 16 * 24 * 8;
+/// `request_pending_token`, `int64[16]` (`docs/10-inference-plan.md`).
 const PENDING_PAGE_BYTES: usize = 16 * 8;
 /// One completion row's eight header words: a prefill rung's state-transfer
 /// read (`read_record_header`).
@@ -135,8 +158,13 @@ impl Rank {
         self.reads.settle_round(&self.table);
     }
 
+    /// The c56196 request: a lone lane whose budget prepares a successor S it
+    /// cannot queue behind the running round R. `armed_at_stage` is the
+    /// pre-#1100 order (`stage_spec_round(during_flight)` armed S's ticket);
+    /// otherwise S's ticket is armed at its launch, as #1100 does.
     fn short_budget_request(&mut self, armed_at_stage: bool) -> Step0 {
         self.reads.prefill_row(&self.table);
+        // Step 0: R launches with its ticket.
         let running = self.launch();
         // `finish_spec_round` stages S while R is on the device.
         let successor = self.sequence + 1;
@@ -204,5 +232,5 @@ fn without_a_staged_ticket_the_first_wave_allocates_without_waiting() {
         step.allocations,
         [("readback arena", None), ("pending page", None)]
     );
-    step.step1.expect("S armed at its launch");
+    step.step1.expect("#1100's order: S armed at its launch");
 }

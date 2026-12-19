@@ -1,7 +1,7 @@
 # Ember fork of minijinja 2.24.0
 
 This is an unmodified copy of `minijinja` 2.24.0 from crates.io except for the
-operator bounds introduced by Ember. The fork exists
+operator bounds introduced for david/ember review 2040 (B9). The fork exists
 because the `*` and `+` operators are evaluated by the VM before any filter
 runs, so a template could ask for a 24 TB lazy sequence (`[1] * 10^12`) or a
 100 MB string (`"x" * 100000000`) without entering a filter at all.
@@ -38,7 +38,11 @@ Behavioral changes are confined to `src/value/ops.rs`, `src/value/argtypes.rs`,
 
 The limits match `MAX_RENDER_OUTPUT_BYTES` and
 `MAX_MATERIALIZED_ELEMENTS` in `crates/ember-core/src/chat_jinja.rs`. Keep the
-two copies in sync. The calling code and its allocator-backed regressions are in
-`crates/ember-core/src/chat_jinja.rs` and its tests.
+two copies in sync. The audit table, registered-surface inventory and the
+allocator-backed regressions are in
+`docs/history/108-chat-template-resource-boundary.md`,
+`docs/history/109-chat-template-compound-value-bounds.md`,
+`docs/history/110-chat-template-argument-stringification-bounds.md` and
+`docs/history/112-chat-template-bytes-and-sequential-captures.md`.
 
 License: Apache-2.0, copied from the upstream crate (`LICENSE`).

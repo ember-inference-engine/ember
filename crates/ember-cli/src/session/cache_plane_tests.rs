@@ -3,8 +3,8 @@ use ember_core::plan::{Allocation, BufferBinding, LoadPlan};
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
-/// `1056 x 65_536`: the packaged `cache.3.main_k_cache` capacity.
-const PACKAGED_PLANE_BYTES: u64 = 69_206_016;
+/// `1056 x 65_536`: the flarepack `cache.3.main_k_cache` capacity.
+const FLAREPACK_PLANE_BYTES: u64 = 69_206_016;
 const SNAPSHOT_BASE: u64 = ember_core::cache::SNAPSHOT_BASE;
 const SNAPSHOT_BYTES: u64 = ember_core::cache::SNAPSHOT_BYTES;
 
@@ -74,8 +74,11 @@ fn plan(
     }
 }
 
+/// 3f36f7b: a real flarepack plan has only the selector entry. It is
+/// 69,206,016 B through `arena_selector`, not the allocation's 2 MiB
+/// `declared`, so its 1,056 pages exist rather than 32.
 #[test]
-fn a_selector_only_packaged_plane_uses_the_selector_capacity() {
+fn a_selector_only_flarepack_plane_uses_the_selector_capacity() {
     let a = alloc("kv-3-key", SNAPSHOT_BASE, 0, 2 * MIB);
     let p = plan(
         vec![a.clone()],
@@ -83,14 +86,14 @@ fn a_selector_only_packaged_plane_uses_the_selector_capacity() {
             selector_buf(
                 "cache.3.main_k_cache",
                 "kv-3-key",
-                PACKAGED_PLANE_BYTES,
+                FLAREPACK_PLANE_BYTES,
                 &[1056, 65_536],
             ),
             page_table(&[16, 4096]),
         ],
         0,
     );
-    assert_eq!(scheduler_plane_bytes(&p, &a), PACKAGED_PLANE_BYTES);
+    assert_eq!(scheduler_plane_bytes(&p, &a), FLAREPACK_PLANE_BYTES);
 
     let layout = declared_plane_layout(&p, 2 * GIB);
     assert_eq!(
@@ -98,13 +101,15 @@ fn a_selector_only_packaged_plane_uses_the_selector_capacity() {
         vec![(
             "kv-3-key".to_string(),
             SNAPSHOT_BASE,
-            SNAPSHOT_BASE + PACKAGED_PLANE_BYTES
+            SNAPSHOT_BASE + FLAREPACK_PLANE_BYTES
         )]
     );
     assert_eq!(layout.declared.mapped, 1);
     assert_eq!(layout.declared.pages, 1_056);
     assert_eq!(layout.declared.page_bytes, 65_536);
 
+    // Without the selector there is no scheduler entry at all, so the
+    // pre-3f36f7b declared fallback is 2 MiB / 65,536 = 32 pages.
     let mut no_selector = p.clone();
     no_selector.buffers.retain(|b| b.arena_selector.is_none());
     let old = declared_plane_layout(&no_selector, 2 * GIB);
@@ -114,7 +119,7 @@ fn a_selector_only_packaged_plane_uses_the_selector_capacity() {
 
 /// A selector and a `cache.<alloc>` entry both exist: the selector supplies
 /// the capacity. This fixture is deliberately separate from the real
-/// selector-only packaged plan (which has no `cache.kv-3-key`).
+/// selector-only flarepack plan (which has no `cache.kv-3-key`).
 #[test]
 fn the_selector_wins_over_a_cache_name_entry() {
     let a = alloc("kv-3-key", SNAPSHOT_BASE, 0, 2 * MIB);
@@ -124,7 +129,7 @@ fn the_selector_wins_over_a_cache_name_entry() {
             selector_buf(
                 "cache.3.main_k_cache",
                 "kv-3-key",
-                PACKAGED_PLANE_BYTES,
+                FLAREPACK_PLANE_BYTES,
                 &[1056, 65_536],
             ),
             buf("cache.kv-3-key", 2 * MIB, &[32, 65_536]),
@@ -132,10 +137,10 @@ fn the_selector_wins_over_a_cache_name_entry() {
         ],
         0,
     );
-    assert_eq!(scheduler_plane_bytes(&p, &a), PACKAGED_PLANE_BYTES);
+    assert_eq!(scheduler_plane_bytes(&p, &a), FLAREPACK_PLANE_BYTES);
 
     let layout = declared_plane_layout(&p, 2 * GIB);
-    assert_eq!(layout.declared.bytes, PACKAGED_PLANE_BYTES);
+    assert_eq!(layout.declared.bytes, FLAREPACK_PLANE_BYTES);
     assert_eq!(layout.declared.pages, 1_056);
 }
 
@@ -151,7 +156,7 @@ fn a_selector_linked_plane_takes_its_page_width_from_the_selector() {
             selector_buf(
                 "cache.3.main_k_cache",
                 "kv-3-key",
-                PACKAGED_PLANE_BYTES,
+                FLAREPACK_PLANE_BYTES,
                 &[528, 131_072],
             ),
             page_table(&[16, 4096]),
@@ -169,13 +174,13 @@ fn a_selector_linked_plane_takes_its_page_width_from_the_selector() {
     );
 }
 
-/// The integrated packaged plan's exact geometry: BF16
+/// The integrated flarepack plan's exact geometry: BF16
 /// `[8208, 128, 2, 256]`, capacity 1,075,838,976 B, page table int32
 /// `[4, 16384]`. `shape.last()` is 256, a head_dim; `capacity / shape[0]`
 /// is 131,072. The plane maps its full capacity and advertises 8,208 pages,
 /// not the 4 MiB / 16,384 pages the head-dim rule produced.
 #[test]
-fn a_multidimensional_bf16_packaged_plane_uses_capacity_over_page_count() {
+fn a_multidimensional_bf16_flarepack_plane_uses_capacity_over_page_count() {
     let a = alloc("kv-3-key", SNAPSHOT_BASE, 0, 2 * MIB);
     let p = plan(
         vec![a.clone()],
@@ -261,7 +266,7 @@ fn the_cache_name_fallback_sizes_an_ignition_plane() {
 fn a_payload2_no_alias_kv_plane_maps_its_full_declared_geometry() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/packages/abi5-payload2-noalias-kv.safetensors"
+        "/../../fixtures/abi5-payload2-noalias-kv.safetensors"
     );
     let pkg = ember_core::Package::open(std::path::Path::new(path)).unwrap();
     let meta = pkg.metadata().unwrap();
@@ -419,6 +424,10 @@ fn continuations_is_sized_by_the_state_pool_not_the_kv_rule() {
     assert_eq!(state_pool_bytes(&q), 113_770_496);
 }
 
+/// The ignition shape: `n` KV planes at fixed addresses plus `continuations`,
+/// each plane sized by a `cache.<alloc>` scheduler entry that names its own
+/// allocation. This is the shape `map_declared_planes` maps - and the one the
+/// region mapper used to map a second time (docs/36).
 fn ignition_plane_plan(n: u64) -> LoadPlan {
     const PLANE_BYTES: u64 = 2 * GIB;
     const STRIDE: u64 = 512 * MIB;
@@ -489,19 +498,35 @@ fn a_clamp_that_only_covers_the_pools_is_refused() {
     );
 }
 
+/// An explicit `--cache-gib` is a KV budget: the state pool and the snapshot pool
+/// are mapped whole whatever it says, so they are not charged to it. Charging them
+/// is what refused `--cache-gib 8` on the flarepack 0.8B, whose package-declared
+/// state pool is 15.34 GiB on a 96 GiB card (docs/43).
 #[test]
 fn an_explicit_budget_smaller_than_the_pools_still_splits_kv() {
     let p = budget_plan();
+    // `budget_plan` maps `continuations` at its own base (`0x300000`), so
+    // `snapshot_pool_decision` suppresses the separate snapshot pool and the
+    // clamp reserves only the mapped 100 MiB state pool.
     assert_eq!(
         reserved_pool_bytes_with_state(&p, state_pool_bytes(&p)),
-        100 * MIB + 234 * MIB
+        100 * MIB
     );
 
-    // 600 MiB is less than the 334 MiB reserve + the rest, and still 300 MiB per
-    // plane - the pools are not part of it.
-    let (cap, clamp) = capped_plane_bytes(&p, 2 * GIB, 600 * MIB, None).unwrap();
-    assert_eq!(cap, 300 * MIB);
+    // An explicit KV budget smaller than the 100 MiB state pool still splits
+    // cleanly across the KV planes: the state pool is mapped whole beside it.
+    let (cap, clamp) = capped_plane_bytes(&p, 2 * GIB, 80 * MIB, None).unwrap();
+    assert_eq!(cap, 40 * MIB);
     assert_eq!(clamp, None);
+
+    // A plan with no allocation covering `SNAPSHOT_BASE` still reserves the
+    // separate snapshot pool (`SNAPSHOT_BYTES = 234 MiB`) under the clamp.
+    let mut uncovered = p.clone();
+    uncovered.allocations.retain(|a| a.name != "continuations");
+    assert_eq!(
+        reserved_pool_bytes_with_state(&uncovered, 0),
+        SNAPSHOT_BYTES
+    );
 }
 
 /// Same KV allowance, two accountings: an explicit 600 MiB *is* 600 MiB of KV,
@@ -522,6 +547,9 @@ fn only_the_free_memory_clamp_is_charged_the_pools() {
     assert_eq!(clamped, explicit);
 }
 
+/// The double map of docs/36: a package that declares its planes is mapped by
+/// `map_declared_planes` under the explicit budget, and every plane the region
+/// mapper would place is one of those - so the region mapper must not run.
 #[test]
 fn an_explicit_budget_never_maps_a_declared_plane_twice() {
     let p = ignition_plane_plan(4);
@@ -545,7 +573,7 @@ fn an_explicit_budget_never_maps_a_declared_plane_twice() {
     }
     assert!(
         !explicit_region_mapper_runs(Some(declared)),
-        "these virtual addresses must have exactly one mapper"
+        "a second mapper at these VAs is the docs/36 boot failure"
     );
     // A boot with no declared-plane mapper (a VMM trace or the reference layout)
     // still places its region.
@@ -625,9 +653,9 @@ fn the_no_budget_path_defaults_and_then_clamps_from_free_memory() {
         (2 * GIB, None)
     );
 
-    let free = 2 * GIB + 534 * MIB;
+    let free = 2 * GIB + 300 * MIB;
     let (cap, clamp) = capped_plane_bytes(&p, 2 * GIB, 0, Some(free)).unwrap();
-    assert_eq!(clamp, Some((534 * MIB, natural)));
+    assert_eq!(clamp, Some((300 * MIB, natural)));
     assert_eq!(cap, 100 * MIB);
 }
 
@@ -680,6 +708,74 @@ fn the_mapped_ranges_are_exactly_the_ranges_mapped() {
     assert_eq!((covered.size, covered.maps), (MIB, false));
 }
 
+/// A runtime-sized plane whose whole declared extent is covered by a preloaded
+/// allocation maps no bytes. It must not take a share of the KV budget or a
+/// width in the logical page cap: the budget split and `declared_plane_layout`
+/// have to agree on which planes exist. The unified catalogue can add
+/// graph-family allocations at VAs a preloaded scratch/weight allocation
+/// already owns; before this, one shadowed 65,536 B plane cost the DSV41
+/// 8-plane geometry ~37,859 of 103,667 pages.
+#[test]
+fn a_shadowed_declared_plane_does_not_take_a_share_of_the_kv_budget() {
+    const PAGE_TABLE_ENTRIES: u64 = 512 * 1024;
+    const DECLARED_PAGES: u64 = 895_973;
+    let widths = [
+        18_432u64, 4_352, 18_432, 4_352, 18_432, 4_352, 36_864, 8_704,
+    ];
+    let mut allocations = Vec::new();
+    let mut buffers = vec![
+        page_table(&[64, 8_192]),
+        buf("state_pool", 577 * 3_043_840, &[577, 3_043_840]),
+    ];
+    for (index, width) in widths.iter().enumerate() {
+        let va = 0x1000_0000 + (index as u64) * 0x1000_0000;
+        allocations.push(alloc(&format!("kv-{index}"), va, 0, DECLARED_PAGES * width));
+        buffers.push(selector_buf(
+            &format!("cache.{index}.main_k_cache"),
+            &format!("kv-{index}"),
+            DECLARED_PAGES * width,
+            &[DECLARED_PAGES, *width],
+        ));
+    }
+    // The preloaded allocation owns [0x800000, 0x900000). The phantom declared
+    // plane starts inside it, so its whole extent is unmappable.
+    allocations.push(alloc("weights", 0x80_0000, 0x10_0000, 0x10_0000));
+    let base = plan(allocations.clone(), buffers.clone(), 0);
+    allocations.push(alloc("narrow-cache", 0x88_0000, 0, 65_536));
+    buffers.push(buf("cache.narrow-cache", 65_536, &[1, 65_536]));
+    let with_phantom = plan(allocations, buffers, 0);
+
+    let cap = 2 * GIB;
+    assert_eq!(kv_plane_count(&base), 8);
+    assert_eq!(kv_plane_count(&with_phantom), 8);
+    let baseline_pages = logical_page_cap(&base, cap);
+    assert_eq!(baseline_pages, 2 * GIB * 8 / 113_920);
+    assert_eq!(logical_page_cap(&with_phantom, cap), baseline_pages);
+    assert!(baseline_pages < PAGE_TABLE_ENTRIES);
+
+    let layout = declared_plane_layout(&with_phantom, cap);
+    assert_eq!(layout.declared.kv_planes.len(), 8);
+    assert_eq!(layout.declared.covered, 1);
+    assert_eq!(layout.declared.pages, baseline_pages);
+    let phantom = layout
+        .entries
+        .iter()
+        .find(|entry| entry.name == "narrow-cache")
+        .unwrap();
+    // The plane would map its full linked capacity, but `shadowed` refuses it;
+    // `maps` is the fact the boot acts on.
+    assert!(!phantom.maps);
+    assert_eq!(phantom.size, 65_536);
+
+    let ledger = kv_plane_ledger(&with_phantom);
+    assert_eq!(ledger.count, 8);
+    assert_eq!(ledger.page_bytes, 113_920);
+    assert_eq!(ledger.declared_pages, DECLARED_PAGES);
+    assert_eq!(ledger.state_rows, 577);
+    assert_eq!(ledger.state_row_bytes, 3_043_840);
+    assert_eq!(ledger.shadowed, vec!["narrow-cache".to_string()]);
+}
+
 /// The narrowest mapped plane is the advertised page count, and the page width
 /// comes from that plane's scheduler shape.
 #[test]
@@ -701,6 +797,8 @@ fn the_narrowest_mapped_plane_sets_the_advertised_page_count() {
     assert_eq!(layout.declared.page_bytes, 131_072);
 }
 
+/// The flarepack plane starts exactly at SNAPSHOT_BASE. Its manifest size is
+/// 0, so only the mapped range can catch the overlap (7307da6).
 #[test]
 fn a_plane_at_the_snapshot_base_suppresses_the_pool_and_names_itself() {
     let a = alloc("kv-3-key", SNAPSHOT_BASE, 0, 2 * MIB);
@@ -710,7 +808,7 @@ fn a_plane_at_the_snapshot_base_suppresses_the_pool_and_names_itself() {
             selector_buf(
                 "cache.3.main_k_cache",
                 "kv-3-key",
-                PACKAGED_PLANE_BYTES,
+                FLAREPACK_PLANE_BYTES,
                 &[1056, 65_536],
             ),
             page_table(&[16, 4096]),
@@ -723,7 +821,7 @@ fn a_plane_at_the_snapshot_base_suppresses_the_pool_and_names_itself() {
         SnapshotPool::Overlaps {
             name: "kv-3-key".to_string(),
             start: SNAPSHOT_BASE,
-            end: SNAPSHOT_BASE + PACKAGED_PLANE_BYTES,
+            end: SNAPSHOT_BASE + FLAREPACK_PLANE_BYTES,
         }
     );
 }
@@ -1260,6 +1358,52 @@ fn automatic_sizing_charges_only_fixed_rows_for_a_shared_candidate() {
 }
 
 #[test]
+fn c64_abi6_snapshot_capacity_counts_whole_rows_not_bytes() {
+    const STRIDE: u64 = 3_043_840;
+    let pool =
+        |shape: &[u64], bytes| plan(Vec::new(), vec![buf("state_pool", bytes, shape)], bytes);
+    // Null + 64 eight-row execution blocks + 256 shared checkpoints.
+    let bytes = 769 * STRIDE;
+    assert_eq!(
+        state_pool_geometry(&pool(&[769, STRIDE], bytes), 513).unwrap(),
+        (769, STRIDE)
+    );
+    // A partial final row is not a destination. A one-byte shortfall in
+    // the execution block itself refuses the boot instead of clipping it.
+    assert_eq!(
+        state_pool_geometry(&pool(&[769, STRIDE], bytes - 1), 513)
+            .unwrap()
+            .0,
+        768
+    );
+    assert!(state_pool_geometry(&pool(&[769, STRIDE], 513 * STRIDE - 1), 513).is_err());
+    // Exporting 64 live rows + 256 snapshots + null silently assumes one
+    // row per request. It cannot even hold the ABI-6 execution block.
+    assert!(state_pool_geometry(&pool(&[321, STRIDE], 321 * STRIDE), 513).is_err());
+    assert!(state_pool_geometry(&pool(&[bytes], bytes), 513).is_err());
+    assert!(state_pool_geometry(&pool(&[769, 0], bytes), 513).is_err());
+}
+
+#[test]
+fn c64_dedicated_rows_require_a_mapped_extent_not_an_allocation_declaration() {
+    const STRIDE: u64 = 64;
+    let bytes = 769 * STRIDE;
+    let mut p = plan(
+        vec![alloc("continuations", 0x300000, 0, bytes)],
+        vec![buf("state_pool", bytes, &[769, STRIDE])],
+        bytes,
+    );
+    let mapped = |p: &LoadPlan| dedicated_state_bytes(p, &declared_plane_layout(p, GIB));
+    assert_eq!(mapped(&p), bytes);
+    p.allocations.push(alloc("unrelated", 0x300100, 4096, 4096));
+    assert_eq!(mapped(&p), 0, "overlap prevented the dedicated mapping");
+    p.allocations.pop();
+    p.allocations[0].size = 513 * STRIDE;
+    p.buffers[0].offset = Some(STRIDE);
+    assert_eq!(mapped(&p), 512 * STRIDE);
+}
+
+#[test]
 fn dedicated_scratch_requires_rows_through_twice_the_batch() {
     let p = ignition_plane_plan(4);
     assert!(scratch_state_requirement(&p, 4, None).is_err());
@@ -1319,7 +1463,12 @@ fn plane_lookup_and_coalesced_overlap_match_linear_oracle() {
     assert_eq!(kv_plane_widths(&p), vec![65_536, 131_072, 65_536, 65_536]);
     assert_eq!(
         natural_plane_bytes_with_state(&p, cap, state_pool_bytes(&p)),
-        layout.entries.iter().map(|e| e.size).sum::<u64>()
+        layout
+            .entries
+            .iter()
+            .filter(|e| e.maps)
+            .map(|e| e.size)
+            .sum::<u64>()
     );
     for entry in &layout.entries {
         let a = p.allocations.iter().find(|x| x.name == entry.name).unwrap();
@@ -1340,4 +1489,653 @@ fn plane_lookup_and_coalesced_overlap_match_linear_oracle() {
     }
     assert_eq!(layout.declared.covered, 1);
     assert_eq!(layout.declared.mapped, 4);
+}
+
+/// DSV41 wide/unified 577-row `continuations` regression (`david/ember#998`):
+/// `map_declared_planes` maps `continuations` at its own VA (`0x900000000`),
+/// so `snapshot_pool_decision` returns `Overlaps`/`Covered` and maps 0 bytes
+/// for a separate snapshot pool. `reserved_pool_bytes_with_state` must charge
+/// `state_bytes` once, not twice — returning 1,756,295,680 B (1.6357 GiB,
+/// +15,416 logical KV pages/card at 113,920 B/page) while keeping the full
+/// 2 GiB `PLANE_FREE_MARGIN`.
+#[test]
+fn continuations_covering_snapshot_base_is_not_double_charged_in_clamp() {
+    const ROW: u64 = 3_043_840;
+    const POOL_ROWS: u64 = 577;
+    const STATE_BYTES: u64 = POOL_ROWS * ROW;
+    const DECLARED_PAGES: u64 = 895_973;
+    const CONTINUATION_VA: u64 = 0x9_0000_0000;
+    let widths = [
+        18_432u64, 4_352, 18_432, 4_352, 18_432, 4_352, 36_864, 8_704,
+    ];
+    let page_bytes: u64 = widths.iter().sum();
+    assert_eq!(page_bytes, 113_920);
+    assert_eq!(STATE_BYTES, 1_756_295_680);
+
+    let mut allocations = Vec::new();
+    let mut buffers = Vec::new();
+    for (i, width) in widths.iter().enumerate() {
+        let name = format!("kv-{i}");
+        allocations.push(alloc(&name, 0x1000 + i as u64 * 0x200000, 0, 2 * MIB));
+        buffers.push(selector_buf(
+            &format!("cache.{i}"),
+            &name,
+            DECLARED_PAGES * width,
+            &[DECLARED_PAGES, *width],
+        ));
+    }
+    allocations.push(alloc("continuations", CONTINUATION_VA, 0, 2 * MIB));
+    buffers.push(buf("state_pool", STATE_BYTES, &[POOL_ROWS, ROW]));
+    buffers.push(page_table(&[64, 8_192]));
+    let p = plan(allocations, buffers, STATE_BYTES);
+
+    // Verify `snapshot_pool_decision` maps 0 bytes for this plan both before
+    // (`Covered`) and after (`Overlaps`) `map_declared_planes` maps `continuations`.
+    assert_eq!(
+        snapshot_pool_decision(&p, &[], CONTINUATION_VA, SNAPSHOT_BYTES),
+        SnapshotPool::Covered
+    );
+    let initial_layout = declared_plane_layout(&p, 2 * GIB);
+    assert_eq!(
+        snapshot_pool_decision(
+            &p,
+            &initial_layout.declared.ranges,
+            CONTINUATION_VA,
+            SNAPSHOT_BYTES
+        ),
+        SnapshotPool::Overlaps {
+            name: "continuations".to_string(),
+            start: CONTINUATION_VA,
+            end: CONTINUATION_VA + STATE_BYTES,
+        }
+    );
+
+    // No phantom second `state_pool_bytes` reservation.
+    assert_eq!(
+        reserved_pool_bytes_with_state(&p, STATE_BYTES),
+        STATE_BYTES
+    );
+
+    // Reconstruct the observed signed wide boot free memory (`chosen = 88,250 *
+    // 113,920 + 2 * STATE_BYTES`, `free = chosen + PLANE_FREE_MARGIN`). With the
+    // double charge removed (and the full 2 GiB `PLANE_FREE_MARGIN` preserved),
+    // the clamp yields 103,666 logical KV pages (+15,416 pages/card).
+    let chosen = 88_250u64 * page_bytes + 2 * STATE_BYTES;
+    let free = chosen + PLANE_FREE_MARGIN;
+    let (cap, clamp) = capped_plane_bytes(&p, 2 * GIB, 0, Some(free)).unwrap();
+    assert_eq!(clamp.map(|(c, _)| c), Some(chosen));
+    let layout = declared_plane_layout(&p, cap);
+    assert_eq!(layout.declared.pages, 103_666);
+    assert_eq!(layout.declared.pages - 88_250, 15_416);
+
+    // An uncovered `SNAPSHOT_BASE` (no `continuations` allocation) still
+    // reserves `SNAPSHOT_BYTES.max(plan.state_pool_bytes)` matching `SnapshotPool::Map`.
+    let mut uncovered = p.clone();
+    uncovered.allocations.retain(|a| a.name != "continuations");
+    assert_eq!(
+        snapshot_pool_decision(&uncovered, &[], SNAPSHOT_BASE, SNAPSHOT_BYTES),
+        SnapshotPool::Map { bytes: STATE_BYTES }
+    );
+    assert_eq!(
+        reserved_pool_bytes_with_state(&uncovered, 0),
+        STATE_BYTES
+    );
+
+    // A zero-sized `continuations` with `state_bytes == 0` and
+    // `plan.state_pool_bytes == 0` is not mapped and still reserves `SNAPSHOT_BYTES`.
+    let mut unmapped_cont = p;
+    unmapped_cont.state_pool_bytes = 0;
+    assert_eq!(
+        snapshot_pool_decision(&unmapped_cont, &[], CONTINUATION_VA, SNAPSHOT_BYTES),
+        SnapshotPool::Map {
+            bytes: SNAPSHOT_BYTES
+        }
+    );
+    assert_eq!(
+        reserved_pool_bytes_with_state(&unmapped_cont, 0),
+        SNAPSHOT_BYTES
+    );
+}
+
+/// Helper: exact DSV41 8-plane + dedicated 577-row C256 `continuations` plan.
+fn dsv41_c256_eight_plane_plan() -> (LoadPlan, u64, u64) {
+    const ROW: u64 = 3_043_840;
+    const POOL_ROWS: u64 = 577;
+    const STATE_BYTES: u64 = POOL_ROWS * ROW;
+    const DECLARED_PAGES: u64 = 895_973;
+    const CONTINUATION_VA: u64 = 0x0000_0009_0000_0000;
+    let widths: [u64; 8] = [
+        19_456, 13_312, 13_312, 13_312, 13_312, 13_312, 13_312, 14_592,
+    ];
+    let page_bytes: u64 = widths.iter().sum();
+    let mut allocations = Vec::new();
+    let mut buffers = Vec::new();
+    for (i, width) in widths.iter().enumerate() {
+        let name = format!("kv-{i}");
+        allocations.push(alloc(&name, 0x1000 + i as u64 * 0x200000, 0, 2 * MIB));
+        buffers.push(selector_buf(
+            &format!("cache.{i}"),
+            &name,
+            DECLARED_PAGES * width,
+            &[DECLARED_PAGES, *width],
+        ));
+    }
+    allocations.push(alloc("continuations", CONTINUATION_VA, 0, 2 * MIB));
+    buffers.push(buf("state_pool", STATE_BYTES, &[POOL_ROWS, ROW]));
+    buffers.push(page_table(&[64, 8_192]));
+    (plan(allocations, buffers, STATE_BYTES), page_bytes, STATE_BYTES)
+}
+
+#[test]
+fn post_graph_cache_free_margin_reclaims_headroom_and_fails_closed() {
+    let (p, _, _) = dsv41_c256_eight_plane_plan();
+    let gran = 2 * MIB;
+
+    // All boot graphs resident: 64 MiB base + (8 KV + 1 continuations) * 2 MiB = 82 MiB.
+    assert_eq!(
+        cache_free_margin_for_boot(&p, true, gran),
+        POST_GRAPH_FREE_MARGIN + 9 * gran
+    );
+    assert_eq!(cache_free_margin_for_boot(&p, true, gran), 82 * MIB);
+
+    // Fail-closed: if any boot graph remained lazy, keep the full 2 GiB margin.
+    assert_eq!(
+        cache_free_margin_for_boot(&p, false, gran),
+        PLANE_FREE_MARGIN
+    );
+
+    // Scaling across more planes (with state_pool_bytes == 0) stays bounded by PLANE_FREE_MARGIN.
+    let mut many_allocs = Vec::new();
+    let mut many_bufs = Vec::new();
+    for i in 0..32u64 {
+        let name = format!("kv-{i}");
+        many_allocs.push(alloc(&name, 0x1000 + i * 0x200000, 0, 2 * MIB));
+        many_bufs.push(selector_buf(&format!("cache.{i}"), &name, GIB, &[16_384, 65_536]));
+    }
+    let p32 = plan(many_allocs, many_bufs, 0);
+    assert_eq!(
+        cache_free_margin_for_boot(&p32, true, gran),
+        POST_GRAPH_FREE_MARGIN + 32 * gran
+    );
+
+    let mut huge_allocs = Vec::new();
+    let mut huge_bufs = Vec::new();
+    for i in 0..2048u64 {
+        let name = format!("kv-{i}");
+        huge_allocs.push(alloc(&name, 0x1000 + i * 0x200000, 0, 2 * MIB));
+        huge_bufs.push(selector_buf(&format!("cache.{i}"), &name, GIB, &[16_384, 65_536]));
+    }
+    let p_huge = plan(huge_allocs, huge_bufs, 0);
+    assert_eq!(
+        cache_free_margin_for_boot(&p_huge, true, gran),
+        PLANE_FREE_MARGIN
+    );
+}
+
+#[test]
+fn pre_cache_seed_margin_reserves_state_pool_headroom_and_min_kv() {
+    let (p, _, state_bytes) = dsv41_c256_eight_plane_plan();
+    let gran = 2 * MIB;
+    let headroom = 82 * MIB;
+    let dedicated_rows = Some(StateRows {
+        rows: 577,
+        execution: 65,
+        aliased: false,
+    });
+
+    // Auto-clamped boot (`budget = 0`): reserves headroom + full state pool + 8 * MIN_PLANE_BYTES.
+    let auto_margin = pre_cache_seed_margin(&p, 0, dedicated_rows, gran).unwrap();
+    assert_eq!(auto_margin, headroom + state_bytes + 8 * MIN_PLANE_BYTES);
+
+    // Partial dedicated ring (97 rows < 577): aligns up to 2 MiB VMM granularity.
+    let partial_rows = Some(StateRows {
+        rows: 97,
+        execution: 65,
+        aliased: false,
+    });
+    let aligned_partial = (97u64 * 3_043_840).div_ceil(gran) * gran;
+    assert_eq!(
+        pre_cache_seed_margin(&p, 0, partial_rows, gran).unwrap(),
+        headroom + aligned_partial + 8 * MIN_PLANE_BYTES
+    );
+
+    // Explicit `--cache-gib 8`: reserves headroom + state pool + 8 GiB.
+    let explicit_margin = pre_cache_seed_margin(&p, 8 * GIB, dedicated_rows, gran).unwrap();
+    assert_eq!(explicit_margin, headroom + state_bytes + 8 * GIB);
+
+    // Aliased snapshot rows: reserves only execution rows (65 * 3,043,840 B, aligned) instead of 577.
+    let aliased_rows = Some(StateRows {
+        rows: 577,
+        execution: 65,
+        aliased: true,
+    });
+    let aligned_exec = (65u64 * 3_043_840).div_ceil(gran) * gran;
+    let aliased_margin = pre_cache_seed_margin(&p, 0, aliased_rows, gran).unwrap();
+    assert_eq!(aliased_margin, headroom + aligned_exec + 8 * MIN_PLANE_BYTES);
+    assert!(aliased_margin < auto_margin);
+}
+
+#[test]
+fn post_graph_margin_reclaims_kv_pages_on_dsv41_full_and_short_ranks() {
+    let (p, page_bytes, state_bytes) = dsv41_c256_eight_plane_plan();
+    let gran = 2 * MIB;
+    let post_margin = cache_free_margin_for_boot(&p, true, gran);
+    assert_eq!(post_margin, 82 * MIB);
+
+    // Check both measured DSV41 footprints:
+    // - 235-graph C256 dual-mode (~1,160 MiB at ~4.95 MiB/graph -> +~5,500 pages/rank)
+    // - 120-graph wide-only wave-2 (~590 MiB -> +~10,700 pages/rank)
+    for (label, graph_cost, min_expected_gain) in [
+        ("c256-235", 1_160 * MIB, 5_000u64),
+        ("wave2-120", 590 * MIB, 10_000u64),
+    ] {
+        // Full rank (ports/portskernels ~12.80 GiB free before graphs).
+        let full_free_before_graphs: u64 = (12.80 * GIB as f64) as u64;
+        let full_free_after_graphs = full_free_before_graphs - graph_cost;
+
+        let (old_cap_full, _) = capped_plane_bytes_with_state_and_margin(
+            &p,
+            2 * GIB,
+            0,
+            Some(full_free_before_graphs),
+            state_bytes,
+            PLANE_FREE_MARGIN,
+        )
+        .unwrap();
+        let old_pages_full = declared_plane_layout(&p, old_cap_full).declared.pages;
+
+        let (new_cap_full, clamp_full) = capped_plane_bytes_with_state_and_margin(
+            &p,
+            2 * GIB,
+            0,
+            Some(full_free_after_graphs),
+            state_bytes,
+            post_margin,
+        )
+        .unwrap();
+        let new_pages_full = declared_plane_layout(&p, new_cap_full).declared.pages;
+        let gain_full = new_pages_full.saturating_sub(old_pages_full);
+        assert!(
+            clamp_full.is_some(),
+            "{label}: 96 GiB card still clamps below 17.64 GiB natural"
+        );
+        assert!(
+            gain_full >= min_expected_gain,
+            "{label}: expected >= {min_expected_gain} reclaimed pages/rank on full rank, got \
+             {gain_full} (old={old_pages_full}, new={new_pages_full})"
+        );
+        let expected_net_bytes = PLANE_FREE_MARGIN - graph_cost - post_margin;
+        let approx_pages = expected_net_bytes / page_bytes;
+        assert!(
+            gain_full.abs_diff(approx_pages) <= 32,
+            "{label}: page gain ({gain_full}) should track net freed bytes / page_bytes ({approx_pages})"
+        );
+
+        // Short rank (narrowmo ~9.71 GiB free before graphs): gains the same post-graph reclaim.
+        let short_free_before_graphs: u64 = (9.71 * GIB as f64) as u64;
+        let short_free_after_graphs = short_free_before_graphs - graph_cost;
+        let (old_cap_short, _) = capped_plane_bytes_with_state_and_margin(
+            &p,
+            2 * GIB,
+            0,
+            Some(short_free_before_graphs),
+            state_bytes,
+            PLANE_FREE_MARGIN,
+        )
+        .unwrap();
+        let (new_cap_short, _) = capped_plane_bytes_with_state_and_margin(
+            &p,
+            2 * GIB,
+            0,
+            Some(short_free_after_graphs),
+            state_bytes,
+            post_margin,
+        )
+        .unwrap();
+        let old_pages_short = declared_plane_layout(&p, old_cap_short).declared.pages;
+        let new_pages_short = declared_plane_layout(&p, new_cap_short).declared.pages;
+        assert!(
+            new_pages_short.saturating_sub(old_pages_short) >= min_expected_gain,
+            "{label}: short rank should reclaim the same post-graph margin \
+             (old={old_pages_short}, new={new_pages_short})"
+        );
+
+        // Fail-closed: if any boot graph remained lazy, `cache_free_margin_for_boot`
+        // returns PLANE_FREE_MARGIN (2 GiB), keeping lazy-graph headroom intact.
+        let fail_closed_margin = cache_free_margin_for_boot(&p, false, gran);
+        assert_eq!(fail_closed_margin, PLANE_FREE_MARGIN);
+        let (fc_cap, _) = capped_plane_bytes_with_state_and_margin(
+            &p,
+            2 * GIB,
+            0,
+            Some(full_free_after_graphs),
+            state_bytes,
+            fail_closed_margin,
+        )
+        .unwrap();
+        assert!(declared_plane_layout(&p, fc_cap).declared.pages < old_pages_full);
+    }
+}
+
+#[test]
+fn rank_tagged_cache_lines_preserve_single_rank_and_harness_parsers() {
+    assert_eq!(format_rank_prefix(None), "");
+    assert_eq!(format_rank_prefix(Some((2, 4))), "rank 2/4: ");
+    assert_eq!(format_rank_suffix(None), "");
+    assert_eq!(format_rank_suffix(Some((2, 4))), " (rank 2/4)");
+
+    // Single-rank default margin reproduces the legacy clamp line verbatim.
+    let legacy_clamp = format_cache_clamp_note(
+        None,
+        (17.64 * GIB as f64) as u64,
+        (12.59 * GIB as f64) as u64,
+        (10.59 * GIB as f64) as u64,
+        PLANE_FREE_MARGIN,
+    );
+    assert_eq!(
+        legacy_clamp,
+        "[    NOTE  ] Cache.  17.64 GiB of declared planes would not fit 12.59 GiB free; \
+         clamping the planes to 10.59 GiB"
+    );
+
+    // Multi-rank post-graph clamp tags `rank 2/4:` and prints held post-graph headroom.
+    let post_clamp = format_cache_clamp_note(
+        Some((2, 4)),
+        (17.64 * GIB as f64) as u64,
+        (11.64 * GIB as f64) as u64,
+        (11.37 * GIB as f64) as u64,
+        274 * MIB,
+    );
+    assert!(post_clamp.contains("Cache.  rank 2/4: 17.64 GiB"), "{post_clamp}");
+    assert!(
+        post_clamp.contains("(0.27 GiB post-graph headroom held)"),
+        "{post_clamp}"
+    );
+
+    // `memory_capacity = [<rows> state rows, <pages> pages` substring stays intact
+    // for `tools/concurrent_gate_scoring.py` and `tools/resilience/fault_harness.py`.
+    let single_mem = format_memory_capacity_line(None, 577, 98_500, 113_920);
+    assert_eq!(
+        single_mem,
+        "[    OK    ] Cache.  memory_capacity = [577 state rows, 98500 pages of 113920 B]"
+    );
+    let multi_mem = format_memory_capacity_line(Some((2, 4)), 577, 98_500, 113_920);
+    assert_eq!(
+        multi_mem,
+        "[    OK    ] Cache.  rank 2/4: memory_capacity = [577 state rows, 98500 pages of 113920 B]"
+    );
+    assert!(multi_mem.contains("memory_capacity = [577 state rows, 98500 pages"));
+}
+
+/// 4-tensor `nvfp4_4o6k` packages (FlashInfer #143: 8 global layers x
+/// `{key, value: 65,536 B, key_scales, value_scales: 8,192 B}` = 32 planes,
+/// `1,179,648 B/page`) must map proportionally across data and scale planes,
+/// report `total_page_bytes() == 1,179,648` rather than the trailing 8,192 B
+/// scale plane, and size each plane by its own width in `region_plane_layout`.
+#[test]
+fn nvfp4_4o6k_four_tensor_planes_map_and_report_total_page_bytes() {
+    const DECLARED_PAGES: u64 = 16_384;
+    const DATA_PAGE: u64 = 65_536;
+    const SCALE_PAGE: u64 = 8_192;
+    const TOTAL_PAGE: u64 = 8 * (2 * DATA_PAGE + 2 * SCALE_PAGE);
+    assert_eq!(TOTAL_PAGE, 1_179_648);
+
+    let mut allocations = Vec::new();
+    let mut buffers = Vec::new();
+    let mut va = 0x10_0000_0000u64;
+    for layer in 0..8usize {
+        for (suffix, width, dims) in [
+            ("key", DATA_PAGE, vec![DECLARED_PAGES, 128, 8, 64]),
+            ("value", DATA_PAGE, vec![DECLARED_PAGES, 128, 8, 64]),
+            ("key_scales", SCALE_PAGE, vec![DECLARED_PAGES, 128, 8, 8]),
+            ("value_scales", SCALE_PAGE, vec![DECLARED_PAGES, 128, 8, 8]),
+        ] {
+            let name = format!("layer{layer}.{suffix}");
+            let bytes = DECLARED_PAGES * width;
+            allocations.push(alloc(&name, va, 0, bytes));
+            let mut binding = buf(&format!("cache.{name}"), bytes, &dims);
+            binding.device = Some(name);
+            buffers.push(binding);
+            va += 2 * GIB;
+        }
+    }
+    allocations.push(alloc("continuations", va, 0, 64 * 2 * MIB));
+    buffers.push(buf("state_pool", 64 * 2 * MIB, &[64, 2 * MIB]));
+    buffers.push(page_table(&[16, 8_192]));
+    let p = plan(allocations, buffers, 0);
+
+    let ledger = kv_plane_ledger(&p);
+    assert_eq!(ledger.count, 32);
+    assert_eq!(ledger.page_bytes, TOTAL_PAGE);
+    assert_eq!(ledger.declared_pages, DECLARED_PAGES);
+
+    // 9 GiB KV budget holds exactly 8,192 pages (1,048,576 tokens at P=128).
+    let budget = 9 * GIB;
+    let (cap, _) = capped_plane_bytes_with_state(&p, 2 * GIB, budget, None, 0).unwrap();
+    let layout = declared_plane_layout(&p, cap);
+    assert_eq!(layout.declared.kv_planes.len(), 32);
+    assert_eq!(layout.declared.pages, 8_192);
+    assert_eq!(layout.declared.page_bytes, SCALE_PAGE);
+    assert_eq!(layout.declared.total_page_bytes(), TOTAL_PAGE);
+    assert_eq!(
+        format_memory_capacity_line(
+            None,
+            64,
+            layout.declared.pages,
+            layout.declared.total_page_bytes(),
+        ),
+        "[    OK    ] Cache.  memory_capacity = [64 state rows, 8192 pages of 1179648 B]"
+    );
+    let data_bytes: u64 = layout
+        .declared
+        .kv_planes
+        .iter()
+        .filter(|pl| pl.page_bytes == DATA_PAGE)
+        .map(|pl| pl.pages * pl.page_bytes)
+        .sum();
+    let scale_bytes: u64 = layout
+        .declared
+        .kv_planes
+        .iter()
+        .filter(|pl| pl.page_bytes == SCALE_PAGE)
+        .map(|pl| pl.pages * pl.page_bytes)
+        .sum();
+    assert_eq!(data_bytes, 8 * GIB);
+    assert_eq!(scale_bytes, GIB);
+
+    // Multidimensional `[pages, 128, 8, 64]` / `[pages, 128, 8, 8]` shapes also
+    // resolve exact per-plane widths in `region_planes` and `region_plane_layout`.
+    let rplanes = region_planes(&p);
+    assert_eq!(rplanes.len(), 32);
+    let (rpages, rper_page, rmapped) = region_plane_layout(&rplanes, budget).unwrap();
+    assert_eq!(rpages, 8_192);
+    assert_eq!(rper_page, TOTAL_PAGE);
+    assert_eq!(rmapped.len(), 32);
+    assert_eq!(
+        rmapped
+            .iter()
+            .map(|pl| pl.pages * pl.page_bytes)
+            .sum::<u64>(),
+        9 * GIB
+    );
+}
+
+/// DeepSeek-V4.1-Flash's 8 mixed-width NVFP4+MXFP4 planes (`113,920 B/page`)
+/// must report `total_page_bytes() == 113,920` (not the trailing 8,704 B
+/// `layer20.index_page`) and map proportionally under `region_plane_layout`.
+#[test]
+fn dsv41_mixed_width_planes_report_full_page_bytes_and_region_layout() {
+    const DECLARED_PAGES: u64 = 100_000;
+    const WIDTHS: [(&str, u64); 8] = [
+        ("layer2.latent_page", 18_432),
+        ("layer2.index_page", 4_352),
+        ("layer8.latent_page", 18_432),
+        ("layer8.index_page", 4_352),
+        ("layer14.latent_page", 18_432),
+        ("layer14.index_page", 4_352),
+        ("layer20.latent_page", 36_864),
+        ("layer20.index_page", 8_704),
+    ];
+    let mut allocations = Vec::new();
+    let mut buffers = Vec::new();
+    let mut va = 0x10_0000_0000u64;
+    for (name, width) in WIDTHS {
+        let bytes = DECLARED_PAGES * width;
+        allocations.push(alloc(name, va, 0, bytes));
+        let mut binding = buf(&format!("cache.{name}"), bytes, &[DECLARED_PAGES, width]);
+        binding.device = Some(name.to_string());
+        buffers.push(binding);
+        va += 4 * GIB;
+    }
+    buffers.push(page_table(&[128, 1_024]));
+    let p = plan(allocations, buffers, 0);
+
+    let budget = 8 * GIB;
+    let (cap, _) = capped_plane_bytes_with_state(&p, 2 * GIB, budget, None, 0).unwrap();
+    let layout = declared_plane_layout(&p, cap);
+    assert_eq!(layout.declared.page_bytes, 8_704);
+    assert_eq!(layout.declared.total_page_bytes(), 113_920);
+    assert_eq!(layout.declared.pages, budget / 113_920);
+
+    let rplanes = region_planes(&p);
+    let (rpages, rper_page, rmapped) = region_plane_layout(&rplanes, budget).unwrap();
+    assert_eq!(rper_page, 113_920);
+    assert_eq!(rpages, budget / 113_920);
+    assert_eq!(
+        rmapped
+            .iter()
+            .map(|pl| pl.page_bytes)
+            .collect::<Vec<u64>>(),
+        WIDTHS.iter().map(|(_, w)| *w).collect::<Vec<u64>>()
+    );
+}
+
+/// Single-plane coalesced MLA exports (1214 DP4-EP4: 1 plane of `113,920 B/page`,
+/// `page_tables [256, 512]` = `131,072` entries, `641` dedicated state rows =
+/// `1.82 GiB`) must use free post-graph VRAM (~11 GiB -> >100k pages/rank)
+/// instead of being hard-capped at the legacy `2 GiB` (`18,850` pages) per-plane
+/// fallback.
+#[test]
+fn single_plane_mla_1214_fills_free_vram_beyond_two_gib_fallback() {
+    const PAGE_WIDTH: u64 = 113_920;
+    const DECLARED_PAGES: u64 = 131_072;
+    const STATE_ROW_BYTES: u64 = 3_043_840;
+    const DEDICATED_ROWS: u64 = 641;
+    const GRAN: u64 = 2 * MIB;
+
+    let plane_bytes = DECLARED_PAGES * PAGE_WIDTH;
+    let full_state_bytes = 2_305 * STATE_ROW_BYTES;
+    let dedicated_state_bytes = (DEDICATED_ROWS * STATE_ROW_BYTES).div_ceil(GRAN) * GRAN;
+    let p = plan(
+        vec![
+            alloc("continuations", 0x09_0000_0000, 0, full_state_bytes),
+            alloc("mla-kv", 0x10_0000_0000, 0, plane_bytes),
+        ],
+        vec![
+            buf("state_pool", full_state_bytes, &[2_305, STATE_ROW_BYTES]),
+            selector_buf(
+                "cache.mla_kv",
+                "mla-kv",
+                plane_bytes,
+                &[DECLARED_PAGES, PAGE_WIDTH],
+            ),
+            page_table(&[256, 512]),
+        ],
+        full_state_bytes,
+    );
+
+    // Post-graph free VRAM on 96 GB RTX PRO 6000 (~13.1 GiB after weights + graphs).
+    let free = 13 * GIB + 100 * MIB;
+    let margin = cache_free_margin_for_boot(&p, true, GRAN) + 16 * STATE_ROW_BYTES;
+    let cap_default = default_plane_cap_bytes(0, Some(free));
+    assert_eq!(cap_default, u64::MAX);
+
+    let (cap, clamp) = capped_plane_bytes_with_state_and_margin(
+        &p,
+        cap_default,
+        0,
+        Some(free),
+        dedicated_state_bytes,
+        margin,
+    )
+    .unwrap();
+    assert!(
+        clamp.is_some(),
+        "13.91 GiB natural KV + 1.82 GiB state must clamp to 13.1 GiB free"
+    );
+    let layout = declared_plane_layout(&p, cap);
+    let expected_kv_budget = free - margin - dedicated_state_bytes;
+    let expected_pages = expected_kv_budget / PAGE_WIDTH;
+    assert_eq!(layout.declared.pages, expected_pages);
+    assert!(
+        layout.declared.pages > 100_000,
+        "single-plane MLA must back >100k pages (~11 GiB), got {} (legacy 2 GiB cap gave 18,850)",
+        layout.declared.pages
+    );
+    assert_eq!(layout.declared.total_page_bytes(), PAGE_WIDTH);
+}
+
+/// Explicit `--cache-gib > 2` on a single-plane MLA package must honor the
+/// requested KV budget instead of clamping back down to `2 GiB`.
+#[test]
+fn single_plane_mla_honors_explicit_cache_gib_above_two_gib() {
+    const PAGE_WIDTH: u64 = 113_920;
+    const DECLARED_PAGES: u64 = 131_072;
+    let plane_bytes = DECLARED_PAGES * PAGE_WIDTH;
+    let p = plan(
+        vec![alloc("mla-kv", 0x10_0000_0000, 0, plane_bytes)],
+        vec![
+            selector_buf(
+                "cache.mla_kv",
+                "mla-kv",
+                plane_bytes,
+                &[DECLARED_PAGES, PAGE_WIDTH],
+            ),
+            page_table(&[256, 512]),
+        ],
+        0,
+    );
+
+    let budget = 12 * GIB;
+    let cap_default = default_plane_cap_bytes(budget, None);
+    assert_eq!(cap_default, u64::MAX);
+    let (cap, clamp) = capped_plane_bytes_with_state(&p, cap_default, budget, None, 0).unwrap();
+    assert_eq!(clamp, None);
+    let layout = declared_plane_layout(&p, cap);
+    assert_eq!(layout.declared.pages, budget / PAGE_WIDTH);
+    assert!(layout.declared.pages > 110_000);
+}
+
+/// When neither `--cache-gib` nor `cuMemGetInfo()` is available, preserve the
+/// legacy `2 GiB` per-plane safety ceiling; when `free` fits the full declared
+/// single-plane capacity, map the full declared capacity without clamping.
+#[test]
+fn default_plane_cap_fallback_and_unclamped_single_plane_capacity() {
+    assert_eq!(default_plane_cap_bytes(0, None), FALLBACK_PLANE_CAP);
+    assert_eq!(default_plane_cap_bytes(4 * GIB, None), u64::MAX);
+    assert_eq!(default_plane_cap_bytes(0, Some(8 * GIB)), u64::MAX);
+
+    const PAGE_WIDTH: u64 = 113_920;
+    const DECLARED_PAGES: u64 = 32_768; // ~3.48 GiB (> 2 GiB, < 16 GiB free)
+    let plane_bytes = DECLARED_PAGES * PAGE_WIDTH;
+    let p = plan(
+        vec![alloc("mla-kv", 0x10_0000_0000, 0, plane_bytes)],
+        vec![
+            selector_buf(
+                "cache.mla_kv",
+                "mla-kv",
+                plane_bytes,
+                &[DECLARED_PAGES, PAGE_WIDTH],
+            ),
+            page_table(&[64, 512]),
+        ],
+        0,
+    );
+
+    let free = 16 * GIB;
+    let cap_default = default_plane_cap_bytes(0, Some(free));
+    let (cap, clamp) = capped_plane_bytes_with_state(&p, cap_default, 0, Some(free), 0).unwrap();
+    assert_eq!(clamp, None);
+    let layout = declared_plane_layout(&p, cap);
+    assert_eq!(layout.declared.pages, DECLARED_PAGES);
 }

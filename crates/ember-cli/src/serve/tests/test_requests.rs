@@ -1,7 +1,104 @@
 //! The request-level test switches behind `--allow-test-requests`
-//! .
+//! (`serve/test_requests.rs`, docs/49).
 use super::*;
 use crate::mtp_serve::SpecSampler;
+
+#[test]
+fn packed_mask_default_admits_auto_native_tools_and_refuses_unmasked_dense_controls() {
+    use crate::packed_mask_contract::Layout;
+
+    let path = "/v1/chat/completions";
+    let mut request = native_tool_request(true, "auto");
+    request["prompt"] = serde_json::json!([1]);
+    request["max_tokens"] = serde_json::json!(8);
+    request["stream"] = serde_json::json!(true);
+    let body = serde_json::to_vec(&request).unwrap();
+    for supported in [false, true] {
+        let mut serving = replay_serving(false, &[], false);
+        serving.chat = super::native::recorded_native_frontend();
+        serving.mtp = true;
+        serving.mtp_catalog = Some(mtp_seam_catalog().with_sampler(SpecSampler::GatheredLogits));
+        let layout = supported.then_some(Layout {
+            batch: 1,
+            depth: 7,
+            width: 8,
+            words: serving.tokenizer.id_bound().div_ceil(32),
+            drafts_va: 1024,
+            mask_va: 2048,
+        });
+        if supported {
+            // Implicit loss of split execution must refuse an attested packed-mask ABI.
+            assert!(packed_masks_for_boot(layout, false, &serving.tokenizer).is_err());
+        }
+        serving.packed_masks = packed_masks_for_boot(layout, true, &serving.tokenizer).unwrap();
+        let (conn, _client) = pair();
+        let admitted = serving
+            .admit_one_attempt(
+                conn.stream,
+                "POST",
+                path,
+                &body,
+                "",
+                0,
+                &mut [],
+                RefusalReply::Deferred,
+                true,
+                false,
+                None,
+            )
+            .unwrap();
+        let AdmissionAttempt::Lane(lane) = admitted else {
+            panic!("a native auto tool request must admit");
+        };
+        assert!(lane.native.is_some());
+        assert_eq!(lane.needs_packed_mask(), supported);
+        assert_eq!(
+            serving.requires_spec_checkpoint(64, false, lane.needs_packed_mask()),
+            supported
+        );
+
+        // An explicit dense-only control cannot silently remove the mask.
+        serving.allow_test_requests = true;
+        let mut dense = request.clone();
+        dense["ember_test"] = serde_json::json!({"mtp": false});
+        let input = chat_input(&serving, &serving.tokenizer, &dense, path);
+        if supported {
+            let error = input.err().expect("the requested sampler is incompatible");
+            assert!(error.is::<SamplingRefusal>(), "{error:#}");
+        } else {
+            assert!(input.unwrap().native.is_some());
+        }
+    }
+}
+
+#[test]
+fn packed_mask_reader_misses_a_dense_checkpoint_outside_the_speculation_cohort() {
+    let mut serving = pooled_hit_serving(16, 8);
+    serving.mtp = true;
+    serving.mtp_costs.cohort_mask_limit = 4;
+    declare_restore_graph(&mut serving);
+    let _lease = store_pooled_entry(&mut serving, (0..64).collect(), 1, 64, 8, StateArm::Dense);
+    let continuation: Vec<_> = (0..96).collect();
+    let admission = serving
+        .prefix_admit_with_cohort_arm(
+            PrefixRoute::ChatCompletions,
+            &[],
+            0,
+            &continuation,
+            8,
+            false,
+            false,
+            &[],
+            false,
+            PrefixOwnership::Single,
+            0,
+            true,
+            serving.requires_spec_checkpoint(64, false, true),
+        )
+        .expect("a wrong-arm hit must become a normal full prefill");
+    assert_eq!(admission.resume.prefix_len, 0);
+    assert_ne!(admission.checkpoint_arm, Some(StateArm::Dense));
+}
 
 /// A replay serving that opted into the request-level test switches.
 fn allowed_serving(tokens: &[u32]) -> Serving {
@@ -395,6 +492,7 @@ fn a_cache_bypass_plans_the_cacheless_mtp_ladder() {
                 &[],
                 false,
                 false,
+                false,
                 PrefixOwnership::Single,
                 true,
                 test,
@@ -582,6 +680,7 @@ fn a_plain_single_request_keeps_the_mask_off_dense_reader() {
             false,
             false,
             &[],
+            false,
             false,
             false,
             PrefixOwnership::Single,
@@ -938,6 +1037,7 @@ fn a_filtered_single_request_restores_a_dense_checkpoint_under_the_mask() {
             &[],
             false,
             false,
+            false,
             PrefixOwnership::Single,
             true,
             TestControls::default(),
@@ -995,6 +1095,7 @@ fn a_logprob_single_request_restores_a_dense_checkpoint_under_the_mask() {
             &[],
             false,
             false,
+            false,
             PrefixOwnership::Single,
             true,
             TestControls::default(),
@@ -1016,6 +1117,7 @@ fn a_logprob_single_request_restores_a_dense_checkpoint_under_the_mask() {
             &[],
             false,
             true,
+            false,
             PrefixOwnership::Single,
             true,
             TestControls::default(),
@@ -1073,9 +1175,9 @@ fn a_responses_request_records_its_output_budget_shape() {
             let mut serving = replay_serving(false, &tokens, false);
             serving.contract = contract;
             serving.metrics.request_log = Some(std::sync::Arc::new(
-                crate::request_capture::RequestLog::for_test(
+                crate::dogfood::RequestLog::for_test(
                     &path,
-                    crate::request_capture::REQUEST_LOG_ROTATE_BYTES,
+                    crate::dogfood::REQUEST_LOG_ROTATE_BYTES,
                     "cpu-responses",
                 )
                 .expect("open request log"),

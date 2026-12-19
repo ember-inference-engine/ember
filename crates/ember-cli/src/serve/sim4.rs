@@ -44,14 +44,11 @@ mod self_test_tests;
 #[cfg(test)]
 mod wide;
 #[cfg(test)]
-pub(crate) use wide::{decode_spec_replay, replay_width_one_cover};
+pub(crate) use wide::{decode_spec_replay, replay_width_one_cover, SimWideSpec};
 
 #[cfg(test)]
 mod hooks;
 
-/// The clock seam is the one hook a sibling module (`launch_plan`) calls.
-#[cfg(test)]
-pub(crate) use hooks::clock_deadline_passed;
 #[cfg(test)]
 pub(super) use hooks::*;
 
@@ -61,7 +58,9 @@ pub(super) mod sim;
 
 #[cfg(test)]
 mod tests {
-    use super::sim::{assert_replay, run_replay, synthetic_trace, Session, SimConfig, Turn};
+    use super::sim::{
+        assert_replay, csv_trace, run_replay, synthetic_trace, Session, SimConfig, Turn,
+    };
 
     /// One small four-rank continuous replay: two sessions, two turns each, no
     /// injected failures. It proves the whole chain (world front → four real
@@ -166,6 +165,188 @@ mod tests {
         assert!(
             deferred > 0,
             "no segment deferred to a terminal chunk: {first:?}"
+        );
+    }
+
+    /// The official package `2f5e650a`
+    /// (`local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE`, gb202) ships a
+    /// signed `ModelContract` byte-identical to the tree's `39dbfb93` fixture.
+    /// This replay installs those 171 real graph records and the package's
+    /// 8,192-token default chunk, then drives two sessions whose prompts cross
+    /// that chunk. Every rank must drive the same ladder: encoder-only
+    /// `prefill*` chunks closed by a real `terminal_prefill*` record, with
+    /// `prefill8192` at least once, and decode launches after every answered
+    /// turn's terminal chunk.
+    #[test]
+    fn sim4_serves_the_official_2f5e650a_ladder() {
+        let config = SimConfig {
+            sessions: 2,
+            speed: 60,
+            hang_ups: 0,
+            refusals: 0,
+            official_contract: true,
+            // The wave front, as above: both first turns form one wave, so the
+            // real four-rank prefill path runs for both lanes, and every later
+            // turn is its own wave with its own ladder.
+            continuous: false,
+            initial_cohort: 2,
+            ..SimConfig::default()
+        };
+        // Every prompt crosses the package's 8,192-token chunk; the second
+        // turn is one more full conversation (the replay is uncached), so it
+        // crosses it again.
+        let prompt = |id: usize, turn: usize| 12_000 + id * 2_000 + turn * 8_000;
+        let trace: Vec<Session> = (0..config.sessions)
+            .map(|id| Session {
+                id,
+                turns: vec![
+                    Turn {
+                        at: 0.0,
+                        prompt_tokens: prompt(id, 0),
+                        output: 6,
+                    },
+                    Turn {
+                        at: 10.0,
+                        prompt_tokens: prompt(id, 1),
+                        output: 6,
+                    },
+                ],
+            })
+            .collect();
+        let outcome = run_replay(&config, &trace).expect("the replay boots");
+        assert_replay(&outcome);
+        let official = crate::contract_stage::terminal_39dbfb93_contract();
+        let real: std::collections::BTreeSet<String> = official
+            .graphs
+            .iter()
+            .map(|graph| graph.name.clone())
+            .collect();
+        assert_eq!(real.len(), 171, "the official export's graph records");
+        let first = &outcome.prefills[0];
+        for (rank, prefills) in outcome.prefills.iter().enumerate() {
+            assert_eq!(
+                prefills, first,
+                "rank {rank} drove a different prefill ladder"
+            );
+        }
+        eprintln!("[ sim4 ] official 2f5e650a prefill ladder (every rank): {first:?}");
+
+        // Each slot's transcript is cut at its non-prefill launches (`init1`,
+        // `restore1`, `snapshot1`) into segments of prefill rungs. A segment
+        // is encoder-only `prefill<cap>` chunks closed by one complete
+        // `terminal_prefill<cap>`, and every launch must be a record the
+        // official contract really declares.
+        let mut deferred = 0;
+        let mut segments = 0;
+        let mut saw_8192 = false;
+        let slots: std::collections::BTreeSet<i64> = first.iter().map(|(slot, _)| *slot).collect();
+        assert!(!slots.is_empty(), "nothing prefilled: {first:?}");
+        for slot in slots {
+            let ladder: Vec<&str> = first
+                .iter()
+                .filter(|(at, _)| *at == slot)
+                .map(|(_, graph)| graph.as_str())
+                .collect();
+            let mut slot_segments = 0;
+            for segment in ladder
+                .split(|graph| !graph.contains("prefill"))
+                .filter(|segment| !segment.is_empty())
+            {
+                let (last, encoder_only) = segment.split_last().expect("a non-empty segment");
+                assert!(
+                    last.starts_with("terminal_prefill"),
+                    "slot {slot} segment {segment:?} does not close on a terminal chunk"
+                );
+                assert!(
+                    encoder_only
+                        .iter()
+                        .all(|graph| graph.starts_with("prefill")),
+                    "slot {slot} segment {segment:?} launches a terminal chunk early"
+                );
+                for graph in segment {
+                    assert!(
+                        real.contains(*graph),
+                        "slot {slot} names {graph}, which the official contract does not declare"
+                    );
+                    saw_8192 |= *graph == "prefill8192";
+                }
+                deferred += usize::from(!encoder_only.is_empty());
+                slot_segments += 1;
+            }
+            assert!(
+                slot_segments > 0,
+                "slot {slot} prefilled no segment: {ladder:?}"
+            );
+            segments += slot_segments;
+        }
+        // Each session's cold turn is a full ladder above 8,192 tokens, so a
+        // run in which both initial lanes really prefilled has at least two
+        // deferred segments; one is not enough.
+        assert!(
+            segments >= 2 && deferred >= 2,
+            "both initial lanes must defer a terminal chunk ({segments} segments, \
+             {deferred} deferred): {first:?}"
+        );
+        assert!(saw_8192, "no segment crossed 8,192 tokens: {first:?}");
+
+        // Decode follows each terminal chunk. The gate transcript records the
+        // decode launches but not the slot they serve, so the per-session
+        // proof is the answered turn: a 200 whose content is longer than the
+        // terminal chunk's single token came from decode launches after it.
+        let decodes = outcome.launches[0]
+            .iter()
+            .filter(|(_, _, graph)| graph.starts_with("decode"))
+            .count();
+        assert!(
+            decodes > 0,
+            "no decode launch followed the prefills: {:?}",
+            outcome.launches[0]
+        );
+        for session in 0..2 {
+            for turn in 0..2 {
+                let exchange = outcome
+                    .exchanges
+                    .iter()
+                    .find(|exchange| exchange.session == session && exchange.turn == turn)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "session {session} turn {turn} never ran: {:?}",
+                            outcome.exchanges
+                        )
+                    });
+                assert_eq!(
+                    exchange.status,
+                    Some(200),
+                    "session {session} turn {turn}: {:?}",
+                    outcome.exchanges
+                );
+                assert!(
+                    exchange.prompt_tokens > 8_192,
+                    "session {session} turn {turn} prompted only {} tokens",
+                    exchange.prompt_tokens
+                );
+                assert!(
+                    exchange.answer_len > 1,
+                    "session {session} turn {turn} read {} content bytes: the terminal \
+                     chunk's one token and no decode",
+                    exchange.answer_len
+                );
+            }
+        }
+        eprintln!(
+            "[ sim4 ] official 2f5e650a: {decodes} decode launches; \
+             exchanges (session, turn, status, prompt, content): {:?}",
+            outcome
+                .exchanges
+                .iter()
+                .map(|exchange| (
+                    exchange.session,
+                    exchange.turn,
+                    exchange.status,
+                    exchange.prompt_tokens,
+                    exchange.answer_len
+                ))
+                .collect::<Vec<_>>()
         );
     }
 
@@ -319,7 +500,7 @@ mod tests {
     /// loaded debug host can exceed both without a result change, and the
     /// replay watchdog is the liveness bound that names the stuck ranks.
     #[test]
-    fn sim4_replays_the_synthetic_deployment_window() {
+    fn sim4_replays_the_synthetic_fleet_window() {
         let config = SimConfig::ci();
         let trace = synthetic_trace(&config);
         assert_eq!(trace.len(), 21, "21 sessions start inside the window");
@@ -332,14 +513,80 @@ mod tests {
             outcome.misses
         );
     }
+
+    /// The acceptance trace, when a cell places it: `SIM4_TRACE` names the CSV.
+    /// Never committed: the file carries internal cell and session names.
+    #[test]
+    #[ignore = "needs the internal fleet-usage.csv export: set SIM4_TRACE"]
+    fn sim4_replays_the_acceptance_trace() {
+        let path = std::env::var("SIM4_TRACE").expect("SIM4_TRACE names fleet-usage.csv");
+        // The acceptance window is a clean run by default: the fault
+        // injections have their own tests. `SIM4_FAULTS=1` restores the
+        // default four hang-ups and two refusals for a stress replay.
+        let mut config = SimConfig {
+            hang_ups: 0,
+            refusals: 0,
+            skew_ms: 0,
+            ..SimConfig::default()
+        };
+        if std::env::var("SIM4_FAULTS").is_ok() {
+            config.hang_ups = SimConfig::default().hang_ups;
+            config.refusals = SimConfig::default().refusals;
+            config.skew_ms = SimConfig::default().skew_ms;
+        }
+        if let Ok(speed) = std::env::var("SIM4_SPEED") {
+            config.speed = speed.parse().unwrap_or(config.speed);
+        }
+        if let Ok(cap) = std::env::var("SIM4_CAP") {
+            config.output_cap = cap.parse().unwrap_or(config.output_cap);
+        }
+        let window: u64 = std::env::var("SIM4_WINDOW")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(360);
+        let sessions = std::env::var("SIM4_SESSIONS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(21usize);
+        let trace = csv_trace(std::path::Path::new(&path), window, sessions)
+            .expect("the acceptance trace parses");
+        assert_eq!(
+            trace.len(),
+            sessions.min(21),
+            "the busiest window holds the requested sessions"
+        );
+        let outcome = run_replay(&config, &trace).expect("the replay boots");
+        assert_replay(&outcome);
+        if config.hang_ups == 0 {
+            assert_eq!(
+                outcome.exchanges.len(),
+                trace
+                    .iter()
+                    .map(|session| session.turns.len())
+                    .sum::<usize>(),
+                "the clean replay must finish every recorded turn"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
-mod untagged {
+mod issue464 {
     use super::sim::{assert_replay, run_replay, synthetic_trace, SimConfig};
 
-    /// A cohort reaching a rank without the world front's tag must be
-    /// refused before it can park a shared gate waiting for a matching peer.
+    /// The replay-6 shape on CPU: four ranks, continuous admission, one long
+    /// wave, and a cohort that reaches two ranks' own ports without the world
+    /// front's tag (`UNTAGGED_WAVE`, `u64::MAX`). Before #466 the untagged
+    /// cohort voted at the world launch gate with an identity no tagged wave
+    /// could pair; the gate parked until its deadline and poisoned the world
+    /// (#464). With #466 the cohort is refused before any gate entry and the
+    /// world stays up.
+    ///
+    /// This is the acceptance regression. It failed on the pre-#466 base with
+    /// `rank 0 waiting at wave 18446744073709551615 entry 51 'vote'; rank 1/2/3
+    /// at wave 2 entry 50 'decode1'`, the exact dump replay 6 printed, and
+    /// passes on #466's merge (`7f7d8ae3`). It runs in CI now that the fix is
+    /// on main.
     #[test]
     fn an_untagged_cohort_does_not_split_the_world() {
         let config = SimConfig {
@@ -513,8 +760,17 @@ mod modes {
     /// ranks retire it through the plan, the sibling turns still answer, and no
     /// rank leaves the launch stream.
     ///
-    /// Ignored: an announced two-lane wave can lose a lane before it reaches
-    /// a rank's queue. Run serially to reproduce the resulting closed port.
+    /// Ignored: it is a timing-sensitive reproducer, not a gate. It passed 5/5
+    /// at `6e114e1d`; at `9d074b89` and `15eb954e` it failed two or three of
+    /// five serial runs. A lane of an announced two-lane wave does not reach
+    /// that rank's queue: all four ranks log `Lost { present: 1 }`, the ranks
+    /// bail, and the world front reads the closed rank port as `response has no
+    /// header terminator`. `send_wave_continuous` already re-checks
+    /// `admission.is_canceled` after both a parse failure and a read failure,
+    /// so this is not the cancel/delivery race the first draft claimed; the
+    /// front-side loss itself is unexplained, and no `world_proxy` fix is
+    /// claimed. Run it serially with `tools/sim4 --ignored`; the seeded CI trace
+    /// and the #464 regression are the gates.
     #[test]
     #[ignore = "timing-sensitive front lane loss; run serially as a reproducer"]
     fn sim4_replays_a_window_with_client_hang_ups() {
@@ -890,7 +1146,7 @@ mod fuzz {
     /// fail their wave typed with the world up: a rank-local sampled read that
     /// leaves the plan settles the lane on that rank alone, its reduced-cohort
     /// vote meets its peers' launch at the same gate entry, and that
-    /// pre-launch disagreement is wave-scoped; a rank-local
+    /// pre-launch disagreement is wave-scoped (`#998`); a rank-local
     /// publication miss is retired by the boundary plan on every rank. Neither
     /// is a wrong answer. `page-growth` is a plan-owned early end;
     /// `pending-joins` and `cache-lookup` are plan-agreed clean runs; the clock
@@ -907,7 +1163,7 @@ mod fuzz {
     /// The config for one fast cell: seed 0 for every cell. The 32-lane C32
     /// clock cell runs one turn instead of two: the failed wave is then the
     /// only cohort, so the seam's typed-503 verdict cannot be masked by the
-    /// join-cohort hang. The join cohort stays covered by the other five
+    /// #508 join-cohort hang. The join cohort stays covered by the other five
     /// C32 cells and by the ignored full sweep, which fails on the hang.
     fn fast_config(shape: &str, base: &SimConfig, input: RankLocalInput) -> SimConfig {
         let mut config = SimConfig {
@@ -1022,12 +1278,12 @@ mod fuzz {
         );
     }
 
-    /// The known hang, pinned as the bounded diagnostic: seed 0 on the
+    /// The known #508 hang, pinned as the bounded diagnostic: seed 0 on the
     /// 32-lane C32 shape fails the wave typed, then leaves the joining cohort
     /// unanswered. The watchdog snapshot must name every rank. This is
-    /// ignored until the joining cohort is answered.
+    /// ignored until #508 fixes the hang and the verdict stops being `hang`.
     #[test]
-    #[ignore = "the C32 clock seed 0 join-cohort hang; pins the bounded stuck-ranks failure"]
+    #[ignore = "#508: the C32 clock seed 0 join-cohort hang; pins the bounded stuck-ranks failure"]
     fn the_known_clock_hang_fails_bounded_with_stuck_ranks() {
         let base = SimConfig {
             gate_timeout_ms: 5_000,
@@ -1074,7 +1330,7 @@ mod fuzz {
     ///
     /// Ignored: it is an exploration sweep, not the PR gate. Set
     /// `SIM4_FUZZ_SEEDS` (default 4) for the band and run
-    /// `cargo test -p ember-cli sim4_fuzzes_rank_local_inputs -- --ignored --nocapture`.
+    /// `tools/sim4 --ignored sim4_fuzzes_rank_local_inputs --nocapture`.
     #[test]
     #[ignore = "the rank-local fuzzer: set SIM4_FUZZ_SEEDS and run --nocapture"]
     fn sim4_fuzzes_rank_local_inputs() {
@@ -1252,7 +1508,7 @@ mod fuzz {
 
 #[cfg(test)]
 mod trace_tests {
-    use super::sim::{synthetic_trace, SimConfig};
+    use super::sim::{csv_trace, run_replay, synthetic_trace, SimConfig};
 
     /// The seeded synthetic trace is a function of its seed: two runs produce
     /// the same sessions, and a different seed moves them.
@@ -1277,6 +1533,113 @@ mod trace_tests {
         assert!(
             a.iter().any(|session| session.turns.len() > 1),
             "no session has a continuation"
+        );
+    }
+
+    /// The fleet export reader picks the busiest window, groups sessions, and
+    /// maps `prompt = input + cache_read`; cell and session names are internal
+    /// keys only.
+    #[test]
+    fn the_export_reader_rebuilds_sessions() {
+        let path = std::env::temp_dir().join(format!("sim4-trace-{}.csv", std::process::id()));
+        let text = "cell,session,timestamp,input,cache_read,cache_write,output,reasoning\n\
+                    internal-a,2026-11-12T07-22-38-935Z,2026-11-12T07:22:40.577Z,100,400,0,10,0\n\
+                    internal-a,2026-11-12T07-22-38-935Z,2026-11-12T07:22:50.577Z,50,500,0,10,0\n\
+                    internal-b,2026-11-12T07-23-00-000Z,2026-11-12T07:22:41.577Z,200,300,0,10,0\n\
+                    internal-b,2026-11-12T07-23-00-000Z,2026-11-12T07:22:52.577Z,100,400,0,10,0\n";
+        std::fs::write(&path, text).expect("write trace fixture");
+        let sessions = csv_trace(&path, 60, 2).expect("the export parses");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(sessions.len(), 2, "two sessions in the window");
+        assert_eq!(sessions[0].turns.len(), 2);
+        assert_eq!(sessions[1].turns.len(), 2);
+        let mut prompts: Vec<usize> = sessions
+            .iter()
+            .flat_map(|session| session.turns.iter().map(|turn| turn.prompt_tokens))
+            .collect();
+        prompts.sort_unstable();
+        assert_eq!(prompts, vec![500, 500, 500, 550]);
+        assert!(
+            sessions[0].turns[1].at > sessions[0].turns[0].at,
+            "the continuation kept its timestamp"
+        );
+    }
+
+    /// Keep the rehearsal front alive until its stop file appears. The test
+    /// binary is started by `tools/gpu-run --rehearse`; the runner owns the
+    /// lifetime and sends SIGINT after the cells, so a missing stop file is
+    /// not a hang the card queue can inherit.
+    fn rehearsal_front_wait(_port: u16) -> anyhow::Result<()> {
+        let stop = std::env::var_os("SIM4_REHEARSE_STOP")
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("SIM4_REHEARSE_STOP is not set"))?;
+        while !stop.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        Ok(())
+    }
+
+    /// The CPU front `tools/gpu-run --rehearse` starts instead of an `ember
+    /// serve` boot on cards: four production replay ranks, the production
+    /// world front, no device launch, bound to the port the run file rendered.
+    #[test]
+    #[ignore = "CPU rehearsal front for tools/gpu-run --rehearse"]
+    fn sim4_rehearsal_front() {
+        let raw =
+            std::env::var("SIM4_REHEARSE_PORT").expect("SIM4_REHEARSE_PORT names the front port");
+        let port: u16 = raw.parse().expect("SIM4_REHEARSE_PORT is a port");
+        // The dedicated F1 C32 runfile sets this switch only for its own
+        // rehearsal cell. Stock `--rehearse` runs stay on the dense front.
+        let f1 = std::env::var_os("SIM4_REHEARSE_F1").is_some();
+        let wide_spec = f1.then(|| std::sync::Arc::new(super::wide::SimWideSpec::rehearsal()));
+        let config = SimConfig {
+            sessions: 0,
+            turns: 0,
+            speed: 1,
+            prefill_ms: 0,
+            decode_ms_min: 0,
+            decode_ms_max: 0,
+            skew_ms: 0,
+            hang_ups: 0,
+            refusals: 0,
+            untagged_rows: 0,
+            allow_ignore_eos: true,
+            native_tools: true,
+            read_timeout_secs: 0,
+            gate_timeout_ms: 60_000,
+            replay_timeout_secs: 86_400,
+            front_port: Some(port),
+            complete_graphs: true,
+            probe_front: Some(rehearsal_front_wait),
+            wide_spec,
+            // The F1 cell is one initial 32-lane cohort: continuous admission
+            // keeps the runner probes on the single path, and a long initial
+            // gather holds the 32 cell bodies until they form one Initial
+            // cohort. Stock rehearsal runs keep the existing defaults.
+            gather_ms: if f1 { 5_000 } else { 2 },
+            ..SimConfig::default()
+        };
+        let outcome = run_replay(&config, &[]).expect("the rehearsal front boots");
+        assert!(
+            outcome.abort_reason.is_none(),
+            "the rehearsal world aborted: {:?}",
+            outcome.abort_reason
+        );
+    }
+
+    /// An export with no measured turn is an input error, not an index panic.
+    #[test]
+    fn an_export_without_a_measured_turn_is_an_error() {
+        let path =
+            std::env::temp_dir().join(format!("sim4-empty-trace-{}.csv", std::process::id()));
+        let text = "cell,session,timestamp,input,cache_read,cache_write,output,reasoning\n\
+                    internal-a,2026-11-12T07-22-38-935Z,2026-11-12T07:22:40.577Z,100,400,0,0,0\n";
+        std::fs::write(&path, text).expect("write trace fixture");
+        let error = csv_trace(&path, 60, 2).expect_err("a zero-output row is not a measured turn");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            format!("{error:#}").contains("no measured turn"),
+            "{error:#}"
         );
     }
 }

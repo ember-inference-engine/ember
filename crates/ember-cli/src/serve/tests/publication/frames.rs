@@ -1,3 +1,4 @@
+//! The `publication` frames tests; split out of `publication.rs` unchanged.
 use super::*;
 
 /// The streaming publisher builds into the lane's buffer and moves it to the
@@ -140,6 +141,86 @@ fn the_protocol_publisher_sends_the_rendered_frames_from_one_buffer() {
         .recv_timeout(std::time::Duration::from_secs(2))
         .expect("the writer receives the publication");
     assert_eq!(bytes, expected, "the protocol frames' bytes changed");
+}
+
+#[test]
+fn usage_only_chat_publication_reuses_the_lane_frame() {
+    let (conn, _client) = pair();
+    let mut lane = test_live(conn);
+    lane.continuous_usage_stats = true;
+    lane.tool = true; // The grammar withholds content until the tool-call tail.
+    lane.out.push(1);
+    let tokenizer = wire_tokenizer();
+    let mut expected = Vec::new();
+    write_sse_usage(
+        &mut expected,
+        &lane.chunk,
+        lane.chat_stream_usage().unwrap(),
+    )
+    .unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    lane.sink.begin_sse().unwrap();
+    lane.sink.set_writer(StreamOut::spawn_with(4, move |frame| {
+        tx.send(frame.to_vec()).unwrap();
+        Ok(())
+    }));
+    lane.sink.recycle_frame(Vec::with_capacity(512));
+    let (count, ()) = crate::serve::tests::alloc_probe::count_allocations(|| {
+        stream_delta(&mut lane, &tokenizer, false).unwrap();
+    });
+    assert_eq!(
+        count.allocations, 0,
+        "a warmed usage frame is built in place"
+    );
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+        expected
+    );
+    assert_eq!(lane.stream_usage_sent, 1);
+}
+
+/// A C64 chat tail can include an ITL sample for every publication. Serialize
+/// the finish, usage and sentinel in place and hand off that very allocation.
+#[test]
+fn chat_tail_with_timing_samples_is_one_owned_frame() {
+    let (conn, _client) = pair();
+    let mut lane = test_live(conn);
+    lane.sent_role = true;
+    lane.include_usage = true;
+    lane.continuous_usage_stats = false;
+    let resp = serde_json::json!({
+        "choices": [{"finish_reason":"tool_calls"}],
+        "usage": {"prompt_tokens": 65536, "completion_tokens": 1025},
+        "ember": {"itl_ms": vec![12.125; 1024]},
+    });
+    let mut expected = Vec::new();
+    write_sse_tail(&mut expected, &resp, &lane.chunk, true, true, false, false);
+    write_sse_done(&mut expected).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    lane.sink.set_writer(StreamOut::spawn_with(1, move |frame| {
+        tx.send((frame.as_ptr() as usize, frame.to_vec())).unwrap();
+        Ok(())
+    }));
+    let frame = Vec::with_capacity(expected.len());
+    let ptr = frame.as_ptr() as usize;
+    lane.sink.recycle_frame(frame);
+    let _ = crate::serve::host_trace::armed();
+    let (cost, ()) = crate::serve::tests::alloc_probe::count_allocations(|| {
+        crate::serve::publication::publish_stream_tail(
+            &mut lane,
+            LaneReplyRoute::ChatFinal,
+            &resp,
+            None,
+        )
+        .unwrap();
+    });
+    assert_eq!(cost.allocations, 0);
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+        (ptr, expected)
+    );
 }
 
 /// The typed chat chunk serializer emits the exact bytes the insertion-ordered

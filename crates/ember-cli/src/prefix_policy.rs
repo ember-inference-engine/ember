@@ -1,3 +1,4 @@
+//! PX3 — the pure prefix-reuse eligibility and safe-rollout policy.
 //!
 //! Deterministic, std-only, no I/O: given a generation route and a request's
 //! facts, may it reuse or create a prefix-cache entry, and if not, which stable
@@ -14,6 +15,17 @@
 //! and valid ownership (single path, or measured batch rebinding in a valid
 //! lane).
 //!
+//! Audio is explicitly unsupported: never cached, never made eligible. The
+//! Ollama `/api/chat` and `/api/generate` rows are generation routes served by
+//! exactly the same builders as their OpenAI equivalents: `/api/chat` uses the
+//! chat template of `/v1/chat/completions`, and `/api/generate` uses the
+//! literal prompt path of `/v1/completions`. They therefore pass the same
+//! [`RequestFacts`] identity/ownership judgement, with no route-specific
+//! bypass, exception or refusal reason (docs/99).
+//! Route parsers own protocol validation (for example, `/v1/completions` and
+//! `/v1/messages` refuse image input before staging); a request that reaches
+//! [`decide`] is assumed to have already passed that validation, so this module
+//! judges identity and ownership rather than repeating the HTTP surface.
 //!
 //! [`RolloutMode::Off`] is the current CLI default (unchanged here;
 //! `--prefix-cache` stays off). `Off` turns `Eligible` into `caching_disabled`;
@@ -503,6 +515,8 @@ mod tests {
         }
     }
 
+    /// Ticket clause 5: the request-feature matrix. Each row pins the named
+    /// fact to the named reason.
     fn feature_table() -> [(&'static str, RequestFacts, Decision); 11] {
         let aligned = Geometry::aligned(128);
         [
@@ -566,6 +580,8 @@ mod tests {
         ]
     }
 
+    /// Ticket clause 6: ownership shapes, including lane-0 physicality and the
+    /// lane-check-before-capability order.
     fn batch_table() -> [(&'static str, RequestFacts, Decision); 6] {
         [
             ("single path", RequestFacts::default(), eligible()),
@@ -585,6 +601,8 @@ mod tests {
         ]
     }
 
+    /// Ticket clause 1: six named rows with unique wire paths that round-trip;
+    /// `Unknown` has no path and non-generation endpoints stay unknown.
     #[test]
     fn route_matrix_round_trips_and_rejects_non_generation_paths() {
         assert_eq!(Route::KNOWN.len(), 6);
@@ -618,6 +636,8 @@ mod tests {
         assert!(!Route::Unknown.cache_supported());
     }
 
+    /// Ticket clause 2: every supported route is eligible for text-only facts,
+    /// on both streams.
     #[test]
     fn supported_routes_are_eligible_on_both_streams() {
         for route in SUPPORTED {
@@ -625,6 +645,9 @@ mod tests {
         }
     }
 
+    /// Ticket clause 3: each Ollama generation row is served by the same
+    /// builder as its OpenAI equivalent, so it makes exactly the same decision
+    /// for every feature and ownership fact shape, on both streams.
     #[test]
     fn ollama_rows_mirror_their_openai_equivalents() {
         for (ollama, openai) in [
@@ -646,6 +669,8 @@ mod tests {
         }
     }
 
+    /// Ticket clause 4: an unknown route refuses before any request fact is
+    /// examined, even facts that would otherwise help.
     #[test]
     fn unknown_route_always_refuses_even_with_administrative_facts() {
         for facts in [
@@ -660,16 +685,22 @@ mod tests {
         }
     }
 
+    /// Ticket clause 5: the full request-feature matrix over every supported
+    /// route and both stream variants.
     #[test]
     fn feature_matrix_pins_each_named_reason() {
         run(&feature_table());
     }
 
+    /// Ticket clause 6: ownership shapes across every supported route and both
+    /// stream variants.
     #[test]
     fn batch_shape_matrix_pins_ownership_rules() {
         run(&batch_table());
     }
 
+    /// Ticket clause 7: precedence edge pairs, each asserted directly so a
+    /// reordered policy names the broken pair.
     #[test]
     fn precedence_combinations_are_fixed() {
         let chat = Route::ChatCompletions;
@@ -724,6 +755,8 @@ mod tests {
         check(chat, &owned(4, 4, false), refused(NoSuchLane));
     }
 
+    /// Ticket clause 8: exact metric labels, their uniqueness, and the
+    /// `Decision` wrappers that carry them.
     #[test]
     fn reason_codes_are_stable_metric_labels() {
         for (reason, code) in [
@@ -765,6 +798,8 @@ mod tests {
         assert_eq!(Decision::Eligible.code(), "eligible");
     }
 
+    /// Ticket clause 9: rollout never promotes a decision. `Off` disables
+    /// eligibility; `DefaultOn` preserves every decision, including opt-out.
     #[test]
     fn safe_rollout_never_promotes_to_eligible() {
         let (off, on) = (RolloutMode::Off, RolloutMode::DefaultOn);
@@ -808,6 +843,8 @@ mod tests {
         );
     }
 
+    /// Ticket clause 10: the whole feature table yields the same decision for
+    /// buffered and streaming requests on every supported route.
     #[test]
     fn streaming_invariance_across_feature_matrix() {
         for route in SUPPORTED {

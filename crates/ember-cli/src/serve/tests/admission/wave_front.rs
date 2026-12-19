@@ -5,7 +5,7 @@ fn listener() -> std::net::TcpListener {
     std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind")
 }
 
-/// The earlier check's scenario: the front has one permit, one partial lane
+/// The reviewer's scenario: the front has one permit, one partial lane
 /// holds it, and the next lane of a two-lane wave is refused at accept.
 /// The refusal must be attributed from the request header block and count
 /// as a pre-handoff loss, so `await_announced_wave` returns `Lost` at once
@@ -98,6 +98,8 @@ fn malformed_and_timed_out_tagged_requests_are_pre_handoff_losses() {
         &PENDING,
     );
 
+    // A declared body over the 32 MiB cap is a typed malformed read, but
+    // the header block still names wave 72's only lane.
     let mut malformed = std::net::TcpStream::connect(addr).expect("malformed connect");
     malformed
         .write_all(
@@ -132,6 +134,13 @@ fn malformed_and_timed_out_tagged_requests_are_pre_handoff_losses() {
     );
 }
 
+/// A 27-lane wave whose last four lanes reach rank 1 after its batching
+/// hold has already expired must still launch the complete set on every
+/// rank. This is the #360 §4 shape: the front writes every lane before it
+/// reads any response, so the spread is a write/parse schedule, not a lost
+/// lane. On the base rule (`arrived + hold`, then abort) this test fails
+/// with `wave 41 delivered 23 of 27 lanes; refusing to launch a lane set
+/// the world front did not form`.
 #[test]
 fn a_27_lane_wave_delivered_past_the_hold_launches_the_whole_set_on_every_rank() {
     const LANES: usize = 27;
@@ -417,7 +426,7 @@ fn a_wave_wait_fires_even_when_the_delivery_map_is_held() {
     assert_eq!(outcome, WaveWait::Deadline { present: 0 });
 }
 
-/// The deployment replay's shape on a CPU world: 25 lanes whose declared bodies
+/// The fleet replay's shape on a CPU world: 25 lanes whose declared bodies
 /// are larger than a loopback buffer are announced to four rank fronts,
 /// then the writer parks mid-body (a world front blocked in `write_all`
 /// looks exactly like this from the rank). No lane ever reaches a handoff,

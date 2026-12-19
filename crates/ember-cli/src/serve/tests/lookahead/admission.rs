@@ -1,3 +1,4 @@
+//! The `lookahead` admission tests; split out of `lookahead.rs` unchanged.
 use super::*;
 
 /// C8 lane replacement through the production admission path: a candidate
@@ -39,7 +40,7 @@ fn lease_admission_demotes_a_replacement_to_a_distinct_scratch_row() {
         page_tokens: 1,
         snapshot_row_lo: 5,
         snapshot_pages: &aliases,
-        max_batch: 4,
+        scratch_width: Some(4),
         cached: &mut cached,
         reserved_snapshots: &mut reserved,
         released: &mut released,
@@ -137,7 +138,7 @@ fn the_c9_c13_c8_measured_mechanisms_are_all_live() {
 }
 
 /// A request whose prompt + answer exceeds the declared window is a 400 with
-/// ember's typed context_limit code, not a 500 and not an SSE stream.
+/// ember's typed context_limit code (docs/35), not a 500 and not an SSE stream.
 #[test]
 fn a_context_window_refusal_is_a_400_context_limit() {
     let err = anyhow::Error::new(crate::contract_stage::ContextWindow {
@@ -203,6 +204,9 @@ fn the_addressable_context_is_the_declared_window_bounded_by_the_page_row() {
     assert_eq!(effective_context(0, 1_280, 128), 163_840);
     assert_eq!(effective_context(131_072, 0, 128), 131_072);
     assert_eq!(effective_context(0, 0, 128), 0);
+    // The fleet's 173,843-token warm request fits the package's true
+    // 1,048,576-token window and the 94,045 mapped pages. The wedge the
+    // ticket investigated is the LAUNCHGATE race, not any bound here.
     assert!(
         context_refusal(173_843, 256, 1_048_576, 128, Some(94_045), 0).is_none(),
         "the warm request fits every bound; its wedge is the launch gate, not a rank divergence"
@@ -224,11 +228,11 @@ fn the_addressable_context_is_the_declared_window_bounded_by_the_page_row() {
     assert!(body.contains("163840"), "{body}");
 }
 
-/// A contract boot whose plan has no `page_tables` buffer is
+/// Review 394 B1: a contract boot whose plan has no `page_tables` buffer is
 /// a supported static-slice boot, and it keeps the declared window.
 /// `page_table_reach` answers 1 for the absent buffer (a real row width, not
 /// a sentinel); assigning that 1 as a row bound refused every request longer
-/// than one page. This is the earlier checker's reproduction.
+/// than one page. This is the reviewer's reproduction.
 #[test]
 fn a_boot_without_page_tables_keeps_the_declared_window() {
     let plan = replay_plan();
@@ -259,7 +263,7 @@ fn a_boot_without_page_tables_keeps_the_declared_window() {
 
 /// A prompt no declared prefill bucket can stage is a request error. It used
 /// to unwind as a generic 500 after admission; the client can shorten it.
-/// A streaming single request must decide this before its
+/// Review 394 N1: a streaming single request must decide this before its
 /// SSE header, so the client gets the typed 400 rather than a 200 with one
 /// terminal error frame.
 #[test]
@@ -379,7 +383,7 @@ fn contract_mode_requires_a_declared_window() {
 /// their usual precedence.
 #[test]
 fn a_template_less_boot_selects_contract_staging() {
-    let template = Path::new("capture.log");
+    let template = Path::new("fixtures/frame-protocol-nomtp.log");
     assert!(
         contract_staging_selected(false, None),
         "no template: the declarations are the only staging source"

@@ -21,10 +21,22 @@ use ember_core::{Graph, Metadata, Payload2};
 
 use crate::{RankContext, Session};
 
-/// Number of unique graph names prefetched per bounded boot-seed window.
-/// Keeps peak host RAM bounded while providing enough parallelism across CPU
-/// cores and hiding CPU decode/lower behind GPU `cuGraphInstantiate`/`Upload`.
+/// Number of unique graph names prefetched per bounded boot-seed window (used
+/// by the non-Payload-2 batched fallback and `logprobs_claim` / `queued` paths).
 pub(crate) const SEED_PREFETCH_WINDOW: usize = 8;
+
+/// Maximum number of decoded+lowered graphs kept ahead of the foreground CUDA
+/// thread during streaming Payload-2 prefetch. Bounds peak host RAM while
+/// preventing a single large prefill/vision graph at the head of the queue from
+/// stalling sibling workers behind small decode graphs.
+pub(crate) const SEED_STREAM_INFLIGHT: usize = 24;
+
+/// Maximum number of prebuilt uninstantiated `CUgraph` templates kept ahead of
+/// the foreground rank thread during parallel graph-template construction.
+/// Keeps all streaming workers saturated while capping driver host-graph RAM
+/// (the source `ember_core::Graph` is dropped on the worker as soon as its
+/// `CUgraph` is built).
+pub(crate) const SEED_GRAPH_BUILD_INFLIGHT: usize = 12;
 
 /// Number of unique graph names loaded per chunk in `logprobs_claim` boot
 /// validation so peak host memory stays bounded while parallelizing across cores.
@@ -36,15 +48,49 @@ pub(crate) struct LoadedGraph {
     pub(crate) audit: Option<OwnArgumentAudit>,
 }
 
-/// Outcome of prefetching one unique graph name from Payload-2 on a worker
-/// thread before the main CUDA thread consumes it.
-pub(crate) enum PrefetchedGraph {
-    /// Decoded, parsed, and (for rank sessions) lowered directly from Payload-2.
+/// Off-thread prebuild directive for one contiguous [`SeedRun`].
+#[derive(Debug, Clone)]
+pub(crate) enum RunPrebuildPlan {
+    /// Leave off-thread `CUgraph` construction disabled for this run (e.g. `#gemv`).
+    Skip,
+    /// Single-seed run: build one `CUgraph` template with `lane_attn`, and
+    /// optionally instantiate + destroy the template on the worker thread when
+    /// `allow_instantiate` is true and the VRAM headroom budget permits.
+    Single {
+        lane_attn: bool,
+        allow_instantiate: bool,
+    },
+    /// Multi-seed run sharing one lowered [`Graph`] (e.g. a prefill rung's
+    /// `#lane` and image twins): build one artifact per `(lane_attn, allow_instantiate)`.
+    Multi(Vec<(bool, bool)>),
+}
+
+impl RunPrebuildPlan {
+    pub(crate) fn is_enabled(&self) -> bool {
+        !matches!(self, Self::Skip)
+    }
+}
+
+/// Outcome of streaming one unique graph name from Payload-2 with optional
+/// off-thread `CUgraph` construction/instantiation on the same worker pool.
+pub(crate) enum PrefetchedSeedGraph<'a> {
+    /// Decoded, lowered, and constructed into a `CUgraph` template or
+    /// `CUgraphExec` on a worker thread (the source [`Graph`] has already been
+    /// dropped off-thread).
+    Prebuilt(crate::session::graph_parallel::ReadyPrebuiltGraph<'a>),
+    /// Multi-seed twin run decoded and lowered once, with every variant built
+    /// on the worker thread from the shared [`Graph`] before dropping it.
+    PrebuiltBatch {
+        audit: Option<OwnArgumentAudit>,
+        items: Vec<crate::session::graph_parallel::ReadyPrebuiltGraph<'a>>,
+    },
+    /// Decoded and lowered only (ineligible for off-thread `CUgraph` build or
+    /// parallel build disabled); the rank thread builds it on the main path.
     Ready(LoadedGraph),
-    /// The graph's span is not a direct `MaterializeOp::Resource` step; the
-    /// main thread falls back to `load_graph_for_launch`.
+    /// Not a direct `MaterializeOp::Resource` step; the rank thread falls back
+    /// to `Package::graph*`.
     NeedsFallback,
-    /// Per-graph read/parse/lower error, isolated to this graph name.
+    /// Isolated per-graph read/parse/lower error.
     Err(anyhow::Error),
 }
 
@@ -179,114 +225,291 @@ pub(crate) fn parse_blobs_parallel_with_max_workers(
     })
 }
 
+/// One contiguous run of seed items sharing the same graph name (such as a
+/// prefill rung's `#lane` and image twins), so the graph is decoded, parsed,
+/// and lowered once and immediately dropped after the run is instantiated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SeedRun {
+    pub(crate) name: String,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
+/// Group consecutive items sharing the same graph name into [`SeedRun`]s while
+/// preserving exact item order.
+pub(crate) fn plan_seed_runs<T>(items: &[T], name_of: impl Fn(&T) -> &str) -> Vec<SeedRun> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut runs: Vec<SeedRun> = Vec::with_capacity(items.len());
+    let mut i = 0usize;
+    while i < items.len() {
+        let start = i;
+        let name = name_of(&items[i]);
+        i += 1;
+        while i < items.len() && name_of(&items[i]) == name {
+            i += 1;
+        }
+        runs.push(SeedRun {
+            name: name.to_string(),
+            start,
+            end: i,
+        });
+    }
+    runs
+}
+
 /// Worker count reserved for background Payload-2 prefetch while the foreground
-/// thread is instantiating CUDA graphs: enough to saturate decompression and
-/// protobuf parsing without starving the CUDA driver thread.
+/// thread is instantiating CUDA graphs: shares host CPUs cleanly across all
+/// in-process `--gpus` ranks without starving the CUDA driver threads.
 pub(crate) fn prefetch_worker_budget() -> usize {
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    (cpus / 2).clamp(1, 8)
+    let ranks_in_process = crate::rank_group::installed()
+        .map_or(1, |w| w.degree())
+        .max(1);
+    if ranks_in_process > 1 {
+        (cpus / ranks_in_process).clamp(1, 8)
+    } else {
+        (cpus / 2).clamp(1, 8)
+    }
 }
 
-/// Prefetch one window of unique graph names directly from an authenticated
-/// [`Payload2`] view (and lower them against `lower_plan` for multi-rank
-/// sessions) without borrowing [`Session`].
-pub(crate) fn prefetch_payload2_window(
+/// Stream a list of graph names from an authenticated [`Payload2`] through the
+/// persistent bounded worker pool, additionally constructing uninstantiated
+/// `CUgraph` templates on the same worker threads for every eligible graph when
+/// `prebuilt` is `Some`.
+///
+/// Any unconsumed `CUgraph` templates created ahead of an early stop (SIGINT,
+/// VRAM margin rollback, or probe failure) are destroyed automatically via
+/// [`crate::session::graph_parallel::OwnedPrebuiltGraph::drop`] before this
+/// function returns.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stream_payload2_graphs_prebuilt<'a>(
     p2: &Payload2,
     rank: Option<u32>,
     lower_plan: Option<&LowerPlan<'_>>,
-    unique_names: &[String],
+    names: &[&str],
+    plans: &[RunPrebuildPlan],
+    prebuilt: Option<(
+        ember_cuda::BootGraphContext<'a>,
+        &crate::session::graph_parallel::ParallelGraphBuildContext<
+            ember_cuda::Module,
+            ember_cuda::Function,
+        >,
+    )>,
+    preinst_budget: Option<(
+        &crate::session::graph_parallel::PreinstBudget,
+        &(dyn Fn(usize) -> u64 + Sync),
+    )>,
     cancel: &AtomicBool,
     max_workers: usize,
-) -> Vec<PrefetchedGraph> {
-    if unique_names.is_empty()
-        || cancel.load(Ordering::Acquire)
-        || crate::serve::shutdown::requested()
-    {
-        return Vec::new();
+    max_inflight: usize,
+    mut consume: impl FnMut(
+        usize,
+        PrefetchedSeedGraph<'a>,
+        Option<(std::time::Instant, std::time::Duration)>,
+    ) -> bool,
+) {
+    use crate::session::graph_parallel::{
+        build_compact_graph_artifact_with_backend, OwnedPrebuiltGraph, ReadyPrebuiltGraph,
+    };
+    use ember_core::graph::CompactGraph;
+
+    if names.is_empty() || cancel.load(Ordering::Acquire) || crate::serve::shutdown::requested() {
+        return;
     }
-    let name_refs: Vec<&str> = unique_names.iter().map(String::as_str).collect();
-    match (rank, lower_plan) {
-        (Some(rank_u32), Some(plan)) => {
-            let raw = match p2.read_rank_graphs_direct(rank_u32, &name_refs, max_workers) {
-                Ok(v) => v,
-                Err(e) => {
-                    let msg = e.to_string();
-                    return (0..unique_names.len())
-                        .map(|_| PrefetchedGraph::Err(anyhow::anyhow!("{msg}")))
-                        .collect();
+    let effective_rank = match (rank, lower_plan) {
+        (Some(r), Some(_)) => Some(r),
+        _ => None,
+    };
+
+    enum StreamOutcome<'a> {
+        Prebuilt(ReadyPrebuiltGraph<'a>),
+        PrebuiltBatch {
+            audit: Option<OwnArgumentAudit>,
+            items: Vec<ReadyPrebuiltGraph<'a>>,
+        },
+        Loaded(LoadedGraph),
+    }
+
+    let transform = |idx: usize,
+                     raw: ember_core::payload2::DirectGraphRaw|
+     -> std::result::Result<StreamOutcome<'a>, String> {
+        let prebuild_target =
+            if !cancel.load(Ordering::Acquire) && !crate::serve::shutdown::requested() {
+                match (prebuilt, plans.get(idx)) {
+                    (Some((graph_ctx, build_ctx)), Some(plan))
+                        if plan.is_enabled() && build_ctx.can_build_name(names[idx]) =>
+                    {
+                        Some((graph_ctx, build_ctx, plan))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+        if let Some((graph_ctx, build_ctx, plan)) = prebuild_target {
+            let (compact, audit) = match raw {
+                ember_core::payload2::DirectGraphRaw::Rank(rg) => {
+                    let lplan = lower_plan.expect("rank stream requires LowerPlan");
+                    lplan
+                        .lower_compact(&rg)
+                        .map(|lg| (lg.graph, Some(lg.own_audit)))
+                        .map_err(|e| e.to_string())?
+                }
+                ember_core::payload2::DirectGraphRaw::RankZero(bytes) => {
+                    let compact = CompactGraph::parse(&bytes).map_err(|e| e.to_string())?;
+                    (compact, None)
                 }
             };
-            if cancel.load(Ordering::Acquire) || crate::serve::shutdown::requested() {
-                return Vec::new();
-            }
-            let mut ready_indices: Vec<usize> = Vec::with_capacity(raw.len());
-            let mut ready_graphs: Vec<RankGraph> = Vec::with_capacity(raw.len());
-            let mut out: Vec<Option<PrefetchedGraph>> = (0..raw.len()).map(|_| None).collect();
-            for (idx, item) in raw.into_iter().enumerate() {
-                match item {
-                    Ok(Some(rg)) => {
-                        ready_indices.push(idx);
-                        ready_graphs.push(rg);
+            let active = !cancel.load(Ordering::Acquire) && !crate::serve::shutdown::requested();
+            if active {
+                let name = names[idx];
+                let counts = compact.counts();
+                let template_fits = match preinst_budget {
+                    Some((budget, estimate_fn)) => budget.can_fit_template(estimate_fn(counts.0)),
+                    None => true,
+                };
+                if !template_fits {
+                    return Ok(StreamOutcome::Loaded(LoadedGraph {
+                        graph: Arc::new(compact.into_graph()),
+                        audit,
+                    }));
+                }
+                let reserve_inst = |allow_inst: bool| -> bool {
+                    if !allow_inst {
+                        return false;
                     }
-                    Ok(None) => out[idx] = Some(PrefetchedGraph::NeedsFallback),
-                    Err(e) => out[idx] = Some(PrefetchedGraph::Err(e.into())),
+                    match preinst_budget {
+                        Some((budget, estimate_fn)) => budget.try_reserve(estimate_fn(counts.0)),
+                        None => false,
+                    }
+                };
+                match plan {
+                    RunPrebuildPlan::Skip => {}
+                    RunPrebuildPlan::Single {
+                        lane_attn,
+                        allow_instantiate,
+                    } => {
+                        let do_inst = reserve_inst(*allow_instantiate);
+                        match graph_ctx.with_bound(|builder| {
+                            build_compact_graph_artifact_with_backend(
+                                build_ctx, builder, &compact, name, *lane_attn, do_inst,
+                            )
+                        }) {
+                            Ok(Ok(template)) => {
+                                drop(compact);
+                                return Ok(StreamOutcome::Prebuilt(ReadyPrebuiltGraph {
+                                    counts,
+                                    audit,
+                                    result: Ok(OwnedPrebuiltGraph::new(graph_ctx, template)),
+                                }));
+                            }
+                            Ok(Err(build_err)) => {
+                                drop(compact);
+                                return Ok(StreamOutcome::Prebuilt(ReadyPrebuiltGraph {
+                                    counts,
+                                    audit,
+                                    result: Err(build_err),
+                                }));
+                            }
+                            Err(_) => {
+                                // Context bind failure on the worker: fall through
+                                // cleanly to the rank's main thread.
+                            }
+                        }
+                    }
+                    RunPrebuildPlan::Multi(variants) if !variants.is_empty() => {
+                        let built_all = graph_ctx.with_bound(|builder| {
+                            let mut items = Vec::with_capacity(variants.len());
+                            for &(lane_attn, allow_instantiate) in variants {
+                                let do_inst = reserve_inst(allow_instantiate);
+                                let res = build_compact_graph_artifact_with_backend(
+                                    build_ctx, builder, &compact, name, lane_attn, do_inst,
+                                )
+                                .map(|tpl| OwnedPrebuiltGraph::new(graph_ctx, tpl));
+                                items.push(ReadyPrebuiltGraph {
+                                    counts,
+                                    audit: None,
+                                    result: res,
+                                });
+                            }
+                            items
+                        });
+                        if let Ok(items) = built_all {
+                            drop(compact);
+                            return Ok(StreamOutcome::PrebuiltBatch { audit, items });
+                        }
+                    }
+                    RunPrebuildPlan::Multi(_) => {}
                 }
             }
-            let lowered = plan.lower_batch_with_max_workers(&ready_graphs, max_workers);
-            for (idx, res) in ready_indices.into_iter().zip(lowered) {
-                out[idx] = Some(match res {
-                    Ok(lg) => PrefetchedGraph::Ready(LoadedGraph {
-                        graph: Arc::new(lg.graph),
-                        audit: Some(lg.own_audit),
-                    }),
-                    Err(e) => PrefetchedGraph::Err(e.into()),
-                });
-            }
-            out.into_iter()
-                .map(|slot| slot.expect("every prefetch slot filled"))
-                .collect()
+            return Ok(StreamOutcome::Loaded(LoadedGraph {
+                graph: Arc::new(compact.into_graph()),
+                audit,
+            }));
         }
-        _ => {
-            let raw = match p2.read_graph_blobs_direct(&name_refs, max_workers) {
-                Ok(v) => v,
-                Err(e) => {
-                    let msg = e.to_string();
-                    return (0..unique_names.len())
-                        .map(|_| PrefetchedGraph::Err(anyhow::anyhow!("{msg}")))
-                        .collect();
+
+        // Fallback path (prebuild disabled or ineligible): bound inner workers
+        // to `1` so already-parallel Payload-2 streaming workers never spawn
+        // nested 16-thread parser pools per graph.
+        let (graph, audit) = match raw {
+            ember_core::payload2::DirectGraphRaw::Rank(rg) => {
+                let lplan = lower_plan.expect("rank stream requires LowerPlan");
+                lplan
+                    .lower_with_workers(&rg, 1)
+                    .map(|lg| (lg.graph, Some(lg.own_audit)))
+                    .map_err(|e| e.to_string())?
+            }
+            ember_core::payload2::DirectGraphRaw::RankZero(bytes) => {
+                let graph = Graph::parse_with_workers(&bytes, 1).map_err(|e| e.to_string())?;
+                (graph, None)
+            }
+        };
+        Ok(StreamOutcome::Loaded(LoadedGraph {
+            graph: Arc::new(graph),
+            audit,
+        }))
+    };
+
+    let mut delivered = 0usize;
+    let res = p2.stream_graphs_direct_indexed(
+        effective_rank,
+        names,
+        max_workers,
+        max_inflight,
+        cancel,
+        transform,
+        |idx, item, wait| {
+            delivered = idx + 1;
+            let prefetched = match item {
+                Ok(Some(StreamOutcome::Prebuilt(ready))) => PrefetchedSeedGraph::Prebuilt(ready),
+                Ok(Some(StreamOutcome::PrebuiltBatch { audit, items })) => {
+                    PrefetchedSeedGraph::PrebuiltBatch { audit, items }
                 }
+                Ok(Some(StreamOutcome::Loaded(loaded))) => PrefetchedSeedGraph::Ready(loaded),
+                Ok(None) => PrefetchedSeedGraph::NeedsFallback,
+                Err(msg) => PrefetchedSeedGraph::Err(anyhow::anyhow!("{msg}")),
             };
+            consume(idx, prefetched, wait)
+        },
+    );
+    if let Err(error) = res {
+        let msg = error.to_string();
+        for idx in delivered..names.len() {
             if cancel.load(Ordering::Acquire) || crate::serve::shutdown::requested() {
-                return Vec::new();
+                break;
             }
-            let mut ready_indices: Vec<usize> = Vec::with_capacity(raw.len());
-            let mut ready_blobs: Vec<Vec<u8>> = Vec::with_capacity(raw.len());
-            let mut out: Vec<Option<PrefetchedGraph>> = (0..raw.len()).map(|_| None).collect();
-            for (idx, item) in raw.into_iter().enumerate() {
-                match item {
-                    Ok(Some(bytes)) => {
-                        ready_indices.push(idx);
-                        ready_blobs.push(bytes);
-                    }
-                    Ok(None) => out[idx] = Some(PrefetchedGraph::NeedsFallback),
-                    Err(e) => out[idx] = Some(PrefetchedGraph::Err(e.into())),
-                }
+            if !consume(
+                idx,
+                PrefetchedSeedGraph::Err(anyhow::anyhow!("{msg}")),
+                None,
+            ) {
+                break;
             }
-            let parsed = parse_blobs_parallel_with_max_workers(&ready_blobs, max_workers);
-            for (idx, res) in ready_indices.into_iter().zip(parsed) {
-                out[idx] = Some(match res {
-                    Ok(graph) => PrefetchedGraph::Ready(LoadedGraph {
-                        graph: Arc::new(graph),
-                        audit: None,
-                    }),
-                    Err(e) => PrefetchedGraph::Err(e.into()),
-                });
-            }
-            out.into_iter()
-                .map(|slot| slot.expect("every prefetch slot filled"))
-                .collect()
         }
     }
 }
@@ -349,51 +572,69 @@ pub(crate) fn load_graphs_for_launch_batch_with_meta(
         slot_to_unique.push(u);
     }
 
-    let mut unique_results: Vec<Option<Result<LoadedGraph>>> = if let Some(context) = &s.rank_ctx {
-        load_rank_batch_with_context(&mut s.pkg, meta, &s.pk, namespace, context, &unique_names)
-            .into_iter()
-            .map(Some)
-            .collect()
-    } else {
-        let mut results: Vec<Option<Result<LoadedGraph>>> =
-            (0..unique_names.len()).map(|_| None).collect();
-        match s.pkg.graph_blobs_batch(meta, &s.pk, namespace, &unique_names) {
-            Ok(raw_blobs) => {
-                let mut ok_indices = Vec::with_capacity(raw_blobs.len());
-                let mut ok_blobs = Vec::with_capacity(raw_blobs.len());
-                for (u, res) in raw_blobs.into_iter().enumerate() {
-                    match res {
-                        Ok(bytes) => {
-                            ok_indices.push(u);
-                            ok_blobs.push(bytes);
+    let mut unique_results: Vec<Option<Result<LoadedGraph>>> =
+        (0..unique_names.len()).map(|_| None).collect();
+    let mut pkg_unique_indices: Vec<usize> = Vec::new();
+    let mut pkg_names: Vec<&str> = Vec::new();
+    for (u, &name) in unique_names.iter().enumerate() {
+        if let Some(graph) = s.overlay.as_ref().and_then(|overlay| overlay.graph(name)) {
+            unique_results[u] = Some(Ok(LoadedGraph {
+                graph: Arc::new(graph.clone()),
+                audit: None,
+            }));
+        } else {
+            pkg_unique_indices.push(u);
+            pkg_names.push(name);
+        }
+    }
+
+    if !pkg_names.is_empty() {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(16);
+        if let Some(context) = s.rank_ctx.take() {
+            let batch_res = load_rank_batch_with_context(
+                &mut s.pkg, meta, &s.pk, namespace, &context, &pkg_names,
+            );
+            s.rank_ctx = Some(context);
+            for (u, res) in pkg_unique_indices.into_iter().zip(batch_res) {
+                unique_results[u] = Some(res);
+            }
+        } else {
+            match s.pkg.graph_blobs_batch(meta, &s.pk, namespace, &pkg_names) {
+                Ok(raw_blobs) => {
+                    let mut ok_indices: Vec<usize> = Vec::with_capacity(raw_blobs.len());
+                    let mut ok_blobs: Vec<Vec<u8>> = Vec::with_capacity(raw_blobs.len());
+                    for (u, res) in pkg_unique_indices.into_iter().zip(raw_blobs) {
+                        match res {
+                            Ok(bytes) => {
+                                ok_indices.push(u);
+                                ok_blobs.push(bytes);
+                            }
+                            Err(e) => unique_results[u] = Some(Err(e.into())),
                         }
-                        Err(e) => results[u] = Some(Err(e.into())),
+                    }
+                    let parsed = parse_blobs_parallel_with_max_workers(&ok_blobs, cpus);
+                    for (u, res) in ok_indices.into_iter().zip(parsed) {
+                        unique_results[u] = Some(
+                            res.map(|graph| LoadedGraph {
+                                graph: Arc::new(graph),
+                                audit: None,
+                            })
+                            .map_err(Into::into),
+                        );
                     }
                 }
-                let cpus = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-                    .min(16);
-                let parsed = parse_blobs_parallel_with_max_workers(&ok_blobs, cpus);
-                for (u, res) in ok_indices.into_iter().zip(parsed) {
-                    results[u] = Some(
-                        res.map(|graph| LoadedGraph {
-                            graph: Arc::new(graph),
-                            audit: None,
-                        })
-                        .map_err(Into::into),
-                    );
-                }
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                for result in &mut results {
-                    *result = Some(Err(anyhow::anyhow!("{msg}")));
+                Err(e) => {
+                    let msg = e.to_string();
+                    for u in pkg_unique_indices {
+                        unique_results[u] = Some(Err(anyhow::anyhow!("{msg}")));
+                    }
                 }
             }
         }
-        results
-    };
+    }
 
     let mut remaining = vec![0usize; unique_names.len()];
     for &u in &slot_to_unique {
@@ -529,31 +770,69 @@ mod tests {
     }
 
     #[test]
+    fn plan_seed_runs_groups_adjacent_twins_and_preserves_order() {
+        let seeds = [
+            "init1",
+            "prefill128",
+            "prefill128",
+            "prefill256",
+            "prefill256",
+            "prefill128", // non-adjacent repeat starts a fresh run so peak RAM stays bounded
+            "speculative1x1",
+        ];
+        let runs = plan_seed_runs(&seeds, |s| s);
+        assert_eq!(
+            runs,
+            vec![
+                SeedRun {
+                    name: "init1".into(),
+                    start: 0,
+                    end: 1,
+                },
+                SeedRun {
+                    name: "prefill128".into(),
+                    start: 1,
+                    end: 3,
+                },
+                SeedRun {
+                    name: "prefill256".into(),
+                    start: 3,
+                    end: 5,
+                },
+                SeedRun {
+                    name: "prefill128".into(),
+                    start: 5,
+                    end: 6,
+                },
+                SeedRun {
+                    name: "speculative1x1".into(),
+                    start: 6,
+                    end: 7,
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn parse_blobs_parallel_matches_serial_graph_parse_bit_for_bit() {
-        let graph = |to| Graph {
-            records: vec![ember_core::Record::Edge(ember_core::Edge {
-                from: 0,
-                to,
-                tag: [0; 8],
-            })],
-        };
-        let a = graph(1).encode();
-        let b = graph(2).encode();
-        let first = Graph::parse(&a).unwrap();
-        let second = Graph::parse(&b).unwrap();
+        let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+        let decode1 = std::fs::read(format!("{base}/graph-28-decode1.bin")).unwrap();
+        let vision = std::fs::read(format!("{base}/graph-0-vision16384.bin")).unwrap();
+        let expected_d = Graph::parse(&decode1).unwrap();
+        let expected_v = Graph::parse(&vision).unwrap();
         let blobs = vec![
-            a.clone(),
-            b.clone(),
-            a,
-            b,
+            decode1.clone(),
+            vision.clone(),
+            decode1,
+            vision,
             b"\x01\x00\x00\x00".to_vec(), // truncated bad blob stays isolated
         ];
         let parsed = parse_blobs_parallel_with_max_workers(&blobs, 4);
         assert_eq!(parsed.len(), 5);
-        assert_eq!(parsed[0].as_ref().unwrap().records, first.records);
-        assert_eq!(parsed[1].as_ref().unwrap().records, second.records);
-        assert_eq!(parsed[2].as_ref().unwrap().records, first.records);
-        assert_eq!(parsed[3].as_ref().unwrap().records, second.records);
+        assert_eq!(parsed[0].as_ref().unwrap().records, expected_d.records);
+        assert_eq!(parsed[1].as_ref().unwrap().records, expected_v.records);
+        assert_eq!(parsed[2].as_ref().unwrap().records, expected_d.records);
+        assert_eq!(parsed[3].as_ref().unwrap().records, expected_v.records);
         assert!(parsed[4].is_err(), "corrupt blob must isolate its error");
     }
 }

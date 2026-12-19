@@ -478,7 +478,7 @@ impl Xorshift64Star {
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
-    /// A uniform value in `[0, 1` with 24 random bits.
+    /// A uniform value in `[0, 1)` with 24 random bits.
     fn next_unit_f32(&mut self) -> f32 {
         let bits = (self.next_u64() >> 40) as u32;
         bits as f32 / (1u32 << 24) as f32
@@ -1158,7 +1158,8 @@ mod tests {
     /// The synthetic exact tie, pinned in the reference sampler: greedy
     /// selection, the top-k boundary and the top-p boundary all keep the
     /// lowest token ids, and the answer is the same in every row/batch order
-    /// because no row identity enters the rule.
+    /// because no row identity enters the rule
+    /// (`ember_core::tiebreak`, `docs/130`).
     #[test]
     fn an_exact_tie_takes_the_lowest_id_in_greedy_top_k_and_top_p() {
         let row = all_ones(1);

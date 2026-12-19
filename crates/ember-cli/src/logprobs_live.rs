@@ -17,6 +17,7 @@ use ember_core::logprobs::{
     decode_frame_bounded, frame_slice, LogprobGeometry, TokenLogprob, MAX_LOGPROB_TOKEN_IDS,
 };
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// One submission row's request. `lane` identifies the owner in the caller's
@@ -53,19 +54,25 @@ pub(crate) struct LogprobStaging {
     pub ids: Option<Vec<i32>>,
 }
 
+/// Maximum lane count covered by the zero-allocation bitset shadow fast path
+/// (512 lanes = `[u64; 8]`).
+const FAST_SHADOW_MAX_LANES: usize = 512;
+const FAST_SHADOW_WORDS: usize = FAST_SHADOW_MAX_LANES / 64;
+
 /// Summary returned by [`validate_lanes`] with zero heap allocations.
 struct ValidatedLanes {
     any_requested: bool,
     any_selection_ids: bool,
-    /// When `geometry.lanes <= 64` and no two requesting entries share a slot,
-    /// bit `s` is set iff slot `s` has `request.is_some()`.
-    req_mask: u64,
-    /// When `geometry.lanes <= 64` and no two requesting entries share a slot,
-    /// bit `s` is set iff slot `s` has non-empty `logprob_token_ids`.
-    sel_mask: u64,
-    /// True when `geometry.lanes <= 64` and every requesting entry has a
-    /// distinct slot, allowing O(active_slots) shadow hit checks without
-    /// materializing scratch vectors.
+    /// When `geometry.lanes <= FAST_SHADOW_MAX_LANES` and no two requesting
+    /// entries share a slot, bit `s` is set iff slot `s` has `request.is_some()`.
+    req_mask: [u64; FAST_SHADOW_WORDS],
+    /// When `geometry.lanes <= FAST_SHADOW_MAX_LANES` and no two requesting
+    /// entries share a slot, bit `s` is set iff slot `s` has non-empty
+    /// `logprob_token_ids`.
+    sel_mask: [u64; FAST_SHADOW_WORDS],
+    /// True when `geometry.lanes <= FAST_SHADOW_MAX_LANES` and every requesting
+    /// entry has a distinct slot, allowing O(active_slots) shadow hit checks
+    /// without materializing scratch vectors.
     fast_mask_valid: bool,
 }
 
@@ -77,8 +84,8 @@ fn validate_lanes(
     lanes: &[RequestedLane<'_>],
 ) -> Result<ValidatedLanes> {
     let mut any_requested = false;
-    let mut fast_mask_valid = geometry.lanes <= 64;
-    let mut req_mask = 0u64;
+    let mut fast_mask_valid = geometry.lanes <= FAST_SHADOW_MAX_LANES;
+    let mut req_mask = [0u64; FAST_SHADOW_WORDS];
     for lane in lanes {
         if lane.request.is_some() {
             any_requested = true;
@@ -90,11 +97,12 @@ fn validate_lanes(
                 .into());
             }
             if fast_mask_valid {
-                let bit = 1u64 << lane.slot;
-                if (req_mask & bit) != 0 {
+                let word = lane.slot >> 6;
+                let bit = 1u64 << (lane.slot & 63);
+                if (req_mask[word] & bit) != 0 {
                     fast_mask_valid = false;
                 } else {
-                    req_mask |= bit;
+                    req_mask[word] |= bit;
                 }
             }
         }
@@ -104,12 +112,12 @@ fn validate_lanes(
             any_requested,
             any_selection_ids: false,
             req_mask,
-            sel_mask: 0,
+            sel_mask: [0u64; FAST_SHADOW_WORDS],
             fast_mask_valid,
         });
     }
     let mut any_selection_ids = false;
-    let mut sel_mask = 0u64;
+    let mut sel_mask = [0u64; FAST_SHADOW_WORDS];
     for lane in lanes {
         let Some(request) = lane.request else {
             continue;
@@ -120,7 +128,7 @@ fn validate_lanes(
         if !request.logprob_token_ids.is_empty() {
             any_selection_ids = true;
             if fast_mask_valid {
-                sel_mask |= 1u64 << lane.slot;
+                sel_mask[lane.slot >> 6] |= 1u64 << (lane.slot & 63);
             }
             for &id in &request.logprob_token_ids {
                 let _ = i32::try_from(id)
@@ -219,9 +227,9 @@ impl LogprobBuffer {
 enum SelectionShadow {
     AllZero,
     Explicit {
-        /// Valid bitmask of non-zero count slots when `counts.len() <= 64` and
+        /// Valid bitmask of non-zero count slots when `counts.len() <= 512` and
         /// every slot was produced by distinct requesting lanes (`Some`).
-        sel_mask: Option<u64>,
+        sel_mask: Option<[u64; FAST_SHADOW_WORDS]>,
         counts: Vec<i32>,
         ids: Vec<i32>,
     },
@@ -231,7 +239,7 @@ enum SelectionShadow {
 enum ShadowContent {
     AllZero,
     Active {
-        flags_mask: Option<u64>,
+        flags_mask: Option<[u64; FAST_SHADOW_WORDS]>,
         flags: Vec<i32>,
         selection: SelectionShadow,
     },
@@ -309,8 +317,7 @@ impl StageShadowTable {
     fn get_and_touch(&mut self, key: StageShadowKey) -> Option<&ShadowContent> {
         let pos = self.entries.iter().position(|(k, _)| *k == key)?;
         if pos != 0 {
-            let entry = self.entries.remove(pos);
-            self.entries.insert(0, entry);
+            self.entries[..=pos].rotate_right(1);
         }
         Some(&self.entries[0].1)
     }
@@ -320,16 +327,38 @@ impl StageShadowTable {
         Some(self.entries.remove(pos).1)
     }
 
-    fn insert(&mut self, key: StageShadowKey, value: ShadowContent) {
+    fn remove_and_bump(&mut self, key: StageShadowKey) -> Option<ShadowContent> {
+        let prev = self.remove(key);
+        if prev.is_some() {
+            SHADOW_EPOCH.fetch_add(1, Ordering::Release);
+        }
+        prev
+    }
+
+    fn insert_and_bump(&mut self, key: StageShadowKey, value: ShadowContent) -> u64 {
         self.remove(key);
         if self.entries.len() >= STAGE_SHADOW_MAX_ENTRIES {
             self.entries.pop();
         }
         self.entries.insert(0, (key, value));
+        SHADOW_EPOCH.fetch_add(1, Ordering::Release) + 1
     }
 }
 
 static STAGE_SHADOW: OnceLock<Mutex<StageShadowTable>> = OnceLock::new();
+
+/// Monotonic invalidation epoch for [`STAGE_SHADOW`], incremented under its
+/// mutex whenever an entry is inserted or an existing entry is removed. Rank
+/// threads cache their own `(StageShadowKey, ShadowContent)` in [`LOCAL_SHADOW`]
+/// tagged with the epoch they observed so steady-state decode rounds hit
+/// thread-locally with zero global mutex contention across TP ranks.
+static SHADOW_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct LocalShadowCache {
+    epoch: u64,
+    entry: Option<(StageShadowKey, ShadowContent)>,
+}
 
 fn stage_shadow() -> &'static Mutex<StageShadowTable> {
     STAGE_SHADOW.get_or_init(|| Mutex::new(StageShadowTable::default()))
@@ -354,6 +383,8 @@ impl StageScratch {
 
 thread_local! {
     static STAGE_SCRATCH: RefCell<StageScratch> = RefCell::new(StageScratch::default());
+    static LOCAL_SHADOW: RefCell<LocalShadowCache> = RefCell::new(LocalShadowCache::default());
+    static FRAME_TABLE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 #[inline]
@@ -399,20 +430,42 @@ fn stage_requests_shadowed_validated(
     };
 
     // Fast hit check for ALL steady-state modes (no logprobs, top_logprobs, AND
-    // explicit logprob_token_ids) without borrowing or clearing `STAGE_SCRATCH`.
+    // explicit logprob_token_ids) without borrowing `STAGE_SCRATCH` or locking
+    // the process-wide `STAGE_SHADOW` mutex across TP ranks.
     if !bypass {
+        let epoch = SHADOW_EPOCH.load(Ordering::Acquire);
+        let local_hit = LOCAL_SHADOW.with(|cell| {
+            let local = cell.borrow();
+            local.epoch == epoch
+                && local
+                    .entry
+                    .as_ref()
+                    .is_some_and(|(k, v)| *k == key && v.fast_matches(geometry, lanes, valid))
+        });
+        if local_hit {
+            return Ok(());
+        }
         let mut table = stage_shadow()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(prev) = table.get_and_touch(key) {
             if prev.fast_matches(geometry, lanes, valid) {
+                let epoch_now = SHADOW_EPOCH.load(Ordering::Acquire);
+                let snapshot = prev.clone();
+                drop(table);
+                LOCAL_SHADOW.with(|cell| {
+                    let mut local = cell.borrow_mut();
+                    local.epoch = epoch_now;
+                    local.entry = Some((key, snapshot));
+                });
                 return Ok(());
             }
         }
         if !any_requested {
             // Transitioning to AllZero (first launch or post-active clear).
-            // Remove before unlocking so a failing write leaves no stale state.
-            let prev = table.remove(key);
+            // Remove and bump epoch before unlocking so a failing write leaves
+            // no stale global or thread-local state.
+            let prev = table.remove_and_bump(key);
             drop(table);
             let sel_already_zero = matches!(
                 prev,
@@ -431,10 +484,17 @@ fn stage_requests_shadowed_validated(
                 }
                 Ok(())
             })?;
-            let mut table = stage_shadow()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            table.insert(key, ShadowContent::AllZero);
+            let epoch_now = {
+                let mut table = stage_shadow()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                table.insert_and_bump(key, ShadowContent::AllZero)
+            };
+            LOCAL_SHADOW.with(|cell| {
+                let mut local = cell.borrow_mut();
+                local.epoch = epoch_now;
+                local.entry = Some((key, ShadowContent::AllZero));
+            });
             return Ok(());
         }
     }
@@ -472,7 +532,7 @@ fn stage_requests_shadowed_validated(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if bypass {
-                table.remove(key);
+                table.remove_and_bump(key);
                 (true, geometry.selection_ids, geometry.selection_ids)
             } else {
                 let (wf, wc, wi) = match table.get_and_touch(key) {
@@ -510,7 +570,7 @@ fn stage_requests_shadowed_validated(
                 }
                 // Invalidate before issuing any device write so partial errors
                 // force a full refresh on the next launch.
-                table.remove(key);
+                table.remove_and_bump(key);
                 (wf, wc, wi)
             }
         };
@@ -552,10 +612,17 @@ fn stage_requests_shadowed_validated(
                     selection,
                 }
             };
-            let mut table = stage_shadow()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            table.insert(key, confirmed);
+            let epoch_now = {
+                let mut table = stage_shadow()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                table.insert_and_bump(key, confirmed.clone())
+            };
+            LOCAL_SHADOW.with(|cell| {
+                let mut local = cell.borrow_mut();
+                local.epoch = epoch_now;
+                local.entry = Some((key, confirmed));
+            });
         }
         Ok(())
     })
@@ -643,7 +710,8 @@ pub(crate) fn published_record_tokens(
     eos: &[u32],
     max_tokens: Option<usize>,
 ) -> (Vec<u32>, bool) {
-    let mut out = Vec::new();
+    let cap = max_tokens.map_or(recorded.len(), |limit| recorded.len().min(limit));
+    let mut out = Vec::with_capacity(cap);
     let mut stopped = false;
     for &token in recorded {
         if eos.contains(&token) {
@@ -708,6 +776,18 @@ pub(crate) trait LogprobRead {
             .map_err(|error| LogprobHttpError::invalid_output(error.to_string()))?;
         Ok(slice.to_vec())
     }
+    /// Populate `dst` with only the live `frame` slice (`geometry.frame_bytes()`)
+    /// of `completion_logprobs`, reusing `dst`'s backing buffer across launches
+    /// so large frames avoid per-step heap/mmap allocations.
+    fn read_frame_table_into(
+        &self,
+        geometry: &LogprobGeometry,
+        frame: usize,
+        dst: &mut Vec<u8>,
+    ) -> Result<()> {
+        *dst = self.frame_table(geometry, frame)?;
+        Ok(())
+    }
 }
 
 impl LogprobRead for Session {
@@ -752,6 +832,17 @@ impl LogprobRead for Session {
     }
 
     fn frame_table(&self, geometry: &LogprobGeometry, frame: usize) -> Result<Vec<u8>> {
+        let mut raw = Vec::new();
+        self.read_frame_table_into(geometry, frame, &mut raw)?;
+        Ok(raw)
+    }
+
+    fn read_frame_table_into(
+        &self,
+        geometry: &LogprobGeometry,
+        frame: usize,
+        dst: &mut Vec<u8>,
+    ) -> Result<()> {
         if frame >= geometry.frames {
             return Err(LogprobHttpError::invalid_output(
                 ember_core::Error::Execution(format!(
@@ -771,13 +862,14 @@ impl LogprobRead for Session {
         };
         let frame_bytes = geometry.frame_bytes();
         let offset = (frame * frame_bytes) as u64;
-        let mut raw = vec![0u8; frame_bytes];
+        if dst.len() != frame_bytes {
+            dst.resize(frame_bytes, 0);
+        }
         self.readback().read(
             crate::session::readback::Site::SchedulerBytes,
-            &mut raw,
+            &mut dst[..frame_bytes],
             va + offset,
-        )?;
-        Ok(raw)
+        )
     }
 }
 
@@ -848,23 +940,27 @@ pub(crate) fn read_launch<R: LogprobRead>(
 
     // The frame index belongs to the records just read. Reading the table before
     // this point would make a double-buffered frame-1 result look like stale 0s.
-    let frame_bytes = reader.frame_table(geometry, frame)?;
-    let decode_lanes: Vec<ember_core::logprobs::LaneTokens<'_>> = publications
-        .iter()
-        .filter(|(_, _, _, tokens, _)| !tokens.is_empty())
-        .map(|(lane, request, _, tokens, _)| {
-            ember_core::logprobs::LaneTokens::selected(
-                lane.slot,
-                tokens,
-                &request.logprob_token_ids,
-            )
-        })
-        .collect();
-    // The live decoder carries the signed model vocabulary. The continuation
-    // bytes are checked here, not only in a unit fixture: a stale/wrong-frame
-    // row naming an id the model cannot emit is an output fault, never a token.
-    let decoded = decode_frame_bounded(&frame_bytes, &decode_lanes, geometry, Some(vocabulary))
-        .map_err(|error| LogprobHttpError::invalid_output(error.to_string()))?;
+    // Reuse a thread-local scratch buffer so large frames (258 KiB+ on DSV41)
+    // avoid per-step heap/mmap allocations and page-fault zeroing.
+    let decoded = FRAME_TABLE_SCRATCH.with(|cell| -> Result<Vec<Vec<TokenLogprob>>> {
+        let mut scratch = cell.borrow_mut();
+        reader.read_frame_table_into(geometry, frame, &mut scratch)?;
+        let mut decode_lanes = Vec::with_capacity(publications.len());
+        for (lane, request, _, tokens, _) in &publications {
+            if !tokens.is_empty() {
+                decode_lanes.push(ember_core::logprobs::LaneTokens::selected(
+                    lane.slot,
+                    tokens,
+                    &request.logprob_token_ids,
+                ));
+            }
+        }
+        // The live decoder carries the signed model vocabulary. The continuation
+        // bytes are checked here, not only in a unit fixture: a stale/wrong-frame
+        // row naming an id the model cannot emit is an output fault, never a token.
+        decode_frame_bounded(&scratch, &decode_lanes, geometry, Some(vocabulary))
+            .map_err(|error| LogprobHttpError::invalid_output(error.to_string()).into())
+    })?;
     let mut decoded = decoded.into_iter();
     let mut out = Vec::with_capacity(publications.len());
     for (lane, _, recorded, tokens, stopped) in publications {
@@ -1097,6 +1193,7 @@ impl StreamLogprobs {
 /// `content_start..content_end` are offsets in `decode_visible(out)`: reasoning
 /// is excluded by the start offset and a stop string truncates the end. A token
 /// straddling the stop keeps its full entry, while all later tokens are omitted.
+#[cfg(test)]
 pub(crate) fn content_entries(
     tokenizer: &ember_core::Tokenizer,
     out: &[u32],
@@ -1104,6 +1201,23 @@ pub(crate) fn content_entries(
     content_start: usize,
     content_end: usize,
 ) -> Result<Vec<TokenLogprob>> {
+    content_entries_borrowed_with_visible(tokenizer, out, entries, content_start, content_end, None)
+        .map(std::borrow::Cow::into_owned)
+}
+
+/// Zero-clone variant of [`content_entries`] that borrows a contiguous slice of
+/// `entries` directly (`Cow::Borrowed`) whenever the selected answer span has
+/// no interior special tokens, avoids cloning discarded pre-answer (reasoning)
+/// entries, and reuses an already-finalized [`crate::serve::IncrementalVisibleText`]
+/// when its per-token `ends` index is present.
+pub(crate) fn content_entries_borrowed_with_visible<'a>(
+    tokenizer: &ember_core::Tokenizer,
+    out: &[u32],
+    entries: &'a [TokenLogprob],
+    content_start: usize,
+    content_end: usize,
+    predecoded: Option<&crate::serve::IncrementalVisibleText>,
+) -> Result<std::borrow::Cow<'a, [TokenLogprob]>> {
     if entries.len() != out.len() {
         return Err(LogprobHttpError::invalid_output(format!(
             "published {} tokens but the transcript has {} logprob positions",
@@ -1113,13 +1227,22 @@ pub(crate) fn content_entries(
         .into());
     }
     if content_start >= content_end {
-        return Ok(Vec::new());
+        return Ok(std::borrow::Cow::Borrowed(&[]));
     }
-    // Single O(T) incremental decode yields both the finalized visible text
-    // (for boundary checks and the terminal token's length) and every
-    // non-final held-back prefix length `ends[at]`.
-    let mut visible = crate::serve::IncrementalVisibleText::default();
-    visible.ingest(tokenizer, out, true)?;
+    // Reuse the caller's finalized incremental decode when its per-token `ends`
+    // vector was recorded; otherwise perform a single O(T) decode here.
+    let owned_visible;
+    let visible = match predecoded
+        .filter(|v| v.finalized && v.pending.is_empty() && v.ends().len() == out.len())
+    {
+        Some(v) => v,
+        None => {
+            let mut decoded = crate::serve::IncrementalVisibleText::default();
+            decoded.ingest(tokenizer, out, true)?;
+            owned_visible = decoded;
+            &owned_visible
+        }
+    };
     let full = visible.text();
     if content_end > full.len()
         || !full.is_char_boundary(content_start)
@@ -1137,34 +1260,64 @@ pub(crate) fn content_entries(
     // tokens publish nothing and never acquire an entry.
     let ends = visible.ends();
     let last = out.len().saturating_sub(1);
-    let mut selected = Vec::new();
-    let mut pending: Vec<TokenLogprob> = Vec::new();
+    let mut selected_range: Option<std::ops::Range<usize>> = None;
+    let mut selected_owned: Vec<TokenLogprob> = Vec::new();
+    let mut pending_start = 0usize;
     let mut previous_len = 0usize;
-    for at in 0..out.len() {
-        if !tokenizer.is_special(out[at]) {
-            pending.push(entries[at].clone());
-        }
+    for (at, &end_len) in ends.iter().enumerate().take(out.len()) {
         // During generation a trailing replacement character is held back. At
         // the final token it is real output and must retain its token entry.
-        let current_len = if at < last { ends[at] } else { full.len() };
+        let current_len = if at < last { end_len } else { full.len() };
         if current_len > previous_len {
             if current_len > content_start && previous_len < content_end {
-                selected.append(&mut pending);
-            } else {
-                pending.clear();
+                for idx in pending_start..=at {
+                    if !tokenizer.is_special(out[idx]) {
+                        if selected_owned.is_empty() {
+                            match &mut selected_range {
+                                None => selected_range = Some(idx..idx + 1),
+                                Some(range) if range.end == idx => range.end = idx + 1,
+                                Some(range) => {
+                                    let existing = range.clone();
+                                    selected_owned
+                                        .reserve(out.len().saturating_sub(existing.start));
+                                    selected_owned.extend_from_slice(&entries[existing]);
+                                    selected_owned.push(entries[idx].clone());
+                                    selected_range = None;
+                                }
+                            }
+                        } else {
+                            selected_owned.push(entries[idx].clone());
+                        }
+                    }
+                }
             }
+            pending_start = at + 1;
         }
         previous_len = current_len;
         if current_len >= content_end {
             break;
         }
     }
+    let selected: std::borrow::Cow<'a, [TokenLogprob]> = if !selected_owned.is_empty() {
+        std::borrow::Cow::Owned(selected_owned)
+    } else if let Some(range) = selected_range {
+        std::borrow::Cow::Borrowed(&entries[range])
+    } else {
+        std::borrow::Cow::Borrowed(&[])
+    };
     ensure_finite(&selected)?;
     Ok(selected)
 }
 
 /// An operator-specified raw-logit window dumped after every sampling launch.
 ///
+/// `EMBER_SERVE_LOGITS_DUMP=<va>:<len>` names the terminal reduction node's first
+/// argument, resolved from the package's decrypted graph (`ember map`) rather
+/// than hardcoded here. `EMBER_SERVE_LOGITS_DUMP_FILE=<path>` appends each
+/// `LDump[n] ... data=<hex>` line to a file for `tools/logprobs-accept.py`;
+/// without it the line goes to stdout. Every dump also prints the protocol's
+/// provenance object (path, sha256 of the bytes, byte size and dump index), so
+/// no numerical receipt can cite an unpinned window.
 pub(crate) struct LogitsDump {
     /// One or more `(address, length)` windows. The single-window env form is
     /// the production logits dump; a comma-separated list is the probe form
@@ -1249,6 +1402,13 @@ impl DumpAddress {
 /// Copy every resolved window after `drain` has waited for the producers that
 /// can still write them.
 ///
+/// The order is the receipt's correctness property, not an implementation
+/// detail: the prefill Engram lookahead queues the next rung's HtoD on its own
+/// `CU_STREAM_NON_BLOCKING` transfer stream while the current graph runs, so a
+/// copy issued first can read rung k while a later window already holds rung
+/// k+1. `drain` runs before the first copy and a failure copies nothing, so a
+/// partial dump never mixes two rungs (`docs/566`). A CPU build has no CUDA
+/// context, so the order is pinned with a recording copy instead.
 fn read_windows_after_drain<D, C, T>(
     windows: &[(u64, usize)],
     drain: D,
@@ -1303,6 +1463,12 @@ impl LogitsDump {
     /// Read every window after the caller's `stream_sync` and the Engram
     /// transfer drain, and record the exact bytes.
     ///
+    /// The serving-stream sync is not enough for a window the prefill Engram
+    /// lookahead stages: its HtoD runs on a per-table `CU_STREAM_NON_BLOCKING`
+    /// transfer stream, so `copy_dtoh` on the legacy stream is unordered
+    /// against it. `engram` is that delivery; its transfer streams are drained
+    /// before the first copy (`docs/566`). Returns the provenance so a caller
+    /// can attach it where useful.
     pub(crate) fn after_launch(
         &mut self,
         session: &Session,
@@ -1865,6 +2031,9 @@ mod tests {
         );
     }
 
+    /// Review 172's regression: an empty thinking body (`[</think>, answer]`,
+    /// no thought text) is still a reasoning stream, so the marker is not
+    /// answer content and the first answer entry starts after it.
     #[test]
     fn an_empty_reasoning_body_starts_the_answer_after_the_marker() {
         let tokenizer = tokenizer();
@@ -2188,6 +2357,12 @@ mod tests {
         assert!(DumpAddress::parse("@device-384:zz").is_err());
     }
 
+    /// The row-identity dump must drain the Engram transfer streams before it
+    /// copies the first window. The lookahead arms the next rung's HtoD on a
+    /// `CU_STREAM_NON_BLOCKING` stream while the current graph runs, so a copy
+    /// that runs first can capture two rungs (`docs/566`). A CPU build has no
+    /// CUDA context, so the order the production helper imposes is pinned with
+    /// a recording copy.
     #[test]
     fn the_dump_drains_the_engram_transfers_before_the_first_copy() {
         let windows = [(0x1000_u64, 4_usize), (0x2000, 2)];
@@ -2774,5 +2949,421 @@ mod tests {
             Some(0x20_0000),
             Some(0x30_0000)
         ));
+    }
+
+    #[test]
+    fn tls_shadow_cache_handles_tp4_concurrency_handoff_and_cross_thread_invalidation() {
+        let geom = LogprobGeometry {
+            frames: 2,
+            lanes: 32,
+            positions: 8,
+            fields: 258,
+            top_k: 5,
+            selection_ids: true,
+        };
+        let top_only = request(Vec::new());
+        let sel = request(vec![17, 29, 43]);
+
+        // 1. 4 concurrent TP rank threads exercising lock-free TLS steady-state
+        //    hits and mode transitions with independent `cuda_instance_id`s.
+        std::thread::scope(|s| {
+            for rank in 0..4u64 {
+                let geom = &geom;
+                let top_only = &top_only;
+                let sel = &sel;
+                s.spawn(move || {
+                    let key = StageShadowKey {
+                        cuda_instance_id: 0xCC00_0100 + rank,
+                        flags_va: 0x10_0000,
+                        counts_va: Some(0x20_0000),
+                        ids_va: Some(0x30_0000),
+                        lanes: geom.lanes,
+                        selection_ids: geom.selection_ids,
+                    };
+                    let none_lanes: [RequestedLane<'_>; 0] = [];
+                    let top_lanes = [RequestedLane {
+                        lane: 0,
+                        slot: 0,
+                        generation: 1,
+                        sequence: Some(1),
+                        request: Some(top_only),
+                        max_tokens: Some(32),
+                    }];
+                    let sel_lanes = [RequestedLane {
+                        lane: 0,
+                        slot: 3,
+                        generation: 1,
+                        sequence: Some(1),
+                        request: Some(sel),
+                        max_tokens: Some(32),
+                    }];
+
+                    let mut writes = 0usize;
+                    for _ in 0..250 {
+                        stage_requests_shadowed(key, geom, &none_lanes, false, |_, _| {
+                            writes += 1;
+                            Ok(())
+                        })
+                        .unwrap();
+                    }
+                    assert_eq!(
+                        writes, 3,
+                        "rank {rank}: AllZero steady state must upload once"
+                    );
+
+                    for _ in 0..250 {
+                        stage_requests_shadowed(key, geom, &top_lanes, false, |_, _| {
+                            writes += 1;
+                            Ok(())
+                        })
+                        .unwrap();
+                    }
+                    assert_eq!(
+                        writes, 4,
+                        "rank {rank}: top_logprobs transition writes Flags once"
+                    );
+
+                    for _ in 0..250 {
+                        stage_requests_shadowed(key, geom, &sel_lanes, false, |_, _| {
+                            writes += 1;
+                            Ok(())
+                        })
+                        .unwrap();
+                    }
+                    assert_eq!(
+                        writes, 7,
+                        "rank {rank}: explicit selection transition writes 3 buffers once"
+                    );
+
+                    for _ in 0..250 {
+                        stage_requests_shadowed(key, geom, &none_lanes, false, |_, _| {
+                            writes += 1;
+                            Ok(())
+                        })
+                        .unwrap();
+                    }
+                    assert_eq!(
+                        writes, 10,
+                        "rank {rank}: clear to AllZero writes 3 buffers once"
+                    );
+                });
+            }
+        });
+
+        // 2. Cross-thread handoff + invalidation: a bypass or state mutation on
+        //    another thread must bump `SHADOW_EPOCH` and invalidate this thread's
+        //    `LOCAL_SHADOW` entry before the next launch.
+        let shared_key = StageShadowKey {
+            cuda_instance_id: 0xCC00_0999,
+            flags_va: 0x50_0000,
+            counts_va: Some(0x60_0000),
+            ids_va: Some(0x70_0000),
+            lanes: geom.lanes,
+            selection_ids: geom.selection_ids,
+        };
+        let none_lanes: [RequestedLane<'_>; 0] = [];
+        let mut init_writes = 0usize;
+        stage_requests_shadowed(shared_key, &geom, &none_lanes, false, |_, _| {
+            init_writes += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(init_writes, 3);
+
+        // Warm `LOCAL_SHADOW` on this thread via steady-state hit.
+        stage_requests_shadowed(shared_key, &geom, &none_lanes, false, |_, _| {
+            anyhow::bail!("unexpected write on warm steady-state hit")
+        })
+        .unwrap();
+
+        // Another thread runs `bypass = true`, clearing the global shadow and
+        // bumping `SHADOW_EPOCH`.
+        let peer_geom = geom.clone();
+        std::thread::spawn(move || {
+            let mut peer_writes = 0usize;
+            stage_requests_shadowed(shared_key, &peer_geom, &[], true, |_, _| {
+                peer_writes += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(peer_writes, 3);
+        })
+        .join()
+        .unwrap();
+
+        // This thread MUST observe the cross-thread epoch bump and re-upload.
+        let mut post_invalidation_writes = 0usize;
+        stage_requests_shadowed(shared_key, &geom, &none_lanes, false, |_, _| {
+            post_invalidation_writes += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            post_invalidation_writes, 3,
+            "cross-thread invalidation must invalidate LOCAL_SHADOW"
+        );
+    }
+
+    #[test]
+    fn read_frame_table_into_reuses_thread_local_scratch_without_realloc() {
+        use std::cell::Cell;
+
+        struct ReusingReader {
+            rows: BTreeMap<usize, LogprobRow>,
+            table: Vec<u8>,
+            last_ptr: Cell<usize>,
+            last_cap: Cell<usize>,
+            reused_count: Cell<usize>,
+        }
+        impl LogprobRead for ReusingReader {
+            fn row(
+                &self,
+                slot: usize,
+                _frame: usize,
+                _generation: i64,
+                _sequence: Option<i64>,
+            ) -> Result<LogprobRow> {
+                Ok(self.rows.get(&slot).cloned().unwrap_or_default())
+            }
+            fn frame(&self) -> Result<usize> {
+                Ok(0)
+            }
+            fn table(&self, bytes: usize) -> Result<Vec<u8>> {
+                Ok(self.table[..bytes].to_vec())
+            }
+            fn read_frame_table_into(
+                &self,
+                geometry: &LogprobGeometry,
+                frame: usize,
+                dst: &mut Vec<u8>,
+            ) -> Result<()> {
+                let len = geometry.frame_bytes();
+                let start = frame * len;
+                let prev_ptr = dst.as_ptr() as usize;
+                let prev_cap = dst.capacity();
+                if dst.len() != len {
+                    dst.resize(len, 0);
+                }
+                dst[..len].copy_from_slice(&self.table[start..start + len]);
+                let cur_ptr = dst.as_ptr() as usize;
+                let cur_cap = dst.capacity();
+                if self.last_ptr.get() != 0 && cur_ptr == prev_ptr && cur_cap == prev_cap {
+                    self.reused_count.set(self.reused_count.get() + 1);
+                }
+                self.last_ptr.set(cur_ptr);
+                self.last_cap.set(cur_cap);
+                Ok(())
+            }
+        }
+
+        let geom = geometry(false);
+        let mut table = table_with(0, 0, 42, &geom);
+        let frame1 = table_with(1, 1, 55, &geom);
+        let half = geom.frame_bytes();
+        table[half..].copy_from_slice(&frame1[half..]);
+        let req = request(Vec::new());
+
+        let reader = ReusingReader {
+            rows: BTreeMap::from([(0, row(&[42], 0)), (1, row(&[55], 0))]),
+            table,
+            last_ptr: Cell::new(0),
+            last_cap: Cell::new(0),
+            reused_count: Cell::new(0),
+        };
+        for step in 0..8usize {
+            let frame = step & 1;
+            let slot = frame;
+            let expected_tok = if frame == 0 { 42 } else { 55 };
+            let lanes = [RequestedLane {
+                lane: 0,
+                slot,
+                generation: 1,
+                sequence: Some(1),
+                request: Some(&req),
+                max_tokens: Some(8),
+            }];
+            let pubs = read_launch(&reader, &geom, 1024, &[], Some(frame), &lanes).unwrap();
+            assert_eq!(pubs.len(), 1);
+            assert_eq!(pubs[0].tokens, vec![expected_tok]);
+            assert_eq!(pubs[0].entries.len(), 1);
+            assert_eq!(pubs[0].entries[0].token, expected_tok);
+        }
+        assert_eq!(
+            reader.reused_count.get(),
+            7,
+            "FRAME_TABLE_SCRATCH must be reused in-place on every subsequent launch"
+        );
+    }
+
+    #[test]
+    fn shadowed_fast_mask_covers_512_lanes_with_exact_hits_and_transitions() {
+        let mut geom = geometry(true);
+        geom.lanes = 512;
+        let key = StageShadowKey {
+            cuda_instance_id: 0xAA51_2001,
+            flags_va: 0x80_0000,
+            counts_va: Some(0x90_0000),
+            ids_va: Some(0xA0_0000),
+            lanes: geom.lanes,
+            selection_ids: geom.selection_ids,
+        };
+        let req_plain = request(Vec::new());
+        let req_sel = request(vec![11, 22, 33]);
+        let req_sel_alt = request(vec![11, 22, 99]);
+
+        let make_lanes = |slots: &[(usize, bool)]| -> Vec<RequestedLane<'_>> {
+            slots
+                .iter()
+                .enumerate()
+                .map(|(i, &(slot, with_sel))| RequestedLane {
+                    lane: i,
+                    slot,
+                    generation: 1,
+                    sequence: Some(1),
+                    request: Some(if with_sel { &req_sel } else { &req_plain }),
+                    max_tokens: Some(8),
+                })
+                .collect()
+        };
+
+        let active_slots = [
+            (0, false),
+            (63, true),
+            (64, false),
+            (128, true),
+            (255, false),
+            (256, true),
+            (511, true),
+        ];
+        let lanes = make_lanes(&active_slots);
+
+        let valid = validate_lanes(&geom, &lanes).unwrap();
+        assert!(valid.fast_mask_valid);
+        assert!(valid.any_requested);
+        assert!(valid.any_selection_ids);
+
+        let mut writes = 0usize;
+        stage_requests_shadowed(key, &geom, &lanes, false, |_, _| {
+            writes += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(writes, 3, "initial cold 512-lane stage writes all 3 tables");
+
+        // Steady-state repeat hits the 512-bit fast shadow with zero device writes.
+        for _ in 0..16 {
+            stage_requests_shadowed(key, &geom, &lanes, false, |_, _| {
+                anyhow::bail!("unexpected write on warm 512-lane steady hit")
+            })
+            .unwrap();
+        }
+
+        // Changing a single selection token id on slot 511 must miss and re-upload Ids.
+        let mut mutated = lanes.clone();
+        mutated[6].request = Some(&req_sel_alt);
+        let mut mutated_writes = Vec::new();
+        stage_requests_shadowed(key, &geom, &mutated, false, |buf, _| {
+            mutated_writes.push(buf);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(mutated_writes, vec![LogprobBuffer::Ids]);
+
+        // Adding a lane at slot 510 (distinct bit in word 7) must miss and re-upload Flags.
+        let mut added = mutated.clone();
+        added.push(RequestedLane {
+            lane: 7,
+            slot: 510,
+            generation: 1,
+            sequence: Some(1),
+            request: Some(&req_plain),
+            max_tokens: Some(8),
+        });
+        let mut added_writes = Vec::new();
+        stage_requests_shadowed(key, &geom, &added, false, |buf, _| {
+            added_writes.push(buf);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(added_writes, vec![LogprobBuffer::Flags]);
+    }
+
+    #[test]
+    fn content_entries_borrowed_matches_owned_and_borrows_contiguous_spans() {
+        let tok = tokenizer();
+        // Token 90 is special (`<special>`), 1="hel", 2="loSTOP", 3="tail",
+        // 4="thought", 5="</think>", 9="<0xC3>", 10="<0xA9>" (split UTF-8 `é`).
+        let contiguous_out = [4, 5, 1, 9, 10, 2, 3];
+        let contiguous_entries: Vec<TokenLogprob> = contiguous_out
+            .iter()
+            .enumerate()
+            .map(|(i, &token)| TokenLogprob {
+                token,
+                logprob: -0.1 * (i as f32 + 1.0),
+                top: vec![(token, -0.1 * (i as f32 + 1.0)), (1, -1.5)],
+            })
+            .collect();
+        let full = tok.decode_visible(&contiguous_out).unwrap();
+        let start = full.find("hel").unwrap();
+        let end = start + "helélo".len();
+
+        let mut predecoded = crate::serve::IncrementalVisibleText::default();
+        predecoded.ingest(&tok, &contiguous_out, true).unwrap();
+        let mut unindexed = crate::serve::IncrementalVisibleText::default();
+        unindexed.ingest(&tok, &contiguous_out, true).unwrap();
+        unindexed.ends.clear();
+
+        let expected =
+            content_entries(&tok, &contiguous_out, &contiguous_entries, start, end).unwrap();
+        for pre in [None, Some(&predecoded), Some(&unindexed)] {
+            let borrowed = content_entries_borrowed_with_visible(
+                &tok,
+                &contiguous_out,
+                &contiguous_entries,
+                start,
+                end,
+                pre,
+            )
+            .unwrap();
+            assert!(
+                matches!(borrowed, std::borrow::Cow::Borrowed(_)),
+                "contiguous span must borrow without cloning TokenLogprob entries"
+            );
+            assert_eq!(borrowed.as_ref(), expected.as_slice());
+        }
+
+        // An interior special token splits the span: must fall back to Owned with exact parity.
+        let split_out = [1, 90, 2, 3];
+        let split_entries = entries(&split_out);
+        let split_full = tok.decode_visible(&split_out).unwrap();
+        let expected_split =
+            content_entries(&tok, &split_out, &split_entries, 0, split_full.len()).unwrap();
+        let actual_split = content_entries_borrowed_with_visible(
+            &tok,
+            &split_out,
+            &split_entries,
+            0,
+            split_full.len(),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(actual_split, std::borrow::Cow::Owned(_)));
+        assert_eq!(actual_split.as_ref(), expected_split.as_slice());
+
+        // Leading special token followed by contiguous text still borrows cleanly.
+        let lead_out = [90, 1, 2];
+        let lead_entries = entries(&lead_out);
+        let lead_full = tok.decode_visible(&lead_out).unwrap();
+        let actual_lead = content_entries_borrowed_with_visible(
+            &tok,
+            &lead_out,
+            &lead_entries,
+            0,
+            lead_full.len(),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(actual_lead, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(actual_lead.as_ref(), &lead_entries[1..]);
     }
 }

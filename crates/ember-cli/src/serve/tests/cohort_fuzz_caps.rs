@@ -1,3 +1,42 @@
+//! FUZZ THE WORLD: randomized four-rank schedules for the cohort-mask world.
+//!
+//! Each seed draws one of three schedule families. A **band** seed is the
+//! legacy wave: a live-lane count drawn from `{8, 12, 16, 24, 32}`, with lanes
+//! joining and finishing at random rounds. A **solo** seed runs one lane for
+//! 4-8 waves so the world carries the lone-lane `wide` facts and the leader's
+//! `spec_round`; the plan's graph name, lengths and width must then agree on
+//! every rank. A **cross** seed moves the live lane count across a planner cap
+//! in both directions (`3<->5`, `4<->8`, `15<->17`): `from` lanes at wave 1,
+//! `to` from wave 2 or 3 on, and (for growth) optionally back to `from` at a
+//! later wave. Joiners are adopted by the production fallback board and
+//! finishes are applied before the boundary.
+//!
+//! Every seed draws a per-lane acceptance curve (0 to 7 accepted drafts) and
+//! per-rank round-timing samples; one seed in four also delays sidecar arrival
+//! on some ranks, and on the ignored sweep a band seed additionally delays
+//! admission and a finish, exercising the typed refusals those boundaries must
+//! produce (the PR gate keeps membership world-identical). Cross and solo
+//! seeds keep membership world-identical (no admission/finish lag) so their
+//! lane sides stay exact; their sidecar, timing and acceptance inputs still
+//! diverge per rank. Every boundary runs the real report/plan path
+//! ([`Serving::plan_report`] plus [`crate::launch_plan::plan_step`]) and then
+//! proves that all four ranks would launch the same graph in the same lane
+//! order. The one recorded exception is a masked lone wave whose ranks
+//! disagree on sidecar presence: no carried round can reconcile a dense launch
+//! with a sidecar rank's local round (or, on #855, its typed refusal).
+//!
+//! This is the decision half of the four-rank simulator: `plan_step` is the
+//! board's pure decision, and each rank's `matches`/`wave_fingerprint` is the
+//! admission `decode_step_ready` runs before a launch. The board's transport,
+//! launch gate and abort path are exercised by the four-rank tests in
+//! `serve/tests/cohort_step.rs` and by SIM4.
+//!
+//! The harness is a tests-only binary: [`mask_world_fuzz_smoke`] is the PR
+//! gate (a small seed band), and [`mask_world_fuzz_sweep`] is the ignored
+//! session sweep. The sweep reads `FUZZ_SEEDS` as `START:END` (inclusive); run
+//! one process per core with a disjoint band. A mismatch prints its seed, wave,
+//! the four choices and the four reports' differing inputs, then the seed is
+//! not retried.
 use super::*;
 use crate::launch_plan::{plan_step, StepPlan, StepReport};
 use crate::mtp_serve::{
@@ -18,7 +57,7 @@ const CROSSINGS: [(usize, usize); 6] = [(3, 5), (5, 3), (4, 8), (8, 4), (15, 17)
 
 /// Whether this head fails a masked lone lane with no carried round closed.
 /// The probe is a source fact, not a linked symbol: the harness must compile
-/// on main, and, and is the head that adds the check.
+/// on main, #854 and #855, and #855 is the head that adds the check.
 fn head_fails_lone_without_round() -> bool {
     const LAUNCH: &str = include_str!("../launch.rs");
     LAUNCH.contains("no lone-lane speculative round")
@@ -164,7 +203,7 @@ impl World {
                 let mut lane = test_live(conn.lane());
                 lane.slot = index as i64;
                 lane.budget = 4096;
-                lane.ids = vec![1; 512];
+                lane.ids = vec![1; 512].into();
                 lane_pool.push(lane);
             }
             ranks.push(RankSim {
@@ -209,7 +248,7 @@ impl World {
                 prior: rng.chance(30),
             };
             let now = Instant::now();
-            // A rank's clock/sample age is the divergence input: the same
+            // A rank's clock/sample age is the #850 divergence input: the same
             // record is fresh on some ranks and past its TTL on another.
             let age_bias = rng.below(34);
             let mut costs = RoundCosts::new().freeze_at(now);
@@ -261,7 +300,7 @@ impl World {
             return;
         };
         lane.slot = plan.slot;
-        lane.ids = vec![1; plan.prompt];
+        lane.ids = vec![1; plan.prompt].into();
         lane.budget = plan.budget;
         lane.resume.generation = plan.generation;
         lane.resume.prefix_len = if rng.chance(40) {
@@ -311,7 +350,7 @@ fn reset_lane(lane: &mut Live) {
     lane.mtp = None;
     lane.mtp_prefill = None;
     lane.prefill = None;
-    lane.ids.clear();
+    lane.ids = Default::default();
     lane.out.clear();
     lane.pages.clear();
     lane.pool_lease = None;
@@ -429,7 +468,7 @@ fn choice_of(serving: &Serving, plan: &StepPlan, live: &[Live]) -> Result<Choice
         )));
     }
     // A lone masked lane with no carried round is not one decision: before
-    //  a sidecar rank prices a round locally, and on a head it fails
+    // #855 a sidecar rank prices a round locally, and on a #855 head it fails
     // closed; a dense rank takes `decode_dense_wave` on either. Model each
     // rank's actual choice; a rank set that mixes the two is the known
     // rank-local split the caller suppresses.
@@ -512,7 +551,7 @@ fn choice_of(serving: &Serving, plan: &StepPlan, live: &[Live]) -> Result<Choice
 /// that carried no round. `None` for every other plan shape.
 ///
 /// A rank whose lane has no sidecar takes `decode_dense_wave`; a sidecar rank
-/// prices its own round before and fails the step typed after it. When
+/// prices its own round before #855 and fails the step typed after it. When
 /// the four ranks disagree, that rank-local split is not a plan decision.
 fn lone_sidecar_presence(world: &World, plan: &StepPlan) -> Option<[bool; RANKS]> {
     if !plan.masked_decode || plan.lanes.len() != 1 || plan.spec_round.is_some() {
@@ -632,14 +671,16 @@ struct Coverage {
     /// round (`StepPlan::spec_round`). A boot that does not price a lone round
     /// leaves this at zero; the choice comparison still runs.
     spec_rounds: u64,
+    /// Pre-#855 lone-lane splits the PR gate suppressed (the ignored sweep
+    /// reports them). Zero on a head with the lone-lane fail-closed check.
     known_lone_split: u64,
     /// Masked lone waves with no carried round whose four ranks agree on
-    /// sidecar presence. On a head these are the waves that must agree
+    /// sidecar presence. On a #855 head these are the waves that must agree
     /// (all dense launch, all sidecar fail closed).
     lone_uniform: u64,
     /// Masked lone waves with no carried round whose ranks disagree on
     /// sidecar presence: the dense ranks launch while the sidecar ranks price
-    /// locally or fail closed. A known rank-local split no
+    /// locally (pre-#855) or fail closed (#855). A known rank-local split no
     /// carried round can reconcile.
     lone_mixed: u64,
     max_lanes: usize,
@@ -649,7 +690,7 @@ struct Coverage {
 /// Run one seed. Returns the first mismatch, if the four ranks disagree.
 ///
 /// `skip_known_mixed` drops a mixed-sidecar lone split from the report; the
-///  control sets it, the sweep does not.
+/// #855 control sets it, the sweep does not.
 fn run_seed_with(
     world: &mut World,
     seed: u64,
@@ -673,7 +714,7 @@ fn run_seed_traced(
     coverage: &mut Coverage,
     trace: bool,
     inject_split: bool,
-    control_gate: bool,
+    pr_gate: bool,
     skip_known_mixed: bool,
 ) -> Option<String> {
     let mut rng = Rng::new(seed);
@@ -791,7 +832,7 @@ fn run_seed_traced(
     // Membership lag stays on the band schedules: a crossing's two sides must
     // be exact on every rank, so only its sidecar/timing/acceptance inputs
     // diverge.
-    let membership_skew = skew && shape == Shape::Band && !control_gate;
+    let membership_skew = skew && shape == Shape::Band && !pr_gate;
     for lane in 0..live_lanes {
         // The rank indexes three parallel per-rank arrays; an iterator over
         // one would still need the other two's rank index.
@@ -1018,13 +1059,23 @@ fn run_seed_traced(
         }
         let first = choices[0].clone();
         if choices.iter().any(|choice| *choice != first) {
+            // A masked lone wave with no carried round cannot be reconciled
+            // by the plan: before #855 each sidecar rank prices a round from
+            // its own table, and with #855's guard the sidecar ranks fail the
+            // step typed while the dense ranks still launch `decode1`. A
+            // mixed sidecar set is therefore the known rank-local split, not a
+            // plan disagreement; a uniform set is the shape #855 must agree on
+            // (all refusals or all dense launches). The PR gate suppresses
+            // both known cases; the ignored sweep still reports the pre-#855
+            // split, mixed or uniform. The #855 control skips the mixed case
+            // so it can assert the uniform guarantee.
             if lone_presence.is_some() {
-                let allows_local_round = !head_fails_lone_without_round();
-                if allows_local_round && control_gate {
+                let pre_855 = !head_fails_lone_without_round();
+                if pre_855 && pr_gate {
                     coverage.known_lone_split += 1;
                     continue;
                 }
-                if lone_mixed && (control_gate || skip_known_mixed) {
+                if lone_mixed && (pr_gate || skip_known_mixed) {
                     continue;
                 }
             }
@@ -1098,6 +1149,8 @@ fn run_seed_traced(
     None
 }
 
+/// The PR gate: a small, deterministic seed band. A mismatch prints its seed
+/// and the four choices; the test fails with the first one.
 #[test]
 fn mask_world_fuzz_smoke() {
     let _serial = fuzz_gate_serial();
@@ -1129,7 +1182,7 @@ fn mask_world_fuzz_smoke() {
         );
         assert_eq!(
             coverage.known_lone_split, 0,
-            "the gate must not suppress a uniform lone wave: {coverage:?}"
+            "a #855 gate must not suppress a uniform lone wave: {coverage:?}"
         );
         assert!(
             coverage.lone_uniform > 0,
@@ -1142,7 +1195,7 @@ fn mask_world_fuzz_smoke() {
     } else {
         assert!(
             coverage.known_lone_split > 0,
-            "the control gate must find the known lone split: {coverage:?}"
+            "the pre-#855 gate must find the known lone split: {coverage:?}"
         );
     }
     assert!(
@@ -1200,16 +1253,16 @@ fn mask_world_fuzz_detects_an_injected_lane_split() {
 }
 
 /// A masked lone lane with no carried round has no plan-owned decision. On
-/// main/ a sidecar rank prices a round from its own table and a dense rank
-/// runs `decode1`; on a head the sidecar rank fails the step typed while
+/// main/#854 a sidecar rank prices a round from its own table and a dense rank
+/// runs `decode1`; on a #855 head the sidecar rank fails the step typed while
 /// the dense rank still launches. A mixed sidecar/dense set is therefore a
-/// rank-local split on every head: the pre- control must find it, and the
-///  control skips it as known. The uniform sets are what guarantees:
+/// rank-local split on every head: the pre-#855 control must find it, and the
+/// #855 control skips it as known. The uniform sets are what #855 guarantees:
 ///
 /// - all dense: every rank launches `decode1`;
 /// - all sidecar: every rank fails closed with the same typed step failure.
 ///
-/// On a head the control must find no split in a uniform wave, and must
+/// On a #855 head the control must find no split in a uniform wave, and must
 /// reach both a uniform and a mixed lone wave so neither assertion is vacuous.
 #[test]
 fn mask_world_fuzz_reports_the_lone_round_split() {
@@ -1231,7 +1284,7 @@ fn mask_world_fuzz_reports_the_lone_round_split() {
     if lone_vote {
         assert!(
             found.is_none(),
-            "the gate must not split a uniform lone wave: {:?}",
+            "#855 must not split a uniform lone wave: {:?}",
             found
         );
         assert!(
@@ -1243,7 +1296,7 @@ fn mask_world_fuzz_reports_the_lone_round_split() {
             "the control must reach the known mixed-sidecar case: {coverage:?}"
         );
     } else {
-        let (seed, block) = found.expect("the unchecked lone-round split was not reported");
+        let (seed, block) = found.expect("the pre-#855 lone-round split was not reported");
         assert!(block.starts_with("MISMATCH"), "seed {seed}: {block}");
         assert!(
             block.contains("lanes: 1,"),

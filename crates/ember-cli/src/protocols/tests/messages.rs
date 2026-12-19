@@ -40,7 +40,7 @@ use super::*;
         assert_eq!(request.stop_sequences, vec!["STOP".to_string()]);
         assert_eq!(request.thinking, Some(true));
         assert!(request.stream);
-        let body = messages_chat_body(&request);
+        let body = messages_chat_body(request);
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(
             body["messages"][0]["content"],
@@ -83,11 +83,8 @@ use super::*;
         assert_eq!(request.turns.len(), 2);
         assert_eq!(request.turns[0].role, "latest_reminder");
         assert_eq!(request.turns[1].role, "user");
-        assert!(
-            request.tools.is_empty(),
-            "server tools are not client tools"
-        );
-        let chat = messages_chat_body(&request);
+        let chat = messages_chat_body(request);
+        assert!(chat.get("tools").is_none(), "server tools are not client tools");
         assert_eq!(chat["messages"][0]["role"], "system");
         assert_eq!(chat["messages"][1]["role"], "latest_reminder");
         assert_eq!(chat["messages"][2]["role"], "user");
@@ -126,6 +123,10 @@ use super::*;
         );
     }
 
+    /// `/v1/messages` forwards any JSON integer `top_k`; the one resolver
+    /// clamps it into the package range. `-1` is the keep-all sentinel, not a
+    /// client error (`helios/src/server/request.rs:510-522`, commit
+    /// `18b16e17`).
     #[test]
     fn messages_top_k_accepts_any_integer_including_keep_all() {
         let request = |top_k: serde_json::Value| {
@@ -138,15 +139,15 @@ use super::*;
         let widest =
             parse_messages(&request(json!(i32::MAX)), true).expect("i32::MAX is an integer");
         assert_eq!(widest.top_k, Some(i64::from(i32::MAX)));
-        assert_eq!(messages_chat_body(&widest)["top_k"], json!(i32::MAX));
+        assert_eq!(messages_chat_body(widest)["top_k"], json!(i32::MAX));
 
         let keep_all = parse_messages(&request(json!(-1)), true).expect("-1 is keep-all");
         assert_eq!(keep_all.top_k, Some(-1));
-        assert_eq!(messages_chat_body(&keep_all)["top_k"], json!(-1));
+        assert_eq!(messages_chat_body(keep_all)["top_k"], json!(-1));
 
         let huge = parse_messages(&request(json!(u64::MAX)), true).expect("any integer");
         assert_eq!(huge.top_k, Some(i64::MAX));
-        assert_eq!(messages_chat_body(&huge)["top_k"], json!(i64::MAX));
+        assert_eq!(messages_chat_body(huge)["top_k"], json!(i64::MAX));
 
         for top_k in [json!(1.5), json!("4")] {
             let error = parse_messages(&request(top_k), true).expect_err("not an integer");
@@ -154,6 +155,10 @@ use super::*;
         }
     }
 
+    /// `seed` is an OpenAI/Ember sampling control, not an Anthropic Messages
+    /// control: `/v1/messages` refuses a non-null one instead of dropping it
+    /// (docs/85's matrix). A null is the neutral absent spelling, like every
+    /// other control in the same refusal list.
     #[test]
     fn messages_refuses_a_non_null_seed() {
         let request = |seed: serde_json::Value| {
@@ -223,7 +228,7 @@ use super::*;
         )
         .expect("image parts parse for a serving-layer refusal");
         assert!(messages_has_image(&image));
-        assert_eq!(messages_chat_body(&image)["messages"][0]["content"], "look");
+        assert_eq!(messages_chat_body(image)["messages"][0]["content"], "look");
         // Anthropic allows roles user/assistant only.
         let role = parse_messages(
             &json!({"model": "m", "max_tokens": 1,
@@ -296,20 +301,15 @@ use super::*;
             true,
         )
         .expect("output_config is an Anthropic Messages control");
-        assert_eq!(
-            request.output_format,
-            Some(json!({
-                "type": "json_schema",
-                "json_schema": {"schema": schema},
-            }))
-        );
+        let expected = json!({
+            "type": "json_schema",
+            "json_schema": {"schema": schema},
+        });
+        assert_eq!(request.output_format.as_ref(), Some(&expected));
         // The canonical chat body carries the mapped control; `effort` is
         // advisory metadata and is not forwarded.
-        let body = messages_chat_body(&request);
-        assert_eq!(
-            body["response_format"],
-            request.output_format.clone().unwrap()
-        );
+        let body = messages_chat_body(request);
+        assert_eq!(body["response_format"], expected);
         assert!(body.get("effort").is_none());
         assert!(body["output_config"].is_null());
 
@@ -490,4 +490,233 @@ use super::*;
             finish.iter().all(|frame| !frame.done),
             "Anthropic has no [DONE]"
         );
+    }
+
+    #[test]
+    fn messages_stream_and_buffered_direct_wire_match_dom_byte_for_byte() {
+        let render_frames = |frames: &[SseFrame]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            for frame in frames {
+                frame.render_into(&mut buf);
+            }
+            buf
+        };
+
+        // 1. Streaming with deferred cached-token demotion, escaped characters,
+        //    and explicit stop_sequence.
+        let mut dom = MessagesStream::new("msg_\"1\"\n", "org/model\\v2", 120, 64);
+        let mut wire = MessagesStream::new("msg_\"1\"\n", "org/model\\v2", 120, 64);
+        dom.cached_tokens_handle()
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        wire.cached_tokens_handle()
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut dom_bytes = Vec::new();
+        let mut wire_bytes = Vec::new();
+        for piece in ["", "Hello \"world\"\n", "\t🦀", "done"] {
+            dom_bytes.extend_from_slice(&render_frames(&dom.delta(piece)));
+            wire.write_delta_into(piece, &mut wire_bytes);
+        }
+        let finish_usage = messages_usage(120, 17, 0);
+        dom_bytes.extend_from_slice(&render_frames(&dom.finish(
+            "stop_sequence",
+            Some("\n\"END"),
+            &finish_usage,
+        )));
+        wire.write_finish_into("stop_sequence", Some("\n\"END"), 120, 17, 0, &mut wire_bytes);
+        assert_eq!(
+            String::from_utf8(wire_bytes).unwrap(),
+            String::from_utf8(dom_bytes).unwrap()
+        );
+
+        // 2. Zero-token stream (no deltas before finish).
+        let mut dom = MessagesStream::new("msg-empty", "m", 50, 80);
+        let mut wire = MessagesStream::new("msg-empty", "m", 50, 80);
+        let finish_usage = messages_usage(50, 0, 80);
+        let dom_bytes = render_frames(&dom.finish("end_turn", None, &finish_usage));
+        let mut wire_bytes = Vec::new();
+        wire.write_finish_into("end_turn", None, 50, 0, 80, &mut wire_bytes);
+        assert_eq!(
+            String::from_utf8(wire_bytes).unwrap(),
+            String::from_utf8(dom_bytes).unwrap()
+        );
+
+        // 3. Buffered response byte-for-byte parity.
+        for stop_seq in [None, Some("STOP\"\\n")] {
+            let usage = messages_usage(300, 42, 128);
+            let dom = messages_response(
+                "msg_buf\"1",
+                "org/m",
+                "Line 1\n\"Line 2\"\t🦀",
+                if stop_seq.is_some() {
+                    "stop_sequence"
+                } else {
+                    "end_turn"
+                },
+                stop_seq,
+                &usage,
+            );
+            let want = serde_json::to_vec(&dom).unwrap();
+            let mut got = Vec::new();
+            write_messages_response_into(
+                &mut got,
+                "msg_buf\"1",
+                "org/m",
+                "Line 1\n\"Line 2\"\t🦀",
+                if stop_seq.is_some() {
+                    "stop_sequence"
+                } else {
+                    "end_turn"
+                },
+                stop_seq,
+                300,
+                42,
+                128,
+            );
+            assert_eq!(
+                String::from_utf8(got).unwrap(),
+                String::from_utf8(want).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn parse_messages_to_chat_body_matches_reference_on_valid_and_refusal_cases() {
+        let reference = |body: &Value, req_max: bool, ds: bool| -> Result<(String, Vec<String>), ProtocolError> {
+            let req = parse_messages_with_surface(body, req_max, ds)?;
+            if messages_has_image(&req) {
+                return Err(ProtocolError::bad_request(
+                    "image content is not supported on /v1/messages; use /v1/chat/completions",
+                ));
+            }
+            let stops = req.stop_sequences.clone();
+            let chat = messages_chat_body(req);
+            Ok((serde_json::to_string(&chat).unwrap(), stops))
+        };
+
+        let cases = [
+            (
+                json!({
+                    "model": "m",
+                    "system": "Be concise.",
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]},
+                        {"role": "user", "content": []}
+                    ],
+                    "max_tokens": 64,
+                    "stream": true,
+                    "temperature": 0,
+                    "top_p": 0.9,
+                    "top_k": -1,
+                    "stop_sequences": ["END", "STOP"],
+                    "thinking": {"type": "enabled"},
+                    "output_config": {"effort": "high", "format": {"type": "json_schema", "schema": {"type": "object"}}},
+                    "audio": false,
+                    "seed": null
+                }),
+                true,
+                false,
+            ),
+            (
+                json!({
+                    "model": "deepseek",
+                    "system": [{"type": "text", "text": "s1"}, {"type": "text", "text": "s2"}],
+                    "messages": [
+                        {"role": "latest_reminder", "content": "note"},
+                        {"role": "user", "content": "hello"}
+                    ],
+                    "tools": [{"type": "deepseek_web_search"}, {"type": "deepseek_read_url"}],
+                    "thinking": false
+                }),
+                true,
+                true,
+            ),
+            // Multi-error & refusal precedence cases.
+            (json!("not-an-object"), true, false),
+            (
+                json!({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": [{"type": "image"}]}],
+                    "max_tokens": 0
+                }),
+                true,
+                false,
+            ),
+            (
+                json!({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": [{"type": "image"}]}],
+                    "max_tokens": 16
+                }),
+                true,
+                false,
+            ),
+            (
+                json!({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}],
+                    "max_tokens": 16,
+                    "seed": 42
+                }),
+                true,
+                false,
+            ),
+            (
+                json!({
+                    "model": "m",
+                    "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral"}}],
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 16
+                }),
+                true,
+                false,
+            ),
+            (
+                json!({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 16,
+                    "seed": 7
+                }),
+                true,
+                false,
+            ),
+            (
+                json!({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 16,
+                    "audio": true
+                }),
+                true,
+                false,
+            ),
+            (
+                json!({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 16,
+                    "context_management": {"edits": []}
+                }),
+                true,
+                false,
+            ),
+            (
+                json!({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [{"type": "deepseek_web_search"}],
+                    "max_tokens": 16
+                }),
+                true,
+                false,
+            ),
+        ];
+
+        for (idx, (body, req_max, ds)) in cases.iter().enumerate() {
+            let want = reference(body, *req_max, *ds);
+            let got = parse_messages_to_chat_body(body, *req_max, *ds)
+                .map(|(v, stops)| (serde_json::to_string(&v).unwrap(), stops));
+            assert_eq!(got, want, "case {idx}: body={body}");
+        }
     }

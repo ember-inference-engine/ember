@@ -21,7 +21,7 @@
 //! So the replay reproduces the trace instead of the geometry: one allocation per
 //! `CREATE`, one `cuMemMap` per `MAP`, with the recorded sizes and offsets. The
 //! trace is 8 064 allocations and 15 511 mappings covering 94.0 GiB of physical
-//! memory; the fixture is the compact form produced by `the VMM trace reducer`
+//! memory; the fixture is the compact form produced by `tools/vmm-reduce.py`
 //! from a full `cuMemAddressReserve`/`cuMemCreate`/`cuMemMap` interposition log.
 
 use crate::error::{Error, Result};
@@ -76,7 +76,7 @@ impl VmmPlan {
         self.allocs.iter().filter(|a| a.maps.len() > 1).count()
     }
 
-    /// Is `[va, va+bytes` entirely inside one recorded mapping?
+    /// Is `[va, va+bytes)` entirely inside one recorded mapping?
     pub fn covers(&self, va: u64, bytes: u64) -> bool {
         let target = va.saturating_add(bytes);
         let pos = self.cover_index.partition_point(|&(start, _)| start <= va);
@@ -92,7 +92,7 @@ impl VmmPlan {
     }
 }
 
-/// Parse the compact trace produced by `the VMM trace reducer`.
+/// Parse the compact trace produced by `tools/vmm-reduce.py`.
 ///
 /// Strict by design: an unknown record, a mapping of an unknown allocation, a
 /// range that escapes its allocation, or a mapping outside every reservation is
@@ -265,6 +265,28 @@ map 1 0x88002000000 0 69206016
     }
 
     #[test]
+    fn the_captured_layout_parses_and_matches_the_trace() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/gb202-vmm.txt");
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return; // fixture is optional for a source-only checkout
+        };
+        let p = parse_vmm(&text).unwrap();
+        assert_eq!(p.reservations.len(), 3);
+        assert_eq!(p.allocs.len(), 8064);
+        assert_eq!(p.map_count(), 15511);
+        assert_eq!(p.aliased(), 7447);
+        // 94.018 GiB of physical memory, 108.562 GiB of virtual mappings.
+        assert_eq!(p.physical_bytes(), 100_950_605_824);
+        assert_eq!(p.mapped_bytes(), 116_568_096_768);
+        // Every K plane is 287 two-MiB pages plus one 66 MiB head chunk (640 MiB),
+        // and those pages are the ones that reappear in the pool at the base.
+        assert!(p.covers(0x897c0000000, 69_206_016));
+        assert!(p.covers(0x8807bc00000, 2 * 1024 * 1024));
+        // The old model's 672 MiB plane ran into unmapped space.
+        assert!(!p.covers(0x897c0000000 + 640 * 1024 * 1024, 1));
+    }
+
+    #[test]
     fn covers_prefix_max_index_matches_linear_scan() {
         let linear = |plan: &VmmPlan, va: u64, bytes: u64| {
             plan.allocs
@@ -311,5 +333,24 @@ map 1 0x30000 0 4096
             );
         }
 
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/gb202-vmm.txt");
+        if let Ok(text) = std::fs::read_to_string(path) {
+            let captured = parse_vmm(&text).unwrap();
+            for m in captured.allocs.iter().flat_map(|a| &a.maps).step_by(37) {
+                for (va, bytes) in [
+                    (m.va.saturating_sub(1), 1),
+                    (m.va, m.bytes),
+                    (m.va, m.bytes.saturating_add(1)),
+                    (m.va + m.bytes / 2, m.bytes / 2),
+                    (m.va.saturating_add(m.bytes), 1),
+                ] {
+                    assert_eq!(
+                        captured.covers(va, bytes),
+                        linear(&captured, va, bytes),
+                        "gb202 mismatch at va={va:#x} bytes={bytes}"
+                    );
+                }
+            }
+        }
     }
 }

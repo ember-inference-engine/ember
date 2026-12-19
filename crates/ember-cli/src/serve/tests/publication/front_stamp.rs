@@ -1,4 +1,29 @@
+//! The `publication` front_stamp tests; split out of `publication.rs` unchanged.
 use super::*;
+
+#[test]
+fn model_discovery_identifies_an_experimental_overlay() {
+    let mut serving = replay_serving(false, &[], false);
+    let models = |serving: &mut Serving| {
+        let reply = run_handle_request_raw(serving, "GET", "/v1/models", Vec::new(), "");
+        response_body(&reply)
+    };
+    assert!(models(&mut serving)["data"][0]["flare"]
+        .get("overlay")
+        .is_none());
+    serving.overlay = Some(ServedOverlay {
+        package: "ab".repeat(32),
+        deployment: "gb202-tp4".into(),
+        nodes_replaced: 3,
+    });
+    assert_eq!(
+        models(&mut serving)["data"][0]["flare"]["overlay"],
+        serde_json::json!({
+            "active": true, "experimental": true, "package": "ab".repeat(32),
+            "deployment": "gb202-tp4", "nodes_replaced": 3
+        })
+    );
+}
 
 /// Collect every `id`/`item_id`/`call_id`/`created`/`created_at` value the
 /// renderers put in a buffered body, an NDJSON stream, or SSE frames.
@@ -194,7 +219,7 @@ fn a_direct_stamp_mints_at_each_call_site_like_the_base_helper() {
     assert_eq!(fixed.created(), 1);
 }
 
-/// A client-chosen stamp with a `created` that
+/// Review 2838 blocker 1: a client-chosen stamp with a `created` that
 /// cannot be a `SystemTime` must not panic the production request path.
 /// `parse` rejects it and the route falls back to the direct mint.
 #[test]

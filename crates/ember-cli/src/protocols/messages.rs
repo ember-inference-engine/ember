@@ -36,13 +36,14 @@ pub struct MessagesRequest {
     pub top_k: Option<i64>,
     pub stop_sequences: Vec<String>,
     pub thinking: Option<bool>,
-    /// Non-empty tool declarations are retained so serving can refuse them.
-    pub tools: Vec<Value>,
     /// `output_config.format` in its canonical chat `response_format` shape, so
     /// the one grammar lane serves `/v1/chat/completions` and `/v1/messages`.
     pub output_format: Option<Value>,
 }
 
+/// Parse `POST /v1/messages` (and its `count_tokens` sibling) against the
+/// Anthropic surface described by `docs/73`. `require_max_tokens` is true for
+/// generation and false for token counting, which has no output budget.
 pub fn parse_messages(
     body: &Value,
     require_max_tokens: bool,
@@ -182,34 +183,23 @@ pub fn parse_messages_with_surface(
             }
         }
     };
-    // Anthropic uses `tool_use` blocks and `tools` declarations. This runtime
-    // has no tool executor, so carrying the declaration into serving would make
-    // an accepted request look honoured. Refuse the declaration here; the
-    // serving layer refuses `tool_choice` for the same reason.
-    let tools = match object.get("tools").filter(|value| !value.is_null()) {
-        None => Vec::new(),
-        Some(value) => value
-            .as_array()
-            .ok_or_else(|| ProtocolError::bad_request("tools must be an array"))?
-            .clone(),
-    };
     // DeepSeek's server-side tools are not client tools: the client declares
     // them so the *server* can search or read a page, and the answer arrives as
     // ordinary content plus server tool blocks. Ember has no web access, so it
     // accepts the declaration and emits no such blocks; the client degrades to
     // a plain answer. Any other declaration keeps the honest refusal below.
-    let tools: Vec<Value> = if deepseek_surface {
-        tools
-            .into_iter()
-            .filter(|tool| !is_deepseek_server_tool(tool))
-            .collect()
-    } else {
-        tools
-    };
-    if !tools.is_empty() {
-        return Err(ProtocolError::bad_request(
-            "tools are not supported: this server does not execute tool calls",
-        ));
+    if let Some(value) = object.get("tools").filter(|value| !value.is_null()) {
+        let tools = value
+            .as_array()
+            .ok_or_else(|| ProtocolError::bad_request("tools must be an array"))?;
+        if tools
+            .iter()
+            .any(|tool| !deepseek_surface || !is_deepseek_server_tool(tool))
+        {
+            return Err(ProtocolError::bad_request(
+                "tools are not supported: this server does not execute tool calls",
+            ));
+        }
     }
     if object
         .get("tool_choice")
@@ -258,11 +248,17 @@ pub fn parse_messages_with_surface(
         top_k,
         stop_sequences,
         thinking,
-        tools,
         output_format,
     })
 }
 
+/// Map the Anthropic `output_config` object onto the canonical chat
+/// `response_format` control. The reference reads `output_config.format` into
+/// the same generation constraint as chat (`decode.rs`, `Protocol::Messages =>
+/// &body["output_config"]["format"]`) with the schema at `format.schema`;
+/// `output_config.effort` is advisory request metadata (docs/api.md, Anthropic
+/// histories), so it is validated but not forwarded — the package's template
+/// still decides the thinking level.
 fn parse_output_config(value: Option<&Value>) -> Result<Option<Value>, ProtocolError> {
     let Some(value) = value.filter(|value| !value.is_null()) else {
         return Ok(None);
@@ -347,8 +343,7 @@ fn parse_message_system(value: Option<&Value>) -> Result<Option<String>, Protoco
             block
                 .get("text")
                 .and_then(|text| text.as_str())
-                .ok_or_else(|| ProtocolError::bad_request("system text block needs text"))?
-                .to_string(),
+                .ok_or_else(|| ProtocolError::bad_request("system text block needs text"))?,
         );
     }
     Ok(Some(parts.join("\n")))
@@ -446,35 +441,41 @@ fn parse_message_turns(
     Ok(parsed)
 }
 
-/// The canonical chat body this runtime already knows how to render. Anthropic
-/// text blocks are concatenated in order; images are retained only to be refused
-/// before any GPU work.
-pub fn messages_chat_body(request: &MessagesRequest) -> Value {
-    let mut messages = Vec::with_capacity(request.turns.len() + 1);
-    if let Some(system) = &request.system {
-        messages.push(json!({"role": "system", "content": system}));
+/// Consume the validated prompt into the canonical chat body. The common
+/// single-text turn moves its string buffer directly into the JSON tree.
+pub fn messages_chat_body(request: MessagesRequest) -> Value {
+    let chat_turn = |role: String, text: String| {
+        let mut turn = serde_json::Map::with_capacity(2);
+        turn.insert("role".into(), Value::String(role));
+        turn.insert("content".into(), Value::String(text));
+        Value::Object(turn)
+    };
+    let mut messages =
+        Vec::with_capacity(request.turns.len() + usize::from(request.system.is_some()));
+    if let Some(system) = request.system {
+        messages.push(chat_turn("system".into(), system));
     }
-    for turn in &request.turns {
+    for turn in request.turns {
         // The reference's Anthropic template renders text blocks with `\n\n`
         // between them (decode.rs messages template); concatenating with no
         // separator would merge adjacent blocks into one run.
-        let text = turn
-            .content
-            .iter()
-            .filter_map(|part| match part {
-                MessageContent::Text(text) => Some(text.as_str()),
-                MessageContent::Image => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        messages.push(json!({"role": turn.role, "content": text}));
+        let mut blocks = turn.content.into_iter().filter_map(|part| match part {
+            MessageContent::Text(text) => Some(text),
+            MessageContent::Image => None,
+        });
+        let mut text = blocks.next().unwrap_or_default();
+        for block in blocks {
+            text.reserve(2 + block.len());
+            text.push_str("\n\n");
+            text.push_str(&block);
+        }
+        messages.push(chat_turn(turn.role, text));
     }
-    let mut body = json!({
-        "messages": messages,
-        "stream": request.stream,
-    });
-    if let Some(format) = &request.output_format {
-        body["response_format"] = format.clone();
+    let mut body = Value::Object(serde_json::Map::new());
+    body["messages"] = Value::Array(messages);
+    body["stream"] = Value::Bool(request.stream);
+    if let Some(format) = request.output_format {
+        body["response_format"] = format;
     }
     if let Some(max_tokens) = request.max_tokens {
         body["max_tokens"] = json!(max_tokens);
@@ -489,7 +490,7 @@ pub fn messages_chat_body(request: &MessagesRequest) -> Value {
         body["top_k"] = json!(top_k);
     }
     if !request.stop_sequences.is_empty() {
-        body["stop"] = json!(request.stop_sequences);
+        body["stop"] = Value::from(request.stop_sequences);
     }
     if let Some(thinking) = request.thinking {
         body["thinking"] = json!(thinking);
@@ -507,6 +508,377 @@ pub fn messages_has_image(request: &MessagesRequest) -> bool {
     })
 }
 
+/// Single-pass fused parser for `/v1/messages` generation requests: validates
+/// every field and constructs the canonical chat body directly without
+/// allocating intermediate `Vec<MessageTurn>` or `Vec<MessageContent>` trees or
+/// running 30+ top-level `Map::get` lookups.
+///
+/// Any unsupported control, image block, or validation failure falls back to
+/// [`parse_messages_with_surface`] + [`messages_has_image`] so refusal
+/// precedence and public error wording remain 100% identical.
+pub fn parse_messages_to_chat_body(
+    body: &Value,
+    require_max_tokens: bool,
+    deepseek_surface: bool,
+) -> Result<(Value, Vec<String>), ProtocolError> {
+    if let Some(fast) = try_parse_messages_to_chat_body(body, require_max_tokens, deepseek_surface)
+    {
+        return Ok(fast);
+    }
+    let request = parse_messages_with_surface(body, require_max_tokens, deepseek_surface)?;
+    if messages_has_image(&request) {
+        return Err(ProtocolError::bad_request(
+            "image content is not supported on /v1/messages; use /v1/chat/completions",
+        ));
+    }
+    let stop_sequences = request.stop_sequences.clone();
+    Ok((messages_chat_body(request), stop_sequences))
+}
+
+/// Validated top-level `/v1/messages` controls shared between full-DOM
+/// [`try_parse_messages_to_chat_body`] and the zero-DOM raw-byte prefix cache.
+pub(crate) struct MessagesFastControls<'a> {
+    pub(crate) raw_system: Option<&'a Value>,
+    pub(crate) raw_messages: Option<&'a Value>,
+    pub(crate) output_format: Option<Value>,
+    pub(crate) max_tokens: Option<u64>,
+    pub(crate) stream: bool,
+    pub(crate) temperature: Option<f64>,
+    pub(crate) top_p: Option<f64>,
+    pub(crate) top_k: Option<i64>,
+    pub(crate) stop_sequences: Vec<String>,
+    pub(crate) thinking: Option<bool>,
+}
+
+/// Validate every top-level `/v1/messages` control field without touching
+/// `system` or `messages` payload values. Returns `None` on any unsupported
+/// control or validation error so callers fail closed to the exact reference
+/// error path.
+pub(crate) fn parse_messages_fast_controls(
+    body: &Value,
+    require_max_tokens: bool,
+    deepseek_surface: bool,
+) -> Option<MessagesFastControls<'_>> {
+    let object = body.as_object()?;
+    let mut raw_model: Option<&Value> = None;
+    let mut raw_system: Option<&Value> = None;
+    let mut raw_messages: Option<&Value> = None;
+    let mut raw_output_config: Option<&Value> = None;
+    let mut raw_max_tokens: Option<&Value> = None;
+    let mut raw_stream: Option<&Value> = None;
+    let mut raw_temperature: Option<&Value> = None;
+    let mut raw_top_p: Option<&Value> = None;
+    let mut raw_top_k: Option<&Value> = None;
+    let mut raw_stop_sequences: Option<&Value> = None;
+    let mut raw_thinking: Option<&Value> = None;
+    let mut raw_tools: Option<&Value> = None;
+
+    for (k, v) in object {
+        match k.as_str() {
+            "model" => raw_model = Some(v),
+            "system" => raw_system = Some(v),
+            "messages" => raw_messages = Some(v),
+            "output_config" => raw_output_config = Some(v),
+            "max_tokens" => raw_max_tokens = Some(v),
+            "stream" => raw_stream = Some(v),
+            "temperature" => raw_temperature = Some(v),
+            "top_p" => raw_top_p = Some(v),
+            "top_k" => raw_top_k = Some(v),
+            "stop_sequences" => raw_stop_sequences = Some(v),
+            "thinking" => raw_thinking = Some(v),
+            "tools" => raw_tools = Some(v),
+            "tool_choice"
+            | "frequency_penalty"
+            | "presence_penalty"
+            | "repetition_penalty"
+            | "min_p"
+            | "logit_bias"
+            | "seed"
+            | "stop"
+            | "n"
+            | "logprobs"
+            | "top_logprobs"
+            | "response_format"
+            | "ignore_eos"
+            | "min_tokens"
+            | "return_token_ids"
+            | "max_completion_tokens"
+            | "service_tier"
+            | "context_management" => {
+                if !v.is_null() {
+                    return None;
+                }
+            }
+            "audio" | "mcp_servers" | "container" | "prediction" | "max_tool_calls" => {
+                if !v.is_null() && *v != Value::Bool(false) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Validate model.
+    if raw_model
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        return None;
+    }
+
+    // Validate scalar controls before allocating messages so bad requests bail
+    // quickly to the slow path.
+    let output_format = parse_output_config(raw_output_config).ok()?;
+    let max_tokens = match raw_max_tokens.filter(|v| !v.is_null()) {
+        None if require_max_tokens && !deepseek_surface => return None,
+        None => None,
+        Some(v) => {
+            let limit = v.as_u64()?;
+            if limit == 0 || limit > i32::MAX as u64 {
+                return None;
+            }
+            Some(limit)
+        }
+    };
+    let stream = flag(raw_stream, "stream").ok()?;
+    let temperature = match raw_temperature.filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(v.as_f64().filter(|n| n.is_finite())?),
+    };
+    let top_p = match raw_top_p.filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(v.as_f64().filter(|n| n.is_finite())?),
+    };
+    let top_k = match raw_top_k.filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(
+            v.as_i64()
+                .or_else(|| v.as_u64().map(|n| n.min(i64::MAX as u64) as i64))?,
+        ),
+    };
+    let stop_sequences = match raw_stop_sequences.filter(|v| !v.is_null()) {
+        None => Vec::new(),
+        Some(v) => {
+            let arr = v.as_array()?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(item.as_str()?.to_string());
+            }
+            out
+        }
+    };
+    let thinking = match raw_thinking.filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::Bool(enabled)) => Some(*enabled),
+        Some(v) => {
+            if v.get("budget_tokens").is_some_and(|b| !b.is_null()) {
+                return None;
+            }
+            match v.get("type").and_then(Value::as_str)? {
+                "enabled" => Some(true),
+                "disabled" => Some(false),
+                _ => return None,
+            }
+        }
+    };
+    if let Some(v) = raw_tools.filter(|v| !v.is_null()) {
+        let tools = v.as_array()?;
+        if tools
+            .iter()
+            .any(|tool| !deepseek_surface || !is_deepseek_server_tool(tool))
+        {
+            return None;
+        }
+    }
+
+    Some(MessagesFastControls {
+        raw_system,
+        raw_messages,
+        output_format,
+        max_tokens,
+        stream,
+        temperature,
+        top_p,
+        top_k,
+        stop_sequences,
+        thinking,
+    })
+}
+
+/// Validate an Anthropic text-block array (no non-null `cache_control`, every
+/// element `{"type": "text", "text": "..."}`) and concatenate all text blocks
+/// with `sep` in a single exact-capacity allocation. Uses a stack slice for
+/// `<= 8` blocks to avoid even a temporary `Vec<&str>` allocation.
+fn join_text_blocks(blocks: &[Value], sep: &str) -> Option<String> {
+    if blocks.is_empty() {
+        return Some(String::new());
+    }
+    let mut inline = [""; 8];
+    let mut heap: Vec<&str> = Vec::new();
+    let use_inline = blocks.len() <= inline.len();
+    if !use_inline {
+        heap.reserve(blocks.len());
+    }
+    let mut total_len = sep.len().saturating_mul(blocks.len() - 1);
+    for (idx, block) in blocks.iter().enumerate() {
+        let bobj = block.as_object()?;
+        let mut kind: Option<&str> = None;
+        let mut btext: Option<&str> = None;
+        for (bk, bv) in bobj {
+            match bk.as_str() {
+                "cache_control" if !bv.is_null() => return None,
+                "type" => kind = bv.as_str(),
+                "text" => btext = bv.as_str(),
+                _ => {}
+            }
+        }
+        if kind != Some("text") {
+            return None;
+        }
+        let t = btext?;
+        total_len = total_len.checked_add(t.len())?;
+        if use_inline {
+            inline[idx] = t;
+        } else {
+            heap.push(t);
+        }
+    }
+    let parts: &[&str] = if use_inline {
+        &inline[..blocks.len()]
+    } else {
+        &heap
+    };
+    if parts.len() == 1 {
+        return Some(parts[0].to_string());
+    }
+    let mut joined = String::with_capacity(total_len);
+    for (idx, &part) in parts.iter().enumerate() {
+        if idx > 0 {
+            joined.push_str(sep);
+        }
+        joined.push_str(part);
+    }
+    Some(joined)
+}
+
+/// Translate a slice of Anthropic wire `messages` turns into canonical chat
+/// message objects, returning the final turn's `role`. Fails closed (`None`)
+/// on any non-text block, `cache_control`, or invalid role/content.
+pub(crate) fn translate_messages_turns_into<'a>(
+    raw_turns: &'a [Value],
+    deepseek_surface: bool,
+    messages: &mut Vec<Value>,
+) -> Option<&'a str> {
+    let mut last_role = "";
+    for raw_turn in raw_turns {
+        let tobj = raw_turn.as_object()?;
+        let mut role: Option<&str> = None;
+        let mut content: Option<&Value> = None;
+        for (tk, tv) in tobj {
+            match tk.as_str() {
+                "role" => role = tv.as_str(),
+                "content" => content = Some(tv),
+                _ => {}
+            }
+        }
+        let role = role?;
+        if role != "user"
+            && role != "assistant"
+            && !(deepseek_surface && role == "latest_reminder")
+        {
+            return None;
+        }
+        last_role = role;
+        let text = match content? {
+            Value::String(s) => s.clone(),
+            Value::Array(blocks) => join_text_blocks(blocks, "\n\n")?,
+            _ => return None,
+        };
+        let mut turn = Map::with_capacity(2);
+        turn.insert("role".into(), Value::String(role.to_string()));
+        turn.insert("content".into(), Value::String(text));
+        messages.push(Value::Object(turn));
+    }
+    Some(last_role)
+}
+
+/// Assemble the canonical chat body from validated [`MessagesFastControls`] and
+/// already-translated canonical `messages`.
+pub(crate) fn build_messages_chat_body(
+    controls: MessagesFastControls<'_>,
+    messages: Vec<Value>,
+) -> Option<(Value, Vec<String>)> {
+    let mut map = Map::with_capacity(9);
+    map.insert("messages".into(), Value::Array(messages));
+    map.insert("stream".into(), Value::Bool(controls.stream));
+    if let Some(format) = controls.output_format {
+        map.insert("response_format".into(), format);
+    }
+    if let Some(limit) = controls.max_tokens {
+        map.insert("max_tokens".into(), Value::Number(limit.into()));
+    }
+    if let Some(temp) = controls.temperature {
+        map.insert(
+            "temperature".into(),
+            Value::Number(serde_json::Number::from_f64(temp)?),
+        );
+    }
+    if let Some(tp) = controls.top_p {
+        map.insert(
+            "top_p".into(),
+            Value::Number(serde_json::Number::from_f64(tp)?),
+        );
+    }
+    if let Some(tk) = controls.top_k {
+        map.insert("top_k".into(), Value::Number(tk.into()));
+    }
+    if !controls.stop_sequences.is_empty() {
+        map.insert(
+            "stop".into(),
+            Value::Array(
+                controls
+                    .stop_sequences
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(th) = controls.thinking {
+        map.insert("thinking".into(), Value::Bool(th));
+    }
+    Some((Value::Object(map), controls.stop_sequences))
+}
+
+fn try_parse_messages_to_chat_body(
+    body: &Value,
+    require_max_tokens: bool,
+    deepseek_surface: bool,
+) -> Option<(Value, Vec<String>)> {
+    let controls = parse_messages_fast_controls(body, require_max_tokens, deepseek_surface)?;
+    let raw_turns = controls.raw_messages?.as_array().filter(|t| !t.is_empty())?;
+    let has_system = controls.raw_system.is_some_and(|v| !v.is_null());
+    let mut messages = Vec::with_capacity(raw_turns.len() + usize::from(has_system));
+    if let Some(sys_val) = controls.raw_system.filter(|v| !v.is_null()) {
+        let sys_text = if let Some(text) = sys_val.as_str() {
+            text.to_string()
+        } else {
+            join_text_blocks(sys_val.as_array()?, "\n")?
+        };
+        let mut turn = Map::with_capacity(2);
+        turn.insert("role".into(), Value::String("system".into()));
+        turn.insert("content".into(), Value::String(sys_text));
+        messages.push(Value::Object(turn));
+    }
+
+    let last_role = translate_messages_turns_into(raw_turns, deepseek_surface, &mut messages)?;
+    if last_role == "assistant" {
+        return None;
+    }
+    build_messages_chat_body(controls, messages)
+}
+
 /// Anthropic usage. `input_tokens` excludes the prefix this request resumed
 /// (`cache_read_input_tokens`); both are always present, including zeros.
 pub fn messages_usage(input_tokens: u64, output_tokens: u64, cached_tokens: u64) -> Value {
@@ -516,6 +888,57 @@ pub fn messages_usage(input_tokens: u64, output_tokens: u64, cached_tokens: u64)
         "cache_creation_input_tokens": 0,
         "cache_read_input_tokens": cached_tokens,
     })
+}
+
+/// Serialize Anthropic usage directly into `out`, matching [`messages_usage`]
+/// byte-for-byte without building a `serde_json::Value`.
+pub(crate) fn write_messages_usage_into(
+    out: &mut Vec<u8>,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_tokens: u64,
+) {
+    out.extend_from_slice(b"{\"input_tokens\":");
+    super::write_u64_ascii(out, input_tokens.saturating_sub(cached_tokens));
+    out.extend_from_slice(b",\"output_tokens\":");
+    super::write_u64_ascii(out, output_tokens);
+    out.extend_from_slice(b",\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":");
+    super::write_u64_ascii(out, cached_tokens);
+    out.push(b'}');
+}
+
+/// Serialize a buffered Anthropic `message` response directly into `out`,
+/// matching `serde_json::to_writer(&mut *out, &messages_response(...))`
+/// byte-for-byte without building intermediate DOM trees.
+#[allow(clippy::too_many_arguments)]
+pub fn write_messages_response_into(
+    out: &mut Vec<u8>,
+    id: &str,
+    model: &str,
+    text: &str,
+    stop_reason: &str,
+    stop_sequence: Option<&str>,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_tokens: u64,
+) {
+    out.reserve(256 + id.len() + model.len() + text.len() + stop_reason.len());
+    out.extend_from_slice(b"{\"id\":");
+    super::write_json_str(out, id);
+    out.extend_from_slice(b",\"type\":\"message\",\"role\":\"assistant\",\"model\":");
+    super::write_json_str(out, model);
+    out.extend_from_slice(b",\"content\":[{\"type\":\"text\",\"text\":");
+    super::write_json_str(out, text);
+    out.extend_from_slice(b"}],\"stop_reason\":");
+    super::write_json_str(out, stop_reason);
+    out.extend_from_slice(b",\"stop_sequence\":");
+    match stop_sequence {
+        Some(seq) => super::write_json_str(out, seq),
+        None => out.extend_from_slice(b"null"),
+    }
+    out.extend_from_slice(b",\"usage\":");
+    write_messages_usage_into(out, input_tokens, output_tokens, cached_tokens);
+    out.push(b'}');
 }
 
 /// Buffered Anthropic `message` object.
@@ -566,6 +989,8 @@ pub struct MessagesStream {
     started: bool,
     block_started: bool,
 }
+
+const MESSAGES_BLOCK_START_FRAME: &[u8] = b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
 
 impl MessagesStream {
     pub fn new(
@@ -650,60 +1075,83 @@ impl MessagesStream {
         frames
     }
 
+    /// Direct zero-DOM wire equivalent of [`Self::start`].
+    pub fn write_start_into(&mut self, out: &mut Vec<u8>) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        let cached = self
+            .cached_tokens
+            .load(std::sync::atomic::Ordering::Relaxed);
+        out.reserve(256 + self.id.len() + self.model.len());
+        out.extend_from_slice(
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":",
+        );
+        super::write_json_str(out, &self.id);
+        out.extend_from_slice(b",\"type\":\"message\",\"role\":\"assistant\",\"model\":");
+        super::write_json_str(out, &self.model);
+        out.extend_from_slice(
+            b",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":",
+        );
+        write_messages_usage_into(out, self.input_tokens, 0, cached);
+        out.extend_from_slice(b"}}\n\n");
+    }
+
     /// Render [`Self::delta`] directly into a caller-owned SSE byte buffer.
     ///
-    /// Opening events (`message_start`, `content_block_start`) run once per
-    /// stream; steady-state text deltas serialize straight into `out` with no
-    /// intermediate `serde_json::Map`, `Value`, or `Vec<SseFrame>`
-    /// allocations, preserving the exact `preserve_order` key sequence.
+    /// Opening events (`message_start`, `content_block_start`) and steady-state
+    /// text deltas serialize straight into `out` with no intermediate
+    /// `serde_json::Map`, `Value`, or `Vec<SseFrame>` allocations, preserving
+    /// the exact `preserve_order` key sequence.
     pub fn write_delta_into(&mut self, text: &str, out: &mut Vec<u8>) {
         if text.is_empty() {
             return;
         }
-        if !self.started || !self.block_started {
-            for frame in self.start() {
-                frame.render_into(out);
-            }
-            if !self.block_started {
-                self.block_started = true;
-                let block = SseFrame::named(
-                    "content_block_start",
-                    json!({
-                        "type": "content_block_start",
-                        "index": 0,
-                        "content_block": {"type": "text", "text": ""},
-                    }),
-                );
-                block.render_into(out);
-            }
+        if !self.started {
+            self.write_start_into(out);
         }
-        #[derive(serde::Serialize)]
-        struct MessagesTextDelta<'a> {
-            #[serde(rename = "type")]
-            kind: &'static str,
-            text: &'a str,
+        if !self.block_started {
+            self.block_started = true;
+            out.extend_from_slice(MESSAGES_BLOCK_START_FRAME);
         }
-        #[derive(serde::Serialize)]
-        struct MessagesContentBlockDelta<'a> {
-            #[serde(rename = "type")]
-            kind: &'static str,
-            index: u32,
-            delta: MessagesTextDelta<'a>,
+        const MESSAGES_DELTA_PREFIX: &[u8] = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":";
+        out.reserve(MESSAGES_DELTA_PREFIX.len() + text.len() + 6);
+        out.extend_from_slice(MESSAGES_DELTA_PREFIX);
+        super::write_json_str(out, text);
+        out.extend_from_slice(b"}}\n\n");
+    }
+
+    /// Direct zero-DOM wire equivalent of [`Self::finish`].
+    pub fn write_finish_into(
+        &mut self,
+        stop_reason: &str,
+        stop_sequence: Option<&str>,
+        input_tokens: u64,
+        output_tokens: u64,
+        cached_tokens: u64,
+        out: &mut Vec<u8>,
+    ) {
+        self.write_start_into(out);
+        if !self.block_started {
+            self.block_started = true;
+            out.extend_from_slice(MESSAGES_BLOCK_START_FRAME);
         }
-        out.extend_from_slice(b"event: content_block_delta\ndata: ");
-        serde_json::to_writer(
-            &mut *out,
-            &MessagesContentBlockDelta {
-                kind: "content_block_delta",
-                index: 0,
-                delta: MessagesTextDelta {
-                    kind: "text_delta",
-                    text,
-                },
-            },
-        )
-        .expect("a Messages delta serialises into a byte buffer");
-        out.extend_from_slice(b"\n\n");
+        out.reserve(320 + stop_reason.len() + stop_sequence.map_or(4, str::len));
+        out.extend_from_slice(
+            b"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":",
+        );
+        super::write_json_str(out, stop_reason);
+        out.extend_from_slice(b",\"stop_sequence\":");
+        match stop_sequence {
+            Some(seq) => super::write_json_str(out, seq),
+            None => out.extend_from_slice(b"null"),
+        }
+        out.extend_from_slice(b"},\"usage\":");
+        write_messages_usage_into(out, input_tokens, output_tokens, cached_tokens);
+        out.extend_from_slice(
+            b"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
     }
 
     /// Close the block and the message with one terminal pair. An empty answer

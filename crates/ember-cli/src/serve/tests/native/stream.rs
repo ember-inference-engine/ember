@@ -9,7 +9,7 @@ fn native_sse_publishes_a_large_argument_before_the_parameter_close() {
     let ids: Vec<u32> = fixture.chars().map(|ch| char_ids[&ch]).collect();
     let (conn, client) = pair();
     let mut live = test_live(conn);
-    live.req = native_tool_request(true, "auto");
+    live.req = native_tool_request(true, "auto").into();
     live.out = ids;
     live.native = Some(NativeStream::new(
         ember_core::tool_parser::ParserConfig::new(
@@ -61,7 +61,7 @@ fn native_stream_holds_back_a_multibyte_tail_without_panicking() {
     let ids: Vec<u32> = text.chars().map(|ch| char_ids[&ch]).collect();
     let (conn, client) = pair();
     let mut live = test_live(conn);
-    live.req = serde_json::json!({"stop": ["ab"]});
+    live.req = serde_json::json!({"stop": ["ab"]}).into();
     live.out = ids;
     live.native = Some(NativeStream::new(
         ember_core::tool_parser::ParserConfig::new(
@@ -78,6 +78,10 @@ fn native_stream_holds_back_a_multibyte_tail_without_panicking() {
     let _ = read_reply(client);
 }
 
+/// A native turn published nothing until `</think>` (ticket `AGENT REPLAY
+/// 2`): the client's first frame arrived only after the whole thinking
+/// block. The prompt-opened preamble now streams token by token, holding
+/// only the whitespace the buffered split trims.
 #[test]
 fn a_native_preamble_publishes_before_the_close_marker() {
     let recorded = recorded_native_turn();
@@ -91,7 +95,7 @@ fn a_native_preamble_publishes_before_the_close_marker() {
     let close_tokens = text[..close].chars().count();
     let (conn, client) = pair();
     let mut live = test_live(conn);
-    live.req = request.clone();
+    live.req = request.clone().into();
     live.reasoning_expected = true;
     live.native = Some(recorded_native_stream(&request));
     for id in &ids[..close_tokens] {
@@ -128,6 +132,10 @@ fn a_native_preamble_publishes_before_the_close_marker() {
     );
 }
 
+/// The property the ticket asks for: random token-boundary splits of the
+/// recorded turn rebuild the buffered document. Every split publishes the
+/// same `reasoning_content` bytes as the body's single value, the same
+/// argument fragments, and no content, through both native sinks.
 #[test]
 fn native_preamble_random_splits_rebuild_the_recorded_turn() {
     let recorded = recorded_native_turn();
@@ -173,7 +181,7 @@ fn native_preamble_random_splits_rebuild_the_recorded_turn() {
 /// A native tool marker that arrives before any close ends the preamble on
 /// the wire: those bytes were already published as reasoning, so the parser
 /// starts at the marker and the call is never re-published as content. The
-/// buffered body still reports the preamble as `content`;
+/// buffered body still reports the preamble as `content`; docs/321 §3.1
 /// records that region divergence for an unclosed thinking turn.
 #[test]
 fn a_tool_marker_before_the_close_starts_the_parser_there() {
@@ -185,7 +193,7 @@ fn a_tool_marker_before_the_close_starts_the_parser_there() {
     let request = native_tool_request(true, "auto");
     let (conn, client) = pair();
     let mut live = test_live(conn);
-    live.req = request.clone();
+    live.req = request.clone().into();
     live.reasoning_expected = true;
     live.out = ids;
     live.native = Some(NativeStream::new(
@@ -231,6 +239,9 @@ fn a_tool_marker_before_the_close_starts_the_parser_there() {
     assert_eq!(message["reasoning_content"], serde_json::Value::Null);
 }
 
+/// The auto-mode shape from #998: the model opens with `\n\n` and then emits
+/// a complete native call. The buffered body has no content for that turn, so
+/// the stream must not publish a blank content frame before the call either.
 #[test]
 fn native_stream_drops_whitespace_only_content_before_a_call() {
     let reply = publish_qwen_native_stream(&format!("\n\n{}", qwen_one_call()), false);
@@ -335,7 +346,7 @@ fn native_stream_drops_newline_only_content_before_a_dsml_call() {
         .expect("the DSML frontend has a native format");
     let (conn, client) = pair();
     let mut live = test_live(conn);
-    live.req = request;
+    live.req = request.into();
     live.reasoning_expected = false;
     live.out = ids;
     live.native = Some(NativeStream::new(
@@ -354,6 +365,146 @@ fn native_stream_drops_newline_only_content_before_a_dsml_call() {
     );
 }
 
+#[test]
+fn dsml_stream_distinguishes_literal_sibling_from_duplicate_with_identical_bytes() {
+    const MARKER: &str = "｜DSML｜";
+    const THOUGHT: &str = "Consider <｜DSML｜ calls> and <tool_call>. ";
+    const OPEN: &str = "<｜DSML｜ calls><｜DSML｜ invoke name=\"lookup\"><｜DSML｜ parameter name=\"query\" string=\"true\">";
+    const VALUE: &str =
+        "first</｜DSML｜ parameter><｜DSML｜ parameter name=\"query\" string=\"true\">second";
+    const CLOSE: &str = "</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
+    let tokenizer = crate::recipe_conformance::tokenizer();
+    let text = format!("{THOUGHT}{OPEN}{VALUE}{CLOSE}");
+    let value_start = THOUGHT.len() + OPEN.len();
+    let mut request = native_tool_request(true, "auto");
+    request["tools"][0]["function"]["parameters"] = serde_json::json!({
+        "type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]
+    });
+    // The live stop holdback cuts *inside* added marker tokens.
+    request["stop"] = serde_json::json!(["STOP!"]);
+    for duplicate in [false, true] {
+        let spans: Vec<_> = text
+            .match_indices(MARKER)
+            .filter(|(at, _)| {
+                *at >= THOUGHT.len()
+                    && (duplicate || !(value_start..value_start + VALUE.len()).contains(at))
+            })
+            .map(|(at, m)| at..at + m.len())
+            .collect();
+        let ids = tokenizer.encode_prompt(&text, &spans).unwrap();
+        assert_eq!(tokenizer.decode_visible(&ids).unwrap(), text);
+        if !duplicate {
+            use crate::serve::host_stop::{HostStopMode, HostStopScanner};
+
+            // A stop spanning a literal preamble opener must not be lost by
+            // moving the native stop cursor's base to that opener.
+            let stop = "Consider <｜DSML｜";
+            let config = recorded_native_stream(&request).parser.shared_config();
+            let mut scanner = HostStopScanner::for_single(
+                vec![stop.into()],
+                true,
+                HostStopMode::ChatNative(config.clone()),
+            )
+            .unwrap();
+            let keep = scanner.scan_burst(&tokenizer, &ids, 0).unwrap().unwrap();
+            assert!(tokenizer
+                .decode_visible(&ids[..keep])
+                .unwrap()
+                .contains(stop));
+            assert!(!tokenizer
+                .decode_visible(&ids[..keep - 1])
+                .unwrap()
+                .contains(stop));
+            let full = native_view_full(
+                &tokenizer,
+                &ids,
+                &text,
+                Some(&spans),
+                &[],
+                true,
+                true,
+                Some(&config),
+                None,
+            )
+            .unwrap();
+            assert_eq!(full.parse_from, THOUGHT.len());
+        }
+
+        // Token-by-token Chat and one-burst Responses use the two production
+        // publishers, so this also covers coalescing and wire-specific routing.
+        let (conn, client) = pair();
+        let mut live = test_live(conn);
+        live.req = request.clone().into();
+        live.reasoning_expected = true;
+        live.native = Some(recorded_native_stream(&request));
+        live.reply = LaneReply::Responses {
+            plan: ResponsesPlan {
+                id: "resp".into(),
+                created_at: 0,
+                metadata: serde_json::json!({}),
+                parallel_tool_calls: true,
+                tool_choice: protocols::ResponsesToolChoice::Auto,
+                tools: None,
+            },
+            stream: None,
+        };
+        let mut native = Some(recorded_native_stream(&request));
+        let (mut role, mut saw_tool) = (false, false);
+        let mut wire = Vec::new();
+        let chat = (1..=ids.len()).try_for_each(|n| {
+            stream_single_request_native(
+                &mut wire,
+                &request,
+                &ids[..n],
+                false,
+                &mut native,
+                true,
+                &mut role,
+                &live.chunk,
+                &tokenizer,
+                n == ids.len(),
+                false,
+                &mut saw_tool,
+                None,
+            )
+            .map(|_| ())
+        });
+        live.out = ids;
+        stream_native_delta(&mut live, &tokenizer, true).unwrap();
+        let responses_error = live.failure.take();
+        drop(live);
+        let responses = read_reply(client);
+        if duplicate {
+            for error in [
+                chat.unwrap_err(),
+                responses_error.expect("duplicate on Responses"),
+            ] {
+                assert!(
+                    error.downcast_ref::<NativeToolRefusal>().is_some(),
+                    "{error}"
+                );
+                assert!(error.to_string().contains("duplicate"), "{error}");
+            }
+        } else {
+            chat.unwrap();
+            assert!(responses_error.is_none(), "{responses_error:?}");
+            let (reasoning, calls, content) =
+                native_sse_channels(std::str::from_utf8(&wire).unwrap());
+            assert_eq!(reasoning, THOUGHT);
+            assert!(content.is_empty());
+            assert_eq!(calls.len(), 1);
+            let arguments: serde_json::Value = serde_json::from_str(&calls[0]).unwrap();
+            assert_eq!(arguments, serde_json::json!({"query": VALUE}));
+            let fragments: String = data_frames(&responses)
+                .iter()
+                .filter(|event| event["type"] == "response.function_call_arguments.delta")
+                .map(|event| event["delta"].as_str().unwrap())
+                .collect();
+            assert_eq!(fragments, calls[0]);
+        }
+    }
+}
+
 /// Read through EOF without finalizing either parser: every byte in these
 /// replies had to reach the consumer from a live publication of this prefix.
 fn dsml_chat_wire_through(
@@ -365,7 +516,7 @@ fn dsml_chat_wire_through(
     let (conn, batch_client) = pair();
     let mut live = test_live(conn);
     let config = input.native.as_ref().expect("admitted native DSML call");
-    live.req = request.clone();
+    live.req = request.clone().into();
     live.native = Some(NativeStream::new(config.clone(), "resp"));
     live.tool = input.tool;
     live.reasoning_expected = input.reasoning_expected;
@@ -617,7 +768,7 @@ fn an_unclosed_native_preamble_is_released_as_reasoning_at_the_cap() {
     let request = native_tool_request(true, "auto");
     let (conn, client) = pair();
     let mut live = test_live(conn);
-    live.req = request.clone();
+    live.req = request.clone().into();
     live.reasoning_expected = true;
     live.native = Some(recorded_native_stream(&request));
     for id in &ids {
@@ -639,7 +790,7 @@ fn native_stream_splits_reasoning_before_the_parser() {
     let ids: Vec<u32> = fixture.chars().map(|ch| char_ids[&ch]).collect();
     let (conn, client) = pair();
     let mut live = test_live(conn);
-    live.req = native_tool_request(true, "auto");
+    live.req = native_tool_request(true, "auto").into();
     live.reasoning_expected = true;
     live.out = ids;
     live.native = Some(NativeStream::new(
@@ -709,7 +860,7 @@ fn a_no_think_native_lane_streams_before_finalization() {
     let ids: Vec<u32> = fixture.chars().map(|ch| char_ids[&ch]).collect();
     let (conn, client) = pair();
     let mut live = test_live(conn);
-    live.req = native_tool_request(true, "auto");
+    live.req = native_tool_request(true, "auto").into();
     live.reasoning_expected = false;
     live.out = ids;
     live.native = Some(NativeStream::new(
@@ -762,7 +913,7 @@ fn a_native_parser_error_is_a_retryable_terminal_on_its_own_lane() {
     let ids: Vec<u32> = fixture.chars().map(|ch| char_ids[&ch]).collect();
     let (conn, _client) = pair();
     let mut live = test_live(conn);
-    live.req = native_tool_request(true, "auto");
+    live.req = native_tool_request(true, "auto").into();
     live.out = ids;
     let mut config = ember_core::tool_parser::ParserConfig::new(
         ember_core::tool_parser::NativeToolFormat::QwenCoder {
@@ -797,7 +948,7 @@ fn a_truncated_native_stream_is_incomplete_until_the_frame_closes() {
     let ids: Vec<u32> = full[..cut].chars().map(|ch| char_ids[&ch]).collect();
     let (conn, _client) = pair();
     let mut live = test_live(conn);
-    live.req = native_tool_request(true, "auto");
+    live.req = native_tool_request(true, "auto").into();
     live.out = ids;
     live.native = Some(NativeStream::new(
         ember_core::tool_parser::ParserConfig::new(
@@ -850,7 +1001,7 @@ fn capped_native_sse_finish_lane_reports_length_with_partial_arguments() {
     let format = native_qwen_frontend()
         .native_format()
         .expect("qwen native format");
-    live.req = request;
+    live.req = request.into();
     live.out = ids;
     live.budget = live.out.len() as u32;
     live.generated = live.out.len();
@@ -902,6 +1053,12 @@ fn capped_native_sse_finish_lane_reports_length_with_partial_arguments() {
     );
 }
 
+/// The dense world lane's version of the same cap: the decode commit sees
+/// the device's status-2 `max_new_tokens` row carrying the last token of a
+/// streamed native call, and the finalizer answers `length` with the
+/// partial call. A `stopped` lane here is the receipt's `finish error`
+/// row: a stopped frame is now recovered as content (#998), so this pins the
+/// cap's `length` answer only.
 #[test]
 fn a_capped_dense_native_lane_finishes_length_with_its_partial_call() {
     let full = qwen_one_call();
@@ -921,7 +1078,7 @@ fn a_capped_dense_native_lane_finishes_length_with_its_partial_call() {
     let format = native_qwen_frontend()
         .native_format()
         .expect("qwen native format");
-    live.req = request;
+    live.req = request.into();
     live.native = Some(NativeStream::new(
         native_parser_config(&plan, format, ChoiceFrame::Open),
         "resp",
@@ -997,7 +1154,7 @@ fn a_stop_inside_a_native_frame_finishes_length_with_its_partial_call() {
     let format = native_qwen_frontend()
         .native_format()
         .expect("qwen native format");
-    live.req = request;
+    live.req = request.into();
     live.out = ids;
     live.native = Some(NativeStream::new(
         native_parser_config(&plan, format, ChoiceFrame::Open),
@@ -1045,7 +1202,7 @@ fn a_capped_messages_lane_reports_max_tokens_with_partial_content() {
     let (_tokenizer, char_ids) = replay_tokenizer();
     let text = "partial ans";
     let out: Vec<u32> = text.chars().map(|ch| char_ids[&ch]).collect();
-    let plan = messages_plan(&serde_json::json!({
+    let (_, plan) = messages_plan(&serde_json::json!({
         "model": "m",
         "max_tokens": out.len(),
         "messages": [{"role": "user", "content": "hi"}],
@@ -1061,7 +1218,7 @@ fn a_capped_messages_lane_reports_max_tokens_with_partial_content() {
         plan,
         stream: Some(state),
     };
-    live.ids = vec![1];
+    live.ids = vec![1].into();
     live.out = out;
     live.stopped = false;
     let mut serving = replay_serving(false, &[], false);
@@ -1099,7 +1256,7 @@ fn responses_keeps_prose_between_a_complete_and_a_truncated_call() {
     let mut lane = test_live(conn);
     let mut serving = replay_serving(false, &[], false);
     serving.chat = native_qwen_frontend();
-    lane.req = native_tool_request(true, "auto");
+    lane.req = native_tool_request(true, "auto").into();
     let plan = crate::grammar_serve::tool_plan(&lane.req).unwrap().unwrap();
     let config = native_parser_config(
         &plan,
@@ -1172,7 +1329,7 @@ fn a_capped_responses_lane_reports_incomplete_with_partial_content() {
         plan,
         stream: Some(state),
     };
-    live.ids = vec![1];
+    live.ids = vec![1].into();
     live.out = out;
     live.stopped = false;
     let mut serving = replay_serving(false, &[], false);
@@ -1331,7 +1488,7 @@ fn a_truncated_tool_stream_releases_its_partial_text() {
     );
 }
 
-/// The dispatch side's half: one call renders the same
+/// The dispatch side's half of `docs/520`: one call renders the same
 /// Prometheus and JSON documents the rank route serves and hands them to
 /// the front's cache. A front-answered scrape therefore names the real
 /// counters (including the G0 series), not a second, front-owned schema.
@@ -1440,4 +1597,179 @@ fn a_fresh_pending_stop_ends_an_empty_answer_but_a_stale_one_does_not() {
     assert!(!stopped);
     assert_eq!(sampled, 0, "a launch with no published tokens sampled none");
     assert!(out.is_empty());
+}
+
+/// The frozen DSML checkpoint tokenizer: `</think>` and `|DSML|` are added
+/// tokens, so the lane sees the same provenance the fleet package carries.
+fn dsml_checkpoint_tokenizer() -> ember_core::Tokenizer {
+    let bytes = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/deepseek-recipe/tokenizer.json.zst"
+    ))
+    .expect("the frozen recipe tokenizer");
+    let json = zstd::stream::decode_all(&bytes[..]).expect("decompress the recipe tokenizer");
+    ember_core::Tokenizer::from_json(&json).expect("parse the recipe tokenizer")
+}
+
+/// `tool_choice: "required"` with thinking on is `RequiredAsAuto`: the
+/// admission config has `require_call = false`, so the lane keeps a reasoning
+/// close that lands inside a still-open declared call as argument text. The
+/// finish projection must adopt that latched decision. A reply with no lane
+/// has no latch, so its probe decides with the same admission config: ORing
+/// `require_call` back in would split on the close and answer prose/`stop`
+/// after the client already received the call, and would make `stream: false`
+/// publish a different body than `stream: true` for the same bytes. The reply
+/// here has an undeclared invoke before the declared `lookup` call whose value
+/// holds the close, which is the one shape the two decisions disagree on.
+#[test]
+fn required_as_auto_finish_adopts_the_lane_close_split() {
+    // U+FF5C bars, no zero-width space: the added-token spelling the parser
+    // matches (`DSML_TOKEN`).
+    const M: &str = "\u{FF5C}DSML\u{FF5C}";
+    let tokenizer = dsml_checkpoint_tokenizer();
+    assert!(tokenizer.has_dsml_provenance());
+    let text = format!(
+        "Need a tool.\n<{M} calls>\n<{M} invoke name=\"missing\">\n<{M} parameter name=\"x\" string=\"true\">v</{M} parameter>\n</{M} invoke>\n<{M} invoke name=\"lookup\">\n<{M} parameter name=\"y\" string=\"true\">w</think>tail\n</{M} parameter>\n</{M} invoke>\n</{M} calls>"
+    );
+    let ids = tokenizer.encode(&text).expect("encode the DSML turn");
+    assert_eq!(tokenizer.decode_visible(&ids).expect("decode"), text);
+    let mut config = ember_core::tool_parser::ParserConfig::new(
+        ember_core::tool_parser::NativeToolFormat::Dsml {
+            tag_separator: " ".to_owned(),
+        },
+    );
+    config.reject_duplicate_parameters = true;
+    config.declared_tools = Some(vec!["lookup".to_string(), "compute".to_string()]);
+    config.require_call = false;
+    config.starts_in_tool_calls = false;
+    config.max_call_bytes = Some(ember_core::tool_parser::DSML_MAX_CALL_BYTES);
+    let config = std::sync::Arc::new(config);
+    let req = serde_json::json!({
+        "tools": [
+            {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "compute", "parameters": {"type": "object"}}}
+        ],
+        "tool_choice": "required"
+    });
+    let mut stream = Some(NativeStream::new(std::sync::Arc::clone(&config), "resp"));
+    let chunk = ChunkMeta::new("dsml-required");
+    let mut wire = Vec::new();
+    let mut role_sent = false;
+    let mut saw_tool = false;
+    for end in 1..=ids.len() {
+        let finalizing = end == ids.len();
+        stream_single_request_native(
+            &mut wire,
+            &req,
+            &ids[..end],
+            false,
+            &mut stream,
+            true,
+            &mut role_sent,
+            &chunk,
+            &tokenizer,
+            finalizing,
+            false,
+            &mut saw_tool,
+            None,
+        )
+        .expect("lane publication");
+    }
+    assert!(saw_tool, "the declared call begins on the lane");
+    let wire = String::from_utf8(wire).expect("UTF-8 SSE");
+    let (reasoning, fragments, content) = native_sse_channels(&wire);
+    assert_eq!(reasoning, "Need a tool.\n");
+    assert!(
+        content.contains("invoke name=\"missing\""),
+        "the undeclared invoke is published as content: {content:?}"
+    );
+    let streamed_args: String = fragments.concat();
+    assert!(
+        streamed_args.contains("</think>"),
+        "the close is argument text on the lane: {streamed_args:?}"
+    );
+    let mut stream = stream.expect("stream");
+    assert_eq!(
+        stream.close_split,
+        Some(false),
+        "the lane keeps the close inside the declared call"
+    );
+    let cursors = stream.take_single_cursors().expect("single cursors");
+    let serving = super::super::publication::replay_serving(false, &[], true);
+    let resume = crate::contract_stage::Resume {
+        prefix_len: 0,
+        prefix_slot: 0,
+        snapshot_slot: 0,
+        generation: 1,
+        page_base: 0,
+    };
+    let stamp = RequestStamp::from_headers("x-ember-request-stamp: 67000000.abcdef\r\n");
+    let media = crate::modality::MediaSpans::default();
+    let reply = crate::serve::chat::chat_reply_wire_streamed(
+        &serving,
+        &tokenizer,
+        &req,
+        &chunk.id,
+        &stamp,
+        &[0u32, 1, 2],
+        &ids,
+        &resume,
+        true,
+        EosPolicy::default(),
+        ids.len(),
+        None,
+        &[],
+        0.0,
+        &media,
+        Some(std::sync::Arc::clone(&config)),
+        true,
+        Some(crate::serve::chat::StreamedFinish {
+            publication: &cursors.publication,
+            native: Some(&mut stream),
+            reasoning_expected: true,
+            cached_stops: Some(cursors.stops.as_slice()),
+        }),
+        None,
+    )
+    .expect("the finish projection");
+    let choice = &reply.body["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    let call = &choice["message"]["tool_calls"][0]["function"];
+    assert_eq!(call["name"], "lookup");
+    assert_eq!(call["arguments"], streamed_args);
+    assert_eq!(reply.tool_calls_count, 1);
+    // The same bytes with `stream: false` have no latched split to adopt: the
+    // projection's probe uses the admission config, so the buffered body
+    // publishes the same call the stream did.
+    let buffered = crate::serve::chat::chat_reply_wire_streamed(
+        &serving,
+        &tokenizer,
+        &req,
+        &chunk.id,
+        &stamp,
+        &[0u32, 1, 2],
+        &ids,
+        &resume,
+        true,
+        EosPolicy::default(),
+        ids.len(),
+        None,
+        &[],
+        0.0,
+        &media,
+        Some(std::sync::Arc::clone(&config)),
+        true,
+        None,
+        None,
+    )
+    .expect("the buffered finish projection");
+    let buffered_choice = &buffered.body["choices"][0];
+    assert_eq!(buffered_choice["finish_reason"], "tool_calls");
+    let buffered_call = &buffered_choice["message"]["tool_calls"][0]["function"];
+    assert_eq!(buffered_call["name"], "lookup");
+    assert_eq!(
+        buffered_call["arguments"], streamed_args,
+        "a reply with no lane publishes the same arguments as the stream"
+    );
+    assert_eq!(buffered.tool_calls_count, 1);
 }

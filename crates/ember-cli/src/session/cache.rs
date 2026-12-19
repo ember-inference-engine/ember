@@ -20,6 +20,10 @@ pub(crate) struct CacheRegion {
 /// The planes `map_cache_region` would place: a `cache.*` scheduler buffer whose
 /// allocation sits at a fixed address with no manifest size.
 ///
+/// Kept pure so a test can compare this set with the VAs `map_declared_planes`
+/// maps. For every package ember has served they are the same addresses, which is
+/// exactly why the region mapper must not run after the declared-plane mapper
+/// (docs/36): it would map each of them a second time.
 pub(crate) fn region_planes(plan: &ember_core::LoadPlan) -> Vec<(u64, u64)> {
     let mut planes: Vec<(u64, u64)> = Vec::new(); // (va, bytes per page)
     for b in &plan.buffers {
@@ -30,13 +34,45 @@ pub(crate) fn region_planes(plan: &ember_core::LoadPlan) -> Vec<(u64, u64)> {
             continue;
         };
         if b.name.starts_with("cache.") && a.size == 0 && a.va != 0 {
-            let unit = b.shape.get(1).copied().unwrap_or(0);
+            let unit = match b.shape.first().copied().filter(|n| *n > 0) {
+                Some(pages) if b.capacity > 0 => b.capacity.div_ceil(pages),
+                _ => b.shape.get(1).copied().unwrap_or(0),
+            };
             if unit > 0 {
                 planes.push((a.va, unit));
             }
         }
     }
     planes
+}
+
+/// Pure page-count and per-plane extent calculation for [`map_cache_region`].
+///
+/// Sums heterogeneous plane widths (e.g. mixed latent/index or NVFP4 data/scale
+/// planes) instead of multiplying the first plane's stride by the plane count,
+/// so every plane receives the same logical page count without over-mapping
+/// narrow planes.
+pub(crate) fn region_plane_layout(
+    planes: &[(u64, u64)],
+    budget: u64,
+) -> Result<(u64, u64, Vec<KvPlane>)> {
+    let per_page = planes
+        .iter()
+        .fold(0u64, |acc, (_, unit)| acc.saturating_add(*unit));
+    let pages = budget / per_page.max(1);
+    if pages == 0 {
+        anyhow::bail!("cache budget {budget} B cannot hold one {per_page}-byte page");
+    }
+    let mapped = planes
+        .iter()
+        .map(|(va, unit)| KvPlane {
+            va: *va,
+            page_bytes: *unit,
+            pages,
+            ..Default::default()
+        })
+        .collect();
+    Ok((pages, per_page, mapped))
 }
 
 /// Place the cache a reference-packed package declares but leaves to the runtime.
@@ -60,29 +96,29 @@ pub(crate) fn map_cache_region(
     if planes.is_empty() {
         return Ok(None);
     }
-    let unit = planes[0].1;
     // Pages are the unit of capacity: every plane gets the same count so a page id
-    // means the same thing in all 32 of them.
+    // means the same thing in every mapped plane.
     let states = plan
         .buffers
         .iter()
         .find(|b| b.name == "state_pool")
         .map(|b| b.shape.first().copied().unwrap_or(0))
         .unwrap_or(0);
-    let per_page = unit.saturating_mul(planes.len() as u64);
-    let pages = budget / per_page.max(1);
-    if pages == 0 {
-        anyhow::bail!("cache budget {budget} B cannot hold one {per_page}-byte page");
-    }
-    let plane_bytes = pages.saturating_mul(unit);
+    let (pages, per_page, mapped) = region_plane_layout(&planes, budget)?;
     // The region mapper did not clear at the base commit, so `off` keeps that
     // behaviour; `boot`/`strict` add the one-time zero pass.
     let zero = hygiene.zeroes_at_boot();
-    for (va, _) in &planes {
-        cuda.map_at(*va, plane_bytes)
-            .with_context(|| format!("mapping {} pages at {va:#x}", pages))?;
+    for plane in &mapped {
+        let plane_bytes = plane.pages.saturating_mul(plane.page_bytes);
+        cuda.map_at(plane.va, plane_bytes)
+            .with_context(|| format!("mapping {} pages at {:#x}", pages, plane.va))?;
         if zero {
-            boot.clear(cuda, *va, plane_bytes, &format!("region plane at {va:#x}"))?;
+            boot.clear(
+                cuda,
+                plane.va,
+                plane_bytes,
+                &format!("region plane at {:#x}", plane.va),
+            )?;
         }
     }
     // The state pool is small and the graphs address into it directly, so it is mapped
@@ -97,7 +133,7 @@ pub(crate) fn map_cache_region(
                 .find(|b| b.name == "state_pool")
                 .map(|b| (a.va, b.capacity))
         });
-    let mut span = plane_bytes.saturating_mul(planes.len() as u64);
+    let mut span = pages.saturating_mul(per_page);
     if let Some((va, size)) = pool {
         if va != 0 && size > 0 {
             // `map_declared_planes` already mapped the head of this pool (the package's
@@ -122,24 +158,16 @@ pub(crate) fn map_cache_region(
         }
     }
     serve_out!(
-        "[    OK    ] Cache.  arena {:.2} GiB: {} planes x {pages} pages x {} KiB, {states} state rows",
+        "[    OK    ] Cache.  arena {:.2} GiB: {} planes x {pages} pages ({per_page} B/page), {states} state rows",
         span as f64 / 2f64.powi(30),
-        planes.len(),
-        unit / 1024
+        mapped.len(),
     );
     Ok(Some(CacheRegion {
-        base: planes[0].0,
+        base: mapped[0].va,
         page_bytes: per_page,
         pages,
         states,
-        planes: planes
-            .iter()
-            .map(|(va, unit)| KvPlane {
-                va: *va,
-                page_bytes: *unit,
-                pages,
-            })
-            .collect(),
+        planes: mapped,
     }))
 }
 
@@ -162,7 +190,7 @@ pub(crate) enum SnapshotPool {
 /// plane loop mapped nothing (`size == 0` in the manifest), and the ignition shape
 /// relies on that. The overlap test uses the ranges actually mapped, because a
 /// plane whose manifest size is 0 still occupies its mapped address range - the
-/// packaged shape puts `kv-3-key` exactly at `SNAPSHOT_BASE`, and cuMemMap refuses
+/// flarepack shape puts `kv-3-key` exactly at `SNAPSHOT_BASE`, and cuMemMap refuses
 /// to map the pool on top of it with `CUDA_ERROR_INVALID_VALUE`.
 pub(crate) fn snapshot_pool_decision(
     plan: &ember_core::LoadPlan,
@@ -195,6 +223,24 @@ pub(crate) fn snapshot_pool_decision(
     }
 }
 
+/// Format the `[    OK    ] Cache.  [rank R/D: ]memory_capacity = [...]` line.
+///
+/// The substring `memory_capacity = [<rows> state rows, <pages> pages` is kept
+/// verbatim so every gate and harness regex parses both single-rank and
+/// multi-rank lines unchanged, while multi-rank boots tag each line with its
+/// owning rank so concurrent rank threads cannot scramble attribution.
+pub(crate) fn format_memory_capacity_line(
+    rank_tag: Option<(usize, usize)>,
+    state_rows: i64,
+    pages: u64,
+    page_bytes: u64,
+) -> String {
+    let prefix = format_rank_prefix(rank_tag);
+    format!(
+        "[    OK    ] Cache.  {prefix}memory_capacity = [{state_rows} state rows, {pages} pages of {page_bytes} B]"
+    )
+}
+
 pub(crate) fn map_cache_and_patch(
     s: &mut Session,
     vmm: Option<&ember_core::VmmPlan>,
@@ -204,7 +250,35 @@ pub(crate) fn map_cache_and_patch(
     state_rows: Option<StateRows>,
     hygiene: KvHygiene,
 ) -> Result<(Option<Declared>, BootClear)> {
+    map_cache_and_patch_with_margin(
+        s,
+        vmm,
+        patches,
+        no_cache,
+        plane_budget,
+        state_rows,
+        hygiene,
+        PLANE_FREE_MARGIN,
+        None,
+        super::vmm_tier::HostVmmBootContext::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn map_cache_and_patch_with_margin(
+    s: &mut Session,
+    vmm: Option<&ember_core::VmmPlan>,
+    patches: Option<&Path>,
+    no_cache: bool,
+    plane_budget: u64,
+    state_rows: Option<StateRows>,
+    hygiene: KvHygiene,
+    free_margin: u64,
+    rank_tag: Option<(usize, usize)>,
+    host_vmm_ctx: super::vmm_tier::HostVmmBootContext,
+) -> Result<(Option<Declared>, BootClear)> {
     let mut boot = BootClear::new();
+    let rank_prefix = format_rank_prefix(rank_tag);
     // Two kinds of package, and the difference decides who owns the cache geometry.
     //
     // A package whose scheduler table gives each `kv-<layer>-<kind>` selector a
@@ -217,10 +291,23 @@ pub(crate) fn map_cache_and_patch(
     // page-aliased version and installs it with a patch table, and that is what
     // `cache_planes()` encodes. So the layout is the signal, not the presence of planes.
     let reference_layout = plan_is_reference_layout(&s.plan);
-    // Packages using the reference layout must supply their matching patch table.
-    if reference_layout && patches.is_none() {
-        bail!("this package's cache layout needs a captured patch table; pass --patches");
-    }
+    // The gb202 layout implies the gb202 table: they were captured from the same boot,
+    // and the package carries no cache pointers of its own (that is what "the cache
+    // lives in the runtime" means). So the reference package keeps working without a
+    // flag, while no other package can ever be handed this table - the layout check
+    // above is what decides. An explicit --patches still wins.
+    const REFERENCE_TABLE: &str = "fixtures/gb202-cache-patches.txt";
+    let patches = match patches {
+        Some(p) => Some(p),
+        None if reference_layout && Path::new(REFERENCE_TABLE).exists() => {
+            serve_out!("[    OK    ] Cache.  gb202 layout: using {REFERENCE_TABLE}");
+            Some(Path::new(REFERENCE_TABLE))
+        }
+        None => None,
+    };
+    // What the declared-plane mapper did, when it ran. The caller needs it for two
+    // things an explicit budget used to get wrong: the pages a request may name, and
+    // the fact that a region mapper must not run on top of it (docs/36).
     let mut declared: Option<Declared> = None;
     if vmm.is_none() && !reference_layout {
         let declared_planes = map_declared_planes(
@@ -230,10 +317,13 @@ pub(crate) fn map_cache_and_patch(
             state_rows,
             hygiene,
             &mut boot,
+            free_margin,
+            rank_tag,
+            host_vmm_ctx,
         )?;
         if declared_planes.mapped > 0 {
             serve_out!(
-                "[    OK    ] Cache.  {} planes from the package's own geometry, {:.2} GiB \
+                "[    OK    ] Cache.  {rank_prefix}{} planes from the package's own geometry, {:.2} GiB \
                  written down in its scheduler table",
                 declared_planes.mapped,
                 declared_planes.bytes as f64 / (1024.0 * 1024.0 * 1024.0)
@@ -269,8 +359,13 @@ pub(crate) fn map_cache_and_patch(
                 &[state_rows, declared_planes.pages as i64],
             )?;
             serve_out!(
-                "[    OK    ] Cache.  memory_capacity = [{state_rows} state rows, {} pages of {} B]",
-                declared_planes.pages, declared_planes.page_bytes
+                "{}",
+                format_memory_capacity_line(
+                    rank_tag,
+                    state_rows,
+                    declared_planes.pages,
+                    declared_planes.total_page_bytes()
+                )
             );
         }
         if patches.is_some() {
@@ -304,7 +399,7 @@ pub(crate) fn map_cache_and_patch(
                 .unwrap_or(ember_core::cache::SNAPSHOT_BASE);
             let pool_floor: u64 = ember_core::cache::SNAPSHOT_BYTES;
             // A package may put its own cache planes at `SNAPSHOT_BASE` (the
-            // packaged shape does: `kv-3-key` starts exactly there). Mapping the pool
+            // flarepack shape does: `kv-3-key` starts exactly there). Mapping the pool
             // on top of a live plane is an overlapping `cuMemMap`, which CUDA reports
             // as `CUDA_ERROR_INVALID_VALUE` - indistinguishable from a bad address -
             // and it took the package down at boot before a single request. The plane

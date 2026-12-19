@@ -3,7 +3,7 @@
 //! The legacy `package_id` hashes the plan, not the bytes shipped beside it.
 //! `content_id` hashes the prepared plan, every graph and cubin **plaintext**,
 //! every named asset and five declared capacities, under one versioned domain
-//! separator. Packager writes the declaration into signed data:
+//! separator. Flarepack writes the declaration into signed data:
 //!
 //! * format 4: `Fact.f13` (inside signed section 1);
 //! * format 6: `PublisherMetadata.f13` (inside signed group 1);
@@ -30,7 +30,7 @@
 //! The bytes hashed here are the *plain* ones: format-4 table-3 resources are
 //! AEAD-decrypted, format-6 resources are zstd-decompressed and chunk-checked.
 //! Hashing ciphertext or the zstd frame would produce a different id and is
-//! refused by the cross-format tests against the packager producer.
+//! refused by the cross-format tests against the flarepack producer.
 
 use std::collections::HashMap;
 
@@ -553,7 +553,7 @@ pub fn read(metadata: &Metadata<'_>) -> Result<Option<ContentIdentity>> {
 
 /// Re-encode a prepared plan with field 1 normalized to 1.
 ///
-/// Packager's format-4 plan authors field 1 = 1 and its format-6 exporter
+/// Flarepack's format-4 plan authors field 1 = 1 and its format-6 exporter
 /// rewrites the same plan to 2. The content identity deliberately hashes the
 /// normalized form so both exports of one model are identical. Every other
 /// field, including fields this reader does not understand, is emitted in its
@@ -1036,7 +1036,7 @@ pub fn verify(
 /// The section layout is the one a declaration for this package kind uses:
 ///
 /// * [`VERSION`] for a format-4/6 package (the only content-id contract those
-///   envelopes define;
+///   envelopes define);
 /// * [`VERSION_V2`] for every payload-2 package, including a one-rank package.
 ///   V1 commits selected rank 0 only and has no storage section; v2 commits
 ///   the complete signed rank set and every rank's stored extent digests, so
@@ -1077,14 +1077,6 @@ pub fn derive(
             p2.derive_content_id()
         }
     }
-}
-
-fn index_files(dir: &Directory) -> HashMap<&str, &crate::manifest::FileRow> {
-    let mut map = HashMap::with_capacity(dir.files.len());
-    for f in &dir.files {
-        map.entry(f.name.as_str()).or_insert(f);
-    }
-    map
 }
 
 fn index_table3(dir: &Directory) -> HashMap<u64, &crate::manifest::Row> {
@@ -1150,7 +1142,7 @@ fn recompute_v4(
     let plan = canonical_plan_bytes(&base.plan.raw)?;
     let dir = manifest.directory()?;
     let namespace = &facts.namespace;
-    let files_by_name = index_files(&dir);
+    let files_by_name = dir.files_by_name();
     let table3_by_off = index_table3(&dir);
 
     #[cfg(unix)]
@@ -1548,7 +1540,7 @@ fn recompute_v6(
                 } else {
                     active = Some(dir.max_active());
                 }
-                let files_by_name = index_files(&dir);
+                let files_by_name = dir.files_by_name();
                 for graph in &dir.graphs {
                     let Some(file) = files_by_name.get(graph.file.as_str()).copied() else {
                         stop_err = Some(Error::Manifest(format!(
@@ -1734,7 +1726,7 @@ fn recompute_v6(
         } else {
             active = Some(dir.max_active());
         }
-        let files_by_name = index_files(&dir);
+        let files_by_name = dir.files_by_name();
         for graph in &dir.graphs {
             let file = files_by_name
                 .get(graph.file.as_str())
@@ -1859,7 +1851,7 @@ fn derive_v4(manifest: &Manifest<'_>) -> Result<([u8; 32], u64)> {
     let plan = canonical_plan_bytes(&base.plan.raw)?;
     let dir = manifest.directory()?;
     let mut bytes_hashed = plan.len() as u64;
-    let files_by_name = index_files(&dir);
+    let files_by_name = dir.files_by_name();
     let table3_by_off = index_table3(&dir);
 
     let mut graphs = Vec::with_capacity(dir.graphs.len());
@@ -1968,7 +1960,7 @@ fn derive_v6(envelope: &crate::format6::Format6<'_>) -> Result<([u8; 32], u64)> 
         } else {
             active = Some(dir.max_active());
         }
-        let files_by_name = index_files(&dir);
+        let files_by_name = dir.files_by_name();
         for graph in &dir.graphs {
             let file = files_by_name
                 .get(graph.file.as_str())
@@ -2065,6 +2057,15 @@ mod tests {
                 ("prefill_chunk".to_string(), 512),
                 ("vocab".to_string(), 248_320),
             ]
+        );
+    }
+
+    #[test]
+    fn the_empty_vector_matches_flarepack() {
+        let got = content_id(&[], Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        assert_eq!(
+            hex::encode(got),
+            "1b35d8e21260f8b4a006b1fa77d85a49fd579bf7d724a049a80b6d9ffa2e961e"
         );
     }
 
@@ -3050,14 +3051,5 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_empty_vector_matches_the_package_format() {
-        let got = content_id(&[], Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        assert_eq!(
-            hex::encode(got),
-            "1b35d8e21260f8b4a006b1fa77d85a49fd579bf7d724a049a80b6d9ffa2e961e"
-        );
     }
 }

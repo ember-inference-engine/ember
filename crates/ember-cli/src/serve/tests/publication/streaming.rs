@@ -1,3 +1,4 @@
+//! The `publication` streaming tests; split out of `publication.rs` unchanged.
 use super::*;
 
 pub(crate) fn streamed_content(frames: &[serde_json::Value]) -> String {
@@ -134,7 +135,7 @@ fn batch_streamed_visible_text_matches_the_buffered_answer_for_complete_utf8() {
     let tokenizer = incremental_text_tokenizer();
     let ids = [1u32, 2, 3, 4];
     let mut live = test_live(conn);
-    live.req = serde_json::json!({});
+    live.req = serde_json::json!({}).into();
     for end in 1..=ids.len() {
         live.out = ids[..end].to_vec();
         stream_delta(&mut live, &tokenizer, end == ids.len()).expect("stream delta");
@@ -160,7 +161,7 @@ fn batch_streamed_visible_text_finalizes_the_terminal_replacement() {
     let tokenizer = incremental_text_tokenizer();
     let ids = [9u32];
     let mut live = test_live(conn);
-    live.req = serde_json::json!({});
+    live.req = serde_json::json!({}).into();
     live.out = ids.to_vec();
     stream_delta(&mut live, &tokenizer, false).expect("non-final stream delta");
     stream_delta(&mut live, &tokenizer, true).expect("final stream delta");
@@ -282,7 +283,7 @@ fn batch_stop_in_reasoning_does_not_drop_the_answer() {
     let ids = [1u32, 2, 3, 4];
     let mut live = test_live(conn);
     live.reasoning_expected = true;
-    live.req = serde_json::json!({"stop": ["STOP"]});
+    live.req = serde_json::json!({"stop": ["STOP"]}).into();
     let stops = stop_strings(&live.req);
     let (reasoning, answer) = split_answer(&tokenizer, &ids).expect("buffered split");
     assert_eq!(reasoning.as_deref(), Some("reasonSTOP"));
@@ -403,7 +404,7 @@ fn streamed_visible_text_cuts_at_the_client_stop_like_the_buffered_answer() {
     let tokenizer = wire_tokenizer();
     let ids = [1u32, 2, 3];
     let mut live = test_live(conn);
-    live.req = serde_json::json!({"stop": ["STOP"]});
+    live.req = serde_json::json!({"stop": ["STOP"]}).into();
     let stops = stop_strings(&live.req);
     let (reasoning, answer) = split_answer(&tokenizer, &ids).expect("buffered split");
     assert!(reasoning.is_none(), "an ordinary answer has no reasoning");
@@ -430,7 +431,7 @@ fn streamed_stop_across_tokens_is_withheld_until_it_fires() {
     let ids: Vec<u32> = text.chars().map(|ch| ids_by_char[&ch]).collect();
     let (conn, client) = pair();
     let mut live = test_live(conn);
-    live.req = serde_json::json!({"stop": ["STOP"]});
+    live.req = serde_json::json!({"stop": ["STOP"]}).into();
     for end in 1..=ids.len() {
         live.out = ids[..end].to_vec();
         stream_delta(&mut live, &tokenizer, end == ids.len()).expect("stream delta");
@@ -459,7 +460,7 @@ fn streamed_unmatched_stop_prefix_is_released_at_finalization() {
     let ids: Vec<u32> = text.chars().map(|ch| ids_by_char[&ch]).collect();
     let (conn, client) = pair();
     let mut live = test_live(conn);
-    live.req = serde_json::json!({"stop": ["STOP"]});
+    live.req = serde_json::json!({"stop": ["STOP"]}).into();
     for end in 1..=ids.len() {
         live.out = ids[..end].to_vec();
         stream_delta(&mut live, &tokenizer, end == ids.len()).expect("stream delta");

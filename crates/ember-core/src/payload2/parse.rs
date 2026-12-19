@@ -9,6 +9,337 @@
 use super::schema::*;
 use super::*;
 use crate::wire::{push_packed_varints, visit_packed_varints, Message};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+
+// ------------------------------------------------------------ fast cold-boot maps & formatters
+
+/// Per-instance randomly seeded 64-bit word-wide hasher for internal
+/// cold-boot validation/planning tables. Every `FastBuildHasher::default()`
+/// derives an independent non-guessable seed from `RandomState`, keeping
+/// pre-signature manifest tables resistant to collision DoS while hashing
+/// 8 bytes per step instead of SipHash-1-3.
+#[derive(Clone, Copy)]
+pub(super) struct FastBuildHasher(u64);
+
+impl Default for FastBuildHasher {
+    #[inline]
+    fn default() -> Self {
+        static BASE: OnceLock<u64> = OnceLock::new();
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let base = *BASE.get_or_init(|| {
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(0x9e37_79b9_7f4a_7c15);
+            h.finish()
+        });
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut x = base.wrapping_add(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        Self(x ^ (x >> 31))
+    }
+}
+
+pub(super) struct FastHasher(u64);
+
+const FAST_HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl FastHasher {
+    #[inline]
+    fn mix_word(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FAST_HASH_K);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        self.mix_word(bytes.len() as u64);
+        while bytes.len() >= 8 {
+            let word = u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            self.mix_word(word);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            self.mix_word(u64::from(word));
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let word = u16::from_ne_bytes([bytes[0], bytes[1]]);
+            self.mix_word(u64::from(word));
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.mix_word(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix_word(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix_word(i as u64);
+    }
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(self.0)
+    }
+}
+
+pub(super) type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+pub(super) type FastSet<K> = HashSet<K, FastBuildHasher>;
+
+#[inline]
+pub(super) fn fast_map_with_capacity<K, V>(cap: usize) -> FastMap<K, V> {
+    HashMap::with_capacity_and_hasher(cap, FastBuildHasher::default())
+}
+
+#[inline]
+pub(super) fn fast_set_with_capacity<K>(cap: usize) -> FastSet<K> {
+    HashSet::with_capacity_and_hasher(cap, FastBuildHasher::default())
+}
+
+/// 1-entry inline + `FastMap` memo over one signed descriptor `BTreeMap`.
+/// Real packages pack thousands of resources, initializers, and globals into
+/// a handful of signed payload blobs; caching validated lengths eliminates
+/// tens of thousands of repeated `BTreeMap<Vec<u8>, u64>` walks while
+/// delegating every refusal directly to `check_slice_in` / `check_use_in`
+/// for identical error wording and precedence.
+pub(super) struct DescriptorLookupCache<'a> {
+    descriptors: &'a BTreeMap<Vec<u8>, u64>,
+    last_id: [u8; 32],
+    last_len: u64,
+    has_last: bool,
+    seen: FastMap<[u8; 32], u64>,
+}
+
+impl<'a> DescriptorLookupCache<'a> {
+    #[inline]
+    pub(super) fn new(descriptors: &'a BTreeMap<Vec<u8>, u64>) -> Self {
+        Self {
+            descriptors,
+            last_id: [0u8; 32],
+            last_len: 0,
+            has_last: false,
+            seen: FastMap::with_hasher(FastBuildHasher::default()),
+        }
+    }
+
+    #[inline]
+    fn lookup_nonzero(&mut self, id: &[u8]) -> Option<u64> {
+        let key: &[u8; 32] = id.try_into().ok()?;
+        if self.has_last && self.last_id == *key {
+            return Some(self.last_len);
+        }
+        if let Some(&len) = self.seen.get(key) {
+            self.last_id = *key;
+            self.last_len = len;
+            self.has_last = true;
+            return Some(len);
+        }
+        let &len = self.descriptors.get(id)?;
+        if len == 0 {
+            return None;
+        }
+        self.seen.insert(*key, len);
+        self.last_id = *key;
+        self.last_len = len;
+        self.has_last = true;
+        Some(len)
+    }
+
+    #[inline]
+    pub(super) fn check_slice(&mut self, payload: &Payload2, slice: &PayloadSlice) -> Result<u64> {
+        if let Some(length) = self.lookup_nonzero(&slice.payload_id) {
+            if slice.nbytes != 0
+                && slice
+                    .offset
+                    .checked_add(slice.nbytes)
+                    .is_some_and(|end| end <= length)
+            {
+                return Ok(length);
+            }
+        }
+        payload.check_slice_in(slice, self.descriptors)
+    }
+
+    #[inline]
+    pub(super) fn check_use(
+        &mut self,
+        payload: &Payload2,
+        value: &PayloadUse,
+        permitted: &[u64],
+    ) -> Result<u64> {
+        if matches!(value.role, 1..=6) && (permitted.is_empty() || permitted.contains(&value.role))
+        {
+            return self.check_slice(payload, &value.slice);
+        }
+        payload.check_use_in(value, permitted, self.descriptors)
+    }
+}
+
+#[inline]
+pub(super) fn push_u64_decimal(out: &mut String, mut value: u64) {
+    let mut buf = [0u8; 20];
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    let digits = std::str::from_utf8(&buf[idx..]).expect("ASCII decimal digits");
+    out.push_str(digits);
+}
+
+#[inline]
+fn push_rank_prefix(out: &mut String, world: usize, rank_id: u32) {
+    if world > 1 {
+        out.push_str("rank-");
+        push_u64_decimal(out, u64::from(rank_id));
+        out.push('-');
+    }
+}
+
+#[inline]
+pub(super) fn fmt_rank_alloc_file(
+    world: usize,
+    rank_id: u32,
+    index: usize,
+    alloc_name: &str,
+) -> String {
+    let mut out = String::with_capacity(24 + alloc_name.len());
+    push_rank_prefix(&mut out, world, rank_id);
+    out.push_str("alloc-");
+    push_u64_decimal(&mut out, index as u64);
+    out.push('-');
+    out.push_str(alloc_name);
+    out
+}
+
+#[inline]
+pub(super) fn fmt_rank_alloc_extent(
+    world: usize,
+    rank_id: u32,
+    index: usize,
+    alloc_name: &str,
+    offset: u64,
+) -> String {
+    let mut out = String::with_capacity(44 + alloc_name.len());
+    push_rank_prefix(&mut out, world, rank_id);
+    out.push_str("alloc-");
+    push_u64_decimal(&mut out, index as u64);
+    out.push('-');
+    out.push_str(alloc_name);
+    out.push('@');
+    push_u64_decimal(&mut out, offset);
+    out
+}
+
+#[inline]
+pub(super) fn fmt_rank_resource_file(
+    world: usize,
+    rank_id: u32,
+    index: usize,
+    resource_id: u64,
+) -> String {
+    let mut out = String::with_capacity(48);
+    push_rank_prefix(&mut out, world, rank_id);
+    out.push_str("resource-");
+    push_u64_decimal(&mut out, index as u64);
+    out.push('-');
+    push_u64_decimal(&mut out, resource_id);
+    out
+}
+
+#[inline]
+pub(super) fn fmt_rank_global_file(
+    world: usize,
+    rank_id: u32,
+    module_index: usize,
+    global_index: usize,
+    symbol: &str,
+) -> String {
+    let mut out = String::with_capacity(40 + symbol.len());
+    push_rank_prefix(&mut out, world, rank_id);
+    out.push_str("global-");
+    push_u64_decimal(&mut out, module_index as u64);
+    out.push('-');
+    push_u64_decimal(&mut out, global_index as u64);
+    out.push('-');
+    out.push_str(symbol);
+    out
+}
+
+#[inline]
+pub(super) fn fmt_prefixed_u64(prefix: &str, value: u64) -> String {
+    let mut out = String::with_capacity(prefix.len() + 20);
+    out.push_str(prefix);
+    push_u64_decimal(&mut out, value);
+    out
+}
+
+#[inline]
+pub(super) fn fmt_prefixed_str(prefix: &str, tail: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + tail.len());
+    out.push_str(prefix);
+    out.push_str(tail);
+    out
+}
+
+#[inline]
+pub(super) fn fmt_global_source(module_name: &str, symbol: &str) -> String {
+    let mut out = String::with_capacity(8 + module_name.len() + symbol.len());
+    out.push_str("global:");
+    out.push_str(module_name);
+    out.push('.');
+    out.push_str(symbol);
+    out
+}
+
+#[inline]
+pub(super) fn fmt_init_tensor_name(index: usize, alloc_name: &str, offset: u64) -> String {
+    let mut out = String::with_capacity(36 + alloc_name.len());
+    out.push_str("initializer:");
+    push_u64_decimal(&mut out, index as u64);
+    out.push(':');
+    out.push_str(alloc_name);
+    out.push('@');
+    push_u64_decimal(&mut out, offset);
+    out
+}
 
 #[inline]
 fn set_first<T>(slot: &mut Option<T>, value: T) {
@@ -38,7 +369,7 @@ pub(super) fn fixed_digest(bytes: &[u8], what: &str) -> Result<[u8; 32]> {
     Ok(out)
 }
 
-pub(super) fn read_tensor(layout: &Layout, file: &mut File, name: &str) -> Result<Option<Vec<u8>>> {
+fn tensor_extent(layout: &Layout, file_len: u64, name: &str) -> Result<Option<(u64, usize)>> {
     let Some((offset, len)) = layout.tensor_abs(name) else {
         return Ok(None);
     };
@@ -48,7 +379,6 @@ pub(super) fn read_tensor(layout: &Layout, file: &mut File, name: &str) -> Resul
             container::MAX_METADATA
         )));
     }
-    let file_len = file.metadata()?.len();
     let end = offset.checked_add(len).ok_or_else(|| {
         Error::Container(format!("{name} extent overflows the file address space"))
     })?;
@@ -59,6 +389,17 @@ pub(super) fn read_tensor(layout: &Layout, file: &mut File, name: &str) -> Resul
     }
     let len = usize::try_from(len)
         .map_err(|_| Error::Container(format!("{name} is wider than the host address space")))?;
+    Ok(Some((offset, len)))
+}
+
+pub(super) fn read_tensor(layout: &Layout, file: &mut File, name: &str) -> Result<Option<Vec<u8>>> {
+    if layout.tensor_abs(name).is_none() {
+        return Ok(None);
+    }
+    let file_len = file.metadata()?.len();
+    let Some((offset, len)) = tensor_extent(layout, file_len, name)? else {
+        return Ok(None);
+    };
     file.seek(SeekFrom::Start(offset))?;
     let mut out = Vec::new();
     out.try_reserve_exact(len)
@@ -68,7 +409,26 @@ pub(super) fn read_tensor(layout: &Layout, file: &mut File, name: &str) -> Resul
     Ok(Some(out))
 }
 
-pub(super) fn add_descriptor(map: &mut BTreeMap<Vec<u8>, u64>, raw: &[u8]) -> Result<()> {
+#[cfg(unix)]
+pub(super) fn read_tensor_at(
+    layout: &Layout,
+    file: &File,
+    file_len: u64,
+    name: &str,
+) -> Result<Option<Vec<u8>>> {
+    use std::os::unix::fs::FileExt;
+    let Some((offset, len)) = tensor_extent(layout, file_len, name)? else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|e| Error::Container(format!("cannot allocate {len} B for {name}: {e}")))?;
+    out.resize(len, 0);
+    file.read_exact_at(&mut out, offset)?;
+    Ok(Some(out))
+}
+
+pub(super) fn parse_descriptor_raw(raw: &[u8]) -> Result<([u8; 32], u64)> {
     let mut id_bytes: Option<&[u8]> = None;
     let mut nbytes: Option<u64> = None;
     Message::visit(raw, &S_PAYLOAD_DESCRIPTOR, |field| {
@@ -101,17 +461,32 @@ pub(super) fn add_descriptor(map: &mut BTreeMap<Vec<u8>, u64>, raw: &[u8]) -> Re
             hex::encode(id_slice)
         )));
     }
-    match map.get(id_slice) {
+    let mut id = [0u8; 32];
+    id.copy_from_slice(id_slice);
+    Ok((id, nbytes))
+}
+
+pub(super) fn add_parsed_descriptor(
+    map: &mut BTreeMap<Vec<u8>, u64>,
+    id: &[u8; 32],
+    nbytes: u64,
+) -> Result<()> {
+    match map.get(id.as_slice()) {
         Some(previous) if *previous != nbytes => Err(Error::Manifest(format!(
             "payload {} is described with both {previous} B and {nbytes} B",
-            hex::encode(id_slice)
+            hex::encode(id)
         ))),
         Some(_) => Ok(()),
         None => {
-            map.insert(id_slice.to_vec(), nbytes);
+            map.insert(id.to_vec(), nbytes);
             Ok(())
         }
     }
+}
+
+pub(super) fn add_descriptor(map: &mut BTreeMap<Vec<u8>, u64>, raw: &[u8]) -> Result<()> {
+    let (id, nbytes) = parse_descriptor_raw(raw)?;
+    add_parsed_descriptor(map, &id, nbytes)
 }
 
 pub(super) fn strict_string(bytes: Option<&[u8]>, what: &str) -> Result<String> {
@@ -207,7 +582,7 @@ pub(super) fn parse_locations(buf: &[u8]) -> Result<Vec<Location>> {
         }
     }
     let mut out = Vec::with_capacity(loc_raws.len());
-    let mut seen: HashSet<[u8; 32]> = HashSet::with_capacity(loc_raws.len());
+    let mut seen: FastSet<[u8; 32]> = fast_set_with_capacity(loc_raws.len());
     for raw in loc_raws {
         let mut id_bytes: Option<&[u8]> = None;
         let mut file_bytes: Option<&[u8]> = None;
@@ -389,7 +764,7 @@ pub(super) fn validate_engram_buffer(
 /// successor instead of scanning every previously inserted span.
 #[derive(Default)]
 pub(super) struct EngramSpanSet {
-    by_payload: std::collections::HashMap<Vec<u8>, std::collections::BTreeMap<u64, (u64, String)>>,
+    by_payload: FastMap<Vec<u8>, std::collections::BTreeMap<u64, (u64, String)>>,
     count: usize,
 }
 
@@ -412,10 +787,14 @@ pub(super) fn push_engram_span(
     let end = start
         .checked_add(plane.slice.nbytes)
         .ok_or_else(|| Error::Manifest(format!("{label} span overflows u64")))?;
-    let tree = spans
-        .by_payload
-        .entry(plane.slice.payload_id.clone())
-        .or_default();
+    let tree = if let Some(tree) = spans.by_payload.get_mut(plane.slice.payload_id.as_slice()) {
+        tree
+    } else {
+        spans
+            .by_payload
+            .entry(plane.slice.payload_id.clone())
+            .or_default()
+    };
     if let Some((&old_start, (old_end, previous))) = tree.range(..=start).next_back() {
         if start < *old_end && old_start < end {
             return Err(Error::Manifest(format!(
@@ -598,6 +977,18 @@ pub(super) fn plan_engram(
     offset: &mut u64,
 ) -> Result<Payload2Engram> {
     let mut tables = Vec::with_capacity(engram.tables.len());
+    let buffer_width_by_name: Option<FastMap<&str, Option<u64>>> = execution.and_then(|exec| {
+        if engram.tables.len() > 1 && exec.buffers.len() > 16 {
+            let mut map = fast_map_with_capacity(exec.buffers.len());
+            for buffer in &exec.buffers {
+                map.entry(buffer.name.as_str())
+                    .or_insert_with(|| buffer.shape.get(1).copied());
+            }
+            Some(map)
+        } else {
+            None
+        }
+    });
     for (index, table) in engram.tables.iter().enumerate() {
         let (weights, scales, selected_first_row, selected_rows) = if table.shards.is_empty() {
             (table.weights.clone(), table.scales.clone(), 0, table.rows)
@@ -626,14 +1017,18 @@ pub(super) fn plan_engram(
         // The rank's graph buffer declares the staging width. A missing
         // execution or an unshaped buffer plans the canonical layout; the
         // validation pass names the malformed buffer instead of this plan.
-        let declared = execution
-            .and_then(|execution| {
-                execution
-                    .buffers
-                    .iter()
-                    .find(|buffer| buffer.name == table.hash_buffer)
-            })
-            .and_then(|buffer| buffer.shape.get(1).copied());
+        let declared = if let Some(ref map) = buffer_width_by_name {
+            map.get(table.hash_buffer.as_str()).copied().flatten()
+        } else {
+            execution
+                .and_then(|execution| {
+                    execution
+                        .buffers
+                        .iter()
+                        .find(|buffer| buffer.name == table.hash_buffer)
+                })
+                .and_then(|buffer| buffer.shape.get(1).copied())
+        };
         let staging = engram_staging(
             table,
             selected_rank,
@@ -1190,9 +1585,22 @@ pub(super) fn parse_derivations(raw: &[u8]) -> Result<DerivationSet> {
 /// source records remain signed provenance and are checked for internal
 /// consistency, not re-derived.
 fn parse_prepared_weights_raw(raw: &[u8]) -> Result<PreparedWeightCatalog> {
+    let (mut view_cap, mut unavail_cap) = (0usize, 0usize);
+    if raw.len() >= 1024 {
+        for field in crate::pb::iter_fields(raw) {
+            let Ok(field) = field else {
+                break;
+            };
+            match field.num {
+                2 => view_cap += 1,
+                3 => unavail_cap += 1,
+                _ => {}
+            }
+        }
+    }
     let mut version: Option<u64> = None;
-    let mut views = Vec::new();
-    let mut unavailable = Vec::new();
+    let mut views = Vec::with_capacity(view_cap);
+    let mut unavailable = Vec::with_capacity(unavail_cap);
     Message::visit(raw, &S_PREPARED_WEIGHT_CATALOG, |field| {
         match field.num {
             1 => {
@@ -1221,6 +1629,76 @@ fn parse_prepared_weights_raw(raw: &[u8]) -> Result<PreparedWeightCatalog> {
     })
 }
 
+/// Maximum size of a reconstructed `RankBody` or compressed prepared-weight
+/// catalog, matching `helios::core::schema::MAX_BODY` (128 MiB).
+const MAX_COMPRESSED_PREPARED_WEIGHT_BODY: usize = 128 << 20;
+const COMPRESSED_PREPARED_WEIGHT_WINDOW_LOG: u32 = 23;
+
+/// Parse and zstd-decompress `RankBody.compressed_prepared_weights` (field 17),
+/// enforcing the same single-frame, 8 MiB window, exact decoded length, and no
+/// trailing-bytes checks as upstream `helios::core::prepared_weights`.
+fn parse_compressed_prepared_weights_raw(raw: &[u8]) -> Result<PreparedWeightCatalog> {
+    let mut zstd_bytes: Option<&[u8]> = None;
+    let mut decoded_nbytes: Option<u64> = None;
+    Message::visit(raw, &S_COMPRESSED_PREPARED_WEIGHT_CATALOG, |field| {
+        match field.num {
+            1 => {
+                if let Some(b) = field.as_bytes() {
+                    set_first(&mut zstd_bytes, b);
+                }
+            }
+            2 => {
+                if let Some(v) = field.as_u64() {
+                    set_first(&mut decoded_nbytes, v);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    let frame = zstd_bytes.unwrap_or(&[]);
+    let declared = decoded_nbytes.unwrap_or(0);
+    if frame.is_empty()
+        || frame.len() > MAX_COMPRESSED_PREPARED_WEIGHT_BODY
+        || declared == 0
+        || declared > MAX_COMPRESSED_PREPARED_WEIGHT_BODY as u64
+    {
+        return Err(Error::Manifest(
+            "invalid compressed prepared weight catalog length".into(),
+        ));
+    }
+    let decode_error = |e: std::io::Error| {
+        Error::Manifest(format!("decode compressed prepared weight catalog: {e}"))
+    };
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(frame)
+        .map_err(decode_error)?
+        .single_frame();
+    decoder
+        .window_log_max(COMPRESSED_PREPARED_WEIGHT_WINDOW_LOG)
+        .map_err(decode_error)?;
+    let mut decoded = Vec::new();
+    decoded.try_reserve_exact(declared as usize).map_err(|e| {
+        Error::Manifest(format!(
+            "cannot reserve {declared} B for compressed prepared weight catalog: {e}"
+        ))
+    })?;
+    (&mut decoder)
+        .take(declared)
+        .read_to_end(&mut decoded)
+        .map_err(decode_error)?;
+    if decoded.len() as u64 != declared || decoder.read(&mut [0]).map_err(decode_error)? != 0 {
+        return Err(Error::Manifest(
+            "prepared weight catalog decoded length differs from its declaration".into(),
+        ));
+    }
+    if !decoder.finish().is_empty() {
+        return Err(Error::Manifest(
+            "compressed prepared weight catalog has trailing bytes".into(),
+        ));
+    }
+    parse_prepared_weights_raw(&decoded)
+}
+
 fn parse_prepared_weight_view_raw(raw: &[u8]) -> Result<PreparedWeightView> {
     let mut name_bytes: Option<&[u8]> = None;
     let mut group_bytes: Option<&[u8]> = None;
@@ -1232,7 +1710,8 @@ fn parse_prepared_weight_view_raw(raw: &[u8]) -> Result<PreparedWeightView> {
     let mut allocation: Option<u64> = None;
     let mut offset: Option<u64> = None;
     let mut nbytes: Option<u64> = None;
-    let mut source_raws: Vec<&[u8]> = Vec::new();
+    let mut first_source: Option<&[u8]> = None;
+    let mut extra_sources: Vec<&[u8]> = Vec::new();
     Message::visit(raw, &S_PREPARED_WEIGHT_VIEW, |field| {
         match field.num {
             1 => {
@@ -1279,7 +1758,11 @@ fn parse_prepared_weight_view_raw(raw: &[u8]) -> Result<PreparedWeightView> {
             }
             12 => {
                 if let Some(b) = field.as_bytes() {
-                    source_raws.push(b);
+                    if first_source.is_none() {
+                        first_source = Some(b);
+                    } else {
+                        extra_sources.push(b);
+                    }
                 }
             }
             _ => {}
@@ -1287,8 +1770,9 @@ fn parse_prepared_weight_view_raw(raw: &[u8]) -> Result<PreparedWeightView> {
         Ok(())
     })?;
     let name = lossy_string(name_bytes);
-    let mut sources = Vec::with_capacity(source_raws.len());
-    for src_raw in source_raws {
+    let source_count = usize::from(first_source.is_some()) + extra_sources.len();
+    let mut sources = Vec::with_capacity(source_count);
+    for src_raw in first_source.into_iter().chain(extra_sources) {
         let mut tensor_bytes: Option<&[u8]> = None;
         let mut ranges = Vec::new();
         let mut concatenation_axis: Option<u64> = None;
@@ -1320,6 +1804,9 @@ fn parse_prepared_weight_view_raw(raw: &[u8]) -> Result<PreparedWeightView> {
                             }
                             Ok(())
                         })?;
+                        if ranges.is_empty() {
+                            ranges.reserve_exact(1);
+                        }
                         ranges.push((begin.unwrap_or(0), end.unwrap_or(0)));
                     }
                 }
@@ -1604,7 +2091,11 @@ fn parse_resource_raw(raw: &[u8]) -> Result<Resource> {
             }
             6 => {
                 if let Some(b) = field.as_bytes() {
-                    chunk_sha256.push(fixed_digest(b, "executable chunk digest")?);
+                    let digest = fixed_digest(b, "executable chunk digest")?;
+                    if chunk_sha256.is_empty() {
+                        chunk_sha256.reserve_exact(1);
+                    }
+                    chunk_sha256.push(digest);
                 }
             }
             _ => {}
@@ -1634,7 +2125,8 @@ fn parse_resource_raw(raw: &[u8]) -> Result<Resource> {
 fn parse_module_raw(raw: &[u8]) -> Result<Module> {
     let mut name_bytes: Option<&[u8]> = None;
     let mut cubin: Option<u64> = None;
-    let mut global_raws: Vec<&[u8]> = Vec::new();
+    let mut first_global: Option<&[u8]> = None;
+    let mut extra_globals: Vec<&[u8]> = Vec::new();
     Message::visit(raw, &S_MODULE, |field| {
         match field.num {
             1 => {
@@ -1649,7 +2141,11 @@ fn parse_module_raw(raw: &[u8]) -> Result<Module> {
             }
             3 => {
                 if let Some(b) = field.as_bytes() {
-                    global_raws.push(b);
+                    if first_global.is_none() {
+                        first_global = Some(b);
+                    } else {
+                        extra_globals.push(b);
+                    }
                 }
             }
             _ => {}
@@ -1657,8 +2153,9 @@ fn parse_module_raw(raw: &[u8]) -> Result<Module> {
         Ok(())
     })?;
     let name = lossy_string(name_bytes);
-    let mut globals = Vec::with_capacity(global_raws.len());
-    for g_raw in global_raws {
+    let global_count = usize::from(first_global.is_some()) + extra_globals.len();
+    let mut globals = Vec::with_capacity(global_count);
+    for g_raw in first_global.into_iter().chain(extra_globals) {
         let mut symbol_bytes: Option<&[u8]> = None;
         let mut nbytes: Option<u64> = None;
         let mut contents_raw: Option<&[u8]> = None;
@@ -1814,19 +2311,129 @@ fn parse_graph_raw(raw: &[u8]) -> Result<Graph> {
     })
 }
 
+pub(super) struct ParsedRank {
+    pub(super) rank: Rank,
+    pub(super) descriptors: Vec<([u8; 32], u64)>,
+    pub(super) descriptor_error: Option<Error>,
+}
+
+#[cfg(test)]
 pub(super) fn parse_rank(raw: &[u8]) -> Result<Rank> {
+    Ok(parse_rank_with_descriptors(raw)?.rank)
+}
+
+fn parse_cuda_limit_raw(raw: &[u8]) -> Result<crate::manifest::CudaLimit> {
+    let mut id: Option<u64> = None;
+    let mut value: Option<u64> = None;
+    Message::visit(raw, &S_CUDA_LIMIT, |field| {
+        match field.num {
+            1 => {
+                if let Some(v) = field.as_u64() {
+                    set_first(&mut id, v);
+                }
+            }
+            2 => {
+                if let Some(v) = field.as_u64() {
+                    set_first(&mut value, v);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(crate::manifest::CudaLimit {
+        id: id.unwrap_or(0),
+        value: value.unwrap_or(0),
+    })
+}
+
+fn parse_cuda_context_raw(raw: &[u8]) -> Result<crate::manifest::CudaContext> {
+    let mut flags: Option<u64> = None;
+    let mut cache: Option<u64> = None;
+    let mut limits = Vec::new();
+    Message::visit(raw, &S_CUDA_CONTEXT, |field| {
+        match field.num {
+            1 => {
+                if let Some(v) = field.as_u64() {
+                    set_first(&mut flags, v);
+                }
+            }
+            2 => {
+                if let Some(v) = field.as_u64() {
+                    set_first(&mut cache, v);
+                }
+            }
+            3 => {
+                if let Some(b) = field.as_bytes() {
+                    limits.push(parse_cuda_limit_raw(b)?);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    let flags = u32::try_from(flags.unwrap_or(0))
+        .map_err(|_| Error::Manifest("CUDA context flags exceed u32".into()))?;
+    let cache = u32::try_from(cache.unwrap_or(0))
+        .map_err(|_| Error::Manifest("CUDA cache config exceeds u32".into()))?;
+    let context = crate::manifest::CudaContext {
+        flags,
+        cache,
+        limits,
+    };
+    context.validate()?;
+    Ok(context)
+}
+
+pub(super) fn parse_rank_with_descriptors(raw: &[u8]) -> Result<ParsedRank> {
+    let mut cap_resv = 0usize;
+    let mut cap_alloc = 0usize;
+    let mut cap_init = 0usize;
+    let mut cap_desc = 0usize;
+    let mut cap_res = 0usize;
+    let mut cap_mod = 0usize;
+    let mut cap_fn = 0usize;
+    let mut cap_graph = 0usize;
+    let mut cap_event = 0usize;
+    if raw.len() >= 1024 {
+        // Exact top-level field pre-count: stops cleanly on any framing error
+        // so the real `Message::visit` pass encounters every nested or wire
+        // error in exact declaration order while eliminating all Vec growth
+        // reallocations across tens of thousands of records.
+        for field in crate::pb::iter_fields(raw) {
+            let Ok(field) = field else {
+                break;
+            };
+            match field.num {
+                4 => cap_resv += 1,
+                5 => cap_alloc += 1,
+                6 => cap_init += 1,
+                7 => cap_desc += 1,
+                8 => cap_res += 1,
+                9 => cap_mod += 1,
+                10 => cap_fn += 1,
+                11 => cap_graph += 1,
+                12 => cap_event += 1,
+                _ => {}
+            }
+        }
+    }
     let mut rank_num: Option<u64> = None;
     let mut deployment_id: Option<&[u8]> = None;
-    let mut reservations = Vec::new();
-    let mut allocations = Vec::new();
-    let mut initializers = Vec::new();
-    let mut resources = Vec::new();
-    let mut modules = Vec::new();
-    let mut functions = Vec::new();
-    let mut graphs = Vec::new();
-    let mut events = Vec::new();
+    let mut context_raw: Option<&[u8]> = None;
+    let mut reservations = Vec::with_capacity(cap_resv);
+    let mut allocations = Vec::with_capacity(cap_alloc);
+    let mut initializers = Vec::with_capacity(cap_init);
+    let mut descriptors = Vec::with_capacity(cap_desc);
+    let mut descriptor_error: Option<Error> = None;
+    let mut resources = Vec::with_capacity(cap_res);
+    let mut modules = Vec::with_capacity(cap_mod);
+    let mut functions = Vec::with_capacity(cap_fn);
+    let mut graphs = Vec::with_capacity(cap_graph);
+    let mut events = Vec::with_capacity(cap_event);
     let mut execution_raw: Option<&[u8]> = None;
     let mut prepared_weights_raw: Option<&[u8]> = None;
+    let mut compressed_prepared_weights_raw: Option<&[u8]> = None;
     Message::visit(raw, &S_RANK_BODY, |field| {
         match field.num {
             1 => {
@@ -1837,6 +2444,11 @@ pub(super) fn parse_rank(raw: &[u8]) -> Result<Rank> {
             2 => {
                 if let Some(b) = field.as_bytes() {
                     set_first(&mut deployment_id, b);
+                }
+            }
+            3 => {
+                if let Some(b) = field.as_bytes() {
+                    set_first(&mut context_raw, b);
                 }
             }
             4 => {
@@ -1852,6 +2464,16 @@ pub(super) fn parse_rank(raw: &[u8]) -> Result<Rank> {
             6 => {
                 if let Some(b) = field.as_bytes() {
                     initializers.push(parse_initializer_raw(b)?);
+                }
+            }
+            7 => {
+                if let Some(b) = field.as_bytes() {
+                    if descriptor_error.is_none() {
+                        match parse_descriptor_raw(b) {
+                            Ok(desc) => descriptors.push(desc),
+                            Err(err) => descriptor_error = Some(err),
+                        }
+                    }
                 }
             }
             8 => {
@@ -1889,21 +2511,37 @@ pub(super) fn parse_rank(raw: &[u8]) -> Result<Rank> {
                     set_first(&mut prepared_weights_raw, b);
                 }
             }
+            17 => {
+                if let Some(b) = field.as_bytes() {
+                    set_first(&mut compressed_prepared_weights_raw, b);
+                }
+            }
             _ => {}
         }
         Ok(())
     })?;
+    let context = match context_raw {
+        Some(raw_ctx) => parse_cuda_context_raw(raw_ctx)?,
+        None => CudaContext::default(),
+    };
     let execution = match execution_raw {
         Some(e) => Some(parse_execution_raw(e)?),
         None => None,
     };
-    let prepared_weights = match prepared_weights_raw {
-        Some(catalog) => Some(parse_prepared_weights_raw(catalog)?),
-        None => None,
+    let prepared_weights = match (prepared_weights_raw, compressed_prepared_weights_raw) {
+        (Some(_), Some(_)) => {
+            return Err(Error::Manifest(
+                "rank has both inline and compressed prepared weight catalogs".into(),
+            ));
+        }
+        (Some(catalog), None) => Some(parse_prepared_weights_raw(catalog)?),
+        (None, Some(compressed)) => Some(parse_compressed_prepared_weights_raw(compressed)?),
+        (None, None) => None,
     };
     let rank = Rank {
         rank: rank_num.unwrap_or(0) as u32,
         deployment_id: lossy_string(deployment_id),
+        context,
         reservations,
         allocations,
         initializers,
@@ -1917,16 +2555,34 @@ pub(super) fn parse_rank(raw: &[u8]) -> Result<Rank> {
         body_sha256: sha256(raw),
     };
     super::validation::validate_rank(&rank)?;
-    Ok(rank)
+    Ok(ParsedRank {
+        rank,
+        descriptors,
+        descriptor_error,
+    })
 }
 
 fn parse_execution_raw(raw: &[u8]) -> Result<Execution> {
+    let (mut cap_buf, mut cap_graph, mut cap_tune) = (0usize, 0usize, 0usize);
+    if raw.len() >= 1024 {
+        for field in crate::pb::iter_fields(raw) {
+            let Ok(field) = field else {
+                break;
+            };
+            match field.num {
+                4 => cap_buf += 1,
+                5 => cap_graph += 1,
+                6 => cap_tune += 1,
+                _ => {}
+            }
+        }
+    }
     let mut abi_version: Option<u64> = None;
     let mut max_active: Option<u64> = None;
     let mut input_frame_bytes: Option<u64> = None;
-    let mut buffers = Vec::new();
-    let mut graphs = Vec::new();
-    let mut tuning_graphs = Vec::new();
+    let mut buffers = Vec::with_capacity(cap_buf);
+    let mut graphs = Vec::with_capacity(cap_graph);
+    let mut tuning_graphs = Vec::with_capacity(cap_tune);
     let mut completion_token_capacity: Option<u64> = None;
     Message::visit(raw, &S_EXECUTION, |field| {
         match field.num {
@@ -2627,5 +3283,88 @@ mod engram_span_tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("overflows u64"), "{err}");
+    }
+
+    fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn pb_bytes(out: &mut Vec<u8>, field_num: u32, bytes: &[u8]) {
+        pb_varint(out, u64::from((field_num << 3) | 2));
+        pb_varint(out, bytes.len() as u64);
+        out.extend_from_slice(bytes);
+    }
+
+    fn pb_u64(out: &mut Vec<u8>, field_num: u32, v: u64) {
+        pb_varint(out, u64::from(field_num << 3));
+        pb_varint(out, v);
+    }
+
+    #[test]
+    fn compressed_prepared_weights_roundtrip_and_guards() {
+        let mut view = Vec::new();
+        pb_bytes(&mut view, 1, b"weights.layers[0].experts.shadow_local_expert_id");
+        pb_bytes(&mut view, 2, b"layers.0");
+        pb_bytes(&mut view, 3, b"int32");
+        pb_u64(&mut view, 4, 4);
+        pb_u64(&mut view, 8, 0);
+        pb_u64(&mut view, 9, 64);
+        pb_u64(&mut view, 10, 1536);
+
+        let mut catalog = Vec::new();
+        pb_u64(&mut catalog, 1, 1);
+        pb_bytes(&mut catalog, 2, &view);
+
+        let zstd_frame = zstd::bulk::compress(&catalog, 3).expect("compress catalog");
+        let mut wrapper = Vec::new();
+        pb_bytes(&mut wrapper, 1, &zstd_frame);
+        pb_u64(&mut wrapper, 2, catalog.len() as u64);
+
+        let decoded = parse_compressed_prepared_weights_raw(&wrapper).expect("decode compressed");
+        assert_eq!(decoded.version, 1);
+        assert_eq!(decoded.views.len(), 1);
+        assert_eq!(
+            decoded.views[0].name,
+            "weights.layers[0].experts.shadow_local_expert_id"
+        );
+        assert_eq!(decoded.views[0].offset, 64);
+        assert_eq!(decoded.views[0].nbytes, 1536);
+
+        // Wrong declared length must fail closed.
+        let mut bad_len = Vec::new();
+        pb_bytes(&mut bad_len, 1, &zstd_frame);
+        pb_u64(&mut bad_len, 2, catalog.len() as u64 + 1);
+        assert!(parse_compressed_prepared_weights_raw(&bad_len).is_err());
+
+        // Trailing bytes after zstd frame must fail closed.
+        let mut trailing_frame = zstd_frame.clone();
+        trailing_frame.push(0xAA);
+        let mut bad_trailing = Vec::new();
+        pb_bytes(&mut bad_trailing, 1, &trailing_frame);
+        pb_u64(&mut bad_trailing, 2, catalog.len() as u64);
+        assert!(parse_compressed_prepared_weights_raw(&bad_trailing).is_err());
+
+        // Dual inline + compressed in the same RankBody must fail closed.
+        let mut rank_body = Vec::new();
+        pb_bytes(&mut rank_body, 16, &catalog);
+        pb_bytes(&mut rank_body, 17, &wrapper);
+        let err = parse_rank_with_descriptors(&rank_body)
+            .err()
+            .expect("both inline and compressed must fail")
+            .to_string();
+        assert!(
+            err.contains("both inline and compressed prepared weight catalogs"),
+            "{err}"
+        );
     }
 }

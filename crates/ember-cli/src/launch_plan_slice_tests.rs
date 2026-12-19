@@ -1,5 +1,9 @@
 //! A joiner's slice of one boundary: the rungs the plan orders behind its next
 //! one, tested beside `launch_plan`.
+//!
+//! The cases live in their own file so the planner's module file stays under
+//! the 5,000-line guard (`tools/check-file-size.sh`). `launch_plan.rs` declares
+//! the module with `#[path]`; the fixtures come from `launch_plan::tests`.
 
 use super::tests::reports_with_decoding_rows;
 use super::{
@@ -65,6 +69,10 @@ fn turns(work: &StepWork) -> Vec<(i64, usize, usize)> {
         .collect()
 }
 
+/// A warm agent turn's ladder is a restore and one sampling rung (the c34901
+/// log's `restore1`, `prefill128`). Both are priced at the narrowest rung, so
+/// the pair fits the stall four decoding lanes leave and runs in one boundary
+/// instead of two with a decode step between.
 #[test]
 fn a_warm_joiner_runs_its_restore_and_its_tail_in_one_boundary() {
     let ladder = [rung(17_920, 17_920), rung(17_920, 18_029)];
@@ -161,4 +169,95 @@ fn ranks_that_disagree_on_a_following_rung_fail_the_plan() {
         Some(StepFailure::Prefill(PrefillFailure::Window { slot: 4 }))
     );
     assert!(plan.work.is_none(), "a failed plan carries no turn list");
+}
+
+/// Under the legacy 36 ms state-transfer floor, four C64 joiners each carrying
+/// a 4-rung agent ladder (`restore`, `prefill128`, `snapshot`, `terminal128`)
+/// exhaust the 101.8 ms stall budget on just two `restore` launches (zero
+/// prefills). With the leader's online measured rung costs, all four joiners
+/// complete their full 4-rung ladders in one boundary while follower-local
+/// costs are ignored.
+#[test]
+fn leader_measured_prefill_costs_pack_full_four_rung_ladders_and_ignore_followers() {
+    let ladder = [
+        rung(1024, 1024),
+        rung(1024, 1152),
+        rung(1152, 1152),
+        rung(1152, 1280),
+    ];
+    let mut reports = reports_with_decoding_rows(1, 58, (0, 1_024));
+    for report in &mut reports {
+        report.lanes.remove(&58);
+        report.prefill.clear();
+        for slot in 58..62 {
+            let mut ahead = [None; PREFILL_AHEAD_RUNGS];
+            for (entry, window) in ahead.iter_mut().zip(ladder.iter().skip(1)) {
+                *entry = Some(*window);
+            }
+            report.lanes.insert(slot, LaneReport::live(slot, 1024));
+            report.prefill.insert(
+                slot,
+                PrefillReport {
+                    prompt_len: 1280,
+                    prefix_len: 1024,
+                    next: Some(ladder[0]),
+                    ahead,
+                    launched: 0,
+                    mtp: None,
+                    held: false,
+                    waited_us: 9_000,
+                    host_origin: None,
+                    host_restore: HostRestorePhase::None,
+                },
+            );
+        }
+    }
+    // Static legacy costs: 101.8 ms budget fits only two 36 ms restores, zero prefills.
+    let static_work = planned(&reports);
+    assert_eq!(static_work.budget.stall_us, 101_800);
+    assert_eq!(
+        turns(&static_work),
+        [(58, 1024, 1024), (59, 1024, 1024)],
+        "legacy static costs spend the budget on two state transfers"
+    );
+
+    // Leader measured costs: state=400 us, w128=5_000 us -> 10.8 ms per 4-rung lane.
+    // Divergent follower costs must be ignored.
+    reports[0].prefill_costs =
+        super::PrefillRungCosts::from_medians([400, 5_000, 8_000, 12_000, 18_000, 35_000, 65_000]);
+    reports[1].prefill_costs = super::PrefillRungCosts::from_medians([
+        99_000, 99_000, 99_000, 99_000, 99_000, 99_000, 99_000,
+    ]);
+    let measured_work = planned(&reports);
+    assert_eq!(
+        measured_work.prefill.len(),
+        16,
+        "all 4x4 rungs fit in one boundary"
+    );
+    let spent: u64 = measured_work.prefill.iter().map(|turn| turn.cost_us).sum();
+    assert_eq!(spent, 4 * (400 + 5_000 + 400 + 5_000));
+    assert!(spent <= measured_work.budget.stall_us);
+    assert_eq!(measured_work.budget.prefill_tokens, 4 * 256);
+}
+
+/// With `PREFILL_AHEAD_RUNGS = 7` and online measured rung costs, a six-rung
+/// multi-chunk ladder fits in one boundary instead of truncating at four rungs.
+#[test]
+fn measured_costs_slice_six_rungs_in_one_boundary() {
+    let ladder = [
+        rung(0, 0),
+        rung(0, 1_024),
+        rung(1_024, 2_048),
+        rung(2_048, 3_072),
+        rung(3_072, 3_072),
+        rung(3_072, 3_328),
+    ];
+    let mut reports = world(1, &[(4, 0, &ladder)]);
+    reports[0].prefill_costs =
+        super::PrefillRungCosts::from_medians([400, 5_000, 8_000, 12_000, 18_000, 35_000, 65_000]);
+    let work = planned(&reports);
+    assert_eq!(work.prefill.len(), 6, "{work:?}");
+    let spent: u64 = work.prefill.iter().map(|turn| turn.cost_us).sum();
+    assert_eq!(spent, 400 + 18_000 + 18_000 + 18_000 + 400 + 8_000);
+    assert!(spent <= work.budget.stall_us);
 }

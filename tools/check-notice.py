@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Check the NOTICE inventory against every tracked path.
+"""Check the NOTICE inventory against every tracked path and every receipt manifest.
 
-The repository ships third-party source and data beside Ember's own code.  `NOTICE` owns the inventory: each entry declares its files and globs on
+The repository ships third-party source, data and templates beside Ember's own
+code.  `NOTICE` owns the inventory: each entry declares its files and globs on
 `Inventory:` lines, with a leading `!` to exclude a path from that entry.  This
 script parses those declarations, classifies every path from `git ls-files`
 against them, and treats every undeclared path as Ember-authored.  There is no
@@ -13,14 +14,29 @@ The check fails while:
   * two entries declare the same tracked path (an ambiguous classification),
   * a tracked path or path glob named in a third-party entry's prose is
     neither declared nor excluded there (for example an audio file the entry
-    discusses but its inventory omits).
+    discusses but its inventory omits), or
+  * a `docs/history/receipts/**/MANIFEST.json` records a fixture as `"kind": "copy"`
+    and that fixture is untracked, falls through to the Ember-authored
+    catch-all, is not named in `NOTICE`, or lacks its recorded source,
+  * a tracked Rust file outside the `Facts:` modules carries an attribution
+    marker, or
+  * the physical line count of the `Facts:` modules differs from the
+    `Derived-Lines:` number `NOTICE` records, or exceeds the 2,000-line budget.
+
+The `Facts:` contract keeps the derived lines from drifting back into the
+logic.  `NOTICE` names one fact module per format on `Facts:` lines; each of
+those files starts with `//! Format facts`, and no other tracked Rust file may
+carry one of the attribution markers below.  `Derived-Lines:` records the sum
+of their physical lines, so a line added anywhere in a fact module changes the
+number the next CI run compares.
 
 Run it from anywhere:
 
     python3 tools/check-notice.py
 
-Exit codes: 0 clean, 1 a classification disagreement, stale declaration or
-ambiguous path, 2 usage, not a git checkout, or an unreadable NOTICE.  It needs Python 3 and git; no Rust toolchain or network.
+Exit codes: 0 clean, 1 a classification disagreement, stale declaration,
+ambiguous path or manifest-copy problem, 2 usage, not a git checkout, or an
+unreadable NOTICE.  It needs Python 3 and git; no Rust toolchain or network.
 
 The printed table is generated from `NOTICE` and the tree.  The PR body for
 this change quotes it; regenerate that quote instead of editing it by hand.
@@ -28,7 +44,9 @@ this change quotes it; regenerate that quote instead of editing it by hand.
 
 import argparse
 import fnmatch
+import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -46,6 +64,20 @@ MIT_RE = re.compile(r"^[ \t]*MIT License[ \t]*$", re.M)
 APACHE_RE = re.compile(r"^[ \t]*Apache License, Version 2\.0[ \t]*$", re.M)
 UNSTATED = "Terms not stated in this repository"
 GLOB_TOKEN_RE = re.compile(r"[A-Za-z0-9_.*/{},+@-]+")
+
+# The `Facts:`/`Derived-Lines:` contract.  A fact module starts with this
+# header; an attribution marker outside one is a derived line escaping the
+# register, which is the drift this check exists to stop.
+FACTS_RE = re.compile(r"^[ \t]*Facts:[ \t]*(\S.*?)[ \t]*$", re.M)
+DERIVED_LINES_RE = re.compile(r"^Derived-Lines:[ \t]*(\d+)[ \t]*$", re.M)
+FACT_HEADER = "//! Format facts"
+ATTRIBUTION_MARKERS = (
+    "Portions derived from",
+    "ported from the checkpoint's",
+    "Derived from encoding.py",
+    "mirrors the b12x registry",
+)
+DERIVED_LINE_BUDGET = 2000
 
 
 @dataclass
@@ -339,6 +371,177 @@ def prose_disagreements(paths, entries, assigned):
     return problems
 
 
+def receipt_manifests(paths):
+    """Every tracked MANIFEST.json under docs/history/receipts/."""
+    return [path for path in paths
+            if path.startswith("docs/history/receipts/")
+            and os.path.basename(path).lower() == "manifest.json"]
+
+
+def manifest_copies(root, manifests):
+    """Read fixture manifests; return ({fixture path: (manifest, record)}, errors).
+
+    A fixture manifest maps a path relative to its own directory to a record.
+    Only a top-level object record with `"kind": "copy"` is a copy: that is the
+    receipt's own statement that the file was not generated in-tree.  Manifests
+    shaped otherwise (lists, nested evidence manifests) contribute nothing.
+    """
+    copies = {}
+    broken = []
+    for manifest in manifests:
+        try:
+            with open(os.path.join(root, manifest), "r", encoding="utf-8") as handle:
+                document = json.load(handle)
+        except (OSError, ValueError) as exc:
+            broken.append((manifest, str(exc)))
+            continue
+        if not isinstance(document, dict):
+            continue
+        base = posixpath.dirname(manifest)
+        for name, record in document.items():
+            if not isinstance(record, dict) or record.get("kind") != "copy":
+                continue
+            fixture = posixpath.normpath(posixpath.join(base, name))
+            copies[fixture] = (manifest, record)
+    return copies, broken
+
+
+def notice_forms(source):
+    """The origin spelling NOTICE must contain for a manifest source.
+
+    Only the last three components are required, so the inventory records the
+    source directory and file without repeating a host's checkout prefix.
+    """
+    if not isinstance(source, str) or not source.strip():
+        return []
+    parts = [part for part in source.strip().split("/") if part]
+    return ["/".join(parts[-3:])] if parts else []
+
+
+def manifest_problems(paths, copies, broken, notice, assigned):
+    """A copied fixture must be tracked, attributed and given its origin in NOTICE."""
+    problems = ["%s: %s" % (manifest, error) for manifest, error in broken]
+    tracked = set(paths)
+    for fixture, (manifest, record) in sorted(copies.items()):
+        if fixture not in tracked:
+            problems.append("%s: copied fixture %s is not tracked" % (manifest, fixture))
+            continue
+        entry = assigned.get(fixture)
+        if entry is None:
+            problems.append(
+                "%s: copied fixture %s is classified as %s, not attributed"
+                % (manifest, fixture, CATCH_ALL_GROUP))
+            continue
+        if fixture not in notice:
+            problems.append("%s: copied fixture %s has no NOTICE entry"
+                            % (manifest, fixture))
+        source = record.get("source")
+        forms = notice_forms(source)
+        if not forms:
+            problems.append("%s: copied fixture %s records no source"
+                            % (manifest, fixture))
+        elif not any(form in notice for form in forms):
+            problems.append("%s: copied fixture %s has no recorded origin: %s"
+                            % (manifest, fixture, source))
+    return problems
+
+
+def fact_modules(notice):
+    """The `Facts:` paths NOTICE declares, in declaration order."""
+    modules = []
+    for match in FACTS_RE.finditer(notice):
+        path = match.group(1).strip()
+        if path.startswith("`") and path.endswith("`") and len(path) > 2:
+            path = path[1:-1].strip()
+        if path:
+            modules.append(path)
+    return modules
+
+
+def record_line_count(root, path):
+    with open(os.path.join(root, path), "r", encoding="utf-8") as handle:
+        return len(handle.read().splitlines())
+
+
+def fact_problems(root, paths, facts, assigned, notice):
+    """Derived lines must live in the declared fact modules and nowhere else."""
+    problems = []
+    tracked = set(paths)
+    seen = set()
+    for path in facts:
+        if path in seen:
+            problems.append("NOTICE declares Facts: %s more than once" % path)
+            continue
+        seen.add(path)
+        if path not in tracked:
+            problems.append("NOTICE declares Facts: %s, but no tracked path matches"
+                            % path)
+            continue
+        entry = assigned.get(path)
+        if entry is None or not entry.third_party:
+            problems.append(
+                "NOTICE declares Facts: %s, but that path is not declared by a "
+                "third-party Inventory: entry" % path)
+        if not path.endswith(".rs"):
+            problems.append("NOTICE declares Facts: %s, which is not a Rust module"
+                            % path)
+            continue
+        try:
+            with open(os.path.join(root, path), "r", encoding="utf-8") as handle:
+                first = handle.readline().strip()
+        except OSError as exc:
+            problems.append("NOTICE declares Facts: %s, which cannot be read: %s"
+                            % (path, exc))
+            continue
+        if not first.startswith(FACT_HEADER):
+            problems.append(
+                "NOTICE declares Facts: %s, but the file does not start with %r"
+                % (path, FACT_HEADER))
+
+    for path in paths:
+        if not path.endswith(".rs") or path in seen:
+            continue
+        try:
+            with open(os.path.join(root, path), "r", encoding="utf-8",
+                      errors="replace") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        for marker in ATTRIBUTION_MARKERS:
+            if marker in text:
+                problems.append(
+                    "attribution marker %r is outside the Facts: modules: %s"
+                    % (marker, path))
+                break
+
+    recorded = [int(value) for value in DERIVED_LINES_RE.findall(notice)]
+    actual = 0
+    for path in seen:
+        if path in tracked:
+            try:
+                actual += record_line_count(root, path)
+            except OSError:
+                pass
+    print("format-fact modules: %d" % len(seen))
+    print("derived lines: %d (recorded %s, budget %d)" % (
+        actual, ", ".join(str(value) for value in recorded) or "none",
+        DERIVED_LINE_BUDGET))
+    if len(recorded) != 1:
+        problems.append(
+            "NOTICE must record exactly one Derived-Lines: number, found %d"
+            % len(recorded))
+    elif recorded[0] != actual:
+        problems.append(
+            "NOTICE records Derived-Lines: %d, but the Facts: modules total %d "
+            "physical lines; update the record with the new count"
+            % (recorded[0], actual))
+    if recorded and recorded[0] > DERIVED_LINE_BUDGET:
+        problems.append(
+            "Derived-Lines: %d exceeds the %d-line budget"
+            % (recorded[0], DERIVED_LINE_BUDGET))
+    return problems
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Classify every tracked path from NOTICE's Inventory: lines.")
@@ -380,6 +583,21 @@ def main():
     print("empty notice groups: %d" % len(empty))
     for group, pattern in empty:
         print("  no paths for %s: %s" % (group, pattern))
+
+    manifests = receipt_manifests(paths)
+    copies, broken = manifest_copies(root, manifests)
+    print("MANIFEST copies: %d from %d receipt manifest(s)" % (len(copies), len(manifests)))
+    manifest_issues = manifest_problems(paths, copies, broken, notice, assigned)
+    print("manifest problems: %d" % len(manifest_issues))
+    for problem in manifest_issues:
+        print("  %s" % problem)
+    problems.extend(manifest_issues)
+
+    facts = fact_modules(notice)
+    fact_issues = fact_problems(root, paths, facts, assigned, notice)
+    for problem in fact_issues:
+        print("  %s" % problem)
+    problems.extend(fact_issues)
 
     print("classification disagreements: %d" % len(problems))
     for problem in problems:

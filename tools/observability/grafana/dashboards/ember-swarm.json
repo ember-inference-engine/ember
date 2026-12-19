@@ -1,0 +1,2695 @@
+{
+  "uid": "ember-swarm-command",
+  "title": "Ember Swarm Command Center",
+  "description": "Live observability for Ember DP4-EP4 / Narrow TP4 serving: throughput, TTFT/ITL quantiles, Dual-Mode switching, MTP-5 + SA-16 speculation, dynamic Shadow EPLB, KV pool, Cross-Rank BAR1 P2P hydration, Two-Tier Host-NUMA VMM, and Engram.",
+  "tags": [
+    "ember",
+    "inference",
+    "prometheus"
+  ],
+  "style": "dark",
+  "editable": true,
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "2s",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "timepicker": {
+    "refresh_intervals": [
+      "1s",
+      "2s",
+      "5s",
+      "10s",
+      "30s",
+      "1m"
+    ]
+  },
+  "timezone": "browser",
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "Swarm Command Hero",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": []
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Dual Mode",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 0,
+        "y": 1
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_dual_mode_narrow_active",
+          "legendFormat": "",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "textMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "orange",
+                "value": null
+              },
+              {
+                "color": "light-blue",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "WIDE DP4-EP4",
+                  "color": "orange"
+                },
+                "1": {
+                  "text": "NARROW TP4",
+                  "color": "super-light-blue"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Live Decode tok/s",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 3,
+        "y": 1
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_live_decode_tokens_per_second or rate(ember_decode_tokens_total[$__rate_interval])",
+          "legendFormat": "",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "textMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "light-blue",
+                "value": null
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Live Prefill tok/s",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 6,
+        "y": 1
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_live_prefill_tokens_per_second or rate(ember_prefill_tokens_total[$__rate_interval])",
+          "legendFormat": "",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "textMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "orange",
+                "value": null
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Active Requests",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 2,
+        "x": 9,
+        "y": 1
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_active_requests",
+          "legendFormat": "",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "textMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 64
+              },
+              {
+                "color": "orange",
+                "value": 256
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Queue Depth",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 2,
+        "x": 11,
+        "y": 1
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_admission_queue_depth",
+          "legendFormat": "",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "textMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 16
+              },
+              {
+                "color": "red",
+                "value": 64
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Tok / Spec Launch",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 13,
+        "y": 1
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "(sum(ember_planner_launch_tokens_total) / clamp_min(sum(ember_planner_launch_shapes_total), 1)) or avg(ember_planner_tokens_per_spec_launch)",
+          "legendFormat": "",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "textMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "purple",
+                "value": null
+              }
+            ]
+          },
+          "decimals": 2
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 8,
+      "type": "stat",
+      "title": "Shadow EPLB Hit %",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 16,
+        "y": 1
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "100 * increase(ember_shadow_hit_tokens_total[5m]) / clamp_min(increase(ember_shadow_remote_routed_tokens_total[5m]), 1)",
+          "legendFormat": "",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "textMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "orange",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 5
+              }
+            ]
+          },
+          "decimals": 1
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 9,
+      "type": "stat",
+      "title": "KV Pool Used %",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 19,
+        "y": 1
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "100 * ember_kv_pool_used_pages / clamp_min(ember_kv_pool_capacity_pages, 1)",
+          "legendFormat": "",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "textMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 75
+              },
+              {
+                "color": "red",
+                "value": 90
+              }
+            ]
+          },
+          "decimals": 1
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 10,
+      "type": "stat",
+      "title": "Errors + 503s",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 2,
+        "x": 22,
+        "y": 1
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_errors_total + ember_queue_rejections_total",
+          "legendFormat": "",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "textMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 11,
+      "type": "row",
+      "title": "Throughput & Concurrency",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 5
+      },
+      "panels": []
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Fleet Throughput (Decode vs Prefill tok/s)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 6
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_live_decode_tokens_per_second",
+          "legendFormat": "Live Decode tok/s",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "rate(ember_decode_tokens_total[$__rate_interval])",
+          "legendFormat": "Counter Decode tok/s",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_live_prefill_tokens_per_second",
+          "legendFormat": "Live Prefill tok/s",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "rate(ember_prefill_tokens_total[$__rate_interval])",
+          "legendFormat": "Counter Prefill tok/s",
+          "refId": "D"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Concurrency, Active Decode Lanes & Queue Depth",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 6
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_active_requests",
+          "legendFormat": "Active Requests",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_active_decode_lanes",
+          "legendFormat": "Active Decode Lanes",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_admission_queue_depth",
+          "legendFormat": "Admission Queue Depth",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_queued_prefill_lanes",
+          "legendFormat": "Queued Prefill Lanes",
+          "refId": "D"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 14,
+      "type": "row",
+      "title": "Latency & Step Pipeline",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 13
+      },
+      "panels": []
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "TTFT Quantiles (ms)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 14
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "1000 * histogram_quantile(0.50, sum by (le) (rate(ember_time_to_first_token_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "TTFT p50",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "1000 * histogram_quantile(0.95, sum by (le) (rate(ember_time_to_first_token_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "TTFT p95",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "1000 * histogram_quantile(0.99, sum by (le) (rate(ember_time_to_first_token_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "TTFT p99",
+          "refId": "C"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Inter-Token Latency \u2014 ITL Quantiles (ms)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 14
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "1000 * histogram_quantile(0.50, sum by (le) (rate(ember_inter_token_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "ITL p50",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "1000 * histogram_quantile(0.95, sum by (le) (rate(ember_inter_token_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "ITL p95",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "1000 * histogram_quantile(0.99, sum by (le) (rate(ember_inter_token_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "ITL p99",
+          "refId": "C"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "Step Device Time & Host Stall (ms)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 14
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "1000 * histogram_quantile(0.50, sum by (le) (rate(ember_step_device_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "Step Device p50 (ms)",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "1000 * histogram_quantile(0.95, sum by (le) (rate(ember_step_device_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "Step Device p95 (ms)",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "100 * ember_step_collective_wait_share",
+          "legendFormat": "Collective Wait (%)",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(ember_step_stall_us_bucket[$__rate_interval]))) / 1000",
+          "legendFormat": "Host Stall p95 (ms)",
+          "refId": "D"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 18,
+      "type": "row",
+      "title": "Dual-Mode (Narrow TP4 \u2194 Wide DP4-EP4) & Live Rebalance",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 21
+      },
+      "panels": []
+    },
+    {
+      "id": 19,
+      "type": "timeseries",
+      "title": "Dual-Mode Step Mix (steps/s by mode & phase)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 22
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "sum by (mode, phase) (rate(ember_dual_mode_steps_total[$__rate_interval]))",
+          "legendFormat": "{{mode}} / {{phase}}",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 20,
+      "type": "timeseries",
+      "title": "Mode Transitions & Widen Reasons (per min)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 22
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "60 * rate(ember_dual_mode_transitions_total[$__rate_interval])",
+          "legendFormat": "transition {{direction}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "60 * rate(ember_dual_mode_widen_by_reason_total[$__rate_interval])",
+          "legendFormat": "widen {{reason}}",
+          "refId": "B"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "Wide Live Rebalance \u2014 Migrations & PCIe P2P vs Dedup Saved (MB/s)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 22
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "rate(ember_wide_rebalance_p2p_bytes_total[$__rate_interval]) / (1024*1024)",
+          "legendFormat": "P2P Sent MB/s",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "rate(ember_wide_rebalance_dedup_saved_p2p_bytes_total[$__rate_interval]) / (1024*1024)",
+          "legendFormat": "Dedup Saved MB/s",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "60 * rate(ember_wide_rebalance_migrations_total[$__rate_interval])",
+          "legendFormat": "Migrations / min",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "60 * rate(ember_wide_rebalance_aborts_total[$__rate_interval])",
+          "legendFormat": "Aborts / min",
+          "refId": "D"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 22,
+      "type": "row",
+      "title": "Speculative Decoding (MTP-5 + SA-16) & Dynamic Shadow EPLB (#2537)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 29
+      },
+      "panels": []
+    },
+    {
+      "id": 23,
+      "type": "timeseries",
+      "title": "MTP-5 + SA-16 Efficiency",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 30
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_planner_tokens_per_spec_launch",
+          "legendFormat": "Tokens / Spec Launch (lanes={{lanes}})",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_planner_tokens_per_packed_row",
+          "legendFormat": "Tokens / Packed Row (lanes={{lanes}})",
+          "refId": "B"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 24,
+      "type": "timeseries",
+      "title": "SA-16 Acceptance % & Triggered Rate",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 30
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "100 * rate(ember_sa_tail_accepted_tokens_total[$__rate_interval]) / clamp_min(rate(ember_sa_tail_draft_tokens_total[$__rate_interval]), 1e-6)",
+          "legendFormat": "SA-16 Rolling Accept %",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "100 * ember_sa_tail_accepted_tokens_total / clamp_min(ember_sa_tail_draft_tokens_total, 1)",
+          "legendFormat": "SA-16 Cumulative Accept %",
+          "refId": "B"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "max": 100
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 25,
+      "type": "timeseries",
+      "title": "Dynamic Shadow EPLB \u2014 Hit %, Remote Eliminated %, Swaps & P2P",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 30
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "100 * rate(ember_shadow_hit_tokens_total[$__rate_interval]) / clamp_min(rate(ember_shadow_remote_routed_tokens_total[$__rate_interval]), 1e-6)",
+          "legendFormat": "Shadow Hit %",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "100 * rate(ember_shadow_eliminated_remote_sends_total[$__rate_interval]) / clamp_min(rate(ember_shadow_baseline_remote_sends_total[$__rate_interval]), 1e-6)",
+          "legendFormat": "Remote Sends Eliminated %",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_shadow_oracle_topk_remote_deflected_bps / 100",
+          "legendFormat": "Oracle Top-K Ceiling %",
+          "refId": "C"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "max": 100
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 26,
+      "type": "timeseries",
+      "title": "Shadow EPLB Online Refresh \u2014 Epochs, Swaps Applied & P2P Swap MB",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 8,
+        "x": 0,
+        "y": 37
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_shadow_refresh_epochs_total",
+          "legendFormat": "Refresh Epochs (total)",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_shadow_swaps_applied_total",
+          "legendFormat": "Swaps Applied (total)",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_shadow_swap_p2p_bytes_total / (1024*1024)",
+          "legendFormat": "Swap P2P Traffic (MB)",
+          "refId": "C"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 8,
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "max": 100,
+          "min": 0,
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 8,
+        "x": 8,
+        "y": 37
+      },
+      "id": 40,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_shadow_oracle_uniform_k1_bps / 100",
+          "legendFormat": "Uniform K=1",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_shadow_oracle_uniform_k2_bps / 100",
+          "legendFormat": "Uniform K=2",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_shadow_oracle_uniform_k4_bps / 100",
+          "legendFormat": "Uniform K=4",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_shadow_oracle_uniform_k8_bps / 100",
+          "legendFormat": "Uniform K=8",
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_shadow_oracle_uniform_k16_bps / 100",
+          "legendFormat": "Uniform K=16",
+          "refId": "E"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_shadow_oracle_elastic_k1_bps / 100",
+          "legendFormat": "Elastic Kavg=1",
+          "refId": "F"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_shadow_oracle_elastic_k2_bps / 100",
+          "legendFormat": "Elastic Kavg=2",
+          "refId": "G"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_shadow_oracle_elastic_k4_bps / 100",
+          "legendFormat": "Elastic Kavg=4",
+          "refId": "H"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_shadow_oracle_elastic_k8_bps / 100",
+          "legendFormat": "Elastic Kavg=8",
+          "refId": "I"
+        }
+      ],
+      "title": "Shadow EPLB Hindsight Oracle Scaling (Uniform K vs Elastic Kavg)",
+      "type": "timeseries"
+    },
+    {
+      "id": 27,
+      "type": "timeseries",
+      "title": "SA-16 Triggered Lanes/s & Draft/Accepted Tokens/s",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 8,
+        "x": 16,
+        "y": 37
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "rate(ember_sa_tail_draft_tokens_total[$__rate_interval])",
+          "legendFormat": "SA Draft tok/s",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "rate(ember_sa_tail_accepted_tokens_total[$__rate_interval])",
+          "legendFormat": "SA Accepted tok/s",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "rate(ember_sa_tail_triggered_lanes_total[$__rate_interval])",
+          "legendFormat": "Triggered Lanes/s",
+          "refId": "C"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 28,
+      "type": "row",
+      "title": "KV Cache, Cross-Rank BAR1 P2P Hydration & Two-Tier Host-NUMA VMM",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 43
+      },
+      "panels": []
+    },
+    {
+      "id": 29,
+      "type": "timeseries",
+      "title": "VRAM KV Pool (Pages Used, Free, Capacity & Watermark)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 44
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_kv_pool_used_pages",
+          "legendFormat": "Used Pages",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_kv_pool_free_pages",
+          "legendFormat": "Free Pages",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_kv_pool_watermark_pages",
+          "legendFormat": "Watermark Pages",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_kv_pool_capacity_pages",
+          "legendFormat": "Capacity Pages",
+          "refId": "D"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 30,
+      "type": "timeseries",
+      "title": "Prompt Cache Share % & Prefix Cache Hit %",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 44
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "100 * rate(ember_cached_tokens_total[$__rate_interval]) / clamp_min(rate(ember_prompt_tokens_total[$__rate_interval]), 1e-6)",
+          "legendFormat": "Cached Prompt Share %",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "100 * rate(ember_prefix_hits_total[$__rate_interval]) / clamp_min(rate(ember_prefix_hits_total[$__rate_interval]) + rate(ember_prefix_misses_total[$__rate_interval]), 1e-6)",
+          "legendFormat": "Prefix Cache Hit %",
+          "refId": "B"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "max": 100
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 31,
+      "type": "timeseries",
+      "title": "Cross-Rank BAR1 P2P Hydration \u2014 Hits, Recompute Saved & Decline Reasons",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 44
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "60 * rate(ember_wide_peer_hydration_hits_total[$__rate_interval])",
+          "legendFormat": "Hydration Hits / min",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "rate(ember_wide_peer_hydration_recompute_avoided_tokens_total[$__rate_interval])",
+          "legendFormat": "Recompute Avoided tok/s",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "60 * rate(ember_wide_peer_hydration_declines_by_reason_total[$__rate_interval])",
+          "legendFormat": "Decline {{reason}} / min",
+          "refId": "C"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 32,
+      "type": "timeseries",
+      "title": "Two-Tier Host-NUMA VMM (Demote/Promote, Async & PCIe MB/s)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 8,
+        "x": 0,
+        "y": 51
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "rate(ember_vmm_tier_demoted_pages_total[$__rate_interval])",
+          "legendFormat": "Demoted pages/s",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "rate(ember_vmm_tier_promoted_pages_total[$__rate_interval])",
+          "legendFormat": "Promoted pages/s",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "rate(ember_vmm_tier_demoted_pcie_bytes_total[$__rate_interval]) / (1024*1024)",
+          "legendFormat": "Demote PCIe MB/s",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "rate(ember_vmm_tier_promoted_pcie_bytes_total[$__rate_interval]) / (1024*1024)",
+          "legendFormat": "Promote PCIe MB/s",
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_vmm_tier_migration_failures_total",
+          "legendFormat": "Migration Failures (total)",
+          "refId": "E"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "rate(ember_vmm_tier_async_migrations_total[$__rate_interval])",
+          "legendFormat": "Async Migrations / s",
+          "refId": "F"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "rate(ember_vmm_tier_displaced_leases_retired_total[$__rate_interval])",
+          "legendFormat": "Displaced Leases Retired / s",
+          "refId": "G"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 41,
+      "type": "timeseries",
+      "title": "Two-Tier Host-NUMA VMM \u2014 VRAM & Host Occupancy (Pages)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 8,
+        "x": 8,
+        "y": 51
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_vmm_tier_vram_used_pages",
+          "legendFormat": "VRAM Tier Used Pages",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_vmm_tier_vram_capacity_pages",
+          "legendFormat": "VRAM Tier Capacity Pages",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_vmm_tier_host_used_pages",
+          "legendFormat": "Host-NUMA Tier Used Pages",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_vmm_tier_host_capacity_pages",
+          "legendFormat": "Host-NUMA Tier Capacity Pages",
+          "refId": "D"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 33,
+      "type": "timeseries",
+      "title": "Snapshot Overflow Tier (VRAM vs Host Rows)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 8,
+        "x": 16,
+        "y": 51
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "sum(ember_snapshot_overflow_rows)",
+          "legendFormat": "VRAM Overflow Rows",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_snapshot_overflow_host_rows",
+          "legendFormat": "Host Overflow Rows",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_snapshot_overflow_host_rows_capacity",
+          "legendFormat": "Host Row Capacity",
+          "refId": "C"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 34,
+      "type": "row",
+      "title": "Engram Resident Memory & System Health",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 57
+      },
+      "panels": []
+    },
+    {
+      "id": 35,
+      "type": "timeseries",
+      "title": "Engram Resident Fraction (%) & Gather Latency (ms)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 58
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "100 * ember_engram_resident_fraction",
+          "legendFormat": "Engram Resident %",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "1000 * histogram_quantile(0.95, sum by (le) (rate(ember_engram_gather_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "Engram Gather p95 (ms)",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_engram_gather_major_faults_total",
+          "legendFormat": "Major Faults (total)",
+          "refId": "C"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 36,
+      "type": "timeseries",
+      "title": "Connections, Request Rate, Timeouts, Errors & Refusals",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 58
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "rate(ember_requests_total[$__rate_interval])",
+          "legendFormat": "Requests / s",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "sum(ember_connections_active)",
+          "legendFormat": "Active Connections",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_errors_total",
+          "legendFormat": "Errors (total)",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_queue_rejections_total",
+          "legendFormat": "Queue Rejections / 503 (total)",
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_http_timeouts_total",
+          "legendFormat": "HTTP Timeouts (total)",
+          "refId": "E"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_prefix_refused_restores_total",
+          "legendFormat": "Prefix Refused Restores (total)",
+          "refId": "F"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "ember_prefix_refused_snapshots_total",
+          "legendFormat": "Prefix Refused Snapshots (total)",
+          "refId": "G"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "sum(ember_prefix_refusals_total)",
+          "legendFormat": "Prefix Refusals Typed (total)",
+          "refId": "H"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 37,
+      "type": "row",
+      "title": "GPU Hardware Telemetry (optional: set GPU_EXPORTER_TARGET)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 64
+      },
+      "panels": []
+    },
+    {
+      "id": 38,
+      "type": "timeseries",
+      "title": "GPU Power (W) & Temperature (\u00b0C)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 65
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "nvidia_smi_power_draw_watts or DCGM_FI_DEV_POWER_USAGE",
+          "legendFormat": "Power W ({{gpu}}{{uuid}})",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "nvidia_smi_temperature_gpu or DCGM_FI_DEV_GPU_TEMP",
+          "legendFormat": "Temp \u00b0C ({{gpu}}{{uuid}})",
+          "refId": "B"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 39,
+      "type": "timeseries",
+      "title": "GPU Utilization (%) & Memory Used (GB)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ember-prometheus"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 65
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "nvidia_smi_utilization_gpu_ratio * 100 or DCGM_FI_DEV_GPU_UTIL",
+          "legendFormat": "SM Util % ({{gpu}}{{uuid}})",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ember-prometheus"
+          },
+          "expr": "nvidia_smi_memory_used_bytes / (1024*1024*1024) or DCGM_FI_DEV_FB_USED / 1024",
+          "legendFormat": "VRAM Used GB ({{gpu}}{{uuid}})",
+          "refId": "B"
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 14,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    }
+  ]
+}

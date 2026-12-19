@@ -14,7 +14,7 @@ pub(crate) fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> 
 
 /// A streaming request that carries `Last-Event-ID` is asking for SSE replay.
 /// Ember emits no event ids and keeps no replay buffer, so it refuses the
-/// request instead of silently replaying from zero.
+/// request instead of silently replaying from zero (`docs/94`).
 pub(crate) fn requests_stream_resume(headers: &str, req: &serde_json::Value) -> bool {
     req.get("stream")
         .and_then(serde_json::Value::as_bool)
@@ -31,6 +31,13 @@ pub(crate) const STREAM_RESUME_UNSUPPORTED: &str =
 /// seams (the first wave in `handle_batch` and `admit_one` for later arrivals)
 /// call this, so neither can tokenize or lease a request the single path would
 /// refuse. `None` means the request was answered and must not take a lane.
+///
+/// Every answer is written in `protocol`'s envelope: a chat row keeps the
+/// docs/35 body it has always had here, and a Messages or Responses row gets the
+/// envelope its single path uses (`protocols::authorize` for `x-api-key`, a
+/// `reply_protocol_error` for the rest), so batching a row cannot change the
+/// error a client sees. The body is decoded exactly as `handle` decodes it: a
+/// gzip row now reaches `chat_input` instead of failing as invalid JSON.
 #[allow(clippy::too_many_arguments)]
 fn check_batch_access(
     conn: &mut NetConn,
@@ -116,15 +123,24 @@ fn check_batch_access(
     true
 }
 
-fn decode_batch_request(
+pub(super) fn parse_batch_json(body: &[u8]) -> serde_json::Result<serde_json::Value> {
+    // Validate the decoded body once rather than each JSON string separately.
+    // Keep serde_json's original error and byte position for malformed input.
+    match std::str::from_utf8(body) {
+        Ok(text) => serde_json::from_str(text),
+        Err(_) => serde_json::from_slice(body),
+    }
+}
+
+fn decode_batch_body<'a>(
     conn: &mut NetConn,
     metrics: &mut Metrics,
     headers: &str,
-    body: &[u8],
+    body: &'a [u8],
     protocol: WireProtocol,
-) -> Option<serde_json::Value> {
-    let body = match crate::http_body::decode_cow(body, headers, MAX_REQUEST_BODY_BYTES) {
-        Ok(decoded) => decoded,
+) -> Option<std::borrow::Cow<'a, [u8]>> {
+    match crate::http_body::decode_cow(body, headers, MAX_REQUEST_BODY_BYTES) {
+        Ok(decoded) => Some(decoded),
         Err(error) => {
             reply_protocol_error(
                 conn,
@@ -135,10 +151,19 @@ fn decode_batch_request(
                 &error.message(),
                 None,
             );
-            return None;
+            None
         }
-    };
-    let req: serde_json::Value = match serde_json::from_slice(&body) {
+    }
+}
+
+fn parse_decoded_batch_request(
+    conn: &mut NetConn,
+    metrics: &mut Metrics,
+    headers: &str,
+    body: &[u8],
+    protocol: WireProtocol,
+) -> Option<serde_json::Value> {
+    let req = match parse_batch_json(body) {
         Ok(v) => v,
         Err(e) => {
             if protocol == WireProtocol::Chat {
@@ -189,6 +214,18 @@ fn decode_batch_request(
 }
 
 #[cfg(test)]
+fn decode_batch_request(
+    conn: &mut NetConn,
+    metrics: &mut Metrics,
+    headers: &str,
+    body: &[u8],
+    protocol: WireProtocol,
+) -> Option<serde_json::Value> {
+    let decoded = decode_batch_body(conn, metrics, headers, body, protocol)?;
+    parse_decoded_batch_request(conn, metrics, headers, &decoded, protocol)
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_batch_request(
     conn: &mut NetConn,
@@ -220,7 +257,8 @@ pub(crate) fn prepare_batch_request(
 pub(crate) struct BatchLane {
     /// The internal chat request the wave admits.
     pub(crate) input: ChatInput,
-    /// The client's session header (`X-Session-Id`), carried from the wave row so the finished lane's
+    /// The client's agent-session header (`X-Agent-Replay-Session` or
+    /// `X-Session-Id`), carried from the wave row so the finished lane's
     /// request-log record can group by it. The single path reads the same
     /// header at admission; before this the wave path dropped it and every
     /// packed request logged `session: null`.
@@ -228,11 +266,18 @@ pub(crate) struct BatchLane {
     /// The body the lane's reply transforms read. A chat lane keeps the client's
     /// body; a Messages or Responses lane carries the canonical chat body its
     /// request was normalized into.
-    pub(crate) req: serde_json::Value,
+    pub(crate) req: std::sync::Arc<serde_json::Value>,
     pub(crate) reply: LaneReply,
     /// The front's identity for this row; the lane's ids and timestamps mint
     /// from it, so every rank renders the same bytes.
     pub(crate) stamp: RequestStamp,
+    /// Optional resident session-cache `BlockChain` pre-computed off-rank by a
+    /// DP-EP background prep worker so admission avoids long-context SHA-256
+    /// hashing and `PromptTokenCache` mutex contention on the GPU rank thread.
+    pub(crate) precomputed_local_chain: Option<std::sync::Arc<crate::session_cache::BlockChain>>,
+    /// Optional dual-mode `BlockChain` pre-computed off-rank for Wide P2P
+    /// hydration when sibling ranks hold parked snapshots.
+    pub(crate) precomputed_dm_chain: Option<std::sync::Arc<crate::session_cache::BlockChain>>,
 }
 
 /// Whether the route's own handler must answer this row instead of the wave.
@@ -332,128 +377,400 @@ fn prepare_batch_lane_local(
     protocol: WireProtocol,
     stamp: RequestStamp,
     session: Option<String>,
+    keep_payload: bool,
 ) -> Option<BatchLane> {
-    let mut req = decode_batch_request(conn, &mut serving.metrics, headers, body, protocol)?;
-    match shape {
+    let (input, req, reply): (ChatInput, std::sync::Arc<serde_json::Value>, LaneReply) = match shape
+    {
         BatchShape::Chat => {
-            let input = match chat_input(serving, &serving.tokenizer, &req, path) {
-                Ok(input) => input,
-                Err(error) => {
+            let decoded = decode_batch_body(conn, &mut serving.metrics, headers, body, protocol)?;
+            match super::raw_body_cache::admit_chat_raw_bytes_shared(
+                serving,
+                &serving.tokenizer,
+                headers,
+                &decoded,
+                path,
+                keep_payload,
+            ) {
+                super::raw_body_cache::RawAdmitShared::Admitted { req, input, elided } => {
+                    debug_assert!(
+                        elided.tools_declared.is_none(),
+                        "batch path retains tools in shared lane.req"
+                    );
+                    (input, req, LaneReply::Chat)
+                }
+                super::raw_body_cache::RawAdmitShared::StreamResume => {
+                    reject_request(
+                        conn,
+                        &mut serving.metrics,
+                        "400 Bad Request",
+                        STREAM_RESUME_UNSUPPORTED,
+                        "stream_resume_unsupported",
+                    );
+                    return None;
+                }
+                super::raw_body_cache::RawAdmitShared::Rejected(error) => {
                     crate::serve_log::log_request_rejected(format_args!("{error:#}"));
                     reject_generation_input(conn, &mut serving.metrics, protocol, &error);
                     return None;
                 }
-            };
-            Some(BatchLane {
-                input,
-                session,
-                req,
-                reply: LaneReply::Chat,
-                stamp,
-            })
+                super::raw_body_cache::RawAdmitShared::Fallback => {
+                    let req = parse_decoded_batch_request(
+                        conn,
+                        &mut serving.metrics,
+                        headers,
+                        &decoded,
+                        protocol,
+                    )?;
+                    let (input, hint) = match chat_input_with_raw(
+                        serving,
+                        &serving.tokenizer,
+                        &req,
+                        path,
+                        None,
+                        !keep_payload,
+                    ) {
+                        Ok(super::raw_body_cache::ChatInputRawOutcome::Admitted(input, hint)) => {
+                            (input, hint)
+                        }
+                        Ok(super::raw_body_cache::ChatInputRawOutcome::Fallback) => {
+                            unreachable!("full path never returns Fallback")
+                        }
+                        Err(error) => {
+                            crate::serve_log::log_request_rejected(format_args!("{error:#}"));
+                            reject_generation_input(conn, &mut serving.metrics, protocol, &error);
+                            return None;
+                        }
+                    };
+                    if let Err(refusal) =
+                        ember_core::grammar_schema::validate_raw_request_schema_bounds(
+                            &req, &decoded,
+                        )
+                    {
+                        let error = anyhow::Error::new(
+                            crate::grammar_serve::GrammarRefusal::unsupported_schema(&refusal),
+                        );
+                        crate::serve_log::log_request_rejected(format_args!("{error:#}"));
+                        reject_generation_input(conn, &mut serving.metrics, protocol, &error);
+                        return None;
+                    }
+                    let shared_req = super::raw_body_cache::record_chat_raw_body_and_compact(
+                        &serving.raw_body_cache,
+                        &decoded,
+                        req,
+                        hint.as_ref(),
+                        &input,
+                        keep_payload,
+                    );
+                    (input, shared_req, LaneReply::Chat)
+                }
+            }
         }
         BatchShape::Messages => {
-            // A `document` block that names a Files API upload becomes a text
-            // block before the Messages parser runs, exactly as the single path
-            // resolves it. Without this the lane refused the block
-            // the upload was made for (`unsupported content block type
-            // document`), because only `handle` called the resolver.
-            if let Err(error) =
-                files::resolve_message_blocks(&mut req, &serving.files, &files::scope(headers))
-            {
-                reject_lane_plan(conn, &mut serving.metrics, protocol, error);
-                return None;
-            }
-            // The DeepSeek surface accepts an absent `max_tokens`, a
-            // `latest_reminder` turn and the server tool declarations; the plan
-            // is parsed with the surface `handle` would parse it with.
+            let decoded = decode_batch_body(conn, &mut serving.metrics, headers, body, protocol)?;
             let deepseek_surface = path.starts_with("/anthropic/");
-            let plan = match messages_plan_stamped(&req, &stamp, deepseek_surface) {
-                Ok(plan) => plan,
-                Err(error) => {
-                    reject_lane_plan(conn, &mut serving.metrics, protocol, error);
-                    return None;
+            let files_empty = serving.files.is_empty();
+            match super::raw_body_cache::admit_messages_raw_bytes(
+                serving,
+                &serving.tokenizer,
+                headers,
+                &decoded,
+                &stamp,
+                deepseek_surface,
+                files_empty,
+                keep_payload,
+            ) {
+                super::raw_body_cache::RawMessagesAdmit::Admitted {
+                    req, input, plan, ..
+                } => {
+                    let shared_req =
+                        compact_shared_req(req, keep_payload || input.grammar.is_some());
+                    (
+                        input,
+                        shared_req,
+                        LaneReply::Messages { plan, stream: None },
+                    )
                 }
-            };
-            let mut canonical = protocols::messages_chat_body(&plan.request);
-            // The same carry the single path does: the canonical Messages body
-            // owns only that protocol's controls, so without it a lane would
-            // drop `ember_test` before the one parser and boot gate see it.
-            TestControls::carry(&req, &mut canonical);
-            let input = match chat_input(serving, &serving.tokenizer, &canonical, "/v1/messages") {
-                Ok(input) => input,
-                Err(error) => {
+                super::raw_body_cache::RawMessagesAdmit::Rejected(error) => {
                     crate::serve_log::log_request_rejected(format_args!("{error:#}"));
                     reject_generation_input(conn, &mut serving.metrics, protocol, &error);
                     return None;
                 }
-            };
-            Some(BatchLane {
-                input,
-                session,
-                req: canonical,
-                reply: LaneReply::Messages { plan, stream: None },
-                stamp,
-            })
-        }
-        BatchShape::Responses => {
-            let (canonical, input, plan) =
-                match responses_input(serving, &serving.tokenizer, &req, &stamp) {
-                    Ok(parsed) => parsed,
-                    Err(error) => {
+                super::raw_body_cache::RawMessagesAdmit::Fallback => {
+                    let mut req = parse_decoded_batch_request(
+                        conn,
+                        &mut serving.metrics,
+                        headers,
+                        &decoded,
+                        protocol,
+                    )?;
+                    // A `document` block that names a Files API upload becomes a
+                    // text block before the Messages parser runs, exactly as the
+                    // single path resolves it (docs/625). Without this the lane
+                    // refused the block the upload was made for (`unsupported
+                    // content block type document`), because only `handle` called
+                    // the resolver.
+                    if let Err(error) = files::resolve_message_blocks(
+                        &mut req,
+                        &serving.files,
+                        &files::scope(headers),
+                    ) {
                         reject_lane_plan(conn, &mut serving.metrics, protocol, error);
                         return None;
                     }
-                };
-            Some(BatchLane {
-                input,
-                session,
-                req: canonical,
-                reply: LaneReply::Responses { plan, stream: None },
-                stamp,
-            })
+                    // The DeepSeek surface accepts an absent `max_tokens`, a
+                    // `latest_reminder` turn and the server tool declarations; the
+                    // plan is parsed with the surface `handle` would parse it with.
+                    let (canonical, plan) =
+                        match messages_plan_stamped(&req, &stamp, deepseek_surface) {
+                            Ok(parsed) => parsed,
+                            Err(error) => {
+                                reject_lane_plan(conn, &mut serving.metrics, protocol, error);
+                                return None;
+                            }
+                        };
+                    drop(req);
+                    let (input, hint) = match chat_input_with_raw(
+                        serving,
+                        &serving.tokenizer,
+                        &canonical,
+                        "/v1/messages",
+                        None,
+                        !keep_payload && files_empty,
+                    ) {
+                        Ok(super::raw_body_cache::ChatInputRawOutcome::Admitted(input, hint)) => {
+                            (input, hint)
+                        }
+                        Ok(super::raw_body_cache::ChatInputRawOutcome::Fallback) => {
+                            unreachable!("full messages path never returns Fallback")
+                        }
+                        Err(error) => {
+                            crate::serve_log::log_request_rejected(format_args!("{error:#}"));
+                            reject_generation_input(conn, &mut serving.metrics, protocol, &error);
+                            return None;
+                        }
+                    };
+                    if let Err(refusal) =
+                        ember_core::grammar_schema::validate_raw_request_schema_bounds(
+                            &canonical, &decoded,
+                        )
+                    {
+                        let error = anyhow::Error::new(
+                            crate::grammar_serve::GrammarRefusal::unsupported_schema(&refusal),
+                        );
+                        crate::serve_log::log_request_rejected(format_args!("{error:#}"));
+                        reject_generation_input(conn, &mut serving.metrics, protocol, &error);
+                        return None;
+                    }
+                    if let Some(hint) = hint.as_ref() {
+                        super::raw_body_cache::record_messages_raw_body_from_full(
+                            &serving.raw_body_cache,
+                            &decoded,
+                            &canonical,
+                            hint,
+                            &input,
+                            deepseek_surface,
+                            files_empty,
+                            keep_payload,
+                        );
+                    }
+                    let shared_req =
+                        compact_shared_req(canonical, keep_payload || input.grammar.is_some());
+                    (
+                        input,
+                        shared_req,
+                        LaneReply::Messages { plan, stream: None },
+                    )
+                }
+            }
         }
-    }
+        BatchShape::Responses => {
+            let decoded = decode_batch_body(conn, &mut serving.metrics, headers, body, protocol)?;
+            match super::raw_body_cache::admit_responses_raw_bytes(
+                serving,
+                &serving.tokenizer,
+                headers,
+                &decoded,
+                &stamp,
+                keep_payload,
+                true,
+            ) {
+                super::raw_body_cache::RawResponsesAdmit::Admitted {
+                    req, input, plan, ..
+                } => {
+                    let shared_req =
+                        compact_shared_req(req, keep_payload || input.grammar.is_some());
+                    (
+                        input,
+                        shared_req,
+                        LaneReply::Responses { plan, stream: None },
+                    )
+                }
+                super::raw_body_cache::RawResponsesAdmit::Rejected(error) => {
+                    reject_lane_plan(conn, &mut serving.metrics, protocol, error);
+                    return None;
+                }
+                super::raw_body_cache::RawResponsesAdmit::Fallback => {
+                    let req = parse_decoded_batch_request(
+                        conn,
+                        &mut serving.metrics,
+                        headers,
+                        &decoded,
+                        protocol,
+                    )?;
+                    let parsed = match responses_input_with_raw(
+                        serving,
+                        &serving.tokenizer,
+                        &req,
+                        &stamp,
+                        !keep_payload,
+                    ) {
+                        Ok(parsed) => parsed,
+                        Err(error) => {
+                            reject_lane_plan(conn, &mut serving.metrics, protocol, error);
+                            return None;
+                        }
+                    };
+                    if let Err(refusal) =
+                        ember_core::grammar_schema::validate_raw_request_schema_bounds(
+                            &parsed.chat,
+                            &decoded,
+                        )
+                    {
+                        let error = anyhow::Error::new(
+                            crate::grammar_serve::GrammarRefusal::unsupported_schema(&refusal),
+                        );
+                        crate::serve_log::log_request_rejected(format_args!("{error:#}"));
+                        reject_generation_input(conn, &mut serving.metrics, protocol, &error);
+                        return None;
+                    }
+                    if let Some(hint) = parsed.hint.as_ref() {
+                        super::raw_body_cache::record_responses_raw_body_from_full(
+                            &serving.raw_body_cache,
+                            &decoded,
+                            &req,
+                            &parsed.chat,
+                            hint,
+                            parsed.cached_tools,
+                            &parsed.input,
+                            parsed.fast_ok,
+                            keep_payload,
+                        );
+                    }
+                    let shared_req = compact_shared_req(
+                        parsed.chat,
+                        keep_payload || parsed.input.grammar.is_some(),
+                    );
+                    (
+                        parsed.input,
+                        shared_req,
+                        LaneReply::Responses {
+                            plan: parsed.plan,
+                            stream: None,
+                        },
+                    )
+                }
+            }
+        }
+    };
+    let mut input = input;
+    apply_header_cache_salt(&mut input, headers);
+    apply_header_timings(&mut input, headers);
+    Some(BatchLane {
+        req,
+        input,
+        session,
+        reply,
+        stamp,
+        precomputed_local_chain: None,
+        precomputed_dm_chain: None,
+    })
 }
 
 /// Project a prepared batch request body for multi-rank sharing after prompt
 /// tokenization has finished.
 ///
-/// Post-prep serving (`stop_strings`, `RequestShape::from_body`, tool-plan
-/// reply parsing, thinking controls) reads only the compact control keys; only
-/// replay failure-bundle capture (`serving.capture.is_some()`) needs the full
-/// prompt payload (`messages`/`input`/`images`/`prompt`/`instructions`/`audio`).
-/// Dropping those large payload arrays when capture is off avoids cloning
-/// multi-megabyte prompt DOMs across all TP ranks and frees them immediately.
-pub(crate) fn compact_shared_req(req: &serde_json::Value, keep_payload: bool) -> serde_json::Value {
-    if keep_payload {
-        return req.clone();
-    }
-    let Some(map) = req.as_object() else {
-        return req.clone();
-    };
-    let mut compact = serde_json::Map::with_capacity(map.len());
-    for (key, value) in map {
-        if matches!(
-            key.as_str(),
-            "messages" | "input" | "images" | "prompt" | "instructions" | "audio"
-        ) {
-            continue;
+/// Once tokenized, only capture and request logging need the prompt payload.
+pub(crate) fn compact_shared_req(
+    mut req: serde_json::Value,
+    keep_payload: bool,
+) -> std::sync::Arc<serde_json::Value> {
+    if !keep_payload {
+        if let Some(map) = req.as_object_mut() {
+            map.retain(|key, _| {
+                !matches!(
+                    key.as_str(),
+                    "messages" | "input" | "images" | "prompt" | "instructions" | "audio"
+                )
+            });
         }
-        compact.insert(key.clone(), value.clone());
     }
-    serde_json::Value::Object(compact)
+    req.into()
+}
+
+/// Pure, side-effect-free authorization check matching [`check_batch_access`]
+/// so parallel cohort pre-preparation can run on `--api-keys` / `--token-hashes`
+/// servers without decoding, parsing, or caching unauthorized requests.
+pub(super) fn pre_prepare_authorized(
+    api_keys: Option<&super::api_keys::ApiKeys>,
+    protocol: WireProtocol,
+    headers: &str,
+) -> bool {
+    let Some(keys) = api_keys else {
+        return true;
+    };
+    if protocol == WireProtocol::Chat {
+        header_value(headers, "authorization")
+            .and_then(|v| v.strip_prefix("Bearer ").map(str::trim))
+            .and_then(|token| keys.check(token))
+            .is_some()
+    } else {
+        protocols::authorize(
+            protocol,
+            Some(keys),
+            header_value(headers, "authorization"),
+            header_value(headers, "x-api-key"),
+        )
+        .is_ok()
+    }
+}
+
+/// Build the dynamic work-stealing probe order over `len` cohort lanes for
+/// `rank` of `degree` TP peers, weighted by `body_len(idx)` descending (LPT
+/// scheduling).
+///
+/// Sorts `0..len` by `body_len` descending (breaking ties by original index
+/// ascending for determinism), then rotates the top `head = len.min(degree)`
+/// heaviest indices left by `rank % head` so each rank starts on a distinct
+/// heaviest lane with zero initial `try_claim_shard` contention and then steals
+/// remaining unclaimed lanes down the tail as fast ranks finish early.
+pub(crate) fn lpt_worksteal_order(
+    len: usize,
+    rank: usize,
+    degree: usize,
+    body_len: impl Fn(usize) -> usize,
+) -> Vec<usize> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut order: Vec<usize> = (0..len).collect();
+    order.sort_by(|&a, &b| body_len(b).cmp(&body_len(a)).then_with(|| a.cmp(&b)));
+    let head = len.min(degree.max(1));
+    if head > 1 {
+        order[..head].rotate_left(rank % head);
+    }
+    order
 }
 
 /// Side-effect-free parallel shard pre-preparation for a multi-rank cohort.
 ///
-/// Called by each TP rank on its `idx % degree == rank` slice before the
-/// deterministic `0..N` admission loop so all ranks decode JSON, normalize
-/// messages, render templates, and BPE-encode concurrently instead of
-/// serializing on rank 0. Never writes to any socket or mutates `metrics`:
-/// any auth gate, decode error, non-shareable grammar, or missing stamp simply
-/// leaves the entry uncached so the normal `0..N` loop handles it identically
-/// in exact original order.
+/// Called by each TP rank in [`lpt_worksteal_order`] before the deterministic
+/// `0..N` admission loop so all ranks decode JSON, normalize messages, render
+/// templates, and BPE-encode concurrently with dynamic work-stealing over
+/// `BatchPrepCache::try_claim_shard` instead of serializing on rank 0 or
+/// stalling on skewed static `idx % degree` shards. Never writes to any socket
+/// or mutates `metrics`: any auth failure, decode error, non-shareable grammar,
+/// or missing stamp simply leaves the entry uncached so the normal `0..N` loop
+/// handles it identically in exact original order.
 pub(crate) fn pre_prepare_batch_lane_for_cache(
     serving: &Serving,
     method: &str,
@@ -461,10 +778,13 @@ pub(crate) fn pre_prepare_batch_lane_for_cache(
     body: &[u8],
     headers: &str,
 ) {
-    if serving.context_dead || serving.api_keys.is_some() {
+    if serving.context_dead {
         return;
     }
-    let Some(world) = serving.rank_world().filter(|w| w.degree() > 1) else {
+    let Some(world) = serving
+        .rank_world()
+        .filter(|w| w.degree() > 1 && !w.parallelism().is_dp_ep())
+    else {
         return;
     };
     let Some(shape) = BatchShape::from_path(path) else {
@@ -476,6 +796,9 @@ pub(crate) fn pre_prepare_batch_lane_for_cache(
         return;
     }
     if shape == BatchShape::Messages && !serving.files.is_empty() {
+        return;
+    }
+    if !pre_prepare_authorized(serving.api_keys.as_deref(), shape.protocol(), headers) {
         return;
     }
     let stamp = RequestStamp::from_headers(headers);
@@ -491,64 +814,259 @@ pub(crate) fn pre_prepare_batch_lane_for_cache(
     let Ok(decoded) = crate::http_body::decode_cow(body, headers, MAX_REQUEST_BODY_BYTES) else {
         return;
     };
-    let Ok(req) = serde_json::from_slice::<serde_json::Value>(&decoded) else {
-        return;
-    };
-    if requests_stream_resume(headers, &req) {
-        return;
-    }
+    let keep_payload = serving.keep_batch_payload();
     let prepared: Option<(
-        serde_json::Value,
+        std::sync::Arc<serde_json::Value>,
         ChatInput,
         crate::rank_group::SharedLaneReply,
     )> = match shape {
-        BatchShape::Chat => chat_input(serving, &serving.tokenizer, &req, path)
-            .ok()
-            .map(|input| (req, input, crate::rank_group::SharedLaneReply::Chat)),
+        BatchShape::Chat => match super::raw_body_cache::admit_chat_raw_bytes_shared(
+            serving,
+            &serving.tokenizer,
+            headers,
+            &decoded,
+            path,
+            keep_payload,
+        ) {
+            super::raw_body_cache::RawAdmitShared::Admitted { req, input, elided } => {
+                debug_assert!(
+                    elided.tools_declared.is_none(),
+                    "batch pre-prep retains tools in SharedBatchPrep.req"
+                );
+                Some((req, input, crate::rank_group::SharedLaneReply::Chat))
+            }
+            super::raw_body_cache::RawAdmitShared::StreamResume
+            | super::raw_body_cache::RawAdmitShared::Rejected(_) => return,
+            super::raw_body_cache::RawAdmitShared::Fallback => {
+                let Ok(req) = parse_batch_json(&decoded) else {
+                    return;
+                };
+                if requests_stream_resume(headers, &req) {
+                    return;
+                }
+                match chat_input_with_raw(
+                    serving,
+                    &serving.tokenizer,
+                    &req,
+                    path,
+                    None,
+                    !keep_payload,
+                ) {
+                    Ok(super::raw_body_cache::ChatInputRawOutcome::Admitted(input, hint)) => {
+                        if ember_core::grammar_schema::validate_raw_request_schema_bounds(
+                            &req, &decoded,
+                        )
+                        .is_err()
+                        {
+                            return;
+                        }
+                        let shared_req = super::raw_body_cache::record_chat_raw_body_and_compact(
+                            &serving.raw_body_cache,
+                            &decoded,
+                            req,
+                            hint.as_ref(),
+                            &input,
+                            keep_payload,
+                        );
+                        Some((shared_req, input, crate::rank_group::SharedLaneReply::Chat))
+                    }
+                    _ => None,
+                }
+            }
+        },
         BatchShape::Messages => {
             let deepseek_surface = path.starts_with("/anthropic/");
-            messages_plan_stamped(&req, &stamp, deepseek_surface)
-                .ok()
-                .and_then(|plan| {
-                    let mut canonical = protocols::messages_chat_body(&plan.request);
-                    TestControls::carry(&req, &mut canonical);
-                    chat_input(serving, &serving.tokenizer, &canonical, "/v1/messages")
+            match super::raw_body_cache::admit_messages_raw_bytes(
+                serving,
+                &serving.tokenizer,
+                headers,
+                &decoded,
+                &stamp,
+                deepseek_surface,
+                true,
+                keep_payload,
+            ) {
+                super::raw_body_cache::RawMessagesAdmit::Admitted {
+                    req, input, plan, ..
+                } => {
+                    let shared_req =
+                        compact_shared_req(req, keep_payload || input.grammar.is_some());
+                    Some((
+                        shared_req,
+                        input,
+                        crate::rank_group::SharedLaneReply::Messages(plan),
+                    ))
+                }
+                super::raw_body_cache::RawMessagesAdmit::Rejected(_) => return,
+                super::raw_body_cache::RawMessagesAdmit::Fallback => {
+                    let Ok(req) = parse_batch_json(&decoded) else {
+                        return;
+                    };
+                    if requests_stream_resume(headers, &req) {
+                        return;
+                    }
+                    messages_plan_stamped(&req, &stamp, deepseek_surface)
                         .ok()
-                        .map(|input| {
-                            (
-                                canonical,
-                                input,
-                                crate::rank_group::SharedLaneReply::Messages(plan),
-                            )
+                        .and_then(|(canonical, plan)| {
+                            drop(req);
+                            match chat_input_with_raw(
+                                serving,
+                                &serving.tokenizer,
+                                &canonical,
+                                "/v1/messages",
+                                None,
+                                !keep_payload,
+                            ) {
+                                Ok(super::raw_body_cache::ChatInputRawOutcome::Admitted(
+                                    input,
+                                    hint,
+                                )) => {
+                                    if ember_core::grammar_schema::validate_raw_request_schema_bounds(
+                                        &canonical, &decoded,
+                                    )
+                                    .is_err()
+                                    {
+                                        return None;
+                                    }
+                                    if let Some(hint) = hint.as_ref() {
+                                        super::raw_body_cache::record_messages_raw_body_from_full(
+                                            &serving.raw_body_cache,
+                                            &decoded,
+                                            &canonical,
+                                            hint,
+                                            &input,
+                                            deepseek_surface,
+                                            true,
+                                            keep_payload,
+                                        );
+                                    }
+                                    let shared_req = compact_shared_req(
+                                        canonical,
+                                        keep_payload || input.grammar.is_some(),
+                                    );
+                                    Some((
+                                        shared_req,
+                                        input,
+                                        crate::rank_group::SharedLaneReply::Messages(plan),
+                                    ))
+                                }
+                                _ => None,
+                            }
                         })
-                })
+                }
+            }
         }
-        BatchShape::Responses => responses_input(serving, &serving.tokenizer, &req, &stamp)
-            .ok()
-            .map(|(canonical, input, plan)| {
-                (
-                    canonical,
+        BatchShape::Responses => match super::raw_body_cache::admit_responses_raw_bytes(
+            serving,
+            &serving.tokenizer,
+            headers,
+            &decoded,
+            &stamp,
+            keep_payload,
+            true,
+        ) {
+            super::raw_body_cache::RawResponsesAdmit::Admitted {
+                req, input, plan, ..
+            } => {
+                let shared_req = compact_shared_req(req, keep_payload || input.grammar.is_some());
+                Some((
+                    shared_req,
                     input,
                     crate::rank_group::SharedLaneReply::Responses(plan),
-                )
-            }),
+                ))
+            }
+            super::raw_body_cache::RawResponsesAdmit::Rejected(_) => return,
+            super::raw_body_cache::RawResponsesAdmit::Fallback => {
+                let Ok(req) = parse_batch_json(&decoded) else {
+                    return;
+                };
+                if requests_stream_resume(headers, &req) {
+                    return;
+                }
+                responses_input_with_raw(serving, &serving.tokenizer, &req, &stamp, !keep_payload)
+                    .ok()
+                    .and_then(|parsed| {
+                        ember_core::grammar_schema::validate_raw_request_schema_bounds(
+                            &parsed.chat,
+                            &decoded,
+                        )
+                        .ok()?;
+                        if let Some(hint) = parsed.hint.as_ref() {
+                            super::raw_body_cache::record_responses_raw_body_from_full(
+                                &serving.raw_body_cache,
+                                &decoded,
+                                &req,
+                                &parsed.chat,
+                                hint,
+                                parsed.cached_tools,
+                                &parsed.input,
+                                parsed.fast_ok,
+                                keep_payload,
+                            );
+                        }
+                        let shared_req = compact_shared_req(
+                            parsed.chat,
+                            keep_payload || parsed.input.grammar.is_some(),
+                        );
+                        Some((
+                            shared_req,
+                            parsed.input,
+                            crate::rank_group::SharedLaneReply::Responses(parsed.plan),
+                        ))
+                    })
+            }
+        },
     };
-    let Some((req, input, reply)) = prepared else {
+    let Some((shared_req, mut input, reply)) = prepared else {
         return;
     };
-    if input.grammar.is_some() {
-        return;
-    }
-    let keep_payload = serving.capture.is_some();
-    let shared_req = compact_shared_req(&req, keep_payload);
+    apply_header_cache_salt(&mut input, headers);
+    apply_header_timings(&mut input, headers);
     guard.publish(
         std::sync::Arc::new(crate::rank_group::SharedBatchPrep {
             req: shared_req,
             input,
             reply,
+            local_chain: None,
+            dm_chain: None,
         }),
         world.degree(),
     );
+}
+
+pub(in crate::serve) enum PrepareBatchLaneOutcome {
+    Ready(BatchLane),
+    /// A DP-EP background prep worker is still preparing this stamped request
+    /// (`Entry::InFlight`); caller should defer admission to a later wave
+    /// boundary rather than stalling the GPU rank thread.
+    PrepInFlight,
+    Refused,
+}
+
+fn batch_lane_from_shared(
+    shared: std::sync::Arc<crate::rank_group::SharedBatchPrep>,
+    session: Option<String>,
+    stamp: RequestStamp,
+) -> BatchLane {
+    let local = shared.into_local();
+    let reply = match local.reply {
+        crate::rank_group::SharedLaneReply::Chat => LaneReply::Chat,
+        crate::rank_group::SharedLaneReply::Messages(plan) => {
+            LaneReply::Messages { plan, stream: None }
+        }
+        crate::rank_group::SharedLaneReply::Responses(plan) => {
+            LaneReply::Responses { plan, stream: None }
+        }
+    };
+    BatchLane {
+        input: local.input,
+        session,
+        req: local.req,
+        reply,
+        stamp,
+        precomputed_local_chain: local.local_chain,
+        precomputed_dm_chain: local.dm_chain,
+    }
 }
 
 pub(crate) fn prepare_batch_lane(
@@ -558,7 +1076,23 @@ pub(crate) fn prepare_batch_lane(
     body: &[u8],
     path: &str,
 ) -> Option<BatchLane> {
-    let shape = BatchShape::from_path(path)?;
+    match prepare_batch_lane_with_defer(serving, conn, headers, body, path, false) {
+        PrepareBatchLaneOutcome::Ready(lane) => Some(lane),
+        PrepareBatchLaneOutcome::PrepInFlight | PrepareBatchLaneOutcome::Refused => None,
+    }
+}
+
+pub(in crate::serve) fn prepare_batch_lane_with_defer(
+    serving: &mut Serving,
+    conn: &mut NetConn,
+    headers: &str,
+    body: &[u8],
+    path: &str,
+    defer_inflight: bool,
+) -> PrepareBatchLaneOutcome {
+    let Some(shape) = BatchShape::from_path(path) else {
+        return PrepareBatchLaneOutcome::Refused;
+    };
     let protocol = shape.protocol();
     let stamp = RequestStamp::from_headers(headers);
     let session = crate::serve_log::session_header(headers).map(str::to_string);
@@ -572,47 +1106,80 @@ pub(crate) fn prepare_batch_lane(
         serving.context_dead,
         protocol,
     ) {
-        return None;
+        return PrepareBatchLaneOutcome::Refused;
     }
 
-    let shareable = shape != BatchShape::Messages || serving.files.is_empty();
+    let shareable = (shape != BatchShape::Messages || serving.files.is_empty())
+        && !crate::serve::self_test::window_active(serving.self_test.as_deref());
     if shareable {
         if let (Some(world), Some(stamp_key)) = (
             serving.rank_world().filter(|w| w.degree() > 1),
             stamp.witness_key(),
         ) {
-            match world.batch_prep().acquire((stamp_key, path.to_string())) {
-                crate::rank_group::BatchPrepTicket::Hit(shared) => {
-                    if let Some(input) = shared.input.try_clone_without_grammar() {
-                        let reply = match &shared.reply {
-                            crate::rank_group::SharedLaneReply::Chat => LaneReply::Chat,
-                            crate::rank_group::SharedLaneReply::Messages(plan) => {
-                                LaneReply::Messages {
-                                    plan: plan.clone(),
-                                    stream: None,
-                                }
-                            }
-                            crate::rank_group::SharedLaneReply::Responses(plan) => {
-                                LaneReply::Responses {
-                                    plan: plan.clone(),
-                                    stream: None,
-                                }
-                            }
-                        };
-                        return Some(BatchLane {
-                            input,
-                            session,
-                            req: shared.req.clone(),
-                            reply,
-                            stamp,
-                        });
+            if world.parallelism().is_dp_ep() {
+                if defer_inflight {
+                    match world.batch_prep().try_consume_prepared(
+                        (stamp_key, path.to_string()),
+                        serving.dp_ep_pre_prep_active,
+                    ) {
+                        crate::rank_group::TryConsumePrepared::Ready(shared) => {
+                            return PrepareBatchLaneOutcome::Ready(batch_lane_from_shared(
+                                shared, session, stamp,
+                            ));
+                        }
+                        crate::rank_group::TryConsumePrepared::InFlight => {
+                            return PrepareBatchLaneOutcome::PrepInFlight;
+                        }
+                        crate::rank_group::TryConsumePrepared::Miss => {}
                     }
+                } else if let Some(shared) = world
+                    .batch_prep()
+                    .consume_prepared((stamp_key, path.to_string()), serving.dp_ep_pre_prep_active)
+                {
+                    return PrepareBatchLaneOutcome::Ready(batch_lane_from_shared(
+                        shared, session, stamp,
+                    ));
                 }
-                crate::rank_group::BatchPrepTicket::Leader(guard) => {
-                    let mut lane = prepare_batch_lane_local(
-                        serving, conn, headers, body, path, shape, protocol, stamp, session,
-                    )?;
-                    if let Some(input) = lane.input.try_clone_without_grammar() {
+                let keep_payload = serving.keep_batch_payload();
+                return match prepare_batch_lane_local(
+                    serving,
+                    conn,
+                    headers,
+                    body,
+                    path,
+                    shape,
+                    protocol,
+                    stamp,
+                    session,
+                    keep_payload,
+                ) {
+                    Some(lane) => PrepareBatchLaneOutcome::Ready(lane),
+                    None => PrepareBatchLaneOutcome::Refused,
+                };
+            } else {
+                match world.batch_prep().acquire((stamp_key, path.to_string())) {
+                    crate::rank_group::BatchPrepTicket::Hit(shared) => {
+                        return PrepareBatchLaneOutcome::Ready(batch_lane_from_shared(
+                            shared, session, stamp,
+                        ));
+                    }
+                    crate::rank_group::BatchPrepTicket::Leader(guard) => {
+                        let keep_payload = serving.keep_batch_payload();
+                        let Some(lane) = prepare_batch_lane_local(
+                            serving,
+                            conn,
+                            headers,
+                            body,
+                            path,
+                            shape,
+                            protocol,
+                            stamp,
+                            session,
+                            keep_payload,
+                        ) else {
+                            return PrepareBatchLaneOutcome::Refused;
+                        };
+                        let input = crate::rank_group::SharedBatchPrep::clone_input(&lane.input);
                         let reply = match &lane.reply {
                             LaneReply::Chat => crate::rank_group::SharedLaneReply::Chat,
                             LaneReply::Messages { plan, .. } => {
@@ -622,30 +1189,30 @@ pub(crate) fn prepare_batch_lane(
                                 crate::rank_group::SharedLaneReply::Responses(plan.clone())
                             }
                         };
-                        let keep_payload = serving.capture.is_some();
-                        let shared_req = compact_shared_req(&lane.req, keep_payload);
-                        if !keep_payload {
-                            lane.req = shared_req.clone();
-                        }
                         guard.publish(
                             std::sync::Arc::new(crate::rank_group::SharedBatchPrep {
-                                req: shared_req,
+                                req: lane.req.clone(),
                                 input,
                                 reply,
+                                local_chain: None,
+                                dm_chain: None,
                             }),
                             world.degree().saturating_sub(1),
                         );
+                        return PrepareBatchLaneOutcome::Ready(lane);
                     }
-                    return Some(lane);
+                    crate::rank_group::BatchPrepTicket::Bypass => {}
                 }
-                crate::rank_group::BatchPrepTicket::Bypass => {}
             }
         }
     }
 
-    prepare_batch_lane_local(
-        serving, conn, headers, body, path, shape, protocol, stamp, session,
-    )
+    match prepare_batch_lane_local(
+        serving, conn, headers, body, path, shape, protocol, stamp, session, true,
+    ) {
+        Some(lane) => PrepareBatchLaneOutcome::Ready(lane),
+        None => PrepareBatchLaneOutcome::Refused,
+    }
 }
 
 /// The request's stop strings: `stop` accepts one string or an array of them.
@@ -669,7 +1236,7 @@ pub(crate) fn structured_stop_refusal(constrained: bool, stops: &[String]) -> Op
 /// Parse `stop_token_ids` and `stop_token_sequences` into the official
 /// `TokenStops` shape: `stop_token_ids` contributes one one-element sequence
 /// each, and `stop_token_sequences` contributes its arrays
-///. A wrong type is a 400, not
+/// (`helios/src/server/protocol/decode.rs:434-443`). A wrong type is a 400, not
 /// a silently dropped control.
 pub(crate) fn request_token_stops(req: &serde_json::Value) -> Result<Vec<Vec<u32>>, String> {
     let mut sequences: Vec<Vec<u32>> = Vec::new();
@@ -686,6 +1253,29 @@ pub(crate) fn request_token_stops(req: &serde_json::Value) -> Result<Vec<Vec<u32
     Ok(sequences)
 }
 
+/// Count, empty-element flag, and total UTF-8 byte length of the valid string
+/// stops in `req["stop"]` without allocating a `Vec<String>`.
+#[inline]
+fn borrowed_stop_stats(req: &serde_json::Value) -> (usize, bool, usize) {
+    match req.get("stop") {
+        Some(serde_json::Value::String(one)) => (1, one.is_empty(), one.len()),
+        Some(serde_json::Value::Array(all)) => {
+            let mut count = 0usize;
+            let mut any_empty = false;
+            let mut total_bytes = 0usize;
+            for v in all {
+                if let Some(s) = v.as_str() {
+                    count += 1;
+                    any_empty |= s.is_empty();
+                    total_bytes = total_bytes.saturating_add(s.len());
+                }
+            }
+            (count, any_empty, total_bytes)
+        }
+        _ => (0, false, 0),
+    }
+}
+
 /// The official string/token stop contract (`helios/src/server/stops.rs:14-33,
 /// 63-90`): at most four nonempty strings totaling 4096 UTF-8 bytes, at most
 /// sixteen nonempty token sequences of at most 64 in-vocabulary ids, and the
@@ -698,28 +1288,27 @@ pub(crate) fn stop_control_errors(
     constrained: bool,
 ) -> Vec<String> {
     let mut errors = Vec::new();
-    let strings = stop_strings(req);
-    if strings.len() > 4 {
+    let (str_count, any_empty, total_bytes) = borrowed_stop_stats(req);
+    if str_count > 4 {
         errors.push(format!(
             "stop allows at most four nonempty strings totaling at most 4096 UTF-8 bytes; \
-             got {} strings",
-            strings.len()
+             got {str_count} strings"
         ));
     }
-    if strings.iter().any(String::is_empty) {
+    if any_empty {
         errors.push(
             "stop allows at most four nonempty strings totaling at most 4096 UTF-8 bytes; \
              an empty string is not a stop"
                 .to_string(),
         );
     }
-    if strings.iter().map(String::len).sum::<usize>() > 4096 {
+    if total_bytes > 4096 {
         errors.push(
             "stop allows at most four nonempty strings totaling at most 4096 UTF-8 bytes"
                 .to_string(),
         );
     }
-    if !strings.is_empty() && !token_stops.is_empty() {
+    if str_count > 0 && !token_stops.is_empty() {
         errors.push(
             "stop cannot be combined with stop_token_ids or stop_token_sequences".to_string(),
         );
@@ -749,7 +1338,7 @@ pub(crate) fn stop_control_errors(
                 .to_string(),
         );
     }
-    if constrained && (!strings.is_empty() || !token_stops.is_empty()) {
+    if constrained && (str_count > 0 || !token_stops.is_empty()) {
         errors.push("structured output cannot be combined with string or token stops".to_string());
     }
     errors
@@ -762,29 +1351,34 @@ pub(crate) fn stop_control_errors(
 /// The Chat and Completions routes read `stop` only. `stop_sequences` is the
 /// Messages field: the official chat decoder picks `stop` for every other
 /// protocol and never looks at the alias
+/// (`helios/src/server/protocol/decode.rs:429-433`), so a chat body carrying
+/// `stop_sequences` renders the same prompt and cuts nothing. Token stops are
+/// #410's control and are refused by the routes' control lists, not validated
+/// here.
 pub(crate) fn validate_stop_surface(req: &serde_json::Value, grammar: bool) -> Result<()> {
-    let strings = match req.get("stop") {
-        None | Some(serde_json::Value::Null) => Vec::new(),
-        Some(serde_json::Value::String(one)) => vec![one.clone()],
-        Some(serde_json::Value::Array(all)) => all
-            .iter()
-            .map(|v| {
-                v.as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| anyhow::anyhow!("stop strings must be strings"))
-            })
-            .collect::<Result<Vec<_>>>()?,
+    let (count, any_empty, total_bytes) = match req.get("stop") {
+        None | Some(serde_json::Value::Null) => (0usize, false, 0usize),
+        Some(serde_json::Value::String(one)) => (1, one.is_empty(), one.len()),
+        Some(serde_json::Value::Array(all)) => {
+            let mut any_empty = false;
+            let mut total_bytes = 0usize;
+            for v in all {
+                let Some(s) = v.as_str() else {
+                    anyhow::bail!("stop strings must be strings");
+                };
+                any_empty |= s.is_empty();
+                total_bytes = total_bytes.saturating_add(s.len());
+            }
+            (all.len(), any_empty, total_bytes)
+        }
         _ => anyhow::bail!("stops must be a string or an array of strings"),
     };
-    if strings.len() > 4
-        || strings.iter().any(String::is_empty)
-        || strings.iter().map(String::len).sum::<usize>() > 4096
-    {
+    if count > 4 || any_empty || total_bytes > 4096 {
         anyhow::bail!(
             "stop allows at most four nonempty strings totaling at most 4096 UTF-8 bytes"
         );
     }
-    if !strings.is_empty() && grammar {
+    if count > 0 && grammar {
         anyhow::bail!("structured output cannot be combined with string stops");
     }
     Ok(())
@@ -835,6 +1429,14 @@ pub(crate) fn cut_at_stop<'a>(stops: &[String], text: &'a str) -> Option<&'a str
 impl Serving {
     /// A mid-wave prefill that failed **after** the lane read a rank-local
     /// world fact is adopted, not answered.
+    ///
+    /// The failure is stored only as this lane's local status; the pending
+    /// fact is the world's. The boundary plan reports the fact, retires the
+    /// lane on every rank and installs the rank-independent
+    /// [`WorldRestoreRefused`] (a restore/init fact) over any suffix-local
+    /// error. Dropping the lane here — the pre-fix shape — took the fact with
+    /// it, so the peers retired the slot as `Lost` while this rank closed its
+    /// client with no terminal frame (review 3192).
     pub(crate) fn settle_mid_wave_failure(
         &mut self,
         mut lane: Live,
@@ -887,6 +1489,17 @@ impl Serving {
     }
 
     /// Serve one wave, and leave it with no launch in flight.
+    ///
+    /// A plan may name one launch for the *next* step: the successor prefetch.
+    /// When the plan that ends the wave names no launch at all (the replay-6
+    /// `step 330` empty plan), the enqueued graph has no step of its own in this
+    /// wave. It must still be consumed here, on the production drain path, with
+    /// no live row: its completion event, Engram ticket and host staging frame
+    /// belong to this wave. Carrying the record across the wave boundary made the
+    /// rank's last gate entry that `decode1` while a peer had already entered the
+    /// next cohort's entry, and the next wave's first boundary paid a wasted
+    /// drain (no commit, no prefetch). Every rank must leave a wave with the same
+    /// launch stream behind it: `docs/464-untagged-cohort-and-the-gate.md`.
     pub(crate) fn handle_batch(
         &mut self,
         jobs: Vec<BatchRow>,
@@ -931,6 +1544,7 @@ impl Serving {
             .as_ref()
             .and_then(|round| round.slots.first().copied());
         let mut keep = Vec::with_capacity(lives.len());
+        let mut done = Vec::new();
         for lane in std::mem::take(lives) {
             if !lane.done {
                 keep.push(lane);
@@ -940,11 +1554,16 @@ impl Serving {
                 queued_slot.is_some_and(|slot| usize::try_from(lane.slot).ok() == Some(slot));
             if lane.gone && queued_here {
                 keep.push(lane);
-            } else if let Some(held) = self.finish_lane(lane, first_error) {
-                keep.push(held);
+            } else if lane.holds_world_fact() {
+                // Keep held lanes in their original position in `lives`.
+                self.fence_staged_successor(&lane);
+                keep.push(lane);
+            } else {
+                done.push(lane);
             }
         }
         *lives = keep;
+        self.settle_finished_lanes(done, lives, first_error);
     }
 
     /// Consume the successor launch a plan named for a step this wave never
@@ -996,7 +1615,7 @@ impl Serving {
     /// The fence releases a prefetched decode step before the single path
     /// stages its own launch over the same stream; with no live lane there is
     /// no reader of that step to preserve, which is the same rule the
-    /// drained-wave successor prefetch already applies.
+    /// drained-wave successor prefetch already applies (`docs/481` §4).
     pub(crate) fn drain_deferred_at_boundary(
         &mut self,
         deferred: &mut DeferredWave,
@@ -1010,6 +1629,22 @@ impl Serving {
     }
 
     /// The physical state row a lane's compact slot addresses.
+    ///
+    /// The producer's state rows are one-based: `_save_hidden` selects
+    /// `(slot > 0)` and writes `Destination + slot * DS`, so row 0 is never a
+    /// request row (`ignition/components/state.py`), and the signed package's
+    /// prefill stage does not accept row 0 (docs/174). A per-lane `decode1`
+    /// launch stages the lane's own row at compact index 0
+    /// (`request_state_rows[0][0] = slot + 1`).
+    ///
+    /// An ABI-6 boot is numbered as Flare numbers every request:
+    /// `1 + slot * execution_rows` (`helios/src/scheduler.rs`, and the dense
+    /// host staging in `ignition/direct/packing.py`). That is not only the
+    /// speculative launch's block base: a dense joiner takes the same stride,
+    /// so it cannot write inside a live speculative lane's block. On a block
+    /// boot this function numbers every dense lane and is the same base row
+    /// the speculative launch stages; a second `1 + slot` assignment for a
+    /// dense lane is the review-373 state corruption.
     ///
     /// This column is the only boot-flag difference a multi-lane dense step's
     /// staged frame has from a default boot's: the graph, its build key and
@@ -1033,7 +1668,11 @@ impl Serving {
         // is chosen. Placement below runs after admission and after any inline
         // publication, so it must revalidate against the siblings as well as the
         // cache; otherwise it could move a fresh lane into a neighbour's suffix.
-        let mut windows = self.live_windows(lives);
+        let mut windows = if self.kv_pool.is_none() {
+            self.live_windows(lives)
+        } else {
+            Vec::new()
+        };
         for (position, l) in lives.iter_mut().enumerate() {
             // Staging a 164k-token lane is part of the pre-boundary work the
             // plan board is waiting for; publish it per lane.
@@ -1146,23 +1785,36 @@ impl Serving {
                 conflicts.push(index);
             }
         }
-        assign_replacement_scratch_rows(
-            lives,
-            conflicts,
-            self.max_batch,
-            &mut self.reserved_snapshots,
-        );
-        let windows = self.live_windows(lives);
-        validate_wave_aliases(&windows, self.snapshot_row_lo, &self.snapshot_pages)?;
-        // `strict` gives every lane its own first-use clear. A hit keeps the
-        // first `restored` ids (the entry's prefix bytes); every id after them
-        // is newly owned and may hold a previous request's tail or padding.
+        // No submitted snapshot aliases KV: there is nothing to repair or
+        // revalidate. If even one aliases, recheck the final rows after repair.
+        if live_spans.is_some() {
+            assign_replacement_scratch_rows(
+                lives,
+                conflicts,
+                self.snapshot_scratch_width(),
+                &mut self.reserved_snapshots,
+            )?;
+            let windows = self.live_windows(lives);
+            validate_wave_aliases(&windows, self.snapshot_row_lo, &self.snapshot_pages)?;
+        }
+        // `strict` gives every lane its own first-use clear (including static
+        // windows). `reuse-async` coalesces only still-dirty reused pool lease
+        // ids into one zero-fence `cuMemsetD8Async` pass on `self.stream` (a
+        // no-op when admission already cleared the lease).
         if self.hygiene == KvHygiene::Strict {
             let cleared = strict_clear_batch_lanes_with(
                 &self.s.cuda,
                 self.stream,
                 &self.kv_planes,
                 self.page_tokens,
+                lives,
+            )?;
+            self.pages_cleared_on_reuse = self.pages_cleared_on_reuse.saturating_add(cleared);
+        } else if self.hygiene.clears_on_reuse() {
+            let cleared = reuse_async_clear_batch_lanes_with(
+                &self.s.cuda,
+                self.stream,
+                &self.kv_planes,
                 lives,
             )?;
             self.pages_cleared_on_reuse = self.pages_cleared_on_reuse.saturating_add(cleared);
@@ -1191,7 +1843,7 @@ impl Serving {
             for lane in lives.iter() {
                 serve_out!(
                     "[ batch ] lease id={} slot={} prefix={} base={} pages={} state={} snapshot={}",
-                    lane.chunk.id,
+                    lane.public_id(),
                     lane.slot,
                     lane.resume.prefix_len,
                     lane.resume.page_base,
@@ -1203,6 +1855,44 @@ impl Serving {
         }
         Ok(())
     }
+}
+
+/// The device half of batch wave `--kv-hygiene reuse-async` clearing
+/// (`stage_batch`): collects only still-dirty `PageLease::clear_list()` page
+/// ids across `lives` into one coalesced stream-ordered `cuMemsetD8Async` pass
+/// on `stream` with zero host `cuStreamSynchronize`, then marks every affected
+/// lease cleared. Fresh first-use leases and leases already cleared at
+/// admission produce zero device work.
+pub(crate) fn reuse_async_clear_batch_lanes_with<D: crate::session::KvClearDevice + ?Sized>(
+    device: &D,
+    stream: u64,
+    planes: &[crate::session::KvPlane],
+    lives: &mut [Live],
+) -> Result<u64> {
+    if lives.is_empty() || planes.is_empty() {
+        return Ok(0);
+    }
+    let mut dirty_ids: Vec<i32> = Vec::new();
+    for lane in lives.iter() {
+        if let Some(lease) = lane.pool_lease.as_ref() {
+            for &id in lease.clear_list() {
+                dirty_ids.push(
+                    i32::try_from(id)
+                        .map_err(|_| anyhow::anyhow!("dirty KV page id {id} overflows i32"))?,
+                );
+            }
+        }
+    }
+    if dirty_ids.is_empty() {
+        return Ok(0);
+    }
+    let cleared = async_clear_ids_with(device, stream, planes, &dirty_ids)?;
+    for lane in lives.iter_mut() {
+        if let Some(lease) = lane.pool_lease.as_mut() {
+            lease.mark_cleared();
+        }
+    }
+    Ok(cleared)
 }
 
 /// The device half of batch wave strict first-use KV clearing (`stage_batch`).
@@ -1319,6 +2009,54 @@ pub(crate) fn strict_clear_batch_lanes_with<D: crate::session::KvClearDevice + ?
 }
 
 impl Serving {
+    /// Stage and drain an initial wave's prefill ladders (`handle_batch_inner`).
+    ///
+    /// When `PrefillBatch` is active on a non-deterministic boot with `>= 2`
+    /// packable lanes in the initial cohort, stages every lane up front (with
+    /// `whole_ladder = false` so rung-0 Engram prefetches arm into the
+    /// concurrent `PrearmedEngram::Gathered` pool) and drains all ladders
+    /// through [`Self::run_initial_wave_prefill_cohorts`], collapsing `N`
+    /// serial full-model MoE sweeps into packed cohorts. Single-lane waves,
+    /// `--deterministic`, `PrefillBatch::Off`, packages without packed prefill
+    /// graphs, and waves with `< 2` packable lanes keep the exact serial
+    /// `prepare_live` path (preserving whole-ladder depth-2 pipelining).
+    pub(super) fn prepare_initial_wave_lives(&mut self, lives: &mut [Live]) -> Result<()> {
+        let cohort = lives.len().max(1);
+        #[cfg(test)]
+        let scripted_decode = self.scripted_decode;
+        #[cfg(not(test))]
+        let scripted_decode = false;
+        let packable_candidates = lives
+            .iter()
+            .filter(|lane| {
+                lane.grammar.is_none()
+                    && lane.logprobs.is_none()
+                    && !lane
+                        .native
+                        .as_ref()
+                        .and_then(|native| native.mask.as_deref())
+                        .is_some_and(
+                            crate::serve::mtp::packed_mask::MaskLane::needs_prefill_overlay,
+                        )
+            })
+            .count();
+        if !scripted_decode
+            && !self.deterministic
+            && self.prefill_batch != PrefillBatch::Off
+            && !self.prefill_batches.is_empty()
+            && packable_candidates >= 2
+        {
+            for lane in lives.iter_mut() {
+                self.prefill_begin_for_packed_cohort(lane, cohort)?;
+            }
+            return self.run_initial_wave_prefill_cohorts(lives);
+        }
+        for lane in lives.iter_mut() {
+            self.prepare_live(lane, cohort)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn handle_batch_inner(
         &mut self,
         jobs: Vec<BatchRow>,
@@ -1326,6 +2064,9 @@ impl Serving {
         queue: &mut crate::admission::Queue<Job>,
         ctx: Option<&WaveAdmissionContext<'_>>,
     ) -> std::result::Result<(), BatchFailure> {
+        if self.is_dp_ep_world() {
+            return self.handle_dp_ep_wave(jobs, work, queue);
+        }
         let batch_start = std::time::Instant::now();
         let prefill_before = self.prefill_launches;
         // Deterministic mode: a wave's slot assignment must not depend on which
@@ -1339,18 +2080,24 @@ impl Serving {
             });
         }
         if jobs.len() > 1 {
-            if let Some(degree) = self.rank_world().map(|w| w.degree()).filter(|&d| d > 1) {
-                for (idx, row) in jobs.iter().enumerate() {
-                    if idx % degree == self.rank {
-                        self.note_plan_progress();
-                        pre_prepare_batch_lane_for_cache(
-                            self,
-                            &row.method,
-                            &row.path,
-                            &row.body,
-                            &row.headers,
-                        );
-                    }
+            if let Some(degree) = self
+                .rank_world()
+                .filter(|w| !w.parallelism().is_dp_ep())
+                .map(|w| w.degree())
+                .filter(|&d| d > 1)
+            {
+                for idx in
+                    lpt_worksteal_order(jobs.len(), self.rank, degree, |i| jobs[i].body.len())
+                {
+                    let row = &jobs[idx];
+                    self.note_plan_progress();
+                    pre_prepare_batch_lane_for_cache(
+                        self,
+                        &row.method,
+                        &row.path,
+                        &row.body,
+                        &row.headers,
+                    );
                 }
             }
         }
@@ -1365,6 +2112,7 @@ impl Serving {
         // prefix pin until `admit_wave` commits the whole cohort in one decision.
         let mut candidates: Vec<WaveCandidate> = Vec::new();
         self.launch_fingerprint = None;
+        self.launch_gate_graph = None;
         while let Some(BatchRow {
             stream,
             method,
@@ -1430,11 +2178,12 @@ impl Serving {
                 req,
                 reply,
                 stamp,
+                ..
             } = lane;
             let protocol = reply.protocol();
             // Towers keep the single path so a batch never mixes an encoder
             // graph into a decode step.
-            if batch_row_is_tower(&input) {
+            if batch_row_is_tower(&input) || input.n > 1 {
                 // A tower owns an encoder graph and cannot join a decode step. It runs on
                 // the single path before the text cohort is admitted, so it holds no wave
                 // pin and cannot invalidate a sibling's restore. Every rank sees the same
@@ -1790,26 +2539,17 @@ impl Serving {
         self.note_cohort(&lives);
         let prepare_start = std::time::Instant::now();
         let cohort = lives.len().max(1);
-        for lane in lives.iter_mut() {
-            if let Err(e) = self.prepare_live(lane, cohort) {
-                // An error before this rung launched cannot be continued in
-                // lockstep: the peers would park at the launch gate for a rung
-                // this rank never makes. The abort is the authority; it spends
-                // any pending fact and answers a restore-refused lane with the
-                // rank-independent `WorldRestoreRefused` (`abandon_wave`). A
-                // post-launch rung error on a refused lane never reaches here:
-                // `prefill_step` records it and keeps the ladder running.
-                let dead = self.context_dead;
-                self.abandon_wave_and_clear(
-                    &mut lives,
-                    deferred.take(),
-                    Vec::new(),
-                    &e,
-                    dead,
-                    true,
-                );
-                return Err(BatchFailure::Wave(e));
-            }
+        if let Err(e) = self.prepare_initial_wave_lives(&mut lives) {
+            // An error before this rung launched cannot be continued in
+            // lockstep: the peers would park at the launch gate for a rung
+            // this rank never makes. The abort is the authority; it spends
+            // any pending fact and answers a restore-refused lane with the
+            // rank-independent `WorldRestoreRefused` (`abandon_wave`). A
+            // post-launch rung error on a refused lane never reaches here:
+            // `prefill_step` records it and keeps the ladder running.
+            let dead = self.context_dead;
+            self.abandon_wave_and_clear(&mut lives, deferred.take(), Vec::new(), &e, dead, true);
+            return Err(BatchFailure::Wave(e));
         }
         // The wave-start plan priced exactly these prefills; a later joiner
         // must derive its own arm, even when it reuses one of these slots.
@@ -1859,11 +2599,11 @@ impl Serving {
         // outlive its whole lane set: the next join keeps it running, so the
         // end-of-wave `run_deferred` may never be reached. The parked
         // single-path rows run at the first boundary the world reported empty,
-        // before this boundary admits the next cohort.
+        // before this boundary admits the next cohort (docs/481 §4).
         let mut world_idle_before = false;
         loop {
             // A stop abandons the wave as a unit, before the next launch
-            //. The flag used to be checked only at the four
+            // (#563, review 3465). The flag used to be checked only at the four
             // dispatch seams and the boundary renders, so a wave that was
             // already decoding kept launching: on the world-less
             // `--admission wave` path nothing fails the next step (no plan
@@ -1958,6 +2698,10 @@ impl Serving {
             // board keeps refusing.
             self.expire_prepared_joins(&mut held, boundary_step);
 
+            // Lanes admitted together at this boundary. The outer dispatch loop
+            // records its own launch; a cohort that fills slots freed by
+            // finishing lanes is the wave this decode step runs, and the gate's
+            // R2.3/R2.4 ledger must see it.
             let mut admitted_here = 0usize;
             let mut oldest_admitted: Option<std::time::Instant> = None;
             // A prepared proposal is a queued request the board has not named
@@ -1982,6 +2726,15 @@ impl Serving {
             // for wave N: the peer group waited out the 30 s plan timeout and
             // the continuous front stopped.
             //
+            // `admission_join_active` is a rank-local sample (this rank's
+            // `joining` plus the front's live counter, taken before the
+            // blocking call), so it may gate only a fence that is safe without
+            // agreement. `boundary_fences_join` is that fence: it drops the
+            // armed successor only when no live lane reads it. Otherwise the
+            // rank that sampled the announcement would drop the launch and
+            // take a synchronous 'vote'/'Launch' its peers do not (the #508
+            // vote-barrier abort); the sibling `prefill_joiner_turns` keeps the
+            // launch for a live lane and defers the join one step.
             self.admission_join_active = ctx
                 .is_some_and(|ctx| !joining.is_empty() || sampled_pending_joins(ctx.admission) > 0);
             // A continuous boundary replaces this with the admission decision's
@@ -2183,9 +2936,14 @@ impl Serving {
                             // The joiner's own prefill is one lane wide; the
                             // old `.max(1) + 1` counted an empty world as two
                             // lanes and forced every lone admission dense
-                            //
+                            // (`docs/440`).
                             let cohort = lives.len() + 1;
                             if let Err(e) = self.prepare_live(&mut lane, cohort) {
+                                // A failure on the refused state's suffix is
+                                // not this rank's answer: a fact-holding lane
+                                // is adopted and the boundary plan applies
+                                // it. Dropping it here would take the fact
+                                // with it (review 3192).
                                 self.settle_mid_wave_prepare_error(
                                     lane,
                                     e,
@@ -2232,7 +2990,7 @@ impl Serving {
             // Lease the next page of every live pooled lane before the plan
             // decides the step. A rank that cannot fund a lane reports it; the
             // plan ends that lane on every rank at this boundary, so no rank
-            // removes a lane its peers still launch.
+            // removes a lane its peers still launch (`docs/414` §5.3).
             let pool_exhausted = self.grow_planned_decode_pages(&mut lives);
             // The plan retires lanes one rank no longer holds and installs the
             // leader's timing table. Retirement runs every boundary, prefetch
@@ -2304,9 +3062,13 @@ impl Serving {
             // refusal). Finishing it before the plan answered this socket
             // while the peers answered the retirement.
             self.sweep_done_lanes(&mut lives, &mut first_error);
+            // Publish verified, world-agreed prompt prefixes right after prefill
+            // on pooled boots so concurrent waves share the immutable head pages
+            // immediately while the publishing lane keeps decoding.
+            self.publish_early_prefill_prefixes(&mut lives);
             // A lone speculative lane's successor page, funded from the
             // plan's world-minimum free count so every rank grows the same
-            // page row or none. Retirements above only return pages.
+            // page row or none (#998). Retirements above only return pages.
             self.prefund_planned_c1_successor(
                 &mut lives,
                 joining.len(),
@@ -2492,7 +3254,7 @@ impl Serving {
             self.spec_next_step = None;
             self.spec_next_pool.clear();
             // `world_join_pending`, not the pre-boundary sample: the step is
-            // an input of the lone lane's pipelining vote.
+            // an input of the lone lane's pipelining vote (#998).
             if !stale_resync && joining.is_empty() && !self.world_join_pending {
                 self.spec_next_step = Some(boundary_step);
                 self.spec_next_pool = pool_exhausted.clone();
@@ -2516,7 +3278,8 @@ impl Serving {
                              wave abort: {e:#}"
                         );
                     }
-                    let Err(error) = decode_or_abandon(
+                    let mut released = Vec::new();
+                    let Err(error) = decode_or_abandon_releasing(
                         |_| Err(error),
                         &mut lives,
                         &mut joining,
@@ -2530,9 +3293,12 @@ impl Serving {
                         &mut self.metrics,
                         context_dead,
                         &self.cors_origins,
+                        &mut released,
                     ) else {
                         unreachable!("decode_or_abandon called with Err always returns Err");
                     };
+                    self.retire_p2p_pinned_entries(&released);
+                    drop(released);
                     // `abandon_wave` already requeued the promoted held
                     // rows and returned every other lane's pin and
                     // reservation. The prepared proposals are still here:
@@ -2597,6 +3363,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn batch_json_preserves_unicode_and_parser_diagnostics() {
+        let body = r#"{"content":"é\uD834\uDD1E","tool":"read"}"#;
+        let req = parse_batch_json(body.as_bytes()).unwrap();
+        assert_eq!(req["content"], "é\u{1D11E}");
+        for bytes in [
+            &b"{\n\"content\":\"\xff\"}"[..],
+            br#"{"content":"\uD800"}"#,
+            br#"{"content":"ok"} garbage"#,
+        ] {
+            let original = serde_json::from_slice::<serde_json::Value>(bytes).unwrap_err();
+            assert_eq!(
+                parse_batch_json(bytes).unwrap_err().to_string(),
+                original.to_string()
+            );
+        }
+    }
+
+    #[test]
     fn compact_shared_req_preserves_control_fields_and_respects_capture() {
         let req = serde_json::json!({
             "model": "dsv41",
@@ -2617,7 +3401,28 @@ mod tests {
             "tools": [{"type": "function", "function": {"name": "search", "parameters": {"type": "object"}}}]
         });
 
-        let compact = compact_shared_req(&req, false);
+        let compact = compact_shared_req(req.clone(), false);
+        let keys: Vec<_> = compact
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "model",
+                "stream",
+                "max_tokens",
+                "temperature",
+                "top_p",
+                "stop",
+                "ignore_eos",
+                "thinking",
+                "tool_choice",
+                "tools"
+            ]
+        );
         for dropped in [
             "messages",
             "input",
@@ -2646,7 +3451,280 @@ mod tests {
         assert_eq!(compact.get("thinking"), req.get("thinking"));
 
         // Capture-enabled boots keep the full payload intact for replay bundles.
-        let full = compact_shared_req(&req, true);
-        assert_eq!(full, req);
+        let full = compact_shared_req(req.clone(), true);
+        assert_eq!(full.as_ref(), &req);
+        assert_eq!(full.to_string(), req.to_string());
+        for value in [serde_json::Value::Null, serde_json::json!(["messages"])] {
+            assert_eq!(compact_shared_req(value.clone(), false).as_ref(), &value);
+        }
+    }
+
+    #[test]
+    fn lpt_worksteal_order_balances_skewed_heads_across_ranks_and_visits_all_lanes() {
+        // 4 heavy requests sitting at congruent indices [0, 4, 8, 12] (worst
+        // case for static `idx % 4 == rank`) plus 12 short requests.
+        let mut sizes = [128usize; 16];
+        for (k, &idx) in [0usize, 4, 8, 12].iter().enumerate() {
+            sizes[idx] = 400_000 - k * 10_000;
+        }
+        let mut first_picks = Vec::new();
+        for rank in 0..4 {
+            let order = lpt_worksteal_order(sizes.len(), rank, 4, |i| sizes[i]);
+            assert_eq!(order.len(), sizes.len());
+            first_picks.push(order[0]);
+            // Every rank probes all 4 heavy lanes first (rotated by rank), then
+            // steals all remaining lanes in descending-size, ascending-index order.
+            let mut heavy = order[..4].to_vec();
+            heavy.sort_unstable();
+            assert_eq!(heavy, vec![0, 4, 8, 12]);
+            let mut all = order.clone();
+            all.sort_unstable();
+            assert_eq!(all, (0..16).collect::<Vec<_>>());
+        }
+        // Each rank starts on a distinct heaviest lane -> zero initial contention.
+        assert_eq!(first_picks, vec![0, 4, 8, 12]);
+
+        // Edge cases: empty, single lane, fewer lanes than degree.
+        assert!(lpt_worksteal_order(0, 0, 4, |_| 0).is_empty());
+        assert_eq!(lpt_worksteal_order(1, 2, 4, |_| 10), vec![0]);
+        let two = [10usize, 500];
+        assert_eq!(lpt_worksteal_order(2, 0, 4, |i| two[i]), vec![1, 0]);
+        assert_eq!(lpt_worksteal_order(2, 1, 4, |i| two[i]), vec![0, 1]);
+        assert_eq!(lpt_worksteal_order(2, 2, 4, |i| two[i]), vec![1, 0]);
+    }
+
+    #[test]
+    fn pre_prepare_authorized_matches_check_batch_access_across_protocols() {
+        let keys = super::super::api_keys::ApiKeys::from_plain("alpha");
+        assert!(pre_prepare_authorized(None, WireProtocol::Chat, ""));
+        assert!(pre_prepare_authorized(
+            Some(&keys),
+            WireProtocol::Chat,
+            "Authorization: Bearer alpha\r\n"
+        ));
+        assert!(!pre_prepare_authorized(
+            Some(&keys),
+            WireProtocol::Chat,
+            "Authorization: Bearer beta\r\n"
+        ));
+        assert!(!pre_prepare_authorized(
+            Some(&keys),
+            WireProtocol::Chat,
+            "X-Api-Key: alpha\r\n"
+        ));
+        assert!(pre_prepare_authorized(
+            Some(&keys),
+            WireProtocol::Messages,
+            "x-api-key: alpha\r\n"
+        ));
+        assert!(pre_prepare_authorized(
+            Some(&keys),
+            WireProtocol::Messages,
+            "authorization: Bearer alpha\r\n"
+        ));
+        assert!(!pre_prepare_authorized(
+            Some(&keys),
+            WireProtocol::Messages,
+            "x-api-key: beta\r\n"
+        ));
+        assert!(pre_prepare_authorized(
+            Some(&keys),
+            WireProtocol::Responses,
+            "Authorization: Bearer alpha\r\n"
+        ));
+        assert!(!pre_prepare_authorized(
+            Some(&keys),
+            WireProtocol::Responses,
+            ""
+        ));
+    }
+
+    #[test]
+    fn pre_prepare_with_api_keys_caches_authorized_and_skips_unauthorized() {
+        let keys = std::sync::Arc::new(super::super::api_keys::ApiKeys::from_plain("alpha"));
+        let world = crate::rank_group::RankWorld::new(vec![0, 1, 2, 3]).unwrap();
+        let path = "/v1/chat/completions";
+        let body = br#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":2}"#;
+
+        let mut follower = crate::serve::tests::replay_serving(false, &[], false);
+        follower.world = true;
+        follower.rank = 1;
+        follower.test_world = Some(std::sync::Arc::clone(&world));
+        follower.api_keys = Some(std::sync::Arc::clone(&keys));
+
+        // 1. Authorized request pre-prepares into BatchPrepCache and rank 0 consumes Hit + sets conn.token.
+        let ok_headers = "X-Ember-Request-Stamp: 1.a07001\r\nAuthorization: Bearer alpha\r\n";
+        pre_prepare_batch_lane_for_cache(&follower, "POST", path, body, ok_headers);
+        let crate::rank_group::BatchPrepTicket::Hit(shared) =
+            world.batch_prep().acquire(("1.a07001".into(), path.into()))
+        else {
+            panic!("authorized request must publish to BatchPrepCache");
+        };
+
+        let mut leader = crate::serve::tests::replay_serving(false, &[], false);
+        leader.world = true;
+        leader.rank = 0;
+        leader.test_world = Some(std::sync::Arc::clone(&world));
+        leader.api_keys = Some(std::sync::Arc::clone(&keys));
+        let (mut conn_ok, _client_ok) = crate::serve::tests::pair();
+        let lane = prepare_batch_lane(&mut leader, &mut conn_ok, ok_headers, body, path)
+            .expect("authorized request admits cleanly");
+        assert!(std::sync::Arc::ptr_eq(&lane.req, &shared.req));
+        assert!(
+            conn_ok.token.is_some(),
+            "check_batch_access still binds token"
+        );
+
+        // 2. Unauthorized request must NOT enter BatchPrepCache and must fail with 401 on admission.
+        let bad_headers = "X-Ember-Request-Stamp: 1.a07002\r\nAuthorization: Bearer beta\r\n";
+        pre_prepare_batch_lane_for_cache(&follower, "POST", path, body, bad_headers);
+        // If `pre_prepare_batch_lane_for_cache` bypassed auth and inserted an entry,
+        // `try_claim_shard` would return `None` here.
+        assert!(
+            world
+                .batch_prep()
+                .try_claim_shard(("1.a07002".into(), path.into()))
+                .is_some(),
+            "unauthorized request must not pollute BatchPrepCache"
+        );
+        let (mut conn_bad, _client_bad) = crate::serve::tests::pair();
+        assert!(
+            prepare_batch_lane(&mut leader, &mut conn_bad, bad_headers, body, path).is_none(),
+            "unauthorized request must still be rejected by check_batch_access"
+        );
+    }
+
+    #[test]
+    fn pre_prepare_and_leader_share_grammar_lanes_across_four_tp_ranks() {
+        const TOK_JSON: &str = r#"{
+            "version": "1.0",
+            "decoder": {"type": "ByteLevel"},
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "{": 0, "}": 1, "\"": 2, ":": 3, "a": 4, "1": 5, "2": 6, "<eos>": 7
+                },
+                "merges": []
+            },
+            "added_tokens": [{"id": 7, "content": "<eos>", "special": true}]
+        }"#;
+        let engine =
+            ember_core::grammar::GrammarEngine::from_tokenizer_json(TOK_JSON.as_bytes(), 7, 1)
+                .expect("grammar engine");
+        let world = crate::rank_group::RankWorld::new(vec![0, 1, 2, 3]).unwrap();
+        let path = "/v1/chat/completions";
+        let body = serde_json::to_vec(&serde_json::json!({
+            "messages": [{"role": "user", "content": "emit json"}],
+            "max_tokens": 8,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "pick",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"a": {"enum": [1, 2]}},
+                        "required": ["a"],
+                        "additionalProperties": false
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        let make_rank = |rank: usize| {
+            let mut s = crate::serve::tests::replay_serving(false, &[], false);
+            s.world = true;
+            s.rank = rank;
+            s.test_world = Some(std::sync::Arc::clone(&world));
+            s.grammar = Some(crate::grammar_serve::GrammarBoot {
+                engine: engine.clone(),
+                mask_words: 1,
+            });
+            s
+        };
+
+        // 1. Sharded `pre_prepare_batch_lane_for_cache` publishes grammar lanes
+        //    so all 4 ranks consume Hits sharing `req` and `ids`.
+        let pre_headers = "X-Ember-Request-Stamp: 1.f001\r\n";
+        assert!(RequestStamp::from_headers(pre_headers)
+            .witness_key()
+            .is_some());
+        let pre_rank = make_rank(1);
+        pre_prepare_batch_lane_for_cache(&pre_rank, "POST", path, &body, pre_headers);
+        let mut pre_lanes = Vec::with_capacity(4);
+        for rank in 0..4 {
+            let mut s = make_rank(rank);
+            let (mut conn, _client) = crate::serve::tests::pair();
+            pre_lanes.push(
+                prepare_batch_lane(&mut s, &mut conn, pre_headers, &body, path)
+                    .expect("pre-prepared grammar lane admits"),
+            );
+        }
+        let first_mask = pre_lanes[0]
+            .input
+            .grammar
+            .as_ref()
+            .expect("grammar lane")
+            .launch_mask()
+            .to_vec();
+        assert!(
+            pre_lanes[0].req.get("messages").is_some(),
+            "grammar lane retains request payload identically to prepare_batch_lane_local"
+        );
+        for lane in &pre_lanes[1..] {
+            assert!(std::sync::Arc::ptr_eq(&lane.req, &pre_lanes[0].req));
+            assert!(std::sync::Arc::ptr_eq(
+                &lane.input.ids,
+                &pre_lanes[0].input.ids
+            ));
+            assert_eq!(
+                lane.input
+                    .grammar
+                    .as_ref()
+                    .expect("grammar lane")
+                    .launch_mask(),
+                first_mask.as_slice()
+            );
+        }
+
+        // 2. Single-lane Leader (`prepare_batch_lane` without pre-prepare)
+        //    publishes grammar lanes for the 3 followers instead of `Uncached`.
+        let lead_headers = "X-Ember-Request-Stamp: 1.f002\r\n";
+        assert!(RequestStamp::from_headers(lead_headers)
+            .witness_key()
+            .is_some());
+        let mut leader_lanes = Vec::with_capacity(4);
+        for rank in 0..4 {
+            let mut s = make_rank(rank);
+            let (mut conn, _client) = crate::serve::tests::pair();
+            leader_lanes.push(
+                prepare_batch_lane(&mut s, &mut conn, lead_headers, &body, path)
+                    .expect("leader/follower grammar lane admits"),
+            );
+        }
+        for lane in &leader_lanes[1..] {
+            assert!(std::sync::Arc::ptr_eq(&lane.req, &leader_lanes[0].req));
+            assert!(std::sync::Arc::ptr_eq(
+                &lane.input.ids,
+                &leader_lanes[0].input.ids
+            ));
+            assert_eq!(
+                lane.input
+                    .grammar
+                    .as_ref()
+                    .expect("grammar lane")
+                    .launch_mask(),
+                first_mask.as_slice()
+            );
+        }
+
+        // 3. Advancing two ranks' grammar lanes independently produces zero cross-talk.
+        let mut g0 = leader_lanes[0].input.grammar.take().unwrap();
+        let mut g1 = leader_lanes[1].input.grammar.take().unwrap();
+        g0.advance(&[0, 2, 4, 2, 3, 5, 1]).unwrap();
+        assert!(g0.complete);
+        assert!(!g1.complete);
+        g1.advance(&[0, 2, 4, 2, 3, 6, 1]).unwrap();
+        assert!(g1.complete);
     }
 }

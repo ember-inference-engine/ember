@@ -3,10 +3,10 @@
 //! A *round* here is one committed speculative round: a draft/verify launch
 //! whose result passed the ABI-4 gate and was committed to the host lane. A
 //! refused, faulty or rolled-back round is not recorded, so every counter
-//! describes published work only.
+//! describes published work only (`docs/92` §5.1 rule 3, §6.2).
 //!
 //! Per round the two counts come from the ABI-4 completion record
-//! `drafted` is field 9 (offered drafts, `0..=W-1`) and
+//! (`docs/92` §2.3): `drafted` is field 9 (offered drafts, `0..=W-1`) and
 //! `accepted` is field 10 (`t` or `t-1`, never above the offered count).
 //! Derived from them:
 //!
@@ -38,8 +38,8 @@
 //! yields `0.000000`. Equal counter state therefore always renders the same
 //! bytes.
 //!
-//! Sources: (what a run must
-//! report) and acceptance rate as
+//! Sources: `docs/55-mtp-speculative-decoding-design.md` §6 (what a run must
+//! report) and `docs/92-mtp-acceptance.md` §6.2 (acceptance rate as
 //! `Σ accepted / Σ offered`).
 
 use std::fmt::Write as _;

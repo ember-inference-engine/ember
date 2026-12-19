@@ -144,6 +144,10 @@ fn request(pkg: &PackageContracts, plan: &LoadPlan, ids: &[u32]) -> Result<Vec<R
     Ok(reports)
 }
 
+/// A prompt one token past the captured 133-row buffer is prefilled by the
+/// 512 bucket instead of overflowing `prefill256`. This is the #254 failure:
+/// every prompt of 134 or more tokens answered "prefill256 published no
+/// token"; the ladder chose the graph by its name, not its staged shape.
 #[test]
 fn a_window_past_the_captured_shape_uses_a_wider_bucket() {
     let (pkg, plan) = narrow_package(true);
@@ -161,6 +165,11 @@ fn a_window_past_the_captured_shape_uses_a_wider_bucket() {
     );
 }
 
+/// The final-chunk guard only re-cuts a remainder still on `prefill256`.
+/// When the captured-shape fit has already moved a 134..256-token window
+/// to a wider bucket, the guard leaves that bucket as the final launch:
+/// the `docs/156` narrow-capture package's 133-row `prefill256` becomes
+/// one `prefill512`, not a `prefill128` split.
 #[test]
 fn a_narrow_capture_fit_keeps_its_wider_final_bucket() {
     for len in [134usize, 200, 256] {
@@ -250,6 +259,10 @@ fn a_split_final_window_is_the_ladders_sampling_launch() {
     );
 }
 
+/// The `default_ladder` form has no explicit windows. The serve path uses
+/// it when MTP and prefix cache are off, and that is the path the #254
+/// failures ran on: the fit must reconstruct the window from the graph name
+/// rather than assume an explicit window was supplied.
 #[test]
 fn a_windowless_prefill_is_fitted_from_its_name() {
     let (pkg, plan) = narrow_package(true);
@@ -289,11 +302,10 @@ fn a_matching_shape_keeps_the_named_bucket() {
     );
 }
 
-/// A final window in 129..=133 fits the captured 133-row buffer, so by
-/// default it is one `prefill256` sampling launch. The diagnostic avoidance
-/// re-cuts it into two 128-token launches.
+/// A final window in 129..=133 fits the captured 133-row buffer, so it is
+/// one `prefill256` sampling launch.
 #[test]
-fn a_final_129_to_133_window_uses_prefill256_unless_the_switch_cuts_it() {
+fn a_final_129_to_133_window_uses_prefill256() {
     for len in [129usize, 130, 131, 132, 133] {
         let (pkg, plan) = narrow_package(false);
         let ids: Vec<u32> = (0..len as u32).collect();
@@ -305,58 +317,32 @@ fn a_final_129_to_133_window_uses_prefill256_unless_the_switch_cuts_it() {
         );
         assert_eq!((reports[1].prompt_start, reports[1].prompt_end), (0, len));
         assert!(reports[1].sample, "the package rung is the sampling launch");
-
-        let avoided = crate::prefill_policy::with_prefill256_avoidance(true, || {
-            request(&pkg, &plan, &ids)
-        })
-        .expect("the diagnostic ladder stages the prompt");
-        assert_eq!(
-            avoided.iter().map(|r| r.graph.as_str()).collect::<Vec<_>>(),
-            ["init1", "prefill128", "prefill128", "snapshot1"],
-            "{len} tokens under the diagnostic"
-        );
-        assert_eq!((avoided[1].prompt_start, avoided[1].prompt_end), (0, 128));
-        assert_eq!((avoided[2].prompt_start, avoided[2].prompt_end), (128, len));
-        assert!(
-            !avoided[1].sample,
-            "the first 128-token launch is not final"
-        );
-        assert!(avoided[2].sample, "the trailing prefill128 samples");
     }
 }
 
 /// The windowless `default_ladder` form reconstructs the 129-token window
-/// from `prefill256`'s name; it uses that rung by default and re-cuts it
-/// only under the diagnostic switch.
+/// from `prefill256`'s name and uses that rung directly.
 #[test]
 fn a_windowless_final_256_bucket_uses_prefill256_by_default() {
     let (pkg, plan) = narrow_package(false);
     let ids: Vec<u32> = (0..129).collect();
     let names = vec!["init1", "prefill256", "snapshot1"];
-    let run = || {
-        ladder(
-            &pkg,
-            &plan,
-            &names,
-            &ids,
-            None,
-            8,
-            &ember_core::stage::Sampling::default(),
-            &[],
-            &[],
-            Placement::default(),
-        )
-        .expect("the windowless ladder builds")
-    };
-    let (_, reports) = run();
+    let (_, reports) = ladder(
+        &pkg,
+        &plan,
+        &names,
+        &ids,
+        None,
+        8,
+        &ember_core::stage::Sampling::default(),
+        &[],
+        &[],
+        Placement::default(),
+    )
+    .expect("the windowless ladder builds");
     assert_eq!(
         reports.iter().map(|r| r.graph.as_str()).collect::<Vec<_>>(),
         ["init1", "prefill256", "snapshot1"]
-    );
-    let (_, avoided) = crate::prefill_policy::with_prefill256_avoidance(true, run);
-    assert_eq!(
-        avoided.iter().map(|r| r.graph.as_str()).collect::<Vec<_>>(),
-        ["init1", "prefill128", "prefill128", "snapshot1"]
     );
 }
 

@@ -33,6 +33,17 @@
 //! every loader read instead of one lazily written image.
 //!
 //! Admission has two policies ([`AdmissionOptions`]):
+//!
+//! * [`AdmissionMode::Fast`] (the serving default) verifies every Ed25519 body,
+//!   the ordered rank set and the signed schema, and checks that every stored
+//!   span's descriptor, location, tensor and file length exist. It reads no
+//!   weight byte. The byte-level pass then runs in the background (or is
+//!   skipped when a matching persistent receipt proves a previous boot did it);
+//!   a mismatch poisons the world with [`Error::Admission`].
+//! * [`AdmissionMode::Paranoid`] is [`Payload2::authenticate`]: the complete
+//!   streaming pass — every stored byte, executable chunk chain, asset,
+//!   derivation and content-id digest — before admission.
+//!
 //! What is parsed but not executed is refused rather than guessed: see
 //! [`Payload2::preflight`], which ports Flare's fail-closed tuned-binding
 //! validation (the referenced startup tuning graphs are launched by `serve`).
@@ -57,7 +68,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Once};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[rustfmt::skip]
@@ -82,6 +93,7 @@ mod parse;
 mod rank;
 #[rustfmt::skip]
 mod read;
+mod resource_cache;
 #[rustfmt::skip]
 mod schema;
 mod signed_bodies;
@@ -105,8 +117,13 @@ pub use self::image::sweep_stale_temp_payloads;
 pub use self::image::wire;
 pub(crate) use self::pacing::VerifyPacing;
 pub(crate) use self::parse::parse_engram;
+pub use self::read::DirectGraphRaw;
 pub(crate) use self::schema::engram_encoding_geometry;
-pub use self::validate::{is_served_graph_name, unserved_graphs, UnservedGraph};
+pub use self::validate::{
+    is_cp_decode_graph_name, is_narrow_graph_name, is_served_graph_name,
+    strip_cp_decode_graph_prefix, strip_logical_decode_graph_prefix, strip_narrow_graph_prefix,
+    unserved_graphs, UnservedGraph, NARROW_GRAPH_PREFIX,
+};
 
 /// Payload carrier version this build reads.
 pub const FORMAT_VERSION: u32 = 2;
@@ -120,6 +137,10 @@ pub const ONE_LANE_CALIBRATED_GRAPH: &str = "packed-speculative1x8-drafts7-token
 /// How a payload-2 boot treats the signed bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AdmissionMode {
+    /// Verify every signature and the signed structure now; re-derive the
+    /// content identity and every stored byte hash in the background (or skip
+    /// that pass when a matching receipt proves a previous boot did it).
+    /// This is the default serving boot. Boot does not read weight bytes.
     #[default]
     Fast,
     /// Today's full streaming authentication: signature, schema, every stored
@@ -131,11 +152,25 @@ pub enum AdmissionMode {
 /// Where a fast admission's byte-level proof comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReceiptStatus {
+    /// No receipt cache is configured.
     Disabled,
+    /// No usable receipt for this package: a background verification runs.
     Cold,
+    /// Every expected span receipt matched this package and its files. No
+    /// background verification is started.
     Warm,
+    /// A warm receipt written by an install-time seal, after a full streaming
+    /// pass on the installing host. The first serving boot skips the cold
+    /// background pass exactly as it would for `Warm`.
     Sealed,
+    /// No receipt matched when a synchronous read-only admission started; the
+    /// complete streaming pass ran and wrote a warm receipt for the next
+    /// reader. Unlike `Warm`, this admission paid the bytes. `invalidated`
+    /// carries the reason a stale receipt was rejected first, so the caller
+    /// still reports it.
     Written { invalidated: Option<String> },
+    /// A receipt existed but did not match; it was dropped and the cache is
+    /// cold for this package.
     Invalid(String),
 }
 
@@ -149,6 +184,8 @@ impl ReceiptStatus {
 #[derive(Debug, Clone)]
 pub struct AdmissionOptions {
     pub mode: AdmissionMode,
+    /// Persistent receipt cache path. `None` disables the cache; fast admission
+    /// still defers verification.
     pub receipts: Option<PathBuf>,
     /// When true, a cold byte pass runs in the background after admission
     /// returns (the serving boot). When false, a cold byte pass runs
@@ -190,6 +227,8 @@ pub enum VerificationStatus {
     Deferred,
     /// The full streaming pass completed this boot.
     Verified,
+    /// A matching receipt proved the stored bytes on a previous boot; no hash
+    /// was run this boot.
     Cached,
     /// The signed v2.1 per-slice digest table composed to the declared
     /// content id and every 4 KiB witness matched. The middle of a large
@@ -214,13 +253,24 @@ pub struct AdmissionReport {
     pub receipts: ReceiptStatus,
     /// A background verification was started by this call.
     pub deferred: bool,
+    /// The proof this admission's policy asked for is already in hand:
+    /// paranoid/full, a warm receipt, or a v2.1 signed-table admission.
     pub verified: bool,
+    /// Stored bytes this admission call requested: the complete streaming
+    /// pass, or the v2.1 table and witness reads. Zero when a matching receipt
+    /// proved the bytes, when the pass was deferred, or when the package was
+    /// already admitted.
     pub bytes_hashed: u64,
 }
 
 const RECEIPT_VERSION: u32 = 1;
+/// Environment override for the persistent receipt cache path.
 pub const RECEIPT_CACHE_ENV: &str = "EMBER_RECEIPT_CACHE";
 
+/// The default receipt cache: `$EMBER_RECEIPT_CACHE`, else
+/// `$XDG_CACHE_HOME/ember/payload2-receipts.json`, else
+/// `$HOME/.cache/ember/payload2-receipts.json`. `None` when no cache location
+/// can be derived (the package still boots fast, with a background pass).
 pub fn default_receipt_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os(RECEIPT_CACHE_ENV) {
         if !path.is_empty() {
@@ -248,8 +298,11 @@ struct PackageReceipt {
     content_version: Option<u64>,
     world: usize,
     spans: BTreeMap<String, SpanReceipt>,
+    /// Unix seconds when the byte-level pass that wrote this receipt finished.
     #[serde(default)]
     verified_at: u64,
+    /// True when the receipt came from an explicit install-time seal
+    /// (`ember seal`) after a full pass, not from a deferred background pass.
     #[serde(default)]
     sealed: bool,
 }
@@ -259,7 +312,22 @@ struct SpanReceipt {
     size: u64,
     file: String,
     tensor: String,
-    stamp: FileStamp,
+    stamp: ReceiptStamp,
+}
+
+/// The file identity a payload receipt is keyed on: size, mtime, device and
+/// inode. `ctime` is deliberately absent. Hard-linking a stored file — what
+/// every `--reuse-weights` pack does — bumps the shared inode's ctime without
+/// changing a byte, so a receipt keyed on ctime goes cold for every package
+/// sharing those inodes. The bytes are proved by the verification pass; the
+/// metadata only detects a file replaced or rewritten after that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ReceiptStamp {
+    len: u64,
+    mtime_s: i64,
+    mtime_ns: i64,
+    dev: u64,
+    ino: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,6 +342,18 @@ struct FileStamp {
 }
 
 impl FileStamp {
+    /// The subset a payload receipt is keyed on; see [`ReceiptStamp`] for why
+    /// `ctime` is excluded.
+    fn receipt_stamp(&self) -> ReceiptStamp {
+        ReceiptStamp {
+            len: self.len,
+            mtime_s: self.mtime_s,
+            mtime_ns: self.mtime_ns,
+            dev: self.dev,
+            ino: self.ino,
+        }
+    }
+
     fn of(path: &Path) -> Result<Self> {
         let meta = std::fs::metadata(path)?;
         #[cfg(unix)]
@@ -317,6 +397,9 @@ struct SpanRef {
     stamp: FileStamp,
 }
 
+/// Which key a receipt entry belongs to. `package_id` is the signed package
+/// identity; the signer fingerprint is included so a re-signed package with
+/// the same id cannot inherit another publisher's proof.
 fn receipt_package_key(package_id: &[u8; 32], signer: &[u8; 32]) -> String {
     format!("{}:{}", hex::encode(package_id), hex::encode(signer))
 }
@@ -328,6 +411,9 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Read a receipt book. A missing file, an unknown schema version and a
+/// corrupt document all mean "no receipt": the next boot is cold, never a
+/// refusal and never a crash.
 fn read_receipt_book(path: &Path) -> ReceiptBook {
     let Ok(bytes) = std::fs::read(path) else {
         return ReceiptBook::default();
@@ -341,6 +427,9 @@ fn read_receipt_book(path: &Path) -> ReceiptBook {
     book
 }
 
+/// Atomically replace the receipt book. The file is written in the same
+/// directory and renamed, mode 0600 on Unix: receipts are a verification
+/// proof, so they are private to the serving user.
 fn write_receipt_book(path: &Path, book: &ReceiptBook) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -583,7 +672,7 @@ pub enum EngramRowLayout {
     SpanLocal,
     /// Offsets are rows of the whole partitioned table and every head's
     /// `[offset, offset + prime)` lies inside exactly one rank's partition
-    /// (recipes `EmbeddingHeadPartition`, the four-rank gb202 TP4 export). The
+    /// (recipes `EmbeddingHeadPartition`, the Wave-6 gb202 TP4 export). The
     /// selected rank reads `offset - first_row + x` for the heads inside its
     /// span; every other head is DEAD (zero-filled) on this rank, which is
     /// what the device request remap publishes for a head it does not own.
@@ -815,6 +904,7 @@ pub(crate) fn test_rank_view(
         body: Rank {
             rank,
             deployment_id: "test-deployment".into(),
+            context: CudaContext::default(),
             reservations: Vec::new(),
             allocations: Vec::new(),
             initializers: Vec::new(),
@@ -857,6 +947,41 @@ impl Payload2RankView {
     pub fn storage_bytes(&self) -> u64 {
         self.storage_extents.iter().map(|extent| extent.bytes).sum()
     }
+
+    /// Signed per-module cubin resource descriptors for this rank, built from
+    /// the in-memory `RankBody` with zero payload I/O.
+    pub fn module_summaries(&self) -> Vec<ModuleResourceSummary> {
+        self.body
+            .modules
+            .iter()
+            .filter_map(|module| {
+                let idx = usize::try_from(module.cubin).ok()?;
+                let resource = self.body.resources.get(idx)?;
+                Some(ModuleResourceSummary {
+                    name: module.name.clone(),
+                    decoded_nbytes: resource.decoded_nbytes,
+                    chunk_nbytes: resource.chunk_nbytes,
+                    chunk_sha256: resource.chunk_sha256.clone(),
+                    has_globals: !module.globals.is_empty(),
+                })
+            })
+            .collect()
+    }
+}
+
+/// Signed metadata describing one module's cubin resource in a Payload-2 rank.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleResourceSummary {
+    /// Module name in the rank directory and kernel catalog.
+    pub name: String,
+    /// Decoded ELF64 cubin length in bytes.
+    pub decoded_nbytes: u64,
+    /// Compressed chunk stride used to produce `chunk_sha256`.
+    pub chunk_nbytes: u32,
+    /// Signed SHA-256 digest of each uncompressed cubin chunk.
+    pub chunk_sha256: Vec<[u8; 32]>,
+    /// True when the rank manifest declares initialized module globals.
+    pub has_globals: bool,
 }
 
 impl Payload2EngramTable {
@@ -960,6 +1085,8 @@ pub(crate) struct EngramTableWire {
     pub(crate) request_buffer: String,
     pub(crate) global_scale: f32,
     pub(crate) shards: Vec<EngramShardWire>,
+    /// Upstream's advisory prefetch mailbox (field 16, hyperflare-inference
+    /// #566); empty when the export carries none. Validated, never read.
     pub(crate) prefetch_buffer: String,
 }
 
@@ -1337,6 +1464,10 @@ struct PreparedWeightCatalog {
 struct Rank {
     rank: u32,
     deployment_id: String,
+    /// `RankBody.context` (field 3): signed CUDA context flags, cache config,
+    /// and limits (`CU_LIMIT_STACK_SIZE`, etc.). Defaults to an empty context
+    /// when field 3 is omitted by legacy synthetic fixtures.
+    context: CudaContext,
     reservations: Vec<Reservation>,
     allocations: Vec<Allocation>,
     initializers: Vec<Initializer>,
@@ -1387,6 +1518,8 @@ struct Deployment {
     /// Parsed but not yet authenticated `DeploymentBody.engram`. The planes
     /// are validated against the signed descriptors before materialization.
     engram: Option<EngramWire>,
+    /// Signed parallelism topology from `DeploymentBody.preparation` (field 10).
+    parallelism: crate::ParallelismContract,
     ranks: Vec<Rank>,
 }
 
@@ -1529,6 +1662,14 @@ impl LoadIoStats {
 
 // ------------------------------------------------------------------- package
 
+/// One same-process boot's proof of the signed envelope, not of any stored
+/// bytes or selected rank. Holding the exact parsed view prevents even a
+/// unique-Arc caller from mutating its public fields while this proof lives.
+pub(crate) struct ServingEnvelope {
+    _view: Arc<Payload2>,
+    publisher: OnceLock<[u8; 32]>,
+}
+
 /// A parsed payload-format-2 package. Its synthetic payload image stays empty
 /// until [`Payload2::authenticate`] verifies every required signature,
 /// descriptor, executable chunk, asset, derivation and relocation.
@@ -1543,6 +1684,8 @@ pub struct Payload2 {
     package_commitments: Vec<BodyCommitment>,
     signed_deployments: Vec<SignedDeployment>,
     signed_ranks: Vec<SignedRank>,
+    /// Weak so the proof expires before this view can be exclusively owned.
+    serving_envelope: Mutex<Weak<ServingEnvelope>>,
     /// Ranks the selected deployment signs.
     pub rank_ids: Vec<u32>,
     pub format_version: u32,
@@ -1607,6 +1750,8 @@ pub struct Payload2 {
     /// offsets, while the wire view still names the slices that must be
     /// hashed and the shard coverage that must be complete.
     engram_wire: Option<EngramWire>,
+    /// Signed parallelism topology from `DeploymentBody.preparation` (field 10).
+    pub parallelism: crate::ParallelismContract,
     /// Host input frame size (`Execution.input_frame_bytes`). This is not the
     /// continuation pool; the pool is a state-row-sized allocation.
     pub input_frame_bytes: u64,
@@ -1632,6 +1777,10 @@ pub struct Payload2 {
     /// reads thousands of partial executable spans out of one payload must do
     /// the same or it re-reads that payload once per span.
     payload_digests: Arc<PayloadDigests>,
+    /// Bounded single-flight cache of authenticated, decoded executable
+    /// resources shared across ranks in the same process so multi-rank boots
+    /// hash and zstd-decompress shared cubins once instead of `degree` times.
+    resource_cache: Arc<resource_cache::ResourceDecodeCache>,
     /// Worker count for the whole-payload hash phase of a foreground pass.
     /// `0` uses [`std::thread::available_parallelism`]. This is a property of
     /// one audit run, not a serving policy: a paced (deferred) pass keeps one
@@ -1673,6 +1822,9 @@ pub struct Payload2 {
     /// Set only after every signature, descriptor, chunk, asset, derivation and
     /// relocation check has run and the synthetic image is complete.
     authenticated: AtomicBool,
+    /// Set only after the full streaming pass completed (or a matching receipt
+    /// proved an earlier pass). Fast admission sets `authenticated` from
+    /// signatures and structure while this stays false until the proof lands.
     fully_verified: AtomicBool,
     /// Lock-free mirror of `matches!(verification, VerificationStatus::Poisoned { .. })`,
     /// updated under [`Self::verification`] so per-request and per-read poison
@@ -1695,6 +1847,7 @@ pub struct Payload2 {
     /// condition variable a boot or test waits on.
     verification: Mutex<VerificationStatus>,
     verification_ready: Condvar,
+    /// Receipt outcome of the last admission.
     receipt_status: Mutex<ReceiptStatus>,
     /// The background verification thread, when one was started.
     deferred: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -1805,6 +1958,9 @@ impl Drop for SourcesLease<'_> {
     }
 }
 
+/// A boot rank's own reader set. Every rank of a same-process world opens one,
+/// so four rank threads read concurrently instead of queueing on one shared
+/// mutex. It also carries the byte counters the `Load.` receipt reports.
 pub struct PayloadReader {
     owner: Arc<Payload2>,
     sources: Sources,
@@ -1866,6 +2022,89 @@ impl PayloadReader {
         }
         self.note(before);
         Ok(plain)
+    }
+
+    /// Decode one executable resource, sharing the authenticated plaintext
+    /// across `expected_readers` concurrent rank threads reading the same
+    /// [`Payload2`] instance.
+    ///
+    /// Every caller still authenticates its own `planned_resource`, backing
+    /// file stamp, and rank-scoped payload descriptor before consulting the
+    /// shared cache; the cache key includes the full stored slice and signed
+    /// `chunk_sha256` list, and each entry evicts immediately once the final
+    /// expected reader consumes it. Single-rank callers (`expected_readers <= 1`)
+    /// bypass the cache completely.
+    pub fn read_resource_shared(
+        &mut self,
+        offset: u64,
+        nbytes: u64,
+        expected_readers: usize,
+    ) -> Result<Arc<Vec<u8>>> {
+        if expected_readers <= 1 {
+            return self.read_resource(offset, nbytes).map(Arc::new);
+        }
+        self.owner.require_authenticated()?;
+        let (resource, scope) = self.owner.planned_resource(offset, nbytes)?;
+        self.owner
+            .check_file_stamp(self.owner.resource_file(resource)?)?;
+        let descriptors = self.owner.descriptors_for_scope(scope)?;
+        let desc_size = descriptors
+            .get(&resource.stored.payload_id)
+            .ok_or_else(|| {
+                Error::Manifest(format!(
+                    "payload slice names {} which no descriptor describes",
+                    hex::encode(&resource.stored.payload_id)
+                ))
+            })?;
+        let slice_end = resource
+            .stored
+            .offset
+            .checked_add(resource.stored.nbytes)
+            .ok_or_else(|| Error::Manifest("payload slice range overflows u64".into()))?;
+        if slice_end > *desc_size {
+            return Err(Error::Manifest(format!(
+                "payload slice {} +{} (+{} B) exceeds the described {desc_size} B",
+                hex::encode(&resource.stored.payload_id),
+                resource.stored.offset,
+                resource.stored.nbytes
+            )));
+        }
+        if resource.decoded_nbytes > resource_cache::MAX_ENTRY_BYTES as u64 {
+            return self.read_resource(offset, nbytes).map(Arc::new);
+        }
+        let key = resource_cache::SharedResourceKey::from_resource(resource);
+        let readers =
+            self.owner
+                .resource_cache
+                .readers_for(&self.owner.rank_views, key, expected_readers);
+        if readers <= 1 {
+            return self.read_resource(offset, nbytes).map(Arc::new);
+        }
+        let verify_whole = !self.owner.trusts_receipt_whole_payload();
+        let owner = &self.owner;
+        let sources = &mut self.sources;
+        let mut decoded_io: Option<crate::direct_io::IoStats> = None;
+        let bytes = owner.resource_cache.get_or_decode(key, readers, || {
+            let _foreground = owner.pacing.enter();
+            let before = sources.io_stats();
+            let plain = sources.decompress_resource_checked(
+                resource,
+                descriptors,
+                &owner.locations,
+                verify_whole,
+            )?;
+            decoded_io = Some(before);
+            Ok(plain)
+        })?;
+        if let Some(before) = decoded_io {
+            self.note(before);
+        }
+        Ok(bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resource_cache_stats(&self) -> (usize, usize, usize) {
+        self.owner.resource_cache.stats()
     }
 
     /// Read a named logical file when every planned step it covers is a raw

@@ -1,4 +1,4 @@
-//! The committed ABI4 and ABI5 seeds must still verify,
+//! M21 non-regression: the committed ABI4 and ABI5 seeds must still verify,
 //! preflight, plan and build an upload schedule after the hostile-input work.
 //!
 //! The seeds are synthetic but structurally real: the ABI5 package is a signed
@@ -10,7 +10,7 @@ use ember_core::{LoadPlan, LoadSchedule, Package};
 use std::path::{Path, PathBuf};
 
 fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/packages/m21")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/m21")
 }
 
 fn publisher_key(path: &Path) -> [u8; 32] {

@@ -7,13 +7,16 @@ use super::*;
 const MAX_DENSE_LAUNCH_TRACE: usize = 64;
 
 mod resident;
+pub(crate) use resident::DenseResident;
 use resident::{
     can_skip_plan_grammar_masks, is_dense_resident_eligible, pack_dense_step_from_raw,
     DenseRawMeta, DenseWriteSource, ZERO_STAGING_PAGE,
 };
 #[cfg(test)]
-use resident::{pack_dense_step_into_arena, DenseArenaSink, DensePendingOp, DenseResidentValue};
-pub(crate) use resident::{vmm_has_aliased_staging, DenseResident};
+use resident::{
+    pack_dense_step_into_arena, vmm_has_aliased_staging, DenseArenaSink, DensePendingOp,
+    DenseResidentValue,
+};
 
 impl Live {
     pub(super) fn dense_input_row(
@@ -139,6 +142,24 @@ impl Serving {
             && self.dense_lookahead_graph_possible(live.len(), graph, false)
     }
 
+    /// Zero-allocation slice counterpart to [`Self::dense_lookahead_possible`].
+    pub(crate) fn dense_lookahead_possible_slice(&self, live: &[Live], graph: &str) -> bool {
+        if !self.dense_lookahead_boot_possible() || live.is_empty() || wave_runs_spec(live) {
+            return false;
+        }
+        let check_pool = self.kv_pool.is_some();
+        let page = self.page_tokens.max(1);
+        for lane in live {
+            if lane.logprobs.is_some()
+                || lane.grammar.is_some()
+                || (check_pool && lane_grows_page(lane, page))
+            {
+                return false;
+            }
+        }
+        self.dense_lookahead_graph_possible(live.len(), graph, false)
+    }
+
     /// The session facts the dense-lookahead verdict reads: whether this boot
     /// has a CUDA session and, when it does, the completion table's frame
     /// count and whether the plan exposes `frame_index`.
@@ -187,7 +208,7 @@ impl Serving {
         // page boundary once per `page_tokens` steps, and refusing every step
         // cost the whole successor overlap under the session cache's auto-paged
         // pool — continuous admission's steady state after the flip
-        //
+        // (`docs/491`).
         if self.kv_pool.is_some() && pooled_lane_grows_page(live, self.page_tokens) {
             return Some("a pooled lane grows its page table at this boundary");
         }
@@ -210,7 +231,7 @@ impl Serving {
         // A lookahead launch is one graph. A lane count that the configured
         // policy stages as several launches must keep that ladder:
         // prefetching one wider graph would change the per-token launch
-        // count. This is the policy's launch count, not the
+        // count (#257). This is the policy's launch count, not the
         // exact-width ladder's: a `cover` boot stages one padded launch for
         // 31 rows, and the prefetched successor stages the same graph.
         if planned_decode_launches(
@@ -229,6 +250,12 @@ impl Serving {
         if live.iter().any(|lane| lane.grammar.is_some()) {
             return Some("a lane has a grammar");
         }
+        // Only the step that runs the speculative arm refuses the
+        // successor: a sidecar lane inside a dense wave is staged by the
+        // dense step like any other lane, so the prefetch is still its
+        // successor (#609 comment 27049: the 15-lane mixed round's
+        // prefetch share fell 482/517 → 294/516 and it cost 22.12 ms
+        // against 17.34 ms).
         if wave_runs_spec(live) {
             return Some("a lane has an MTP sidecar");
         }
@@ -443,7 +470,7 @@ impl Serving {
         let since =
             |t: Option<std::time::Instant>| t.map_or(0u64, |t| t.elapsed().as_micros() as u64);
         let t_plan = clock();
-        const INLINE_LANES: usize = 32;
+        const INLINE_LANES: usize = 256;
         let mut stack_tokens = [[0u32; 1]; INLINE_LANES];
         let heap_tokens: Vec<[u32; 1]>;
         let pending_tokens: &[[u32; 1]] = if live.len() <= INLINE_LANES {
@@ -522,13 +549,13 @@ impl Serving {
         let words = self.grammar.as_ref().map_or(0, |boot| boot.mask_words);
         let skip_grammar_slots = if words > 0 && can_skip_plan_grammar_masks(&self.contracts, graph)
         {
-            u64::MAX
+            ember_core::stage_contract::SlotMask::ALL
         } else {
-            0
+            ember_core::stage_contract::SlotMask::EMPTY
         };
         let graph_width = crate::decode_batch::graph_width(graph).map_or(0, |width| width as usize);
-        let padded_rows =
-            self.decode_wave.padded() || (self.decode_wave.cover() && graph_width > live.len());
+        let padded_rows = self.decode_wave.padded()
+            || ((self.decode_wave.cover() || self.is_dp_ep_world()) && graph_width > live.len());
         let (mut fr, report) = {
             let compiled =
                 self.dense_resident
@@ -610,10 +637,15 @@ impl Serving {
             .then(|| self.dense_wave_request(live));
         let exec = self.ensure_built(graph, false, decode, owned_rows.as_deref())?;
         let build_us = since(t_build);
+        // Stage all writes through a leased locked `RoundUploadArena` with
+        // asynchronous HtoD copies on `self.stream`, for both prefetched
+        // (`asynchronous == true`) and non-prefetched (`asynchronous == false`)
+        // dense launches. Moving ownership of the arena into `DenseInflight`
+        // keeps every source alive until the completion wait proves the copies
+        // landed (or leaks it on stop/error under #563).
         self.dense_resident
             .prepare_for_step(self.wave_resident.non_dense_epoch(), self.submission);
         self.wave_resident.invalidate_for_dense();
-        let skip_staging = self.dense_resident.skip_staging();
         let grammar_byte_len = words * 4;
         let mut grammar_stack: [(u64, Option<&[u32]>); INLINE_LANES] = [(0, None); INLINE_LANES];
         let mut grammar_heap: Vec<(u64, Option<&[u32]>)> = Vec::new();
@@ -621,22 +653,6 @@ impl Serving {
         if words > 0 {
             for lane in live {
                 let offset = (lane.slot as usize * grammar_byte_len) as u64;
-                if skip_staging {
-                    let probe = ember_core::FrameWrite {
-                        launch: 0,
-                        buffer: "sampling_grammar_mask".to_string(),
-                        offset,
-                        alloc: None,
-                        data: None,
-                        len: grammar_byte_len,
-                        addr: 0,
-                        synchronous: false,
-                        stream: None,
-                    };
-                    if crate::skip_staging(&probe, &self.s.dir) {
-                        continue;
-                    }
-                }
                 let va = self.s.staging.scheduler_staging_va(
                     "sampling_grammar_mask",
                     offset,
@@ -663,9 +679,6 @@ impl Serving {
                 continue;
             }
             if words > 0 && w.buffer == "sampling_grammar_mask" {
-                continue;
-            }
-            if skip_staging && crate::skip_staging(w, &self.s.dir) {
                 continue;
             }
             let va = self.s.staging.staging_va(w)?;
@@ -711,7 +724,7 @@ impl Serving {
         let mut staged: Option<DenseStaged> = None;
         let mut commit_dense_resident = false;
         if let Some(mut arena) = leased_arena {
-            let allow_elide = !skip_staging && !super::state_write_enabled();
+            let allow_elide = !super::state_write_enabled();
             let write_count = match pack_dense_step_from_raw(
                 &mut self.dense_resident,
                 |idx| &fr.writes[idx],
@@ -765,7 +778,7 @@ impl Serving {
             // Resolve every VA before issuing the first async copy so a
             // resolution error never drops `fr` with an earlier copy in flight.
             let copy_err = {
-                let block = unskipped(fr.block(0), &self.s.dir);
+                let block = fr.block(0);
                 let mut resolved: Vec<(u64, &ember_core::frame::FrameWrite)> =
                     Vec::with_capacity(block.len());
                 for w in block {
@@ -911,11 +924,8 @@ impl Serving {
                     // The launch may have faulted after the graph was
                     // enqueued (a failed Engram consumer record); the next
                     // idle gap must not span that unobserved graph.
-                    if let Some(switch) = self.step_timeline.as_ref() {
-                        switch
-                            .gap_flag()
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
+                    self.timeline_gap_flag()
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                     self.drain_and_retire_dense_staged(staged);
                     return Err(error);
                 }
@@ -925,7 +935,7 @@ impl Serving {
             end: Some(end),
             gate_ns: self.timeline_gate_ns.get(),
             events_ok: self.timeline_events_ok.get(),
-            gap: self.step_timeline.as_ref().map(|switch| switch.gap_flag()),
+            gap: Some(self.timeline_gap_flag()),
         });
         let launch_us = since(t_launch);
         // The event is the boundary the readback drains on. Recording it after
@@ -1072,7 +1082,7 @@ impl Serving {
             .model
             .graphs
             .iter()
-            .find(|contract| contract.name == graph)
+            .find(|contract| contract.name.as_str() == graph.as_ref())
             .is_some_and(crate::contract_stage::consumes_pending_page);
         anyhow::ensure!(
             consumes_pending,
@@ -1321,6 +1331,11 @@ impl Serving {
     /// Abandon a launch that could not be proven complete — a stop released the
     /// wait, or the launch's event query failed.
     ///
+    /// #563's rule has two halves and this is both: a rank may not block in a
+    /// device wait the stop cannot wake, and nothing a pending copy or launch
+    /// can still touch may be freed. The caller polled `cuEventQuery` and the
+    /// stop flag together, so the launch is *not* known to have finished:
+    ///
     /// * its `DenseInflight.staged` frame is the host source of H2D copies that
     ///   may still be queued on the serving stream
     ///   (`copy_htod_async(self.stream, va, data)`), so the record is retained
@@ -1345,7 +1360,7 @@ impl Serving {
     /// Fence `self.stream` after a mid-launch error with a stop-aware bounded
     /// wait so an enqueued staging source (pinned arena or pageable fallback
     /// frame) is either safely released/returned to the pool on proven sync or
-    /// leaked via [`DenseStaged`]'s [`UnprovenGuard`] without parking a
+    /// leaked via [`DenseStaged`]'s [`UnprovenGuard`] (#563) without parking a
     /// stop in an unbounded `cuStreamSynchronize`.
     pub(super) fn drain_and_retire_dense_staged(&mut self, staged: Option<DenseStaged>) {
         self.dense_resident.invalidate();
@@ -1423,6 +1438,14 @@ impl Serving {
     /// still read or write. Waiting on the prefetch event is the ownership
     /// boundary; the overlap is lost only for the step on which a lane
     /// finishes.
+    ///
+    /// The wait polls (`DenseEvent::wait_until_stop`), so a SIGINT that arrives
+    /// after this call still ends it: a single entry check left the thread in
+    /// `cuEventSynchronize`, which is the #561 hang (review 3469, blocker 1).
+    /// A launch that does not stage this lane is never abandoned from here: a
+    /// stop gives up the whole launch as a unit at the wave seam, and dropping
+    /// one successor while decoding continues would advance the device state
+    /// behind the host's back (review 3465).
     pub(crate) fn fence_prefetch_naming(&mut self, lane: &Live) -> bool {
         self.fence_dense_prefetch_naming(lane)
     }
@@ -1432,6 +1455,9 @@ impl Serving {
         let Some(next) = self.dense_inflight.as_ref() else {
             return false;
         };
+        // The row test comes first: a successor that does not stage this lane
+        // names none of its pages, so it must not be abandoned from here (a
+        // stop gives up the whole launch at the wave seam, review 3465).
         if next.row_for(lane).is_none() {
             return false;
         }
@@ -1458,6 +1484,11 @@ impl Serving {
                     }),
                 false,
             ),
+            // A synchronous launch records no event, so the only proof left is
+            // a stream sync — which a stop cannot wake. Poll the flag instead
+            // and take the same unproven disposition as H2: the graph may still
+            // be writing this lane's pages, so the record is retained and the
+            // pool frozen rather than cleared and released (review 3604/3612).
             None if shutdown::requested() => (Ok(false), true),
             None => (
                 self.sync_stream_watched(
@@ -1499,7 +1530,7 @@ impl Serving {
                 );
                 self.context_dead = true;
                 // A failed query is no more proof of completion than a stop is
-                //: keep the record and withhold every page, exactly as
+                // (#563): keep the record and withhold every page, exactly as
                 // the stop branch does, instead of returning this lane's lease
                 // to a launch that may still write it.
                 let next = self
@@ -1537,7 +1568,7 @@ impl Serving {
         // prefetched successor whose event cannot complete (a device-side wait
         // the stop cannot interrupt). Poll so the rank reaches its drain, with
         // the decode deadline: a device wait the stop cannot wake must still
-        // end in a fault stop and a dump.
+        // end in a fault stop and a dump (#998).
         let record = next.slots.first().copied().map(|slot| (next.frame, slot));
         let shape = super::stall::RoundShape::dense(&next);
         let completed = match next.event.as_ref() {
@@ -1674,7 +1705,6 @@ impl Serving {
         // discarded by `row_for`, and a slot that a later admission reuses is
         // rejected by the staged generation. Never prefetch across a boundary
         // that already changed the live set (a new admission or a group split).
-        let refs: Vec<&Live> = live.iter().collect();
         // A gated lane's terminal id can exist only in `request_pending_token`,
         // and the successor is about to overwrite it. Copy the page into the
         // rank's device scratch on the serving stream now, before the
@@ -1687,7 +1717,7 @@ impl Serving {
         let lane_count = live.len();
         let gated = live.iter().any(|lane| lane.eos != EosPolicy::default());
         let verify = crate::logits_gather::verify_enabled();
-        let covers = inflight.covers(&refs);
+        let covers = inflight.covers_slice(live);
         let successor_planned = !fence
             && self
                 .current_plan
@@ -1737,6 +1767,14 @@ impl Serving {
             .copied()
             .map(|slot| (inflight.frame, slot));
         let shape = super::stall::RoundShape::dense(&inflight);
+        // Overlap one bounded host-tier KV restore slice on `write_stream`
+        // while the in-flight dense step finishes on the device. Never fire on
+        // a teardown/abort `fence` drain, and fence unconditionally right
+        // after the wait below even on stop or error.
+        let host_return_shadow = !fence
+            && self.enqueue_host_return_shadow(
+                u64::try_from(trace_step.saturating_add(1)).unwrap_or(0),
+            );
         let completed = if let Some(event) = inflight.event.as_ref() {
             // Wait through the event's owner: the production event forwards to
             // `cuda.event_sync`, and the test probe counts the wait without a
@@ -1758,6 +1796,9 @@ impl Serving {
             self.sync_stream_watched("dense step drain (no event)", shape)
                 .map(|()| true)
         };
+        if host_return_shadow {
+            self.finish_host_return_shadow();
+        }
         match completed {
             Ok(true) => {}
             Ok(false) => {
@@ -1765,7 +1806,7 @@ impl Serving {
                 // kept and its delivery ledger cleared without the transfer
                 // stream waits, because a launch the stop could not prove
                 // complete may still read its staging frames and write its
-                // rows' pages.
+                // rows' pages (#563).
                 let _ = crate::serve::mtp::executor_ledger::fail_attempt(
                     inflight.sequence,
                     "device_result_stopped",
@@ -1836,7 +1877,8 @@ impl Serving {
         } else {
             Vec::new()
         };
-        if order[1] == DenseDrainAction::Prefetch && !live.is_empty() && inflight.covers(&refs) {
+        if order[1] == DenseDrainAction::Prefetch && !live.is_empty() && inflight.covers_slice(live)
+        {
             if let Err(error) = self.prefetch_dense_successors(live, trace_step + 1) {
                 let _ = crate::serve::mtp::executor_ledger::fail_attempt(
                     inflight.sequence,
@@ -1885,12 +1927,23 @@ impl Serving {
         let lanes = lane_count;
         let (sampled, terminal) =
             Self::dense_sampled_rows(&rows, &inflight.slots, &pending_page, live, &self.eos);
-        let mut commit: Vec<bool> = rows.iter().map(Option::is_some).collect();
+        const INLINE_COMMIT: usize = 512;
+        let mut commit_stack = [false; INLINE_COMMIT];
+        let mut commit_heap: Vec<bool>;
+        let commit: &mut [bool] = if rows.len() <= INLINE_COMMIT {
+            for (dst, row) in commit_stack[..rows.len()].iter_mut().zip(&rows) {
+                *dst = row.is_some();
+            }
+            &mut commit_stack[..rows.len()]
+        } else {
+            commit_heap = rows.iter().map(Option::is_some).collect();
+            &mut commit_heap
+        };
         // The launch this drain waited on may read pages that were re-leased
         // after it was staged (the finished lane's prefetch is the H1 case,
         // caught at finish). Verify every row that is still live before any
         // token is published; a mismatch fails that row and clears its commit.
-        if let Err(error) = self.fail_tag_mismatched_rows(&inflight, live, &mut commit) {
+        if let Err(error) = self.fail_tag_mismatched_rows(&inflight, live, commit) {
             let _ =
                 crate::serve::mtp::executor_ledger::fail_attempt(inflight.sequence, "read_failed");
             return Err(error);
@@ -1898,7 +1951,7 @@ impl Serving {
         host_trace::begin_publication();
         let t_commit = host_trace::armed().then(std::time::Instant::now);
         let progress_before = self.round_progress_rows();
-        let done = self.commit_dense_publications(live, &sampled, &terminal, None, &commit);
+        let done = self.commit_dense_publications(live, &sampled, &terminal, None, commit);
         let progress = self.round_progress_rows().saturating_sub(progress_before);
         if let Some(launch) = &launch {
             self.note_round_drain(inflight.sequence, launch, progress);
@@ -1937,7 +1990,7 @@ impl Serving {
                 round_us: sync_us.saturating_add(read_us).saturating_add(commit_us),
                 ..crate::serve::mtp::executor_ledger::Wall::default()
             };
-            crate::serve::mtp::executor_ledger::dense_outcome(&identity, &emitted, &commit, tail);
+            crate::serve::mtp::executor_ledger::dense_outcome(&identity, &emitted, commit, tail);
         }
         let (publication_us, sink_us) = host_trace::publication_totals();
         host_trace::record(RoundSample {
@@ -2004,19 +2057,23 @@ impl Serving {
         &mut self,
         lanes: usize,
         covering_width: Option<usize>,
-    ) -> Result<String> {
-        let graph = match covering_width {
-            Some(width) => decode_graph_for(&self.contracts.model, width),
-            None => self.decode_graph_for(lanes),
-        };
-        let Some(graph) = graph else {
+    ) -> Result<std::sync::Arc<str>> {
+        let width = covering_width.unwrap_or(lanes);
+        let Some(graph) = decode_graph_name_for(&self.contracts.model, width) else {
             anyhow::bail!("{}", decode_refusal(&self.contracts.model, lanes));
         };
-        if self.decode_graph.as_deref() != Some(graph.as_str()) {
+        if self.decode_graph.as_deref() != Some(graph) {
             serve_out!("[    OK    ] Batch.  decode graph {graph} ({lanes} lanes)");
-            self.decode_graph = Some(graph.clone());
+            self.decode_graph = Some(graph.to_owned());
         }
-        Ok(graph)
+        if let Some(cached) = &self.decode_graph_arc {
+            if cached.as_ref() == graph {
+                return Ok(std::sync::Arc::clone(cached));
+            }
+        }
+        let arc: std::sync::Arc<str> = std::sync::Arc::from(graph);
+        self.decode_graph_arc = Some(std::sync::Arc::clone(&arc));
+        Ok(arc)
     }
 
     /// Wait for one dense group's launch and commit its rows.
@@ -2049,11 +2106,17 @@ impl Serving {
         let timed = self.step_log.is_some();
         let t_sync = timed.then(std::time::Instant::now);
         let shape = super::stall::RoundShape::dense(&inflight);
+        // Overlap one bounded host-tier KV restore slice on `write_stream`
+        // while this dense group runs on the device; deduplicated per round
+        // inside `enqueue_host_return_shadow` so multi-group waves feed at
+        // most one shadow slice per round, and fenced unconditionally below.
+        let host_return_shadow = self
+            .enqueue_host_return_shadow(u64::try_from(trace_step.saturating_add(1)).unwrap_or(0));
         let completed = if let Some(event) = inflight.event.as_ref() {
             // Wait through the event's owner, so the test probe counts the wait
             // without a context. The driver's own event wait, bounded by the
             // decode watchdog: a group launch that never retires used to park
-            // the rank with no outcome.
+            // the rank with no outcome (#998).
             self.wait_event_watched("dense group event", event, shape)
                 .map(|()| true)
         } else if crate::serve::shutdown::requested() {
@@ -2062,6 +2125,9 @@ impl Serving {
             self.sync_stream_watched("dense group drain (no event)", shape)
                 .map(|()| true)
         };
+        if host_return_shadow {
+            self.finish_host_return_shadow();
+        }
         match completed {
             Ok(true) => {}
             Ok(false) => {
@@ -2121,29 +2187,54 @@ impl Serving {
         // two or three device round trips per lane. A failed bulk copy falls
         // back to the per-lane readers, the same degraded answer the closures
         // below already give a row they cannot read.
-        let mut rich: Vec<bool> = live
-            .iter()
-            .map(|lane| lane.logprobs.is_some() || lane.grammar.is_some())
-            .collect();
+        const INLINE_DRAIN: usize = 512;
+        let n_live = live.len();
+        let mut rich_stack = [false; INLINE_DRAIN];
+        let mut rich_heap: Vec<bool>;
+        let rich: &mut [bool] = if n_live <= INLINE_DRAIN {
+            for (dst, lane) in rich_stack[..n_live].iter_mut().zip(live.iter()) {
+                *dst = lane.logprobs.is_some() || lane.grammar.is_some();
+            }
+            &mut rich_stack[..n_live]
+        } else {
+            rich_heap = live
+                .iter()
+                .map(|lane| lane.logprobs.is_some() || lane.grammar.is_some())
+                .collect();
+            &mut rich_heap
+        };
         let mut bulk = Vec::new();
         if rich.iter().any(|rich| !*rich) {
-            let slots: Vec<i64> = live
-                .iter()
-                .zip(&rich)
-                .filter(|(_, rich)| !**rich)
-                .map(|(lane, _)| lane.slot)
-                .collect();
-            let expected: Vec<(i64, i64)> = live
-                .iter()
-                .zip(&rich)
-                .filter(|(_, rich)| !**rich)
-                .map(|(lane, _)| (lane.resume.generation, inflight.sequence))
-                .collect();
+            let mut slots_stack = [0i64; INLINE_DRAIN];
+            let mut expected_stack = [(0i64, 0i64); INLINE_DRAIN];
+            let mut slots_heap: Vec<i64> = Vec::new();
+            let mut expected_heap: Vec<(i64, i64)> = Vec::new();
+            let (slots_slice, expected_slice): (&[i64], &[(i64, i64)]) = if n_live <= INLINE_DRAIN {
+                let mut count = 0usize;
+                for (lane, &is_rich) in live.iter().zip(rich.iter()) {
+                    if !is_rich {
+                        slots_stack[count] = lane.slot;
+                        expected_stack[count] = (lane.resume.generation, inflight.sequence);
+                        count += 1;
+                    }
+                }
+                (&slots_stack[..count], &expected_stack[..count])
+            } else {
+                slots_heap.reserve(n_live);
+                expected_heap.reserve(n_live);
+                for (lane, &is_rich) in live.iter().zip(rich.iter()) {
+                    if !is_rich {
+                        slots_heap.push(lane.slot);
+                        expected_heap.push((lane.resume.generation, inflight.sequence));
+                    }
+                }
+                (&slots_heap, &expected_heap)
+            };
             match crate::session::read_bulk_records(
                 &self.s,
                 Some(inflight.frame),
-                &slots,
-                &expected,
+                slots_slice,
+                expected_slice,
             ) {
                 Ok(rows) => bulk = rows,
                 Err(_) => rich.iter_mut().for_each(|rich| *rich = true),
@@ -2152,7 +2243,7 @@ impl Serving {
         let (sampled, terminal) = decode_readback(
             live,
             pending_input,
-            &rich,
+            rich,
             &bulk,
             inflight.sequence,
             |row| {
@@ -2236,10 +2327,17 @@ impl Serving {
             None
         };
         let lanes = live.len();
-        let mut commit = vec![true; live.len()];
+        let mut commit_stack = [true; INLINE_DRAIN];
+        let mut commit_heap;
+        let commit: &mut [bool] = if lanes <= INLINE_DRAIN {
+            &mut commit_stack[..lanes]
+        } else {
+            commit_heap = vec![true; lanes];
+            &mut commit_heap
+        };
         // The stream is synced, so this launch's pages have been read. Check
         // every row's captured tag before committing any token.
-        if let Err(error) = self.fail_tag_mismatched_rows(&inflight, live, &mut commit) {
+        if let Err(error) = self.fail_tag_mismatched_rows(&inflight, live, commit) {
             let _ =
                 crate::serve::mtp::executor_ledger::fail_attempt(inflight.sequence, "read_failed");
             return Err(error);
@@ -2252,7 +2350,7 @@ impl Serving {
             &sampled,
             &terminal,
             publications.as_deref(),
-            &commit,
+            commit,
         );
         let progress = self.round_progress_rows().saturating_sub(progress_before);
         if let Some(launch) = &launch {
@@ -2292,7 +2390,7 @@ impl Serving {
                 round_us: sync_us.saturating_add(read_us).saturating_add(commit_us),
                 ..crate::serve::mtp::executor_ledger::Wall::default()
             };
-            crate::serve::mtp::executor_ledger::dense_outcome(&identity, &emitted, &commit, tail);
+            crate::serve::mtp::executor_ledger::dense_outcome(&identity, &emitted, commit, tail);
         }
         let (publication_us, sink_us) = host_trace::publication_totals();
         host_trace::record(RoundSample {
@@ -2335,7 +2433,6 @@ impl Serving {
         covering_width: Option<usize>,
     ) -> Result<Vec<Live>> {
         let graph = self.dense_step_graph(live.len(), covering_width)?;
-        let refs: Vec<&Live> = live.iter().collect();
         // The step plan already decided whether the successor runs: it ANDed
         // every rank's package verdict. The local predicate is only the
         // single-path fallback; re-evaluating it here would let one rank's
@@ -2347,9 +2444,8 @@ impl Serving {
         let allow_lookahead = lookahead
             && match planned_prefetch {
                 Some(planned) => planned,
-                None => self.dense_lookahead_possible(&refs, &graph),
+                None => self.dense_lookahead_possible_slice(live, &graph),
             };
-        drop(refs);
         let mut runner = DenseStepRunner {
             serving: self,
             live,
@@ -2613,6 +2709,8 @@ impl Serving {
         terminal: &[bool],
         publications: Option<&[crate::logprobs_live::LanePublication]>,
     ) -> Result<bool> {
+        let gen_before = l.generated;
+        let out_before = l.out.len();
         l.per_request.note_width(width);
         let t = sampled.get(row).copied().unwrap_or(-1);
         let is_terminal = terminal.get(row).copied().unwrap_or(false);
@@ -2697,6 +2795,25 @@ impl Serving {
                 l.done = true;
             }
         } else if is_terminal {
+            // Completion status 2 is "finished", not necessarily "the model
+            // stopped": the graph writes it for a sampled terminal id and
+            // again when it reaches `max_new_tokens` (docs/25: with
+            // `--max-new-tokens 8` the loop stops at the eighth token with
+            // status 2). The budget tells the two apart.
+            // - A row with no id is a terminal whose id lives only in the
+            //   pending page (`drain_dense_inflight` recovers it): a stop,
+            //   unless the EOS policy suppresses it.
+            // - A row that carries a content id and spends the request's
+            //   budget at that id is the cap: the id is content and the
+            //   lane ends at `length`, exactly as a speculative round's
+            //   `End::Length` (docs/55 §4.0). Leaving it unpublished and
+            //   reporting a stop failed every capped native tool call with
+            //   recovered frame (#998).
+            // A sampled stop id under an EOS policy stays pending as the
+            // next input and never finishes the lane. Even a caller that
+            // could not recover the id must not retire the lane: the policy
+            // applies at the terminal's generated position, not at the
+            // missing vector.
             let eos_sampled = t >= 0 && self.eos.contains(&(t as u32));
             let terminal = eos_sampled || (t < 0 && l.eos != EosPolicy::default());
             let suppressed = terminal && l.eos.suppresses(l.generated);
@@ -2766,6 +2883,23 @@ impl Serving {
                 return Ok(true);
             }
         }
+        self.metrics
+            .phase
+            .live_tokens()
+            .record_decode(l.generated.saturating_sub(gen_before) as u64);
+        if l.out.len() > out_before {
+            if let Some(native) = l.native.as_mut() {
+                let mask_active = native.mask_active();
+                if let Some(prov) = native.provenance.as_mut() {
+                    prov.record_non_spec(
+                        crate::dogfood::ProvenanceMode::Dense,
+                        out_before,
+                        l.out.len() - out_before,
+                        mask_active,
+                    );
+                }
+            }
+        }
         Ok(false)
     }
 
@@ -2774,12 +2908,14 @@ impl Serving {
         l: &mut Live,
         generated_before: usize,
         emitted_round: &mut usize,
+        step_now: std::time::Instant,
     ) -> Result<()> {
         // The batched prefill plan is cut at its first decode. The lane's
         // session checkpoint row stays at the prompt split, written by the
         // prefill ladder; a post-decode snapshot would move the row past
         // the only span the next turn is guaranteed to repeat
         // (`serve::session_prompt_span`).
+        let out_before = l.out.len();
         if l.out.len() as u32 >= l.budget || l.generated >= l.budget as usize || l.steps >= l.budget
         {
             l.done = true;
@@ -2788,7 +2924,20 @@ impl Serving {
             let rows = l.logprobs.is_some().then_some(&mut l.logprob_entries);
             l.holdback.finish_into(&mut l.out, rows);
         }
-        l.timing.note(l.out.len(), std::time::Instant::now());
+        if l.out.len() > out_before {
+            if let Some(native) = l.native.as_mut() {
+                let mask_active = native.mask_active();
+                if let Some(prov) = native.provenance.as_mut() {
+                    prov.record_non_spec(
+                        crate::dogfood::ProvenanceMode::Dense,
+                        out_before,
+                        l.out.len() - out_before,
+                        mask_active,
+                    );
+                }
+            }
+        }
+        l.note_token_output(step_now);
         let t_publication = host_trace::armed().then(std::time::Instant::now);
         let publication = stream_delta(l, &self.tokenizer, l.done || l.stopped);
         if let Some(t) = t_publication {
@@ -2828,6 +2977,10 @@ impl Serving {
         // One u16 compare per lane per step, no clock read.
         let width = u16::try_from(live.len()).unwrap_or(u16::MAX);
         let mut emitted_round = 0usize;
+        // Coalesce all streaming lanes' multiplexer wakeups into one `wake()`
+        // when this commit finishes (including on early error returns).
+        #[cfg(target_os = "linux")]
+        let _wake_batch = (live.len() > 1).then(super::stream_mux::WakeBatchGuard::enter);
 
         let grammar_committed = live
             .iter()
@@ -2843,6 +2996,7 @@ impl Serving {
             })
         });
 
+        let step_now = std::time::Instant::now();
         if grammar_committed < 2 || has_bad_pub {
             for (row, l) in live.iter_mut().enumerate() {
                 if !commit.get(row).copied().unwrap_or(false) {
@@ -2866,7 +3020,7 @@ impl Serving {
                         l.done = true;
                     }
                 }
-                self.finalize_dense_lane(l, generated_before, &mut emitted_round)?;
+                self.finalize_dense_lane(l, generated_before, &mut emitted_round, step_now)?;
             }
         } else {
             // Phase 1: commit tokens for every lane without advancing grammars.
@@ -2917,6 +3071,7 @@ impl Serving {
 
             // Phase 3: apply grammar verdicts and finalize in exact row order,
             // preserving lowest-row error precedence across grammar and stream errors.
+            let phase3_now = std::time::Instant::now();
             for (row, (l, &(committed, _, generated_before, skipped))) in
                 live.iter_mut().zip(meta.iter()).enumerate()
             {
@@ -2930,12 +3085,15 @@ impl Serving {
                     l.stopped = true;
                     l.done = true;
                 }
-                self.finalize_dense_lane(l, generated_before, &mut emitted_round)?;
+                self.finalize_dense_lane(l, generated_before, &mut emitted_round, phase3_now)?;
             }
         }
         // Single-step and grouped executors both publish once per drained
         // dense group. A later failure discards the whole round's counts.
         self.note_census_dense(emitted_round);
+        if !live.iter().any(|lane| lane.done) {
+            return Ok(Vec::new());
+        }
         Ok(live.extract_if(.., |lane| lane.done).collect())
     }
 
@@ -2973,6 +3131,44 @@ impl Serving {
 #[cfg(test)]
 mod dense_resident_tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    const GB202: &[u8] = include_bytes!("../../../../fixtures/gb202-manifest.bin");
+
+    fn gb202_pkg() -> (
+        crate::contract_stage::PackageContracts,
+        ember_core::LoadPlan,
+        ember_core::Directory,
+        crate::session::StagingIndex,
+        usize,
+    ) {
+        let meta = ember_core::Metadata::parse(GB202, u64::MAX).expect("gb202 manifest");
+        let model = meta.model_contract().expect("model contract");
+        let dir = meta.directory().expect("directory");
+        let plan = ember_core::LoadPlan::build(&dir).expect("load plan");
+        let staging = crate::session::StagingIndex::new(&plan, &dir);
+        let words = plan
+            .buffers
+            .iter()
+            .find(|b| b.name == "sampling_grammar_mask")
+            .map_or(0, |b| {
+                let row: u64 = b.shape.get(1..).map_or(1, |s| s.iter().product::<u64>());
+                row as usize
+            });
+        let pkg = crate::contract_stage::PackageContracts {
+            path: std::path::PathBuf::from("gb202"),
+            model,
+            frontend: Default::default(),
+            max_sequence_tokens: 0,
+            serving_page_tokens: 0,
+            serving_concurrency: 0,
+            serving_model_id: String::new(),
+            serving_snapshots: 0,
+            prefill_chunk_size: 0,
+        };
+        (pkg, plan, dir, staging, words)
+    }
+
     /// CPU-backed upload sink implementing [`DenseArenaSink`] so host parity
     /// tests execute identically in both default and `--features cuda` builds
     /// on driverless hosts.
@@ -3031,6 +3227,37 @@ mod dense_resident_tests {
         }
     }
 
+    /// Sparse 4 KiB page-backed virtual VRAM image so 200-step debug fuzzing
+    /// compares full byte-exact device memory in milliseconds instead of
+    /// inserting 150M individual bytes into a `BTreeMap<u64, u8>`.
+    #[derive(Default, PartialEq, Eq, Debug)]
+    struct SparseVram(BTreeMap<u64, Vec<u8>>);
+
+    impl SparseVram {
+        const PAGE: u64 = 4096;
+
+        fn write(&mut self, mut va: u64, mut bytes: &[u8]) {
+            while !bytes.is_empty() {
+                let page_id = va / Self::PAGE;
+                let off = (va % Self::PAGE) as usize;
+                let take = bytes.len().min(Self::PAGE as usize - off);
+                let page = self
+                    .0
+                    .entry(page_id)
+                    .or_insert_with(|| vec![0u8; Self::PAGE as usize]);
+                page[off..off + take].copy_from_slice(&bytes[..take]);
+                va += take as u64;
+                bytes = &bytes[take..];
+            }
+        }
+
+        fn read_byte(&self, va: u64) -> u8 {
+            let page_id = va / Self::PAGE;
+            let off = (va % Self::PAGE) as usize;
+            self.0.get(&page_id).map_or(0, |p| p[off])
+        }
+    }
+
     fn mk_write(buffer: &str, data: Option<Vec<u8>>, len: usize) -> ember_core::FrameWrite {
         ember_core::FrameWrite {
             launch: 0,
@@ -3045,23 +3272,444 @@ mod dense_resident_tests {
         }
     }
 
-    #[derive(Default)]
-    struct SparseVram(std::collections::BTreeMap<u64, u8>);
+    #[test]
+    fn dense_resident_200_step_gb202_fuzz_matches_unelided_vram_bit_for_bit() {
+        let (pkg, plan, _dir, staging, words) = gb202_pkg();
+        assert!(words > 0);
+        assert!(can_skip_plan_grammar_masks(&pkg, "decode16"));
+        let grammar_byte_len = words * 4;
+        let sampling = ember_core::stage::Sampling::default();
+        let eos: [u32; 1] = [1];
 
-    impl SparseVram {
-        fn write(&mut self, va: u64, bytes: &[u8]) {
-            self.0.extend((va..).zip(bytes.iter().copied()));
+        let mut arena = CpuTestArena::new(256 << 10);
+        let mut wave_resident = crate::serve::mtp::wave_upload::WaveResident::new(true);
+        let mut resident = DenseResident::new(true);
+        let mut submission = 0i64;
+        let mut oracle_vram = SparseVram::default();
+        let mut actual_vram = SparseVram::default();
+
+        let mut pages_vec: Vec<Vec<i32>> = (0..16)
+            .map(|l| (0..6).map(|p| l * 20 + p).collect())
+            .collect();
+        let mut masks: Vec<Option<Vec<u32>>> = (0..16).map(|_| None).collect();
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut oracle_bytes = 0usize;
+        let mut actual_bytes = 0usize;
+        let mut oracle_copies = 0usize;
+        let mut actual_copies = 0usize;
+        let mask_slot0_va = staging
+            .scheduler_staging_va("sampling_grammar_mask", 0, grammar_byte_len)
+            .unwrap();
+
+        for step in 0..200usize {
+            let r = next_u64();
+            // Exercise width transitions, slot holes, page growth, grammar
+            // activation/mutation/deactivation, and observable external writes.
+            let (graph, active_slots): (&str, Vec<usize>) = match step % 25 {
+                0..=14 => ("decode16", (0..16).collect()),
+                15..=18 => ("decode16", vec![0, 2, 3, 5, 7, 8, 10, 12, 14, 15]),
+                19..=22 => ("decode8", vec![1, 2, 4, 6, 9, 11, 13, 15]),
+                _ => ("decode1", vec![(r as usize) % 16]),
+            };
+            if step % 9 == 0 {
+                let s = (r as usize) % 16;
+                pages_vec[s].push(500 + step as i32);
+            }
+            if step % 11 == 0 {
+                let s = ((r >> 8) as usize) % 16;
+                masks[s] = if masks[s].is_some() {
+                    None
+                } else {
+                    Some(vec![0xFFFF_FFFFu32; words])
+                };
+            }
+            for (s, m) in masks.iter_mut().enumerate() {
+                if let Some(vec_m) = m.as_mut() {
+                    if (step + s) % 3 == 0 {
+                        let idx = ((r as usize) + s * 17) % words;
+                        vec_m[idx] ^= 1u32 << ((step + s) & 31);
+                    }
+                }
+            }
+            // Simulate real external writes that corrupt a resident device byte
+            // in BOTH images while host state is unchanged, verifying the next
+            // step actually invalidates and restores the overwritten byte.
+            let mut corrupted_va = None;
+            if step == 40 {
+                wave_resident.invalidate();
+                oracle_vram.write(mask_slot0_va, &[0xEE]);
+                actual_vram.write(mask_slot0_va, &[0xEE]);
+                corrupted_va = Some(mask_slot0_va);
+            }
+            if step == 90 {
+                submission += 5;
+                oracle_vram.write(mask_slot0_va + 4, &[0xEE]);
+                actual_vram.write(mask_slot0_va + 4, &[0xEE]);
+                corrupted_va = Some(mask_slot0_va + 4);
+            }
+            if step == 140 {
+                resident.invalidate();
+                oracle_vram.write(mask_slot0_va + 8, &[0xEE]);
+                actual_vram.write(mask_slot0_va + 8, &[0xEE]);
+                corrupted_va = Some(mask_slot0_va + 8);
+            }
+
+            let toks: Vec<[u32; 1]> = active_slots
+                .iter()
+                .map(|&s| [100 + ((step * 29 + s) & 0x7FFF) as u32])
+                .collect();
+            let lanes: Vec<crate::contract_stage::BatchLaneRef<'_>> = active_slots
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| crate::contract_stage::BatchLaneRef {
+                    slot: s as i64,
+                    generation: 1 + (step / 60) as i64,
+                    consumed: (256 + step) as i64,
+                    pending: toks[i][0] as i64,
+                    tokens: &toks[i],
+                    pages: &pages_vec[s],
+                    state_slot: (s + 1) as i64,
+                    sampling: &sampling,
+                    budget: 1024,
+                })
+                .collect();
+            let seq = submission + 1;
+
+            // Oracle path: unelided decode_batch_refs (skip=0) + all grammar rows.
+            let (fr_oracle, _) = crate::contract_stage::decode_batch_refs(
+                &pkg,
+                &plan,
+                graph,
+                &lanes,
+                &sampling,
+                1024,
+                &eos,
+                seq,
+                crate::contract_stage::DecodeStaging::PhysicalSlot,
+                false,
+            )
+            .unwrap();
+            for w in &fr_oracle.writes {
+                if w.launch != 0 || w.buffer == "sampling_grammar_mask" {
+                    continue;
+                }
+                let va = staging.staging_va(w).unwrap();
+                let bytes = w.data.clone().unwrap_or_else(|| vec![0u8; w.len]);
+                oracle_vram.write(va, &bytes);
+                oracle_bytes += bytes.len();
+                oracle_copies += 1;
+            }
+            for &s in &active_slots {
+                let va = staging
+                    .scheduler_staging_va(
+                        "sampling_grammar_mask",
+                        (s * grammar_byte_len) as u64,
+                        grammar_byte_len,
+                    )
+                    .unwrap();
+                let bytes: Vec<u8> = match masks[s].as_deref() {
+                    Some(m) => m.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                    None => vec![0xFFu8; grammar_byte_len],
+                };
+                oracle_vram.write(va, &bytes);
+                oracle_bytes += bytes.len();
+                oracle_copies += 1;
+            }
+
+            // Production path: mirror `decode_dense_wave_with` (`launch.rs:1032`)
+            // + `launch_dense_batch` (`dense.rs:1498-1499`) resetting only the
+            // speculative wave cache without bumping `non_dense_epoch`.
+            wave_resident.invalidate_for_dense();
+
+            let (fr_actual, _) = crate::contract_stage::decode_batch_refs_skip_grammar(
+                &pkg,
+                &plan,
+                graph,
+                &lanes,
+                &sampling,
+                1024,
+                &eos,
+                seq,
+                crate::contract_stage::DecodeStaging::PhysicalSlot,
+                false,
+                ember_core::stage_contract::SlotMask::ALL,
+            )
+            .unwrap();
+            assert!(
+                fr_actual
+                    .writes
+                    .iter()
+                    .all(|w| w.buffer != "sampling_grammar_mask"),
+                "skip_grammar_slots must omit all sampling_grammar_mask writes"
+            );
+
+            resident.prepare_for_step(wave_resident.non_dense_epoch(), submission);
+            wave_resident.invalidate_for_dense();
+
+            let frame_writes: Vec<&ember_core::FrameWrite> = fr_actual
+                .writes
+                .iter()
+                .filter(|w| w.launch == 0 && w.buffer != "sampling_grammar_mask")
+                .collect();
+            let resolved_frame: Vec<(u64, usize)> = frame_writes
+                .iter()
+                .map(|w| {
+                    (
+                        staging.staging_va(w).unwrap(),
+                        w.data.as_ref().map_or(w.len, Vec::len),
+                    )
+                })
+                .collect();
+            let grammar_rows: Vec<(u64, Option<&[u32]>)> = active_slots
+                .iter()
+                .map(|&s| {
+                    let va = staging
+                        .scheduler_staging_va(
+                            "sampling_grammar_mask",
+                            (s * grammar_byte_len) as u64,
+                            grammar_byte_len,
+                        )
+                        .unwrap();
+                    (va, masks[s].as_deref())
+                })
+                .collect();
+
+            let count = pack_dense_step_into_arena(
+                &mut resident,
+                &frame_writes,
+                &resolved_frame,
+                &grammar_rows,
+                grammar_byte_len,
+                true,
+                &mut arena,
+            )
+            .unwrap();
+            actual_copies += count;
+            for &(va, off, len, _) in &resident.coalesced_copies {
+                let slice = arena.get(off, len);
+                actual_vram.write(va, slice);
+                actual_bytes += slice.len();
+            }
+            submission = seq;
+            resident.commit_pending(
+                wave_resident.non_dense_epoch(),
+                submission,
+                (count > 0).then_some(&arena),
+            );
+
+            assert_eq!(
+                actual_vram, oracle_vram,
+                "VRAM mismatch at fuzz step {step} ({graph})"
+            );
+            if let Some(va) = corrupted_va {
+                if active_slots.contains(&0) {
+                    assert_ne!(
+                        actual_vram.read_byte(va),
+                        0xEE,
+                        "step {step} must have restored externally overwritten byte at {va:#x}"
+                    );
+                }
+            }
         }
 
-        fn read_byte(&self, va: u64) -> u8 {
-            self.0.get(&va).copied().unwrap_or(0)
+        assert!(
+            resident.pending_ops.capacity() > 0,
+            "commit_pending must retain pending_ops capacity across steps"
+        );
+        assert!(
+            actual_bytes * 10 < oracle_bytes,
+            "expected >10x H2D byte reduction across 200 fuzz steps: {oracle_bytes} -> {actual_bytes}"
+        );
+        assert!(
+            actual_copies * 3 < oracle_copies,
+            "expected >3x fewer H2D copies across 200 fuzz steps: {oracle_copies} -> {actual_copies}"
+        );
+    }
+
+    /// Exercises two consecutive non-prefetched scheduler steps (including the
+    /// `launch.rs:1032` `invalidate_for_dense` call) on the non-grammar boot
+    /// path (`skip_grammar_slots = 0`, `grammar_rows = &[]`, matching a
+    /// non-grammar `gb202-manifest.bin` boot) and verifies that a real
+    /// `WaveResident::invalidate()` restores an externally overwritten VRAM byte.
+    #[test]
+    fn dense_resident_non_grammar_boot_and_two_step_non_prefetched_elision() {
+        let (pkg, plan, _dir, staging, words) = gb202_pkg();
+        let sampling = ember_core::stage::Sampling::default();
+        let eos: [u32; 1] = [1];
+        let mut arena = CpuTestArena::new(1 << 20);
+        let mut wave_resident = crate::serve::mtp::wave_upload::WaveResident::new(true);
+        let mut resident = DenseResident::new(true);
+        let mut oracle_vram = SparseVram::default();
+        let mut actual_vram = SparseVram::default();
+        let pages: Vec<Vec<i32>> = (0..16)
+            .map(|l| (0..6).map(|p| l * 20 + p).collect())
+            .collect();
+        let mut submission = 0i64;
+        let mut step_bytes = Vec::new();
+        let mask_slot0_va = staging
+            .scheduler_staging_va("sampling_grammar_mask", 0, words * 4)
+            .unwrap();
+
+        for step in 0..3usize {
+            if step == 2 {
+                // External prefill/MTP invalidation + observable VRAM overwrite
+                // while host state stays unchanged.
+                wave_resident.invalidate();
+                oracle_vram.write(mask_slot0_va, &[0xEE]);
+                actual_vram.write(mask_slot0_va, &[0xEE]);
+            }
+            let toks: Vec<[u32; 1]> = (0..16).map(|s| [500 + step as u32 + s as u32]).collect();
+            let lanes: Vec<crate::contract_stage::BatchLaneRef<'_>> = (0..16)
+                .map(|s| crate::contract_stage::BatchLaneRef {
+                    slot: s as i64,
+                    generation: 1,
+                    consumed: 128 + step as i64,
+                    pending: toks[s][0] as i64,
+                    tokens: &toks[s],
+                    pages: &pages[s],
+                    state_slot: (s + 1) as i64,
+                    sampling: &sampling,
+                    budget: 1024,
+                })
+                .collect();
+            let seq = submission + 1;
+            let (fr, _) = crate::contract_stage::decode_batch_refs_skip_grammar(
+                &pkg,
+                &plan,
+                "decode16",
+                &lanes,
+                &sampling,
+                1024,
+                &eos,
+                seq,
+                crate::contract_stage::DecodeStaging::PhysicalSlot,
+                false,
+                ember_core::stage_contract::SlotMask::EMPTY,
+            )
+            .unwrap();
+            let frame_writes: Vec<&ember_core::FrameWrite> =
+                fr.writes.iter().filter(|w| w.launch == 0).collect();
+            let resolved: Vec<(u64, usize)> = frame_writes
+                .iter()
+                .map(|w| {
+                    (
+                        staging.staging_va(w).unwrap(),
+                        w.data.as_ref().map_or(w.len, Vec::len),
+                    )
+                })
+                .collect();
+            let mut full_bytes = 0usize;
+            for (&w, &(va, len)) in frame_writes.iter().zip(&resolved) {
+                let bytes = w.data.clone().unwrap_or_else(|| vec![0u8; len]);
+                oracle_vram.write(va, &bytes);
+                full_bytes += bytes.len();
+            }
+
+            // Mirror `decode_dense_wave_with` -> `launch_dense_batch`.
+            wave_resident.invalidate_for_dense();
+            resident.prepare_for_step(wave_resident.non_dense_epoch(), submission);
+            wave_resident.invalidate_for_dense();
+            let count = pack_dense_step_into_arena(
+                &mut resident,
+                &frame_writes,
+                &resolved,
+                &[],
+                0,
+                true,
+                &mut arena,
+            )
+            .unwrap();
+            let mut uploaded = 0usize;
+            for &(va, off, len, _) in &resident.coalesced_copies {
+                let slice = arena.get(off, len);
+                actual_vram.write(va, slice);
+                uploaded += slice.len();
+            }
+            submission = seq;
+            resident.commit_pending(
+                wave_resident.non_dense_epoch(),
+                submission,
+                (count > 0).then_some(&arena),
+            );
+            assert_eq!(actual_vram, oracle_vram, "mismatch on step {step}");
+            step_bytes.push((full_bytes, uploaded));
         }
+
+        // Step 0 seeds full state; step 1 (consecutive non-prefetched dense
+        // step) must elide >100x bytes; step 2 (after external `invalidate()`)
+        // must restore the overwritten byte and match full upload again.
+        assert_eq!(step_bytes[0].1, step_bytes[0].0);
+        assert!(
+            step_bytes[1].1 * 100 < step_bytes[1].0,
+            "second non-prefetched dense step must elide >100x bytes: {:?}",
+            step_bytes[1]
+        );
+        assert_eq!(step_bytes[2].1, step_bytes[2].0);
+        assert_eq!(actual_vram.read_byte(mask_slot0_va), 0xFF);
+    }
+
+    #[test]
+    fn dense_resident_guards_renamed_grammar_binding_and_vmm_aliases() {
+        let (mut pkg, plan, dir, staging, words) = gb202_pkg();
+        assert!(can_skip_plan_grammar_masks(&pkg, "decode16"));
+        // Adding a second source-29 (`GrammarMask`) binding under another name
+        // must disable `plan_graph` grammar-mask skipping so the renamed
+        // binding still receives its all-ones write.
+        let decode16 = pkg
+            .model
+            .graphs
+            .iter_mut()
+            .find(|g| g.name == "decode16")
+            .unwrap();
+        let mut extra = decode16
+            .inputs
+            .iter()
+            .find(|i| i.source == 29)
+            .unwrap()
+            .clone();
+        extra.name = "aux_grammar_mask".to_string();
+        decode16.inputs.push(extra);
+        assert!(!can_skip_plan_grammar_masks(&pkg, "decode16"));
+
+        // Cache-only physical aliases (not overlapping any staging buffer) must
+        // keep `DenseResident` enabled; an alias overlapping a staging buffer
+        // must disable it.
+        let cache_only_vmm = ember_core::vmm::parse_vmm(
+            "reserve 0x90000000000 4194304\n\
+             alloc 0 2097152\n\
+             map 0 0x90000000000 0 2097152\n\
+             map 0 0x90000200000 0 2097152\n",
+        )
+        .unwrap();
+        assert!(!vmm_has_aliased_staging(&cache_only_vmm, &plan, &dir));
+
+        let mask_va = staging
+            .scheduler_staging_va("sampling_grammar_mask", 0, words * 4)
+            .unwrap();
+        let alias_va = mask_va + 0x1000_0000;
+        let staging_alias_vmm = ember_core::vmm::parse_vmm(&format!(
+            "reserve {mask_va:#x} 2097152\n\
+             reserve {alias_va:#x} 2097152\n\
+             alloc 0 2097152\n\
+             map 0 {mask_va:#x} 0 2097152\n\
+             map 0 {alias_va:#x} 0 2097152\n"
+        ))
+        .unwrap();
+        assert!(vmm_has_aliased_staging(&staging_alias_vmm, &plan, &dir));
+        assert!(!DenseResident::from_boot(false, true).enabled);
     }
 
     #[test]
     fn dense_resident_overlap_and_wrap_fall_back_to_exact_frame_order() {
         let mut arena = CpuTestArena::new(4096);
-        let mut resident = DenseResident::new(true, false);
+        let mut resident = DenseResident::new(true);
 
         // Two overlapping writes: second write must win in exact frame order.
         let w1 = mk_write("page_tables", Some(vec![0xAA; 8]), 8);
@@ -3102,7 +3750,7 @@ mod dense_resident_tests {
     #[test]
     fn dense_resident_excludes_ineligible_and_deterministic_boots_stay_verbatim() {
         let mut arena = CpuTestArena::new(4096);
-        let mut resident = DenseResident::new(true, false);
+        let mut resident = DenseResident::new(true);
 
         // Ineligible buffers (`query_lengths`, `submission_sequence`,
         // `frame_index`, `token_ids`, `request_pending_token`, unknown) must
@@ -3137,7 +3785,7 @@ mod dense_resident_tests {
 
         // Deterministic boot (`enabled == false`) preserves exact frame order
         // (even unsorted VAs) and emits every write verbatim.
-        let mut det = DenseResident::new(false, false);
+        let mut det = DenseResident::new(false);
         let w_hi = mk_write("page_tables", Some(vec![0x11; 4]), 4);
         let w_lo = mk_write("page_tables", Some(vec![0x22; 4]), 4);
         let count = pack_dense_step_into_arena(
@@ -3158,7 +3806,7 @@ mod dense_resident_tests {
     #[test]
     fn dense_resident_subrange_diff_handles_all_value_transitions() {
         let mut arena = CpuTestArena::new(4096);
-        let mut resident = DenseResident::new(true, false);
+        let mut resident = DenseResident::new(true);
 
         // Step 1: unconstrained grammar (`AllOnes(64)`) + zero-filled page_tables.
         let w_zero = mk_write("page_tables", None, 64);
@@ -3253,7 +3901,7 @@ mod dense_resident_tests {
 
     #[test]
     fn dense_resident_in_place_page_table_append_elides_prefix_and_commits_tail() {
-        let mut resident = DenseResident::new(true, false);
+        let mut resident = DenseResident::new(true);
         let mut arena = CpuTestArena::default();
         let mut pages = vec![10u8, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0, 40, 0, 0, 0];
         let mk = |buf: &[u8]| ember_core::FrameWrite {

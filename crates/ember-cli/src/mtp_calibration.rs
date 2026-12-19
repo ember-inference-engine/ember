@@ -1,6 +1,12 @@
 //! The one-lane dense step a previous boot measured, kept beside the package
 //! receipt.
 //!
+//! A `--mtp` boot has no dense sample when it admits its first request, so the
+//! arm policy serves that request dense (`calibration-dense`) even though the
+//! steady cell speculates: the C1 ladder's first request decoded at 146.3-147.0
+//! tok/s against 219.6-220.7 (`david/ember#603` c34901, c35730). The record is
+//! the previous boot's one-lane dense window, keyed by the package's signed
+//! manifest bytes and by the card's model and compute capability.
 //!
 //! The record is a prior, never evidence. It only lets the first admission
 //! take the speculative arm, whose own rounds are the probe that re-measures
@@ -8,6 +14,10 @@
 //! boot replaces the window, and the first scheduled dense probe is not
 //! skipped. A missing, foreign, corrupt or out-of-bounds record is a cold
 //! boot, never an error.
+//!
+//! With payload-2 receipts the sidecar lives next to the receipt book by
+//! default (`--no-receipts` and `--paranoid` disable calibration persistence
+//! and prefetched-drain pricing).
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -16,13 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-/// Enables the sidecar and names its path. Unset disables it, so the default
-/// first one-lane request stays `calibration-dense` until the Class B GPU
-/// receipt flips the default.
-pub(crate) const CALIBRATION_ENV: &str = "EMBER_MTP_CALIBRATION";
-
-/// The sidecar file name used by the store's tests; a production boot takes
-/// the explicit `EMBER_MTP_CALIBRATION` path.
+/// File name for tests that exercise a shared, explicitly named book.
 #[cfg(test)]
 pub(crate) const CALIBRATION_FILE: &str = "mtp-arm-calibration.json";
 
@@ -39,6 +43,10 @@ pub(crate) const MIN_SAMPLES: usize = 3;
 /// boot.
 pub(crate) const WRITE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Plausible one-lane dense step rates, tokens per second. A record outside
+/// these bounds is corrupt or from another workload and is ignored. The dense
+/// arm always emits one token per lane, and the slowest serving cell in the
+/// records is far above 1 tok/s.
 const MIN_RATE: f64 = 1.0;
 const MAX_RATE: f64 = 10_000.0;
 
@@ -107,13 +115,22 @@ pub(crate) struct Store {
 impl Store {
     /// The sidecar path for a boot whose payload-2 receipt cache is `receipt`.
     ///
-    /// The sidecar is opt-in: `EMBER_MTP_CALIBRATION` must name a non-empty
-    /// path. Unset (or empty) disables it, so the default first one-lane
-    /// request keeps today's dense calibration. `None` receipts disables it
-    /// too even when the override is set: a boot asked not to cache
-    /// verification also does not cache timing.
-    pub(crate) fn path(receipt: Option<&Path>) -> Option<PathBuf> {
-        path_from(receipt, std::env::var_os(CALIBRATION_ENV).as_deref())
+    /// Automatic per package and card when receipts are enabled; `None` when
+    /// receipts or card identity are absent (`--no-receipts`, `--paranoid`).
+    pub(crate) fn path(
+        receipt: Option<&Path>,
+        package: &str,
+        eligible_card: Option<&str>,
+    ) -> Option<PathBuf> {
+        let receipt = receipt?;
+        // `package` is the signed manifest's hex digest. The device name
+        // can contain path characters; do not use it as a path segment.
+        let card = hex::encode(ember_core::crypto::sha256(eligible_card?.as_bytes()));
+        Some(
+            receipt
+                .with_added_extension("mtp")
+                .join(format!("{package}-{card}.json")),
+        )
     }
 
     /// Open the store at `path` for one package/card key.
@@ -265,8 +282,7 @@ pub(crate) fn boot(
 ) -> Option<Store> {
     let Some(path) = path else {
         crate::serve_log::out(format_args!(
-            "calibration: none (disabled; set EMBER_MTP_CALIBRATION to carry the dense window, \
-             or no receipt path)"
+            "calibration: none (disabled or no eligible receipt, package and card)"
         ));
         return None;
     };
@@ -303,15 +319,6 @@ pub(crate) fn boot(
     Some(store)
 }
 
-/// [`Store::path`]'s resolver, separated so the opt-in and `--no-receipts`
-/// gates are testable without mutating the process environment.
-fn path_from(receipt: Option<&Path>, override_path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    receipt?;
-    override_path
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-}
-
 /// Whether a record may price this boot's dense arm. `measured_at` is a
 /// receipt fact, not a validity bound: a dense step is a property of the
 /// package/card pair, and the first dense probe of a boot re-measures it.
@@ -324,13 +331,6 @@ fn valid(record: &Record) -> bool {
     }
     let rate = record.tokens as f64 * 1e6 / record.micros as f64;
     rate.is_finite() && (MIN_RATE..=MAX_RATE).contains(&rate)
-}
-
-/// The old receipt-book sibling name, kept for the store's tests. Production
-/// takes the explicit `EMBER_MTP_CALIBRATION` path ([`Store::path`]).
-#[cfg(test)]
-pub(crate) fn default_path(receipt: &Path) -> PathBuf {
-    receipt.with_file_name(CALIBRATION_FILE)
 }
 
 /// Read a book. A missing file, an unknown schema version and a corrupt
@@ -544,37 +544,22 @@ mod tests {
     }
 
     #[test]
-    fn the_record_sits_beside_the_receipt_book() {
+    fn a_receipt_enables_a_package_and_card_specific_sidecar() {
         let receipt = Path::new("/var/cache/ember/payload2-receipts.json");
+        let card = Some("NVIDIA/SM120");
+        let path = Store::path(Some(receipt), "pkg-a", card).unwrap();
         assert_eq!(
-            default_path(receipt),
-            PathBuf::from("/var/cache/ember/mtp-arm-calibration.json")
+            path.parent(),
+            Some(receipt.with_added_extension("mtp").as_path())
         );
-        // The environment override is process-wide, so this pins the default
-        // resolver rather than `Store::path` (which applies the override).
-        assert!(default_path(receipt).ends_with(CALIBRATION_FILE));
-    }
-
-    #[test]
-    fn the_sidecar_is_opt_in_and_needs_a_receipt_path() {
-        let receipt = Path::new("/var/cache/ember/payload2-receipts.json");
-        let over = std::ffi::OsStr::new("/tmp/mtp-arm-calibration.json");
-        assert!(
-            path_from(None, Some(over)).is_none(),
-            "a --no-receipts boot has no sidecar even with the override set"
+        assert_eq!(Store::path(Some(receipt), "pkg-a", card).unwrap(), path);
+        assert_ne!(Store::path(Some(receipt), "pkg-b", card).unwrap(), path);
+        assert_ne!(
+            Store::path(Some(receipt), "pkg-a", Some("SM90")).unwrap(),
+            path
         );
-        assert_eq!(
-            path_from(Some(receipt), Some(over)),
-            Some(PathBuf::from("/tmp/mtp-arm-calibration.json"))
-        );
-        assert!(
-            path_from(Some(receipt), None).is_none(),
-            "unset leaves the first one-lane request on the dense path"
-        );
-        assert!(
-            path_from(Some(receipt), Some(std::ffi::OsStr::new(""))).is_none(),
-            "an empty override is disabled, not the receipt-book sibling"
-        );
+        assert!(Store::path(Some(receipt), "pkg-a", None).is_none());
+        assert!(Store::path(None, "pkg-a", card).is_none());
     }
 
     #[test]

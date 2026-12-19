@@ -1,3 +1,11 @@
+//! Rehoming a failed wave's announced join cohorts (#998 item 5).
+//!
+//! A wholly unadopted join cohort is still the request the front wrote: its
+//! lanes are in every rank's admission queue and no rank launched or answered
+//! them. The failed wave promotes it to the next initial wave; these tests pin
+//! the rank-side requeue and the front-side reclassification. The four-rank
+//! end-to-end proof lives in `serve/tests/survive_wave.rs`.
+
 use super::admission::queued_test_job;
 use super::join::{join_prompt, join_restore_serving, pre_admit_join};
 use super::*;
@@ -121,6 +129,8 @@ fn the_preferred_initial_wave_is_taken_before_an_older_tagged_group() {
             lanes: 2,
         }),
     );
+    // Preferred wave 71 is one lane short: the older complete wave 70 must not
+    // be taken in its place.
     match take_queued_wave_preferred(&mut queue, Some((71, 2)))
         .expect("a preferred wave is announced")
     {

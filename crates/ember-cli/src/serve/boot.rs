@@ -1,6 +1,124 @@
 //! Boot args, GPU/peer parsing, `run_rank_body` and `start_front`; moved out of `serve.rs` unchanged (wave 0).
 use super::*;
 
+/// TCP listen backlog for public and internal serving sockets.
+///
+/// Rust's `TcpListener::bind` hardcodes a backlog of 128 on Unix, which drops
+/// SYNs during C256/C512 connection bursts (512 simultaneous public clients or
+/// 128 internal rank connects) and triggers 1–3 s TCP SYN-retransmit TTFT
+/// spikes. Passing 4,096 asks the kernel for up to `net.core.somaxconn`.
+#[cfg(unix)]
+const SERVING_LISTEN_BACKLOG: libc::c_int = 4096;
+
+/// Bind one Unix TCP listener with an explicit listen backlog.
+#[cfg(unix)]
+fn bind_unix_listener_with_backlog(
+    addr: std::net::SocketAddr,
+    backlog: libc::c_int,
+) -> std::io::Result<std::net::TcpListener> {
+    use std::os::fd::FromRawFd;
+
+    struct FdGuard(libc::c_int);
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            if self.0 >= 0 {
+                // SAFETY: `self.0` is an owned file descriptor not yet transferred.
+                unsafe {
+                    libc::close(self.0);
+                }
+            }
+        }
+    }
+
+    let domain = match addr {
+        std::net::SocketAddr::V4(_) => libc::AF_INET,
+        std::net::SocketAddr::V6(_) => libc::AF_INET6,
+    };
+    #[cfg(target_os = "linux")]
+    let sock_type = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let sock_type = libc::SOCK_STREAM;
+
+    // SAFETY: standard POSIX socket creation; return value checked immediately.
+    let fd = unsafe { libc::socket(domain, sock_type, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut guard = FdGuard(fd);
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: `fd` is a valid open socket descriptor.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+
+    let one: libc::c_int = 1;
+    // SAFETY: `fd` is a valid socket; `one` lives for the duration of the call.
+    if unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            (&raw const one).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let bind_rc = match addr {
+        std::net::SocketAddr::V4(v4) => {
+            // SAFETY: zero-initializing a C POD sockaddr_in is valid on Unix.
+            let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_port = v4.port().to_be();
+            sin.sin_addr = libc::in_addr {
+                s_addr: u32::from_ne_bytes(v4.ip().octets()),
+            };
+            // SAFETY: `sin` matches `AF_INET` and its exact byte size.
+            unsafe {
+                libc::bind(
+                    fd,
+                    (&raw const sin).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                )
+            }
+        }
+        std::net::SocketAddr::V6(v6) => {
+            // SAFETY: zero-initializing a C POD sockaddr_in6 is valid on Unix.
+            let mut sin6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sin6.sin6_port = v6.port().to_be();
+            sin6.sin6_flowinfo = v6.flowinfo();
+            sin6.sin6_addr = libc::in6_addr {
+                s6_addr: v6.ip().octets(),
+            };
+            sin6.sin6_scope_id = v6.scope_id();
+            // SAFETY: `sin6` matches `AF_INET6` and its exact byte size.
+            unsafe {
+                libc::bind(
+                    fd,
+                    (&raw const sin6).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            }
+        }
+    };
+    if bind_rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a bound stream socket.
+    if unsafe { libc::listen(fd, backlog) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    guard.0 = -1;
+    // SAFETY: `fd` is a valid listening TCP socket whose ownership transfers here.
+    Ok(unsafe { std::net::TcpListener::from_raw_fd(fd) })
+}
+
 /// Bind one serving listener.
 ///
 /// A requested port already in use (EADDRINUSE) is a deterministic
@@ -8,8 +126,35 @@ use super::*;
 /// process is gone or the port changes. Any other bind refusal is classified
 /// the same way — the address is part of the command.
 pub(crate) fn bind_serving_listener(bind: &str, port: u16) -> Result<std::net::TcpListener> {
-    std::net::TcpListener::bind((bind, port))
-        .map_err(|error| crate::serve::config_refusal(format!("binding {bind}:{port}: {error}")))
+    #[cfg(unix)]
+    {
+        use std::net::ToSocketAddrs;
+        let addrs = (bind, port).to_socket_addrs().map_err(|error| {
+            crate::serve::config_refusal(format!("binding {bind}:{port}: {error}"))
+        })?;
+        let mut last_err = None;
+        for addr in addrs {
+            match bind_unix_listener_with_backlog(addr, SERVING_LISTEN_BACKLOG) {
+                Ok(listener) => return Ok(listener),
+                Err(error) => last_err = Some(error),
+            }
+        }
+        let error = last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "could not resolve to any addresses",
+            )
+        });
+        Err(crate::serve::config_refusal(format!(
+            "binding {bind}:{port}: {error}"
+        )))
+    }
+    #[cfg(not(unix))]
+    {
+        std::net::TcpListener::bind((bind, port)).map_err(|error| {
+            crate::serve::config_refusal(format!("binding {bind}:{port}: {error}"))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -31,6 +176,20 @@ mod bind_tests {
         );
         drop(held);
         bind_serving_listener("127.0.0.1", port).expect("the port is free again");
+    }
+
+    #[test]
+    fn listener_handles_burst_above_legacy_128_backlog() {
+        let listener = bind_serving_listener("127.0.0.1", 0).expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        let mut clients = Vec::with_capacity(192);
+        for _ in 0..192 {
+            clients.push(std::net::TcpStream::connect(addr).expect("connect burst"));
+        }
+        for _ in 0..192 {
+            let (_stream, _) = listener.accept().expect("accept burst");
+        }
+        drop(clients);
     }
 }
 
@@ -321,11 +480,18 @@ mod peer_spec_tests {
 }
 
 /// The kernel-visible name of rank `rank`'s driver thread.
+///
+/// `/proc/<pid>/task/<tid>/comm` is the only stable join between a rank's
+/// CPU use and its launch-gate position: the four `--gpus` rank drivers are
+/// `thread::scope` children with no other identity, while the Engram workers
+/// already carry `engram-<layer>-mailbox`. A host sample uses this name to
+/// pick one rank for `perf stat` (`tools/host-placement`).
 pub(crate) fn rank_thread_name(rank: usize) -> String {
     format!("ember-rank-{rank}")
 }
 
-/// Spawn one rank's driver on `scope` under [`rank_thread_name`].
+/// Spawn one rank's driver on `scope` under [`rank_thread_name`], lowering
+/// Linux kernel timer slack to 1 ns so rank sync waits avoid 50 us wake stalls.
 pub(crate) fn spawn_rank<'scope, 'env, T>(
     scope: &'scope std::thread::Scope<'scope, 'env>,
     rank: usize,
@@ -336,7 +502,10 @@ where
 {
     std::thread::Builder::new()
         .name(rank_thread_name(rank))
-        .spawn_scoped(scope, body)
+        .spawn_scoped(scope, move || {
+            crate::engram_delivery::tighten_worker_timer_slack();
+            body()
+        })
 }
 
 /// Run one rank's device body, converting a panic into the world abort every
@@ -356,7 +525,11 @@ pub(crate) fn run_rank_body(
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
         Ok(result) => {
             if let Err(e) = &result {
-                world.abort(rank, format!("rank serve failed: {e:#}"));
+                if e.downcast_ref::<crate::serve::ConfigRefusal>().is_some() {
+                    world.abort_config_refusal(rank, format!("rank serve failed: {e:#}"));
+                } else {
+                    world.abort(rank, format!("rank serve failed: {e:#}"));
+                }
             }
             result
         }

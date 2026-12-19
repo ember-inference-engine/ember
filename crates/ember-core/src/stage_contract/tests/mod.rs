@@ -162,6 +162,7 @@
             .collect()
     }
 
+
 #[rustfmt::skip]
 mod staging;
 #[rustfmt::skip]
@@ -171,3 +172,4 @@ mod packed;
 #[rustfmt::skip]
 mod vision;
 mod resident_mask;
+mod compiled_single;

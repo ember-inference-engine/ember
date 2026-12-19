@@ -1,5 +1,6 @@
 //! `ModelDefaults`, the `/metrics` histograms and their Prometheus/JSON renderers; moved out of `serve.rs` unchanged (wave 0).
 use super::*;
+#[cfg(test)]
 use std::fmt::Write as _;
 
 /// Replay the sampling instants without replacing the metrics calculations.
@@ -164,6 +165,12 @@ pub(crate) fn read_model_defaults(package: &Path) -> Result<ModelDefaults> {
 /// Bucket bounds for `ember_time_to_first_token_seconds`: admission to the
 /// first published token. A cold prefill on the 27B packages lands in the
 /// seconds, a warm C32 cohort in the tens of milliseconds.
+///
+/// This is the **lane's** TTFT. The client-visible first-token wait also
+/// includes the time the request queued before admission, which is
+/// `ember_request_queue_wait_seconds`; the C8 join-serialization shape (#456
+/// c23189) is a 45 ms lane TTFT under a 0.05/3.3/6.6/... s client wait, so the
+/// two series are read together.
 pub(crate) const TTFT_BUCKETS: [f64; 12] = [
     0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
 ];
@@ -204,6 +211,12 @@ pub(crate) const STEP_STALL_BUCKETS_US: [f64; 9] = [
 /// A wave boot queues from one batching window (sub-millisecond) to a whole
 /// preceding wave (seconds); the 9.7 s `/metrics` scrape that started this
 /// record queued for 20 s, so the tail deliberately runs past a wave.
+///
+/// The 2.5/10/30 bounds exist for the C8 join-serialization shape (#456
+/// c23189): eight lanes admitted one request apart wait 0.05, 3.3, 6.6, ...,
+/// 23.4 s. Without them five of those eight collapse into one (5, 20] bucket
+/// and the last lands only in `+Inf`, so the 3.36 s spacing that explains the
+/// burst is unreadable from a scrape.
 pub(crate) const QUEUE_WAIT_BUCKETS: [f64; 13] = [
     0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0,
 ];
@@ -287,28 +300,87 @@ pub(crate) const REQUEST_MAX_TOKENS_BUCKETS: [f64; 16] = [
     16_384.0, 65_536.0,
 ];
 
-/// Bucket bounds for `ember_step_device_seconds`: one sampled dense decode
-/// step's graph execution, launch-gate wait excluded. A 1-lane step lands near
-/// 12 ms and a 32-lane step near 28 ms; the sub-millisecond tail is a narrow
-/// per-lane graph.
-pub(crate) const STEP_DEVICE_BUCKETS: [f64; 11] = [
-    0.0005, 0.001, 0.002, 0.003, 0.004, 0.006, 0.008, 0.010, 0.012, 0.016, 0.032,
+/// Bucket bounds for `ember_step_device_seconds`: one decode step or
+/// speculative round's graph execution, launch-gate wait excluded. A 1-lane
+/// Narrow step lands near 4-12 ms; high-concurrency Wide DP4-EP4 decode and
+/// split-verify steps reach 32-256 ms.
+pub(crate) const STEP_DEVICE_BUCKETS: [f64; 14] = [
+    0.0005, 0.001, 0.002, 0.003, 0.004, 0.006, 0.008, 0.010, 0.012, 0.016, 0.032, 0.064, 0.128,
+    0.256,
 ];
 /// Bucket bounds for `ember_step_idle_seconds`: the gap between the previous
 /// step's completion and this step's launch event in which no graph executed.
 /// With the lookahead prefetch on this is a graph-boundary gap (async staging
 /// copies may run in it); without it, it is the host's staging and readback.
 /// Zero is meaningful and gets its own bucket.
-pub(crate) const STEP_IDLE_BUCKETS: [f64; 11] = [
-    0.0, 0.00001, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.002, 0.004, 0.008, 0.016,
+pub(crate) const STEP_IDLE_BUCKETS: [f64; 14] = [
+    0.0, 0.00001, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.002, 0.004, 0.008, 0.016, 0.032,
+    0.064, 0.128,
 ];
 /// Bucket bounds for `ember_step_collective_wait_seconds`: host seconds one
 /// step's launch waited at the world launch gate for its peers. A single-rank
 /// boot installs no gate, so its samples sit in the zero bucket (the host
-/// clock around the no-op call); a rank skew of a few hundred microseconds is
-/// the interesting band.
-pub(crate) const STEP_COLLECTIVE_WAIT_BUCKETS: [f64; 11] = [
-    0.0, 0.000005, 0.00001, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.002, 0.004, 0.008,
+/// clock around the no-op call); a rank skew of a few hundred microseconds to
+/// tens of milliseconds under heavy DP-EP load is the interesting band.
+pub(crate) const STEP_COLLECTIVE_WAIT_BUCKETS: [f64; 13] = [
+    0.0, 0.000005, 0.00001, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.002, 0.004, 0.008, 0.016,
+    0.064,
+];
+
+/// Pre-formatted `le` bucket label strings matching `f64::Display` of each
+/// corresponding bucket-bound array byte-for-byte, avoiding ~225 dynamic
+/// float-to-decimal formats per Prometheus `/metrics` scrape.
+const TTFT_BUCKET_LABELS: [&str; 12] = [
+    "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "30", "60",
+];
+const ITL_BUCKET_LABELS: [&str; 11] = [
+    "0.002", "0.005", "0.01", "0.02", "0.04", "0.08", "0.16", "0.32", "0.64", "1.28", "2.56",
+];
+const DECODE_LANE_BUCKET_LABELS: [&str; 6] = ["1", "2", "4", "8", "16", "32"];
+const ROUND_TOKEN_BUCKET_LABELS: [&str; 11] =
+    ["0", "1", "2", "3", "4", "6", "8", "10", "12", "16", "32"];
+const STEP_PREFILL_TURN_BUCKET_LABELS: [&str; 6] = ["0", "1", "2", "4", "8", "16"];
+const STEP_STALL_BUCKET_LABELS_US: [&str; 9] = [
+    "250", "500", "1000", "2500", "5000", "10000", "25000", "100000", "250000",
+];
+const QUEUE_WAIT_BUCKET_LABELS: [&str; 13] = [
+    "0.0005", "0.001", "0.005", "0.01", "0.05", "0.1", "0.5", "1", "2.5", "5", "10", "20", "30",
+];
+const REQUEST_PREFILL_BUCKET_LABELS: [&str; 10] = [
+    "0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "5",
+];
+const REQUEST_TOKENS_PER_SECOND_BUCKET_LABELS: [&str; 11] = [
+    "10", "25", "50", "100", "200", "400", "800", "1600", "3200", "8000", "20000",
+];
+const REQUEST_CACHED_TOKEN_BUCKET_LABELS: [&str; 10] = [
+    "0", "64", "256", "1024", "4096", "8192", "16384", "32768", "65536", "131072",
+];
+const REQUEST_DURATION_BUCKET_LABELS: [&str; 14] = [
+    "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "30", "60", "120", "300",
+];
+const REQUEST_PROMPT_TOKEN_BUCKET_LABELS: [&str; 17] = [
+    "16", "32", "64", "128", "256", "512", "1024", "2048", "4096", "8192", "16384", "32768",
+    "65536", "131072", "262144", "524288", "1048576",
+];
+const REQUEST_COMPLETION_TOKEN_BUCKET_LABELS: [&str; 17] = REQUEST_PROMPT_TOKEN_BUCKET_LABELS;
+const REQUEST_CACHED_SHARE_BUCKET_LABELS: [&str; 9] = [
+    "0", "0.1", "0.25", "0.5", "0.75", "0.9", "0.95", "0.99", "1",
+];
+const REQUEST_MAX_TOKENS_BUCKET_LABELS: [&str; 16] = [
+    "1", "2", "4", "8", "9", "10", "16", "32", "64", "128", "256", "512", "1024", "4096", "16384",
+    "65536",
+];
+const STEP_DEVICE_BUCKET_LABELS: [&str; 14] = [
+    "0.0005", "0.001", "0.002", "0.003", "0.004", "0.006", "0.008", "0.01", "0.012", "0.016",
+    "0.032", "0.064", "0.128", "0.256",
+];
+const STEP_IDLE_BUCKET_LABELS: [&str; 14] = [
+    "0", "0.00001", "0.00005", "0.0001", "0.00025", "0.0005", "0.001", "0.002", "0.004", "0.008",
+    "0.016", "0.032", "0.064", "0.128",
+];
+const STEP_COLLECTIVE_WAIT_BUCKET_LABELS: [&str; 13] = [
+    "0", "0.000005", "0.00001", "0.00005", "0.0001", "0.00025", "0.0005", "0.001", "0.002",
+    "0.004", "0.008", "0.016", "0.064",
 ];
 
 /// A fixed-bucket Prometheus histogram. Counts are cumulative (`le`), the sum
@@ -399,10 +471,18 @@ impl LazyDigest {
         self.get_or_init_mut().observe(record, now);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn render_json(&self, now: std::time::Instant) -> serde_json::Value {
         match self.0.as_deref() {
             Some(digest) => digest.render_json(now),
             None => crate::serve::digest::Digest::default().render_json(now),
+        }
+    }
+
+    pub(crate) fn render_json_string(&self, now: std::time::Instant) -> String {
+        match self.0.as_deref() {
+            Some(digest) => digest.render_json_string(now),
+            None => crate::serve::digest::Digest::default().render_json_string(now),
         }
     }
 }
@@ -417,15 +497,23 @@ pub(crate) struct Metrics {
     /// borrowing the rest of `Serving`. It must read zero when the server is
     /// idle; a non-zero value after the last reply is a leaked request.
     pub(crate) active_requests: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Generation lanes currently in the decode phase (at least one output
+    /// token generated/published). Shared via `Arc` with [`ActiveRequests`] so
+    /// every exit path lowers it without leaks.
+    pub(crate) active_decode_lanes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Admitted generation lanes still waiting for or executing prefill before
+    /// entering decode. Added to `ember_admission_queue_depth` when rendering
+    /// `ember_queued_prefill_lanes`.
+    pub(crate) active_prefill_lanes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The opt-in per-request JSONL log (`--request-log`). `None` on the
     /// default boot, where [`finish_request`] only writes the counters and the
     /// `[ request ]` line.
-    pub(crate) request_log: Option<std::sync::Arc<crate::request_capture::RequestLog>>,
+    pub(crate) request_log: Option<std::sync::Arc<crate::dogfood::RequestLog>>,
     /// Local generation journal. Only the serving leader writes client records.
     pub(crate) journal: Option<std::sync::Arc<super::journal::Journal>>,
     /// Streamed replies whose client disconnected before the tail. Decoding is
     /// stopped and the request's leases are released; the completion is bounded
-    /// by the tokens already produced.
+    /// by the tokens already produced (`docs/94`).
     pub(crate) offline_completions: u64,
     /// Malformed reads detected by the poll front and answered by its rejection
     /// pool; shared with the front so `ember_errors_total` counts them without
@@ -483,9 +571,9 @@ pub(crate) struct Metrics {
     /// Of those, the ladders whose store snapshot is not the prompt end, so a
     /// separate prefill rung after the snapshot samples the first token (the
     /// split's closing rung). Exact-continue turns with render evidence
-    /// snapshot at the prompt end and take none.
+    /// snapshot at the prompt end and take none (docs/1032).
     pub(crate) mtp_prefill_closing_rungs: u64,
-    /// reply-continuation decode-end rows stored.
+    /// reply-continuation decode-end rows stored (docs/1049-reply-continue.md).
     pub(crate) reply_rows_stored: u64,
     /// Reply tokens those rows hold past their exact prompt end (G − 1 each).
     pub(crate) reply_tokens_stored: u64,
@@ -572,6 +660,10 @@ pub(crate) struct Metrics {
     /// release, in ring allocations and finished turns. Not published; the
     /// ladder report reads a window's account as a difference of snapshots.
     pub(crate) row_release_ages: std::collections::BTreeMap<&'static str, RowReleaseAges>,
+    /// Admissions whose row epoch did not advance the physical slot's previous
+    /// epoch. The issuer is per-slot and monotonic, so this is structurally
+    /// zero; a non-zero value names an ownership defect like docs/384 and is
+    /// the host witness for a prefill that cannot publish.
     pub(crate) admission_generation_regressions: u64,
     pub(crate) prefill_seconds: f64,
     pub(crate) decode_seconds: f64,
@@ -674,15 +766,15 @@ pub(crate) struct Metrics {
     /// last width the boot ran at, not a live counter; `ember_decode_lanes` is
     /// the distribution.
     pub(crate) decode_step_lanes: u64,
-    /// Seconds of graph execution in one sampled dense decode step
-    /// (`EMBER_STEP_TIMELINE`), launch-gate wait excluded.
-    pub(crate) step_device_seconds: Histogram<11>,
+    /// Seconds of graph execution in one decode step or speculative round,
+    /// launch-gate wait excluded.
+    pub(crate) step_device_seconds: Histogram<14>,
     /// Seconds the device stream was idle between the previous step's
-    /// completion and this sampled step's launch event.
-    pub(crate) step_idle_seconds: Histogram<11>,
-    /// Host seconds one sampled step's launch waited at the world launch gate
-    /// for its peers: the per-step rank collective. Zero on a single-rank boot.
-    pub(crate) step_collective_wait_seconds: Histogram<11>,
+    /// completion and this step's launch event.
+    pub(crate) step_idle_seconds: Histogram<14>,
+    /// Host seconds one step's launch waited at the world launch gate for its
+    /// peers: the per-step rank collective. Zero on a single-rank boot.
+    pub(crate) step_collective_wait_seconds: Histogram<13>,
     /// Gate wait over the sampled step's interval (idle + gate + graph), as of
     /// the last sampled step. A snapshot gauge, like `decode_step_lanes`.
     pub(crate) step_collective_wait_share: f64,
@@ -690,6 +782,17 @@ pub(crate) struct Metrics {
     /// `None` on a boot without full Engram delivery: no series is rendered,
     /// because a zero would claim gathers that ran without a fault.
     pub(crate) engram_gather: Option<std::sync::Arc<crate::engram_delivery::EngramGatherCounters>>,
+    /// World-wide registry of local ranks' Engram gather counters so `/metrics`
+    /// on rank 0 aggregates gathers, rows, latencies, and major page faults
+    /// across all local ranks instead of reporting only rank 0's partition.
+    pub(crate) engram_gather_registry:
+        Option<std::sync::Arc<crate::engram_delivery::EngramGatherRegistry>>,
+    /// Lock-free resident/reclaimable page gauges for `DualModePeerBlockCache`.
+    pub(crate) peer_block_cache:
+        Option<std::sync::Arc<crate::dual_mode::peer_block_cache::PeerBlockCacheMetrics>>,
+    pub(crate) phase: std::sync::Arc<super::phase_metrics::PhaseCounters>,
+    pub(crate) dual_mode: Option<super::phase_metrics::DualModeMetricsHandle>,
+    pub(crate) wide_rebalance: Option<super::phase_metrics::WideRebalanceMetricsHandle>,
 }
 
 impl Metrics {
@@ -700,6 +803,8 @@ impl Metrics {
         Self {
             requests: self.requests,
             active_requests: std::sync::Arc::clone(&self.active_requests),
+            active_decode_lanes: std::sync::Arc::clone(&self.active_decode_lanes),
+            active_prefill_lanes: std::sync::Arc::clone(&self.active_prefill_lanes),
             request_log: None,
             journal: None,
             offline_completions: self.offline_completions,
@@ -777,6 +882,11 @@ impl Metrics {
             step_collective_wait_seconds: self.step_collective_wait_seconds.clone(),
             step_collective_wait_share: self.step_collective_wait_share,
             engram_gather: None,
+            engram_gather_registry: None,
+            peer_block_cache: None,
+            phase: std::sync::Arc::clone(&self.phase),
+            dual_mode: None,
+            wide_rebalance: None,
         }
     }
 }
@@ -793,13 +903,17 @@ pub(crate) struct EngramGatherSnapshot {
 }
 
 impl EngramGatherSnapshot {
-    fn from_counters(gather: &crate::engram_delivery::EngramGatherCounters) -> Self {
-        Self {
-            histogram: gather.histogram(),
-            max_seconds: gather.max_seconds(),
-            rows: gather.rows(),
-            major_faults: gather.major_faults(),
-        }
+    fn from_metrics(m: &Metrics) -> Option<Self> {
+        let agg = crate::engram_delivery::EngramGatherCounters::aggregate(
+            m.engram_gather.as_ref(),
+            m.engram_gather_registry.as_deref(),
+        )?;
+        Some(Self {
+            histogram: agg.histogram,
+            max_seconds: agg.max_seconds,
+            rows: agg.rows,
+            major_faults: agg.major_faults,
+        })
     }
 }
 
@@ -809,6 +923,8 @@ impl EngramGatherSnapshot {
 struct MetricsLiveReadings {
     malformed_reads: u64,
     active_requests: u64,
+    active_decode_lanes: u64,
+    active_prefill_lanes: u64,
     queue_rejections: u64,
     pending_jobs: usize,
     admission_waves: u64,
@@ -817,6 +933,10 @@ struct MetricsLiveReadings {
     admission_waited_us_max: u64,
     journal_counters: Option<[(&'static str, &'static str, u64); 3]>,
     engram_gather: Option<EngramGatherSnapshot>,
+    peer_block_cache_pages: Option<(u64, u64)>,
+    phase: super::phase_metrics::PhaseMetricsSnapshot,
+    dual_mode: Option<super::phase_metrics::DualModeMetricsSnapshot>,
+    wide_rebalance: Option<super::dp_ep_wave::WideRebalanceStats>,
 }
 
 impl MetricsLiveReadings {
@@ -824,6 +944,12 @@ impl MetricsLiveReadings {
         Self {
             malformed_reads: m.malformed_reads.load(std::sync::atomic::Ordering::Relaxed),
             active_requests: m.active_requests.load(std::sync::atomic::Ordering::Relaxed),
+            active_decode_lanes: m
+                .active_decode_lanes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            active_prefill_lanes: m
+                .active_prefill_lanes
+                .load(std::sync::atomic::Ordering::Relaxed),
             queue_rejections: QUEUE_REJECTIONS.load(std::sync::atomic::Ordering::Relaxed),
             pending_jobs: PENDING_JOBS.load(std::sync::atomic::Ordering::SeqCst),
             admission_waves: ADMISSION_WAVES.load(std::sync::atomic::Ordering::Relaxed),
@@ -833,10 +959,20 @@ impl MetricsLiveReadings {
             admission_waited_us_max: ADMISSION_WAITED_US_MAX
                 .load(std::sync::atomic::Ordering::Relaxed),
             journal_counters: m.journal.as_deref().map(super::journal::Journal::counters),
-            engram_gather: m
-                .engram_gather
+            engram_gather: EngramGatherSnapshot::from_metrics(m),
+            peer_block_cache_pages: m
+                .peer_block_cache
                 .as_deref()
-                .map(EngramGatherSnapshot::from_counters),
+                .map(crate::dual_mode::peer_block_cache::PeerBlockCacheMetrics::snapshot),
+            phase: m.phase.snapshot(),
+            dual_mode: m
+                .dual_mode
+                .as_ref()
+                .map(super::phase_metrics::DualModeMetricsHandle::snapshot),
+            wide_rebalance: m
+                .wide_rebalance
+                .as_ref()
+                .map(super::phase_metrics::WideRebalanceMetricsHandle::snapshot),
         }
     }
 }
@@ -845,7 +981,7 @@ impl MetricsLiveReadings {
 /// text and JSON formatting run lazily on the front thread only when scraped.
 #[derive(Debug, Clone)]
 pub(crate) struct MetricsSnapshotInput {
-    metrics: Metrics,
+    pub(super) metrics: Metrics,
     readings: MetricsLiveReadings,
     pool_stats: Option<ember_core::page_pool::PagePoolStats>,
     prefix: Option<PrefixMetricsView>,
@@ -876,10 +1012,17 @@ impl MetricsSnapshotInput {
         }
     }
 
-    pub(crate) fn render_prometheus(&self) -> String {
+    pub(crate) fn pending_jobs(&self) -> usize {
+        self.readings.pending_jobs
+    }
+
+    pub(crate) fn render_prometheus_with_pending(&self, pending_jobs: usize) -> String {
+        let mut readings = self.readings.clone();
+        readings.pending_jobs = pending_jobs;
+        readings.phase = self.metrics.phase.snapshot();
         let mut body = render_metrics_body_with_readings(
             &self.metrics,
-            &self.readings,
+            &readings,
             self.pool_stats,
             self.prefix.as_ref(),
             self.hygiene,
@@ -895,10 +1038,41 @@ impl MetricsSnapshotInput {
         body
     }
 
-    pub(crate) fn render_json_string(&self) -> String {
-        let mut body = render_metrics_json_with_readings(
+    pub(crate) fn render_json_string_with_pending(&self, pending_jobs: usize) -> String {
+        let mut readings = self.readings.clone();
+        readings.pending_jobs = pending_jobs;
+        readings.phase = self.metrics.phase.snapshot();
+        let mut out = String::with_capacity(12 * 1024);
+        out.push('{');
+        let has_fields = write_metrics_json_fields_with_readings(
+            &mut out,
             &self.metrics,
-            &self.readings,
+            &readings,
+            self.pool_stats,
+            self.prefix.as_ref(),
+            self.hygiene,
+            self.front,
+            EngramResidentCounters::default(),
+        );
+        let has_fields = match self.summary.as_ref() {
+            Some(summary) => summary.write_json_entries(&mut out, has_fields),
+            None => has_fields,
+        };
+        if let Some(perf) = self.perf.as_ref() {
+            perf.write_json_entries(&mut out, has_fields);
+        }
+        out.push('}');
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn render_dom_json_with_pending(&self, pending_jobs: usize) -> serde_json::Value {
+        let mut readings = self.readings.clone();
+        readings.pending_jobs = pending_jobs;
+        readings.phase = self.metrics.phase.snapshot();
+        let mut dom = render_metrics_json_with_readings(
+            &self.metrics,
+            &readings,
             self.pool_stats,
             self.prefix.as_ref(),
             self.hygiene,
@@ -906,12 +1080,12 @@ impl MetricsSnapshotInput {
             EngramResidentCounters::default(),
         );
         if let Some(summary) = self.summary.as_ref() {
-            summary.render_json(&mut body);
+            summary.render_json(&mut dom);
         }
         if let Some(perf) = self.perf.as_ref() {
-            perf.render_json(&mut body);
+            perf.render_json(&mut dom);
         }
-        body.to_string()
+        dom
     }
 }
 
@@ -1059,8 +1233,14 @@ pub(crate) fn finish_request(metrics: &mut Metrics, record: &crate::serve_log::R
 }
 
 /// The in-memory digest document behind `GET /v1/ember/digest`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn digest_json(metrics: &Metrics) -> serde_json::Value {
     metrics.digest.render_json(std::time::Instant::now())
+}
+
+/// Direct zero-DOM JSON rendering of `GET /v1/ember/digest`.
+pub(crate) fn digest_json_string(metrics: &Metrics) -> String {
+    metrics.digest.render_json_string(std::time::Instant::now())
 }
 
 /// The generation requests active on this rank right now, for the log's lane
@@ -1199,6 +1379,12 @@ pub(crate) fn record_gate_degrade(metrics: &mut Metrics, reason: crate::rank_gro
 }
 
 /// Merge the fields a step writes while `Serving.metrics` is moved out.
+///
+/// The continuous driver takes `self.metrics` before the decode closure, so a
+/// step's observations land on the temporary instance. Every per-step field
+/// must be folded back here or `/metrics` reads zero on the production path
+/// (the #526/#3402 defect); the step timeline adds three histograms and one
+/// gauge to that set, and the world decode gate's degrade counter is another.
 #[cfg(test)]
 pub(crate) fn merge_step_metrics(metrics: &mut Metrics, stepped: &Metrics) {
     metrics.offline_completions = metrics
@@ -1237,6 +1423,7 @@ pub(crate) fn merge_step_metrics(metrics: &mut Metrics, stepped: &Metrics) {
     metrics.decode_rounds = metrics.decode_rounds.saturating_add(stepped.decode_rounds);
     metrics.decode_round_seconds += stepped.decode_round_seconds;
     metrics.decode_step_lanes = stepped.decode_step_lanes;
+    metrics.step_stall_us.absorb(&stepped.step_stall_us);
     metrics
         .step_device_seconds
         .absorb(&stepped.step_device_seconds);
@@ -1268,10 +1455,55 @@ pub(crate) fn record_timing(
             .time_to_first_token_seconds
             .observe(ttft_ms / 1000.0, &TTFT_BUCKETS);
     }
-    for itl_ms in &timing.itl_ms {
-        metrics
-            .inter_token_seconds
-            .observe(itl_ms / 1000.0, &ITL_BUCKETS);
+    let n = timing.itl_ms.len();
+    if n > 0 {
+        const _: () = assert!(ITL_BUCKETS.len() == 11);
+        let hist = &mut metrics.inter_token_seconds;
+        hist.count += n as u64;
+        let mut sum = hist.sum;
+        // Branchless register-resident bucket accumulation over all 11 fixed
+        // `ITL_BUCKETS` thresholds: eliminates per-token memory RMWs into
+        // `hist.buckets` and avoids branch mispredictions across mixed/random
+        // ITL spreads while matching `Histogram::observe` bit-for-bit (including
+        // `NaN`, `±Inf`, `-0.0`, and exact boundary edges).
+        let mut c0 = 0u64;
+        let mut c1 = 0u64;
+        let mut c2 = 0u64;
+        let mut c3 = 0u64;
+        let mut c4 = 0u64;
+        let mut c5 = 0u64;
+        let mut c6 = 0u64;
+        let mut c7 = 0u64;
+        let mut c8 = 0u64;
+        let mut c9 = 0u64;
+        let mut c10 = 0u64;
+        for &itl_ms in &timing.itl_ms {
+            let v = itl_ms / 1000.0;
+            sum += v;
+            c0 += u64::from(v <= ITL_BUCKETS[0]);
+            c1 += u64::from(v <= ITL_BUCKETS[1]);
+            c2 += u64::from(v <= ITL_BUCKETS[2]);
+            c3 += u64::from(v <= ITL_BUCKETS[3]);
+            c4 += u64::from(v <= ITL_BUCKETS[4]);
+            c5 += u64::from(v <= ITL_BUCKETS[5]);
+            c6 += u64::from(v <= ITL_BUCKETS[6]);
+            c7 += u64::from(v <= ITL_BUCKETS[7]);
+            c8 += u64::from(v <= ITL_BUCKETS[8]);
+            c9 += u64::from(v <= ITL_BUCKETS[9]);
+            c10 += u64::from(v <= ITL_BUCKETS[10]);
+        }
+        hist.sum = sum;
+        hist.buckets[0] += c0;
+        hist.buckets[1] += c1;
+        hist.buckets[2] += c2;
+        hist.buckets[3] += c3;
+        hist.buckets[4] += c4;
+        hist.buckets[5] += c5;
+        hist.buckets[6] += c6;
+        hist.buckets[7] += c7;
+        hist.buckets[8] += c8;
+        hist.buckets[9] += c9;
+        hist.buckets[10] += c10;
     }
 }
 
@@ -1296,6 +1528,9 @@ pub(crate) struct PrefixMetricsView {
     pub(crate) tickets_tracked: u64,
     /// Snapshot rows reserved by live requests but not yet published.
     pub(crate) snapshot_rows_reserved: u64,
+    /// Unique KV pool page ids excluded by owned snapshots (live cached rows
+    /// plus in-flight reserved snapshot rows).
+    pub(crate) snapshot_backing_pages: u64,
     pub(crate) pinned_pages: u64,
     /// Whether the `/metrics` document also carries the session-cache series.
     /// False for `--prefix-cache` alone, so that document stays byte-identical.
@@ -1479,98 +1714,155 @@ fn render_metrics_body_with_readings(
     front: front::FrontMetrics,
     resident: EngramResidentCounters,
 ) -> String {
+    use crate::protocols::{push_f64_fixed6_str, push_u64_str};
     let connections_active_metric = front::connections_active_metric(front);
-    let mut body = String::with_capacity(24 * 1024);
-    let _ = write!(
-        body,
+    let mut body = String::with_capacity(40 * 1024);
+    body.push_str(
         "# HELP ember_requests_total Requests whose answer reached the client (a batch lane ended by its own typed terminal counts; a batch abort or a post-header joiner prepare failure without a world fact does not).\n\
          # TYPE ember_requests_total counter\n\
-         ember_requests_total {}\n\
-         # TYPE ember_prompt_tokens_total counter\n\
-         ember_prompt_tokens_total {}\n\
-         # TYPE ember_completion_tokens_total counter\n\
-         ember_completion_tokens_total {}\n\
-         # TYPE ember_cached_tokens_total counter\n\
-         ember_cached_tokens_total {}\n\
-         # TYPE ember_image_requests_total counter\n\
-         ember_image_requests_total {}\n\
-         # HELP ember_errors_total Requests rejected or failed, counted once.\n\
+         ember_requests_total ",
+    );
+    push_u64_str(&mut body, m.requests);
+    body.push_str("\n# TYPE ember_prompt_tokens_total counter\nember_prompt_tokens_total ");
+    push_u64_str(&mut body, m.prompt_tokens);
+    body.push_str("\n# TYPE ember_completion_tokens_total counter\nember_completion_tokens_total ");
+    push_u64_str(&mut body, m.completion_tokens);
+    body.push_str("\n# TYPE ember_cached_tokens_total counter\nember_cached_tokens_total ");
+    push_u64_str(&mut body, m.cached_tokens);
+    body.push_str("\n# TYPE ember_image_requests_total counter\nember_image_requests_total ");
+    push_u64_str(&mut body, m.image_requests);
+    body.push_str(
+        "\n# HELP ember_errors_total Requests rejected or failed, counted once.\n\
          # TYPE ember_errors_total counter\n\
-         ember_errors_total {}\n\
-         # HELP ember_active_requests Generation requests currently being served.\n\
+         ember_errors_total ",
+    );
+    push_u64_str(&mut body, m.errors + readings.malformed_reads);
+    body.push_str(
+        "\n# HELP ember_active_requests Generation requests currently being served.\n\
          # TYPE ember_active_requests gauge\n\
-         ember_active_requests {}\n\
-         # HELP ember_offline_completions_total Streamed replies stopped because the client left.\n\
+         ember_active_requests ",
+    );
+    push_u64_str(&mut body, readings.active_requests);
+    body.push_str(
+        "\n# HELP ember_active_decode_lanes Generation lanes currently in the decode phase.\n\
+         # TYPE ember_active_decode_lanes gauge\n\
+         ember_active_decode_lanes ",
+    );
+    push_u64_str(&mut body, readings.active_decode_lanes);
+    body.push_str(
+        "\n# HELP ember_queued_prefill_lanes Generation requests waiting for or executing prefill before first token (held prefill lanes plus admission queue).\n\
+         # TYPE ember_queued_prefill_lanes gauge\n\
+         ember_queued_prefill_lanes ",
+    );
+    push_u64_str(
+        &mut body,
+        readings
+            .active_prefill_lanes
+            .saturating_add(readings.pending_jobs as u64),
+    );
+    body.push_str(
+        "\n# HELP ember_offline_completions_total Streamed replies stopped because the client left.\n\
          # TYPE ember_offline_completions_total counter\n\
-         ember_offline_completions_total {}\n\
-         # HELP ember_gate_degraded_total Completed world decode-gate degradations: the ranks intended different graphs over identical dense inputs, unanimously ran the dense fallback, and it finished (counted once, by rank 0).\n\
+         ember_offline_completions_total ",
+    );
+    push_u64_str(&mut body, m.offline_completions);
+    body.push_str(
+        "\n# HELP ember_gate_degraded_total Completed world decode-gate degradations: the ranks intended different graphs over identical dense inputs, unanimously ran the dense fallback, and it finished (counted once, by rank 0).\n\
          # TYPE ember_gate_degraded_total counter\n\
-         ember_gate_degraded_total {}\n\
-         # HELP ember_admission_generation_regressions_total Admissions whose row epoch did not advance its physical slot.\n\
+         ember_gate_degraded_total ",
+    );
+    push_u64_str(&mut body, m.gate_degraded_total);
+    body.push_str(
+        "\n# HELP ember_admission_generation_regressions_total Admissions whose row epoch did not advance its physical slot.\n\
          # TYPE ember_admission_generation_regressions_total counter\n\
-         ember_admission_generation_regressions_total {}\n\
-         # TYPE ember_prefill_seconds gauge\n\
-         ember_prefill_seconds {:.6}\n\
-         # TYPE ember_decode_seconds gauge\n\
-         ember_decode_seconds {:.6}\n\
-         # HELP ember_queue_rejections_total Admission-queue overflow responses (429).\n\
+         ember_admission_generation_regressions_total ",
+    );
+    push_u64_str(&mut body, m.admission_generation_regressions);
+    body.push_str("\n# TYPE ember_prefill_seconds gauge\nember_prefill_seconds ");
+    push_f64_fixed6_str(&mut body, m.prefill_seconds);
+    body.push_str("\n# TYPE ember_decode_seconds gauge\nember_decode_seconds ");
+    push_f64_fixed6_str(&mut body, m.decode_seconds);
+    body.push_str(
+        "\n# HELP ember_queue_rejections_total Admission-queue overflow responses (429).\n\
          # TYPE ember_queue_rejections_total counter\n\
-         ember_queue_rejections_total {}\n\
-         # HELP ember_connections_active Connections currently reading a request.\n\
-         # TYPE ember_connections_active gauge\n\
-         {} {}\n\
-         # HELP ember_connection_rejections_total Connections refused at accept with a 429.\n\
+         ember_queue_rejections_total ",
+    );
+    push_u64_str(&mut body, readings.queue_rejections);
+    body.push_str(
+        "\n# HELP ember_connections_active Connections currently reading a request.\n\
+         # TYPE ember_connections_active gauge\n",
+    );
+    body.push_str(connections_active_metric);
+    body.push(' ');
+    push_u64_str(&mut body, front.connections_active as u64);
+    body.push_str(
+        "\n# HELP ember_connection_rejections_total Connections refused at accept with a 429.\n\
          # TYPE ember_connection_rejections_total counter\n\
-         ember_connection_rejections_total {}\n\
-         # HELP ember_connection_rejections_dropped_total Refused connections whose 429 could not be queued.\n\
+         ember_connection_rejections_total ",
+    );
+    push_u64_str(&mut body, front.connection_rejections);
+    body.push_str(
+        "\n# HELP ember_connection_rejections_dropped_total Refused connections whose 429 could not be queued.\n\
          # TYPE ember_connection_rejections_dropped_total counter\n\
-         ember_connection_rejections_dropped_total {}\n\
-         # HELP ember_http_timeouts_total Incomplete requests closed at the read deadline.\n\
+         ember_connection_rejections_dropped_total ",
+    );
+    push_u64_str(&mut body, front.connection_rejections_dropped);
+    body.push_str(
+        "\n# HELP ember_http_timeouts_total Incomplete requests closed at the read deadline.\n\
          # TYPE ember_http_timeouts_total counter\n\
-         ember_http_timeouts_total {}\n\
-         # HELP ember_admission_queue_depth Jobs currently reserved in the pending bound.\n\
+         ember_http_timeouts_total ",
+    );
+    push_u64_str(&mut body, front.http_timeouts);
+    body.push_str(
+        "\n# HELP ember_admission_queue_depth Jobs currently reserved in the pending bound.\n\
          # TYPE ember_admission_queue_depth gauge\n\
-         ember_admission_queue_depth {}\n\
-         # HELP ember_admission_waves_total Dispatch waves launched from the admission queue.\n\
+         ember_admission_queue_depth ",
+    );
+    push_u64_str(&mut body, readings.pending_jobs as u64);
+    body.push_str(
+        "\n# HELP ember_admission_waves_total Dispatch waves launched from the admission queue.\n\
          # TYPE ember_admission_waves_total counter\n\
-         ember_admission_waves_total {}\n\
-         # HELP ember_admission_wave_lanes_total Lanes dispatched across all waves.\n\
+         ember_admission_waves_total ",
+    );
+    push_u64_str(&mut body, readings.admission_waves);
+    body.push_str(
+        "\n# HELP ember_admission_wave_lanes_total Lanes dispatched across all waves.\n\
          # TYPE ember_admission_wave_lanes_total counter\n\
-         ember_admission_wave_lanes_total {}\n\
-         # HELP ember_admission_waited_microseconds_total Sum of each wave's oldest-job wait.\n\
+         ember_admission_wave_lanes_total ",
+    );
+    push_u64_str(&mut body, readings.admission_wave_lanes);
+    body.push_str(
+        "\n# HELP ember_admission_waited_microseconds_total Sum of each wave's oldest-job wait.\n\
          # TYPE ember_admission_waited_microseconds_total counter\n\
-         ember_admission_waited_microseconds_total {}\n\
-         # HELP ember_admission_waited_microseconds_max Longest oldest-job wait at a launch.\n\
+         ember_admission_waited_microseconds_total ",
+    );
+    push_u64_str(&mut body, readings.admission_waited_us_total);
+    body.push_str(
+        "\n# HELP ember_admission_waited_microseconds_max Longest oldest-job wait at a launch.\n\
          # TYPE ember_admission_waited_microseconds_max gauge\n\
-         ember_admission_waited_microseconds_max {}\n",
-        m.requests,
-        m.prompt_tokens,
-        m.completion_tokens,
-        m.cached_tokens,
-        m.image_requests,
-        m.errors + readings.malformed_reads,
-        readings.active_requests,
-        m.offline_completions,
-        m.gate_degraded_total,
-        m.admission_generation_regressions,
-        m.prefill_seconds,
-        m.decode_seconds,
-        readings.queue_rejections,
-        connections_active_metric,
-        front.connections_active,
-        front.connection_rejections,
-        front.connection_rejections_dropped,
-        front.http_timeouts,
-        readings.pending_jobs,
-        readings.admission_waves,
-        readings.admission_wave_lanes,
-        readings.admission_waited_us_total,
-        readings.admission_waited_us_max
+         ember_admission_waited_microseconds_max ",
+    );
+    push_u64_str(&mut body, readings.admission_waited_us_max);
+    body.push('\n');
+    super::phase_metrics::render_prometheus(
+        &mut body,
+        m,
+        readings.phase,
+        readings.dual_mode,
+        readings.wide_rebalance,
     );
     push_latency_histograms(&mut body, m);
     if let Some(counters) = readings.journal_counters {
         for (name, kind, value) in counters {
-            let _ = writeln!(body, "# TYPE {name} {kind}\n{name} {value}");
+            body.push_str("# TYPE ");
+            body.push_str(name);
+            body.push(' ');
+            body.push_str(kind);
+            body.push('\n');
+            body.push_str(name);
+            body.push(' ');
+            push_u64_str(&mut body, value);
+            body.push('\n');
         }
     }
     push_gate_degrade_reasons(&mut body, &m.gate_degraded_by_reason);
@@ -1592,49 +1884,81 @@ fn render_metrics_body_with_readings(
         push_engram_resident_metrics(&mut body, resident);
         return body;
     };
-    let _ = write!(
-        body,
+    body.push_str(
         "# HELP ember_kv_pool_capacity_pages Fixed KV page capacity.\n\
          # TYPE ember_kv_pool_capacity_pages gauge\n\
-         ember_kv_pool_capacity_pages {}\n\
-         # HELP ember_kv_pool_used_pages Pages currently leased by requests.\n\
-         # TYPE ember_kv_pool_used_pages gauge\n\
-         ember_kv_pool_used_pages {}\n\
-         # HELP ember_kv_pool_free_pages Pages available for a lease.\n\
-         # TYPE ember_kv_pool_free_pages gauge\n\
-         ember_kv_pool_free_pages {}\n\
-         # HELP ember_kv_pool_watermark_pages Peak leased pages since boot.\n\
-         # TYPE ember_kv_pool_watermark_pages gauge\n\
-         ember_kv_pool_watermark_pages {}\n\
-         # HELP ember_kv_pool_request_pages_last Pages leased by the most recent request.\n\
-         # TYPE ember_kv_pool_request_pages_last gauge\n\
-         ember_kv_pool_request_pages_last {}\n\
-         # HELP ember_kv_pool_request_pages_max Largest page count any request leased.\n\
-         # TYPE ember_kv_pool_request_pages_max gauge\n\
-         ember_kv_pool_request_pages_max {}\n\
-         # HELP ember_kv_pool_requests_total Requests that took a page lease.\n\
-         # TYPE ember_kv_pool_requests_total counter\n\
-         ember_kv_pool_requests_total {}\n\
-         # HELP ember_kv_pool_pages_leased_total Pages granted over all leases.\n\
-         # TYPE ember_kv_pool_pages_leased_total counter\n\
-         ember_kv_pool_pages_leased_total {}\n\
-         # HELP ember_kv_pool_exhausted_total Page leases refused for want of free pages (admission or decode growth).\n\
-         # TYPE ember_kv_pool_exhausted_total counter\n\
-         ember_kv_pool_exhausted_total {}\n\
-         # HELP ember_kv_pool_growth_ended_total Live lanes ended at length because the world could not fund their next page.\n\
-         # TYPE ember_kv_pool_growth_ended_total counter\n\
-         ember_kv_pool_growth_ended_total {}\n",
-        p.capacity,
-        p.in_use,
-        p.free,
-        p.watermark,
-        p.last_lease_pages,
-        p.max_lease_pages,
-        p.leases,
-        p.pages_leased,
-        p.refusals,
-        m.kv_pool_growth_ended,
+         ember_kv_pool_capacity_pages ",
     );
+    push_u64_str(&mut body, p.capacity as u64);
+    body.push_str(
+        "\n# HELP ember_kv_pool_used_pages Pages currently leased by requests.\n\
+         # TYPE ember_kv_pool_used_pages gauge\n\
+         ember_kv_pool_used_pages ",
+    );
+    push_u64_str(&mut body, p.in_use as u64);
+    body.push_str(
+        "\n# HELP ember_kv_pool_free_pages Pages available for a lease.\n\
+         # TYPE ember_kv_pool_free_pages gauge\n\
+         ember_kv_pool_free_pages ",
+    );
+    push_u64_str(&mut body, p.free as u64);
+    body.push_str(
+        "\n# HELP ember_kv_pool_watermark_pages Peak leased pages since boot.\n\
+         # TYPE ember_kv_pool_watermark_pages gauge\n\
+         ember_kv_pool_watermark_pages ",
+    );
+    push_u64_str(&mut body, p.watermark as u64);
+    body.push_str(
+        "\n# HELP ember_kv_pool_request_pages_last Pages leased by the most recent request.\n\
+         # TYPE ember_kv_pool_request_pages_last gauge\n\
+         ember_kv_pool_request_pages_last ",
+    );
+    push_u64_str(&mut body, p.last_lease_pages as u64);
+    body.push_str(
+        "\n# HELP ember_kv_pool_request_pages_max Largest page count any request leased.\n\
+         # TYPE ember_kv_pool_request_pages_max gauge\n\
+         ember_kv_pool_request_pages_max ",
+    );
+    push_u64_str(&mut body, p.max_lease_pages as u64);
+    body.push_str(
+        "\n# HELP ember_kv_pool_requests_total Requests that took a page lease.\n\
+         # TYPE ember_kv_pool_requests_total counter\n\
+         ember_kv_pool_requests_total ",
+    );
+    push_u64_str(&mut body, p.leases);
+    body.push_str(
+        "\n# HELP ember_kv_pool_pages_leased_total Pages granted over all leases.\n\
+         # TYPE ember_kv_pool_pages_leased_total counter\n\
+         ember_kv_pool_pages_leased_total ",
+    );
+    push_u64_str(&mut body, p.pages_leased);
+    body.push_str(
+        "\n# HELP ember_kv_pool_exhausted_total Page leases refused for want of free pages (admission or decode growth).\n\
+         # TYPE ember_kv_pool_exhausted_total counter\n\
+         ember_kv_pool_exhausted_total ",
+    );
+    push_u64_str(&mut body, p.refusals);
+    body.push_str(
+        "\n# HELP ember_kv_pool_growth_ended_total Live lanes ended at length because the world could not fund their next page.\n\
+         # TYPE ember_kv_pool_growth_ended_total counter\n\
+         ember_kv_pool_growth_ended_total ",
+    );
+    push_u64_str(&mut body, m.kv_pool_growth_ended);
+    if let Some((resident, reclaimable)) = readings.peer_block_cache_pages {
+        body.push_str(
+            "\n# HELP ember_dual_mode_peer_block_cache_pages Whole KV pages resident in the dual-mode follower peer block cache.\n\
+             # TYPE ember_dual_mode_peer_block_cache_pages gauge\n\
+             ember_dual_mode_peer_block_cache_pages ",
+        );
+        push_u64_str(&mut body, resident);
+        body.push_str(
+            "\n# HELP ember_dual_mode_peer_block_cache_reclaimable_pages Unpinned dual-mode peer block cache pages immediately reclaimable into the KV pool.\n\
+             # TYPE ember_dual_mode_peer_block_cache_reclaimable_pages gauge\n\
+             ember_dual_mode_peer_block_cache_reclaimable_pages ",
+        );
+        push_u64_str(&mut body, reclaimable);
+    }
+    body.push('\n');
     if let Some(prefix) = prefix {
         push_prefix_metrics(&mut body, prefix, m);
     }
@@ -1660,10 +1984,11 @@ pub(crate) fn push_lazy_instantiation_metrics(
         return;
     }
     for (graph, count) in lazy {
-        let _ = writeln!(
-            body,
-            "ember_lazy_instantiations_total{{graph=\"{graph}\"}} {count}"
-        );
+        body.push_str("ember_lazy_instantiations_total{graph=\"");
+        body.push_str(graph);
+        body.push_str("\"} ");
+        protocols::push_u64_str(body, *count);
+        body.push('\n');
     }
 }
 
@@ -1671,173 +1996,172 @@ pub(crate) fn push_lazy_instantiation_metrics(
 /// throughput harness needs them from the first scrape, and an all-zero
 /// histogram is a truthful "no request yet", not a missing surface.
 pub(crate) fn push_latency_histograms(body: &mut String, m: &Metrics) {
-    push_histogram(
+    push_histogram_labeled(
         body,
         "ember_time_to_first_token_seconds",
         "Seconds from request admission to the first published token (the lane TTFT; \
          the client's first-token wait is this plus ember_request_queue_wait_seconds).",
         &m.time_to_first_token_seconds,
-        &TTFT_BUCKETS,
+        &TTFT_BUCKET_LABELS,
     );
-    push_histogram(
+    push_histogram_labeled(
         body,
         "ember_inter_token_seconds",
         "Seconds between two consecutive published tokens.",
         &m.inter_token_seconds,
-        &ITL_BUCKETS,
+        &ITL_BUCKET_LABELS,
     );
-    push_histogram(
+    push_histogram_labeled(
         body,
         "ember_decode_lanes",
         "Lanes in one decode round (a dense step or a speculative round).",
         &m.decode_lanes,
-        &DECODE_LANE_BUCKETS,
+        &DECODE_LANE_BUCKET_LABELS,
     );
-    push_histogram(
+    push_histogram_labeled(
         body,
         "ember_round_tokens",
         "Tokens one decode round committed (a dense round counts one per launched lane, \
          including a lane whose publication was settled stale; a speculative round its \
          verified prefix and target token).",
         &m.round_tokens,
-        &ROUND_TOKEN_BUCKETS,
+        &ROUND_TOKEN_BUCKET_LABELS,
     );
-    push_histogram(
+    push_histogram_labeled(
         body,
         "ember_step_prefill_turns",
         "Prefill launches in one wave start or continuous boundary.",
         &m.step_prefill_turns,
-        &STEP_PREFILL_TURN_BUCKETS,
+        &STEP_PREFILL_TURN_BUCKET_LABELS,
     );
-    push_histogram(
+    push_histogram_labeled(
         body,
         "ember_step_stall_us",
         "Microseconds of admission, plan, staging and commit before one decode step.",
         &m.step_stall_us,
-        &STEP_STALL_BUCKETS_US,
+        &STEP_STALL_BUCKET_LABELS_US,
     );
-    push_histogram(
+    push_histogram_labeled(
         body,
         "ember_request_queue_wait_seconds",
         "Seconds one finished request waited, from arrival to admission.",
         &m.request_queue_wait_seconds,
-        &QUEUE_WAIT_BUCKETS,
+        &QUEUE_WAIT_BUCKET_LABELS,
     );
-    push_histogram(
+    push_histogram_labeled(
         body,
         "ember_request_prefill_seconds",
         "Seconds one request's whole prefill ladder took.",
         &m.request_prefill_seconds,
-        &REQUEST_PREFILL_BUCKETS,
+        &REQUEST_PREFILL_BUCKET_LABELS,
     );
-    push_histogram(
+    push_histogram_labeled(
         body,
         "ember_request_prefill_tokens_per_second",
         "Prefill tokens per second for one request.",
         &m.request_prefill_tokens_per_second,
-        &REQUEST_TOKENS_PER_SECOND_BUCKETS,
+        &REQUEST_TOKENS_PER_SECOND_BUCKET_LABELS,
     );
-    push_histogram(
+    push_histogram_labeled(
         body,
         "ember_request_decode_tokens_per_second",
         "Decode tokens per second for one request, after its first token.",
         &m.request_decode_tokens_per_second,
-        &REQUEST_TOKENS_PER_SECOND_BUCKETS,
+        &REQUEST_TOKENS_PER_SECOND_BUCKET_LABELS,
     );
-    push_histogram(
+    push_histogram_labeled(
         body,
         "ember_request_cached_tokens",
         "Prompt tokens one request restored from the session cache.",
         &m.request_cached_tokens,
-        &REQUEST_CACHED_TOKEN_BUCKETS,
+        &REQUEST_CACHED_TOKEN_BUCKET_LABELS,
     );
-    push_histogram(
+    push_histogram_labeled(
         body,
         "ember_request_duration_seconds",
         "Seconds from arrival to the last published token (queue + TTFT + decode).",
         &m.request_duration_seconds,
-        &REQUEST_DURATION_BUCKETS,
+        &REQUEST_DURATION_BUCKET_LABELS,
     );
-    push_histogram(
+    push_histogram_labeled(
         body,
         "ember_request_prompt_tokens",
         "Prompt tokens one request admitted, cached or prefilled.",
         &m.request_prompt_tokens,
-        &REQUEST_PROMPT_TOKEN_BUCKETS,
+        &REQUEST_PROMPT_TOKEN_BUCKET_LABELS,
     );
-    push_histogram(
+    push_histogram_labeled(
         body,
         "ember_request_completion_tokens",
         "Tokens one request published.",
         &m.request_completion_tokens,
-        &REQUEST_COMPLETION_TOKEN_BUCKETS,
+        &REQUEST_COMPLETION_TOKEN_BUCKET_LABELS,
     );
-    push_histogram(
+    push_histogram_labeled(
         body,
         "ember_request_cached_share",
         "Restored share of one request's prompt (cached / prompt).",
         &m.request_cached_share,
-        &REQUEST_CACHED_SHARE_BUCKETS,
+        &REQUEST_CACHED_SHARE_BUCKET_LABELS,
     );
-    push_histogram(
+    push_histogram_labeled(
         body,
         "ember_request_max_tokens",
         "Output budget one request asked for (absent when it named none).",
         &m.request_max_tokens,
-        &REQUEST_MAX_TOKENS_BUCKETS,
+        &REQUEST_MAX_TOKENS_BUCKET_LABELS,
     );
-    push_histogram(
+    push_histogram_labeled(
         body,
         "ember_step_device_seconds",
-        "Seconds of graph execution in one sampled decode step or speculative round \
-         (EMBER_STEP_TIMELINE), launch-gate wait excluded.",
+        "Seconds of graph execution in one decode step or speculative round, \
+         launch-gate wait excluded.",
         &m.step_device_seconds,
-        &STEP_DEVICE_BUCKETS,
+        &STEP_DEVICE_BUCKET_LABELS,
     );
-    push_histogram(
+    push_histogram_labeled(
         body,
         "ember_step_idle_seconds",
         "Seconds no graph executed between the previous step's completion and this \
          sampled step's launch event (async staging copies and the non-overlapped \
          part of the launch-gate wait are included).",
         &m.step_idle_seconds,
-        &STEP_IDLE_BUCKETS,
+        &STEP_IDLE_BUCKET_LABELS,
     );
-    push_histogram(
+    push_histogram_labeled(
         body,
         "ember_step_collective_wait_seconds",
         "Host seconds one sampled step's launch waited at the world launch gate for \
          its peers (the per-step rank collective; near zero when no gate is installed).",
         &m.step_collective_wait_seconds,
-        &STEP_COLLECTIVE_WAIT_BUCKETS,
+        &STEP_COLLECTIVE_WAIT_BUCKET_LABELS,
     );
-    let _ = write!(
-        body,
+    body.push_str(
         "# HELP ember_decode_step_lanes Lanes in the most recent decode round, as of the \
          published snapshot.\n\
          # TYPE ember_decode_step_lanes gauge\n\
-         ember_decode_step_lanes {}\n",
-        m.decode_step_lanes
+         ember_decode_step_lanes ",
     );
-    let _ = write!(
-        body,
-        "# HELP ember_decode_rounds_per_second Measured decode rounds per second, cumulative \
+    protocols::push_u64_str(body, m.decode_step_lanes);
+    body.push_str(
+        "\n# HELP ember_decode_rounds_per_second Measured decode rounds per second, cumulative \
          since boot: measured rounds divided by the summed measured round spans (an untimed \
          round is in neither term; idle is not a round; not an instantaneous rate).\n\
          # TYPE ember_decode_rounds_per_second gauge\n\
-         ember_decode_rounds_per_second {:.6}\n",
-        decode_rounds_per_second(m)
+         ember_decode_rounds_per_second ",
     );
+    protocols::push_f64_fixed6_str(body, decode_rounds_per_second(m));
     body.push_str(
-        "# HELP ember_decode_rounds_total Successful world decode rounds by the live lane \
+        "\n# HELP ember_decode_rounds_total Successful world decode rounds by the live lane \
          count at the round's start: `1` or `more`. A failed round is in neither.\n\
          # TYPE ember_decode_rounds_total counter\n",
     );
     for (lanes, count) in ["1", "more"].iter().zip(m.round_lane_total) {
-        let _ = writeln!(
-            body,
-            "ember_decode_rounds_total{{lanes=\"{lanes}\"}} {count}"
-        );
+        body.push_str("ember_decode_rounds_total{lanes=\"");
+        body.push_str(lanes);
+        body.push_str("\"} ");
+        protocols::push_u64_str(body, count);
+        body.push('\n');
     }
     body.push_str(
         "# HELP ember_decode_rounds_queued_total Of ember_decode_rounds_total, the rounds \
@@ -1847,10 +2171,11 @@ pub(crate) fn push_latency_histograms(body: &mut String, m: &Metrics) {
          # TYPE ember_decode_rounds_queued_total counter\n",
     );
     for (lanes, count) in ["1", "more"].iter().zip(m.round_queued) {
-        let _ = writeln!(
-            body,
-            "ember_decode_rounds_queued_total{{lanes=\"{lanes}\"}} {count}"
-        );
+        body.push_str("ember_decode_rounds_queued_total{lanes=\"");
+        body.push_str(lanes);
+        body.push_str("\"} ");
+        protocols::push_u64_str(body, count);
+        body.push('\n');
     }
     body.push_str(
         "# HELP ember_decode_rounds_serial_total Of ember_decode_rounds_total, the rounds \
@@ -1860,10 +2185,11 @@ pub(crate) fn push_latency_histograms(body: &mut String, m: &Metrics) {
     );
     for (class, lanes) in ["1", "more"].iter().enumerate() {
         let count: u64 = m.round_serial_by_reason[class].iter().sum();
-        let _ = writeln!(
-            body,
-            "ember_decode_rounds_serial_total{{lanes=\"{lanes}\"}} {count}"
-        );
+        body.push_str("ember_decode_rounds_serial_total{lanes=\"");
+        body.push_str(lanes);
+        body.push_str("\"} ");
+        protocols::push_u64_str(body, count);
+        body.push('\n');
     }
     body.push_str(
         "# HELP ember_decode_rounds_serial_by_reason_total Of \
@@ -1877,22 +2203,24 @@ pub(crate) fn push_latency_histograms(body: &mut String, m: &Metrics) {
             .iter()
             .zip(m.round_serial_by_reason[class])
         {
-            let _ = writeln!(
-                body,
-                "ember_decode_rounds_serial_by_reason_total{{lanes=\"{lanes}\",reason=\"{}\"}} {count}",
-                reason.token()
-            );
+            body.push_str("ember_decode_rounds_serial_by_reason_total{lanes=\"");
+            body.push_str(lanes);
+            body.push_str("\",reason=\"");
+            body.push_str(reason.token());
+            body.push_str("\"} ");
+            protocols::push_u64_str(body, count);
+            body.push('\n');
         }
     }
-    let _ = write!(
-        body,
+    body.push_str(
         "# HELP ember_step_collective_wait_share Share of the last complete sampled step's \
          interval spent waiting at the world launch gate (near zero when no gate is \
          installed).\n\
          # TYPE ember_step_collective_wait_share gauge\n\
-         ember_step_collective_wait_share {}\n",
-        m.step_collective_wait_share
+         ember_step_collective_wait_share ",
     );
+    protocols::push_f64_display_str(body, m.step_collective_wait_share);
+    body.push('\n');
     push_admission_class_metrics(body, &m.admission_classes);
 }
 
@@ -1909,13 +2237,51 @@ pub(crate) fn push_admission_class_metrics(
     );
     for class in ["initial", "join", "single"] {
         let count = classes.get(class).copied().unwrap_or(0);
-        let _ = writeln!(
-            body,
-            "ember_admission_class_total{{class=\"{class}\"}} {count}"
-        );
+        body.push_str("ember_admission_class_total{class=\"");
+        body.push_str(class);
+        body.push_str("\"} ");
+        protocols::push_u64_str(body, count);
+        body.push('\n');
     }
 }
 
+fn push_histogram_labeled<const N: usize>(
+    body: &mut String,
+    name: &str,
+    help: &str,
+    histogram: &Histogram<N>,
+    labels: &[&str; N],
+) {
+    body.push_str("# HELP ");
+    body.push_str(name);
+    body.push(' ');
+    body.push_str(help);
+    body.push_str("\n# TYPE ");
+    body.push_str(name);
+    body.push_str(" histogram\n");
+    for (&count, &label) in histogram.buckets.iter().zip(labels) {
+        body.push_str(name);
+        body.push_str("_bucket{le=\"");
+        body.push_str(label);
+        body.push_str("\"} ");
+        protocols::push_u64_str(body, count);
+        body.push('\n');
+    }
+    body.push_str(name);
+    body.push_str("_bucket{le=\"+Inf\"} ");
+    protocols::push_u64_str(body, histogram.count);
+    body.push('\n');
+    body.push_str(name);
+    body.push_str("_sum ");
+    protocols::push_f64_display_str(body, histogram.sum);
+    body.push('\n');
+    body.push_str(name);
+    body.push_str("_count ");
+    protocols::push_u64_str(body, histogram.count);
+    body.push('\n');
+}
+
+#[cfg(test)]
 pub(crate) fn push_histogram<const N: usize>(
     body: &mut String,
     name: &str,
@@ -1942,53 +2308,64 @@ pub(crate) fn push_hygiene_metrics(body: &mut String, h: HygieneCounters) {
     if !h.active {
         return;
     }
-    let _ = write!(
-        body,
+    body.push_str(
         "# HELP ember_kv_pages_cleared_total KV pages cleared before a later owner's first use.\n\
          # TYPE ember_kv_pages_cleared_total counter\n\
-         ember_kv_pages_cleared_total {}\n\
-         # HELP ember_kv_alias_pages_cleared_total KV pages cleared when a snapshot alias was released.\n\
-         # TYPE ember_kv_alias_pages_cleared_total counter\n\
-         ember_kv_alias_pages_cleared_total {}\n\
-         # HELP ember_kv_reserved_pages Physical page ids withheld from request leases.\n\
-         # TYPE ember_kv_reserved_pages gauge\n\
-         ember_kv_reserved_pages {}\n",
-        h.pages_cleared_on_reuse, h.alias_pages_cleared, h.reserved_pages
+         ember_kv_pages_cleared_total ",
     );
+    protocols::push_u64_str(body, h.pages_cleared_on_reuse);
+    body.push_str(
+        "\n# HELP ember_kv_alias_pages_cleared_total KV pages cleared when a snapshot alias was released.\n\
+         # TYPE ember_kv_alias_pages_cleared_total counter\n\
+         ember_kv_alias_pages_cleared_total ",
+    );
+    protocols::push_u64_str(body, h.alias_pages_cleared);
+    body.push_str(
+        "\n# HELP ember_kv_reserved_pages Physical page ids withheld from request leases.\n\
+         # TYPE ember_kv_reserved_pages gauge\n\
+         ember_kv_reserved_pages ",
+    );
+    protocols::push_u64_str(body, h.reserved_pages as u64);
+    body.push('\n');
 }
 
-/// Append this rank's Engram gather series. Absent without full delivery.
+/// Append the Engram gather series (aggregated across all registered local
+/// ranks when running in a multi-rank world). Absent without full delivery.
 #[allow(dead_code)]
 pub(crate) fn push_engram_gather_metrics(body: &mut String, m: &Metrics) {
-    let Some(gather) = m.engram_gather.as_deref() else {
+    let Some(snapshot) = EngramGatherSnapshot::from_metrics(m) else {
         return;
     };
-    push_engram_gather_snapshot(body, &EngramGatherSnapshot::from_counters(gather));
+    push_engram_gather_snapshot(body, &snapshot);
 }
 
 fn push_engram_gather_snapshot(body: &mut String, gather: &EngramGatherSnapshot) {
-    push_histogram(
+    push_histogram_labeled(
         body,
         "ember_engram_gather_seconds",
         "Seconds one Engram mailbox worker spent gathering a job's rows from the plane.",
         &gather.histogram,
-        &crate::engram_delivery::ENGRAM_GATHER_BUCKETS,
+        &crate::engram_delivery::ENGRAM_GATHER_BUCKET_LABELS,
     );
-    let _ = write!(
-        body,
+    body.push_str(
         "# HELP ember_engram_gather_seconds_max Slowest Engram row gather since boot.\n\
          # TYPE ember_engram_gather_seconds_max gauge\n\
-         ember_engram_gather_seconds_max {}\n\
-         # HELP ember_engram_gather_rows_total Rows the Engram mailbox workers gathered.\n\
-         # TYPE ember_engram_gather_rows_total counter\n\
-         ember_engram_gather_rows_total {}\n\
-         # HELP ember_engram_gather_major_faults_total Major page faults the Engram mailbox workers took inside a gather (an evicted plane page read from disk).\n\
-         # TYPE ember_engram_gather_major_faults_total counter\n\
-         ember_engram_gather_major_faults_total {}\n",
-        gather.max_seconds,
-        gather.rows,
-        gather.major_faults
+         ember_engram_gather_seconds_max ",
     );
+    protocols::push_f64_display_str(body, gather.max_seconds);
+    body.push_str(
+        "\n# HELP ember_engram_gather_rows_total Rows the Engram mailbox workers gathered.\n\
+         # TYPE ember_engram_gather_rows_total counter\n\
+         ember_engram_gather_rows_total ",
+    );
+    protocols::push_u64_str(body, gather.rows);
+    body.push_str(
+        "\n# HELP ember_engram_gather_major_faults_total Major page faults the Engram mailbox workers took inside a gather (an evicted plane page read from disk).\n\
+         # TYPE ember_engram_gather_major_faults_total counter\n\
+         ember_engram_gather_major_faults_total ",
+    );
+    protocols::push_u64_str(body, gather.major_faults);
+    body.push('\n');
 }
 
 /// Append the Engram residency series. A boot that installed no plan renders
@@ -2000,300 +2377,438 @@ pub(crate) fn push_engram_resident_metrics(body: &mut String, resident: EngramRe
     crate::engram_resident::append_text(body, resident);
 }
 
+/// Append the PX4 prefix series. Names are the canonical `docs/96` ones; the
+/// labelled `ember_prefix_refusals_total{reason=...}` is how a typed media
+/// bypass or refusal is visible without inventing a counter.
 pub(crate) fn push_prefix_metrics(body: &mut String, p: &PrefixMetricsView, m: &Metrics) {
+    use crate::protocols::{push_f64_fixed6_str, push_i64_str, push_u64_str};
     let counters = &p.counters;
-    let _ = write!(
-        body,
+    body.push_str(
         "# HELP ember_prefix_hits_total Confirmed prefix restores.\n\
          # TYPE ember_prefix_hits_total counter\n\
-         ember_prefix_hits_total {}\n\
-         # HELP ember_prefix_misses_total Completed full prefills with no confirmed restore.\n\
-         # TYPE ember_prefix_misses_total counter\n\
-         ember_prefix_misses_total {}\n\
-         # HELP ember_prefix_stores_total Entries the store actually inserted.\n\
-         # TYPE ember_prefix_stores_total counter\n\
-         ember_prefix_stores_total {}\n\
-         # HELP ember_prefix_evictions_total Prefix evictions: capacity policy, idle-pressure admission and decode growth.\n\
-         # TYPE ember_prefix_evictions_total counter\n\
-         ember_prefix_evictions_total {}\n\
-         # HELP ember_prefix_invalidations_total Entries invalidated by an overwrite of their stored bytes or snapshot state.\n\
-         # TYPE ember_prefix_invalidations_total counter\n\
-         ember_prefix_invalidations_total {}\n\
-         # HELP ember_prefix_releases_total Admissions abandoned without executing work.\n\
-         # TYPE ember_prefix_releases_total counter\n\
-         ember_prefix_releases_total {}\n\
-         # HELP ember_prefix_hook_faults_total Lifecycle events refused by the hook.\n\
-         # TYPE ember_prefix_hook_faults_total counter\n\
-         ember_prefix_hook_faults_total {}\n\
-         # HELP ember_prefix_refused_restores_total Restore hits refused after a bad state-transfer completion row.\n\
-         # TYPE ember_prefix_refused_restores_total counter\n\
-         ember_prefix_refused_restores_total {}\n\
-         # HELP ember_prefix_refused_snapshots_total Snapshot checkpoints a refused state-transfer row suppressed (one per rank that drops the boundary).\n\
-         # TYPE ember_prefix_refused_snapshots_total counter\n\
-         ember_prefix_refused_snapshots_total {}\n\
-         # HELP ember_mtp_prefill_ladders_total Text MTP prefill ladders staged (fresh, restored or full hit).\n\
-         # TYPE ember_mtp_prefill_ladders_total counter\n\
-         ember_mtp_prefill_ladders_total {}\n\
-         # HELP ember_mtp_prefill_closing_rungs_total Staged text MTP prefill ladders that prefill again after their store snapshot (the split's closing rung).\n\
-         # TYPE ember_mtp_prefill_closing_rungs_total counter\n\
-         ember_mtp_prefill_closing_rungs_total {}\n\
-         # HELP ember_prefix_bypass_total Administrative cache bypasses.\n\
-         # TYPE ember_prefix_bypass_total counter\n\
-         ember_prefix_bypass_total {}\n\
-         # HELP ember_prefix_reused_tokens_total Tokens in confirmed restored spans.\n\
-         # TYPE ember_prefix_reused_tokens_total counter\n\
-         ember_prefix_reused_tokens_total {}\n\
-         # HELP ember_prefix_reused_pages_total Whole KV pages in confirmed restored spans.\n\
-         # TYPE ember_prefix_reused_pages_total counter\n\
-         ember_prefix_reused_pages_total {}\n\
-         # HELP ember_prefix_live_entries Restorable cache entries.\n\
-         # TYPE ember_prefix_live_entries gauge\n\
-         ember_prefix_live_entries {}\n\
-         # HELP ember_prefix_pages_live Whole KV pages resident in the cache.\n\
-         # TYPE ember_prefix_pages_live gauge\n\
-         ember_prefix_pages_live {}\n\
-         # HELP ember_prefix_pinned_pages Pages pinned by an in-flight restore.\n\
-         # TYPE ember_prefix_pinned_pages gauge\n\
-         ember_prefix_pinned_pages {}\n\
-         # HELP ember_prefix_tickets_live Open prefix admissions.\n\
-         # TYPE ember_prefix_tickets_live gauge\n\
-         ember_prefix_tickets_live {}\n\
-         # HELP ember_prefix_tickets_tracked Tickets retained in the lifecycle registry (open plus bounded closed tombstones).\n\
-         # TYPE ember_prefix_tickets_tracked gauge\n\
-         ember_prefix_tickets_tracked {}\n\
-         # HELP ember_snapshot_rows_reserved Snapshot rows reserved by live requests but not yet published.\n\
-         # TYPE ember_snapshot_rows_reserved gauge\n\
-         ember_snapshot_rows_reserved {}\n\
-         # HELP ember_prefix_cache_bytes Bytes resident in the cache.\n\
-         # TYPE ember_prefix_cache_bytes gauge\n\
-         ember_prefix_cache_bytes {}\n",
-        counters.hits,
-        counters.misses,
-        counters.stores,
-        counters.evictions,
-        counters.invalidations,
-        counters.releases,
-        counters.hook_faults,
-        m.prefix_refused_restores,
-        m.prefix_refused_snapshots,
-        m.mtp_prefill_ladders,
-        m.mtp_prefill_closing_rungs,
-        counters.bypasses,
-        counters.reused_tokens,
-        counters.reused_pages,
-        p.entries,
-        p.pages_live,
-        p.pinned_pages,
-        p.tickets_live,
-        p.tickets_tracked,
-        p.snapshot_rows_reserved,
-        p.cache_bytes
+         ember_prefix_hits_total ",
     );
-    let _ = write!(
-        body,
-        "# HELP ember_reply_rows_stored_total Decode-end reply rows stored by the automatic reply-continuation path.\n\
+    push_u64_str(body, counters.hits);
+    body.push_str(
+        "\n# HELP ember_prefix_misses_total Completed full prefills with no confirmed restore.\n\
+         # TYPE ember_prefix_misses_total counter\n\
+         ember_prefix_misses_total ",
+    );
+    push_u64_str(body, counters.misses);
+    body.push_str(
+        "\n# HELP ember_prefix_stores_total Entries the store actually inserted.\n\
+         # TYPE ember_prefix_stores_total counter\n\
+         ember_prefix_stores_total ",
+    );
+    push_u64_str(body, counters.stores);
+    body.push_str(
+        "\n# HELP ember_prefix_evictions_total Prefix evictions: capacity policy, idle-pressure admission and decode growth.\n\
+         # TYPE ember_prefix_evictions_total counter\n\
+         ember_prefix_evictions_total ",
+    );
+    push_u64_str(body, counters.evictions);
+    body.push_str(
+        "\n# HELP ember_prefix_invalidations_total Entries invalidated by an overwrite of their stored bytes or snapshot state.\n\
+         # TYPE ember_prefix_invalidations_total counter\n\
+         ember_prefix_invalidations_total ",
+    );
+    push_u64_str(body, counters.invalidations);
+    body.push_str(
+        "\n# HELP ember_prefix_releases_total Admissions abandoned without executing work.\n\
+         # TYPE ember_prefix_releases_total counter\n\
+         ember_prefix_releases_total ",
+    );
+    push_u64_str(body, counters.releases);
+    body.push_str(
+        "\n# HELP ember_prefix_hook_faults_total Lifecycle events refused by the hook.\n\
+         # TYPE ember_prefix_hook_faults_total counter\n\
+         ember_prefix_hook_faults_total ",
+    );
+    push_u64_str(body, counters.hook_faults);
+    body.push_str(
+        "\n# HELP ember_prefix_refused_restores_total Restore hits refused after a bad state-transfer completion row.\n\
+         # TYPE ember_prefix_refused_restores_total counter\n\
+         ember_prefix_refused_restores_total ",
+    );
+    push_u64_str(body, m.prefix_refused_restores);
+    body.push_str(
+        "\n# HELP ember_prefix_refused_snapshots_total Snapshot checkpoints a refused state-transfer row suppressed (one per rank that drops the boundary).\n\
+         # TYPE ember_prefix_refused_snapshots_total counter\n\
+         ember_prefix_refused_snapshots_total ",
+    );
+    push_u64_str(body, m.prefix_refused_snapshots);
+    body.push_str(
+        "\n# HELP ember_mtp_prefill_ladders_total Text MTP prefill ladders staged (fresh, restored or full hit).\n\
+         # TYPE ember_mtp_prefill_ladders_total counter\n\
+         ember_mtp_prefill_ladders_total ",
+    );
+    push_u64_str(body, m.mtp_prefill_ladders);
+    body.push_str(
+        "\n# HELP ember_mtp_prefill_closing_rungs_total Staged text MTP prefill ladders that prefill again after their store snapshot (the split's closing rung).\n\
+         # TYPE ember_mtp_prefill_closing_rungs_total counter\n\
+         ember_mtp_prefill_closing_rungs_total ",
+    );
+    push_u64_str(body, m.mtp_prefill_closing_rungs);
+    body.push_str(
+        "\n# HELP ember_prefix_bypass_total Administrative cache bypasses.\n\
+         # TYPE ember_prefix_bypass_total counter\n\
+         ember_prefix_bypass_total ",
+    );
+    push_u64_str(body, counters.bypasses);
+    body.push_str(
+        "\n# HELP ember_prefix_reused_tokens_total Tokens in confirmed restored spans.\n\
+         # TYPE ember_prefix_reused_tokens_total counter\n\
+         ember_prefix_reused_tokens_total ",
+    );
+    push_u64_str(body, counters.reused_tokens);
+    body.push_str(
+        "\n# HELP ember_prefix_reused_pages_total Whole KV pages in confirmed restored spans.\n\
+         # TYPE ember_prefix_reused_pages_total counter\n\
+         ember_prefix_reused_pages_total ",
+    );
+    push_u64_str(body, counters.reused_pages);
+    body.push_str(
+        "\n# HELP ember_prefix_live_entries Restorable cache entries.\n\
+         # TYPE ember_prefix_live_entries gauge\n\
+         ember_prefix_live_entries ",
+    );
+    push_u64_str(body, p.entries);
+    body.push_str(
+        "\n# HELP ember_prefix_pages_live Whole KV pages resident in the cache.\n\
+         # TYPE ember_prefix_pages_live gauge\n\
+         ember_prefix_pages_live ",
+    );
+    push_u64_str(body, p.pages_live);
+    body.push_str(
+        "\n# HELP ember_prefix_pinned_pages Pages pinned by an in-flight restore.\n\
+         # TYPE ember_prefix_pinned_pages gauge\n\
+         ember_prefix_pinned_pages ",
+    );
+    push_u64_str(body, p.pinned_pages);
+    body.push_str(
+        "\n# HELP ember_prefix_tickets_live Open prefix admissions.\n\
+         # TYPE ember_prefix_tickets_live gauge\n\
+         ember_prefix_tickets_live ",
+    );
+    push_u64_str(body, p.tickets_live);
+    body.push_str(
+        "\n# HELP ember_prefix_tickets_tracked Tickets retained in the lifecycle registry (open plus bounded closed tombstones).\n\
+         # TYPE ember_prefix_tickets_tracked gauge\n\
+         ember_prefix_tickets_tracked ",
+    );
+    push_u64_str(body, p.tickets_tracked);
+    body.push_str(
+        "\n# HELP ember_snapshot_rows_reserved Snapshot rows reserved by live requests but not yet published.\n\
+         # TYPE ember_snapshot_rows_reserved gauge\n\
+         ember_snapshot_rows_reserved ",
+    );
+    push_u64_str(body, p.snapshot_rows_reserved);
+    body.push_str(
+        "\n# HELP ember_snapshot_backing_pages Unique KV pool page ids excluded by owned snapshots (live cached rows plus in-flight reserved snapshot rows).\n\
+         # TYPE ember_snapshot_backing_pages gauge\n\
+         ember_snapshot_backing_pages ",
+    );
+    push_u64_str(body, p.snapshot_backing_pages);
+    body.push_str(
+        "\n# HELP ember_prefix_cache_bytes Bytes resident in the cache.\n\
+         # TYPE ember_prefix_cache_bytes gauge\n\
+         ember_prefix_cache_bytes ",
+    );
+    push_u64_str(body, p.cache_bytes);
+    body.push_str(
+        "\n# HELP ember_reply_rows_stored_total Decode-end reply rows stored by the automatic reply-continuation path.\n\
          # TYPE ember_reply_rows_stored_total counter\n\
-         ember_reply_rows_stored_total {}\n\
-         # HELP ember_reply_tokens_stored_total Reply tokens held by stored decode-end rows.\n\
+         ember_reply_rows_stored_total ",
+    );
+    push_u64_str(body, m.reply_rows_stored);
+    body.push_str(
+        "\n# HELP ember_reply_tokens_stored_total Reply tokens held by stored decode-end rows.\n\
          # TYPE ember_reply_tokens_stored_total counter\n\
-         ember_reply_tokens_stored_total {}\n\
-         # HELP ember_reply_rows_skipped_total Finished speculative lanes that stored no reply row.\n\
+         ember_reply_tokens_stored_total ",
+    );
+    push_u64_str(body, m.reply_tokens_stored);
+    body.push_str(
+        "\n# HELP ember_reply_rows_skipped_total Finished speculative lanes that stored no reply row.\n\
          # TYPE ember_reply_rows_skipped_total counter\n\
-         ember_reply_rows_skipped_total {}\n\
-         # HELP ember_reply_rows_refused_total Reply snapshots whose completion row was refused.\n\
+         ember_reply_rows_skipped_total ",
+    );
+    push_u64_str(body, m.reply_rows_skipped);
+    body.push_str(
+        "\n# HELP ember_reply_rows_refused_total Reply snapshots whose completion row was refused.\n\
          # TYPE ember_reply_rows_refused_total counter\n\
-         ember_reply_rows_refused_total {}\n\
-         # HELP ember_reply_rows_skipped_by_reason_total Finished speculative lanes that stored no reply row, by the reason the `Reply.` warn line names (reasons seen since boot).\n\
+         ember_reply_rows_refused_total ",
+    );
+    push_u64_str(body, m.reply_rows_refused);
+    body.push_str(
+        "\n# HELP ember_reply_rows_skipped_by_reason_total Finished speculative lanes that stored no reply row, by the reason the `Reply.` warn line names (reasons seen since boot).\n\
          # TYPE ember_reply_rows_skipped_by_reason_total counter\n\
          # HELP ember_reply_rows_continued_total Continued reply leaves made the conversation's exact boundary: takeover of the parent's row at admission, or fold at finish.\n\
          # TYPE ember_reply_rows_continued_total counter\n\
-         ember_reply_rows_continued_total{{how=\"takeover\"}} {}\n\
-         ember_reply_rows_continued_total{{how=\"fold\"}} {}\n\
-         # HELP ember_reply_snapshot_seconds_total Scheduler-thread time keeping finished lanes' reply rows.\n\
+         ember_reply_rows_continued_total{how=\"takeover\"} ",
+    );
+    push_u64_str(body, m.reply_rows_taken_over);
+    body.push_str("\nember_reply_rows_continued_total{how=\"fold\"} ");
+    push_u64_str(body, m.reply_rows_folded);
+    body.push_str(
+        "\n# HELP ember_reply_snapshot_seconds_total Scheduler-thread time keeping finished lanes' reply rows.\n\
          # TYPE ember_reply_snapshot_seconds_total counter\n\
-         ember_reply_snapshot_seconds_total {:.6}\n\
-         # HELP ember_reply_rows_evicted_total Reply leaves removed, by the path that took them (other: released by a path that names none).\n\
+         ember_reply_snapshot_seconds_total ",
+    );
+    push_f64_fixed6_str(body, m.reply_snapshot_us as f64 / 1e6);
+    body.push_str(
+        "\n# HELP ember_reply_rows_evicted_total Reply leaves removed, by the path that took them (other: released by a path that names none).\n\
          # TYPE ember_reply_rows_evicted_total counter\n",
-        m.reply_rows_stored,
-        m.reply_tokens_stored,
-        m.reply_rows_skipped,
-        m.reply_rows_refused,
-        m.reply_rows_taken_over,
-        m.reply_rows_folded,
-        m.reply_snapshot_us as f64 / 1e6,
     );
     for (reason, count) in &m.reply_skips_by_reason {
-        let _ = writeln!(
-            body,
-            "ember_reply_rows_skipped_by_reason_total{{reason=\"{reason}\"}} {count}"
-        );
+        body.push_str("ember_reply_rows_skipped_by_reason_total{reason=\"");
+        body.push_str(reason);
+        body.push_str("\"} ");
+        push_u64_str(body, *count);
+        body.push('\n');
     }
     for (reason, count) in reply_evictions(counters) {
-        let _ = writeln!(
-            body,
-            "ember_reply_rows_evicted_total{{reason=\"{reason}\"}} {count}"
-        );
+        body.push_str("ember_reply_rows_evicted_total{reason=\"");
+        body.push_str(reason);
+        body.push_str("\"} ");
+        push_u64_str(body, count);
+        body.push('\n');
     }
+    body.push_str(
+        "# HELP ember_prefix_rows_evicted_total Chain rows released under cache pressure, by kind (reply_leaf: a reply-continuation decode-end leaf; exact_boundary: another turn boundary; shared_head: a chain head). A merge counts the interior it released.\n\
+         # TYPE ember_prefix_rows_evicted_total counter\n",
+    );
     for kind in ROW_EVICTION_KINDS {
-        let _ = write!(
+        body.push_str("ember_prefix_rows_evicted_total{kind=\"");
+        body.push_str(kind);
+        body.push_str("\"} ");
+        push_u64_str(body, counters.row_evictions.get(kind).copied().unwrap_or(0));
+        body.push('\n');
+    }
+    body.push_str(
+        "# HELP ember_prefix_rows_evicted_unused_total Of ember_prefix_rows_evicted_total, rows no restore ever admitted from since their store.\n\
+         # TYPE ember_prefix_rows_evicted_unused_total counter\n",
+    );
+    for kind in ROW_EVICTION_KINDS {
+        body.push_str("ember_prefix_rows_evicted_unused_total{kind=\"");
+        body.push_str(kind);
+        body.push_str("\"} ");
+        push_u64_str(
             body,
-            "# HELP ember_prefix_rows_evicted_total Chain rows released under cache pressure, by kind (reply_leaf: a reply-continuation decode-end leaf; exact_boundary: another turn boundary; shared_head: a chain head). A merge counts the interior it released.\n\
-             # TYPE ember_prefix_rows_evicted_total counter\n\
-             ember_prefix_rows_evicted_total{{kind=\"{kind}\"}} {}\n",
-            counters.row_evictions.get(kind).copied().unwrap_or(0)
+            counters
+                .row_evictions_unused
+                .get(kind)
+                .copied()
+                .unwrap_or(0),
         );
-        let _ = write!(
-            body,
-            "# HELP ember_prefix_rows_evicted_unused_total Of ember_prefix_rows_evicted_total, rows no restore ever admitted from since their store.\n\
-             # TYPE ember_prefix_rows_evicted_unused_total counter\n\
-             ember_prefix_rows_evicted_unused_total{{kind=\"{kind}\"}} {}\n",
-            counters.row_evictions_unused.get(kind).copied().unwrap_or(0)
-        );
+        body.push('\n');
     }
     if let Some(tier) = p.overflow {
-        let _ = write!(
-            body,
+        body.push_str(
             "# HELP ember_snapshot_overflow_rows Virtual rows resident in the Ember overflow tier, by kind.\n\
              # TYPE ember_snapshot_overflow_rows gauge\n\
-             ember_snapshot_overflow_rows{{kind=\"exact\"}} {}\n\
-             ember_snapshot_overflow_rows{{kind=\"reply\"}} {}\n\
-             # HELP ember_snapshot_overflow_rows_capacity The Ember overflow tier's rows after any free-memory clamp, device and pinned host rows together.\n\
-             # TYPE ember_snapshot_overflow_rows_capacity gauge\n\
-             ember_snapshot_overflow_rows_capacity {}\n\
-             # HELP ember_snapshot_overflow_declared_rows The automatic overflow tier's requested device rows; declared minus the device capacity is the clamp.\n\
-             # TYPE ember_snapshot_overflow_declared_rows gauge\n\
-             ember_snapshot_overflow_declared_rows {}\n\
-             # HELP ember_snapshot_overflow_host_rows_capacity Of the overflow tier's rows, those in pinned host memory.\n\
-             # TYPE ember_snapshot_overflow_host_rows_capacity gauge\n\
-             ember_snapshot_overflow_host_rows_capacity {}\n\
-             # HELP ember_snapshot_overflow_host_rows Virtual rows resident in the overflow tier's pinned host rows, both kinds.\n\
-             # TYPE ember_snapshot_overflow_host_rows gauge\n\
-             ember_snapshot_overflow_host_rows {}\n\
-             # HELP ember_snapshot_overflow_no_scratch_total Reply stores that found no transfer row for their snapshot.\n\
-             # TYPE ember_snapshot_overflow_no_scratch_total counter\n\
-             ember_snapshot_overflow_no_scratch_total{{direction=\"store\"}} {}\n\
-             # HELP ember_snapshot_overflow_demotions_total Exact checkpoints the full hot tier moved into the overflow tier instead of evicting.\n\
-             # TYPE ember_snapshot_overflow_demotions_total counter\n\
-             ember_snapshot_overflow_demotions_total {}\n\
-             # HELP ember_snapshot_overflow_host_demotions_total Of the demotions, those copied into a pinned host row.\n\
-             # TYPE ember_snapshot_overflow_host_demotions_total counter\n\
-             ember_snapshot_overflow_host_demotions_total {}\n\
-             # HELP ember_snapshot_overflow_restores_total Restores staged from an overflow row, by kind.\n\
-             # TYPE ember_snapshot_overflow_restores_total counter\n\
-             ember_snapshot_overflow_restores_total{{kind=\"exact\"}} {}\n\
-             ember_snapshot_overflow_restores_total{{kind=\"reply\"}} {}\n\
-             # HELP ember_snapshot_overflow_host_restores_total Of the restores, those copied back from a pinned host row.\n\
-             # TYPE ember_snapshot_overflow_host_restores_total counter\n\
-             ember_snapshot_overflow_host_restores_total {}\n\
-             # HELP ember_snapshot_overflow_evicted_total Demoted exact checkpoints the full overflow tier gave up for a newer demotion.\n\
-             # TYPE ember_snapshot_overflow_evicted_total counter\n\
-             ember_snapshot_overflow_evicted_total{{kind=\"exact\"}} {}\n\
-             # HELP ember_snapshot_overflow_scratch_admissions_total Fresh admissions that found every hot-tier row reserved or pinned and ran on a scratch row (no checkpoint) instead of a 503.\n\
-             # TYPE ember_snapshot_overflow_scratch_admissions_total counter\n\
-             ember_snapshot_overflow_scratch_admissions_total {}\n",
-            tier.resident_exact,
-            tier.resident_reply,
-            tier.rows,
-            tier.declared,
-            tier.host_rows,
-            tier.resident_host,
-            tier.no_scratch_stores,
-            tier.demotions,
-            tier.host_demotions,
-            tier.restores_exact,
-            tier.restores_reply,
-            tier.host_restores,
-            tier.evicted_exact,
-            tier.scratch_admissions,
+             ember_snapshot_overflow_rows{kind=\"exact\"} ",
         );
+        push_i64_str(body, tier.resident_exact);
+        body.push_str("\nember_snapshot_overflow_rows{kind=\"reply\"} ");
+        push_i64_str(body, tier.resident_reply);
+        body.push_str(
+            "\n# HELP ember_snapshot_overflow_rows_capacity The Ember overflow tier's rows after any free-memory clamp, device and pinned host rows together.\n\
+             # TYPE ember_snapshot_overflow_rows_capacity gauge\n\
+             ember_snapshot_overflow_rows_capacity ",
+        );
+        push_i64_str(body, tier.rows);
+        body.push_str(
+            "\n# HELP ember_snapshot_overflow_declared_rows The automatic overflow tier's requested device rows; declared minus the device capacity is the clamp.\n\
+             # TYPE ember_snapshot_overflow_declared_rows gauge\n\
+             ember_snapshot_overflow_declared_rows ",
+        );
+        push_i64_str(body, tier.declared);
+        body.push_str(
+            "\n# HELP ember_snapshot_overflow_host_rows_capacity Of the overflow tier's rows, those in pinned host memory.\n\
+             # TYPE ember_snapshot_overflow_host_rows_capacity gauge\n\
+             ember_snapshot_overflow_host_rows_capacity ",
+        );
+        push_i64_str(body, tier.host_rows);
+        body.push_str(
+            "\n# HELP ember_snapshot_overflow_host_rows Virtual rows resident in the overflow tier's pinned host rows, both kinds.\n\
+             # TYPE ember_snapshot_overflow_host_rows gauge\n\
+             ember_snapshot_overflow_host_rows ",
+        );
+        push_i64_str(body, tier.resident_host);
+        body.push_str(
+            "\n# HELP ember_snapshot_overflow_no_scratch_total Reply stores that found no transfer row for their snapshot.\n\
+             # TYPE ember_snapshot_overflow_no_scratch_total counter\n\
+             ember_snapshot_overflow_no_scratch_total{direction=\"store\"} ",
+        );
+        push_u64_str(body, tier.no_scratch_stores);
+        body.push_str(
+            "\n# HELP ember_snapshot_overflow_demotions_total Exact checkpoints the full hot tier moved into the overflow tier instead of evicting.\n\
+             # TYPE ember_snapshot_overflow_demotions_total counter\n\
+             ember_snapshot_overflow_demotions_total ",
+        );
+        push_u64_str(body, tier.demotions);
+        body.push_str(
+            "\n# HELP ember_snapshot_overflow_host_demotions_total Of the demotions, those copied into a pinned host row.\n\
+             # TYPE ember_snapshot_overflow_host_demotions_total counter\n\
+             ember_snapshot_overflow_host_demotions_total ",
+        );
+        push_u64_str(body, tier.host_demotions);
+        body.push_str(
+            "\n# HELP ember_snapshot_overflow_restores_total Restores staged from an overflow row, by kind.\n\
+             # TYPE ember_snapshot_overflow_restores_total counter\n\
+             ember_snapshot_overflow_restores_total{kind=\"exact\"} ",
+        );
+        push_u64_str(body, tier.restores_exact);
+        body.push_str("\nember_snapshot_overflow_restores_total{kind=\"reply\"} ");
+        push_u64_str(body, tier.restores_reply);
+        body.push_str(
+            "\n# HELP ember_snapshot_overflow_host_restores_total Of the restores, those copied back from a pinned host row.\n\
+             # TYPE ember_snapshot_overflow_host_restores_total counter\n\
+             ember_snapshot_overflow_host_restores_total ",
+        );
+        push_u64_str(body, tier.host_restores);
+        body.push_str(
+            "\n# HELP ember_snapshot_overflow_evicted_total Demoted exact checkpoints the full overflow tier gave up for a newer demotion.\n\
+             # TYPE ember_snapshot_overflow_evicted_total counter\n\
+             ember_snapshot_overflow_evicted_total{kind=\"exact\"} ",
+        );
+        push_u64_str(body, tier.evicted_exact);
+        body.push_str(
+            "\n# HELP ember_snapshot_overflow_scratch_admissions_total Fresh admissions that found every hot-tier row reserved or pinned and ran on a scratch row (no checkpoint) instead of a 503.\n\
+             # TYPE ember_snapshot_overflow_scratch_admissions_total counter\n\
+             ember_snapshot_overflow_scratch_admissions_total ",
+        );
+        push_u64_str(body, tier.scratch_admissions);
+        body.push('\n');
     }
     if let Some(capacity) = p.pages_capacity {
-        let _ = write!(
-            body,
+        body.push_str(
             "# HELP ember_prefix_pages_capacity Whole KV pages this boot mapped.\n\
              # TYPE ember_prefix_pages_capacity gauge\n\
-             ember_prefix_pages_capacity {capacity}\n"
+             ember_prefix_pages_capacity ",
         );
+        push_u64_str(body, capacity);
+        body.push('\n');
     }
     if let Some(capacity) = p.cache_bytes_capacity {
-        let _ = write!(
-            body,
+        body.push_str(
             "# HELP ember_prefix_cache_bytes_capacity Mapped cache-plane bytes.\n\
              # TYPE ember_prefix_cache_bytes_capacity gauge\n\
-             ember_prefix_cache_bytes_capacity {capacity}\n"
+             ember_prefix_cache_bytes_capacity ",
         );
+        push_u64_str(body, capacity);
+        body.push('\n');
     }
     if p.session_cache {
-        let _ = write!(
-            body,
+        body.push_str(
             "# HELP ember_session_cache_admission_hits_total Requests admitted with a block-index prefix hit.\n\
              # TYPE ember_session_cache_admission_hits_total counter\n\
-             ember_session_cache_admission_hits_total {}\n\
-             # TYPE ember_session_cache_admission_misses_total counter\n\
-             ember_session_cache_admission_misses_total {}\n\
-             # TYPE ember_session_cache_hit_tokens_total counter\n\
-             ember_session_cache_hit_tokens_total {}\n\
-             # TYPE ember_session_cache_miss_tokens_total counter\n\
-             ember_session_cache_miss_tokens_total {}\n\
-             # TYPE ember_session_cache_suffix_tokens_total counter\n\
-             ember_session_cache_suffix_tokens_total {}\n\
-             # TYPE ember_session_cache_index_builds_total counter\n\
-             ember_session_cache_index_builds_total {}\n\
-             # TYPE ember_session_cache_extensions_total counter\n\
-             ember_session_cache_extensions_total {}\n\
-             # TYPE ember_session_cache_extension_tokens_total counter\n\
-             ember_session_cache_extension_tokens_total {}\n\
-             # TYPE ember_session_cache_extension_pages_total counter\n\
-             ember_session_cache_extension_pages_total {}\n\
-             # TYPE ember_session_cache_extension_refusals_total counter\n\
-             ember_session_cache_extension_refusals_total {}\n\
-             # HELP ember_session_cache_row_reuses_total Hits admitted on their entry's own snapshot row.\n\
-             # TYPE ember_session_cache_row_reuses_total counter\n\
-             ember_session_cache_row_reuses_total {}\n\
-             # HELP ember_session_cache_row_reuse_invalidations_total Entries invalidated because a reused row's request did not commit the extension.\n\
-             # TYPE ember_session_cache_row_reuse_invalidations_total counter\n\
-             ember_session_cache_row_reuse_invalidations_total {}\n\
-             # TYPE ember_session_cache_shared_reads_total counter\n\
-             ember_session_cache_shared_reads_total {}\n\
-             # TYPE ember_session_cache_replaced_total counter\n\
-             ember_session_cache_replaced_total {}\n\
-             # TYPE ember_session_cache_evictions_total counter\n\
-             ember_session_cache_evictions_total {}\n\
-             # HELP ember_session_cache_world_misses_total Requests a rank could restore but the world ran as a prefill.\n\
-             # TYPE ember_session_cache_world_misses_total counter\n\
-             ember_session_cache_world_misses_total {}\n\
-             # HELP ember_session_cache_true_hits_total Admission hits whose restore the world actually ran (hits - world misses).\n\
-             # TYPE ember_session_cache_true_hits_total gauge\n\
-             ember_session_cache_true_hits_total {}\n\
-             # HELP ember_session_cache_resident_tokens Resident token span across all entries.\n\
-             # TYPE ember_session_cache_resident_tokens gauge\n\
-             ember_session_cache_resident_tokens {}\n",
-            m.session_admission_hits,
-            m.session_admission_misses,
-            m.session_hit_tokens,
-            m.session_miss_tokens,
-            m.session_suffix_tokens,
-            m.session_index_builds,
-            m.session_extensions,
-            m.session_extension_tokens,
-            m.session_extension_pages,
-            m.session_extension_refusals,
-            m.session_row_reuses,
-            m.session_row_reuse_invalidations,
-            m.session_shared_reads,
-            m.session_replaced,
-            m.session_evictions,
-            m.session_world_misses,
-            m.session_admission_hits.saturating_sub(m.session_world_misses),
-            p.resident_tokens,
+             ember_session_cache_admission_hits_total ",
         );
+        push_u64_str(body, m.session_admission_hits);
+        body.push_str(
+            "\n# TYPE ember_session_cache_admission_misses_total counter\n\
+             ember_session_cache_admission_misses_total ",
+        );
+        push_u64_str(body, m.session_admission_misses);
+        body.push_str(
+            "\n# TYPE ember_session_cache_hit_tokens_total counter\n\
+             ember_session_cache_hit_tokens_total ",
+        );
+        push_u64_str(body, m.session_hit_tokens);
+        body.push_str(
+            "\n# TYPE ember_session_cache_miss_tokens_total counter\n\
+             ember_session_cache_miss_tokens_total ",
+        );
+        push_u64_str(body, m.session_miss_tokens);
+        body.push_str(
+            "\n# TYPE ember_session_cache_suffix_tokens_total counter\n\
+             ember_session_cache_suffix_tokens_total ",
+        );
+        push_u64_str(body, m.session_suffix_tokens);
+        body.push_str(
+            "\n# TYPE ember_session_cache_index_builds_total counter\n\
+             ember_session_cache_index_builds_total ",
+        );
+        push_u64_str(body, m.session_index_builds);
+        body.push_str(
+            "\n# TYPE ember_session_cache_extensions_total counter\n\
+             ember_session_cache_extensions_total ",
+        );
+        push_u64_str(body, m.session_extensions);
+        body.push_str(
+            "\n# TYPE ember_session_cache_extension_tokens_total counter\n\
+             ember_session_cache_extension_tokens_total ",
+        );
+        push_u64_str(body, m.session_extension_tokens);
+        body.push_str(
+            "\n# TYPE ember_session_cache_extension_pages_total counter\n\
+             ember_session_cache_extension_pages_total ",
+        );
+        push_u64_str(body, m.session_extension_pages);
+        body.push_str(
+            "\n# TYPE ember_session_cache_extension_refusals_total counter\n\
+             ember_session_cache_extension_refusals_total ",
+        );
+        push_u64_str(body, m.session_extension_refusals);
+        body.push_str(
+            "\n# HELP ember_session_cache_row_reuses_total Hits admitted on their entry's own snapshot row.\n\
+             # TYPE ember_session_cache_row_reuses_total counter\n\
+             ember_session_cache_row_reuses_total ",
+        );
+        push_u64_str(body, m.session_row_reuses);
+        body.push_str(
+            "\n# HELP ember_session_cache_row_reuse_invalidations_total Entries invalidated because a reused row's request did not commit the extension.\n\
+             # TYPE ember_session_cache_row_reuse_invalidations_total counter\n\
+             ember_session_cache_row_reuse_invalidations_total ",
+        );
+        push_u64_str(body, m.session_row_reuse_invalidations);
+        body.push_str(
+            "\n# TYPE ember_session_cache_shared_reads_total counter\n\
+             ember_session_cache_shared_reads_total ",
+        );
+        push_u64_str(body, m.session_shared_reads);
+        body.push_str(
+            "\n# TYPE ember_session_cache_replaced_total counter\n\
+             ember_session_cache_replaced_total ",
+        );
+        push_u64_str(body, m.session_replaced);
+        body.push_str(
+            "\n# TYPE ember_session_cache_evictions_total counter\n\
+             ember_session_cache_evictions_total ",
+        );
+        push_u64_str(body, m.session_evictions);
+        body.push_str(
+            "\n# HELP ember_session_cache_world_misses_total Requests a rank could restore but the world ran as a prefill.\n\
+             # TYPE ember_session_cache_world_misses_total counter\n\
+             ember_session_cache_world_misses_total ",
+        );
+        push_u64_str(body, m.session_world_misses);
+        body.push_str(
+            "\n# HELP ember_session_cache_true_hits_total Admission hits whose restore the world actually ran (hits - world misses).\n\
+             # TYPE ember_session_cache_true_hits_total gauge\n\
+             ember_session_cache_true_hits_total ",
+        );
+        push_u64_str(
+            body,
+            m.session_admission_hits
+                .saturating_sub(m.session_world_misses),
+        );
+        body.push_str(
+            "\n# HELP ember_session_cache_resident_tokens Resident token span across all entries.\n\
+             # TYPE ember_session_cache_resident_tokens gauge\n\
+             ember_session_cache_resident_tokens ",
+        );
+        push_u64_str(body, p.resident_tokens);
+        body.push('\n');
         if !p.sessions.is_empty() {
             body.push_str("# TYPE ember_session_cache_session_tokens gauge\n");
-            for (slot, tokens) in &p.sessions {
-                let _ = writeln!(
-                    body,
-                    "ember_session_cache_session_tokens{{slot=\"{slot}\"}} {tokens}"
-                );
+            for &(slot, tokens) in &p.sessions {
+                body.push_str("ember_session_cache_session_tokens{slot=\"");
+                push_i64_str(body, slot);
+                body.push_str("\"} ");
+                push_u64_str(body, tokens);
+                body.push('\n');
             }
         }
         push_session_store_suppressed_metrics(body, &m.session_store_suppressed);
@@ -2305,10 +2820,11 @@ pub(crate) fn push_prefix_metrics(body: &mut String, p: &PrefixMetricsView, m: &
         body.push_str("ember_prefix_refusals_total 0\n");
     } else {
         for (reason, count) in &counters.refusals {
-            let _ = writeln!(
-                body,
-                "ember_prefix_refusals_total{{reason=\"{reason}\"}} {count}"
-            );
+            body.push_str("ember_prefix_refusals_total{reason=\"");
+            body.push_str(reason);
+            body.push_str("\"} ");
+            push_u64_str(body, *count);
+            body.push('\n');
         }
     }
 }
@@ -2364,6 +2880,11 @@ pub(crate) fn row_age_bucket(age: u64) -> usize {
     ROW_AGE_EDGES.iter().filter(|&&edge| age >= edge).count()
 }
 
+/// Where a chain row's age landed when cache pressure released it, split by
+/// whether a restore ever admitted from it (`unused` / `used`). Replay
+/// diagnostics for the stored-never-used account (docs/1049-reply-continue.md
+/// §3): never published; the ladder report reads a window's account as the
+/// difference of two snapshots.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct RowReleaseAges {
     pub unused_alloc: [u64; ROW_AGE_BUCKETS],
@@ -2408,12 +2929,12 @@ fn push_gate_degrade_reasons(body: &mut String, by_reason: &[u64; 4]) {
         "# HELP ember_gate_degraded_by_reason_total Completed decode-gate degradations by why the ranks' intended work differed (counted once, by rank 0).\n\
          # TYPE ember_gate_degraded_by_reason_total counter\n",
     );
-    for (reason, count) in crate::rank_group::DegradeReason::ALL.iter().zip(by_reason) {
-        let _ = writeln!(
-            body,
-            "ember_gate_degraded_by_reason_total{{reason=\"{}\"}} {count}",
-            reason.token()
-        );
+    for (reason, &count) in crate::rank_group::DegradeReason::ALL.iter().zip(by_reason) {
+        body.push_str("ember_gate_degraded_by_reason_total{reason=\"");
+        body.push_str(reason.token());
+        body.push_str("\"} ");
+        protocols::push_u64_str(body, count);
+        body.push('\n');
     }
 }
 
@@ -2433,11 +2954,12 @@ pub(crate) fn push_session_store_suppressed_metrics(
         body.push_str("ember_session_store_suppressed_total 0\n");
         return;
     }
-    for (reason, count) in suppressed {
-        let _ = writeln!(
-            body,
-            "ember_session_store_suppressed_total{{reason=\"{reason}\"}} {count}"
-        );
+    for (reason, &count) in suppressed {
+        body.push_str("ember_session_store_suppressed_total{reason=\"");
+        body.push_str(reason);
+        body.push_str("\"} ");
+        protocols::push_u64_str(body, count);
+        body.push('\n');
     }
 }
 
@@ -2542,6 +3064,7 @@ pub(crate) fn metrics_json_serving_with_summary(
 }
 
 /// The JSON form of [`metrics_body_serving_with_summaries`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn metrics_json_serving_with_summaries(
     m: &Metrics,
     pool: Option<&PagePool>,
@@ -2556,6 +3079,575 @@ pub(crate) fn metrics_json_serving_with_summaries(
         perf.render_json(&mut body);
     }
     body
+}
+
+/// Direct zero-DOM JSON string form of [`metrics_json_serving_with_summaries`],
+/// matching `metrics_json_serving_with_summaries(...).to_string()` byte-for-byte
+/// without building an intermediate `serde_json::Map` DOM.
+pub(crate) fn metrics_json_string_serving_with_summaries(
+    m: &Metrics,
+    pool: Option<&PagePool>,
+    prefix: Option<&PrefixMetricsView>,
+    hygiene: HygieneCounters,
+    resident: EngramResidentCounters,
+    summary: Option<&PlannerSummary>,
+    perf: Option<&DevicePerfSummary>,
+) -> String {
+    let readings = MetricsLiveReadings::capture(m);
+    let mut out = String::with_capacity(12 * 1024);
+    out.push('{');
+    let has_fields = write_metrics_json_fields_with_readings(
+        &mut out,
+        m,
+        &readings,
+        pool.map(PagePool::stats),
+        prefix,
+        hygiene,
+        front::metrics(),
+        resident,
+    );
+    let has_fields = match summary {
+        Some(summary) => summary.write_json_entries(&mut out, has_fields),
+        None => has_fields,
+    };
+    if let Some(perf) = perf {
+        perf.write_json_entries(&mut out, has_fields);
+    }
+    out.push('}');
+    out
+}
+
+/// Render both the zero-DOM JSON string and the `serde_json::Value` DOM from a
+/// single captured `(MetricsLiveReadings, FrontMetrics)` snapshot so parallel
+/// tests mutating process-global gauges (`ember_connections_active`,
+/// `PENDING_JOBS`, `ADMISSION_WAVES`) cannot cause false parity mismatches.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_metrics_json_parity_pair(
+    m: &Metrics,
+    pool: Option<&PagePool>,
+    prefix: Option<&PrefixMetricsView>,
+    hygiene: HygieneCounters,
+    resident: EngramResidentCounters,
+    summary: Option<&PlannerSummary>,
+    perf: Option<&DevicePerfSummary>,
+) -> (String, serde_json::Value) {
+    let readings = MetricsLiveReadings::capture(m);
+    let front = front::metrics();
+    let pool_stats = pool.map(PagePool::stats);
+
+    let mut out = String::with_capacity(12 * 1024);
+    out.push('{');
+    let has_fields = write_metrics_json_fields_with_readings(
+        &mut out, m, &readings, pool_stats, prefix, hygiene, front, resident,
+    );
+    let has_fields = match summary {
+        Some(summary) => summary.write_json_entries(&mut out, has_fields),
+        None => has_fields,
+    };
+    if let Some(perf) = perf {
+        perf.write_json_entries(&mut out, has_fields);
+    }
+    out.push('}');
+
+    let mut dom = render_metrics_json_with_readings(
+        m, &readings, pool_stats, prefix, hygiene, front, resident,
+    );
+    if let Some(summary) = summary {
+        summary.render_json(&mut dom);
+    }
+    if let Some(perf) = perf {
+        perf.render_json(&mut dom);
+    }
+    (out, dom)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_metrics_json_fields_with_readings(
+    out: &mut String,
+    m: &Metrics,
+    readings: &MetricsLiveReadings,
+    pool_stats: Option<ember_core::page_pool::PagePoolStats>,
+    prefix: Option<&PrefixMetricsView>,
+    hygiene: HygieneCounters,
+    front: front::FrontMetrics,
+    resident: EngramResidentCounters,
+) -> bool {
+    use crate::protocols::{
+        push_i64_str, push_json_f64_str, push_json_str, push_json_str_body, push_u64_str,
+    };
+    let errors = m.errors + readings.malformed_reads;
+
+    out.push_str("\"ember_requests_total\":");
+    push_u64_str(out, m.requests);
+    out.push_str(",\"ember_prompt_tokens_total\":");
+    push_u64_str(out, m.prompt_tokens);
+    out.push_str(",\"ember_completion_tokens_total\":");
+    push_u64_str(out, m.completion_tokens);
+    out.push_str(",\"ember_cached_tokens_total\":");
+    push_u64_str(out, m.cached_tokens);
+    out.push_str(",\"ember_image_requests_total\":");
+    push_u64_str(out, m.image_requests);
+    out.push_str(",\"ember_errors_total\":");
+    push_u64_str(out, errors);
+    out.push_str(",\"ember_active_requests\":");
+    push_u64_str(out, readings.active_requests);
+    out.push_str(",\"ember_active_decode_lanes\":");
+    push_u64_str(out, readings.active_decode_lanes);
+    out.push_str(",\"ember_queued_prefill_lanes\":");
+    push_u64_str(
+        out,
+        readings
+            .active_prefill_lanes
+            .saturating_add(readings.pending_jobs as u64),
+    );
+    out.push_str(",\"ember_offline_completions_total\":");
+    push_u64_str(out, m.offline_completions);
+    out.push_str(",\"ember_admission_generation_regressions_total\":");
+    push_u64_str(out, m.admission_generation_regressions);
+    out.push_str(",\"ember_prefill_seconds\":");
+    push_json_f64_str(out, m.prefill_seconds);
+    out.push_str(",\"ember_decode_seconds\":");
+    push_json_f64_str(out, m.decode_seconds);
+    out.push_str(",\"ember_time_to_first_token_seconds_count\":");
+    push_u64_str(out, m.time_to_first_token_seconds.count);
+    out.push_str(",\"ember_time_to_first_token_seconds_sum\":");
+    push_json_f64_str(out, m.time_to_first_token_seconds.sum);
+    out.push_str(",\"ember_inter_token_seconds_count\":");
+    push_u64_str(out, m.inter_token_seconds.count);
+    out.push_str(",\"ember_inter_token_seconds_sum\":");
+    push_json_f64_str(out, m.inter_token_seconds.sum);
+    out.push_str(",\"ember_decode_lanes_count\":");
+    push_u64_str(out, m.decode_lanes.count);
+    out.push_str(",\"ember_decode_lanes_sum\":");
+    push_json_f64_str(out, m.decode_lanes.sum);
+    out.push_str(",\"ember_step_prefill_turns_count\":");
+    push_u64_str(out, m.step_prefill_turns.count);
+    out.push_str(",\"ember_step_prefill_turns_sum\":");
+    push_json_f64_str(out, m.step_prefill_turns.sum);
+    out.push_str(",\"ember_step_stall_us_count\":");
+    push_u64_str(out, m.step_stall_us.count);
+    out.push_str(",\"ember_step_stall_us_sum\":");
+    push_json_f64_str(out, m.step_stall_us.sum);
+    out.push_str(",\"ember_request_queue_wait_seconds_count\":");
+    push_u64_str(out, m.request_queue_wait_seconds.count);
+    out.push_str(",\"ember_request_queue_wait_seconds_sum\":");
+    push_json_f64_str(out, m.request_queue_wait_seconds.sum);
+    out.push_str(",\"ember_request_prefill_seconds_count\":");
+    push_u64_str(out, m.request_prefill_seconds.count);
+    out.push_str(",\"ember_request_prefill_seconds_sum\":");
+    push_json_f64_str(out, m.request_prefill_seconds.sum);
+    out.push_str(",\"ember_request_prefill_tokens_per_second_count\":");
+    push_u64_str(out, m.request_prefill_tokens_per_second.count);
+    out.push_str(",\"ember_request_prefill_tokens_per_second_sum\":");
+    push_json_f64_str(out, m.request_prefill_tokens_per_second.sum);
+    out.push_str(",\"ember_request_decode_tokens_per_second_count\":");
+    push_u64_str(out, m.request_decode_tokens_per_second.count);
+    out.push_str(",\"ember_request_decode_tokens_per_second_sum\":");
+    push_json_f64_str(out, m.request_decode_tokens_per_second.sum);
+    out.push_str(",\"ember_request_cached_tokens_count\":");
+    push_u64_str(out, m.request_cached_tokens.count);
+    out.push_str(",\"ember_request_cached_tokens_sum\":");
+    push_json_f64_str(out, m.request_cached_tokens.sum);
+    out.push_str(",\"ember_decode_step_lanes\":");
+    push_u64_str(out, m.decode_step_lanes);
+    out.push_str(",\"ember_queue_rejections_total\":");
+    push_u64_str(out, readings.queue_rejections);
+    out.push_str(",\"ember_connection_rejections_total\":");
+    push_u64_str(out, front.connection_rejections);
+    out.push_str(",\"ember_connection_rejections_dropped_total\":");
+    push_u64_str(out, front.connection_rejections_dropped);
+    out.push_str(",\"ember_http_timeouts_total\":");
+    push_u64_str(out, front.http_timeouts);
+    out.push_str(",\"ember_admission_queue_depth\":");
+    push_u64_str(out, readings.pending_jobs as u64);
+    out.push_str(",\"ember_admission_waves_total\":");
+    push_u64_str(out, readings.admission_waves);
+    out.push_str(",\"ember_admission_wave_lanes_total\":");
+    push_u64_str(out, readings.admission_wave_lanes);
+    out.push_str(",\"ember_admission_waited_microseconds_total\":");
+    push_u64_str(out, readings.admission_waited_us_total);
+    out.push_str(",\"ember_admission_waited_microseconds_max\":");
+    push_u64_str(out, readings.admission_waited_us_max);
+    out.push_str(",\"ember_request_duration_seconds_count\":");
+    push_u64_str(out, m.request_duration_seconds.count);
+    out.push_str(",\"ember_request_duration_seconds_sum\":");
+    push_json_f64_str(out, m.request_duration_seconds.sum);
+    out.push_str(",\"ember_request_prompt_tokens_count\":");
+    push_u64_str(out, m.request_prompt_tokens.count);
+    out.push_str(",\"ember_request_prompt_tokens_sum\":");
+    push_json_f64_str(out, m.request_prompt_tokens.sum);
+    out.push_str(",\"ember_request_completion_tokens_count\":");
+    push_u64_str(out, m.request_completion_tokens.count);
+    out.push_str(",\"ember_request_completion_tokens_sum\":");
+    push_json_f64_str(out, m.request_completion_tokens.sum);
+    out.push_str(",\"ember_request_cached_share_count\":");
+    push_u64_str(out, m.request_cached_share.count);
+    out.push_str(",\"ember_request_cached_share_sum\":");
+    push_json_f64_str(out, m.request_cached_share.sum);
+    out.push_str(",\"ember_request_max_tokens_count\":");
+    push_u64_str(out, m.request_max_tokens.count);
+    out.push_str(",\"ember_request_max_tokens_sum\":");
+    push_json_f64_str(out, m.request_max_tokens.sum);
+    out.push_str(",\"ember_unauthorized_total\":");
+    push_u64_str(out, m.unauthorized);
+    if let Some(counters) = readings.journal_counters {
+        for (name, _, value) in counters {
+            out.push(',');
+            push_json_str(out, name);
+            out.push(':');
+            push_u64_str(out, value);
+        }
+    }
+    if m.token_usage.is_empty() {
+        out.push_str(
+            ",\"ember_token_requests_total\":0\
+             ,\"ember_token_prompt_tokens_total\":0\
+             ,\"ember_token_completion_tokens_total\":0\
+             ,\"ember_token_cached_tokens_total\":0",
+        );
+    } else {
+        for (name, usage) in &m.token_usage {
+            out.push_str(",\"ember_token_requests_total{token=\\\"");
+            push_json_str_body(out, name);
+            out.push_str("\\\"}\":");
+            push_u64_str(out, usage.requests);
+            out.push_str(",\"ember_token_prompt_tokens_total{token=\\\"");
+            push_json_str_body(out, name);
+            out.push_str("\\\"}\":");
+            push_u64_str(out, usage.prompt_tokens);
+            out.push_str(",\"ember_token_completion_tokens_total{token=\\\"");
+            push_json_str_body(out, name);
+            out.push_str("\\\"}\":");
+            push_u64_str(out, usage.completion_tokens);
+            out.push_str(",\"ember_token_cached_tokens_total{token=\\\"");
+            push_json_str_body(out, name);
+            out.push_str("\\\"}\":");
+            push_u64_str(out, usage.cached_tokens);
+        }
+    }
+    super::phase_metrics::write_json_fields(
+        out,
+        m,
+        readings.phase,
+        readings.dual_mode,
+        readings.wide_rebalance,
+    );
+    out.push_str(",\"ember_gate_degraded_total\":");
+    push_u64_str(out, m.gate_degraded_total);
+    out.push_str(",\"ember_round_tokens_count\":");
+    push_u64_str(out, m.round_tokens.count);
+    out.push_str(",\"ember_round_tokens_sum\":");
+    push_json_f64_str(out, m.round_tokens.sum);
+    out.push_str(",\"ember_decode_rounds_per_second\":");
+    push_json_f64_str(out, decode_rounds_per_second(m));
+    for (class, lanes) in ["1", "more"].iter().enumerate() {
+        out.push_str(",\"ember_decode_rounds_total{lanes=\\\"");
+        out.push_str(lanes);
+        out.push_str("\\\"}\":");
+        push_u64_str(out, m.round_lane_total[class]);
+        out.push_str(",\"ember_decode_rounds_queued_total{lanes=\\\"");
+        out.push_str(lanes);
+        out.push_str("\\\"}\":");
+        push_u64_str(out, m.round_queued[class]);
+        let serial: u64 = m.round_serial_by_reason[class].iter().sum();
+        out.push_str(",\"ember_decode_rounds_serial_total{lanes=\\\"");
+        out.push_str(lanes);
+        out.push_str("\\\"}\":");
+        push_u64_str(out, serial);
+        for (reason, count) in QueueRefusal::ALL
+            .iter()
+            .zip(m.round_serial_by_reason[class])
+        {
+            out.push_str(",\"ember_decode_rounds_serial_by_reason_total{lanes=\\\"");
+            out.push_str(lanes);
+            out.push_str("\\\",reason=\\\"");
+            out.push_str(reason.token());
+            out.push_str("\\\"}\":");
+            push_u64_str(out, count);
+        }
+    }
+    for (reason, count) in crate::rank_group::DegradeReason::ALL
+        .iter()
+        .zip(m.gate_degraded_by_reason)
+    {
+        out.push_str(",\"ember_gate_degraded_by_reason_total{reason=\\\"");
+        out.push_str(reason.token());
+        out.push_str("\\\"}\":");
+        push_u64_str(out, count);
+    }
+    out.push_str(",\"ember_step_device_seconds_count\":");
+    push_u64_str(out, m.step_device_seconds.count);
+    out.push_str(",\"ember_step_device_seconds_sum\":");
+    push_json_f64_str(out, m.step_device_seconds.sum);
+    out.push_str(",\"ember_step_idle_seconds_count\":");
+    push_u64_str(out, m.step_idle_seconds.count);
+    out.push_str(",\"ember_step_idle_seconds_sum\":");
+    push_json_f64_str(out, m.step_idle_seconds.sum);
+    out.push_str(",\"ember_step_collective_wait_seconds_count\":");
+    push_u64_str(out, m.step_collective_wait_seconds.count);
+    out.push_str(",\"ember_step_collective_wait_seconds_sum\":");
+    push_json_f64_str(out, m.step_collective_wait_seconds.sum);
+    out.push_str(",\"ember_step_collective_wait_share\":");
+    push_json_f64_str(out, m.step_collective_wait_share);
+    if front.unbounded {
+        out.push_str(",\"ember_connections_active{limit=\\\"unbounded\\\"}\":");
+    } else {
+        out.push_str(",\"ember_connections_active\":");
+    }
+    push_u64_str(out, front.connections_active as u64);
+    for class in ["initial", "join", "single"] {
+        out.push_str(",\"ember_admission_class_total{class=\\\"");
+        out.push_str(class);
+        out.push_str("\\\"}\":");
+        push_u64_str(out, m.admission_classes.get(class).copied().unwrap_or(0));
+    }
+    if m.lazy_instantiations.is_empty() {
+        out.push_str(",\"ember_lazy_instantiations_total\":0");
+    } else {
+        for (graph, &count) in &m.lazy_instantiations {
+            out.push_str(",\"ember_lazy_instantiations_total{graph=\\\"");
+            push_json_str_body(out, graph);
+            out.push_str("\\\"}\":");
+            push_u64_str(out, count);
+        }
+    }
+    if let Some(gather) = readings.engram_gather.as_ref() {
+        let histogram = &gather.histogram;
+        out.push_str(",\"ember_engram_gather_seconds_count\":");
+        push_u64_str(out, histogram.count);
+        out.push_str(",\"ember_engram_gather_seconds_sum\":");
+        push_json_f64_str(out, histogram.sum);
+        out.push_str(",\"ember_engram_gather_seconds_max\":");
+        push_json_f64_str(out, gather.max_seconds);
+        out.push_str(",\"ember_engram_gather_rows_total\":");
+        push_u64_str(out, gather.rows);
+        out.push_str(",\"ember_engram_gather_major_faults_total\":");
+        push_u64_str(out, gather.major_faults);
+    }
+    if let Some(p) = pool_stats {
+        out.push_str(",\"ember_kv_pool_capacity_pages\":");
+        push_u64_str(out, p.capacity as u64);
+        out.push_str(",\"ember_kv_pool_used_pages\":");
+        push_u64_str(out, p.in_use as u64);
+        out.push_str(",\"ember_kv_pool_free_pages\":");
+        push_u64_str(out, p.free as u64);
+        out.push_str(",\"ember_kv_pool_watermark_pages\":");
+        push_u64_str(out, p.watermark as u64);
+        out.push_str(",\"ember_kv_pool_request_pages_last\":");
+        push_u64_str(out, p.last_lease_pages as u64);
+        out.push_str(",\"ember_kv_pool_request_pages_max\":");
+        push_u64_str(out, p.max_lease_pages as u64);
+        out.push_str(",\"ember_kv_pool_requests_total\":");
+        push_u64_str(out, p.leases);
+        out.push_str(",\"ember_kv_pool_pages_leased_total\":");
+        push_u64_str(out, p.pages_leased);
+        out.push_str(",\"ember_kv_pool_exhausted_total\":");
+        push_u64_str(out, p.refusals);
+        out.push_str(",\"ember_kv_pool_growth_ended_total\":");
+        push_u64_str(out, m.kv_pool_growth_ended);
+        if let Some((resident, reclaimable)) = readings.peer_block_cache_pages {
+            out.push_str(",\"ember_dual_mode_peer_block_cache_pages\":");
+            push_u64_str(out, resident);
+            out.push_str(",\"ember_dual_mode_peer_block_cache_reclaimable_pages\":");
+            push_u64_str(out, reclaimable);
+        }
+    }
+    if hygiene.active {
+        out.push_str(",\"ember_kv_pages_cleared_total\":");
+        push_u64_str(out, hygiene.pages_cleared_on_reuse);
+        out.push_str(",\"ember_kv_alias_pages_cleared_total\":");
+        push_u64_str(out, hygiene.alias_pages_cleared);
+        out.push_str(",\"ember_kv_reserved_pages\":");
+        push_u64_str(out, hygiene.reserved_pages as u64);
+    }
+    crate::engram_resident::append_json_fields(out, true, resident);
+    if let Some(prefix) = prefix {
+        let counters = &prefix.counters;
+        out.push_str(",\"ember_prefix_hits_total\":");
+        push_u64_str(out, counters.hits);
+        out.push_str(",\"ember_prefix_misses_total\":");
+        push_u64_str(out, counters.misses);
+        out.push_str(",\"ember_prefix_stores_total\":");
+        push_u64_str(out, counters.stores);
+        out.push_str(",\"ember_prefix_evictions_total\":");
+        push_u64_str(out, counters.evictions);
+        out.push_str(",\"ember_prefix_invalidations_total\":");
+        push_u64_str(out, counters.invalidations);
+        out.push_str(",\"ember_prefix_releases_total\":");
+        push_u64_str(out, counters.releases);
+        out.push_str(",\"ember_prefix_hook_faults_total\":");
+        push_u64_str(out, counters.hook_faults);
+        out.push_str(",\"ember_prefix_refused_restores_total\":");
+        push_u64_str(out, m.prefix_refused_restores);
+        out.push_str(",\"ember_prefix_refused_snapshots_total\":");
+        push_u64_str(out, m.prefix_refused_snapshots);
+        out.push_str(",\"ember_mtp_prefill_ladders_total\":");
+        push_u64_str(out, m.mtp_prefill_ladders);
+        out.push_str(",\"ember_mtp_prefill_closing_rungs_total\":");
+        push_u64_str(out, m.mtp_prefill_closing_rungs);
+        out.push_str(",\"ember_reply_rows_stored_total\":");
+        push_u64_str(out, m.reply_rows_stored);
+        out.push_str(",\"ember_reply_tokens_stored_total\":");
+        push_u64_str(out, m.reply_tokens_stored);
+        out.push_str(",\"ember_reply_rows_skipped_total\":");
+        push_u64_str(out, m.reply_rows_skipped);
+        for (reason, &count) in &m.reply_skips_by_reason {
+            out.push_str(",\"ember_reply_rows_skipped_by_reason_total{reason=\\\"");
+            push_json_str_body(out, reason);
+            out.push_str("\\\"}\":");
+            push_u64_str(out, count);
+        }
+        out.push_str(",\"ember_reply_rows_refused_total\":");
+        push_u64_str(out, m.reply_rows_refused);
+        out.push_str(",\"ember_reply_rows_continued_total{how=\\\"takeover\\\"}\":");
+        push_u64_str(out, m.reply_rows_taken_over);
+        out.push_str(",\"ember_reply_rows_continued_total{how=\\\"fold\\\"}\":");
+        push_u64_str(out, m.reply_rows_folded);
+        out.push_str(",\"ember_reply_snapshot_seconds_total\":");
+        push_json_f64_str(out, m.reply_snapshot_us as f64 / 1e6);
+        for (reason, count) in reply_evictions(counters) {
+            out.push_str(",\"ember_reply_rows_evicted_total{reason=\\\"");
+            out.push_str(reason);
+            out.push_str("\\\"}\":");
+            push_u64_str(out, count);
+        }
+        for kind in ROW_EVICTION_KINDS {
+            out.push_str(",\"ember_prefix_rows_evicted_total{kind=\\\"");
+            out.push_str(kind);
+            out.push_str("\\\"}\":");
+            push_u64_str(out, counters.row_evictions.get(kind).copied().unwrap_or(0));
+            out.push_str(",\"ember_prefix_rows_evicted_unused_total{kind=\\\"");
+            out.push_str(kind);
+            out.push_str("\\\"}\":");
+            push_u64_str(
+                out,
+                counters
+                    .row_evictions_unused
+                    .get(kind)
+                    .copied()
+                    .unwrap_or(0),
+            );
+        }
+        out.push_str(",\"ember_prefix_bypass_total\":");
+        push_u64_str(out, counters.bypasses);
+        out.push_str(",\"ember_prefix_reused_tokens_total\":");
+        push_u64_str(out, counters.reused_tokens);
+        out.push_str(",\"ember_prefix_reused_pages_total\":");
+        push_u64_str(out, counters.reused_pages);
+        out.push_str(",\"ember_prefix_live_entries\":");
+        push_u64_str(out, prefix.entries);
+        out.push_str(",\"ember_prefix_pages_live\":");
+        push_u64_str(out, prefix.pages_live);
+        out.push_str(",\"ember_prefix_pinned_pages\":");
+        push_u64_str(out, prefix.pinned_pages);
+        out.push_str(",\"ember_prefix_tickets_live\":");
+        push_u64_str(out, prefix.tickets_live);
+        out.push_str(",\"ember_prefix_tickets_tracked\":");
+        push_u64_str(out, prefix.tickets_tracked);
+        out.push_str(",\"ember_snapshot_rows_reserved\":");
+        push_u64_str(out, prefix.snapshot_rows_reserved);
+        out.push_str(",\"ember_snapshot_backing_pages\":");
+        push_u64_str(out, prefix.snapshot_backing_pages);
+        out.push_str(",\"ember_prefix_cache_bytes\":");
+        push_u64_str(out, prefix.cache_bytes);
+        if let Some(capacity) = prefix.pages_capacity {
+            out.push_str(",\"ember_prefix_pages_capacity\":");
+            push_u64_str(out, capacity);
+        }
+        if let Some(capacity) = prefix.cache_bytes_capacity {
+            out.push_str(",\"ember_prefix_cache_bytes_capacity\":");
+            push_u64_str(out, capacity);
+        }
+        if counters.refusals.is_empty() {
+            out.push_str(",\"ember_prefix_refusals_total\":0");
+        } else {
+            for (reason, &count) in &counters.refusals {
+                out.push_str(",\"ember_prefix_refusals_total{reason=\\\"");
+                push_json_str_body(out, reason);
+                out.push_str("\\\"}\":");
+                push_u64_str(out, count);
+            }
+        }
+        if prefix.session_cache {
+            out.push_str(",\"ember_session_cache_admission_hits_total\":");
+            push_u64_str(out, m.session_admission_hits);
+            out.push_str(",\"ember_session_cache_admission_misses_total\":");
+            push_u64_str(out, m.session_admission_misses);
+            out.push_str(",\"ember_session_cache_hit_tokens_total\":");
+            push_u64_str(out, m.session_hit_tokens);
+            out.push_str(",\"ember_session_cache_miss_tokens_total\":");
+            push_u64_str(out, m.session_miss_tokens);
+            out.push_str(",\"ember_session_cache_suffix_tokens_total\":");
+            push_u64_str(out, m.session_suffix_tokens);
+            out.push_str(",\"ember_session_cache_index_builds_total\":");
+            push_u64_str(out, m.session_index_builds);
+            out.push_str(",\"ember_session_cache_extensions_total\":");
+            push_u64_str(out, m.session_extensions);
+            out.push_str(",\"ember_session_cache_extension_tokens_total\":");
+            push_u64_str(out, m.session_extension_tokens);
+            out.push_str(",\"ember_session_cache_extension_pages_total\":");
+            push_u64_str(out, m.session_extension_pages);
+            out.push_str(",\"ember_session_cache_extension_refusals_total\":");
+            push_u64_str(out, m.session_extension_refusals);
+            out.push_str(",\"ember_session_cache_row_reuses_total\":");
+            push_u64_str(out, m.session_row_reuses);
+            out.push_str(",\"ember_session_cache_row_reuse_invalidations_total\":");
+            push_u64_str(out, m.session_row_reuse_invalidations);
+            out.push_str(",\"ember_session_cache_shared_reads_total\":");
+            push_u64_str(out, m.session_shared_reads);
+            out.push_str(",\"ember_session_cache_replaced_total\":");
+            push_u64_str(out, m.session_replaced);
+            out.push_str(",\"ember_session_cache_evictions_total\":");
+            push_u64_str(out, m.session_evictions);
+            out.push_str(",\"ember_session_cache_world_misses_total\":");
+            push_u64_str(out, m.session_world_misses);
+            out.push_str(",\"ember_session_cache_true_hits_total\":");
+            push_u64_str(
+                out,
+                m.session_admission_hits
+                    .saturating_sub(m.session_world_misses),
+            );
+            out.push_str(",\"ember_session_cache_resident_tokens\":");
+            push_u64_str(out, prefix.resident_tokens);
+            if prefix.sessions.windows(2).all(|w| w[0].0 < w[1].0) {
+                for &(slot, tokens) in &prefix.sessions {
+                    out.push_str(",\"ember_session_cache_session_tokens{slot=\\\"");
+                    push_i64_str(out, slot);
+                    out.push_str("\\\"}\":");
+                    push_u64_str(out, tokens);
+                }
+            } else {
+                // Preserve `IndexMap::insert` last-write-wins at first-seen
+                // key position for any synthetic unsorted/duplicate slot slice.
+                let mut seen: Vec<(i64, u64)> = Vec::with_capacity(prefix.sessions.len());
+                for &(slot, tokens) in &prefix.sessions {
+                    if let Some(existing) = seen.iter_mut().find(|(s, _)| *s == slot) {
+                        existing.1 = tokens;
+                    } else {
+                        seen.push((slot, tokens));
+                    }
+                }
+                for (slot, tokens) in seen {
+                    out.push_str(",\"ember_session_cache_session_tokens{slot=\\\"");
+                    push_i64_str(out, slot);
+                    out.push_str("\\\"}\":");
+                    push_u64_str(out, tokens);
+                }
+            }
+            if m.session_store_suppressed.is_empty() {
+                out.push_str(",\"ember_session_store_suppressed_total\":0");
+            } else {
+                for (reason, &count) in &m.session_store_suppressed {
+                    out.push_str(",\"ember_session_store_suppressed_total{reason=\\\"");
+                    push_json_str_body(out, reason);
+                    out.push_str("\\\"}\":");
+                    push_u64_str(out, count);
+                }
+            }
+        }
+    }
+    true
 }
 
 /// The JSON document with an injected front view (see
@@ -2619,6 +3711,17 @@ fn render_metrics_json_with_readings(
     put("ember_image_requests_total", m.image_requests.into());
     put("ember_errors_total", errors.into());
     put("ember_active_requests", readings.active_requests.into());
+    put(
+        "ember_active_decode_lanes",
+        readings.active_decode_lanes.into(),
+    );
+    put(
+        "ember_queued_prefill_lanes",
+        readings
+            .active_prefill_lanes
+            .saturating_add(readings.pending_jobs as u64)
+            .into(),
+    );
     put(
         "ember_offline_completions_total",
         m.offline_completions.into(),
@@ -2803,6 +3906,13 @@ fn render_metrics_json_with_readings(
             );
         }
     }
+    super::phase_metrics::render_json(
+        &mut map,
+        m,
+        readings.phase,
+        readings.dual_mode,
+        readings.wide_rebalance,
+    );
     map.insert(
         "ember_gate_degraded_total".to_owned(),
         m.gate_degraded_total.into(),
@@ -2958,6 +4068,16 @@ fn render_metrics_json_with_readings(
             "ember_kv_pool_growth_ended_total".to_owned(),
             m.kv_pool_growth_ended.into(),
         );
+        if let Some((resident, reclaimable)) = readings.peer_block_cache_pages {
+            map.insert(
+                "ember_dual_mode_peer_block_cache_pages".to_owned(),
+                resident.into(),
+            );
+            map.insert(
+                "ember_dual_mode_peer_block_cache_reclaimable_pages".to_owned(),
+                reclaimable.into(),
+            );
+        }
     }
     if hygiene.active {
         map.insert(
@@ -3118,6 +4238,10 @@ fn render_metrics_json_with_readings(
             prefix.snapshot_rows_reserved.into(),
         );
         map.insert(
+            "ember_snapshot_backing_pages".to_owned(),
+            prefix.snapshot_backing_pages.into(),
+        );
+        map.insert(
             "ember_prefix_cache_bytes".to_owned(),
             prefix.cache_bytes.into(),
         );
@@ -3263,10 +4387,14 @@ pub(crate) fn record_answer(
     metrics.cached_tokens += cached_tokens as u64;
     metrics.image_requests += image_requests as u64;
     if let Some(name) = token {
-        let usage = metrics
-            .token_usage
-            .entry(std::sync::Arc::clone(name))
-            .or_default();
+        let usage = if let Some(existing) = metrics.token_usage.get_mut(name) {
+            existing
+        } else {
+            metrics
+                .token_usage
+                .entry(std::sync::Arc::clone(name))
+                .or_default()
+        };
         usage.requests += 1;
         usage.prompt_tokens += prompt_tokens as u64;
         usage.completion_tokens += completion_tokens as u64;
@@ -3314,24 +4442,36 @@ pub(crate) fn push_token_metrics(body: &mut String, m: &Metrics) {
         ),
     ];
     for (help, name, pick) in SERIES {
-        let _ = write!(
-            body,
-            "# HELP {name} {help}\n\
-             # TYPE {name} counter\n"
-        );
+        body.push_str("# HELP ");
+        body.push_str(name);
+        body.push(' ');
+        body.push_str(help);
+        body.push_str("\n# TYPE ");
+        body.push_str(name);
+        body.push_str(" counter\n");
         if m.token_usage.is_empty() {
-            let _ = writeln!(body, "{name} 0");
+            body.push_str(name);
+            body.push_str(" 0\n");
         } else {
             for (token, usage) in &m.token_usage {
-                let _ = writeln!(body, "{name}{{token=\"{token}\"}} {}", pick(usage));
+                body.push_str(name);
+                body.push_str("{token=\"");
+                body.push_str(token);
+                body.push_str("\"} ");
+                protocols::push_u64_str(body, pick(usage));
+                body.push('\n');
             }
         }
     }
-    let _ = write!(
-        body,
+    body.push_str(
         "# HELP ember_unauthorized_total Requests the bearer check refused with a 401.\n\
          # TYPE ember_unauthorized_total counter\n\
-         ember_unauthorized_total {}\n",
-        m.unauthorized
+         ember_unauthorized_total ",
     );
+    protocols::push_u64_str(body, m.unauthorized);
+    body.push('\n');
 }
+
+#[cfg(test)]
+#[path = "metrics_tests.rs"]
+mod direct_wire_parity_tests;

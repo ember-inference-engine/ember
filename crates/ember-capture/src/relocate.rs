@@ -28,7 +28,7 @@ pub struct BufferPlan {
     pub captured: u64,
     /// The readable ranges, relative to the base.
     pub ranges: Vec<RangeRecord>,
-    /// Dense before-image at `0.. captured`; bytes outside `ranges` stay zero
+    /// Dense before-image at `0 .. captured`; bytes outside `ranges` stay zero
     /// and are marked in `covered`.
     pub data: Vec<u8>,
     /// Whether each byte of `data` came from a captured range.

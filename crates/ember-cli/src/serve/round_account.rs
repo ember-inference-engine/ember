@@ -1,5 +1,5 @@
 //! The round account: one speculative round's host wall, from one `sync`
-//! return to the next, partitioned into named spans.
+//! return to the next, partitioned into named spans (#998 "name the rest").
 //!
 //! A [`RoundClock`] lives on the opt-in step timeline
 //! ([`crate::profile::StepLog`]) and is absent with it, so the shipped path

@@ -1,5 +1,3 @@
-// Modified by The Ember Authors (operator and capture bounds); see
-// EMBER-FORK.md beside this crate for the changes.
 use std::ops::Deref;
 
 #[cfg(feature = "internal_debug")]

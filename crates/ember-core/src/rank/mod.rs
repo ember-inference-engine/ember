@@ -1,13 +1,13 @@
 //! Rank safety: who may own a rank, a device and a VA range.
 //!
-//! This is the implementation slice behind and
-//!   (B0/B1). It is **pure**: no CUDA,
+//! This is the implementation slice behind `docs/57-scaling-design.md` §3 and
+//! `docs/65-scaling-implementation-plan.md` §2 (B0/B1). It is **pure**: no CUDA,
 //! no sockets, no threads, no package payload. It decides the questions that must
 //! be answered before any device is touched:
 //!
 //! * how many ranks a package has (the directory-record count, never `plan.tp`);
 //! * which directory record belongs to rank `r` (the rank **field**, with `None`
-//!   meaning 0, not the record's position;
+//!   meaning 0, not the record's position);
 //! * which device ordinal each rank owns (exactly one per rank, all distinct);
 //! * whether the requested topology is consistent with the package, and whether
 //!   this build is allowed to execute it (it is not: a selected multi-rank rank
@@ -56,7 +56,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub use graph::{
     lower_graph, validate_graph_set, validate_rank_tensors, LowerContext, LowerPlan, LoweredGraph,
-    OwnArgumentAudit, OwnUnmappedArgument, RankGraph, RankGraphError,
+    OwnArgumentAudit, OwnUnmappedArgument, RankGraph, RankGraphError, SelectedRankGraph,
 };
 pub use launch::{
     validate_payload2_world, CapacityError, LockstepError, LockstepGraph, MappingError, PeerError,
@@ -317,7 +317,7 @@ impl DeviceSet {
 ///
 /// * `requested == None`: the first `degree` visible ordinals, in visible order.
 /// * `requested == Some(list)`: exactly `degree` distinct visible ordinals. Fewer
-///   is under-provisioned; **more** is the replication case, not
+///   is under-provisioned; **more** is the replication case (`docs/57` §3.1), not
 ///   TP, and is refused rather than silently selecting a prefix.
 pub fn choose_devices(
     visible: &[i32],
@@ -438,7 +438,7 @@ impl Topology {
         }
     }
 
-    /// Rank zero owns the API in both multi-rank shapes.
+    /// Rank zero owns the API in both multi-rank shapes (`docs/57` §3.9).
     pub fn api_owner(self) -> RankId {
         0
     }
@@ -464,7 +464,7 @@ impl Topology {
             Ok(())
         } else {
             Err(Error::Execution(format!(
-                "{self:?} is a modelled contract in this build; no multi-rank rank launch, collective or transport is implemented"
+                "{self:?} is a modelled contract in this build; no multi-rank rank launch, collective or transport is implemented (docs/77)"
             )))
         }
     }
@@ -508,6 +508,7 @@ pub fn refuse_multi_rank(metadata: &Metadata<'_>) -> Result<()> {
     Ok(())
 }
 
+/// B0.2 (docs/57 §3.7, docs/81): the serving path's fail-closed package check.
 ///
 /// Verifies **every signed group** in the package against the publisher's
 /// Ed25519 key and requires that the directory record for `rank` is one of the
@@ -516,7 +517,7 @@ pub fn refuse_multi_rank(metadata: &Metadata<'_>) -> Result<()> {
 /// * format 4 — `crypto::verify_all` over all sections, then a signed id-4
 ///   record whose rank field is `rank` (an omitted field means 0);
 /// * format 6 — `Format6::verify` (the signer fingerprint, every shared and
-///   rank group, then the membership rules, then a rank group for `rank`.
+///   rank group, then the membership rules), then a rank group for `rank`.
 ///
 /// This is what `serve`/`infer` run before any load plan, CUDA context,
 /// mapping or session exists, matching what `ember load`/`ember verify` check
@@ -524,8 +525,8 @@ pub fn refuse_multi_rank(metadata: &Metadata<'_>) -> Result<()> {
 /// an unknown publisher key, a tampered group body, a missing signature or a
 /// rank the package does not sign is an error. Format-6 stored data and
 /// resource digests are verified alongside this by `Package::verify_payload`
-///
-/// .
+/// (format 4 has no signed payload digest; its executables authenticate at
+/// AEAD decryption, docs/81 §2).
 pub fn verify_rank(
     metadata: &Metadata<'_>,
     publisher_public_key: &[u8; 32],
@@ -705,7 +706,7 @@ impl RankPlacements {
     ///   exactly one rank per host, with that ordinal visible on that host.
     ///
     /// More devices than ranks is the replication case and is refused, exactly
-    /// as [`choose_devices`] refuses it.
+    /// as [`choose_devices`] refuses it (docs/57 §3.1).
     pub fn choose(
         topology: Topology,
         visible_per_host: &[Vec<i32>],
@@ -1198,7 +1199,7 @@ pub fn agree_layout(a: &Directory, b: &Directory, rank_a: RankId, rank_b: RankId
 /// The world is either healthy or permanently poisoned by one rank. Once
 /// poisoned, no new step is admitted and a drain is refused; the caller must
 /// fail in-flight requests and let the process leak rather than free memory the
-/// GPU may still reference.
+/// GPU may still reference (`docs/57` §3.8).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum World {
     #[default]
@@ -1246,7 +1247,7 @@ impl World {
 
 /// Everything one rank may touch. This is the ownership boundary: a rank may
 /// create, map, write or free only ranges in its own plan. Cross-rank access is
-/// invalid without explicit peer descriptors.
+/// a bug until B2 adds explicit peer descriptors.
 #[derive(Debug, Clone)]
 pub struct LoadRankPlan {
     pub rank: RankId,

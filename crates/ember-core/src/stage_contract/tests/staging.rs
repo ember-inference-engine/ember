@@ -228,7 +228,7 @@
     /// The admission block carries *this request's* six floats: two lanes that
     /// resolved different sampling stage different bytes at the same shared
     /// offset, which is what makes per-lane sampling work through each lane's
-    /// own init launch.
+    /// own init launch (`docs/48-batch-mixed-settings.md`).
     #[test]
     fn admission_parameters_carry_the_requests_own_sampling() {
         let tokens = [1u32];
@@ -495,6 +495,24 @@
         assert_eq!(&hist[4..8], &2i32.to_le_bytes(), "token 1 appears twice");
     }
 
+    #[test]
+    fn admission_histogram_counts_the_whole_prompt_in_little_endian_words() {
+        let s = sampling();
+        let mut c = ctx(&[], &[], &s);
+        // Admission has no chunk tokens. Out-of-vocabulary input ids (e.g.
+        // media sentinels) don't occupy a vocabulary bin.
+        c.prompt = &[2, 0, 2, 3, u32::MAX];
+        let mut binding = input("admission_histogram", 28, indexing::ACTIVE_ROW);
+        let buf = buffer("admission_histogram", "int32", 12, &[1, 3]);
+        for pad in [0i32, -7, i32::MAX] {
+            binding.padding = i64::from(pad);
+            let (at, bytes) = stage(&binding, &buf, &graph(1), &c).unwrap();
+            let expected = [pad.wrapping_add(1), pad, pad.wrapping_add(2)];
+            assert_eq!(at, 0);
+            assert_eq!(bytes, expected.map(i32::to_le_bytes).as_flattened());
+        }
+    }
+
     /// The padding a binding declares is what unused entries hold, and it is the
     /// package's own number, not a convention.
     #[test]
@@ -576,7 +594,7 @@
 
     /// The served DSV41 `init` contract, field for field: the six-word command
     /// block the maintenance kernel reads (decoded from the package's signed
-    /// contract; see the census. `state_source_slots` is CONSTANT with
+    /// contract; see the #403 census). `state_source_slots` is CONSTANT with
     /// `value_offset = -1` and `padding = -1`; `state_destination_slots`,
     /// `state_request_slots` and `state_expected_consumed` are per-lane sources
     /// with `-1` padding; `state_operation` is CONSTANT with
@@ -752,6 +770,11 @@
         .is_none());
     }
 
+    /// Upstream's advisory lookahead pair (sources 41/42, hyperflare-inference
+    /// #566) on a prefill graph is staged, not skipped: every lane length is 0
+    /// (the contract's "no following chunk") and the token window is zeros,
+    /// clamped to its buffer when Ember's chunk is wider than the export's
+    /// `prefill_chunk_size`. Neither input changes another input's staging.
     #[test]
     fn the_advisory_lookahead_pair_is_staged_as_no_following_chunk() {
         for chunk in [3usize, 12] {
@@ -803,6 +826,63 @@
         assert_eq!(bytes.len(), 64);
         assert_eq!(&bytes[..8], &248046i64.to_le_bytes());
         assert_eq!(&bytes[8..16], &(-1i64).to_le_bytes());
+    }
+
+    /// The lengths are not guesses: every one of them was measured from the
+    /// publisher's own staging of a 17-token prompt on a flarepack package, where
+    /// each launch's block arrives as `cuMemcpyBatchAsync_v2` calls whose
+    /// destinations resolve to these named buffers.
+    #[test]
+    fn staging_lengths_match_the_publisher_own_staging() {
+        let text = include_str!("../../../../../fixtures/flarepack-qwen35-staging.json");
+        let graphs: serde_json::Value = serde_json::from_str(text).expect("fixture json");
+        let tokens: Vec<u32> = vec![
+            248045, 846, 198, 760, 6511, 314, 9338, 369, 248046, 198, 248045, 74455, 198, 248068,
+            271, 248069, 271,
+        ];
+        let pages = [0i32, 1];
+        let s = sampling();
+        let mut checked = 0;
+        for (name, rows) in graphs.as_object().expect("object") {
+            let kind = match name.as_str() {
+                "init1" => 1,
+                "prefill128" => 4,
+                "decode1" => 5,
+                _ => 3,
+            };
+            let g = graph(kind);
+            // A decode launch carries one token; the prefills carry the prompt.
+            let chunk: &[u32] = if kind == 5 { &tokens[..1] } else { &tokens };
+            let mut c = ctx(chunk, &pages, &s);
+            c.prompt = &tokens;
+            for row in rows.as_array().expect("array") {
+                let input = ContractInput {
+                    name: row["buffer"].as_str().unwrap().to_string(),
+                    source: row["source"].as_u64().unwrap(),
+                    indexing: row["indexing"].as_u64().unwrap(),
+                    value_offset: 0,
+                    padding: 0,
+                    tensor: None,
+                };
+                let b = buffer(
+                    &input.name.clone(),
+                    row["dtype"].as_str().unwrap(),
+                    row["capacity"].as_u64().unwrap(),
+                    &row["shape"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_u64().unwrap())
+                        .collect::<Vec<_>>(),
+                );
+                let want = row["len"].as_u64().unwrap() as usize;
+                let (_, got) = stage(&input, &b, &g, &c)
+                    .unwrap_or_else(|| panic!("{name}/{}: no rule", input.name));
+                assert_eq!(got.len(), want, "{name}/{}", input.name);
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 61, "61 buffers across four graphs");
     }
 
     /// Staging writes never name a buffer the contract does not declare.

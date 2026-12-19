@@ -237,6 +237,121 @@ fn decode_zstd_slice(
     Ok(())
 }
 
+/// Zero-copy single-pass zstd decode writing directly into `plain`'s
+/// pre-reserved spare capacity (no intermediate 1 MiB `io_buf` allocation or
+/// second memcpy), using a tiny stack probe buffer once `plain.len()` reaches
+/// `resource.decoded_nbytes` so overlong frames are still rejected identically
+/// to [`decode_zstd_slice`].
+fn decode_zstd_slice_into_vec(
+    zstd_slot: &mut Option<ZstdDecoder>,
+    resource: &Resource,
+    compressed: &[u8],
+    plain: &mut Vec<u8>,
+) -> Result<()> {
+    use zstd::stream::raw::{DParameter, Decoder, InBuffer, Operation, OutBuffer};
+    let decoder = match zstd_slot.as_mut() {
+        Some(existing) => {
+            existing.0.reinit().map_err(|e| {
+                Error::Container(format!(
+                    "executable resource {} is not a zstd frame: {e}",
+                    resource.resource_id
+                ))
+            })?;
+            &mut existing.0
+        }
+        None => {
+            let created = Decoder::new().map_err(|e| {
+                Error::Container(format!(
+                    "executable resource {} is not a zstd frame: {e}",
+                    resource.resource_id
+                ))
+            })?;
+            &mut zstd_slot.insert(ZstdDecoder(created)).0
+        }
+    };
+    decoder
+        .set_parameter(DParameter::WindowLogMax(23))
+        .map_err(|e| {
+            Error::Container(format!(
+                "executable resource {} declares a zstd window larger than 8 MiB: {e}",
+                resource.resource_id
+            ))
+        })?;
+    let target = resource.decoded_nbytes as usize;
+    let mut input = InBuffer::around(compressed);
+    let mut decoded = 0u64;
+    let mut overlong = false;
+    let mut finished_frame = false;
+    let mut overlong_drain_cap = 0u64;
+    while !overlong || decoded < overlong_drain_cap {
+        let (hint, count) = if !overlong && plain.len() < target && plain.len() < plain.capacity() {
+            let before = plain.len();
+            let mut output = OutBuffer::around_pos(plain, before);
+            let hint = decoder.run(&mut input, &mut output).map_err(|e| {
+                Error::Container(format!(
+                    "executable resource {} does not decode: {e}",
+                    resource.resource_id
+                ))
+            })?;
+            (hint, output.pos() - before)
+        } else {
+            let mut probe = [0u8; 4096];
+            let mut output = OutBuffer::around(&mut probe[..]);
+            let hint = decoder.run(&mut input, &mut output).map_err(|e| {
+                Error::Container(format!(
+                    "executable resource {} does not decode: {e}",
+                    resource.resource_id
+                ))
+            })?;
+            (hint, output.pos())
+        };
+        if count > 0 {
+            let prev = decoded;
+            decoded = decoded.saturating_add(count as u64);
+            if !overlong && decoded > resource.decoded_nbytes {
+                overlong = true;
+                // Match `decode_zstd_slice`'s 1 MiB output window so an
+                // overlong frame with a corrupt checksum still reports the
+                // zstd decode error before the length mismatch, while bounding
+                // work on a zip-bomb to at most one `IO_BUF_MAX` window in the
+                // stack probe buffer.
+                overlong_drain_cap =
+                    (prev / IO_BUF_MAX as u64 + 1).saturating_mul(IO_BUF_MAX as u64);
+            }
+        }
+        if hint == 0 {
+            finished_frame = true;
+            break;
+        }
+        if count == 0 && input.pos() == compressed.len() {
+            let mut empty_buf = [0u8; 1];
+            let mut empty = OutBuffer::around(&mut empty_buf[..]);
+            decoder.finish(&mut empty, false).map_err(|e| {
+                Error::Container(format!(
+                    "executable resource {} does not decode: {e}",
+                    resource.resource_id
+                ))
+            })?;
+            break;
+        }
+    }
+    if !overlong && !finished_frame {
+        return Err(Error::Container(format!(
+            "executable resource {} does not decode: incomplete frame",
+            resource.resource_id
+        )));
+    }
+    if decoded != resource.decoded_nbytes {
+        return Err(Error::Container(format!(
+            "executable resource {} decodes to {} B; the manifest declares {} B",
+            resource.resource_id,
+            decoded.min(resource.decoded_nbytes + 1),
+            resource.decoded_nbytes
+        )));
+    }
+    Ok(())
+}
+
 /// Witness window width in bytes (`crate::content::WITNESS_BYTES`).
 const WITNESS_LEN: usize = crate::content::WITNESS_BYTES as usize;
 
@@ -295,10 +410,10 @@ impl WitnessRing {
             return (digest, digest);
         }
         let prefix = sha256(&self.prefix);
-        let mut suffix_hasher = Sha256::new();
+        let mut suffix_hasher = crate::crypto::FastSha256::new();
         suffix_hasher.update(&self.suffix[self.suffix_pos..]);
         suffix_hasher.update(&self.suffix[..self.suffix_pos]);
-        (prefix, suffix_hasher.finalize().into())
+        (prefix, suffix_hasher.finalize())
     }
 }
 
@@ -720,9 +835,10 @@ impl Sources {
                 if slice.offset != 0 || slice.nbytes != size || slice.payload_id.len() != 32 {
                     return true;
                 }
-                !state.verified.get(&slice.payload_id).is_some_and(|entries| {
-                    entries.iter().any(|(s, w)| *s == size && w.is_some())
-                })
+                !state
+                    .verified
+                    .get(&slice.payload_id)
+                    .is_some_and(|entries| entries.iter().any(|(s, w)| *s == size && w.is_some()))
             })
             .count()
     }
@@ -960,7 +1076,7 @@ impl Sources {
         }
         let pacing = self.pacing.as_deref();
         let hash = |source: &mut Source| -> Result<WitnessPair> {
-            let mut hasher = Sha256::new();
+            let mut hasher = crate::crypto::FastSha256::new();
             let mut witness = WitnessRing::new();
             let mut remaining = size;
             while remaining > 0 {
@@ -978,7 +1094,7 @@ impl Sources {
                 }
                 remaining -= take as u64;
             }
-            let actual: [u8; 32] = hasher.finalize().into();
+            let actual: [u8; 32] = hasher.finalize();
             if actual.as_slice() != id {
                 return Err(Error::Crypto(format!(
                     "payload {} content verification failed: stored bytes hash to {}",
@@ -1128,13 +1244,21 @@ impl Sources {
         verify_whole_payload: bool,
     ) -> Result<()> {
         self.resource_bounds(resource)?;
+        // The whole-payload digest is accumulated over the same streamed
+        // chunk reads when the chain covers exactly one descriptor. A partial
+        // span asks the package-wide memo to hash the complete payload once;
+        // every later module span reuses that verdict, so the digest costs one
+        // pass per boot instead of one pass per module. On a warm/sealed
+        // receipt boot (`verify_whole_payload == false`), the receipt already
+        // proved every stored payload descriptor, so only the resource's own
+        // signed chunk chain is hashed.
         let whole = descriptors
             .get(&resource.stored.payload_id)
             .copied()
             .unwrap_or(0);
         let whole_payload = resource.stored.offset == 0 && whole == resource.stored.nbytes;
         let single_chunk_whole = whole_payload && resource.chunk_sha256.len() == 1;
-        let mut whole_hasher = (whole_payload && !single_chunk_whole).then(Sha256::new);
+        let mut whole_hasher: Option<crate::crypto::FastSha256> = None;
         let mut first_chunk_digest = [0u8; 32];
         let (name, base_absolute, _) =
             self.resolve_slice(&resource.stored, descriptors, locations)?;
@@ -1142,7 +1266,7 @@ impl Sources {
         let mut cursor = 0usize;
         for (index, expected) in resource.chunk_sha256.iter().enumerate() {
             let count = (resource.stored.nbytes as usize - cursor).min(MAX_CHUNK);
-            let mut chunk_hasher = Sha256::new();
+            let mut chunk_hasher = crate::crypto::FastSha256::new();
             let chunk_start = base_absolute
                 .checked_add(cursor as u64)
                 .ok_or_else(|| Error::Container("payload slice offset overflows u64".into()))?;
@@ -1164,7 +1288,12 @@ impl Sources {
                 }
                 remaining -= take;
             }
-            let actual: [u8; 32] = chunk_hasher.finalize().into();
+            // On chunk 0 of a multi-chunk whole payload, clone the pre-padding
+            // compression state into `whole_hasher` instead of hashing chunk 0 twice.
+            if index == 0 && whole_payload && !single_chunk_whole {
+                whole_hasher = Some(chunk_hasher.clone());
+            }
+            let actual: [u8; 32] = chunk_hasher.finalize();
             if actual != *expected {
                 return Err(Error::Container(format!(
                     "executable resource {}: chunk {index} sha256 mismatch \
@@ -1183,7 +1312,7 @@ impl Sources {
             let actual = if single_chunk_whole {
                 first_chunk_digest
             } else {
-                whole_hasher.expect("set above").finalize().into()
+                whole_hasher.expect("set above").finalize()
             };
             if actual.as_slice() != resource.stored.payload_id.as_slice() {
                 return Err(Error::Crypto(format!(
@@ -1300,30 +1429,105 @@ impl Sources {
     /// bytes once into [`Self::scratch`] via `read_exact_at`, verifies every
     /// compressed chunk digest and the signed payload descriptor, then decodes
     /// the single zstd frame from memory using the reused decoder context.
-    fn verify_and_decode_resource(
+    /// Read and authenticate a resource fitting inside `SINGLE_PASS_RESOURCE_LIMIT`
+    /// into `self.scratch[..stored_len]`, verifying every signed chunk digest
+    /// and (when required) the payload descriptor before returning `stored_len`.
+    fn read_and_verify_resource_into_scratch(
         &mut self,
         resource: &Resource,
         descriptors: &BTreeMap<Vec<u8>, u64>,
         locations: &[Location],
         verify_whole_payload: bool,
-        sink: impl FnMut(&[u8]) -> Result<()>,
-    ) -> Result<()> {
-        if resource.stored.nbytes > SINGLE_PASS_RESOURCE_LIMIT {
-            self.verify_resource_stored(resource, descriptors, locations, verify_whole_payload)?;
-            return self.decode_resource_chunks(resource, descriptors, locations, sink);
-        }
+    ) -> Result<usize> {
         self.resource_bounds(resource)?;
         let (name, absolute, _) = self.resolve_slice(&resource.stored, descriptors, locations)?;
         self.ensure_source(name)?;
         let stored_len = resource.stored.nbytes as usize;
-        self.scratch.resize(stored_len, 0);
+        // Grow `scratch` only past its high-water mark so repeated cubin/graph
+        // reads never pay a redundant zero-fill pass before `pread` overwrites
+        // every byte of `0..stored_len`.
+        if self.scratch.len() < stored_len {
+            self.scratch.resize(stored_len, 0);
+        }
         let whole = descriptors
             .get(&resource.stored.payload_id)
             .copied()
             .unwrap_or(0);
         let whole_payload = resource.stored.offset == 0 && whole == resource.stored.nbytes;
         let single_chunk_whole = whole_payload && resource.chunk_sha256.len() == 1;
-        let mut whole_hasher = (whole_payload && !single_chunk_whole).then(Sha256::new);
+
+        // Unpaced multi-chunk resources (>= 2 chunks, up to 16 MiB):
+        // Authenticate chunk 0 first so a tampered first chunk fails closed
+        // without reading chunk 1+, then read the remaining chunks in one
+        // contiguous read and verify chunks 1..N (via 8-way AVX2 multi-buffer /
+        // parallel workers) concurrently with resuming the whole-payload hasher
+        // from chunk 0's cloned pre-padding state.
+        if self.pacing.is_none() && resource.chunk_sha256.len() >= 2 {
+            let c0_len = stored_len.min(MAX_CHUNK);
+            {
+                let source = self.files.get_mut(name).unwrap();
+                source.read_buffered_exact_at(absolute, &mut self.scratch[..c0_len])?;
+            }
+            let mut h0 = crate::crypto::FastSha256::new();
+            h0.update(&self.scratch[..c0_len]);
+            let whole_prefix = whole_payload.then(|| h0.clone());
+            let actual0 = h0.finalize();
+            let expected0 = &resource.chunk_sha256[0];
+            if actual0 != *expected0 {
+                return Err(Error::Container(format!(
+                    "executable resource {}: chunk 0 sha256 mismatch \
+                     (expected {}, got {})",
+                    resource.resource_id,
+                    hex::encode(expected0),
+                    hex::encode(actual0)
+                )));
+            }
+            {
+                let pos = absolute
+                    .checked_add(c0_len as u64)
+                    .ok_or_else(|| Error::Container("payload read offset overflows u64".into()))?;
+                let source = self.files.get_mut(name).unwrap();
+                source.read_buffered_exact_at(pos, &mut self.scratch[c0_len..stored_len])?;
+            }
+            let tail = &self.scratch[c0_len..stored_len];
+            let chunk_slices: Vec<&[u8]> = tail.chunks(MAX_CHUNK).collect();
+            let (chunk_digests, whole_digest) = crate::crypto::sha256_chunks_and_whole_resumed(
+                &chunk_slices,
+                whole_prefix.map(|prefix| (prefix, tail)),
+            );
+            for (offset_idx, (expected, actual)) in resource.chunk_sha256[1..]
+                .iter()
+                .zip(chunk_digests.iter())
+                .enumerate()
+            {
+                let index = offset_idx + 1;
+                if actual != expected {
+                    return Err(Error::Container(format!(
+                        "executable resource {}: chunk {index} sha256 mismatch \
+                         (expected {}, got {})",
+                        resource.resource_id,
+                        hex::encode(expected),
+                        hex::encode(actual)
+                    )));
+                }
+            }
+            if whole_payload {
+                let actual = whole_digest.expect("whole digest computed when whole_payload");
+                if actual.as_slice() != resource.stored.payload_id.as_slice() {
+                    return Err(Error::Crypto(format!(
+                        "payload {} content verification failed: stored bytes hash to {}",
+                        hex::encode(&resource.stored.payload_id),
+                        hex::encode(actual)
+                    )));
+                }
+            } else if verify_whole_payload {
+                self.verify_descriptor(&resource.stored.payload_id, descriptors, locations)?;
+            }
+            return Ok(stored_len);
+        }
+
+        let mut whole_hasher =
+            (whole_payload && !single_chunk_whole).then(crate::crypto::FastSha256::new);
         let mut first_chunk_digest = [0u8; 32];
         let mut cursor = 0usize;
         for (index, expected) in resource.chunk_sha256.iter().enumerate() {
@@ -1379,7 +1583,7 @@ impl Sources {
             let actual = if single_chunk_whole {
                 first_chunk_digest
             } else {
-                whole_hasher.expect("set above").finalize().into()
+                whole_hasher.expect("set above").finalize()
             };
             if actual.as_slice() != resource.stored.payload_id.as_slice() {
                 return Err(Error::Crypto(format!(
@@ -1391,6 +1595,27 @@ impl Sources {
         } else if verify_whole_payload {
             self.verify_descriptor(&resource.stored.payload_id, descriptors, locations)?;
         }
+        Ok(stored_len)
+    }
+
+    fn verify_and_decode_resource(
+        &mut self,
+        resource: &Resource,
+        descriptors: &BTreeMap<Vec<u8>, u64>,
+        locations: &[Location],
+        verify_whole_payload: bool,
+        sink: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if resource.stored.nbytes > SINGLE_PASS_RESOURCE_LIMIT {
+            self.verify_resource_stored(resource, descriptors, locations, verify_whole_payload)?;
+            return self.decode_resource_chunks(resource, descriptors, locations, sink);
+        }
+        let stored_len = self.read_and_verify_resource_into_scratch(
+            resource,
+            descriptors,
+            locations,
+            verify_whole_payload,
+        )?;
         decode_zstd_slice(
             &mut self.zstd,
             &mut self.io_buf,
@@ -1440,6 +1665,21 @@ impl Sources {
                     resource.decoded_nbytes, resource.resource_id
                 ))
             })?;
+        if resource.stored.nbytes <= SINGLE_PASS_RESOURCE_LIMIT && self.pacing.is_none() {
+            let stored_len = self.read_and_verify_resource_into_scratch(
+                resource,
+                descriptors,
+                locations,
+                verify_whole_payload,
+            )?;
+            decode_zstd_slice_into_vec(
+                &mut self.zstd,
+                resource,
+                &self.scratch[..stored_len],
+                &mut plain,
+            )?;
+            return Ok(plain);
+        }
         self.verify_and_decode_resource(
             resource,
             descriptors,
@@ -1451,5 +1691,192 @@ impl Sources {
             },
         )?;
         Ok(plain)
+    }
+}
+
+#[cfg(test)]
+mod zero_copy_zstd_tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_safetensors(blob: &[u8]) -> std::path::PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "ember-p2-zc-zstd-{}-{n}.safetensors",
+            std::process::id()
+        ));
+        let header = format!(
+            "{{\"blob\":{{\"dtype\":\"U8\",\"shape\":[{}],\"data_offsets\":[0,{}]}}}}",
+            blob.len(),
+            blob.len()
+        );
+        let mut raw = Vec::with_capacity(8 + header.len() + blob.len());
+        raw.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        raw.extend_from_slice(header.as_bytes());
+        raw.extend_from_slice(blob);
+        std::fs::write(&path, &raw).unwrap();
+        path
+    }
+
+    fn zstd_frame(plain: &[u8], checksum: bool) -> Vec<u8> {
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        enc.include_checksum(checksum).unwrap();
+        enc.set_pledged_src_size(Some(plain.len() as u64)).unwrap();
+        enc.write_all(plain).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn make_resource(
+        frame: &[u8],
+        declared_decoded: u64,
+    ) -> (Resource, BTreeMap<Vec<u8>, u64>, Vec<Location>) {
+        let payload_id = sha256(frame).to_vec();
+        let mut descriptors = BTreeMap::new();
+        descriptors.insert(payload_id.clone(), frame.len() as u64);
+        let locations = vec![Location {
+            id: payload_id.clone(),
+            file: String::new(),
+            tensor: "blob".into(),
+        }];
+        let resource = Resource {
+            resource_id: 77,
+            kind: 1,
+            decoded_nbytes: declared_decoded,
+            chunk_nbytes: MAX_CHUNK as u32,
+            stored: PayloadSlice {
+                payload_id,
+                offset: 0,
+                nbytes: frame.len() as u64,
+            },
+            chunk_sha256: vec![sha256(frame)],
+        };
+        (resource, descriptors, locations)
+    }
+
+    #[test]
+    fn zero_copy_decompress_matches_streaming_across_sizes_and_shrinking_scratch() {
+        let sizes = [1usize, 17, 4_096, 65_536, 512 * 1024, 1_024, 131_072];
+        let frames: Vec<(Vec<u8>, Vec<u8>)> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &sz)| {
+                let plain: Vec<u8> = (0..sz)
+                    .map(|j| ((j.wrapping_mul(31).wrapping_add(i * 17)) & 0xff) as u8)
+                    .collect();
+                let frame = zstd_frame(&plain, i % 2 == 0);
+                (plain, frame)
+            })
+            .collect();
+        let mut blob = Vec::new();
+        let mut spans = Vec::new();
+        for (_, frame) in &frames {
+            let off = blob.len() as u64;
+            blob.extend_from_slice(frame);
+            spans.push((off, frame.len() as u64));
+        }
+        let path = temp_safetensors(&blob);
+        let payload_id = sha256(&blob).to_vec();
+        let mut descriptors = BTreeMap::new();
+        descriptors.insert(payload_id.clone(), blob.len() as u64);
+        let locations = vec![Location {
+            id: payload_id.clone(),
+            file: String::new(),
+            tensor: "blob".into(),
+        }];
+        let mut sources = Sources::new(&path).unwrap();
+        for (i, ((plain, frame), &(off, len))) in frames.iter().zip(&spans).enumerate() {
+            let resource = Resource {
+                resource_id: i as u64 + 1,
+                kind: 1,
+                decoded_nbytes: plain.len() as u64,
+                chunk_nbytes: MAX_CHUNK as u32,
+                stored: PayloadSlice {
+                    payload_id: payload_id.clone(),
+                    offset: off,
+                    nbytes: len,
+                },
+                chunk_sha256: vec![sha256(frame)],
+            };
+            let fast = sources
+                .decompress_resource_checked(&resource, &descriptors, &locations, false)
+                .unwrap();
+            let mut ref_out = Vec::new();
+            sources
+                .verify_and_decode_resource(&resource, &descriptors, &locations, false, |chunk| {
+                    ref_out.extend_from_slice(chunk);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(fast, *plain, "size={}", plain.len());
+            assert_eq!(fast, ref_out, "size={}", plain.len());
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn zero_copy_decompress_preserves_checksum_overlong_and_truncated_errors() {
+        // 1. Corrupt-checksum 5,000 B frame declaring 4,096 B must report decode error first.
+        let plain_5000 = vec![0x42u8; 5_000];
+        let mut bad_cksum = zstd_frame(&plain_5000, true);
+        let last = bad_cksum.len() - 1;
+        bad_cksum[last] ^= 0x01;
+        let path1 = temp_safetensors(&bad_cksum);
+        let (res1, desc1, loc1) = make_resource(&bad_cksum, 4_096);
+        let mut s1 = Sources::new(&path1).unwrap();
+        let err1 = s1
+            .decompress_resource_checked(&res1, &desc1, &loc1, false)
+            .expect_err("corrupt checksum overlong frame must fail");
+        assert!(
+            err1.to_string().contains("does not decode:"),
+            "expected decode error before length mismatch, got: {err1}"
+        );
+        let _ = std::fs::remove_file(&path1);
+
+        // 2. Valid 5,000 B overlong frame declaring 4,096 B must report exact overlength message.
+        let good_5000 = zstd_frame(&plain_5000, true);
+        let path2 = temp_safetensors(&good_5000);
+        let (res2, desc2, loc2) = make_resource(&good_5000, 4_096);
+        let mut s2 = Sources::new(&path2).unwrap();
+        let err2 = s2
+            .decompress_resource_checked(&res2, &desc2, &loc2, false)
+            .expect_err("overlong frame must fail");
+        assert!(
+            err2.to_string()
+                .contains("decodes to 4097 B; the manifest declares 4096 B"),
+            "unexpected overlong error: {err2}"
+        );
+        let _ = std::fs::remove_file(&path2);
+
+        // 3. Valid 5,050 B overlong frame declaring 5,000 B (allocator over-capacity edge).
+        let good_5050 = zstd_frame(&vec![0x33u8; 5_050], false);
+        let path3 = temp_safetensors(&good_5050);
+        let (res3, desc3, loc3) = make_resource(&good_5050, 5_000);
+        let mut s3 = Sources::new(&path3).unwrap();
+        let err3 = s3
+            .decompress_resource_checked(&res3, &desc3, &loc3, false)
+            .expect_err("overlong 5050 B frame must fail");
+        assert!(
+            err3.to_string()
+                .contains("decodes to 5001 B; the manifest declares 5000 B"),
+            "unexpected overlong error: {err3}"
+        );
+        let _ = std::fs::remove_file(&path3);
+
+        // 4. Truncated frame must report incomplete/decode error.
+        let truncated = &good_5000[..good_5000.len() - 4];
+        let path4 = temp_safetensors(truncated);
+        let (res4, desc4, loc4) = make_resource(truncated, 5_000);
+        let mut s4 = Sources::new(&path4).unwrap();
+        let err4 = s4
+            .decompress_resource_checked(&res4, &desc4, &loc4, false)
+            .expect_err("truncated frame must fail");
+        assert!(
+            err4.to_string().contains("does not decode:"),
+            "unexpected truncated error: {err4}"
+        );
+        let _ = std::fs::remove_file(&path4);
     }
 }

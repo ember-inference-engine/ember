@@ -1,4 +1,4 @@
-//! A hostile `tojson(indent=...)` must be refused before it
+//! Review 2038 B8: a hostile `tojson(indent=...)` must be refused before it
 //! can allocate the indentation. This integration test measures the process
 //! allocator directly, because a typed error alone would not prove that the
 //! gigabyte-sized intermediate was never requested.

@@ -3,15 +3,15 @@
 //! Format 6 is not a new graph or weight format — it wraps the same logical
 //! bundle format 4 carries, but authenticates it in pieces the reader checks
 //! independently. The envelope's field numbers and shapes are declared in
-//! `format6/wire.rs`; `the format-6 packager` is the producer:
+//! `format6/wire.rs`; `flarepack --format 6` is the producer:
 //!
 //! ```text
-//! ProtectedIndex { version=6, package_id, signer,
+//! ProtectedIndex  { version=6, package_id, signer,
 //!                   groups[1..3] = PublisherMetadata | ResourceCatalog | StoredData,
-//!                   ranks[] = RankProtection }
+//!                   ranks[]      = RankProtection }
 //! PublisherMetadata { index: ModelIndex, namespace, official_source,
 //!                     group_hashes = sha256(groups[1..3].body), development, ranks }
-//! RankProtection { rank, bundle: BundleIndex,
+//! RankProtection    { rank, bundle: BundleIndex,
 //!                     executables: ResourceCatalog (zstd frames),
 //!                     support: ResourceCatalog (plaintext),
 //!                     data: StoredData }
@@ -1024,6 +1024,13 @@ impl<'a> Format6<'a> {
             .ok_or_else(|| Error::Manifest("the model index carries no serving contract".into()))?;
         crate::contract::ServingContract::parse_record(body)
             .ok_or_else(|| Error::Manifest("serving contract could not be parsed".into()))
+    }
+
+    /// The signed [`crate::ParallelismContract`] declared in
+    /// `ModelIndex.preparation` (`field 12`), defaulting to TP when omitted.
+    pub fn parallelism(&self) -> Result<crate::ParallelismContract> {
+        let index = Msg::new(self.index);
+        crate::preparation::declared_parallelism(index.msg(12)?, self.ranks.len())
     }
 
     /// The signed `ModelContract` (`ServingContract.f3`) with its graph

@@ -1,5 +1,9 @@
 //! The one-lane dense window's cross-boot prior: the policy half of
 //! [`crate::mtp_calibration`].
+//!
+//! Split out of `mtp_serve.rs`, whose allowlisted size ceiling
+//! (`tools/file-size-allow.tsv`) leaves no room for the carried-window policy.
+//! These are inherent impls, so the method paths are unchanged.
 
 use super::*;
 

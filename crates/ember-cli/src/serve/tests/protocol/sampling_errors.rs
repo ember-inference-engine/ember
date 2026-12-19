@@ -122,7 +122,7 @@ fn dsv41_responses_stream_and_replay_a_function_call() {
     let (req, input, plan) =
         responses_input(&serving, &tokenizer, &body, &RequestStamp::now()).unwrap();
     live.native = Some(NativeStream::new(input.native.unwrap(), &plan.id));
-    live.req = req;
+    live.req = req.into();
     live.reply = LaneReply::Responses { plan, stream: None };
     live.reasoning_expected = input.reasoning_expected;
     for id in tokenizer.encode(CALL.split_once("</").unwrap().0).unwrap() {
@@ -276,7 +276,7 @@ fn unsupported_responses_controls_are_refused_before_streaming() {
         let error = responses_serving_errors(&request).expect_err("serving refuses it");
         assert!(!error.message.is_empty(), "{body}");
     }
-    // the official `output_limit` rejects zero before serving, so the
+    // #402: the official `output_limit` rejects zero before serving, so the
     // parser is the refusing seam for this one.
     assert!(
         protocols::parse_responses(&serde_json::json!({"input": "x", "max_output_tokens": 0}))
@@ -446,6 +446,11 @@ fn audio_capability_is_advertised_only_from_a_declared_contract_surface() {
     );
 }
 
+/// A continuous lane's MTP admission token is published while its prefill
+/// stages, before `start_batch_streams` writes the deferred SSE header. The
+/// token must stay off the wire and the header must still come first: on
+/// `7aa69177` the delta writer wrote to `conn.stream` directly, so the
+/// client read `data:` before `HTTP/1.1 200 OK`.
 #[test]
 fn an_mtp_admission_token_queues_behind_the_deferred_sse_header() {
     use std::io::Read;
@@ -487,7 +492,7 @@ fn an_mtp_admission_token_queues_behind_the_deferred_sse_header() {
 
 #[test]
 fn unsupported_controls_are_named_not_silently_ignored() {
-    // seed/store/return_token_ids/functions/function_call/
+    // #402: seed/store/return_token_ids/functions/function_call/
     // web_search_options and token stops are request-owned in the official
     // decoder and are accepted here. A remaining unsupported control still
     // names itself.
@@ -519,14 +524,23 @@ fn unsupported_controls_are_named_not_silently_ignored() {
 
     let req = serde_json::json!({
         "messages": [],
-        "n": 4,
+        "n": 129,
         "tools": [{"type": "function"}],
         "response_format": {"type": "json_object"},
         "logprobs": true,
     });
     let errors = request_control_errors(&req);
     let joined = errors.join("; ");
-    assert!(joined.contains("n = 4"), "{joined}");
+    assert!(joined.contains("n = 129"), "{joined}");
+    let zero_n_errors = request_control_errors(&serde_json::json!({"messages": [], "n": 0}));
+    assert!(
+        zero_n_errors.join("; ").contains("n = 0"),
+        "{zero_n_errors:?}"
+    );
+    assert!(
+        request_control_errors(&serde_json::json!({"messages": [], "n": 4})).is_empty(),
+        "n in 1..=128 is accepted on /v1/chat/completions"
+    );
     assert!(
         !joined.contains("tools"),
         "tools are validated structurally by the tool surface, not blanket-refused: {joined}"
@@ -550,6 +564,30 @@ fn unsupported_controls_are_named_not_silently_ignored() {
     });
     assert!(request_control_errors(&req).is_empty());
     assert!(request_include_usage(&req));
+
+    // OpenAI SDKs serialize `"stream_options": null` by default when unset.
+    let null_stream_opts = serde_json::json!({
+        "messages": [],
+        "stream": false,
+        "stream_options": null,
+    });
+    assert!(
+        request_control_errors(&null_stream_opts).is_empty(),
+        "{:?}",
+        request_control_errors(&null_stream_opts)
+    );
+    assert!(!request_include_usage(&null_stream_opts));
+    let bad_stream_opts = serde_json::json!({
+        "messages": [],
+        "stream_options": false,
+    });
+    assert!(
+        request_control_errors(&bad_stream_opts)
+            .iter()
+            .any(|e| e.contains("stream_options must be an object")),
+        "{:?}",
+        request_control_errors(&bad_stream_opts)
+    );
 
     // An unknown stream option and disagreeing budget spellings are refused.
     let req = serde_json::json!({
@@ -582,7 +620,7 @@ fn unsupported_controls_are_named_not_silently_ignored() {
 
 /// `ignore_eos` and `min_tokens` are benchmark-only controls: a normal
 /// deployment keeps the typed 400, and the gate admits both without
-/// weakening the type/range checks.,.
+/// weakening the type/range checks. `docs/186`, `david/ember#304`.
 #[test]
 fn eos_suppression_controls_need_the_benchmark_gate() {
     let req = serde_json::json!({
@@ -653,6 +691,12 @@ fn the_declared_window_boundary_rows() {
     assert!(effective_budget(None, None, declared, declared, 131_072, true).is_err());
 }
 
+/// JSON has one numeric type. Numeric values outside a package's range are
+/// clamped by the resolver, not refused at the control gate
+/// (`helios/src/server/request.rs:528-551`, commit `18b16e17`). The seed is
+/// the one control whose integer type is not enough: it must be
+/// non-negative. A non-integer `top_k` and a string keep their typed
+/// wording.
 #[test]
 fn sampling_controls_accept_numbers_and_the_keep_all_top_k() {
     for body in [
@@ -748,7 +792,7 @@ fn a_declared_package_resolves_like_the_official_runtime() {
     assert_eq!(resolved.sampling.top_k, -1);
     assert_eq!(resolved.seed, 42);
 
-    // A default client body (no sampling fields) stages the package's own
+    // A default omp/pi body (no sampling fields) stages the package's own
     // values: top_k -1 is "keep every token", not top-1.
     let default = policy
         .resolve(&ember_core::SamplingRequest::default())
@@ -877,7 +921,7 @@ fn a_chat_request_carries_its_seed_and_keep_all_top_k_into_staging() {
     assert_eq!(input.sampling.temperature, 1.0);
     assert_eq!(input.sampling.top_p, 1.0);
 
-    // The declared ranges clamp in the same seam: top_p.1 ->.95 and
+    // The declared ranges clamp in the same seam: top_p .1 -> .95 and
     // repetition 2 -> 1.1; the absent temperature range pins 1.0.
     let ranged = serde_json::json!({
         "messages": [{"role": "user", "content": "hi"}],
@@ -1005,7 +1049,7 @@ fn the_declared_temperature_refusal_keeps_its_code_on_non_chat_routes() {
 fn a_failed_request_gets_a_json_500_and_one_error_count() {
     let (mut conn, client) = pair();
     let mut metrics = Metrics::default();
-    let err = anyhow::anyhow!("graph prefill128 was not instantiated near /example/secret/model");
+    let err = anyhow::anyhow!("graph prefill128 was not instantiated near /srv/secret/model");
     note_failure(&mut conn, &mut metrics, &err, false);
     drop(conn);
 
@@ -1029,7 +1073,7 @@ fn a_failed_request_gets_a_json_500_and_one_error_count() {
 
 /// A request that does not fit the cache this boot mapped is the client's to
 /// fix, so it is a 400 whose body names the limit - not an internal error and
-/// not a stream that closes with no reason.
+/// not a stream that closes with no reason (docs/43).
 #[test]
 fn a_request_past_the_backed_pages_is_a_400_context_limit() {
     let (mut conn, client) = pair();
@@ -1202,7 +1246,7 @@ fn a_strict_multi_image_truncating_bucket_gets_its_own_message() {
     );
 }
 
-/// The 32-vs-31 case at the admission seam. A wave of 32 lanes
+/// The 32-vs-31 case from #257 at the admission seam. A wave of 32 lanes
 /// needs 32 pages; a pool of 31 refuses the whole cohort with one typed
 /// `KvPoolExhausted`, takes no page, and returns all 32 rows so the caller
 /// can answer every client. The same wave against a 32-page pool admits all
@@ -1539,7 +1583,7 @@ fn a_successful_stream_is_unchanged() {
 
 /// A pooled lane that ended at length names the cause on the SSE terminal
 /// chunk too, so a streaming client without `include_usage` sees the typed
-/// reason (earlier note 5).
+/// reason (review note 5).
 #[test]
 fn a_streamed_pool_exhaustion_tail_names_the_finish_detail() {
     let (mut conn, client) = pair();

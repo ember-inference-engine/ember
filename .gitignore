@@ -5,3 +5,8 @@ __pycache__/
 *.pyc
 *.seed
 *.key
+
+/tools/dsv41-phase5/build/
+
+# launch-trace recorder build output
+/tools/launch-trace/build/

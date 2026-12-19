@@ -32,19 +32,56 @@ impl Serving {
     ///
     /// `PageLease::clear_list` names the ids the pool handed out after a
     /// previous owner released them; clearing them at grant means a request
-    /// never writes KV on top of retained bytes, even if its window arithmetic
-    /// later skips a page. The list is consumed only after every memset and
-    /// fence succeeded, so a failed clear stays dirty for the next lease.
+    /// never writes KV on top of retained bytes (and partially filled final
+    /// pages never leak stale bytes into DSA supertiles), even if its window
+    /// arithmetic later skips a page.
+    ///
+    /// - `KvHygiene::ReuseAsync` queues coalesced `cuMemsetD8Async` directly on
+    ///   `self.stream` with zero host `cuStreamSynchronize` (`0` fences).
+    /// - `KvHygiene::Strict` fences `self.stream` after the clears.
+    ///
+    /// The list is consumed only after the clear succeeds, so a failed clear
+    /// stays dirty for the next lease.
     pub(crate) fn clear_lease_pages(&mut self, lease: &mut ember_core::PageLease) {
-        if self.hygiene != KvHygiene::Strict || self.kv_planes.is_empty() {
+        if !self.hygiene.clears_on_reuse() || self.kv_planes.is_empty() {
             return;
         }
-        let ids: Vec<i32> = lease.clear_list().iter().map(|page| *page as i32).collect();
-        if ids.is_empty() {
+        let clear_list = lease.clear_list();
+        if clear_list.is_empty() {
             return;
         }
-        let cleared = match strict_clear_ids_with(&self.s.cuda, self.stream, &self.kv_planes, &ids)
-        {
+        const INLINE_CLEAR_IDS: usize = 64;
+        let result = if clear_list.len() <= INLINE_CLEAR_IDS {
+            let mut stack = [0i32; INLINE_CLEAR_IDS];
+            for (dst, &page) in stack.iter_mut().zip(clear_list.iter()) {
+                *dst = page as i32;
+            }
+            self.clear_lease_ids(&stack[..clear_list.len()])
+        } else {
+            let tls_result = CLEAR_LEASE_IDS_SCRATCH
+                .try_with(|cell| {
+                    let Ok(mut ids) = cell.try_borrow_mut() else {
+                        return None;
+                    };
+                    ids.clear();
+                    ids.extend(clear_list.iter().map(|&page| page as i32));
+                    let res = self.clear_lease_ids(&ids);
+                    ids.clear();
+                    if ids.capacity() > 4_096 {
+                        ids.shrink_to(512);
+                    }
+                    Some(res)
+                })
+                .ok()
+                .flatten();
+            if let Some(res) = tls_result {
+                res
+            } else {
+                let ids: Vec<i32> = clear_list.iter().map(|&page| page as i32).collect();
+                self.clear_lease_ids(&ids)
+            }
+        };
+        let cleared = match result {
             Ok(cleared) => cleared,
             Err(error) => {
                 serve_err!("[  warn  ] Hygiene.  could not clear a reused page lease: {error:#}");
@@ -55,22 +92,95 @@ impl Serving {
         self.pages_cleared_on_reuse = self.pages_cleared_on_reuse.saturating_add(cleared);
     }
 
+    fn clear_lease_ids(&self, ids: &[i32]) -> Result<u64> {
+        let fence = self.hygiene.fences_reuse_clear();
+        #[cfg(test)]
+        if let Some(device) = self.clear_probe.clone() {
+            return if fence {
+                strict_clear_ids_with(&*device, self.stream, &self.kv_planes, ids)
+            } else {
+                async_clear_ids_with(&*device, self.stream, &self.kv_planes, ids)
+            };
+        }
+        if fence {
+            strict_clear_ids_with(&self.s.cuda, self.stream, &self.kv_planes, ids)
+        } else {
+            async_clear_ids_with(&self.s.cuda, self.stream, &self.kv_planes, ids)
+        }
+    }
+
     /// Clear the pages a finished lane owned before its lease is returned.
     ///
     /// The request boundary is a release path of its own: a pooled lane's lease
     /// is the suffix the request owned (the store split the prefix off), and a
     /// static lane's owned ids are `pages[ceil(prefix/page)..]`. Clearing here
     /// keeps a completed request's bytes out of the pool/window even if the next
-    /// owner never grants a lease for them.
+    /// owner never grants a lease for them (`strict` only; `reuse-async` leaves
+    /// the returned ids marked dirty in the pool bitset and clears them
+    #[inline]
+    fn phase1_source_hold_overlaps_lease(&self, lease: &ember_core::PageLease) -> bool {
+        !self.phase1_source_hold.active_pages.is_empty()
+            && lease.pages().iter().any(|&p| {
+                u32::try_from(p)
+                    .is_ok_and(|pid| self.phase1_source_hold.active_pages.contains(&pid))
+            })
+    }
+
+    #[inline]
+    fn intercept_phase1_source_lease(&mut self, slot: &mut Option<ember_core::PageLease>) -> bool {
+        if self.phase1_source_hold.active_pages.is_empty() {
+            return false;
+        }
+        let overlaps = slot
+            .as_ref()
+            .is_some_and(|lease| self.phase1_source_hold_overlaps_lease(lease));
+        if overlaps {
+            if let Some(lease) = slot.take() {
+                self.phase1_source_hold.held_leases.push(lease);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn intercept_phase1_source_entries(&mut self, entries: &mut Vec<CachedPrefix>) {
+        if self.phase1_source_hold.active_pages.is_empty() || entries.is_empty() {
+            return;
+        }
+        let mut keep = Vec::with_capacity(entries.len());
+        for entry in entries.drain(..) {
+            let overlaps = entry.lease.as_ref().is_some_and(|l| {
+                l.pages().iter().any(|&p| {
+                    u32::try_from(p)
+                        .is_ok_and(|pid| self.phase1_source_hold.active_pages.contains(&pid))
+                })
+            }) || self
+                .phase1_source_hold
+                .active_pages
+                .iter()
+                .any(|&pid| entry.owns_page(i64::from(pid)));
+            if overlaps {
+                self.phase1_source_hold.held_entries.push(entry);
+            } else {
+                keep.push(entry);
+            }
+        }
+        *entries = keep;
+    }
+
+    /// asynchronously on next grant without fencing on release).
     pub(crate) fn release_lane_pages(&mut self, lane: &mut Live) {
         // A stop that abandoned a launch may not touch the serving stream: the
         // clear fences it (`KvClearDevice::fence_stream` is
         // `cuStreamSynchronize`) and the abandoned launch may still be queued
-        // there, so the pages are left to the frozen pool.
+        // there, so the pages are left to the frozen pool (`docs/561` §6).
         if self.abandoned_launch {
             return;
         }
-        if self.hygiene != KvHygiene::Strict || self.kv_planes.is_empty() {
+        if self.intercept_phase1_source_lease(&mut lane.pool_lease) {
+            return;
+        }
+        if !self.hygiene.clears_on_release() || self.kv_planes.is_empty() {
             return;
         }
         #[cfg(test)]
@@ -98,20 +208,39 @@ impl Serving {
         );
     }
 
-    /// Clear every page a pooled lease names, then drop it and consume the
-    /// pool's dirty mark. A failed clear is logged; the drop still returns the
-    /// pages and the next grant retries them.
+    /// Clear every page a pooled lease names (`strict` only), then drop it and
+    /// consume the pool's dirty mark. Under `off`, `boot`, and `reuse-async`,
+    /// simply drop the lease so its pages return to the pool without fencing.
+    /// A failed strict clear is logged; the drop still returns the pages and
+    /// the next grant retries them.
     pub(crate) fn release_leased_pages(&mut self, lease: ember_core::PageLease) {
         // Same stop disposition as `release_lane_pages`: no stream fence on a
         // stream an abandoned launch may still own.
         if self.abandoned_launch {
             return;
         }
-        // A boot with no mapped KV plane has no byte to clear; the lease still
-        // drops and returns its pages. A CPU replay (or a package with no
-        // declared cache) takes this arm without a device session.
-        if self.kv_planes.is_empty() {
+        if self.phase1_source_hold_overlaps_lease(&lease) {
+            self.phase1_source_hold.held_leases.push(lease);
+            return;
+        }
+        // Only `strict` clears on release; a boot with no mapped KV plane also
+        // has no byte to clear. Dropping the lease returns its pages (and under
+        // `reuse-async`, records them in the pool's dirty bitset for the next
+        // async grant clear).
+        if !self.hygiene.clears_on_release() || self.kv_planes.is_empty() {
             drop(lease);
+            return;
+        }
+        #[cfg(test)]
+        if let Some(device) = self.clear_probe.clone() {
+            release_leased_pages_with(
+                &*device,
+                self.stream,
+                &self.kv_planes,
+                self.kv_pool.as_ref(),
+                &mut self.pages_cleared_on_reuse,
+                lease,
+            );
             return;
         }
         release_leased_pages_with(
@@ -135,6 +264,13 @@ impl Serving {
     pub(crate) fn clear_abandoned_lanes(&mut self, lives: &mut [Live]) {
         if self.abandoned_launch {
             return;
+        }
+        // Hold any abandoned lane's lease that overlaps in-flight Phase-1 BAR1
+        // source pages before strict clearing or `Live` drop returns them.
+        if !self.phase1_source_hold.active_pages.is_empty() {
+            for lane in lives.iter_mut() {
+                let _ = self.intercept_phase1_source_lease(&mut lane.pool_lease);
+            }
         }
         if self.hygiene != KvHygiene::Strict || self.kv_planes.is_empty() {
             return;
@@ -361,7 +497,8 @@ impl Serving {
         // no later `finish` will consume, so the ledger is cleared before the
         // lane leases are released.
         self.abort_engram();
-        abandon_wave(
+        let mut released = Vec::new();
+        abandon_wave_releasing(
             lives,
             queued,
             held,
@@ -373,7 +510,12 @@ impl Serving {
             context_dead,
             skip_gone,
             &self.cors_origins,
+            &mut released,
         );
+        self.forget_wide_p2p_hydrated_sources(&released);
+        self.retire_p2p_pinned_entries(&released);
+        self.intercept_phase1_source_entries(&mut released);
+        drop(released);
         self.clear_abandoned_lanes(lives);
     }
 
@@ -385,10 +527,43 @@ impl Serving {
     /// where no remaining entry names an id; a live entry's hit source is never
     /// destroyed. A failed memset is logged and leaves the pool's dirty mark in
     /// place, so a later lease clears it again.
-    pub(crate) fn clear_released_entries(&mut self, entries: Vec<CachedPrefix>) {
+    fn forget_wide_p2p_hydrated_sources(&mut self, entries: &[CachedPrefix]) {
+        if self.wide_p2p_hydrated_sources.is_empty() {
+            return;
+        }
+        for entry in entries {
+            self.wide_p2p_hydrated_sources.remove(&entry.seq);
+        }
+    }
+
+    pub(crate) fn clear_released_entries(&mut self, mut entries: Vec<CachedPrefix>) {
+        // Retire Wide P2P slot advertisement and credit reply-release
+        // accounting BEFORE deferring KV page reclamation into
+        // `phase1_source_hold`, so a newly allocated lane reusing `entry.slot`
+        // never collides with stale `DualModeWorldState` metadata while its old
+        // KV pages stay pinned for peer BAR1 reads.
+        self.forget_wide_p2p_hydrated_sources(&entries);
+        self.retire_p2p_pinned_entries(&entries);
         let replies = entries.iter().filter(|entry| entry.is_reply()).count();
         if replies > 0 {
             self.prefix_hook.reply_released(replies as u64);
+        }
+        if !self.phase1_source_hold.active_pages.is_empty() {
+            self.intercept_phase1_source_entries(&mut entries);
+            if entries.is_empty() {
+                return;
+            }
+        }
+        self.flush_held_phase1_entries(entries);
+    }
+
+    /// Perform ONLY the KV-page clear and `PageLease` drop phase for evicted
+    /// `CachedPrefix` entries whose Wide P2P slot retirement and reply-release
+    /// accounting were already committed before `phase1_source_hold` deferred
+    /// their KV pages.
+    pub(in crate::serve) fn flush_held_phase1_entries(&mut self, entries: Vec<CachedPrefix>) {
+        if entries.is_empty() {
+            return;
         }
         // A frozen, stop-abandoned rank clears nothing: the device pass fences
         // the serving stream. The entries' leases stay owned by the frozen pool.
@@ -458,10 +633,21 @@ impl Serving {
         self.flush_cache_maintenance();
     }
 
-    fn clear_released_entries_sequential(&mut self, entries: Vec<CachedPrefix>) {
+    fn clear_released_entries_sequential(&mut self, mut entries: Vec<CachedPrefix>) {
+        // Retire Wide P2P slot advertisement and credit reply-release
+        // accounting BEFORE deferring KV page reclamation into
+        // `phase1_source_hold`.
+        self.forget_wide_p2p_hydrated_sources(&entries);
+        self.retire_p2p_pinned_entries(&entries);
         let replies = entries.iter().filter(|entry| entry.is_reply()).count();
         if replies > 0 {
             self.prefix_hook.reply_released(replies as u64);
+        }
+        if !self.phase1_source_hold.active_pages.is_empty() {
+            self.intercept_phase1_source_entries(&mut entries);
+            if entries.is_empty() {
+                return;
+            }
         }
         if self.abandoned_launch {
             for entry in &entries {
@@ -493,34 +679,35 @@ impl Serving {
     ) {
         let mut resident = ResidentOwnedPages::build_with_extra_capacity(&self.cached, &entries);
         // Walk back-to-front so `entries[k]` is filtered against
-        // `self.cached ∪ entries[k+1..]`, matching sequential eviction exactly.
-        let mut per_entry: Vec<(Vec<i32>, Vec<i32>)> =
-            vec![(Vec::new(), Vec::new()); entries.len()];
+        // `self.cached ∪ entries[k+1..]`, matching sequential eviction exactly,
+        // staging all emitted page IDs in one flat buffer instead of 2*K Vecs.
+        let mut rev_ids: Vec<i32> = Vec::new();
+        let mut entry_ranges: Vec<(usize, usize, usize)> = vec![(0, 0, 0); entries.len()];
         let mut batch_eligible = device.supports_async_clear();
         for (idx, entry) in entries.iter().enumerate().rev() {
-            let (prefix, alias) = released_entry_pages_with(entry, &resident);
-            if batch_eligible && (prefix.iter().any(|&id| id < 0) || alias.iter().any(|&id| id < 0))
-            {
+            let id_start = rev_ids.len();
+            let (prefix_len, alias_len, any_negative) =
+                append_released_entry_pages_into(entry, &resident, &mut rev_ids);
+            if batch_eligible && any_negative {
                 batch_eligible = false;
             }
-            per_entry[idx] = (prefix, alias);
+            entry_ranges[idx] = (id_start, prefix_len, alias_len);
             resident.insert_entry(entry);
         }
 
         if batch_eligible {
             let clear_started = self.cache_events.enabled().then(std::time::Instant::now);
-            let total_ids: usize = per_entry.iter().map(|(p, a)| p.len() + a.len()).sum();
+            let total_ids = rev_ids.len();
             let mut all_ids: Vec<i32> = Vec::with_capacity(total_ids);
-            let mut planned: Vec<(u64, u64, Vec<u64>)> = Vec::with_capacity(entries.len());
-            for (prefix, alias) in &per_entry {
-                all_ids.extend_from_slice(prefix);
-                all_ids.extend_from_slice(alias);
-                let pool_pages: Vec<u64> = prefix
-                    .iter()
-                    .chain(alias.iter())
-                    .map(|page| u64::from(*page as u32))
-                    .collect();
-                planned.push((prefix.len() as u64, alias.len() as u64, pool_pages));
+            let mut all_pool_pages: Vec<u64> = Vec::with_capacity(total_ids);
+            let mut planned: Vec<(u64, u64, usize, usize)> = Vec::with_capacity(entries.len());
+            for &(id_start, prefix_len, alias_len) in &entry_ranges {
+                let slice = &rev_ids[id_start..id_start + prefix_len + alias_len];
+                let pool_start = all_pool_pages.len();
+                all_ids.extend_from_slice(slice);
+                all_pool_pages.extend(slice.iter().map(|&page| u64::from(page as u32)));
+                let pool_end = all_pool_pages.len();
+                planned.push((prefix_len as u64, alias_len as u64, pool_start, pool_end));
             }
             let batched_ok = if all_ids.is_empty() {
                 true
@@ -542,7 +729,7 @@ impl Serving {
                 let duration_us = clear_started.map_or(0, |started| {
                     u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
                 });
-                for (entry, (cleared, cleared_alias, pool_pages)) in
+                for (entry, (cleared, cleared_alias, pool_start, pool_end)) in
                     entries.into_iter().zip(planned)
                 {
                     self.pages_cleared_on_reuse =
@@ -552,21 +739,23 @@ impl Serving {
                     self.note_evicted_entry(&entry, "cleared", duration_us);
                     drop(entry);
                     if let Some(pool) = self.kv_pool.as_ref() {
-                        pool.note_cleared(&pool_pages);
+                        pool.note_cleared(&all_pool_pages[pool_start..pool_end]);
                     }
                 }
                 return;
             }
         }
 
-        for (entry, (prefix, alias)) in entries.into_iter().zip(per_entry) {
+        for (entry, (id_start, prefix_len, alias_len)) in entries.into_iter().zip(entry_ranges) {
+            let prefix = &rev_ids[id_start..id_start + prefix_len];
+            let alias = &rev_ids[id_start + prefix_len..id_start + prefix_len + alias_len];
             let clear_started = self.cache_events.enabled().then(std::time::Instant::now);
             let (cleared, cleared_alias, pool_pages, failed) = match clear_entry_page_sets_with(
                 device,
                 self.stream,
                 &self.kv_planes,
-                &prefix,
-                &alias,
+                prefix,
+                alias,
             ) {
                 Ok(result) => result,
                 Err(error) => {
@@ -637,22 +826,25 @@ impl Serving {
             if device.supports_async_clear() {
                 let clear_started = self.cache_events.enabled().then(std::time::Instant::now);
                 let mut all_ids: Vec<i32> = Vec::new();
-                let mut planned: Vec<(u64, u64, Vec<u64>)> = Vec::with_capacity(entries.len());
+                let mut all_pool_pages: Vec<u64> = Vec::new();
+                let mut planned: Vec<(u64, u64, usize, usize)> = Vec::with_capacity(entries.len());
                 let mut batch_eligible = true;
                 for entry in &entries {
-                    let (prefix, alias) = released_entry_pages_with(entry, resident);
-                    if prefix.iter().any(|&id| id < 0) || alias.iter().any(|&id| id < 0) {
+                    let id_start = all_ids.len();
+                    let (prefix_len, alias_len, any_negative) =
+                        append_released_entry_pages_into(entry, resident, &mut all_ids);
+                    if any_negative {
                         batch_eligible = false;
                         break;
                     }
-                    all_ids.extend_from_slice(&prefix);
-                    all_ids.extend_from_slice(&alias);
-                    let pool_pages: Vec<u64> = prefix
-                        .iter()
-                        .chain(alias.iter())
-                        .map(|page| u64::from(*page as u32))
-                        .collect();
-                    planned.push((prefix.len() as u64, alias.len() as u64, pool_pages));
+                    let pool_start = all_pool_pages.len();
+                    all_pool_pages.extend(
+                        all_ids[id_start..]
+                            .iter()
+                            .map(|&page| u64::from(page as u32)),
+                    );
+                    let pool_end = all_pool_pages.len();
+                    planned.push((prefix_len as u64, alias_len as u64, pool_start, pool_end));
                 }
                 if batch_eligible {
                     let batched_ok = if all_ids.is_empty() {
@@ -675,7 +867,7 @@ impl Serving {
                         let duration_us = clear_started.map_or(0, |started| {
                             u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
                         });
-                        for (entry, (cleared, cleared_alias, pool_pages)) in
+                        for (entry, (cleared, cleared_alias, pool_start, pool_end)) in
                             entries.into_iter().zip(planned)
                         {
                             self.pages_cleared_on_reuse =
@@ -688,7 +880,7 @@ impl Serving {
                             // while the device is still clearing.
                             drop(entry);
                             if let Some(pool) = self.kv_pool.as_ref() {
-                                pool.note_cleared(&pool_pages);
+                                pool.note_cleared(&all_pool_pages[pool_start..pool_end]);
                             }
                         }
                         return;
@@ -707,14 +899,14 @@ impl Serving {
                         &entry,
                         resident,
                     ) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        serve_err!(
+                        Ok(result) => result,
+                        Err(error) => {
+                            serve_err!(
                             "[  warn  ] Hygiene.  could not clear an evicted cache entry: {error:#}"
                         );
-                        (0, 0, Vec::new(), true)
-                    }
-                };
+                            (0, 0, Vec::new(), true)
+                        }
+                    };
                 self.pages_cleared_on_reuse = self.pages_cleared_on_reuse.saturating_add(cleared);
                 self.alias_pages_cleared = self.alias_pages_cleared.saturating_add(cleared_alias);
                 let duration_us = clear_started.map_or(0, |started| {
@@ -866,7 +1058,7 @@ pub(crate) fn live_owned_pages(lane: &Live, page_tokens: usize) -> &[i32] {
     // Floor: a prefix that ends inside a page stages that page from the
     // lane's own lease (`compose_pool_window`), so it is owned, not restored.
     // Ceil would hand the entry a page the pool granted this lane.
-    let restored = (lane.resume.prefix_len / page_tokens.max(1)).min(lane.pages.len());
+    let restored = lane.prefix_page_count(page_tokens).min(lane.pages.len());
     &lane.pages[restored..]
 }
 
@@ -889,7 +1081,9 @@ fn coalesce_u64(spans: &mut Vec<(u64, u64)>) {
     if spans.len() <= 1 {
         return;
     }
-    spans.sort_unstable_by_key(|&(start, _)| start);
+    if !spans.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
+        spans.sort_unstable_by_key(|&(start, _)| start);
+    }
     let mut write = 0usize;
     for read in 1..spans.len() {
         let (start, end) = spans[read];
@@ -932,64 +1126,162 @@ pub(crate) fn spans_overlap_alias(spans: &[(u64, u64)], alias: &std::ops::Range<
 }
 
 impl ResidentPages {
-    pub(crate) fn build(cached: &std::collections::VecDeque<CachedPrefix>) -> Self {
-        const MAX_BITMAP_WORDS: usize = 1 << 20; // 64 Mi pages, 8 MiB of bits
-        let mut ranges = Vec::new();
-        let mut high: Option<u32> = None;
-        for entry in cached {
-            if entry.pages.is_empty() {
-                if entry.stored_pages != 0 {
-                    let lo = entry.page_base.max(0) as u64;
-                    let hi = lo.saturating_add(entry.stored_pages as u64);
-                    if lo < hi {
-                        ranges.push((lo, hi));
-                    }
-                }
-                continue;
-            }
-            for page in &entry.pages {
-                if let Ok(page) = u32::try_from(*page) {
-                    high = Some(high.map_or(page, |seen| seen.max(page)));
-                } else {
-                    ranges.push((0, 1));
-                }
-            }
-        }
-        coalesce_u64(&mut ranges);
-        let Some(high_page) = high else {
-            return Self {
-                ranges,
-                bits: Vec::new(),
-                sparse: None,
-            };
-        };
-        let words = high_page as usize / 64 + 1;
-        if words > MAX_BITMAP_WORDS {
-            let sparse: std::collections::HashSet<u32> = cached
-                .iter()
-                .flat_map(|entry| entry.pages.iter())
-                .filter_map(|page| u32::try_from(*page).ok())
-                .collect();
-            return Self {
-                ranges,
-                bits: Vec::new(),
-                sparse: Some(sparse),
-            };
-        }
-        let mut bits = vec![0u64; words];
-        for entry in cached {
-            for page in &entry.pages {
-                let Ok(page) = u32::try_from(*page) else {
-                    continue;
-                };
-                bits[page as usize / 64] |= 1u64 << (page % 64);
-            }
-        }
+    const MAX_BITMAP_WORDS: usize = 1 << 20; // 64 Mi pages, 8 MiB of bits
+
+    const fn empty() -> Self {
         Self {
-            ranges,
-            bits,
+            ranges: Vec::new(),
+            bits: Vec::new(),
             sparse: None,
         }
+    }
+
+    fn maybe_shrink(&mut self) {
+        self.ranges.clear();
+        self.bits.clear();
+        self.sparse = None;
+        if self.bits.capacity() > 4_096 {
+            self.bits.shrink_to(1_024);
+        }
+        if self.ranges.capacity() > 1_024 {
+            self.ranges.shrink_to(256);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_slow(
+        bits: &mut Vec<u64>,
+        sparse: &mut Option<std::collections::HashSet<u32>>,
+        u: u32,
+        max_bitmap_words: usize,
+    ) {
+        if let Some(set) = sparse.as_mut() {
+            set.insert(u);
+            return;
+        }
+        let word = (u as usize) >> 6;
+        if word < max_bitmap_words {
+            let new_len = (word + 1).next_power_of_two().clamp(64, max_bitmap_words);
+            bits.resize(new_len, 0);
+            bits[word] |= 1u64 << (u & 63);
+        } else {
+            let mut set = std::collections::HashSet::new();
+            for (wi, &w) in bits.iter().enumerate() {
+                let mut rem = w;
+                while rem != 0 {
+                    let tz = rem.trailing_zeros() as usize;
+                    set.insert(((wi << 6) | tz) as u32);
+                    rem &= rem - 1;
+                }
+            }
+            bits.clear();
+            set.insert(u);
+            *sparse = Some(set);
+        }
+    }
+
+    pub(crate) fn rebuild_from(&mut self, cached: &std::collections::VecDeque<CachedPrefix>) {
+        self.ranges.clear();
+        self.bits.clear();
+        self.sparse = None;
+
+        // O(1) capacity hint from boundary entries avoids repeated bitmap growth
+        // during the single-pass walk below without scanning `cached` twice.
+        let mut hint_word = 0usize;
+        for edge in [cached.front(), cached.back()].into_iter().flatten() {
+            for &page in [edge.pages.first(), edge.pages.last()]
+                .into_iter()
+                .flatten()
+            {
+                if let Ok(u) = u32::try_from(page) {
+                    let w = (u as usize) >> 6;
+                    if w < Self::MAX_BITMAP_WORDS {
+                        hint_word = hint_word.max(w + 1);
+                    }
+                }
+            }
+        }
+        if hint_word > 0 {
+            self.bits.resize(hint_word.min(Self::MAX_BITMAP_WORDS), 0);
+        }
+
+        let (s0, s1) = cached.as_slices();
+        for slice in [s0, s1] {
+            for entry in slice {
+                if entry.pages.is_empty() {
+                    if entry.stored_pages != 0 {
+                        let lo = entry.page_base.max(0) as u64;
+                        let hi = lo.saturating_add(entry.stored_pages as u64);
+                        if lo < hi {
+                            self.ranges.push((lo, hi));
+                        }
+                    }
+                    continue;
+                }
+                if let Some(set) = self.sparse.as_mut() {
+                    for &page in &entry.pages {
+                        if let Ok(u) = u32::try_from(page) {
+                            set.insert(u);
+                        } else {
+                            self.ranges.push((0, 1));
+                        }
+                    }
+                    continue;
+                }
+                // Accumulate consecutive same-word page bits in registers so dense
+                // pooled prefixes perform one RMW per 64-page word instead of per page.
+                let mut limit = (self.bits.len() as u64).saturating_mul(64);
+                let mut cur_w = usize::MAX;
+                let mut cur_m = 0u64;
+                for &page in &entry.pages {
+                    let Ok(u) = u32::try_from(page) else {
+                        self.ranges.push((0, 1));
+                        continue;
+                    };
+                    if u64::from(u) < limit {
+                        let w = (u as usize) >> 6;
+                        let bit = 1u64 << (u & 63);
+                        if w == cur_w {
+                            cur_m |= bit;
+                        } else {
+                            if cur_w != usize::MAX {
+                                self.bits[cur_w] |= cur_m;
+                            }
+                            cur_w = w;
+                            cur_m = bit;
+                        }
+                    } else {
+                        if cur_w != usize::MAX {
+                            self.bits[cur_w] |= cur_m;
+                            cur_w = usize::MAX;
+                            cur_m = 0;
+                        }
+                        Self::insert_slow(
+                            &mut self.bits,
+                            &mut self.sparse,
+                            u,
+                            Self::MAX_BITMAP_WORDS,
+                        );
+                        limit = if self.sparse.is_some() {
+                            0
+                        } else {
+                            (self.bits.len() as u64).saturating_mul(64)
+                        };
+                    }
+                }
+                if cur_w != usize::MAX {
+                    self.bits[cur_w] |= cur_m;
+                }
+            }
+        }
+        coalesce_u64(&mut self.ranges);
+    }
+
+    pub(crate) fn build(cached: &std::collections::VecDeque<CachedPrefix>) -> Self {
+        let mut out = Self::empty();
+        out.rebuild_from(cached);
+        out
     }
 
     pub(crate) fn overlaps_alias(&self, alias: &std::ops::Range<u32>) -> bool {
@@ -1061,77 +1353,126 @@ impl ResidentOwnedPages {
         cached: &std::collections::VecDeque<CachedPrefix>,
         extra_hint: &[CachedPrefix],
     ) -> Self {
-        let mut ranges: Vec<(i64, i64)> = Vec::new();
-        let mut aliases: Vec<(u32, u32)> = Vec::new();
-        let mut high: Option<u32> = None;
-        for entry in cached {
-            if entry.snapshot_pages.start < entry.snapshot_pages.end {
-                aliases.push((entry.snapshot_pages.start, entry.snapshot_pages.end));
+        let mut out = Self {
+            ranges: Vec::new(),
+            aliases: Vec::new(),
+            bits: Vec::new(),
+            sparse: None,
+        };
+
+        // O(1) capacity hint from boundary cached entries plus `extra_hint` avoids
+        // scanning `cached` twice while pre-sizing `bits` for subsequent inserts.
+        let mut hint_words = 0usize;
+        let mut force_sparse = false;
+        let mut note_hint = |u: u32| {
+            let w = (u as usize) >> 6;
+            if w >= Self::MAX_BITMAP_WORDS {
+                force_sparse = true;
+            } else {
+                hint_words = hint_words.max(w + 1);
             }
-            if entry.pages.is_empty() {
-                if entry.stored_pages != 0 {
-                    let start = entry.page_base;
-                    let end = start.saturating_add(entry.stored_pages as i64);
-                    if start < end {
-                        ranges.push((start, end));
-                    }
-                }
-                continue;
-            }
-            for &page in &entry.pages {
-                if let Ok(page) = u32::try_from(page) {
-                    high = Some(high.map_or(page, |seen| seen.max(page)));
-                } else {
-                    let start = i64::from(page);
-                    ranges.push((start, start.saturating_add(1)));
+        };
+        for edge in [cached.front(), cached.back()].into_iter().flatten() {
+            for &page in [edge.pages.first(), edge.pages.last()]
+                .into_iter()
+                .flatten()
+            {
+                if let Ok(u) = u32::try_from(page) {
+                    note_hint(u);
                 }
             }
         }
-        let mut hint_high = high;
         for entry in extra_hint {
             for &page in &entry.pages {
-                if let Ok(page) = u32::try_from(page) {
-                    hint_high = Some(hint_high.map_or(page, |seen| seen.max(page)));
+                if let Ok(u) = u32::try_from(page) {
+                    note_hint(u);
                 }
             }
             if entry.snapshot_pages.start < entry.snapshot_pages.end
                 && entry.snapshot_pages.end <= i32::MAX as u32
             {
-                let last = entry.snapshot_pages.end - 1;
-                hint_high = Some(hint_high.map_or(last, |seen| seen.max(last)));
+                note_hint(entry.snapshot_pages.end - 1);
             }
         }
-        Self::coalesce_i64(&mut ranges);
-        Self::coalesce_u32(&mut aliases);
-        let words = hint_high.map_or(0, |h| h as usize / 64 + 1);
-        if words > Self::MAX_BITMAP_WORDS {
-            let sparse: std::collections::HashSet<u32> = cached
-                .iter()
-                .flat_map(|entry| entry.pages.iter())
-                .filter_map(|page| u32::try_from(*page).ok())
-                .collect();
-            return Self {
-                ranges,
-                aliases,
-                bits: Vec::new(),
-                sparse: Some(sparse),
-            };
+        if force_sparse {
+            out.sparse = Some(std::collections::HashSet::new());
+        } else if hint_words > 0 {
+            out.bits.resize(hint_words.min(Self::MAX_BITMAP_WORDS), 0);
         }
-        let mut bits = vec![0u64; words];
-        for entry in cached {
-            for &page in &entry.pages {
-                let Ok(page) = u32::try_from(page) else {
+
+        let (s0, s1) = cached.as_slices();
+        for slice in [s0, s1] {
+            for entry in slice {
+                if entry.snapshot_pages.start < entry.snapshot_pages.end {
+                    out.aliases
+                        .push((entry.snapshot_pages.start, entry.snapshot_pages.end));
+                }
+                if entry.pages.is_empty() {
+                    if entry.stored_pages != 0 {
+                        let start = entry.page_base;
+                        let end = start.saturating_add(entry.stored_pages as i64);
+                        if start < end {
+                            out.ranges.push((start, end));
+                        }
+                    }
                     continue;
-                };
-                bits[page as usize / 64] |= 1u64 << (page % 64);
+                }
+                if let Some(set) = out.sparse.as_mut() {
+                    for &page in &entry.pages {
+                        if let Ok(u) = u32::try_from(page) {
+                            set.insert(u);
+                        } else {
+                            let start = i64::from(page);
+                            out.ranges.push((start, start.saturating_add(1)));
+                        }
+                    }
+                    continue;
+                }
+                // Accumulate same-word bits in registers to avoid per-page RMW chains
+                // while preserving single-pass dynamic growth and sparse spillover.
+                let mut limit = (out.bits.len() as u64).saturating_mul(64);
+                let mut cur_w = usize::MAX;
+                let mut cur_m = 0u64;
+                for &page in &entry.pages {
+                    let Ok(u) = u32::try_from(page) else {
+                        let start = i64::from(page);
+                        out.ranges.push((start, start.saturating_add(1)));
+                        continue;
+                    };
+                    if u64::from(u) < limit {
+                        let w = (u as usize) >> 6;
+                        let bit = 1u64 << (u & 63);
+                        if w == cur_w {
+                            cur_m |= bit;
+                        } else {
+                            if cur_w != usize::MAX {
+                                out.bits[cur_w] |= cur_m;
+                            }
+                            cur_w = w;
+                            cur_m = bit;
+                        }
+                    } else {
+                        if cur_w != usize::MAX {
+                            out.bits[cur_w] |= cur_m;
+                            cur_w = usize::MAX;
+                            cur_m = 0;
+                        }
+                        out.insert_u32(u);
+                        limit = if out.sparse.is_some() {
+                            0
+                        } else {
+                            (out.bits.len() as u64).saturating_mul(64)
+                        };
+                    }
+                }
+                if cur_w != usize::MAX {
+                    out.bits[cur_w] |= cur_m;
+                }
             }
         }
-        Self {
-            ranges,
-            aliases,
-            bits,
-            sparse: None,
-        }
+        Self::coalesce_i64(&mut out.ranges);
+        Self::coalesce_u32(&mut out.aliases);
+        out
     }
 
     #[inline]
@@ -1140,19 +1481,22 @@ impl ResidentOwnedPages {
             sparse.insert(u);
             return;
         }
-        let word = u as usize / 64;
+        let word = (u as usize) >> 6;
         if word < Self::MAX_BITMAP_WORDS {
             if word >= self.bits.len() {
-                self.bits.resize(word + 1, 0);
+                let new_len = (word + 1)
+                    .next_power_of_two()
+                    .clamp(64, Self::MAX_BITMAP_WORDS);
+                self.bits.resize(new_len, 0);
             }
-            self.bits[word] |= 1u64 << (u % 64);
+            self.bits[word] |= 1u64 << (u & 63);
         } else {
             let mut sparse = std::collections::HashSet::new();
             for (wi, &w) in self.bits.iter().enumerate() {
                 let mut bits = w;
                 while bits != 0 {
                     let tz = bits.trailing_zeros() as usize;
-                    sparse.insert((wi * 64 + tz) as u32);
+                    sparse.insert(((wi << 6) | tz) as u32);
                     bits &= bits - 1;
                 }
             }
@@ -1164,14 +1508,43 @@ impl ResidentOwnedPages {
 
     pub(crate) fn insert_entry(&mut self, entry: &CachedPrefix) {
         if entry.snapshot_pages.start < entry.snapshot_pages.end {
-            let len = entry.snapshot_pages.end - entry.snapshot_pages.start;
-            if len <= 64 && entry.snapshot_pages.end <= i32::MAX as u32 {
-                for page in entry.snapshot_pages.clone() {
-                    self.insert_u32(page);
+            let start = entry.snapshot_pages.start;
+            let end = entry.snapshot_pages.end;
+            let len = end - start;
+            if len <= 64 && end <= i32::MAX as u32 {
+                if let Some(sparse) = self.sparse.as_mut() {
+                    for page in start..end {
+                        sparse.insert(page);
+                    }
+                } else {
+                    let last_u = end - 1;
+                    let last_w = (last_u as usize) >> 6;
+                    if last_w < Self::MAX_BITMAP_WORDS {
+                        if last_w >= self.bits.len() {
+                            let new_len = (last_w + 1)
+                                .next_power_of_two()
+                                .clamp(64, Self::MAX_BITMAP_WORDS);
+                            self.bits.resize(new_len, 0);
+                        }
+                        let first_w = (start as usize) >> 6;
+                        debug_assert!(last_w <= first_w + 1);
+                        let start_bit = start & 63;
+                        let end_bit = last_u & 63;
+                        if first_w == last_w {
+                            let mask = (!0u64 << start_bit) & (!0u64 >> (63 - end_bit));
+                            self.bits[first_w] |= mask;
+                        } else {
+                            self.bits[first_w] |= !0u64 << start_bit;
+                            self.bits[last_w] |= !0u64 >> (63 - end_bit);
+                        }
+                    } else {
+                        for page in start..end {
+                            self.insert_u32(page);
+                        }
+                    }
                 }
             } else {
-                self.aliases
-                    .push((entry.snapshot_pages.start, entry.snapshot_pages.end));
+                self.aliases.push((start, end));
                 Self::coalesce_u32(&mut self.aliases);
             }
         }
@@ -1187,13 +1560,55 @@ impl ResidentOwnedPages {
             return;
         }
         let mut need_ranges_coalesce = false;
-        for &page in &entry.pages {
-            if let Ok(u) = u32::try_from(page) {
-                self.insert_u32(u);
-            } else {
-                let start = i64::from(page);
-                self.ranges.push((start, start.saturating_add(1)));
-                need_ranges_coalesce = true;
+        if let Some(sparse) = self.sparse.as_mut() {
+            for &page in &entry.pages {
+                if let Ok(u) = u32::try_from(page) {
+                    sparse.insert(u);
+                } else {
+                    let start = i64::from(page);
+                    self.ranges.push((start, start.saturating_add(1)));
+                    need_ranges_coalesce = true;
+                }
+            }
+        } else {
+            let mut limit = (self.bits.len() as u64).saturating_mul(64);
+            let mut cur_w = usize::MAX;
+            let mut cur_m = 0u64;
+            for &page in &entry.pages {
+                let Ok(u) = u32::try_from(page) else {
+                    let start = i64::from(page);
+                    self.ranges.push((start, start.saturating_add(1)));
+                    need_ranges_coalesce = true;
+                    continue;
+                };
+                if u64::from(u) < limit {
+                    let w = (u as usize) >> 6;
+                    let bit = 1u64 << (u & 63);
+                    if w == cur_w {
+                        cur_m |= bit;
+                    } else {
+                        if cur_w != usize::MAX {
+                            self.bits[cur_w] |= cur_m;
+                        }
+                        cur_w = w;
+                        cur_m = bit;
+                    }
+                } else {
+                    if cur_w != usize::MAX {
+                        self.bits[cur_w] |= cur_m;
+                        cur_w = usize::MAX;
+                        cur_m = 0;
+                    }
+                    self.insert_u32(u);
+                    limit = if self.sparse.is_some() {
+                        0
+                    } else {
+                        (self.bits.len() as u64).saturating_mul(64)
+                    };
+                }
+            }
+            if cur_w != usize::MAX {
+                self.bits[cur_w] |= cur_m;
             }
         }
         if need_ranges_coalesce {
@@ -1205,7 +1620,9 @@ impl ResidentOwnedPages {
         if spans.len() <= 1 {
             return;
         }
-        spans.sort_unstable_by_key(|&(start, _)| start);
+        if !spans.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
+            spans.sort_unstable_by_key(|&(start, _)| start);
+        }
         let mut write = 0usize;
         for read in 1..spans.len() {
             let (start, end) = spans[read];
@@ -1223,7 +1640,9 @@ impl ResidentOwnedPages {
         if spans.len() <= 1 {
             return;
         }
-        spans.sort_unstable_by_key(|&(start, _)| start);
+        if !spans.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
+            spans.sort_unstable_by_key(|&(start, _)| start);
+        }
         let mut write = 0usize;
         for read in 1..spans.len() {
             let (start, end) = spans[read];
@@ -1267,6 +1686,199 @@ impl ResidentOwnedPages {
     }
 }
 
+struct AllocRingScratch {
+    live_spans: Vec<(u64, u64)>,
+    resident: ResidentPages,
+}
+
+impl AllocRingScratch {
+    const fn new() -> Self {
+        Self {
+            live_spans: Vec::new(),
+            resident: ResidentPages::empty(),
+        }
+    }
+
+    fn maybe_shrink(&mut self) {
+        self.live_spans.clear();
+        if self.live_spans.capacity() > 1_024 {
+            self.live_spans.shrink_to(256);
+        }
+        self.resident.maybe_shrink();
+    }
+}
+
+thread_local! {
+    static WAVE_ALIAS_SPANS_SCRATCH: std::cell::RefCell<Vec<(u64, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static CLEAR_LEASE_IDS_SCRATCH: std::cell::RefCell<Vec<i32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static ALLOC_SLOT_BITS_SCRATCH: std::cell::RefCell<Vec<u64>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static LEAF_BLOCKED_SCRATCH: std::cell::RefCell<Vec<u64>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static ALLOC_RING_SCRATCH: std::cell::RefCell<AllocRingScratch> =
+        const { std::cell::RefCell::new(AllocRingScratch::new()) };
+    static LEASE_OCCUPIED_SCRATCH: std::cell::RefCell<Vec<(i64, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static FRESH_RANGES_SCRATCH: std::cell::RefCell<Vec<(i64, i64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline(always)]
+fn scan_free_word<F: FnMut(i64) -> bool>(
+    word: u64,
+    valid_mask: u64,
+    word_idx: usize,
+    slot_lo: i64,
+    usable: &mut F,
+) -> Option<i64> {
+    let mut free = (!word) & valid_mask;
+    while free != 0 {
+        let bit = free.trailing_zeros() as usize;
+        free &= free - 1;
+        let slot = slot_lo + ((word_idx << 6) | bit) as i64;
+        if usable(slot) {
+            return Some(slot);
+        }
+    }
+    None
+}
+
+/// Scan a packed occupancy bitset (`1` = cached or reserved, `0` = free) in
+/// exact wrap-around order starting at `start_off`, returning the first slot
+/// accepted by `usable`.
+#[inline]
+fn find_usable_in_bitset<F: FnMut(i64) -> bool>(
+    bits: &[u64],
+    span: usize,
+    slot_lo: i64,
+    start_off: usize,
+    usable: &mut F,
+) -> Option<i64> {
+    debug_assert!(span > 0 && start_off < span);
+    let last_word = (span - 1) >> 6;
+    let rem = span & 63;
+    let tail_mask = if rem == 0 {
+        u64::MAX
+    } else {
+        (1u64 << rem) - 1
+    };
+    let w0 = start_off >> 6;
+    let b0 = start_off & 63;
+
+    let first_mask = (!0u64 << b0) & if w0 == last_word { tail_mask } else { u64::MAX };
+    if let Some(slot) = scan_free_word(bits[w0], first_mask, w0, slot_lo, usable) {
+        return Some(slot);
+    }
+    if w0 < last_word {
+        for (idx, &word) in bits.iter().enumerate().take(last_word).skip(w0 + 1) {
+            if word != u64::MAX {
+                if let Some(slot) = scan_free_word(word, u64::MAX, idx, slot_lo, usable) {
+                    return Some(slot);
+                }
+            }
+        }
+        if let Some(slot) = scan_free_word(bits[last_word], tail_mask, last_word, slot_lo, usable) {
+            return Some(slot);
+        }
+    }
+    for (idx, &word) in bits.iter().enumerate().take(w0) {
+        if word != u64::MAX {
+            if let Some(slot) = scan_free_word(word, u64::MAX, idx, slot_lo, usable) {
+                return Some(slot);
+            }
+        }
+    }
+    if b0 > 0 {
+        let wrap_mask = (1u64 << b0) - 1;
+        if let Some(slot) = scan_free_word(bits[w0], wrap_mask, w0, slot_lo, usable) {
+            return Some(slot);
+        }
+    }
+    None
+}
+
+fn allocate_snapshot_slot_dense<F: FnMut(i64) -> bool>(
+    slot_lo: i64,
+    slot_hi: i64,
+    span: usize,
+    next_slot: &mut i64,
+    cached: &mut std::collections::VecDeque<CachedPrefix>,
+    reserved: &mut std::collections::BTreeSet<i64>,
+    usable: &mut F,
+    released: &mut Vec<CachedPrefix>,
+    park_victims: &mut Vec<CachedPrefix>,
+    bits: &mut [u64],
+) -> Option<i64> {
+    // Pre-populate both cached entries and reserved slots in `[slot_lo, slot_hi]`
+    // so the wrap-around scan never touches `BTreeSet::contains` and skips 64
+    // occupied rows per word via `trailing_zeros`.
+    let (s0, s1) = cached.as_slices();
+    for entry in s0.iter().chain(s1.iter()) {
+        if entry.slot >= slot_lo && entry.slot <= slot_hi {
+            let off = (entry.slot - slot_lo) as usize;
+            bits[off >> 6] |= 1u64 << (off & 63);
+        }
+    }
+    for &slot in reserved.range(slot_lo..=slot_hi) {
+        let off = (slot - slot_lo) as usize;
+        bits[off >> 6] |= 1u64 << (off & 63);
+    }
+
+    let mut merged = false;
+    loop {
+        let start_slot = (*next_slot).clamp(slot_lo, slot_hi);
+        let start_off = (start_slot - slot_lo) as usize;
+        if let Some(slot) = find_usable_in_bitset(bits, span, slot_lo, start_off, usable) {
+            *next_slot = if slot >= slot_hi { slot_lo } else { slot + 1 };
+            reserved.insert(slot);
+            return Some(slot);
+        }
+        // A reply leaf (`--reply-continue`) goes before any exact turn
+        // boundary, the merge included: a reply row never costs an exact
+        // checkpoint its row.
+        if !merged {
+            if let Some(at) = leaf_row_victim(cached, slot_lo, slot_hi, reserved, usable, true) {
+                return Some(take_leaf_row(
+                    at,
+                    slot_lo,
+                    slot_hi,
+                    next_slot,
+                    cached,
+                    reserved,
+                    park_victims,
+                ));
+            }
+        }
+        // A full ring must not take a session's longest prefix while an
+        // older turn boundary can be merged into its child. The merge
+        // releases one row and keeps every leaf, so a returning session
+        // still restores its latest checkpoint. One merge is tried per
+        // allocation; when the released row cannot serve this request the
+        // leaf fallback below still applies.
+        let released_before = released.len();
+        if merged
+            || !crate::serve::cache::reclaim_interior_row(
+                cached, slot_lo, slot_hi, reserved, usable, released,
+            )
+        {
+            return None;
+        }
+        for entry in &released[released_before..] {
+            if entry.slot >= slot_lo
+                && entry.slot <= slot_hi
+                && !cached.iter().any(|other| other.slot == entry.slot)
+                && !reserved.contains(&entry.slot)
+            {
+                let off = (entry.slot - slot_lo) as usize;
+                bits[off >> 6] &= !(1u64 << (off & 63));
+            }
+        }
+        merged = true;
+    }
+}
+
 pub(crate) fn allocate_snapshot_slot_where_releasing(
     slot_lo: i64,
     slot_hi: i64,
@@ -1279,105 +1891,133 @@ pub(crate) fn allocate_snapshot_slot_where_releasing(
 ) -> Option<i64> {
     let mut usable = usable;
     if slot_hi >= slot_lo {
-        let span = slot_hi - slot_lo + 1;
-        const DENSE_OCCUPIED_LIMIT: i64 = 65_536;
-        enum Occupied {
-            Dense(Vec<bool>),
-            Sparse(std::collections::HashSet<i64>),
-        }
-        impl Occupied {
-            #[inline]
-            fn contains(&self, slot: i64, slot_lo: i64) -> bool {
-                match self {
-                    Self::Dense(bits) => bits[(slot - slot_lo) as usize],
-                    Self::Sparse(set) => set.contains(&slot),
-                }
+        const INLINE_SLOT_WORDS: usize = 16; // 1,024 slots on stack (128 B).
+        const INLINE_SLOT_LIMIT: u64 = (INLINE_SLOT_WORDS * 64) as u64;
+        const DENSE_OCCUPIED_LIMIT: u64 = 65_536; // <= 8 KiB packed u64 bitset in TLS.
+        let span_u64 = slot_hi.abs_diff(slot_lo).saturating_add(1);
+        if span_u64 <= INLINE_SLOT_LIMIT {
+            let span = span_u64 as usize;
+            let words = span.div_ceil(64);
+            let mut bits = [0u64; INLINE_SLOT_WORDS];
+            if let Some(slot) = allocate_snapshot_slot_dense(
+                slot_lo,
+                slot_hi,
+                span,
+                next_slot,
+                cached,
+                reserved,
+                &mut usable,
+                released,
+                park_victims,
+                &mut bits[..words],
+            ) {
+                return Some(slot);
             }
-            #[inline]
-            fn remove(&mut self, slot: i64, slot_lo: i64, slot_hi: i64) {
-                match self {
-                    Self::Dense(bits) => {
-                        if slot >= slot_lo && slot <= slot_hi {
-                            bits[(slot - slot_lo) as usize] = false;
-                        }
-                    }
-                    Self::Sparse(set) => {
-                        set.remove(&slot);
-                    }
-                }
-            }
-        }
-        let mut occupied = if span <= DENSE_OCCUPIED_LIMIT {
-            let mut bits = vec![false; span as usize];
-            for entry in cached.iter() {
-                if entry.slot >= slot_lo && entry.slot <= slot_hi {
-                    bits[(entry.slot - slot_lo) as usize] = true;
-                }
-            }
-            Occupied::Dense(bits)
-        } else {
-            Occupied::Sparse(
-                cached
-                    .iter()
-                    .map(|entry| entry.slot)
-                    .filter(|slot| (slot_lo..=slot_hi).contains(slot))
-                    .collect(),
-            )
-        };
-        let mut merged = false;
-        loop {
-            let mut slot = (*next_slot).clamp(slot_lo, slot_hi);
-            for _ in 0..span {
-                if !reserved.contains(&slot) && !occupied.contains(slot, slot_lo) && usable(slot) {
-                    *next_slot = if slot >= slot_hi { slot_lo } else { slot + 1 };
-                    reserved.insert(slot);
-                    return Some(slot);
-                }
-                slot = if slot >= slot_hi { slot_lo } else { slot + 1 };
-            }
-            // A reply leaf (`--reply-continue`) goes before any exact turn
-            // boundary, the merge included: a reply row never costs an exact
-            // checkpoint its row.
-            if !merged {
-                if let Some(at) =
-                    leaf_row_victim(cached, slot_lo, slot_hi, reserved, &mut usable, true)
-                {
-                    return Some(take_leaf_row(
-                        at,
+        } else if span_u64 <= DENSE_OCCUPIED_LIMIT {
+            let span = span_u64 as usize;
+            let words = span.div_ceil(64);
+            let mut tls_ran = false;
+            let tls_slot = ALLOC_SLOT_BITS_SCRATCH
+                .try_with(|cell| {
+                    let Ok(mut bits) = cell.try_borrow_mut() else {
+                        return None;
+                    };
+                    tls_ran = true;
+                    bits.clear();
+                    bits.resize(words, 0);
+                    let got = allocate_snapshot_slot_dense(
                         slot_lo,
                         slot_hi,
+                        span,
                         next_slot,
                         cached,
                         reserved,
+                        &mut usable,
+                        released,
                         park_victims,
-                    ));
-                }
+                        &mut bits,
+                    );
+                    bits.clear();
+                    if bits.capacity() > 1_024 {
+                        bits.shrink_to(256);
+                    }
+                    got
+                })
+                .ok()
+                .flatten();
+            if tls_slot.is_some() {
+                return tls_slot;
             }
-            // A full ring must not take a session's longest prefix while an
-            // older turn boundary can be merged into its child. The merge
-            // releases one row and keeps every leaf, so a returning session
-            // still restores its latest checkpoint. One merge is tried per
-            // allocation; when the released row cannot serve this request the
-            // leaf fallback below still applies.
-            let released_before = released.len();
-            if merged
-                || !crate::serve::cache::reclaim_interior_row(
-                    cached,
+            if !tls_ran {
+                let mut bits = vec![0u64; words];
+                if let Some(slot) = allocate_snapshot_slot_dense(
                     slot_lo,
                     slot_hi,
+                    span,
+                    next_slot,
+                    cached,
                     reserved,
                     &mut usable,
                     released,
-                )
-            {
-                break;
-            }
-            for entry in &released[released_before..] {
-                if !cached.iter().any(|other| other.slot == entry.slot) {
-                    occupied.remove(entry.slot, slot_lo, slot_hi);
+                    park_victims,
+                    &mut bits,
+                ) {
+                    return Some(slot);
                 }
             }
-            merged = true;
+        } else {
+            let mut occupied: std::collections::HashSet<i64> = cached
+                .iter()
+                .map(|entry| entry.slot)
+                .filter(|slot| (slot_lo..=slot_hi).contains(slot))
+                .collect();
+            let span = slot_hi - slot_lo + 1;
+            let mut merged = false;
+            loop {
+                let mut slot = (*next_slot).clamp(slot_lo, slot_hi);
+                for _ in 0..span {
+                    if !occupied.contains(&slot) && !reserved.contains(&slot) && usable(slot) {
+                        *next_slot = if slot >= slot_hi { slot_lo } else { slot + 1 };
+                        reserved.insert(slot);
+                        return Some(slot);
+                    }
+                    slot = if slot >= slot_hi { slot_lo } else { slot + 1 };
+                }
+                if !merged {
+                    if let Some(at) =
+                        leaf_row_victim(cached, slot_lo, slot_hi, reserved, &mut usable, true)
+                    {
+                        return Some(take_leaf_row(
+                            at,
+                            slot_lo,
+                            slot_hi,
+                            next_slot,
+                            cached,
+                            reserved,
+                            park_victims,
+                        ));
+                    }
+                }
+                let released_before = released.len();
+                if merged
+                    || !crate::serve::cache::reclaim_interior_row(
+                        cached,
+                        slot_lo,
+                        slot_hi,
+                        reserved,
+                        &mut usable,
+                        released,
+                    )
+                {
+                    break;
+                }
+                for entry in &released[released_before..] {
+                    if !cached.iter().any(|other| other.slot == entry.slot) {
+                        occupied.remove(&entry.slot);
+                    }
+                }
+                merged = true;
+            }
         }
     }
     if let Some(at) = leaf_row_victim(cached, slot_lo, slot_hi, reserved, &mut usable, false) {
@@ -1391,6 +2031,36 @@ pub(crate) fn allocate_snapshot_slot_where_releasing(
             park_victims,
         ));
     }
+    // When every remaining hot row is a parent (no childless leaf exists — e.g.
+    // an ABI-6 ring packed with private branch roots whose exact children sit
+    // in a full overflow tier), fold the LRU private branch root into its sole
+    // exact child before breaking an outside reply pair or refusing (503).
+    if slot_hi >= slot_lo {
+        if let Some(slot) = crate::serve::cache::reclaim_interior_row_with(
+            cached,
+            slot_lo,
+            slot_hi,
+            reserved,
+            &mut usable,
+            crate::serve::cache::InteriorReclaimOptions {
+                only_unhit_private: false,
+                allow_private_branch_root: true,
+            },
+            released,
+        ) {
+            if !reserved.contains(&slot) && !cached.iter().any(|other| other.slot == slot) {
+                *next_slot = if slot >= slot_hi { slot_lo } else { slot + 1 };
+                reserved.insert(slot);
+                return Some(slot);
+            }
+        }
+    }
+    // `--snapshot-overflow`: a hot-tier row whose only child is a reply leaf
+    // on an overflow row is a parent, so neither step above can take it, and
+    // a hot tier full of such rows refuses (#998, card c57916; the
+    // `--reply-ring` arm (d) shape). Retire the least-recently used such
+    // leaf, which frees no package row of its own, and take its parent's row
+    // as the leaf it now is.
     let (reply, parent) = outside_reply_pair(cached, slot_lo, slot_hi, reserved, &mut usable)?;
     let leaf = cached.remove(reply).expect("the reply index is live");
     park_victims.push(leaf);
@@ -1409,10 +2079,71 @@ pub(crate) fn allocate_snapshot_slot_where_releasing(
     ))
 }
 
+/// Lazily sized, generation-stamped per-thread scratch for [`outside_reply_pair`]
+/// packing a 13-bit generation tag and 3 flag bits per slot (`0..DENSE_SLOT_LIMIT`)
+/// in a single `u16` array (8 KiB at 4,096 slots, at most 64 KiB at 32,768).
+struct OutsideReplyScratch {
+    gen: u16,
+    cells: Vec<u16>,
+}
+
+impl OutsideReplyScratch {
+    const FLAG_MASK: u16 = 0x7;
+    const GEN_MASK: u16 = !Self::FLAG_MASK;
+    const MAX_GEN: u16 = (u16::MAX >> 3);
+
+    const fn new() -> Self {
+        Self {
+            gen: 0,
+            cells: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn next_tag(&mut self) -> u16 {
+        if self.gen >= Self::MAX_GEN {
+            self.cells.fill(0);
+            self.gen = 0;
+        }
+        self.gen += 1;
+        self.gen << 3
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, slot: usize, limit: usize) {
+        let new_len = (slot + 1).next_power_of_two().clamp(256, limit);
+        self.cells.resize(new_len, 0);
+    }
+
+    #[inline]
+    fn ensure(&mut self, slot: usize, limit: usize) {
+        if slot >= self.cells.len() {
+            self.grow(slot, limit);
+        }
+    }
+}
+
+thread_local! {
+    static OUTSIDE_REPLY_SCRATCH: std::cell::RefCell<OutsideReplyScratch> =
+        const { std::cell::RefCell::new(OutsideReplyScratch::new()) };
+}
+
+/// Release the calling thread's lazily grown [`OutsideReplyScratch`] buffer
+/// back to the allocator so worker pools can drop peak C2048 scratch cleanly.
+#[allow(dead_code)]
+pub(crate) fn reset_outside_reply_scratch() {
+    OUTSIDE_REPLY_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            *scratch = OutsideReplyScratch::new();
+        }
+    });
+}
+
 /// The least-recently used reply leaf held outside `[slot_lo, slot_hi]` (a
 /// `--snapshot-overflow` virtual row) that is its parent's only child, where
 /// the parent is a ring row [`leaf_row_victim`] would take once the leaf
-/// left: the leaf's deque index and the parent's row.
+/// leaves: the leaf's deque index and the parent's row.
 fn outside_reply_pair(
     cached: &std::collections::VecDeque<CachedPrefix>,
     slot_lo: i64,
@@ -1420,19 +2151,134 @@ fn outside_reply_pair(
     reserved: &std::collections::BTreeSet<i64>,
     usable: &mut impl FnMut(i64) -> bool,
 ) -> Option<(usize, i64)> {
+    use crate::serve::cache::{SlotBuildHasher, SlotMap, SlotSet, DENSE_SLOT_LIMIT};
+
+    const SEEN_ONCE: u16 = 0x01;
+    const SEEN_MULTI: u16 = 0x02;
+    const IDLE_RING: u16 = 0x04;
+
     if !cached.iter().any(|entry| {
         entry.is_reply() && !entry.in_use && !(slot_lo..=slot_hi).contains(&entry.slot)
     }) {
         return None;
     }
-    let mut child_counts: std::collections::HashMap<i64, usize> =
-        std::collections::HashMap::with_capacity(cached.len());
-    let mut idle_ring_slots: std::collections::HashSet<i64> = std::collections::HashSet::new();
+
+    // Lazily sized, generation-stamped dense-slot path (`0..DENSE_SLOT_LIMIT`,
+    // covering C64–C2048 up to 32,768 slots without per-call stack memset, heap
+    // allocation, or hashing). Falls back to `SlotMap`/`SlotSet` if any parent
+    // or idle ring slot falls outside `0..DENSE_SLOT_LIMIT` or on re-entrancy.
+    if let Some(result) = OUTSIDE_REPLY_SCRATCH.with(|cell| {
+        let Ok(mut scratch) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let tag = scratch.next_tag();
+        let (s0, s1) = cached.as_slices();
+        for entry in s0.iter().chain(s1.iter()) {
+            if let Some(parent) = entry.parent_slot() {
+                let Ok(p) = usize::try_from(parent) else {
+                    return None;
+                };
+                if p >= DENSE_SLOT_LIMIT {
+                    return None;
+                }
+                scratch.ensure(p, DENSE_SLOT_LIMIT);
+                let cell = &mut scratch.cells[p];
+                let v = *cell;
+                if (v & OutsideReplyScratch::GEN_MASK) != tag {
+                    *cell = tag | SEEN_ONCE;
+                } else if (v & SEEN_ONCE) != 0 {
+                    *cell = v | SEEN_MULTI;
+                } else {
+                    *cell = v | SEEN_ONCE;
+                }
+            }
+            if !entry.in_use
+                && entry.shared_readers == 0
+                && !entry.row_reuse_inflight
+                && (slot_lo..=slot_hi).contains(&entry.slot)
+            {
+                let Ok(s) = usize::try_from(entry.slot) else {
+                    return None;
+                };
+                if s >= DENSE_SLOT_LIMIT {
+                    return None;
+                }
+                scratch.ensure(s, DENSE_SLOT_LIMIT);
+                let cell = &mut scratch.cells[s];
+                let v = *cell;
+                if (v & OutsideReplyScratch::GEN_MASK) != tag {
+                    *cell = tag | IDLE_RING;
+                } else {
+                    *cell = v | IDLE_RING;
+                }
+            }
+        }
+
+        let cells = scratch.cells.as_slice();
+        let mut best: Option<(u64, u64, usize, i64)> = None;
+        for (index, entry) in s0.iter().chain(s1.iter()).enumerate() {
+            if !entry.is_reply()
+                || entry.in_use
+                || entry.shared_readers > 0
+                || entry.row_reuse_inflight
+                || (slot_lo..=slot_hi).contains(&entry.slot)
+            {
+                continue;
+            }
+            if let Ok(s) = usize::try_from(entry.slot) {
+                if let Some(&v) = cells.get(s) {
+                    if (v & OutsideReplyScratch::GEN_MASK) == tag && (v & SEEN_ONCE) != 0 {
+                        continue;
+                    }
+                }
+            }
+            let Some(parent) = entry.parent_slot() else {
+                continue;
+            };
+            if best.is_some_and(|(used, seq, _, _)| (entry.last_used, entry.seq) >= (used, seq)) {
+                continue;
+            }
+            let Ok(p) = usize::try_from(parent) else {
+                debug_assert!(
+                    false,
+                    "dense path guarantees non-negative parent slot {parent}"
+                );
+                continue;
+            };
+            debug_assert!(
+                p < DENSE_SLOT_LIMIT,
+                "dense path guarantees parent slot {parent} is in 0..{DENSE_SLOT_LIMIT}"
+            );
+            let Some(&v) = cells.get(p) else {
+                continue;
+            };
+            if (v & OutsideReplyScratch::GEN_MASK) != tag {
+                continue;
+            }
+            if (v & (IDLE_RING | SEEN_ONCE | SEEN_MULTI)) == (IDLE_RING | SEEN_ONCE)
+                && !reserved.contains(&parent)
+                && usable(parent)
+            {
+                best = Some((entry.last_used, entry.seq, index, parent));
+            }
+        }
+        Some(best.map(|(_, _, index, parent)| (index, parent)))
+    }) {
+        return result;
+    }
+
+    let mut child_counts: SlotMap<usize> =
+        SlotMap::with_capacity_and_hasher(cached.len(), SlotBuildHasher::default());
+    let mut idle_ring_slots: SlotSet = SlotSet::with_hasher(SlotBuildHasher::default());
     for entry in cached {
         if let Some(parent) = entry.parent_slot() {
             *child_counts.entry(parent).or_default() += 1;
         }
-        if !entry.in_use && (slot_lo..=slot_hi).contains(&entry.slot) {
+        if !entry.in_use
+            && entry.shared_readers == 0
+            && !entry.row_reuse_inflight
+            && (slot_lo..=slot_hi).contains(&entry.slot)
+        {
             idle_ring_slots.insert(entry.slot);
         }
     }
@@ -1440,6 +2286,8 @@ fn outside_reply_pair(
     for (index, entry) in cached.iter().enumerate() {
         if !entry.is_reply()
             || entry.in_use
+            || entry.shared_readers > 0
+            || entry.row_reuse_inflight
             || (slot_lo..=slot_hi).contains(&entry.slot)
             || child_counts.contains_key(&entry.slot)
         {
@@ -1462,6 +2310,52 @@ fn outside_reply_pair(
     best.map(|(_, _, index, parent)| (index, parent))
 }
 
+fn leaf_row_victim_dense(
+    cached: &std::collections::VecDeque<CachedPrefix>,
+    slot_lo: i64,
+    slot_hi: i64,
+    reserved: &std::collections::BTreeSet<i64>,
+    usable: &mut impl FnMut(i64) -> bool,
+    reply_only: bool,
+    blocked: &mut [u64],
+) -> Option<usize> {
+    let (s0, s1) = cached.as_slices();
+    for entry in s0.iter().chain(s1.iter()) {
+        if let Some(parent) = entry.parent_slot() {
+            if parent >= slot_lo && parent <= slot_hi {
+                let off = (parent - slot_lo) as usize;
+                blocked[off >> 6] |= 1u64 << (off & 63);
+            }
+        }
+    }
+    for &slot in reserved.range(slot_lo..=slot_hi) {
+        let off = (slot - slot_lo) as usize;
+        blocked[off >> 6] |= 1u64 << (off & 63);
+    }
+    let mut best: Option<((bool, u64, u64, i64), usize)> = None;
+    for (index, entry) in s0.iter().chain(s1.iter()).enumerate() {
+        if (reply_only && !entry.is_reply())
+            || entry.in_use
+            || entry.shared_readers > 0
+            || entry.row_reuse_inflight
+            || entry.slot < slot_lo
+            || entry.slot > slot_hi
+        {
+            continue;
+        }
+        // A reply leaf (`--reply-continue`) before any exact boundary.
+        let key = (!entry.is_reply(), entry.last_used, entry.seq, entry.slot);
+        if best.is_some_and(|(best_key, _)| key >= best_key) {
+            continue;
+        }
+        let off = (entry.slot - slot_lo) as usize;
+        if (blocked[off >> 6] & (1u64 << (off & 63))) == 0 && usable(entry.slot) {
+            best = Some((key, index));
+        }
+    }
+    best.map(|(_, index)| index)
+}
+
 /// The least-recently used cached leaf row that is safe for this request
 /// (`reply_only`: only a reply leaf). Only an unpinned, unreserved leaf
 /// qualifies: a parent checkpoint's row is not reclaimable while its
@@ -1475,18 +2369,90 @@ fn leaf_row_victim(
     usable: &mut impl FnMut(i64) -> bool,
     reply_only: bool,
 ) -> Option<usize> {
+    if slot_hi < slot_lo {
+        return None;
+    }
+    let (s0, s1) = cached.as_slices();
     if reply_only
-        && !cached.iter().any(|entry| {
-            entry.is_reply() && !entry.in_use && (slot_lo..=slot_hi).contains(&entry.slot)
+        && !s0.iter().chain(s1.iter()).any(|entry| {
+            entry.is_reply() && !entry.in_use && entry.slot >= slot_lo && entry.slot <= slot_hi
         })
     {
         return None;
     }
-    let children = crate::serve::cache::slots_with_children(cached);
+    if let Some(span) = slot_hi
+        .checked_sub(slot_lo)
+        .and_then(|diff| usize::try_from(diff).ok())
+        .and_then(|diff| diff.checked_add(1))
+        .filter(|&span| span <= crate::serve::cache::DENSE_SLOT_LIMIT)
+    {
+        let words = span.div_ceil(64);
+        if words <= 16 {
+            let mut blocked = [0u64; 16];
+            return leaf_row_victim_dense(
+                cached,
+                slot_lo,
+                slot_hi,
+                reserved,
+                usable,
+                reply_only,
+                &mut blocked[..words],
+            );
+        }
+        if words <= 64 {
+            let mut blocked = [0u64; 64];
+            return leaf_row_victim_dense(
+                cached,
+                slot_lo,
+                slot_hi,
+                reserved,
+                usable,
+                reply_only,
+                &mut blocked[..words],
+            );
+        }
+        if let Some(res) = LEAF_BLOCKED_SCRATCH
+            .try_with(|cell| {
+                let Ok(mut blocked) = cell.try_borrow_mut() else {
+                    return None;
+                };
+                blocked.clear();
+                blocked.resize(words, 0);
+                let out = leaf_row_victim_dense(
+                    cached,
+                    slot_lo,
+                    slot_hi,
+                    reserved,
+                    usable,
+                    reply_only,
+                    &mut blocked,
+                );
+                blocked.clear();
+                Some(out)
+            })
+            .ok()
+            .flatten()
+        {
+            return res;
+        }
+        let mut blocked = vec![0u64; words];
+        return leaf_row_victim_dense(
+            cached,
+            slot_lo,
+            slot_hi,
+            reserved,
+            usable,
+            reply_only,
+            &mut blocked,
+        );
+    }
+    let children = crate::serve::cache::SlotPresence::from_parents(cached);
     let mut best: Option<((bool, u64, u64, i64), usize)> = None;
-    for (index, entry) in cached.iter().enumerate() {
+    for (index, entry) in s0.iter().chain(s1.iter()).enumerate() {
         if (reply_only && !entry.is_reply())
             || entry.in_use
+            || entry.shared_readers > 0
+            || entry.row_reuse_inflight
             || entry.slot < slot_lo
             || entry.slot > slot_hi
         {
@@ -1497,8 +2463,7 @@ fn leaf_row_victim(
         if best.is_some_and(|(best_key, _)| key >= best_key) {
             continue;
         }
-        if !reserved.contains(&entry.slot) && !children.contains(&entry.slot) && usable(entry.slot)
-        {
+        if !reserved.contains(&entry.slot) && !children.contains(entry.slot) && usable(entry.slot) {
             best = Some((key, index));
         }
     }
@@ -1549,11 +2514,80 @@ pub(crate) fn validate_wave_aliases(
     row_lo: i64,
     aliases: &[std::ops::Range<u32>],
 ) -> Result<()> {
-    for &(base, pages, _) in windows {
-        for &(_, _, snapshot) in windows {
-            if let Some(alias) = snapshot_alias_at(row_lo, aliases, snapshot) {
-                if range_overlaps_alias(base, pages, &alias) {
-                    anyhow::bail!("live KV pages overlap snapshot row {snapshot}");
+    if aliases.is_empty() || windows.is_empty() {
+        return Ok(());
+    }
+    if windows.len() <= 8 {
+        for &(base, pages, _) in windows {
+            for &(_, _, snapshot) in windows {
+                if let Some(alias) = snapshot_alias_at(row_lo, aliases, snapshot) {
+                    if range_overlaps_alias(base, pages, &alias) {
+                        anyhow::bail!("live KV pages overlap snapshot row {snapshot}");
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // Coalesce live KV spans once in O(B log B) and check every active snapshot
+    // alias in O(log B); only fall back to the exact ordered scan on conflict so
+    // the reported snapshot row matches the nested loop verbatim.
+    let mut has_conflict = false;
+    let ran_tls = WAVE_ALIAS_SPANS_SCRATCH
+        .try_with(|cell| {
+            let Ok(mut spans) = cell.try_borrow_mut() else {
+                return false;
+            };
+            spans.clear();
+            for &(base, pages, _) in windows {
+                if pages == 0 {
+                    continue;
+                }
+                let lo = base.max(0) as u64;
+                let hi = lo.saturating_add(pages as u64);
+                if lo < hi {
+                    spans.push((lo, hi));
+                }
+            }
+            coalesce_u64(&mut spans);
+            if !spans.is_empty() {
+                for &(_, _, snapshot) in windows {
+                    if let Some(alias) = snapshot_alias_at(row_lo, aliases, snapshot) {
+                        if spans_overlap_alias(&spans, &alias) {
+                            has_conflict = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if spans.capacity() > 1024 {
+                spans.clear();
+                spans.shrink_to(256);
+            }
+            true
+        })
+        .unwrap_or(false);
+    if !ran_tls {
+        let spans = coalesce_page_windows(windows.iter().map(|&(base, pages, _)| (base, pages)));
+        if !spans.is_empty() {
+            for &(_, _, snapshot) in windows {
+                if let Some(alias) = snapshot_alias_at(row_lo, aliases, snapshot) {
+                    if spans_overlap_alias(&spans, &alias) {
+                        has_conflict = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if has_conflict {
+        for &(base, pages, _) in windows {
+            for &(_, _, snapshot) in windows {
+                if let Some(alias) = snapshot_alias_at(row_lo, aliases, snapshot) {
+                    if range_overlaps_alias(base, pages, &alias) {
+                        anyhow::bail!("live KV pages overlap snapshot row {snapshot}");
+                    }
                 }
             }
         }
@@ -1574,19 +2608,43 @@ pub(crate) fn scratch_snapshot_row_for_lane(lives: &[Live], index: usize, batch_
         index
     };
     let preferred = scratch_snapshot_row(batch_cap, lane);
-    let used = |row: i64| {
-        lives
-            .iter()
-            .enumerate()
-            .any(|(at, lane)| at != index && lane.resume.snapshot_slot == row)
-    };
-    if !used(preferred) {
+    let preferred_used = lives
+        .iter()
+        .enumerate()
+        .any(|(at, other)| at != index && other.resume.snapshot_slot == preferred);
+    if !preferred_used {
         return preferred;
     }
-    for lane in 0..batch_cap.max(1) {
-        let candidate = scratch_snapshot_row(batch_cap, lane);
-        if !used(candidate) {
-            return candidate;
+    let width = batch_cap.max(1);
+    let base = scratch_snapshot_row(batch_cap, 0);
+    const INLINE_WORDS: usize = 16; // Covers up to 1,024 lanes on the stack.
+    let words_len = width.div_ceil(64);
+    let mut inline = [0u64; INLINE_WORDS];
+    let mut heap: Vec<u64> = Vec::new();
+    let words: &mut [u64] = if words_len <= INLINE_WORDS {
+        &mut inline[..words_len]
+    } else {
+        heap.resize(words_len, 0);
+        &mut heap
+    };
+    for (at, other) in lives.iter().enumerate() {
+        if at == index {
+            continue;
+        }
+        if let Some(diff) = other.resume.snapshot_slot.checked_sub(base) {
+            if let Ok(off) = usize::try_from(diff) {
+                if off < width {
+                    words[off >> 6] |= 1u64 << (off & 63);
+                }
+            }
+        }
+    }
+    for (word_idx, &word) in words.iter().enumerate() {
+        if word != u64::MAX {
+            let candidate_lane = (word_idx << 6) + (!word).trailing_zeros() as usize;
+            if candidate_lane < width {
+                return base + candidate_lane as i64;
+            }
         }
     }
     preferred
@@ -1617,28 +2675,36 @@ pub(crate) fn scratch_snapshot_row(batch_cap: usize, lane: usize) -> i64 {
 pub(crate) fn assign_replacement_scratch_rows(
     lives: &mut [Live],
     conflicts: impl IntoIterator<Item = usize>,
-    batch_cap: usize,
+    scratch_width: Option<usize>,
     reserved_snapshots: &mut std::collections::BTreeSet<i64>,
-) {
+) -> anyhow::Result<()> {
     for index in conflicts {
+        // A static lease can intersect a survivor's snapshot alias. Without
+        // dedicated scratch the candidate must wait, not move that survivor
+        // into another request's live block or release its reservation.
+        let batch_cap = scratch_width.ok_or(PageLeaseBusy)?;
         let old = lives[index].resume.snapshot_slot;
         reserved_snapshots.remove(&old);
         let scratch = scratch_snapshot_row_for_lane(lives, index, batch_cap);
         lives[index].resume.snapshot_slot = scratch;
     }
+    Ok(())
+}
+
+#[inline]
+fn live_window_for_lane(page_tokens: usize, lane: &Live) -> (i64, usize, i64) {
+    let pages = if lane.pages.is_empty() {
+        page_count_for(page_tokens, lane.ids.len(), lane.budget)
+    } else {
+        lane.pages.len()
+    };
+    (lane.resume.page_base, pages, lane.resume.snapshot_slot)
 }
 
 pub(crate) fn live_windows_for(page_tokens: usize, lives: &[Live]) -> Vec<(i64, usize, i64)> {
     lives
         .iter()
-        .map(|lane| {
-            let pages = if lane.pages.is_empty() {
-                page_count_for(page_tokens, lane.ids.len(), lane.budget)
-            } else {
-                lane.pages.len()
-            };
-            (lane.resume.page_base, pages, lane.resume.snapshot_slot)
-        })
+        .map(|lane| live_window_for_lane(page_tokens, lane))
         .collect()
 }
 
@@ -1678,28 +2744,92 @@ impl SnapshotRing<'_> {
         snapshot_alias_at(self.snapshot_row_lo, self.snapshot_pages, slot)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn live_windows(&self, lives: &[Live]) -> Vec<(i64, usize, i64)> {
         live_windows_for(self.page_tokens, lives)
     }
 
-    pub(crate) fn alloc_with_windows(
-        &mut self,
-        windows: Vec<(i64, usize, i64)>,
-        page_base: i64,
-        total: usize,
-    ) -> Option<i64> {
+    fn alloc_where(&mut self, usable: impl FnMut(i64) -> bool) -> Option<i64> {
+        allocate_snapshot_slot_where_releasing(
+            self.slot_lo,
+            self.slot_hi,
+            self.next_slot,
+            self.cached,
+            self.reserved_snapshots,
+            usable,
+            self.released,
+            self.park_victims,
+        )
+    }
+
+    fn alloc_with_window_iter<I>(&mut self, windows: I, page_base: i64, total: usize) -> Option<i64>
+    where
+        I: Iterator<Item = (i64, usize, i64)> + Clone,
+    {
         let row_lo = self.snapshot_row_lo;
         let aliases = self.snapshot_pages;
+        let mut tls_ran = false;
+        let tls_result = ALLOC_RING_SCRATCH
+            .try_with(|cell| {
+                let Ok(mut scratch) = cell.try_borrow_mut() else {
+                    return None;
+                };
+                tls_ran = true;
+                let scratch_ref = &mut *scratch;
+                scratch_ref.live_spans.clear();
+                for (base, pages, _) in windows.clone() {
+                    if pages == 0 {
+                        continue;
+                    }
+                    let lo = base.max(0) as u64;
+                    let hi = lo.saturating_add(pages as u64);
+                    if lo < hi {
+                        scratch_ref.live_spans.push((lo, hi));
+                    }
+                }
+                if total != 0 {
+                    let lo = page_base.max(0) as u64;
+                    let hi = lo.saturating_add(total as u64);
+                    if lo < hi {
+                        scratch_ref.live_spans.push((lo, hi));
+                    }
+                }
+                coalesce_u64(&mut scratch_ref.live_spans);
+                for (_, _, existing_snapshot) in windows.clone() {
+                    if let Some(alias) = snapshot_alias_at(row_lo, aliases, existing_snapshot) {
+                        if spans_overlap_alias(&scratch_ref.live_spans, &alias) {
+                            scratch_ref.maybe_shrink();
+                            return None;
+                        }
+                    }
+                }
+                scratch_ref.resident.rebuild_from(self.cached);
+                let live_spans = &scratch_ref.live_spans;
+                let occupied = &scratch_ref.resident;
+                let got = self.alloc_where(|slot| {
+                    let Some(alias) = snapshot_alias_at(row_lo, aliases, slot) else {
+                        return true;
+                    };
+                    !occupied.overlaps_alias(&alias) && !spans_overlap_alias(live_spans, &alias)
+                });
+                scratch_ref.maybe_shrink();
+                got
+            })
+            .ok()
+            .flatten();
+        if tls_ran {
+            return tls_result;
+        }
         // Coalesce all live KV page spans (existing lanes + candidate) once so
         // slot-independent wave alias checks run once in O(W log W) rather than
         // O(W^2) per candidate snapshot row.
         let live_spans = coalesce_page_windows(
             windows
-                .iter()
-                .map(|&(base, pages, _)| (base, pages))
+                .clone()
+                .map(|(base, pages, _)| (base, pages))
                 .chain(std::iter::once((page_base, total))),
         );
-        for &(_, _, existing_snapshot) in &windows {
+        for (_, _, existing_snapshot) in windows {
             if let Some(alias) = snapshot_alias_at(row_lo, aliases, existing_snapshot) {
                 if spans_overlap_alias(&live_spans, &alias) {
                     return None;
@@ -1712,21 +2842,22 @@ impl SnapshotRing<'_> {
         // occupancy is built once; each candidate row then asks O(log R + log W)
         // range questions instead of walking every entry page and wave pair.
         let occupied = ResidentPages::build(self.cached);
-        allocate_snapshot_slot_where_releasing(
-            self.slot_lo,
-            self.slot_hi,
-            self.next_slot,
-            self.cached,
-            self.reserved_snapshots,
-            |slot| {
-                let Some(alias) = snapshot_alias_at(row_lo, aliases, slot) else {
-                    return true;
-                };
-                !occupied.overlaps_alias(&alias) && !spans_overlap_alias(&live_spans, &alias)
-            },
-            self.released,
-            self.park_victims,
-        )
+        self.alloc_where(|slot| {
+            let Some(alias) = snapshot_alias_at(row_lo, aliases, slot) else {
+                return true;
+            };
+            !occupied.overlaps_alias(&alias) && !spans_overlap_alias(&live_spans, &alias)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn alloc_with_windows(
+        &mut self,
+        windows: Vec<(i64, usize, i64)>,
+        page_base: i64,
+        total: usize,
+    ) -> Option<i64> {
+        self.alloc_with_window_iter(windows.iter().copied(), page_base, total)
     }
 
     /// Choose a row safe for the candidate and every admitted lane. Returns the
@@ -1738,11 +2869,54 @@ impl SnapshotRing<'_> {
         budget: u32,
         page_base: i64,
     ) -> (Option<i64>, usize) {
-        let total = page_count_for(self.page_tokens, ids.len(), budget);
-        let windows = self.live_windows(lives);
         let before = self.cached.len();
-        let slot = self.alloc_with_windows(windows, page_base, total);
+        let slot = if self.snapshot_pages.iter().all(|alias| alias.is_empty()) {
+            // Dedicated rows share no bytes with KV. Row reservations, pins and
+            // reclamation still apply; only the alias predicate is vacuous.
+            self.alloc_where(|_| true)
+        } else {
+            let total = page_count_for(self.page_tokens, ids.len(), budget);
+            let page_tokens = self.page_tokens;
+            self.alloc_with_window_iter(
+                lives
+                    .iter()
+                    .map(|lane| live_window_for_lane(page_tokens, lane)),
+                page_base,
+                total,
+            )
+        };
         (slot, before.saturating_sub(self.cached.len()))
+    }
+
+    fn is_full_dense<const WORDS: usize>(&self, span: usize) -> bool {
+        let mut blocked = [0u64; WORDS];
+        for &slot in self.reserved_snapshots.range(self.slot_lo..=self.slot_hi) {
+            let off = (slot - self.slot_lo) as usize;
+            blocked[off >> 6] |= 1u64 << (off & 63);
+        }
+        let (s0, s1) = self.cached.as_slices();
+        for entry in s0.iter().chain(s1.iter()) {
+            if entry.in_use && entry.slot >= self.slot_lo && entry.slot <= self.slot_hi {
+                let off = (entry.slot - self.slot_lo) as usize;
+                blocked[off >> 6] |= 1u64 << (off & 63);
+            }
+            if let Some(parent) = entry.parent_slot() {
+                if parent >= self.slot_lo && parent <= self.slot_hi {
+                    let off = (parent - self.slot_lo) as usize;
+                    blocked[off >> 6] |= 1u64 << (off & 63);
+                }
+            }
+        }
+        let full_words = span >> 6;
+        if blocked[..full_words].iter().any(|&word| word != u64::MAX) {
+            return false;
+        }
+        let rem = span & 63;
+        if rem == 0 {
+            return true;
+        }
+        let tail_mask = (1u64 << rem) - 1;
+        (blocked[full_words] & tail_mask) == tail_mask
     }
 
     /// Whether every ring row is reserved by a live lane or pinned by a
@@ -1753,20 +2927,50 @@ impl SnapshotRing<'_> {
         if !self.has_ring() {
             return false;
         }
-        let in_use: std::collections::HashSet<i64> = self
-            .cached
-            .iter()
-            .filter(|entry| entry.in_use)
-            .map(|entry| entry.slot)
-            .collect();
-        let children = crate::serve::cache::slots_with_children(self.cached);
+        if let Some(span) = self
+            .slot_hi
+            .checked_sub(self.slot_lo)
+            .and_then(|diff| usize::try_from(diff).ok())
+            .and_then(|diff| diff.checked_add(1))
+        {
+            // Each reserved slot blocks at most 1 row and each cached entry
+            // blocks at most 2 rows (`entry.slot` if `in_use` + `parent_slot`).
+            if self
+                .reserved_snapshots
+                .len()
+                .saturating_add(self.cached.len().saturating_mul(2))
+                < span
+            {
+                return false;
+            }
+            if span <= 1_024 {
+                return self.is_full_dense::<16>(span);
+            }
+            if span <= 4_096 {
+                return self.is_full_dense::<64>(span);
+            }
+            if span <= crate::serve::cache::DENSE_SLOT_LIMIT {
+                return self.is_full_dense::<{ crate::serve::cache::DENSE_WORDS }>(span);
+            }
+        }
+        let in_use = crate::serve::cache::SlotPresence::from_in_use(self.cached);
+        let children = crate::serve::cache::SlotPresence::from_parents(self.cached);
         (self.slot_lo..=self.slot_hi).all(|slot| {
             self.reserved_snapshots.contains(&slot)
-                || in_use.contains(&slot)
-                || children.contains(&slot)
+                || in_use.contains(slot)
+                || children.contains(slot)
         })
     }
 
+    /// A fresh admission's destination: the next safe ring row, or the lane's
+    /// scratch row when the boot has no ring. `None` means every ring row is
+    /// reserved or pinned, so even reclaiming unpinned entries cannot make
+    /// room; the caller answers the typed `snapshot_capacity` refusal instead
+    /// of quietly dropping the turn's checkpoint onto a scratch row (a
+    /// `--snapshot-overflow` boot degrades to the scratch row instead,
+    /// `fresh_snapshot_slot`). An alias conflict with a reclaimable row is not
+    /// a full ring: that request still runs on a scratch row, as docs/43
+    /// requires.
     pub(crate) fn fresh_slot(
         &mut self,
         lives: &[Live],
@@ -1799,7 +3003,7 @@ pub(crate) struct LeaseState<'a> {
     pub(crate) page_tokens: usize,
     pub(crate) snapshot_row_lo: i64,
     pub(crate) snapshot_pages: &'a [std::ops::Range<u32>],
-    pub(crate) max_batch: usize,
+    pub(crate) scratch_width: Option<usize>,
     pub(crate) cached: &'a mut std::collections::VecDeque<CachedPrefix>,
     pub(crate) reserved_snapshots: &'a mut std::collections::BTreeSet<i64>,
     pub(crate) released: &'a mut Vec<CachedPrefix>,
@@ -1817,34 +3021,91 @@ pub(crate) fn lease_admission_with(
     resume: &mut crate::contract_stage::Resume,
     ceiling: Option<u64>,
 ) -> anyhow::Result<usize> {
-    let pages = page_count_for(state.page_tokens, ids.len(), budget);
-    let active = live_windows_for(state.page_tokens, lives);
+    let page_tokens = state.page_tokens;
+    let pages = page_count_for(page_tokens, ids.len(), budget);
     if resume.prefix_len == 0 {
         // A fresh lane's base must avoid both the cache's stored prefixes
         // and every already-admitted lane's full window. The latter is what
         // keeps a fresh lane out of the suffix a concurrent restore writes:
         // the cache entry above it owns only its stored pages, not the
         // restore's answer tail.
-        let occupied: Vec<(i64, usize)> = active
-            .iter()
-            .map(|(base, pages, _)| (*base, *pages))
-            .collect();
-        resume.page_base =
-            free_page_base_avoiding(state.cached, &occupied, resume.page_base, pages, ceiling)
-                .unwrap_or(resume.page_base);
+        let mut placed = None;
+        let tls_ran = LEASE_OCCUPIED_SCRATCH
+            .try_with(|cell| {
+                let Ok(mut occupied) = cell.try_borrow_mut() else {
+                    return false;
+                };
+                occupied.clear();
+                occupied.extend(lives.iter().map(|lane| {
+                    let (base, lane_pages, _) = live_window_for_lane(page_tokens, lane);
+                    (base, lane_pages)
+                }));
+                placed = free_page_base_avoiding(
+                    state.cached,
+                    &occupied,
+                    resume.page_base,
+                    pages,
+                    ceiling,
+                );
+                occupied.clear();
+                if occupied.capacity() > 1_024 {
+                    occupied.shrink_to(256);
+                }
+                true
+            })
+            .unwrap_or(false);
+        if !tls_ran {
+            let occupied: Vec<(i64, usize)> = lives
+                .iter()
+                .map(|lane| {
+                    let (base, lane_pages, _) = live_window_for_lane(page_tokens, lane);
+                    (base, lane_pages)
+                })
+                .collect();
+            placed =
+                free_page_base_avoiding(state.cached, &occupied, resume.page_base, pages, ceiling);
+        }
+        resume.page_base = placed.unwrap_or(resume.page_base);
     }
-    let conflicts = conflicting_live_snapshots(
-        &active,
-        resume.page_base,
-        pages,
-        state.snapshot_row_lo,
-        state.snapshot_pages,
-    );
-    assign_replacement_scratch_rows(lives, conflicts, state.max_batch, state.reserved_snapshots);
+    let mut inline_conflicts = [0usize; 8];
+    let mut inline_len = 0usize;
+    let mut extra_conflicts: Vec<usize> = Vec::new();
+    if !state.snapshot_pages.is_empty() {
+        for (index, lane) in lives.iter().enumerate() {
+            if snapshot_alias_at(
+                state.snapshot_row_lo,
+                state.snapshot_pages,
+                lane.resume.snapshot_slot,
+            )
+            .is_some_and(|alias| range_overlaps_alias(resume.page_base, pages, &alias))
+            {
+                if inline_len < inline_conflicts.len() {
+                    inline_conflicts[inline_len] = index;
+                    inline_len += 1;
+                } else {
+                    extra_conflicts.push(index);
+                }
+            }
+        }
+    }
+    if inline_len > 0 {
+        assign_replacement_scratch_rows(
+            lives,
+            inline_conflicts[..inline_len]
+                .iter()
+                .copied()
+                .chain(extra_conflicts),
+            state.scratch_width,
+            state.reserved_snapshots,
+        )?;
+    }
     let mut invalidated = 0u64;
     invalidated += lease_pages_releasing(
         state.cached,
-        active.iter().map(|(base, pages, _)| (*base, *pages)),
+        lives.iter().map(|lane| {
+            let (base, lane_pages, _) = live_window_for_lane(page_tokens, lane);
+            (base, lane_pages)
+        }),
         resume.page_base,
         pages,
         resume.prefix_len == 0,
@@ -1878,6 +3139,7 @@ pub(crate) fn lease_admission_with(
     Ok(invalidated as usize)
 }
 
+#[cfg(test)]
 pub(crate) fn conflicting_live_snapshots(
     windows: &[(i64, usize, i64)],
     candidate_base: i64,
@@ -1908,6 +3170,75 @@ pub(crate) fn entry_conflicts_with_write(entry: &CachedPrefix, base: i64, pages:
     entry.owns_range(base, pages) || range_overlaps_alias(base, pages, &entry.snapshot_pages)
 }
 
+/// Appends `entry`'s unshared prefix and snapshot-alias KV page IDs directly
+/// into `out`, returning `(prefix_len, alias_len, any_negative)` with zero
+/// per-entry intermediate allocations.
+fn append_released_entry_pages_into(
+    entry: &CachedPrefix,
+    resident: &ResidentOwnedPages,
+    out: &mut Vec<i32>,
+) -> (usize, usize, bool) {
+    let prefix_start = out.len();
+    let mut any_negative = false;
+    if entry.pages.is_empty() {
+        let lo = entry.page_base.max(0);
+        let hi = entry
+            .page_base
+            .saturating_add(entry.stored_pages as i64)
+            .max(lo);
+        for page in lo..hi {
+            if let Ok(page) = i32::try_from(page) {
+                if !resident.contains(page) {
+                    out.push(page);
+                }
+            }
+        }
+    } else {
+        let mut prev: Option<i32> = None;
+        let mut strictly_sorted = true;
+        for &id in &entry.pages {
+            if !resident.contains(id) {
+                if id < 0 {
+                    any_negative = true;
+                }
+                if let Some(p) = prev {
+                    if id <= p {
+                        strictly_sorted = false;
+                    }
+                }
+                prev = Some(id);
+                out.push(id);
+            }
+        }
+        if !strictly_sorted {
+            let slice = &mut out[prefix_start..];
+            slice.sort_unstable();
+            // Deduplicate the newly appended prefix slice in place.
+            let mut write = 0usize;
+            for read in 0..slice.len() {
+                if write == 0 || slice[read] != slice[write - 1] {
+                    slice[write] = slice[read];
+                    write += 1;
+                }
+            }
+            out.truncate(prefix_start + write);
+        }
+    }
+    let prefix_len = out.len() - prefix_start;
+    let alias_start = out.len();
+    for page in entry.snapshot_pages.clone() {
+        let id = page as i32;
+        if !resident.contains(id) {
+            if id < 0 {
+                any_negative = true;
+            }
+            out.push(id);
+        }
+    }
+    let alias_len = out.len() - alias_start;
+    (prefix_len, alias_len, any_negative)
+}
+
 /// The KV ids a released entry still owns, split into its stored prefix and its
 /// snapshot alias, tested against a prebuilt [`ResidentOwnedPages`] index.
 pub(crate) fn released_entry_pages_with(
@@ -1930,14 +3261,24 @@ pub(crate) fn released_entry_pages_with(
         }
         out
     } else {
-        let mut out: Vec<i32> = entry
-            .pages
-            .iter()
-            .copied()
-            .filter(|&id| !resident.contains(id))
-            .collect();
-        out.sort_unstable();
-        out.dedup();
+        let mut out = Vec::with_capacity(entry.pages.len());
+        let mut prev: Option<i32> = None;
+        let mut strictly_sorted = true;
+        for &id in &entry.pages {
+            if !resident.contains(id) {
+                if let Some(p) = prev {
+                    if id <= p {
+                        strictly_sorted = false;
+                    }
+                }
+                prev = Some(id);
+                out.push(id);
+            }
+        }
+        if !strictly_sorted {
+            out.sort_unstable();
+            out.dedup();
+        }
         out
     };
     let alias: Vec<i32> = entry
@@ -2061,6 +3402,176 @@ pub(crate) fn take_matching(
     take_with_descendants(cached, select)
 }
 
+struct IntervalScratch {
+    intervals: Vec<(u64, u64)>,
+    snap_intervals: Vec<(u64, u64)>,
+    small_streak: u32,
+}
+
+impl IntervalScratch {
+    const fn new() -> Self {
+        Self {
+            intervals: Vec::new(),
+            snap_intervals: Vec::new(),
+            small_streak: 0,
+        }
+    }
+
+    fn maybe_shrink(&mut self, used: usize) {
+        self.intervals.clear();
+        self.snap_intervals.clear();
+        if self.intervals.capacity() <= DENSE_RETAIN_SLOTS
+            && self.snap_intervals.capacity() <= DENSE_RETAIN_SLOTS
+        {
+            self.small_streak = 0;
+            return;
+        }
+        if used <= DENSE_RETAIN_SLOTS {
+            self.small_streak = self.small_streak.saturating_add(1);
+            if self.small_streak >= DENSE_SHRINK_STREAK {
+                self.intervals.shrink_to(DENSE_RETAIN_SLOTS);
+                self.snap_intervals.shrink_to(DENSE_RETAIN_SLOTS);
+                self.small_streak = 0;
+            }
+        } else {
+            self.small_streak = 0;
+        }
+    }
+}
+
+thread_local! {
+    static FREE_BASE_SCRATCH: std::cell::RefCell<IntervalScratch> =
+        const { std::cell::RefCell::new(IntervalScratch::new()) };
+}
+
+fn free_page_base_avoiding_with_buf(
+    cached: &std::collections::VecDeque<CachedPrefix>,
+    active: &[(i64, usize)],
+    base: i64,
+    pages: usize,
+    ceiling: Option<u64>,
+    intervals: &mut Vec<(u64, u64)>,
+    snap_intervals: &mut Vec<(u64, u64)>,
+) -> Option<i64> {
+    intervals.clear();
+    snap_intervals.clear();
+    let mut cur = base as u64;
+    let want = pages as u64;
+    let base_end = cur.saturating_add(want);
+    let mut min_lo = u64::MAX;
+    let (s0, s1) = cached.as_slices();
+    for slice in [s0, s1] {
+        for entry in slice {
+            if entry.stored_pages != 0 {
+                let lo = entry.page_base.max(0) as u64;
+                let hi = lo.saturating_add(entry.stored_pages as u64);
+                if hi > cur {
+                    min_lo = min_lo.min(lo);
+                    intervals.push((lo, hi));
+                }
+            }
+            if entry.snapshot_pages.start < entry.snapshot_pages.end {
+                let lo = u64::from(entry.snapshot_pages.start);
+                let hi = u64::from(entry.snapshot_pages.end);
+                if hi > cur {
+                    min_lo = min_lo.min(lo);
+                    snap_intervals.push((lo, hi));
+                }
+            }
+        }
+    }
+    for &(other_base, other_pages) in active {
+        if other_pages != 0 {
+            let lo = other_base.max(0) as u64;
+            let hi = lo.saturating_add(other_pages as u64);
+            if hi > cur {
+                min_lo = min_lo.min(lo);
+                intervals.push((lo, hi));
+            }
+        }
+    }
+    // If every relevant interval starts at or above `cur + want`, `base` is
+    // already free — skip combining and O(N log N) sorting completely.
+    if min_lo >= base_end {
+        return Some(base);
+    }
+    // Appending `snap_intervals` after `intervals` preserves natural monotonic
+    // runs in both ranges instead of interleaving a worst-case sawtooth pattern.
+    intervals.extend_from_slice(snap_intervals);
+    intervals.sort_unstable_by_key(|&(lo, _)| lo);
+    for &(lo, hi) in intervals.iter() {
+        if lo >= cur.saturating_add(want) {
+            break;
+        }
+        if hi > cur {
+            cur = hi;
+            let cur_i64 = i64::try_from(cur).unwrap_or(i64::MAX);
+            if ceiling.is_some_and(|end| cur_i64.saturating_add(pages as i64) > end as i64) {
+                return None;
+            }
+        }
+    }
+    Some(i64::try_from(cur).unwrap_or(i64::MAX))
+}
+
+#[inline]
+fn range_overlaps_sorted_intervals(lo: i64, hi: i64, merged: &[(i64, i64)]) -> bool {
+    if lo >= hi {
+        return false;
+    }
+    let first = merged[0];
+    let last = merged[merged.len() - 1];
+    if hi <= first.0 || lo >= last.1 {
+        return false;
+    }
+    if merged.len() == 1 {
+        return true;
+    }
+    let pos = merged.partition_point(|&(_, end)| end <= lo);
+    pos < merged.len() && merged[pos].0 < hi
+}
+
+fn entry_conflicts_with_sorted_intervals(
+    entry: &CachedPrefix,
+    merged: &[(i64, i64)],
+) -> Option<bool> {
+    let min_lo = merged[0].0;
+    let max_hi = merged[merged.len() - 1].1;
+    let kv = if entry.pages.is_empty() {
+        if entry.stored_pages == 0 {
+            false
+        } else {
+            let lo = entry.page_base.max(0);
+            let stored = i64::try_from(entry.stored_pages).ok()?;
+            let hi = lo.checked_add(stored)?;
+            range_overlaps_sorted_intervals(lo, hi, merged)
+        }
+    } else if merged.len() == 1 {
+        entry.pages.iter().any(|&page| {
+            let p = i64::from(page);
+            p >= min_lo && p < max_hi
+        })
+    } else {
+        entry.pages.iter().any(|&page| {
+            let p = i64::from(page);
+            if p < min_lo || p >= max_hi {
+                return false;
+            }
+            let pos = merged.partition_point(|&(_, end)| end <= p);
+            pos < merged.len() && merged[pos].0 <= p
+        })
+    };
+    if kv {
+        return Some(true);
+    }
+    if entry.snapshot_pages.start < entry.snapshot_pages.end {
+        let alias_lo = i64::from(entry.snapshot_pages.start);
+        let alias_hi = i64::from(entry.snapshot_pages.end);
+        return Some(range_overlaps_sorted_intervals(alias_lo, alias_hi, merged));
+    }
+    Some(false)
+}
+
 pub(crate) fn evict_write(
     cached: &mut std::collections::VecDeque<CachedPrefix>,
     base: i64,
@@ -2069,33 +3580,32 @@ pub(crate) fn evict_write(
     snapshot_write: bool,
     released: &mut Vec<CachedPrefix>,
 ) -> Result<usize> {
-    if pages == 0 {
+    if pages == 0 || cached.is_empty() {
         return Ok(0);
     }
     let conflicts = |entry: &CachedPrefix| {
-        let kv = entry.owns_range(base, pages);
-        let alias = range_overlaps_alias(base, pages, &entry.snapshot_pages);
         if snapshot_write {
             // The write is the row's own alias being overwritten; only stored
             // prefix pages inside it are corrupted.
-            kv
+            entry.owns_range(base, pages)
         } else if entry.slot == restore_source {
             // The restore owns its source KV lease and may write only its suffix;
             // the source snapshot itself still needs protection.
-            alias
+            range_overlaps_alias(base, pages, &entry.snapshot_pages)
         } else {
-            kv || alias
+            entry.owns_range(base, pages)
+                || range_overlaps_alias(base, pages, &entry.snapshot_pages)
         }
     };
     // A conflict selected for removal must not own pages a live child still
     // reads: a chain child's composed span names its ancestors, so the child is
     // pinned in that subtree even when the write does not touch its own tail.
-    let blocked = slots_with_live_subtree(cached);
-    if cached
-        .iter()
-        .any(|entry| conflicts(entry) && blocked.contains(&entry.slot))
-    {
+    let (any_conflict, any_blocked) = any_matching_in_live_subtree(cached, conflicts);
+    if any_blocked {
         anyhow::bail!("write overlaps a pinned restore source or its snapshot");
+    }
+    if !any_conflict {
+        return Ok(0);
     }
     let dropped = take_matching(cached, |entry| !entry.in_use && conflicts(entry));
     let removed = dropped.len();
@@ -2103,22 +3613,43 @@ pub(crate) fn evict_write(
     Ok(removed)
 }
 
+#[cfg(test)]
 pub(crate) fn evict_pages_releasing(
     cached: &mut std::collections::VecDeque<CachedPrefix>,
     base: i64,
     pages: usize,
     released: &mut Vec<CachedPrefix>,
 ) -> usize {
-    if pages == 0 {
+    if pages == 0 || cached.is_empty() {
+        return 0;
+    }
+    let mut any_candidate = false;
+    let mut any_in_use = false;
+    let (s0, s1) = cached.as_slices();
+    for entry in s0.iter().chain(s1.iter()) {
+        if entry.in_use {
+            any_in_use = true;
+        } else if !any_candidate && entry_conflicts_with_write(entry, base, pages) {
+            any_candidate = true;
+        }
+        if any_candidate && any_in_use {
+            break;
+        }
+    }
+    if !any_candidate {
         return 0;
     }
     // A conflicting ancestor stays when a live child still reads its pages;
     // the caller's pinned check refuses the write instead.
-    let blocked = slots_with_live_subtree(cached);
+    let blocked = if any_in_use {
+        live_subtree_presence(cached)
+    } else {
+        None
+    };
     let dropped = take_matching(cached, |entry| {
         !entry.in_use
-            && !blocked.contains(&entry.slot)
             && entry_conflicts_with_write(entry, base, pages)
+            && blocked.as_ref().is_none_or(|b| !b.contains(entry.slot))
     });
     let removed = dropped.len();
     released.extend(dropped);
@@ -2155,52 +3686,40 @@ pub(crate) fn free_page_base_avoiding(
     if pages == 0 {
         return Some(base);
     }
-    let mut cur = base as u64;
-    let want = pages as u64;
+    if let Some(res) = FREE_BASE_SCRATCH.with(|cell| {
+        cell.try_borrow_mut().ok().map(|mut scratch| {
+            let scratch_ref = &mut *scratch;
+            let out = free_page_base_avoiding_with_buf(
+                cached,
+                active,
+                base,
+                pages,
+                ceiling,
+                &mut scratch_ref.intervals,
+                &mut scratch_ref.snap_intervals,
+            );
+            let used = scratch_ref
+                .intervals
+                .len()
+                .max(scratch_ref.snap_intervals.len());
+            scratch_ref.maybe_shrink(used);
+            out
+        })
+    }) {
+        return res;
+    }
     let mut intervals: Vec<(u64, u64)> =
-        Vec::with_capacity(cached.len().saturating_mul(2).saturating_add(active.len()));
-    for entry in cached {
-        if entry.stored_pages != 0 {
-            let lo = entry.page_base.max(0) as u64;
-            let hi = lo.saturating_add(entry.stored_pages as u64);
-            if hi > cur {
-                intervals.push((lo, hi));
-            }
-        }
-        if entry.snapshot_pages.start < entry.snapshot_pages.end {
-            let lo = u64::from(entry.snapshot_pages.start);
-            let hi = u64::from(entry.snapshot_pages.end);
-            if hi > cur {
-                intervals.push((lo, hi));
-            }
-        }
-    }
-    for &(other_base, other_pages) in active {
-        if other_pages != 0 {
-            let lo = other_base.max(0) as u64;
-            let hi = lo.saturating_add(other_pages as u64);
-            if hi > cur {
-                intervals.push((lo, hi));
-            }
-        }
-    }
-    if intervals.is_empty() {
-        return Some(base);
-    }
-    intervals.sort_unstable_by_key(|&(lo, _)| lo);
-    for (lo, hi) in intervals {
-        if lo >= cur.saturating_add(want) {
-            break;
-        }
-        if hi > cur {
-            cur = hi;
-            let cur_i64 = i64::try_from(cur).unwrap_or(i64::MAX);
-            if ceiling.is_some_and(|end| cur_i64.saturating_add(pages as i64) > end as i64) {
-                return None;
-            }
-        }
-    }
-    Some(i64::try_from(cur).unwrap_or(i64::MAX))
+        Vec::with_capacity(cached.len().saturating_add(active.len()));
+    let mut snap_intervals: Vec<(u64, u64)> = Vec::with_capacity(cached.len());
+    free_page_base_avoiding_with_buf(
+        cached,
+        active,
+        base,
+        pages,
+        ceiling,
+        &mut intervals,
+        &mut snap_intervals,
+    )
 }
 
 /// Placement with no already-admitted lanes. The production paths pass their
@@ -2225,13 +3744,27 @@ pub(crate) fn evict_fresh_pages_releasing(
     pages: usize,
     released: &mut Vec<CachedPrefix>,
 ) -> Result<usize> {
-    let blocked = slots_with_live_subtree(cached);
-    if cached.iter().any(|entry| {
-        entry_conflicts_with_write(entry, base, pages) && blocked.contains(&entry.slot)
-    }) {
+    if pages == 0 || cached.is_empty() {
+        return Ok(0);
+    }
+    let (any_conflict, any_blocked) = any_matching_in_live_subtree(cached, |entry| {
+        entry_conflicts_with_write(entry, base, pages)
+    });
+    if any_blocked {
         anyhow::bail!("write overlaps a pinned restore source or its snapshot");
     }
-    Ok(evict_pages_releasing(cached, base, pages, released))
+    if !any_conflict {
+        return Ok(0);
+    }
+    // Every conflicting entry is guaranteed outside all live subtrees (and not
+    // `in_use`), so a single `take_matching` removes them without recomputing
+    // `slots_with_live_subtree`.
+    let dropped = take_matching(cached, |entry| {
+        !entry.in_use && entry_conflicts_with_write(entry, base, pages)
+    });
+    let removed = dropped.len();
+    released.extend(dropped);
+    Ok(removed)
 }
 
 pub(crate) fn evict_restore_suffix_releasing(
@@ -2253,6 +3786,113 @@ pub(crate) fn evict_snapshot_write_releasing(
     evict_write(cached, base, pages, 0, true, released)
 }
 
+fn evict_fresh_lane_pages_with_buf(
+    cached: &mut std::collections::VecDeque<CachedPrefix>,
+    lives: &[Live],
+    released: &mut Vec<CachedPrefix>,
+    fresh_ranges: &mut Vec<(i64, i64)>,
+) -> Result<usize> {
+    fresh_ranges.clear();
+    let mut all_nonneg_checked = true;
+    let mut is_sorted = true;
+    let mut prev_lo = i64::MIN;
+    for lane in lives {
+        if lane.resume.prefix_len != 0 || lane.pages.is_empty() {
+            continue;
+        }
+        let base = lane.resume.page_base;
+        let pages = lane.pages.len();
+        if base >= 0 {
+            if let Some(hi) = i64::try_from(pages).ok().and_then(|p| base.checked_add(p)) {
+                if base < prev_lo {
+                    is_sorted = false;
+                }
+                prev_lo = base;
+                fresh_ranges.push((base, hi));
+                continue;
+            }
+        }
+        all_nonneg_checked = false;
+        break;
+    }
+    if all_nonneg_checked {
+        if fresh_ranges.is_empty() {
+            return Ok(0);
+        }
+        if fresh_ranges.len() >= 2 {
+            if !is_sorted {
+                fresh_ranges.sort_unstable_by_key(|&(lo, _)| lo);
+            }
+            let mut merged_len = 0usize;
+            for i in 0..fresh_ranges.len() {
+                let (lo, hi) = fresh_ranges[i];
+                if merged_len > 0 && lo <= fresh_ranges[merged_len - 1].1 {
+                    if hi > fresh_ranges[merged_len - 1].1 {
+                        fresh_ranges[merged_len - 1].1 = hi;
+                    }
+                } else {
+                    fresh_ranges[merged_len] = (lo, hi);
+                    merged_len += 1;
+                }
+            }
+            fresh_ranges.truncate(merged_len);
+            let mut single_conflict_idx: Option<usize> = None;
+            let mut conflict_count = 0usize;
+            let mut overflowed = false;
+            let (s0, s1) = cached.as_slices();
+            for (idx, entry) in s0.iter().chain(s1.iter()).enumerate() {
+                match entry_conflicts_with_sorted_intervals(entry, fresh_ranges) {
+                    Some(true) => {
+                        conflict_count += 1;
+                        if conflict_count == 1 {
+                            single_conflict_idx = Some(idx);
+                        } else {
+                            break;
+                        }
+                    }
+                    Some(false) => {}
+                    None => {
+                        overflowed = true;
+                        break;
+                    }
+                }
+            }
+            if !overflowed {
+                if conflict_count == 0 {
+                    return Ok(0);
+                }
+                if conflict_count == 1 {
+                    let target_idx = single_conflict_idx.expect("conflict_count == 1");
+                    for lane in lives
+                        .iter()
+                        .filter(|lane| lane.resume.prefix_len == 0 && !lane.pages.is_empty())
+                    {
+                        if entry_conflicts_with_write(
+                            &cached[target_idx],
+                            lane.resume.page_base,
+                            lane.pages.len(),
+                        ) {
+                            return evict_fresh_pages_releasing(
+                                cached,
+                                lane.resume.page_base,
+                                lane.pages.len(),
+                                released,
+                            );
+                        }
+                    }
+                    return Ok(0);
+                }
+            }
+        }
+    }
+    let mut invalidated = 0usize;
+    for lane in lives.iter().filter(|lane| lane.resume.prefix_len == 0) {
+        invalidated +=
+            evict_fresh_pages_releasing(cached, lane.resume.page_base, lane.pages.len(), released)?;
+    }
+    Ok(invalidated)
+}
+
 /// Initial-wave admission can interleave a single-path request that publishes
 /// after the text lanes were admitted. Recheck every fresh range immediately
 /// before any batch prefill so that publication cannot survive its overwrite.
@@ -2261,12 +3901,28 @@ pub(crate) fn evict_fresh_lane_pages_releasing(
     lives: &[Live],
     released: &mut Vec<CachedPrefix>,
 ) -> Result<usize> {
-    let mut invalidated = 0usize;
-    for lane in lives.iter().filter(|lane| lane.resume.prefix_len == 0) {
-        invalidated +=
-            evict_fresh_pages_releasing(cached, lane.resume.page_base, lane.pages.len(), released)?;
+    if cached.is_empty() {
+        return Ok(0);
     }
-    Ok(invalidated)
+    if let Some(res) = FRESH_RANGES_SCRATCH
+        .try_with(|cell| {
+            let Ok(mut fresh_ranges) = cell.try_borrow_mut() else {
+                return None;
+            };
+            let out = evict_fresh_lane_pages_with_buf(cached, lives, released, &mut fresh_ranges);
+            fresh_ranges.clear();
+            if fresh_ranges.capacity() > 1_024 {
+                fresh_ranges.shrink_to(256);
+            }
+            Some(out)
+        })
+        .ok()
+        .flatten()
+    {
+        return res;
+    }
+    let mut fresh_ranges = Vec::new();
+    evict_fresh_lane_pages_with_buf(cached, lives, released, &mut fresh_ranges)
 }
 
 /// Admit one actual KV range before any staging or eviction. Existing `Live`
@@ -2296,18 +3952,52 @@ pub(crate) fn lease_pages_releasing(
 
 /// First free physical lane slot. Completed lanes leave holes; the next request
 /// must take one without renumbering the survivors.
+#[cfg(test)]
 pub(crate) fn free_lane_slot(used: &[bool]) -> Option<usize> {
     used.iter().position(|used| !*used)
+}
+
+/// Internal bitset kernel shared by [`free_slot_for_lanes`] and large-width
+/// unit tests without allocating OS sockets for every simulated lane.
+fn free_slot_in_slots(slots: impl IntoIterator<Item = i64>, max_batch: usize) -> Option<usize> {
+    if max_batch == 0 {
+        return None;
+    }
+    const INLINE_WORDS: usize = 8; // Covers up to 512 physical lanes/rank on the stack.
+    let words_len = max_batch.div_ceil(64);
+    let mut inline = [0u64; INLINE_WORDS];
+    let mut heap: Vec<u64> = Vec::new();
+    let words: &mut [u64] = if words_len <= INLINE_WORDS {
+        &mut inline[..words_len]
+    } else {
+        heap.resize(words_len, 0);
+        &mut heap
+    };
+    for raw_slot in slots {
+        if let Ok(slot) = usize::try_from(raw_slot) {
+            if slot < max_batch {
+                words[slot >> 6] |= 1u64 << (slot & 63);
+            }
+        }
+    }
+    for (word_idx, &word) in words.iter().enumerate() {
+        if word != u64::MAX {
+            let slot = (word_idx << 6) + (!word).trailing_zeros() as usize;
+            return (slot < max_batch).then_some(slot);
+        }
+    }
+    None
 }
 
 /// The physical slot `handle_batch`'s continuous-admission boundary gives the
 /// next job. The lanes are the real live wave (sidecars included), so a hole
 /// left by a finished MTP lane is visible without constructing a `Serving`.
+///
+/// Uses an inline 512-bit stack bitset (spilling to `Vec<u64>` only when
+/// `max_batch > 512`) so slot selection runs in `O(lanes.len() + max_batch / 64)`
+/// with zero heap allocation instead of `O(max_batch * lanes.len())`.
 pub(crate) fn free_slot_for_lanes(lanes: &[Live], max_batch: usize) -> Option<usize> {
-    let used: Vec<bool> = (0..max_batch)
-        .map(|slot| lanes.iter().any(|lane| lane.slot == slot as i64))
-        .collect();
-    free_lane_slot(&used)
+    free_slot_in_slots(lanes.iter().map(|lane| lane.slot), max_batch)
 }
 
 /// Whether two `[base, base + pages)` KV leases touch. Adjacent ranges are
@@ -2334,7 +4024,7 @@ pub(crate) fn page_ranges_overlap(
 /// [`crate::session::page_table_reach`] answers `1` for an absent buffer: that is
 /// a real row width, not a "no bound" sentinel, and the absence is signalled
 /// separately by whether the buffer exists. A contract/static-slice boot without
-/// the buffer keeps the declared window; only a boot that
+/// the buffer keeps the declared window (docs/368 §1.1); only a boot that
 /// declares the buffer is bounded by its row, exactly as `kv_pool_boot` refuses
 /// before using the width.
 pub(crate) fn page_table_row_bound(plan: &ember_core::LoadPlan) -> u64 {
@@ -2444,210 +4134,5 @@ pub(crate) fn place_page_window(
 }
 
 #[cfg(test)]
-mod resident_pages_tests {
-    //! The alias check is the hot part of ring allocation; its bitmap/hash
-    //! form must answer exactly what the old per-page range walk answered.
-
-    use super::*;
-    use crate::serve::tests::{cached_for, test_boot};
-
-    fn fixture(high_page: Option<i32>) -> std::collections::VecDeque<CachedPrefix> {
-        let boot = test_boot(0x11, 16);
-        let mut cached = std::collections::VecDeque::new();
-        for slot in 1..=12 {
-            let tokens: Vec<u32> = (0..32).map(|at| (slot as u32) * 100 + at).collect();
-            let mut entry = cached_for(&boot, &tokens, slot, 0, 8);
-            if slot % 3 == 0 {
-                // A legacy entry: a contiguous range, not an id list.
-                entry.pages.clear();
-                entry.page_base = slot * 50;
-                entry.stored_pages = 4;
-            } else {
-                entry.pages = vec![slot as i32 * 3, slot as i32 * 3 + 1, slot as i32 * 3 + 1];
-            }
-            if slot == 12 {
-                if let Some(page) = high_page {
-                    entry.pages = vec![page];
-                }
-            }
-            cached.push_back(entry);
-        }
-        cached
-    }
-
-    fn brute(
-        cached: &std::collections::VecDeque<CachedPrefix>,
-        alias: &std::ops::Range<u32>,
-    ) -> bool {
-        cached.iter().any(|entry| {
-            if entry.pages.is_empty() {
-                range_overlaps_alias(entry.page_base, entry.stored_pages, alias)
-            } else {
-                entry.pages.iter().any(|page| {
-                    u32::try_from(*page).is_ok_and(|page| page >= alias.start && page < alias.end)
-                })
-            }
-        })
-    }
-
-    fn aliases() -> Vec<std::ops::Range<u32>> {
-        let mut aliases: Vec<_> = (0..40)
-            .map(|at| (at as u32 * 7)..(at as u32 * 7 + 11))
-            .collect();
-        aliases.push(0..0);
-        aliases.push(1_000..2_000);
-        aliases.push(4_000_000..4_000_100);
-        // The fixture's high page falls outside the bitmap and into the sparse
-        // set; this alias must ask the sparse branch, not only the bitmap.
-        aliases.push(70_000_000..70_000_010);
-        aliases
-    }
-
-    #[test]
-    fn the_resident_page_index_matches_a_page_by_page_walk() {
-        for high in [None, Some(70_000_003)] {
-            let cached = fixture(high);
-            let pages = ResidentPages::build(&cached);
-            for alias in aliases() {
-                assert_eq!(
-                    pages.overlaps_alias(&alias),
-                    brute(&cached, &alias),
-                    "alias {alias:?} disagreed (high={high:?})"
-                );
-            }
-        }
-    }
-
-    fn naive_free_page_base(
-        cached: &std::collections::VecDeque<CachedPrefix>,
-        active: &[(i64, usize)],
-        mut base: i64,
-        pages: usize,
-        ceiling: Option<u64>,
-    ) -> Option<i64> {
-        base = base.max(0);
-        loop {
-            if ceiling.is_some_and(|end| base.saturating_add(pages as i64) > end as i64) {
-                return None;
-            }
-            let mut next: Option<i64> = None;
-            for entry in cached {
-                if page_ranges_overlap(base, pages, entry.page_base, entry.stored_pages) {
-                    next = Some(
-                        next.unwrap_or(i64::MIN)
-                            .max(entry.page_base.saturating_add(entry.stored_pages as i64)),
-                    );
-                }
-                if range_overlaps_alias(base, pages, &entry.snapshot_pages) {
-                    next = Some(
-                        next.unwrap_or(i64::MIN)
-                            .max(entry.snapshot_pages.end as i64),
-                    );
-                }
-            }
-            for &(other_base, other_pages) in active {
-                if page_ranges_overlap(base, pages, other_base, other_pages) {
-                    next = Some(
-                        next.unwrap_or(i64::MIN)
-                            .max(other_base.saturating_add(other_pages as i64)),
-                    );
-                }
-            }
-            match next {
-                Some(next) => base = next.max(base + 1),
-                None => return Some(base),
-            }
-        }
-    }
-
-    #[test]
-    fn free_page_base_avoiding_matches_naive_oracle_across_aliases_gaps_and_ceilings() {
-        let boot = test_boot(0x33, 16);
-        let mut cached = std::collections::VecDeque::new();
-        let specs = [
-            (-5i64, 9usize, 0u32..0u32),
-            (0, 6, 10..15),
-            (4, 8, 22..26),
-            (18, 0, 25..31),
-            (40, 12, 55..60),
-            (52, 4, 0..0),
-            (90, 10, 98..105),
-        ];
-        for (idx, &(pbase, stored, ref alias)) in specs.iter().enumerate() {
-            let tokens = vec![(idx as u32) + 1; 32];
-            let mut entry = cached_for(&boot, &tokens, (idx as i64) + 1, pbase, stored);
-            entry.pages.clear();
-            entry.page_base = pbase;
-            entry.stored_pages = stored;
-            entry.snapshot_pages = alias.clone();
-            cached.push_back(entry);
-        }
-        let active = [(-2i64, 5usize), (31, 9), (60, 7), (105, 0)];
-        for &base in &[-10i64, 0, 1, 5, 11, 14, 15, 21, 30, 39, 50, 88, 104, 120] {
-            for &pages in &[0usize, 1, 3, 5, 10, 20, 45] {
-                for &ceiling in &[None, Some(0u64), Some(15), Some(68), Some(110), Some(160)] {
-                    let got = free_page_base_avoiding(&cached, &active, base, pages, ceiling);
-                    let want = naive_free_page_base(&cached, &active, base, pages, ceiling);
-                    assert_eq!(
-                        got, want,
-                        "mismatch for base={base} pages={pages} ceiling={ceiling:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn snapshot_ring_alloc_preserves_early_conflict_refusal_and_eviction_order() {
-        let boot = test_boot(0x44, 16);
-        let slot_lo = 10i64;
-        let slot_hi = 17i64;
-        let aliases: Vec<std::ops::Range<u32>> = (0..8u32)
-            .map(|i| (100 + i * 20)..(100 + i * 20 + 10))
-            .collect();
-        let mut cached = std::collections::VecDeque::new();
-        for i in 0..8i64 {
-            let tokens = vec![(i as u32) + 1; 32];
-            let mut e = cached_for(&boot, &tokens, slot_lo + i, i * 16, 4);
-            e.pages.clear();
-            e.page_base = i * 16;
-            e.stored_pages = 4;
-            e.in_use = i == 0;
-            e.last_used = (8 - i) as u64;
-            e.seq = i as u64;
-            cached.push_back(e);
-        }
-        // Existing live lane 0's snapshot alias (100..110) overlaps candidate
-        // window (104..112): must return None without mutating cached/reserved.
-        let mut next_slot = slot_lo;
-        let mut reserved = std::collections::BTreeSet::new();
-        let mut released = Vec::new();
-        let mut victims = Vec::new();
-        let mut ring = SnapshotRing {
-            slot_lo,
-            slot_hi,
-            snapshot_row_lo: slot_lo,
-            page_tokens: 16,
-            max_batch: 4,
-            snapshot_pages: &aliases,
-            next_slot: &mut next_slot,
-            cached: &mut cached,
-            reserved_snapshots: &mut reserved,
-            released: &mut released,
-            park_victims: &mut victims,
-        };
-        let refused = ring.alloc_with_windows(vec![(0, 4, slot_lo)], 104, 8);
-        assert_eq!(refused, None);
-        assert_eq!(ring.cached.len(), 8);
-        assert!(ring.reserved_snapshots.is_empty());
-        assert!(ring.park_victims.is_empty());
-
-        // Non-conflicting candidate on a full ring must pick the lowest
-        // `(last_used, seq, slot)` safe leaf (slot 17 has last_used=1, alias
-        // 240..250 disjoint from cached and live windows).
-        let picked = ring.alloc_with_windows(vec![(500, 8, slot_lo + 1)], 600, 8);
-        assert_eq!(picked, Some(17));
-        assert_eq!(ring.park_victims.len(), 1);
-        assert_eq!(ring.park_victims[0].slot, 17);
-    }
-}
+#[path = "pages_tests.rs"]
+mod resident_pages_tests;

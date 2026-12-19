@@ -1,4 +1,4 @@
-//! MTP prefill, `run_mtp` and the speculative wave/groups.
+//! MTP prefill, `run_mtp` and the speculative wave/groups; moved out of `serve.rs` unchanged (wave 0).
 use super::*;
 use crate::mtp_serve::{RoundPlan, VerificationPolicy};
 
@@ -6,6 +6,7 @@ mod c4;
 mod dense_groups;
 pub(crate) mod executor_ledger;
 mod legacy;
+pub(crate) mod packed_mask;
 mod prefill_stage;
 mod refused_transfer;
 mod select_trace;
@@ -22,7 +23,7 @@ pub(crate) use legacy::{LegacyKind, LegacyRound};
 pub(crate) use prefill_stage::MtpMedia;
 #[cfg(test)]
 pub(crate) use wave_read::read_spec_wave;
-pub(crate) use wave_read::{read_spec_wave_into, AheadReads, WaveAhead};
+pub(crate) use wave_read::{AheadReads, WaveAhead};
 
 /// The staged path reached a boundary with neither a usable successor nor a
 /// plan-carried round. It is not a request failure: the lane is put back and
@@ -76,7 +77,7 @@ pub(crate) enum CohortStep {
 /// rule ([`Serving::cohort_step`]) and carries its exact full-live `RoundPlan`
 /// in `StepPlan::legacy_round`; the rule is not executed on a follower.
 /// The shared selector definition; the serving module keeps the original
-/// name visible here for the historical floor and diagnostics.
+/// name visible here for the historical floor and receipts.
 pub(crate) use crate::mtp_serve::COHORT_PLAN_MIN_LANES;
 
 /// The first live-lane count that prices a wide boundary when the verified
@@ -154,7 +155,7 @@ pub(crate) struct CohortPlan {
     /// false for the shared deterministic safety cover. The historical narrow
     /// partial-mask round is a separate `StepPlan::legacy_round`, never a
     /// `CohortPlan`. Only a priced plan that ran every group as carried is the
-    /// wide dispatch counted in the trace.
+    /// wide dispatch the receipt names.
     pub(crate) priced: bool,
     pub(crate) pricing_trace: Option<PricingTrace>,
     /// Priced in the previous device window; counted only if this plan executes.
@@ -183,14 +184,47 @@ impl CohortPlan {
                 return false;
             }
         }
-        let mut seen = vec![false; live.len()];
+        let n = live.len();
+        if n <= crate::mtp_cohort::LaneMask::CAPACITY {
+            let mut seen = crate::mtp_cohort::LaneMask::EMPTY;
+            for group in &self.groups {
+                if group.lanes.is_empty() {
+                    return false;
+                }
+                let mut previous = None;
+                for &position in &group.lanes {
+                    if position >= n || seen.contains(position) {
+                        return false;
+                    }
+                    if previous.is_some_and(|last| position <= last) {
+                        return false;
+                    }
+                    previous = Some(position);
+                    seen.set(position);
+                }
+                match (group.kind, group.spec.as_ref()) {
+                    (CohortKind::Dense, None) => {
+                        // Dense steps one token per lane; the executor demotes any
+                        // sidecar this group names, so a lane's arm is not re-read.
+                    }
+                    (CohortKind::Packed | CohortKind::WidthOne, Some(plan)) => {
+                        if !cohort_spec_group_legal(group.kind, &group.lanes, plan, live) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            return seen == crate::mtp_cohort::LaneMask::all(n);
+        }
+        let mut seen = vec![false; n];
         for group in &self.groups {
             if group.lanes.is_empty() {
                 return false;
             }
             let mut previous = None;
             for &position in &group.lanes {
-                if position >= live.len() || seen[position] {
+                if position >= n || seen[position] {
                     return false;
                 }
                 if previous.is_some_and(|last| position <= last) {
@@ -363,13 +397,7 @@ impl Serving {
     /// round. MTP needs the handshake: the captured operation reads `width` rows
     /// per lane from these planes.
     pub(crate) fn mtp_fetch_ple(&mut self, width: usize) -> Result<()> {
-        // A CPU replay has no package metadata to resolve a PLE table from.
-        #[cfg(test)]
-        if self.s.session.is_none() {
-            return Ok(());
-        }
-        self.resolve_ple();
-        let Some(table) = self.ple.as_mut() else {
+        let Some(table) = self.table.as_mut() else {
             return Ok(());
         };
         let rows = crate::session::serve_ple_rows(&mut self.s, table, width)
@@ -378,20 +406,6 @@ impl Serving {
             serve_out!("[    OK    ] Ple.     MTP fetched {rows} row(s) for width {width}");
         }
         Ok(())
-    }
-
-    /// Resolve the package's host-served Engram table once, if it has one.
-    pub(super) fn resolve_ple(&mut self) {
-        if self.ple.is_none() {
-            // Payload-2 packages carry no self-describing tail: the package's own
-            // metadata path decides which format the manifest is in.
-            self.ple = self
-                .s
-                .pkg
-                .metadata_of(&self.s.man_raw)
-                .ok()
-                .and_then(|m| ember_core::PleTable::from_metadata(&m).ok());
-        }
     }
 
     /// Run the publisher's prefill ladder for one MTP lane up to its admission
@@ -420,10 +434,12 @@ impl Serving {
         sampling: &ember_core::stage::Sampling,
         policy: EosPolicy,
         host_stop: bool,
+        mask: Option<&packed_mask::MaskLane>,
         store_boundary: usize,
         bypass_cache: bool,
         session_boundary: usize,
         exact_end_ok: bool,
+        shared_head: bool,
         mut prof: Option<&mut crate::profile::Profile>,
     ) -> Result<MtpPrefill> {
         let t_stage = std::time::Instant::now();
@@ -454,19 +470,34 @@ impl Serving {
             state.whole_ladder,
             &mut state.prearmed,
         )?;
+        let mut pending: Option<super::prefill::pipeline::PendingMtpRung> = None;
         while state.next < state.reports.len() {
             // The single-request/unplanned ladder has no planner that could
             // retire it while its peers continue: a read fault stays terminal.
-            self.advance_mtp_rung(
+            let mode = super::prefill::pipeline::SliceTurnPlan::whole_ladder(state.whole_ladder);
+            let deferred = self.advance_mtp_rung_pipelined(
                 &mut state,
                 ids,
+                window,
+                sampling,
                 ReadFaultPolicy::Fatal,
                 true,
+                mask,
                 prof.as_deref_mut(),
+                &mut pending,
+                None,
+                mode,
             )?;
+            if deferred {
+                continue;
+            }
             let Some(refusal) = state.refusal.take() else {
                 continue;
             };
+            debug_assert!(
+                pending.is_none(),
+                "state-transfer rung must drain synchronously before refusal handling"
+            );
             state = self.mtp_refuse_single_transfer(
                 &state,
                 refusal,
@@ -482,8 +513,13 @@ impl Serving {
                 bypass_cache,
                 session_boundary,
                 exact_end_ok,
+                shared_head,
             )?;
         }
+        debug_assert!(
+            pending.is_none(),
+            "final MTP prefill rung must drain synchronously"
+        );
         self.finish_mtp_lane(&state)
     }
 
@@ -514,12 +550,16 @@ impl Serving {
         // boundary the finalizer will advertise. A fresh request that cannot
         // store launches no snapshot: nothing could restore the row it writes
         // (`contract_stage::mtp_prefill_ladder`).
-        let (names, windows) = crate::contract_stage::mtp_prefill_ladder(
-            &self.contracts,
+        let split = self.prefill_split;
+        let (contracts, plan, _, cache) = self.contract_stage_parts();
+        let (names, windows) = crate::contract_stage::mtp_prefill_ladder_cached(
+            cache,
+            contracts,
+            plan,
             ids.len(),
             resume.prefix_len,
             store_boundary,
-            self.prefill_split,
+            split,
         )?;
         let state = self.stage_mtp_ladder(
             &names,
@@ -540,35 +580,90 @@ impl Serving {
         // The closing-rung counters (`ember_mtp_prefill_*`): a turn that
         // checkpoints its exact prompt end (`--exact-continue`) takes none.
         self.metrics.mtp_prefill_ladders += 1;
-        if crate::contract_stage::mtp_ladder_closes_after_snapshot(&self.contracts, &names) {
+        if crate::contract_stage::mtp_ladder_closes_after_snapshot_cached(
+            self.dense_resident.contract_cache(),
+            &self.contracts,
+            &names,
+        ) {
             self.metrics.mtp_prefill_closing_rungs += 1;
         }
         Ok(state)
     }
 
-    /// Launch and drain one staged rung. Its result is consumed separately so
-    /// a CPU replay substitutes the device launch, not the refusal policy.
-    fn mtp_prefill_launch(
+    /// Launch and drain one staged rung, optionally deferring non-sampling,
+    /// non-state-transfer whole-ladder chunks via depth-2 event-fenced
+    /// pipelining (`serve/prefill/pipeline.rs`).
+    ///
+    /// Returns `Ok(true)` when rung `k` was deferred into `*pending` (caller
+    /// advances immediately to `k + 1` with zero `cuStreamSynchronize`), or
+    /// `Ok(false)` when rung `k` drained synchronously (`pending` is `None`).
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_prefill_launch_step(
         &mut self,
         state: &mut MtpPrefillState,
         ids: &[u32],
+        pages: &[i32],
+        sampling: &ember_core::stage::Sampling,
+        accept_admission: bool,
         mut prof: Option<&mut crate::profile::Profile>,
-    ) -> Result<()> {
+        pending: &mut Option<super::prefill::pipeline::PendingMtpRung>,
+        rung_began: Option<std::time::Instant>,
+        mode: super::prefill::pipeline::SliceTurnPlan,
+    ) -> Result<bool> {
         #[cfg(test)]
         if self.scripted.is_some() {
-            return Ok(());
+            debug_assert!(pending.is_none());
+            if let Some(report) = state.reports.get(state.next) {
+                let (v_restore, v_snapshot) = state.virtual_transfers.resolve_for_graph(
+                    &self.contracts.model.graphs,
+                    &report.graph,
+                    report.boundary,
+                );
+                if let Some((vsrc, xfer)) = v_restore {
+                    self.enqueue_virtual_overflow_restore(vsrc, xfer)?;
+                }
+                if self.is_dp_ep_world() {
+                    self.launch(0, &report.graph)?;
+                }
+                if let Some((vdst, xfer)) = v_snapshot {
+                    self.enqueue_virtual_overflow_snapshot(vdst, xfer)?;
+                }
+                self.metrics
+                    .phase
+                    .live_tokens()
+                    .record_prefill(report.prompt_end.saturating_sub(report.prompt_start) as u64);
+            }
+            return Ok(false);
         }
-        // The tail syncs the stream: the whole rung is host work between two
-        // decode rounds, and the round trace charges it to the gap.
+        // Keep the peers' plan board alive across long multi-chunk ladders.
+        self.note_plan_progress();
+        // The tail syncs the stream (or defers to `end_event` under depth-2
+        // pipelining); the round trace charges the rung to the gap.
         let launch_began = std::time::Instant::now();
         let k = state.next;
         let Some(report) = state.reports.get(k) else {
-            return Ok(());
+            return Ok(false);
         };
         let graph = report.graph.clone();
         let sequence = report.sequence;
         let prompt_start = report.prompt_start;
         let prompt_end = report.prompt_end;
+        let report_sample = report.sample;
+        let tokens_span = prompt_end.saturating_sub(prompt_start);
+        let report_frame = report.frame;
+        let report_boundary = report.boundary;
+        let (virtual_restore, virtual_snapshot) = state.virtual_transfers.resolve_for_graph(
+            &self.contracts.model.graphs,
+            &graph,
+            report_boundary,
+        );
+        let record = Some((report_frame, state.slot));
+        if let Some((vsrc, xfer)) = virtual_restore {
+            if let Err(error) = self.enqueue_virtual_overflow_restore(vsrc, xfer) {
+                self.abort_pending_mtp_rung(pending.take(), state, false);
+                return Err(error);
+            }
+        }
         let profile_prefill = super::profile_prefill_enabled();
         let pref_stage = profile_prefill.then(std::time::Instant::now);
         let t_stage = std::time::Instant::now();
@@ -582,10 +677,38 @@ impl Serving {
         .then(|| state_word_override(&self.s, &graph))
         .flatten();
         let pref_copy = pref_stage.map(|_| std::time::Instant::now());
-        let staged_zeros =
-            self.enqueue_prefill_frame(&state.frame, k, state_override, "MTP prefill staging")?;
+        let page_table = match state.pending_page_table(pages) {
+            Ok(row) => row,
+            Err(error) => {
+                self.abort_pending_mtp_rung(pending.take(), state, false);
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.enqueue_mtp_prefill_rung_direct_or_frame(
+            state,
+            k,
+            ids,
+            pages,
+            sampling,
+            page_table,
+            state_override,
+            "MTP prefill staging",
+        ) {
+            self.abort_pending_mtp_rung(pending.take(), state, true);
+            return Err(error);
+        }
+        if graph.starts_with("init") || graph.starts_with("restore") {
+            self.wave_resident
+                .invalidate_sampling_grammar_mask_slot(&self.s.staging, state.slot);
+        }
+        state.page_table_window_len = 0;
         let copy_us = pref_copy.map_or(0, |t| t.elapsed().as_micros() as u64);
         if super::state_write_enabled() {
+            debug_assert!(
+                pending.is_none(),
+                "EMBER_STATE_WRITE disables depth-2 prefill pipelining"
+            );
+            self.wave_resident.invalidate();
             self.sync_stream_watched(
                 "mtp prefill state override",
                 super::stall::RoundShape::prefill(None),
@@ -599,12 +722,16 @@ impl Serving {
         // An MTP prefill takes the same lane-kernel rule as the single and
         // dense batch prefill paths: a text-only ladder may select the lane
         // kernel, a media ladder (the one-request image lane) never does.
-        // Reuse the shared predicate rather than keeping a second copy of the
-        // selection condition.
         let text_only = !state.media;
         let lane = lane_prefill_selected(self.lane_attn_available, text_only, &graph);
         let pref_build = pref_stage.map(|_| std::time::Instant::now());
-        let exec = self.ensure_built(&graph, lane, None, None)?;
+        let exec = match self.ensure_built(&graph, lane, None, None) {
+            Ok(exec) => exec,
+            Err(error) => {
+                self.abort_pending_mtp_rung(pending.take(), state, true);
+                return Err(error);
+            }
+        };
         let build_us = pref_build.map_or(0, |t| t.elapsed().as_micros() as u64);
         let tokens = state.engram_rows.get(k).copied().unwrap_or(0);
         let (engram_tokens, engram_live) = if tokens > 0 {
@@ -616,6 +743,41 @@ impl Serving {
             (tokens, live)
         } else {
             (0, 0)
+        };
+        let peer_exec = self.s.cuda.is_peer_copy_graph(exec);
+        let next_deferred_engram = self.next_deferred_engram_rung(&state.reports, k);
+        // A lookahead armed this rung's frame while the previous rung ran.
+        // It must name the same graph and sequence; a miss is a staging
+        // bug and would otherwise launch a graph against another rung's
+        // rows. A rung that stages no rows leaves an admission arm for the
+        // first consuming rung it names.
+        let prearmed =
+            Self::take_prearmed_engram(&mut state.prearmed, engram_tokens > 0, &graph, sequence);
+        // Overlap the next consuming rung's CPU-only `Deferred` Engram host
+        // gather before `#1236` peer-copy `LaunchGate::launch` drains the GPU
+        // (or during a non-consuming `init*`/`restore*`/`snapshot*` rung when
+        // `state.prearmed` is empty). Zero CUDA calls or Copy Engine writes.
+        let prelaunched_lookahead = match self.try_prelaunch_deferred_engram_lookahead(
+            ids,
+            next_deferred_engram.as_ref(),
+            super::prefill::pipeline::PrelaunchEngramDecisionInput {
+                peer_exec,
+                no_pending_rung: pending.is_none(),
+                arm_staged_engram: mode.arm_staged_engram,
+                accept_admission,
+                current_consumes_engram: engram_tokens > 0,
+                current_has_prearmed: prearmed.is_some(),
+                state_prearmed_empty: state.prearmed.is_none(),
+                has_next_engram_rung: next_deferred_engram.is_some(),
+            },
+            &mut state.prearmed,
+        ) {
+            Ok(armed) => armed,
+            Err(error) => {
+                drop(prearmed);
+                self.abort_pending_mtp_rung(pending.take(), state, true);
+                return Err(error);
+            }
         };
         // `EMBER_PROFILE_PREFILL` borrows the step timeline's event pair for
         // this launch exactly as the dense ladder does: `Serving::launch`
@@ -629,84 +791,173 @@ impl Serving {
         } else {
             None
         };
-        let _ticket = {
-            // A lookahead armed this rung's frame while the previous rung ran.
-            // It must name the same graph and sequence; a miss is a staging
-            // bug and would otherwise launch a graph against another rung's
-            // rows. A rung that stages no rows leaves an admission arm for the
-            // first consuming rung it names.
-            let prearmed = Self::take_prearmed_engram(
-                &mut state.prearmed,
-                engram_tokens > 0,
-                &graph,
-                sequence,
-            );
-            match prearmed {
-                Some(prearmed) => self.launch_with_engram_prearmed(exec, &graph, prearmed)?,
-                None => {
-                    self.launch_with_engram(exec, &graph, sequence, engram_tokens, engram_live)?
-                }
-            }
+        let ticket_res = match prearmed {
+            Some(prearmed) => self.launch_with_engram_prearmed(exec, &graph, prearmed),
+            None => self.launch_with_engram(exec, &graph, sequence, engram_tokens, engram_live),
         };
         self.timeline_launch.set(None);
+        let ticket = match ticket_res {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                self.abort_pending_mtp_rung(pending.take(), state, true);
+                return Err(error);
+            }
+        };
         let gate_us = pref_events
             .as_ref()
             .map_or(0, |_| self.timeline_gate_ns.get() / 1_000);
         let pref_events = pref_events.filter(|_| self.timeline_events_ok.get());
+        let launch_us = pref_exec.map_or(0, |t| t.elapsed().as_micros() as u64);
+        let current_armed = ticket.is_some();
+
+        // Depth-2 retirement: while rung `k` executes on the GPU, wait on
+        // rung `k - 1`'s `end_event`, release the alternate pinned upload bank,
+        // pop `k - 1`'s Engram ticket (proving its Engram staging frame idle
+        // before `prefetch_prefill_lookahead(k + 1)` arms that frame), and
+        // emit `k - 1`'s telemetry in strict rung order.
+        if let Some(prev) = pending.take() {
+            if let Err(error) = self.retire_pending_mtp_rung(state, prev, prof.as_deref_mut()) {
+                self.settle_inflight_mtp_rung(record, pref_events, ticket);
+                return Err(error);
+            }
+        }
         if pref_events.is_none() {
             // A missing or partially recorded pair is not a graph window; the
-            // next launch must not measure its wait across it.
+            // next launch must not measure its wait across it. Cleared strictly
+            // after `prev` retired so `prev` still reads its predecessor end.
             self.retired_timeline_end = None;
         }
-        let launch_us = pref_exec.map_or(0, |t| t.elapsed().as_micros() as u64);
+
         // Only a launch that armed its own ticket may arm or finish one:
         // `finish` pops the oldest ticket, so a rung with no ticket of its own
         // must leave the FIFO head for the consuming rung that owns it (an
         // admission arm for window 0 is already there). Build the next rung's
         // executable and hash and stage its Engram rows while this launch
         // executes, instead of paying both on the next rung's critical path.
-        let current_armed = _ticket.is_some();
-        let next_rung = state.reports.get(k + 1).map(|next| {
-            (
-                next.graph.clone(),
-                next.sequence,
-                next.prompt_start,
-                next.prompt_end,
+        let next_rung =
+            state
+                .reports
+                .get(k + 1)
+                .map(|next| super::prefill::pipeline::NextEngramRung {
+                    graph: next.graph.clone(),
+                    sequence: next.sequence,
+                    start: next.prompt_start,
+                    end: next.prompt_end,
+                });
+        let prepare_next = (|| -> Result<()> {
+            if let Some(next) = next_rung.as_ref() {
+                let next_lane =
+                    lane_prefill_selected(self.lane_attn_available, text_only, &next.graph);
+                self.ensure_built(&next.graph, next_lane, None, None)?;
+            }
+            self.arm_post_launch_engram_lookahead(
+                ids,
+                next_rung.as_ref(),
+                next_deferred_engram.as_ref(),
+                prelaunched_lookahead,
+                current_armed,
+                accept_admission,
+                mode.arm_staged_engram,
+                peer_exec,
+                &mut state.prearmed,
             )
+        })();
+        if let Err(error) = prepare_next {
+            self.settle_inflight_mtp_rung(record, pref_events, ticket);
+            drop(state.prearmed.take());
+            return Err(error);
+        }
+
+        let next_engram_unarmed = next_rung.as_ref().is_some_and(|next| {
+            self.engram_full()
+                && self.engram_consumes(&next.graph)
+                && !matches!(state.prearmed, Some(PrearmedEngram::Staged { .. }))
         });
+        let eligibility = super::prefill::pipeline::PrefillPipelineEligibility {
+            deterministic: self.deterministic,
+            has_session: self.s.session.is_some(),
+            whole_ladder: mode.allow_pipeline,
+            state_write_enabled: super::state_write_enabled(),
+            has_next_rung: next_rung.is_some(),
+            is_sampling: k == state.last_prefill
+                || report_sample
+                || is_sampling_launch(&self.contracts, &graph),
+            is_state_transfer: super::prefill::pipeline::is_state_transfer_graph(
+                &self.contracts.model.graphs,
+                &graph,
+            ),
+            has_events: pref_events.is_some(),
+            alt_upload_unsynced: self.prefill_upload_alt.is_unsynced(),
+            next_engram_unarmed,
+            shutdown_requested: super::shutdown::requested(),
+            next_blocks_overlap: false,
+        };
+        if super::prefill::pipeline::can_pipeline_prefill_rung(&eligibility) {
+            let (begin_event, end_event) =
+                pref_events.expect("pipeline eligibility requires recorded events");
+            std::mem::swap(&mut self.prefill_upload, &mut self.prefill_upload_alt);
+            *pending = Some(super::prefill::pipeline::PendingMtpRung {
+                k,
+                graph,
+                prompt_start,
+                prompt_end,
+                tokens: tokens_span,
+                record,
+                launch_began,
+                perf_started,
+                pref_stage,
+                rung_began,
+                frame_us,
+                copy_us,
+                build_us,
+                launch_us,
+                gate_us,
+                begin_event,
+                end_event,
+                engram_guard: ticket,
+            });
+            return Ok(true);
+        }
+
+        // Synchronous drain path (init, restore, snapshot, final/sampling rung,
+        // `--deterministic`, chunk-stepped joiner, or unarmed Engram fallback).
+        // For state-transfer rungs (`init`, `restore`, `snapshot`, `resume`),
+        // enqueue the 64-byte `CompletionHeader` D2H on `self.stream` before
+        // the single stream sync so post-sync validation reads directly from
+        // pinned host memory without a legacy stream-0 synchronous copy.
         let mut sync_start = None;
         let mut engram_start = None;
-        let record = Some((state.reports[k].frame, state.slot));
-        run_prefill_tail(
+        let queue_transfer_header = eligibility.is_state_transfer && self.s.session.is_some();
+        let tail_result = run_prefill_tail(
             self,
             |s| {
-                let Some((graph, sequence, start, end)) = next_rung.as_ref() else {
-                    return Ok(());
-                };
-                let next_lane = lane_prefill_selected(s.lane_attn_available, text_only, graph);
-                s.ensure_built(graph, next_lane, None, None)?;
-                if current_armed {
-                    // The lookahead chooses its form from `whole_ladder`: a
-                    // whole ladder queues the next rung's HtoD early, a
-                    // chunk-stepped join gathers into the host buffer.
-                    s.prefetch_prefill_lookahead(
-                        ids,
-                        graph,
-                        *sequence,
-                        *start,
-                        *end,
-                        state.whole_ladder,
-                        &mut state.prearmed,
-                    )?;
+                if let Some((vdst, xfer)) = virtual_snapshot {
+                    s.enqueue_virtual_overflow_snapshot(vdst, xfer)?;
+                }
+                if queue_transfer_header {
+                    let _ = s.wave_ahead.enqueue_transfer_header(
+                        &s.s,
+                        s.stream,
+                        report_frame,
+                        state.slot,
+                    );
                 }
                 Ok(())
             },
             |s| {
                 sync_start = profile_prefill.then(std::time::Instant::now);
-                s.sync_stream_watched(
+                let synced = s.sync_stream_watched(
                     "mtp prefill drain",
                     super::stall::RoundShape::prefill(record),
-                )
+                );
+                s.wave_ahead.transfer_header_passed(synced.is_ok());
+                if synced.is_ok() {
+                    s.prefill_upload_synced();
+                    s.wave_resident.commit_admission_synced();
+                } else {
+                    s.wave_resident.invalidate();
+                }
+                synced
             },
             |s| {
                 if !current_armed {
@@ -715,12 +966,13 @@ impl Serving {
                 engram_start = profile_prefill.then(std::time::Instant::now);
                 s.finish_engram_delivery()
             },
-        )?;
-        // The stream drain above proved the async prefill staging copies
-        // consumed; release any pageable fallback buffers and allow the
-        // persistent pinned arena to reset on the next rung.
-        drop(staged_zeros);
-        self.prefill_upload.synced();
+        );
+        drop(ticket);
+        tail_result?;
+        self.metrics
+            .phase
+            .live_tokens()
+            .record_prefill(tokens_span as u64);
         self.note_gap_prefill(
             state.slot,
             crate::serve::round_trace::micros(launch_began, std::time::Instant::now()),
@@ -748,10 +1000,6 @@ impl Serving {
             profile.add("mtp_prefill_sync", sync_us);
             profile.add("mtp_prefill_engram", engram_us);
         }
-        // The dense ladder's profile line, for the publisher ladder: one line
-        // per launched rung with the same fields and the token window the rung
-        // covers. `frame_us` is the frame block; `copy_us` is the HtoD loop;
-        // `engram_us` is the `finish_engram_delivery` call, exactly as dense.
         if let Some(start) = pref_stage {
             serve_out!(
                 "[ prefill ] lane={} graph={graph} stage_us={} frame_us={frame_us} \
@@ -762,37 +1010,290 @@ impl Serving {
                 start.elapsed().as_micros(),
             );
         }
+        Ok(false)
+    }
+
+    /// Retire a deferred MTP prefill rung after its successor has launched on
+    /// `self.stream`: synchronize on `prev.end_event`, release
+    /// `prefill_upload_alt`, pop `prev`'s Engram ticket, and emit exact
+    /// rung-order telemetry.
+    fn retire_pending_mtp_rung(
+        &mut self,
+        state: &MtpPrefillState,
+        prev: super::prefill::pipeline::PendingMtpRung,
+        prof: Option<&mut crate::profile::Profile>,
+    ) -> Result<()> {
+        let sync_start = prev.pref_stage.map(|_| std::time::Instant::now());
+        let waited = self.wait_event_watched(
+            "mtp prefill pipeline drain",
+            &prev.end_event,
+            super::stall::RoundShape::prefill(prev.record),
+        );
+        if let Err(error) = waited {
+            // `prefill_upload_alt` stays unsynced (#563) so `Drop` leaks its
+            // pinned arena rather than freeing host memory under DMA.
+            self.wave_resident.invalidate();
+            self.retired_timeline_end = None;
+            if prev.engram_guard.is_some() {
+                let _ = self.finish_engram_delivery();
+            }
+            drop(prev.engram_guard);
+            return Err(error);
+        }
+        self.prefill_upload_alt_synced_one();
+        let sync_us = sync_start.map_or(0, |t| t.elapsed().as_micros() as u64);
+        let engram_start = prev
+            .pref_stage
+            .filter(|_| prev.engram_guard.is_some())
+            .map(|_| std::time::Instant::now());
+        let finished = if prev.engram_guard.is_some() {
+            self.finish_engram_delivery()
+        } else {
+            Ok(())
+        };
+        drop(prev.engram_guard);
+        if let Err(error) = finished {
+            self.retired_timeline_end = None;
+            return Err(error);
+        }
+        let engram_us = engram_start.map_or(0, |t| t.elapsed().as_micros() as u64);
+        let now = std::time::Instant::now();
+        self.metrics
+            .phase
+            .live_tokens()
+            .record_prefill(prev.prompt_end.saturating_sub(prev.prompt_start) as u64);
+        self.note_gap_prefill(
+            state.slot,
+            crate::serve::round_trace::micros(prev.launch_began, now),
+        );
+        if let Some(began) = prev.rung_began {
+            let wall_us = u64::try_from(now.duration_since(began).as_micros()).unwrap_or(u64::MAX);
+            self.prefill_rung_costs.observe(prev.tokens, wall_us);
+        }
+        let gpu_us = prev
+            .end_event
+            .elapsed_since(&prev.begin_event)
+            .map_or(-1, |ns| (ns / 1_000) as i64);
+        if let Some((device_us, wait_us)) =
+            self.read_device_window(&prev.begin_event, &prev.end_event)
+        {
+            let wall_us = u64::try_from(now.duration_since(prev.perf_started).as_micros())
+                .unwrap_or(u64::MAX);
+            self.record_round_perf(1, Shape::Prefill, wall_us, device_us, wait_us);
+        }
+        if let Some(old_end) = self.retired_timeline_end.replace(prev.end_event) {
+            self.retire_event(old_end);
+        }
+        self.retire_event(prev.begin_event);
+        if let Some(profile) = prof {
+            profile.add("mtp_prefill_sync", sync_us);
+            profile.add("mtp_prefill_engram", engram_us);
+        }
+        let exec_us = prev.launch_us + sync_us;
+        if let Some(start) = prev.pref_stage {
+            serve_out!(
+                "[ prefill ] lane={} graph={} stage_us={} frame_us={} \
+                     copy_us={} build_us={} exec_us={} engram_us={} \
+                     gate_us={} gpu_us={} prompt_start={} \
+                     prompt_end={}",
+                state.slot,
+                prev.graph,
+                start.elapsed().as_micros(),
+                prev.frame_us,
+                prev.copy_us,
+                prev.build_us,
+                exec_us,
+                engram_us,
+                prev.gate_us,
+                gpu_us,
+                prev.prompt_start,
+                prev.prompt_end,
+            );
+        }
+        crate::serve_log::trace_mtp_prefill(state.slot, prev.k + 1, state.reports.len(), None);
+        self.note_plan_progress();
         Ok(())
+    }
+
+    /// Recover from a pre-launch failure on rung `k` while rung `k - 1` may be
+    /// in flight in `pending`: drain `self.stream`, release synced upload banks
+    /// (or preserve `#563` unsynced flags on drain failure), pop `prev`'s
+    /// Engram ticket, and release any unlaunched `state.prearmed` guard.
+    fn abort_pending_mtp_rung(
+        &mut self,
+        pending: Option<super::prefill::pipeline::PendingMtpRung>,
+        state: &mut MtpPrefillState,
+        enqueued_current: bool,
+    ) {
+        let needs_drain =
+            pending.is_some() || enqueued_current || self.prefill_upload.is_unsynced();
+        let drained = if needs_drain && !super::shutdown::requested() {
+            self.sync_stream_watched(
+                "mtp prefill pipeline error drain",
+                super::stall::RoundShape::prefill(None),
+            )
+            .is_ok()
+        } else {
+            !needs_drain
+        };
+        if drained {
+            self.prefill_upload.synced();
+            if pending.is_some() {
+                self.prefill_upload_alt.synced();
+            }
+        }
+        self.wave_resident.invalidate();
+        self.retired_timeline_end = None;
+        if let Some(prev) = pending {
+            if drained {
+                self.retire_event(prev.begin_event);
+                self.retire_event(prev.end_event);
+            }
+            if prev.engram_guard.is_some() {
+                let _ = self.finish_engram_delivery();
+            }
+            drop(prev.engram_guard);
+        }
+        drop(state.prearmed.take());
+    }
+
+    /// Settle a just-launched MTP rung `k` after a post-launch error (either
+    /// retiring `pending(k - 1)` or preparing `k + 1`): drain `self.stream`,
+    /// clean `prefill_upload` on success, and pop `k`'s Engram ticket.
+    fn settle_inflight_mtp_rung(
+        &mut self,
+        record: Option<(usize, i64)>,
+        pref_events: Option<(DenseEvent, DenseEvent)>,
+        ticket: Option<crate::engram_delivery::EngramTicketGuard>,
+    ) {
+        let drained = !super::shutdown::requested()
+            && self
+                .sync_stream_watched(
+                    "mtp prefill pipeline error drain",
+                    super::stall::RoundShape::prefill(record),
+                )
+                .is_ok();
+        if drained {
+            self.prefill_upload.synced();
+            if let Some((begin, end)) = pref_events {
+                self.retire_event(begin);
+                self.retire_event(end);
+            }
+        }
+        self.wave_resident.invalidate();
+        self.retired_timeline_end = None;
+        if ticket.is_some() {
+            let _ = self.finish_engram_delivery();
+        }
+        drop(ticket);
     }
 
     /// Advance exactly one rung. Only the device work is replaced on replay:
     /// transfer decisions and the point at which a sample exists are shared.
+    #[allow(clippy::too_many_arguments)]
     fn advance_mtp_rung(
         &mut self,
         state: &mut MtpPrefillState,
         ids: &[u32],
+        pages: &[i32],
+        sampling: &ember_core::stage::Sampling,
         read_fault: ReadFaultPolicy,
         accept_admission: bool,
+        mask: Option<&packed_mask::MaskLane>,
         prof: Option<&mut crate::profile::Profile>,
     ) -> Result<()> {
-        self.mtp_prefill_launch(state, ids, prof)?;
+        let mut no_pending = None;
+        let mode = super::prefill::pipeline::SliceTurnPlan::serial(state.whole_ladder);
+        let deferred = self.advance_mtp_rung_pipelined(
+            state,
+            ids,
+            pages,
+            sampling,
+            read_fault,
+            accept_admission,
+            mask,
+            prof,
+            &mut no_pending,
+            None,
+            mode,
+        )?;
+        debug_assert!(!deferred && no_pending.is_none());
+        Ok(())
+    }
+
+    /// Shared rung advance for single-step continuous joiners, contiguous
+    /// multi-turn boundary slices, and whole-ladder depth-2 pipelining.
+    /// Returns `Ok(true)` when rung `k` was deferred into `*pending`.
+    #[allow(clippy::too_many_arguments)]
+    fn advance_mtp_rung_pipelined(
+        &mut self,
+        state: &mut MtpPrefillState,
+        ids: &[u32],
+        pages: &[i32],
+        sampling: &ember_core::stage::Sampling,
+        read_fault: ReadFaultPolicy,
+        accept_admission: bool,
+        mask: Option<&packed_mask::MaskLane>,
+        prof: Option<&mut crate::profile::Profile>,
+        pending: &mut Option<super::prefill::pipeline::PendingMtpRung>,
+        rung_began: Option<std::time::Instant>,
+        mode: super::prefill::pipeline::SliceTurnPlan,
+    ) -> Result<bool> {
+        if let (Some(boot), Some(mask)) = (&mut self.packed_masks, mask) {
+            match boot.stage_prefill(state, mask, &self.contracts) {
+                Ok(true) => {
+                    // Init and restore can write the slot mask on device, outside
+                    // the host upload spans the resident shadow normally tracks.
+                    self.wave_resident.invalidate();
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.abort_pending_mtp_rung(pending.take(), state, false);
+                    return Err(error);
+                }
+            }
+        }
+        let effective_mode = if accept_admission {
+            mode
+        } else {
+            super::prefill::pipeline::SliceTurnPlan::serial(false)
+        };
+        let deferred = self.mtp_prefill_launch_step(
+            state,
+            ids,
+            pages,
+            sampling,
+            accept_admission,
+            prof,
+            pending,
+            rung_began,
+            effective_mode,
+        )?;
         let k = state.next;
         let report = &state.reports[k];
         if let Some(boundary) = report.boundary {
             state.cache_boundary = state.cache_boundary.max(boundary);
         }
         state.next += 1;
+        if deferred {
+            // Non-sampling, non-state-transfer rung deferred into `*pending`:
+            // `retire_pending_mtp_rung` emits its trace and cost observation in
+            // strict rung order after launching rung `k + 1`.
+            return Ok(true);
+        }
         // Every init/restore/snapshot rung publishes a row this request must
         // own. A refusal stops the ladder before the next launch reads the
         // state it wrote; the caller applies the dense refusal rule.
-        if let Some((kind, refusal)) = self.mtp_state_transfer_refusal_with(state, k, read_fault)? {
+        if let Some((kind, refusal)) =
+            self.mtp_state_transfer_refusal_ahead(state, k, read_fault)?
+        {
             state.refusal = Some(MtpStateRefusal {
                 kind,
                 refusal,
                 graph: report.graph.clone(),
             });
             crate::serve_log::trace_mtp_prefill(state.slot, state.next, state.reports.len(), None);
-            return Ok(());
+            return Ok(false);
         }
         // A refused restore still launches its planned suffix in lockstep.
         // Do not even read/validate the sampled row of that untrusted state:
@@ -823,10 +1324,292 @@ impl Serving {
                 None
             },
         );
+        Ok(false)
+    }
+
+    /// Drain a whole-ladder staged MTP prefill in `prepare_live` using depth-2
+    /// event-fenced pipelining across consecutive non-sampling chunks while
+    /// preserving identical refusal, admission-publication, and timing
+    /// semantics to looping [`Self::mtp_prefill_step`].
+    pub(super) fn drain_mtp_whole_ladder(&mut self, live: &mut Live) -> Result<()> {
+        let Some(mut state) = live.mtp_prefill.take() else {
+            return Ok(());
+        };
+        let began = match live.per_request.prefill_started {
+            Some(began) => began,
+            None => {
+                let now = std::time::Instant::now();
+                #[cfg(test)]
+                let now = sample_clock::stamp(now);
+                live.per_request.prefill_started = Some(now);
+                now
+            }
+        };
+        let mut pending: Option<super::prefill::pipeline::PendingMtpRung> = None;
+        while state.next < state.reports.len() {
+            let k = state.next;
+            let tokens = state.reports.get(k).map_or(0, |report| {
+                report.prompt_end.saturating_sub(report.prompt_start)
+            });
+            let rung_began =
+                (self.s.session.is_some() && !self.deterministic).then(std::time::Instant::now);
+            let mode = super::prefill::pipeline::SliceTurnPlan::whole_ladder(state.whole_ladder);
+            let deferred = self.advance_mtp_rung_pipelined(
+                &mut state,
+                &live.ids,
+                &live.pages,
+                &live.sampling,
+                ReadFaultPolicy::Vote,
+                !live.restore_refused(),
+                live.native
+                    .as_ref()
+                    .and_then(|native| native.mask.as_deref()),
+                None,
+                &mut pending,
+                rung_began,
+                mode,
+            )?;
+            if deferred {
+                continue;
+            }
+            debug_assert!(pending.is_none());
+            if let Some(refusal) = state.refusal.take() {
+                let report = &state.reports[state.next - 1];
+                if refusal.kind == crate::contract_stage::kind::SNAPSHOT {
+                    state.cache_boundary = 0;
+                }
+                let world_unvalidated =
+                    matches!(refusal.refusal, StateTransferRefusal::WorldUnvalidated);
+                let decision = self.apply_state_transfer_decision(
+                    live,
+                    state.cohort,
+                    report,
+                    refusal.kind,
+                    Some(refusal.refusal),
+                )?;
+                if let Some(started) = rung_began {
+                    if !live.restore_refused() {
+                        let wall_us =
+                            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        self.prefill_rung_costs.observe(tokens, wall_us);
+                    }
+                }
+                if world_unvalidated || decision == TransferDecision::Stop {
+                    if live.mtp_prefill.is_none() {
+                        live.per_request.prefill_measured = true;
+                        let finished = std::time::Instant::now();
+                        #[cfg(test)]
+                        let finished = sample_clock::stamp(finished);
+                        live.per_request.prefill_us =
+                            u64::try_from(finished.duration_since(began).as_micros())
+                                .unwrap_or(u64::MAX);
+                    }
+                    return Ok(());
+                }
+            } else if let Some(started) = rung_began {
+                if !live.restore_refused() {
+                    let wall_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    self.prefill_rung_costs.observe(tokens, wall_us);
+                }
+            }
+            if state.next < state.reports.len()
+                && state.next == state.last_prefill + 1
+                && !live.restore_refused()
+                && self.allows_early_mtp_admission_publish()
+            {
+                self.publish_mtp_admission(live, &mut state)?;
+            }
+        }
+        debug_assert!(
+            pending.is_none(),
+            "final MTP prefill rung must drain synchronously"
+        );
+        if !live.restore_refused() {
+            self.install_mtp_prefill(live, &mut state)?;
+        }
+        live.per_request.prefill_measured = true;
+        let finished = std::time::Instant::now();
+        #[cfg(test)]
+        let finished = sample_clock::stamp(finished);
+        live.per_request.prefill_us =
+            u64::try_from(finished.duration_since(began).as_micros()).unwrap_or(u64::MAX);
         Ok(())
     }
 
-    fn mtp_admission_record(
+    /// Execute a contiguous multi-turn planned MTP prefill slice for one
+    /// continuous-admission joiner (`turns.len() >= 2`), using depth-2
+    /// event-fenced pipelining and `Staged` Engram lookahead across matched
+    /// interior turns and draining synchronously on the slice's terminal turn
+    /// before yielding back to decode.
+    ///
+    /// Keeps `state.whole_ladder == false` throughout so the terminal turn arms
+    /// the next boundary's Engram lookahead as `Deferred` and preserves every
+    /// chunk-stepped join invariant (refusals, early admission publication,
+    /// `prefill_rung_costs`, and `prefill_us`).
+    pub(super) fn drain_mtp_prefill_slice(
+        &mut self,
+        live: &mut Live,
+        turns: &[crate::launch_plan::PrefillTurn],
+        runnable_joiners: usize,
+        cross_rank: bool,
+        advanced: &mut Vec<i64>,
+    ) -> Result<()> {
+        let mut pending: Option<super::prefill::pipeline::PendingMtpRung> = None;
+        for (turn_idx, turn) in turns.iter().enumerate() {
+            let staged = live
+                .mtp_prefill
+                .as_ref()
+                .and_then(|state| state.reports.get(state.next))
+                .map(|r| (r.prompt_start, r.prompt_end));
+            if staged != Some((turn.start, turn.end)) {
+                debug_assert!(
+                    pending.is_none(),
+                    "interior MTP turn only pipelines when the next planned turn matches \
+                     reports[k + 1]"
+                );
+                if advanced.contains(&turn.slot) && (staged.is_none() || !cross_rank) {
+                    continue;
+                }
+                anyhow::bail!(
+                    "launch plan: slot {} plans prefill window [{}, {}) but this rank staged \
+                     {staged:?}",
+                    turn.slot,
+                    turn.start,
+                    turn.end
+                );
+            }
+            #[cfg(test)]
+            self.prefill_turns.push(turn.slot);
+            if live.per_request.join_runnable == 0 {
+                live.per_request.join_runnable = runnable_joiners;
+            }
+            let Some(mut state) = live.mtp_prefill.take() else {
+                continue;
+            };
+            state.whole_ladder = false;
+            let prefill_began = match live.per_request.prefill_started {
+                Some(began) => began,
+                None => {
+                    let now = std::time::Instant::now();
+                    #[cfg(test)]
+                    let now = sample_clock::stamp(now);
+                    live.per_request.prefill_started = Some(now);
+                    now
+                }
+            };
+            let k = state.next;
+            let tokens = state.reports.get(k).map_or(0, |report| {
+                report.prompt_end.saturating_sub(report.prompt_start)
+            });
+            let rung_began =
+                (self.s.session.is_some() && !self.deterministic).then(std::time::Instant::now);
+            let next_matches = turns.get(turn_idx + 1).is_some_and(|next_turn| {
+                state.reports.get(k + 1).is_some_and(|r| {
+                    (r.prompt_start, r.prompt_end) == (next_turn.start, next_turn.end)
+                })
+            });
+            let mode = if live.restore_refused() {
+                super::prefill::pipeline::SliceTurnPlan::serial(false)
+            } else {
+                super::prefill::pipeline::plan_slice_turn(turn_idx, turns.len(), next_matches)
+            };
+            let deferred = match self.advance_mtp_rung_pipelined(
+                &mut state,
+                &live.ids,
+                &live.pages,
+                &live.sampling,
+                ReadFaultPolicy::Vote,
+                !live.restore_refused(),
+                live.native
+                    .as_ref()
+                    .and_then(|native| native.mask.as_deref()),
+                None,
+                &mut pending,
+                rung_began,
+                mode,
+            ) {
+                Ok(deferred) => deferred,
+                Err(error) => {
+                    if pending.is_some() {
+                        self.abort_pending_mtp_rung(pending.take(), &mut state, false);
+                    }
+                    return Err(error);
+                }
+            };
+            advanced.push(turn.slot);
+            if deferred {
+                live.mtp_prefill = Some(state);
+                continue;
+            }
+            debug_assert!(pending.is_none());
+            if let Some(refusal) = state.refusal.take() {
+                let report = &state.reports[state.next - 1];
+                if refusal.kind == crate::contract_stage::kind::SNAPSHOT {
+                    state.cache_boundary = 0;
+                }
+                let world_unvalidated =
+                    matches!(refusal.refusal, StateTransferRefusal::WorldUnvalidated);
+                let decision = self.apply_state_transfer_decision(
+                    live,
+                    state.cohort,
+                    report,
+                    refusal.kind,
+                    Some(refusal.refusal),
+                )?;
+                if let Some(started) = rung_began {
+                    if !live.restore_refused() {
+                        let wall_us =
+                            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        self.prefill_rung_costs.observe(tokens, wall_us);
+                    }
+                }
+                if world_unvalidated || decision == TransferDecision::Stop {
+                    if live.mtp_prefill.is_none() {
+                        live.per_request.prefill_measured = true;
+                        let finished = std::time::Instant::now();
+                        #[cfg(test)]
+                        let finished = sample_clock::stamp(finished);
+                        live.per_request.prefill_us =
+                            u64::try_from(finished.duration_since(prefill_began).as_micros())
+                                .unwrap_or(u64::MAX);
+                    }
+                    continue;
+                }
+            } else if let Some(started) = rung_began {
+                if !live.restore_refused() {
+                    let wall_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    self.prefill_rung_costs.observe(tokens, wall_us);
+                }
+            }
+            if state.next < state.reports.len() {
+                if state.next == state.last_prefill + 1
+                    && !live.restore_refused()
+                    && self.allows_early_mtp_admission_publish()
+                {
+                    self.publish_mtp_admission(live, &mut state)?;
+                }
+                live.mtp_prefill = Some(state);
+                continue;
+            }
+            if !live.restore_refused() {
+                self.install_mtp_prefill(live, &mut state)?;
+            }
+            live.per_request.prefill_measured = true;
+            let finished = std::time::Instant::now();
+            #[cfg(test)]
+            let finished = sample_clock::stamp(finished);
+            live.per_request.prefill_us =
+                u64::try_from(finished.duration_since(prefill_began).as_micros())
+                    .unwrap_or(u64::MAX);
+        }
+        debug_assert!(
+            pending.is_none(),
+            "terminal MTP slice turn must drain synchronously"
+        );
+        Ok(())
+    }
+
+    pub(super) fn mtp_admission_record(
         &self,
         state: &MtpPrefillState,
         report: &crate::contract_stage::Report,
@@ -856,12 +1639,15 @@ impl Serving {
                 ),
             });
         }
-        crate::session::read_admission_record(
+        crate::session::read_admission_record_on_stream_or_ahead(
             &self.s,
             report.frame,
             state.slot,
             state.resume.generation,
             state.prompt_len,
+            self.rank,
+            self.stream,
+            None,
         )
     }
 
@@ -931,8 +1717,13 @@ impl Serving {
             self.advance_mtp_rung(
                 &mut state,
                 &live.ids,
+                &live.pages,
+                &live.sampling,
                 ReadFaultPolicy::Vote,
                 !live.restore_refused(),
+                live.native
+                    .as_ref()
+                    .and_then(|native| native.mask.as_deref()),
                 None,
             )?;
             if let Some(refusal) = state.refusal.take() {
@@ -959,11 +1750,10 @@ impl Serving {
             if state.next < state.reports.len() {
                 if state.next == state.last_prefill + 1
                     && !live.restore_refused()
-                    && self.world
-                    && self.rank_world().is_some_and(|world| world.degree() > 1)
+                    && self.allows_early_mtp_admission_publish()
                 {
-                    // Only a multi-rank plan can discard a refused snapshot
-                    // and keep the answer. On a single rank it ends the lane.
+                    // Only a TP multi-rank plan can discard a refused snapshot
+                    // and keep the answer. On a single rank or DP-EP it ends the lane.
                     self.publish_mtp_admission(live, &mut state)?;
                 }
                 live.mtp_prefill = Some(state);
@@ -992,6 +1782,17 @@ impl Serving {
         live.out = lane.lane.text.clone();
         live.pending = lane.lane.pending.map(i64::from).unwrap_or(-1);
         live.generated = lane.lane.generated;
+        self.metrics
+            .phase
+            .live_tokens()
+            .record_decode(live.generated as u64);
+        if !live.per_request.live_cached_credited && !live.restore_refused() {
+            live.per_request.live_cached_credited = true;
+            self.metrics
+                .phase
+                .live_tokens()
+                .record_cached_prompt(live.reported_cached_tokens() as u64);
+        }
         live.stopped = mtp_end_is_stop(lane.lane.end);
         live.done = lane.lane.end.is_some();
         live.publication.host_stop = super::host_stop::HostStopScanner::for_live(live);
@@ -1001,7 +1802,7 @@ impl Serving {
             // The admission token is the lane's first visible content; take the
             // clock here as the dense prefill commit does, so a speculative lane
             // reports a ttft measured at publication rather than at `finish_lane`.
-            live.timing.note(live.out.len(), std::time::Instant::now());
+            live.note_token_output(std::time::Instant::now());
             // The admission token is content: publish it under the same stop
             // holdback the round loop uses, so a stream that starts inside a stop
             // string does not leak it before the next round proves the match.
@@ -1049,6 +1850,7 @@ impl Serving {
         live.mtp = Some(prefill.lane);
         live.mtp_prefill = None;
         live.state_arm = StateArm::Speculative;
+        live.release_vision_resources();
         Ok(())
     }
 
@@ -1075,7 +1877,11 @@ impl Serving {
         // The request's `--exact-continue` render evidence
         // (`ChatInput::exact_end_ok`).
         exact_end_ok: bool,
+        // Whether the prompt carries a shared session head so a cold pioneer
+        // checkpoints `session_boundary` even at `budget == 1`.
+        shared_head: bool,
         mut host_stop_scan: Option<super::host_stop::HostStopScanner>,
+        mut mask: Option<Box<packed_mask::MaskLane>>,
         test: TestControls,
         mut on_token: impl FnMut(&[u32]) -> Result<()>,
         prof: &mut crate::profile::Profile,
@@ -1120,12 +1926,14 @@ impl Serving {
         // store-boundary snapshot, and the finalizer suppresses any store it
         // could name anyway. A media request never stores a prefix.
         let bypass_cache = test.bypasses_cache() || !media.images.is_empty();
+        let cold_shared_head =
+            self.is_cold_shared_head(shared_head, session_boundary, resume.prefix_len);
         let store_boundary = self.mtp_request_store_boundary(
             ids.len(),
             session_boundary,
             resume.prefix_len,
             bypass_cache,
-            self.prefix_exact(exact_end_ok),
+            self.prefix_exact_for_budget(exact_end_ok, budget, cold_shared_head),
         );
         #[cfg(test)]
         if self.scripted.is_some() {
@@ -1157,10 +1965,12 @@ impl Serving {
             sampling,
             policy,
             host_stop,
+            mask.as_deref(),
             store_boundary,
             bypass_cache,
             session_boundary,
             exact_end_ok,
+            shared_head,
             Some(prof),
         )?;
         let prefill_launches = prefill.launches;
@@ -1168,10 +1978,21 @@ impl Serving {
         let effective_resume = prefill.resume;
         let hit_refused = prefill.hit_refused;
         let mut lane = prefill.lane;
-        // A world normally serves the unplanned single path dense on every
-        // rank. A package with no dense graphs cannot, so each rank runs the
-        // same width-one round instead of a width priced from its own table.
-        lane.force_width_one |= self.world && !self.dense_decode;
+        self.metrics
+            .phase
+            .live_tokens()
+            .record_decode(lane.lane.generated as u64);
+        if !hit_refused {
+            self.metrics
+                .phase
+                .live_tokens()
+                .record_cached_prompt(effective_resume.prefix_len as u64);
+        }
+        // The unplanned single path has no leader board for its initial width.
+        // A masked request uses the same fixed draft ceiling on every rank;
+        // the normal split board still selects its verifier after proposal.
+        let fixed_mask_width = self.world && mask.is_some();
+        lane.force_width_one |= self.world && !self.dense_decode && !fixed_mask_width;
         super::host_stop::apply_lane_host_stop(
             &mut lane,
             &mut host_stop_scan,
@@ -1244,15 +2065,25 @@ impl Serving {
             self.acct(RoundSpan::Plan);
             crate::planner_ledger::select::note_context(self.rank as u32, rounds as i64, 0, 0);
             lane.seed_forecast(&self.mtp_forecast_prior, lane.lane.generated as u32);
-            let mut plan = catalog
-                .plan_with_costs(
-                    std::slice::from_ref(&lane),
-                    &self.mtp_policy,
-                    &self.mtp_round_costs,
+            let one = std::slice::from_ref(&lane);
+            let mut plan = if fixed_mask_width {
+                catalog.plan_with_policy(
+                    one,
+                    &crate::mtp_serve::VerificationPolicy {
+                        adaptive: false,
+                        ..self.mtp_policy
+                    },
                 )
-                .context("planning an MTP round")?;
+            } else {
+                catalog.plan_with_costs(one, &self.mtp_policy, &self.mtp_round_costs)
+            }
+            .context("planning an MTP round")?;
             let plan_us = u64::try_from(t_plan.elapsed().as_micros()).unwrap_or(u64::MAX);
-            let split_pair = self.split_round_graphs(&catalog, &plan);
+            let split_pair = self.masked_round_graphs(&catalog, &plan, mask.is_some());
+            anyhow::ensure!(
+                mask.is_none() || split_pair.is_some(),
+                "no signed split verifier covers this DSML request"
+            );
             let proposal_plan = split_pair.as_ref().map(|(proposal, _)| {
                 Self::split_proposal_plan(proposal, &plan, std::slice::from_ref(&lane))
             });
@@ -1268,7 +2099,7 @@ impl Serving {
             // token, not the request window's first token. Its draft positions
             // are generated inside the captured program, so the host can only
             // stage the pending row; the draft rows are the reference
-            // mailbox's work. The tail
+            // mailbox's work (`docs/190-speculative-first-round.md`). The tail
             // is built from the three committed predecessors and the pending
             // token, never by concatenating the prompt and answer.
             let t_stage = std::time::Instant::now();
@@ -1290,30 +2121,38 @@ impl Serving {
             seq += 1;
             self.acct(RoundSpan::Frame);
             let t_frame = std::time::Instant::now();
-            let staged = crate::contract_stage::speculative_round_skip_resident_masks(
-                &self.contracts,
-                &self.s.plan,
-                &stage_plan.named.name,
-                crate::contract_stage::SpecStageLane {
-                    row: 0,
-                    slot: 0,
-                    state_slot,
-                    generation: resume.generation,
-                    consumed: lane.lane.consumed as i64,
-                    length,
-                    pending: lane.lane.pending.map(i64::from).unwrap_or(-1),
-                    pages: &window,
-                    seed: sampling.seed,
-                    top_k: sampling.top_k,
-                    eos_count: lane.device_eos_count(),
-                },
-                seq,
-                budget,
-                sampling,
-                &self.eos,
-                execution_rows,
-                u64::from(slot0_mask_resident),
-            )?;
+            let staged = {
+                let (contracts, load_plan, eos, cache) = self.contract_stage_parts();
+                crate::contract_stage::speculative_round_compiled_skip_resident_masks(
+                    cache,
+                    contracts,
+                    load_plan,
+                    &stage_plan.named.name,
+                    crate::contract_stage::SpecStageLane {
+                        row: 0,
+                        slot: 0,
+                        state_slot,
+                        generation: resume.generation,
+                        consumed: lane.lane.consumed as i64,
+                        length,
+                        pending: lane.lane.pending.map(i64::from).unwrap_or(-1),
+                        pages: &window,
+                        seed: sampling.seed,
+                        top_k: sampling.top_k,
+                        eos_count: lane.device_eos_count(),
+                    },
+                    seq,
+                    budget,
+                    sampling,
+                    eos,
+                    execution_rows,
+                    if slot0_mask_resident {
+                        ember_core::stage_contract::SlotMask::bit(0)
+                    } else {
+                        ember_core::stage_contract::SlotMask::EMPTY
+                    },
+                )?
+            };
             let frame_us = u64::try_from(t_frame.elapsed().as_micros()).unwrap_or(u64::MAX);
             // Stage only what changed, then enqueue every copy from the locked
             // arena behind one launch sync. A write whose bytes are exactly
@@ -1378,13 +2217,13 @@ impl Serving {
                         let off = arena.put(data)?;
                         wave_upload::push_coalesced_copy(&mut copies, dst_va, off, len);
                     }
-                    for &(va, offset, len) in &copies {
+                    if !copies.is_empty() {
                         arena_in_flight = true;
                         if let Err(error) = self
                             .s
                             .cuda
-                            .copy_htod_async(self.stream, va, arena.get(offset, len))
-                            .with_context(|| format!("MTP round staging at {va:#x}"))
+                            .copy_htod_batch_async(self.stream, arena.staged_bytes(), &copies)
+                            .context("MTP round staging")
                         {
                             if self.s.cuda.stream_sync(self.stream).is_err() {
                                 std::mem::forget(self.mtp_upload_arena.take());
@@ -1440,6 +2279,7 @@ impl Serving {
                             verifiers,
                             prop_plan,
                             &lane,
+                            mask.as_deref_mut(),
                             seq,
                             staged.1.frame,
                             length,
@@ -1588,7 +2428,7 @@ impl Serving {
                             gate_ns,
                             events_ok,
                             1,
-                            Shape::spec(graph.batch, graph.width, graph.packed),
+                            Shape::named(&plan.named.name, graph),
                         );
                     }
                     (
@@ -1721,7 +2561,7 @@ impl Serving {
                     // A suppression without a code advanced nothing. Retry the
                     // round once at width one, the shape that needs no
                     // verification state; only a second suppression is typed
-                    // out.
+                    // out (`docs/440`).
                     if !lane.force_width_one
                         && matches!(
                             error.downcast_ref::<ember_core::mtp::RoundFault>(),
@@ -1835,14 +2675,15 @@ impl Serving {
             let commit_us = u64::try_from(t_commit.elapsed().as_micros()).unwrap_or(u64::MAX);
             self.acct(RoundSpan::Learn);
             // Acceptance is a timing-derived input: only the leader's copy is
-            // planned, so a follower must not overwrite its own.
+            // planned, so a follower must not overwrite its own (docs/400 §4).
             if self.is_leader() {
                 self.mtp_acceptance = lane.acceptance;
             }
             // The reference updates `LiveRequest.acceptance` inside completion,
             // with the record's post-round generated count and the survival row
-            // by physical slot. The
-            // confidence forecast uses the pre-round count instead.
+            // by physical slot (`helios/src/scheduler.rs:2519-2531`). The
+            // confidence forecast uses the pre-round count instead
+            // (`helios/src/scheduler/rounds.rs:213`).
             let generated_after = u32::try_from(record.generated).unwrap_or(u32::MAX);
             let generated_before =
                 generated_after.saturating_sub(u32::try_from(record.emitted).unwrap_or(u32::MAX));
@@ -1885,7 +2726,8 @@ impl Serving {
                 .map(|_| "confidence_read_failed".to_string());
             // The device reports the draft head's per-position confidence in
             // `proposal_confidence`; the reference multiplies it into a
-            // cumulative prefix forecast and prices the next width from it. A package without
+            // cumulative prefix forecast and prices the next width from it
+            // (`helios/src/scheduler/rounds.rs:206-224`). A package without
             // the frame (or a failed readback) keeps the population prior as
             // its forecast; the host-prefix profile above still learns.
             match confidence {
@@ -1975,6 +2817,10 @@ impl Serving {
             // It feeds the same round histograms as the wave path, so a C1
             // boot's `ember_decode_lanes`/`ember_round_tokens` are not zero.
             record_decode_round(&mut self.metrics, 1, outcome.round_tokens, round_micros);
+            self.metrics
+                .phase
+                .live_tokens()
+                .record_decode(outcome.round_tokens as u64);
             self.record_pending_perf(round_micros);
             // One committed single-request round; the launch sample above
             // attaches by reference. A refused round emits no row.
@@ -1993,6 +2839,7 @@ impl Serving {
                     graph.packed,
                     outcome.round_tokens,
                     plan.probe,
+                    ShapeFamily::of_graph(&plan.named.name),
                 );
             }
             self.acct(RoundSpan::Record);
@@ -2151,7 +2998,8 @@ impl Serving {
                     record.error,
                     // `emitted` is this round's published count, the same
                     // number `tok_per_s` and the policy use. The device record's
-                    // cumulative `emitted` is not a round rate.
+                    // cumulative `emitted` is not a round rate (review 373
+                    // note 3).
                     outcome.round_tokens,
                     record.offered,
                     record.accepted,
@@ -2283,7 +3131,7 @@ impl Serving {
             if let Some(buf) = packed {
                 // At least one async copy was enqueued from `buf`. Drain
                 // `stream` before dropping it; if the drain fails, leak `buf`
-                // instead of freeing host memory under live DMA.
+                // instead of freeing host memory under live DMA (#563).
                 if self.s.cuda.stream_sync(stream).is_err() {
                     std::mem::forget(buf);
                 }
@@ -2296,7 +3144,7 @@ impl Serving {
     /// The round-cost table a speculative round plans from: the installed
     /// world table, which every rank received from the same step plan. The
     /// leader's live table is not a plan input (it is ahead of the world
-    /// between two boards); its report carries it and the plan installs
+    /// between two boards, #739); its report carries it and the plan installs
     /// it here.
     pub(crate) fn serial_round_costs(&self) -> crate::mtp_serve::RoundCosts {
         self.mtp_round_costs.clone()
@@ -2318,64 +3166,161 @@ impl Serving {
                 return Some((lanes as f64 * 1_000_000.0 / f64::from(rate)).round() as u64);
             }
         }
-        let launches = self.dense_staging_launches(lanes);
-        if launches.is_empty() {
-            return None;
-        }
-        let mut us = 0u64;
-        for launch in launches {
-            us = us.checked_add(self.decode_costs.micros(launch.width, launch.live))?;
-        }
-        Some(us)
-    }
-
-    /// The dense launches [`Self::decode_dense_wave_group`] stages for `lanes`
-    /// rows under the boot's configured wave policy, exclusions and package.
-    /// `dense_step_price_us` prices exactly these; a `cover` boot is not the
-    /// `batched` or `padded` ladder.
-    fn dense_staging_launches(&self, lanes: usize) -> Vec<crate::decode_cover::CoverLaunch> {
-        use crate::decode_cover::CoverLaunch;
-        if lanes == 0 {
-            return Vec::new();
-        }
         if self.decode_wave.per_lane() && lanes > 1 {
-            return (0..lanes)
-                .map(|_| CoverLaunch { width: 1, live: 1 })
-                .collect();
+            let single = self.decode_costs.micros(1, 1);
+            return single.checked_mul(u64::try_from(lanes).ok()?);
         }
         if self.decode_wave.cover() {
-            return self.cover_launches(lanes);
+            let plan = self.cover_plan(lanes);
+            let launches = plan.as_slice();
+            if launches.is_empty() {
+                return None;
+            }
+            let mut us = 0u64;
+            for launch in launches {
+                us = us.checked_add(self.decode_costs.micros(launch.width, launch.live))?;
+            }
+            return Some(us);
         }
-        let sizes = crate::serve::decode_graph_groups_with(
+        let sizes = crate::serve::decode_graph_groups_buf(
             &self.contracts.model,
             lanes,
             self.decode_wave,
             &self.decode_exclude,
         );
+        let sizes = sizes.as_slice();
         if self.decode_wave.padded() {
-            return sizes
-                .first()
-                .map(|&width| vec![CoverLaunch { width, live: lanes }])
-                .unwrap_or_default();
+            let &width = sizes.first()?;
+            return Some(self.decode_costs.micros(width, lanes));
         }
-        match sizes.as_slice() {
-            [] => Vec::new(),
+        match sizes {
+            [] => None,
             [width] => {
                 // The exact-lane path launches `decode_graph_for(lanes)` with
                 // `None` as the covering width; price that graph's width.
-                let width = self
-                    .decode_graph_for(lanes)
+                let width = crate::serve::decode_graph_name_for(&self.contracts.model, lanes)
                     .and_then(|name| {
                         name.strip_prefix("decode")
                             .and_then(|digits| digits.parse::<usize>().ok())
                     })
                     .unwrap_or(*width);
-                vec![CoverLaunch { width, live: lanes }]
+                Some(self.decode_costs.micros(width, lanes))
             }
-            widths => widths
-                .iter()
-                .map(|&width| CoverLaunch { width, live: width })
-                .collect(),
+            widths => {
+                let mut us = 0u64;
+                for &width in widths {
+                    us = us.checked_add(self.decode_costs.micros(width, width))?;
+                }
+                Some(us)
+            }
+        }
+    }
+
+    /// Populate `dense_us[1..]` using a single stack-only scan of the package's
+    /// declared decode widths instead of scanning `model.graphs` per lane count.
+    pub(in crate::serve) fn fill_dense_step_prices_us(&self, dense_us: &mut [Option<u64>]) {
+        if dense_us.len() <= 1 {
+            return;
+        }
+        let raw_widths = crate::serve::collect_decode_widths_desc(&self.contracts.model);
+        let mut usable_desc = raw_widths.clone_buf();
+        usable_desc.retain_usable(&self.decode_exclude);
+        let mut usable_asc = if self.decode_wave.cover() {
+            let mut asc = usable_desc.clone_buf();
+            asc.reverse();
+            Some(asc)
+        } else {
+            None
+        };
+        let raw_slice = raw_widths.as_slice();
+        let usable_desc_slice = usable_desc.as_slice();
+        let usable_asc_slice = usable_asc.as_mut().map(|buf| buf.as_slice());
+
+        for (lanes, slot) in dense_us.iter_mut().enumerate().skip(1) {
+            if let Some(rate) = self
+                .mtp_costs
+                .dense
+                .get(lanes)
+                .and_then(|window| window.rate())
+            {
+                if rate > 0.0 {
+                    *slot = Some((lanes as f64 * 1_000_000.0 / f64::from(rate)).round() as u64);
+                    continue;
+                }
+            }
+            if self.decode_wave.per_lane() && lanes > 1 {
+                *slot = u64::try_from(lanes)
+                    .ok()
+                    .and_then(|n| self.decode_costs.micros(1, 1).checked_mul(n));
+                continue;
+            }
+            if self.decode_wave.cover() {
+                let plan = if raw_slice.is_empty() {
+                    crate::decode_cover::CoverPlan::Single(crate::decode_cover::CoverLaunch {
+                        width: lanes,
+                        live: lanes,
+                    })
+                } else {
+                    crate::decode_cover::cover_plan(
+                        lanes,
+                        usable_asc_slice.unwrap_or(&[]),
+                        &self.decode_costs,
+                    )
+                    .unwrap_or(crate::decode_cover::CoverPlan::Empty)
+                };
+                let launches = plan.as_slice();
+                if launches.is_empty() {
+                    *slot = None;
+                } else {
+                    let mut us = Some(0u64);
+                    for launch in launches {
+                        us = us.and_then(|acc| {
+                            acc.checked_add(self.decode_costs.micros(launch.width, launch.live))
+                        });
+                    }
+                    *slot = us;
+                }
+                continue;
+            }
+            if self.decode_wave.padded() {
+                let width = raw_slice
+                    .iter()
+                    .copied()
+                    .rev()
+                    .find(|&w| w >= lanes)
+                    .unwrap_or(lanes);
+                *slot = Some(self.decode_costs.micros(width, lanes));
+                continue;
+            }
+            let sizes = crate::serve::dense_graph_groups_from_usable_desc(
+                if raw_slice.is_empty() {
+                    &[]
+                } else {
+                    usable_desc_slice
+                },
+                lanes,
+            );
+            *slot = match sizes.as_slice() {
+                [] => None,
+                [width] => {
+                    let width = raw_slice
+                        .iter()
+                        .copied()
+                        .rev()
+                        .find(|&w| w >= lanes)
+                        .unwrap_or(*width);
+                    Some(self.decode_costs.micros(width, lanes))
+                }
+                widths => {
+                    let mut us = Some(0u64);
+                    for &width in widths {
+                        us = us.and_then(|acc| {
+                            acc.checked_add(self.decode_costs.micros(width, width))
+                        });
+                    }
+                    us
+                }
+            };
         }
     }
 
@@ -2398,7 +3343,7 @@ impl Serving {
 
     /// Whether `EMBER_TRACE_REPEAT_LOGITS` can attribute this launch's rows.
     ///
-    /// The trace is single-lane and batch one by construction: there the
+    /// The receipt is single-lane and batch one by construction: there the
     /// target row `j` is verification position `j` for the one submitted lane.
     /// A multi-lane or multi-row graph allocates its verification rows inside
     /// the captured program, so the host cannot prove which physical row
@@ -2444,37 +3389,38 @@ impl Serving {
         // `page_tables` cannot masquerade as a counter-bound graph.
         let page_row = usize::try_from(self.page_table_reach).unwrap_or(1).max(1);
         let pages = vec![1i32; page_row];
-        for named in catalog
-            .graphs()
+        let graphs: Vec<&crate::mtp_serve::NamedSpecGraph> = catalog
+            .boot_graphs(self.mtp_split_enabled || self.packed_masks.is_some())
+            .collect();
+        if graphs.is_empty() {
+            return;
+        }
+        let specs: Vec<(&str, usize, u64)> = graphs
             .iter()
-            .chain(catalog.split_proposals())
-            .chain(catalog.split_verifiers())
-        {
-            let width = named.graph.width.max(1);
-            let lane = crate::contract_stage::SpecStageLane {
-                row: 0,
-                slot: 0,
-                state_slot: 1,
-                generation: 1,
-                consumed: 0,
-                length: width,
-                pending: 1,
-                pages: &pages,
-                seed: 0,
-                top_k: 1,
-                eos_count: 0,
-            };
-            let verdict = crate::contract_spec::speculative_frame_outcome_independence(
-                &self.contracts,
-                &self.s.plan,
-                &named.name,
-                lane,
-                1,
-                16,
-                &ember_core::stage::Sampling::default(),
-                &self.eos,
-                catalog.execution_rows_for(named),
-            );
+            .map(|named| {
+                (
+                    named.name.as_str(),
+                    named.graph.width.max(1),
+                    catalog.execution_rows_for(named),
+                )
+            })
+            .collect();
+        let cpus = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        let ranks_in_process = crate::rank_group::installed()
+            .map_or(1, |w| w.degree())
+            .max(1);
+        let workers = (cpus / ranks_in_process).clamp(1, 8);
+        let verdicts = crate::contract_spec::probe_spec_graphs_parallel(
+            &self.contracts,
+            &self.s.plan,
+            &self.eos,
+            &pages,
+            &specs,
+            workers,
+        );
+        for (named, verdict) in graphs.into_iter().zip(verdicts) {
             match verdict {
                 Ok(crate::contract_spec::SpecFrameOutcome::Independent) => {
                     independent += 1;
@@ -2546,7 +3492,7 @@ impl Serving {
         // The world's join fact, never this rank's pre-boundary sample: the
         // refusal decides the pipeline bit the decode-stage vote compares, and
         // one rank that sampled an announcement its peers had not seen split
-        // the vote. A prepared join cannot exist here: pre-admission is
+        // the vote (#998). A prepared join cannot exist here: pre-admission is
         // off on a speculative boot (`pre_admit_next_join`).
         if self.world_join_pending {
             return Some(QueueRefusal::JoinPending);
@@ -2560,6 +3506,16 @@ impl Serving {
         };
         if sidecar.force_width_one || sidecar.width_one() {
             return Some(QueueRefusal::WidthOnePinned);
+        }
+        if self
+            .packed_masks
+            .as_ref()
+            .is_some_and(|masks| lane.needs_packed_mask() || !masks.is_row_neutral(0))
+        {
+            // A constrained lane needs the midpoint mask update; a neutral lane
+            // runs one serial round to clear physical row 0 if a prior user left
+            // it dirty, then resumes two-in-flight pipelining.
+            return Some(QueueRefusal::OutcomeDependent);
         }
         if lane.logprobs.is_some() || lane.grammar.is_some() {
             return Some(QueueRefusal::HostReadsRecord);
@@ -2614,21 +3570,26 @@ impl Serving {
     /// table when its step report decides the round, and never a follower's
     /// copy. The plan carries that decision to every rank
     /// (`StepPlan::spec_round`), so no rank re-derives a rung from a table the
-    /// leader has already advanced.
+    /// leader has already advanced (#739).
     pub(crate) fn spec_round_plan_for(
         &self,
         catalog: &crate::mtp_serve::SpeculativeCatalog,
         lane: &Live,
         costs: &crate::mtp_serve::RoundCosts,
     ) -> Result<crate::mtp_serve::RoundPlan> {
-        let mut sidecar = lane
+        let sidecar = lane
             .mtp
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("a dense lane reached the speculative pipeline"))?
-            .clone_for_planning();
-        sidecar.seed_forecast(&self.mtp_forecast_prior, sidecar.lane.generated as u32);
+            .ok_or_else(|| anyhow::anyhow!("a dense lane reached the speculative pipeline"))?;
+        if sidecar.forecast.rounds() > 0 {
+            return catalog
+                .plan_with_costs(std::slice::from_ref(sidecar), &self.mtp_policy, costs)
+                .context("planning a pipelined MTP round");
+        }
+        let mut seeded = sidecar.clone_for_planning();
+        seeded.seed_forecast(&self.mtp_forecast_prior, seeded.lane.generated as u32);
         let plan = catalog
-            .plan_with_costs(std::slice::from_ref(&sidecar), &self.mtp_policy, costs)
+            .plan_with_costs(std::slice::from_ref(&seeded), &self.mtp_policy, costs)
             .context("planning a pipelined MTP round")?;
         Ok(plan)
     }
@@ -2643,7 +3604,7 @@ impl Serving {
     /// (`finish_spec_round`). A ticket armed for a graph that is not launched
     /// parks the table's mailbox worker on the ring for a word no graph
     /// writes, until `MAILBOX_TIMEOUT`, and the successor's own launch then
-    /// reports that timeout. The launch arms its ticket
+    /// reports that timeout (#998). The launch arms its ticket
     /// (`submit_spec_round`).
     fn stage_spec_round(
         &mut self,
@@ -2789,17 +3750,21 @@ impl Serving {
         let packed = match packed {
             Some(packed) => packed,
             None => {
-                let (frame, report) = crate::contract_stage::speculative_round(
-                    &self.contracts,
-                    &self.s.plan,
-                    &plan.named.name,
-                    stage_lane,
-                    sequence,
-                    lane.budget,
-                    &lane.sampling,
-                    &self.eos,
-                    execution_rows,
-                )?;
+                let (contracts, load_plan, eos, cache) = self.contract_stage_parts();
+                let (frame, report) =
+                    crate::contract_stage::speculative_round_compiled_skip_resident_masks(
+                        cache,
+                        contracts,
+                        load_plan,
+                        &plan.named.name,
+                        stage_lane,
+                        sequence,
+                        lane.budget,
+                        &lane.sampling,
+                        eos,
+                        execution_rows,
+                        ember_core::stage_contract::SlotMask::EMPTY,
+                    )?;
                 PackedC1::Fallback(frame, report)
             }
         };
@@ -3096,10 +4061,15 @@ impl Serving {
             staged.launched_at = launched_at;
             return Ok(launched_at);
         }
-        let engram_tokens = if self.engram_full() && self.engram_consumes(&graph) {
-            staged.plan.named.graph.packed
+        let (engram_tokens, engram_live) = if self.engram_full() && self.engram_consumes(&graph) {
+            if staged.split.is_some() {
+                split_stage::verify_engram_extent(&staged.plan)
+            } else {
+                let packed = staged.plan.named.graph.packed;
+                (packed, packed)
+            }
         } else {
-            0
+            (0, 0)
         };
         staged.fence_before = fence_totals();
         self.acct(RoundSpan::EngramArm);
@@ -3110,7 +4080,7 @@ impl Serving {
             &graph,
             staged.sequence,
             engram_tokens,
-            engram_tokens,
+            engram_live,
         );
         self.timeline_launch.set(None);
         staged.launch_us = micros(t_launch);
@@ -3179,6 +4149,14 @@ impl Serving {
         catalog: Option<&crate::mtp_serve::SpeculativeCatalog>,
     ) -> Result<Option<StagedSpecRound>> {
         self.spec_queue.prepare_refusal = None;
+        if self
+            .packed_masks
+            .as_ref()
+            .is_some_and(|masks| lane.needs_packed_mask() || !masks.is_row_neutral(0))
+        {
+            self.spec_queue.prepare_refusal = Some(QueueRefusal::OutcomeDependent);
+            return Ok(None);
+        }
         let Some(step) = self.spec_next_step else {
             self.spec_queue.prepare_refusal = Some(QueueRefusal::NoNextStep);
             return Ok(None);
@@ -3212,7 +4190,7 @@ impl Serving {
         // table and carries the round rank 0 chose from it
         // (`StepPlan::spec_round`). Planning the successor before this install
         // let the leader read samples its peers did not have yet, which is the
-        // launch-gate identity mismatch.
+        // wave-2 launch-gate identity mismatch of #739.
         let plan = self.prepare_step_plan(
             std::slice::from_ref(lane),
             step,
@@ -3280,7 +4258,7 @@ impl Serving {
             let from_window = staged.is_some();
             // A lane with nothing generated yet is this turn's first round, so
             // no previous round could have prepared it, whatever the previous
-            // turn's last decision left in `next_serial`.
+            // turn's last decision left in `next_serial` (#998).
             let first_of_turn = lane
                 .mtp
                 .as_ref()
@@ -3386,7 +4364,7 @@ impl Serving {
         let timed = self.step_log.is_some() || self.step_timeline.is_some();
         let t_sync = timed.then(std::time::Instant::now);
         self.acct(RoundSpan::Sync);
-        let (waited, table) = match self.wait_spec_round(behind) {
+        let (waited, table) = match self.wait_spec_round(behind, lane.slot) {
             Ok(table) => (Ok(()), table),
             Err(error) => (Err(error), None),
         };
@@ -3411,7 +4389,7 @@ impl Serving {
                     inflight.gate_ns,
                     ok,
                     self.round_lanes.max(1),
-                    Shape::spec(graph.batch, graph.width, graph.packed),
+                    Shape::named(&inflight.plan.named.name, graph),
                 );
             }
             self.spec_inflight_round = Some(inflight);
@@ -3580,10 +4558,7 @@ impl Serving {
                     );
                 }
                 self.end_spec_pipeline()?;
-                lane.failure = Some(anyhow::Error::new(refusal.clone()));
-                lane.stopped = true;
-                lane.done = true;
-                lane.mtp = None;
+                self.isolate_pipelined_spec_refusal(lane, &inflight, &refusal);
                 self.finish_pipeline_lane(&inflight, read_us)?;
                 return Ok(std::mem::take(live));
             }
@@ -3616,6 +4591,7 @@ impl Serving {
                 graph.packed,
                 outcome.round_tokens,
                 inflight.plan.probe,
+                ShapeFamily::of_graph(&inflight.plan.named.name),
             );
         }
         // The pipeline's served span starts at this round's launch (or phase-1
@@ -3792,7 +4768,7 @@ impl Serving {
                 }
                 self.wave_ahead
                     .restore_matrices(read.confidence, read.survival);
-                // Same tracing rule as the grouped path, read after the
+                // Same receipt rule as the grouped path, read after the
                 // cost sample so the diagnostic's host time is not priced
                 // into the width controller.
                 if self.repeat_logits_candidate(&inflight.graph, 1, &inflight.plan.submitted) {
@@ -3852,10 +4828,7 @@ impl Serving {
                     );
                 }
                 self.end_spec_pipeline()?;
-                lane.failure = Some(anyhow::Error::new(refusal.clone()));
-                lane.stopped = true;
-                lane.done = true;
-                lane.mtp = None;
+                self.isolate_pipelined_spec_refusal(lane, &inflight, &refusal);
                 self.finish_pipeline_lane(&inflight, read_us)?;
                 return Ok(std::mem::take(live));
             }

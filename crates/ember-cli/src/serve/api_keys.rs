@@ -229,8 +229,8 @@ mod tests {
             format!(
                 "# one row per host\n\
                  \n\
-                 host-a {}\n\
-                   host-b  {}  \r\n\
+                 cell-a {}\n\
+                   cell-b  {}  \r\n\
                  # trailing comment\n",
                 digest_hex("token-a"),
                 digest_hex("token-b").to_uppercase(),
@@ -238,8 +238,8 @@ mod tests {
         )
         .expect("write");
         let keys = ApiKeys::from_token_hashes_file(&path).expect("file parses");
-        assert_eq!(keys.check("token-a").as_deref(), Some("host-a"));
-        assert_eq!(keys.check("token-b").as_deref(), Some("host-b"));
+        assert_eq!(keys.check("token-a").as_deref(), Some("cell-a"));
+        assert_eq!(keys.check("token-b").as_deref(), Some("cell-b"));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -282,11 +282,11 @@ mod tests {
     #[test]
     fn malformed_rows_are_refused_with_file_and_line() {
         let cases: [(&str, &str, &str); 6] = [
-            ("one-field", "host-a\n", "no digest"),
-            ("three-fields", "host-a 00 extra\n", "more fields"),
+            ("one-field", "cell-a\n", "no digest"),
+            ("three-fields", "cell-a 00 extra\n", "more fields"),
             (
                 "bad-name",
-                "host/a 0000000000000000000000000000000000000000000000000000000000000000\n",
+                "cell/a 0000000000000000000000000000000000000000000000000000000000000000\n",
                 "1-64 of A-Za-z0-9_.-",
             ),
             (
@@ -294,8 +294,8 @@ mod tests {
                 &format!("{} {}\n", "a".repeat(65), digest_hex("t")),
                 "1-64 of A-Za-z0-9_.-",
             ),
-            ("short-hex", "host-a 00\n", "64 hexadecimal"),
-            ("bad-hex", "host-a zz*\n", "64 hexadecimal"),
+            ("short-hex", "cell-a 00\n", "64 hexadecimal"),
+            ("bad-hex", "cell-a zz*\n", "64 hexadecimal"),
         ];
         for (name, text, expected) in cases {
             let path = temp_path(name);
@@ -318,7 +318,7 @@ mod tests {
         let path = temp_path("line-three");
         std::fs::write(
             &path,
-            format!("# header\n\nhost-a {}\nhost-b nothex\n", digest_hex("t")),
+            format!("# header\n\ncell-a {}\ncell-b nothex\n", digest_hex("t")),
         )
         .expect("write");
         let error = ApiKeys::from_token_hashes_file(&path)
@@ -332,12 +332,12 @@ mod tests {
     fn duplicate_names_and_digests_are_refused_without_echoing_the_digest() {
         let digest = digest_hex("tok");
         let path = temp_path("dup-name");
-        std::fs::write(&path, format!("host-a {digest}\nhost-a {digest}\n")).expect("write");
+        std::fs::write(&path, format!("cell-a {digest}\ncell-a {digest}\n")).expect("write");
         let error = ApiKeys::from_token_hashes_file(&path)
             .expect_err("the name repeats")
             .to_string();
         assert!(error.contains(":2:"), "{error}");
-        assert!(error.contains("host-a"), "{error}");
+        assert!(error.contains("cell-a"), "{error}");
         assert!(
             !error.contains(&digest),
             "the digest stays private: {error}"
@@ -345,7 +345,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         let path = temp_path("dup-digest");
-        std::fs::write(&path, format!("host-a {}\nhost-b {}\n", digest, digest)).expect("write");
+        std::fs::write(&path, format!("cell-a {}\ncell-b {}\n", digest, digest)).expect("write");
         let error = ApiKeys::from_token_hashes_file(&path)
             .expect_err("the digest repeats")
             .to_string();

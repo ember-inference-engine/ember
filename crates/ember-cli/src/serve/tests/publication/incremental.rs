@@ -1,3 +1,4 @@
+//! The `publication` incremental tests; split out of `publication.rs` unchanged.
 use super::*;
 
 pub(crate) fn incremental_text_tokenizer() -> ember_core::Tokenizer {
@@ -68,6 +69,7 @@ fn incremental_visible_text_matches_full_decode_over_random_streams() {
             ids.push(pool[(xorshift(&mut seed) % pool.len() as u64) as usize]);
         }
         let mut visible = IncrementalVisibleText::default();
+        let mut text_only = IncrementalVisibleText::default();
         let mut end = 0;
         while end < ids.len() {
             let step = 1 + (xorshift(&mut seed) % 5) as usize;
@@ -79,6 +81,10 @@ fn incremental_visible_text_matches_full_decode_over_random_streams() {
                 expected,
                 "stream {case} prefix {end}: {ids:?}"
             );
+            text_only
+                .ingest_with_ends::<false>(&tokenizer, &ids[..end], false)
+                .unwrap();
+            assert_eq!(text_only.text(), expected);
         }
         let whole = tokenizer.decode_visible(&ids).expect("whole decode");
         assert_eq!(
@@ -86,7 +92,35 @@ fn incremental_visible_text_matches_full_decode_over_random_streams() {
             whole,
             "finalizing stream {case}: {ids:?}"
         );
+        text_only
+            .ingest_with_ends::<false>(&tokenizer, &ids, true)
+            .unwrap();
+        assert_eq!(text_only.text(), whole);
+        assert_eq!(text_only.ends.capacity(), 0);
     }
+}
+
+#[test]
+fn native_visible_offsets_exclude_hidden_ids_and_lossy_plain_prefix() {
+    let tok = ember_core::Tokenizer::from_json(
+        r#"{"model":{"type":"BPE","vocab":{"Ã":0,"a":1}},"added_tokens":[{"id":2,"content":"<hidden>","special":true},{"id":3,"content":"｜DSML｜","special":false}]}"#.as_bytes(),
+    )
+    .unwrap();
+    let ids = [0, 2, 3, 1];
+    let mut visible = IncrementalVisibleText::default();
+    for end in 1..=ids.len() {
+        visible.ingest_native(&tok, &ids[..end], false).unwrap();
+    }
+    let text = visible.text();
+    assert_eq!(text, "�｜DSML｜a");
+    // A stop or SSE boundary can fall inside the visible added token.
+    let start = "�｜".len();
+    let pieces: Vec<_> = marked_pieces(&text[start..], start, &visible.added).collect();
+    assert_eq!(pieces, [("DSML｜", true), ("a", false)]);
+    assert_eq!(
+        marked_pieces(&text[..start], 0, &visible.added).collect::<Vec<_>>(),
+        [("�", false), ("｜", true)]
+    );
 }
 
 /// Every index the publication keeps must agree with the whole-prefix
@@ -110,7 +144,7 @@ fn incremental_indexes_match_the_whole_prefix_projections() {
         let mut responses = AnswerTrack::default();
         let mut trimmed = TrimmedText::default();
         let mut stop = StopCursor::default();
-        let mut marker = GrowingNeedles::default();
+        let mut marker = NativePreambleScan::default();
         let mut stripper = MarkerStripper::default();
         let mut end = 0;
         while end < ids.len() {
@@ -155,9 +189,21 @@ fn incremental_indexes_match_the_whole_prefix_projections() {
                     "stream {case} prefix {end}"
                 );
             }
+            let (tool, hold) = marker.update(text, None);
             assert_eq!(
-                marker.update(text, &RESPONSES_TEXT_MARKERS),
-                earliest_text_marker(text)
+                tool,
+                NATIVE_TOOL_MARKERS
+                    .iter()
+                    .filter_map(|m| text.find(m))
+                    .min()
+            );
+            assert_eq!(
+                hold,
+                if tool.is_none() {
+                    held_native_preamble(text)
+                } else {
+                    0
+                }
             );
             let cut = stop.cut(text, &stops, state.start);
             let whole_cut = cut_at_stop(&stops, text.get(state.start..).unwrap_or(""));
@@ -292,8 +338,11 @@ fn publication_decodes_new_tokens_only() {
     );
 }
 
+/// Receipt harness for the STREAM O(N) inventory: the per-publication cost
+/// of each whole-prefix step and of the append-only pipeline at 8k tokens.
+/// `cargo test --release --bin ember -- --ignored --nocapture publication_cost_at_8k_tokens`
 #[test]
-#[ignore = "sample harness; run with --release --ignored --nocapture"]
+#[ignore = "receipt harness; run with --release --ignored --nocapture"]
 fn publication_cost_at_8k_tokens() {
     let tokenizer = publication_tokenizer();
     let ids: Vec<u32> = (0..8_192u32)
@@ -564,9 +613,11 @@ fn single_request_incremental_sinks_match_whole_prefix_oracles() {
         let mut responses_sent = 0usize;
         let mut messages_sent = 0usize;
         let mut usage_sent = 0u64;
+        let mut frame = Vec::new();
         for end in 1..=plain_ids.len() {
             let mut sink = SingleRequestNonLogprobSink {
                 stream: &mut inc_out,
+                frame: &mut frame,
                 tokenizer: &tokenizer,
                 chunk: &chunk,
                 stops: &stops,
@@ -591,6 +642,7 @@ fn single_request_incremental_sinks_match_whole_prefix_oracles() {
         stop_final.set(Some(FinalFlush));
         let mut sink = SingleRequestNonLogprobSink {
             stream: &mut inc_out,
+            frame: &mut frame,
             tokenizer: &tokenizer,
             chunk: &chunk,
             stops: &stops,
@@ -653,6 +705,7 @@ fn single_request_incremental_sinks_match_whole_prefix_oracles() {
     let mut responses_sent = 0usize;
     let mut messages_sent = 0usize;
     let mut usage_sent = 0u64;
+    let mut frame = Vec::new();
     for (end, finalizing) in (1..=reasoning_ids.len())
         .map(|e| (e, false))
         .chain(std::iter::once((reasoning_ids.len(), true)))
@@ -662,6 +715,7 @@ fn single_request_incremental_sinks_match_whole_prefix_oracles() {
         }
         let mut sink = SingleRequestNonLogprobSink {
             stream: &mut inc_out,
+            frame: &mut frame,
             tokenizer: &tokenizer,
             chunk: &chunk,
             stops: &stops,
@@ -791,6 +845,8 @@ fn single_request_incremental_sinks_match_whole_prefix_oracles() {
         .map(|e| (e, false))
         .chain(std::iter::once((native_ids.len(), true)))
     {
+        let inc_start = inc_native_bytes.len();
+        let oracle_start = oracle_native_bytes.len();
         stream_single_request_native(
             &mut inc_native_bytes,
             &req,
@@ -814,6 +870,7 @@ fn single_request_incremental_sinks_match_whole_prefix_oracles() {
             &native_tok,
             &native_ids[..end],
             &full_text,
+            None,
             &native_stops,
             true,
             finalizing,
@@ -832,7 +889,11 @@ fn single_request_incremental_sinks_match_whole_prefix_oracles() {
             None,
         )
         .expect("oracle native sse");
+        assert_eq!(
+            inc_native_bytes[inc_start..],
+            oracle_native_bytes[oracle_start..],
+            "native SSE publication at end={end}, finalizing={finalizing}"
+        );
     }
-    assert_eq!(inc_native_bytes, oracle_native_bytes, "native SSE parity");
     assert!(inc_saw_tool);
 }

@@ -161,7 +161,7 @@ fn ollama_generation_plans_map_controls_and_refuse_the_rest() {
     let generate = ollama_plan(
         Generate,
         &serde_json::from_str(include_str!(
-            "../../../../../../fixtures/api/requests/ollama.generate.json"
+            "../../../../../../fixtures/api-compat/requests/ollama.generate.json"
         ))
         .unwrap(),
     );
@@ -177,7 +177,7 @@ fn ollama_generation_plans_map_controls_and_refuse_the_rest() {
     let generate_stream = ollama_plan(
         Generate,
         &serde_json::from_str(include_str!(
-            "../../../../../../fixtures/api/requests/ollama.generate.stream.json"
+            "../../../../../../fixtures/api-compat/requests/ollama.generate.stream.json"
         ))
         .unwrap(),
     );
@@ -187,7 +187,7 @@ fn ollama_generation_plans_map_controls_and_refuse_the_rest() {
     let chat = ollama_plan(
         Chat,
         &serde_json::from_str(include_str!(
-            "../../../../../../fixtures/api/requests/ollama.chat.json"
+            "../../../../../../fixtures/api-compat/requests/ollama.chat.json"
         ))
         .unwrap(),
     );
@@ -202,7 +202,7 @@ fn ollama_generation_plans_map_controls_and_refuse_the_rest() {
     let chat_stream = ollama_plan(
         Chat,
         &serde_json::from_str(include_str!(
-            "../../../../../../fixtures/api/requests/ollama.chat.stream.json"
+            "../../../../../../fixtures/api-compat/requests/ollama.chat.stream.json"
         ))
         .unwrap(),
     );
@@ -215,7 +215,7 @@ fn ollama_generation_plans_map_controls_and_refuse_the_rest() {
     let python_default = ollama_plan(
         Chat,
         &serde_json::from_str(include_str!(
-            "../../../../../../fixtures/api/requests/ollama.chat.python-default.json"
+            "../../../../../../fixtures/api-compat/requests/ollama.chat.python-default.json"
         ))
         .unwrap(),
     );
@@ -311,7 +311,7 @@ fn ollama_python_client_default_chat_request_is_neutral() {
     // Captured from ollama-python 0.6.3's `Client.chat` default kwargs:
     // the client always sends `tools: []`, which must read as "no tools".
     let body: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../../fixtures/api/requests/ollama.chat.python-default.json"
+        "../../../../../../fixtures/api-compat/requests/ollama.chat.python-default.json"
     ))
     .expect("python-default request fixture");
     let request = protocols::OllamaGeneration::parse(
@@ -495,17 +495,17 @@ fn ollama_first_token_stop_is_stop_and_counts_the_terminal_token() {
 fn ollama_error_fixtures_match_the_error_envelope() {
     for (fixture, expected) in [
         (
-            include_str!("../../../../../../fixtures/api/errors/ollama.unknown-model.json"),
+            include_str!("../../../../../../fixtures/api-compat/errors/ollama.unknown-model.json"),
             (404, "model 'nope' not found"),
         ),
         (
             include_str!(
-                "../../../../../../fixtures/api/errors/ollama.unsupported-option.json"
+                "../../../../../../fixtures/api-compat/errors/ollama.unsupported-option.json"
             ),
             (400, "num_ctx is not supported"),
         ),
         (
-            include_str!("../../../../../../fixtures/api/errors/ollama.assistant-prefill.json"),
+            include_str!("../../../../../../fixtures/api-compat/errors/ollama.assistant-prefill.json"),
             (400, "assistant prefill is not supported on /api/chat"),
         ),
     ] {
@@ -828,7 +828,7 @@ fn responses_failed_status_is_a_terminal_event_under_200() {
     assert!(!reply.contains("data: [DONE]"), "{reply}");
 }
 
-/// The generic Responses fallback has no live
+/// Review 394 note 3: the generic Responses fallback has no live
 /// `ResponsesStream`, so it cannot know the next ordered ordinal. It still
 /// writes the reference schema's `sequence_number` (0, the first event of
 /// the stream); the previous docs claimed the field was absent.
@@ -1427,7 +1427,7 @@ fn responses_channel_markers_agree_with_the_streamed_answer() {
     };
 
     // `hi` + `<|channel>` + `thought` + `<channel|>` + `answer`, the step
-    // pair the earlier check probed: the visible prefix is already published when
+    // pair the review probed: the visible prefix is already published when
     // the close arrives, so it must be part of the buffered answer.
     let ids = [1u32, 2, 91, 4, 92, 6];
     let mut state = 0usize;

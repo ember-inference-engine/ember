@@ -1157,7 +1157,7 @@ fn admission_mode_predicate_and_default() {
     assert_eq!(
         AdmissionMode::default(),
         AdmissionMode::Continuous,
-        "the continuous-admission flip installs continuous as the default"
+        "the continuous-admission flip installs continuous as the default (docs/481)"
     );
 }
 
@@ -1211,6 +1211,38 @@ fn a_cohort_waits_for_the_running_waves_first_live_lane() {
     });
     assert_eq!(world.pending_joins(), 1);
     assert_eq!(world.outstanding_initial(), None);
+}
+
+#[test]
+fn initial_start_survives_every_rank_leaving_before_the_front_waits() {
+    let mut world = WorldAdmission::with_timeout(4, Duration::from_secs(5));
+    assert_eq!(
+        world.announce_cohort(8, 1, &[false]).unwrap(),
+        CohortKind::Initial
+    );
+    for result in enter_all(&world, 8) {
+        result.unwrap();
+    }
+    for rank in 0..4 {
+        world.leave_wave(rank, 8).unwrap();
+    }
+    world.forget_wave(8);
+
+    // Dispatch has already answered; the late collector needs no further wake.
+    world.timeout = Duration::ZERO;
+    world.await_initial_started(8).unwrap();
+    let error = world.await_initial_started(9).expect_err("unknown wave");
+    assert_eq!(world.await_initial_started(8), Err(error), "abort wins");
+}
+
+#[test]
+fn initial_start_is_not_the_announcement() {
+    let world = WorldAdmission::with_timeout(2, Duration::ZERO);
+    assert_eq!(
+        world.announce_cohort(8, 1, &[false]).unwrap(),
+        CohortKind::Initial
+    );
+    assert!(world.await_initial_started(8).is_err());
 }
 
 /// An announced next initial wave must not keep a finishing wave alive: if
@@ -2059,6 +2091,11 @@ fn run_staggered_restart(
                     world.leave_wave(rank, 1)?;
                     world.enter_wave(rank, 2)?;
                 } else {
+                    // Do not leave until rank 0 is blocked entering wave 2.
+                    // That is the production ordering: one rank reaches its
+                    // next dispatch loop while a peer is still finishing the
+                    // old one. It is the window in which the old round can
+                    // outlive its wave.
                     world.wait_for_park("rank 0 entering wave 2", |s| {
                         s.phases[0] == Phase::Starting(2)
                     });
@@ -2327,9 +2364,15 @@ fn atomic_mirrors_stay_in_sync_across_every_state_transition() {
         let expected_drain = !s.deferred.is_empty() && s.deferred.iter().all(|p| *p);
         assert_eq!(w.drain_waiting_flag.load(Ordering::Acquire), expected_drain);
         for r in 0..w.degree {
-            assert_eq!(w.live_mirror[r].load(Ordering::Acquire), s.live[r]);
-            assert_eq!(w.deferred_mirror[r].load(Ordering::Acquire), s.deferred[r]);
-            assert_eq!(w.finished_mirror[r].load(Ordering::Acquire), s.finished[r]);
+            assert_eq!(w.rank_slots[r].live.load(Ordering::Acquire), s.live[r]);
+            assert_eq!(
+                w.rank_slots[r].deferred.load(Ordering::Acquire),
+                s.deferred[r]
+            );
+            assert_eq!(
+                w.rank_slots[r].finished.load(Ordering::Acquire),
+                s.finished[r]
+            );
         }
     };
 
@@ -2439,4 +2482,720 @@ fn an_admission_spin_decides_whether_an_early_rank_parks() {
         assert!(early.join().unwrap() >= 1, "the early rank parked");
         assert_eq!(late, 0, "the last arrival never parks");
     });
+}
+
+/// Regression for #998 (c93387 C64 stall on `package-p1387s60`): while slots
+/// are occupied (`resident > 0`), join cohorts queued behind the head in
+/// `state.joins` have already been delivered to every rank, so their
+/// `delivered` flag must be recorded on the first boundary that observes all
+/// their lanes. Otherwise, waiting longer than `ANNOUNCE_DEADLINE` (30 s) in a
+/// busy FIFO queue causes `expire_undelivered` to falsely abort the world even
+/// though the front delivered every lane immediately.
+#[test]
+fn queued_cohorts_delivered_while_busy_do_not_expire_past_announce_deadline() {
+    let degree = 4;
+    let mut world = WorldAdmission::with_deadlines(degree, Duration::from_secs(5), Duration::MAX);
+    world.announce_initial(1, 4, &[false; 4]).unwrap();
+    start_initial_on_idle_ranks(&world, 1);
+    for rank in 0..degree {
+        world.set_live(rank, 4);
+    }
+
+    // Queue multiple join cohorts behind 4 occupied slots (waves 1040..=1042),
+    // all already delivered to every rank.
+    let waves = [(1040u64, 2usize), (1041, 2), (1042, 1)];
+    let mut local = BTreeSet::new();
+    for &(wave, lanes) in &waves {
+        assert!(world.announce_join(wave, lanes, &vec![false; lanes]));
+        local.extend(keys(wave, lanes));
+    }
+
+    let run_boundary = |world: &WorldAdmission, step: u64, free: usize, local: &BTreeSet<LaneKey>| {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..degree)
+                .map(|rank| {
+                    scope.spawn(move || {
+                        world.boundary(rank, step, free, local, JoinPeers { decoding: true })
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        })
+    };
+    let run_confirm =
+        |world: &WorldAdmission, step: u64, admitted: &[LaneKey]| -> Vec<Result<Confirmation>> {
+            let results: Vec<_> = admitted.iter().map(|&k| (k, Outcome::Admitted)).collect();
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..degree)
+                    .map(|rank| {
+                        let results = results.clone();
+                        scope.spawn(move || world.confirm(rank, step, &results))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .collect::<Vec<_>>()
+            })
+        };
+
+    // Step 0: every rank holds all lanes of waves 1040..=1042 while all 4
+    // slots are occupied (`free == 0`). Every cohort is observed delivered.
+    for res in run_boundary(&world, 0, 0, &local) {
+        let d = res.expect("step 0 boundary succeeds");
+        assert!(d.joins_pending && d.admit.is_empty());
+    }
+    for res in run_confirm(&world, 0, &[]) {
+        res.expect("step 0 empty confirm succeeds");
+    }
+
+    // Age every queued cohort past `announce_deadline` (simulating >30 s of
+    // legitimate FIFO wait under C64 saturation on 4 slots).
+    world.announce_deadline = Duration::from_millis(50);
+    {
+        let mut state = world.lock();
+        for cohort in state.joins.iter_mut() {
+            cohort.announced_at -= world.announce_deadline + Duration::from_nanos(1);
+        }
+    }
+
+    // Step 1: still `free == 0` past `announce_deadline`; none of the already
+    // delivered cohorts (including non-front wave 1041) may expire.
+    for res in run_boundary(&world, 1, 0, &local) {
+        let d = res.expect("already-delivered queued cohorts must not expire while busy");
+        assert!(d.joins_pending && d.admit.is_empty());
+    }
+    for res in run_confirm(&world, 1, &[]) {
+        res.expect("step 1 empty confirm succeeds");
+    }
+    assert!(world.aborted_reason().is_none());
+
+    // Drain the aged cohorts one slot at a time and verify strict FIFO
+    // admission and confirmation across boundaries and confirms.
+    let expected_fifo = [
+        LaneKey::new(1040, 0),
+        LaneKey::new(1040, 1),
+        LaneKey::new(1041, 0),
+        LaneKey::new(1041, 1),
+        LaneKey::new(1042, 0),
+    ];
+    for (idx, expected_key) in expected_fifo.iter().enumerate() {
+        let step = 2 + idx as u64;
+        let decisions = run_boundary(&world, step, 1, &local);
+        for res in decisions {
+            let d = res.expect("FIFO admission of aged delivered cohort succeeds");
+            assert_eq!(d.admit, vec![*expected_key]);
+        }
+        for res in run_confirm(&world, step, &[*expected_key]) {
+            let c = res.expect("confirm succeeds while later aged cohorts remain queued");
+            assert_eq!(c.admitted, vec![*expected_key]);
+        }
+        local.remove(expected_key);
+    }
+    assert_eq!(world.pending_joins(), 0);
+    assert!(world.aborted_reason().is_none());
+}
+
+/// The dead-front fail-safe still applies to a non-front cohort whose lanes
+/// genuinely failed to reach every rank within `announce_deadline`.
+#[test]
+fn undelivered_non_front_cohort_still_expires_after_announce_deadline() {
+    let degree = 4;
+    let mut world = WorldAdmission::with_deadlines(degree, Duration::from_secs(5), Duration::MAX);
+    world.announce_initial(1, 4, &[false; 4]).unwrap();
+    start_initial_on_idle_ranks(&world, 1);
+    for rank in 0..degree {
+        world.set_live(rank, 4);
+    }
+    assert!(world.announce_join(2, 1, &[false]));
+    assert!(world.announce_join(3, 1, &[false]));
+
+    let full: BTreeSet<LaneKey> = [LaneKey::new(2, 0), LaneKey::new(3, 0)].into();
+    let missing_wave_3: BTreeSet<LaneKey> = [LaneKey::new(2, 0)].into();
+
+    let run_step = |world: &WorldAdmission, step: u64| {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..degree)
+                .map(|rank| {
+                    let local = if rank == degree - 1 {
+                        &missing_wave_3
+                    } else {
+                        &full
+                    };
+                    scope.spawn(move || {
+                        world.boundary(rank, step, 0, local, JoinPeers { decoding: true })
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        })
+    };
+
+    for res in run_step(&world, 0) {
+        let d = res.expect("step 0 before deadline succeeds");
+        assert!(d.joins_pending && d.admit.is_empty());
+    }
+    world.announce_deadline = Duration::from_millis(50);
+    {
+        let mut state = world.lock();
+        for cohort in state.joins.iter_mut() {
+            cohort.announced_at -= world.announce_deadline + Duration::from_nanos(1);
+        }
+    }
+    for res in run_step(&world, 1) {
+        let err = res
+            .expect_err("truly undelivered non-front cohort must abort")
+            .to_string();
+        assert!(
+            err.contains("wave 3 was announced") && err.contains("did not reach every rank"),
+            "unexpected abort reason: {err}"
+        );
+    }
+    assert!(world.aborted_reason().is_some());
+}
+
+/// Marking a later cohort delivered must never let it leapfrog an undelivered
+/// head cohort, and a drained boundary still admits only the contiguous FIFO
+/// prefix whose lanes are present on this boundary.
+#[test]
+fn delivered_later_cohort_preserves_fifo_behind_undelivered_head_and_on_drain() {
+    let degree = 2;
+    let world = WorldAdmission::with_deadlines(degree, Duration::from_secs(5), Duration::MAX);
+    world.announce_initial(1, 2, &[false; 2]).unwrap();
+    start_initial_on_idle_ranks(&world, 1);
+    for rank in 0..degree {
+        world.set_live(rank, 2);
+    }
+    assert!(world.announce_join(2, 1, &[false]));
+    assert!(world.announce_join(3, 1, &[false]));
+
+    let both: BTreeSet<LaneKey> = [LaneKey::new(2, 0), LaneKey::new(3, 0)].into();
+    let only_wave_2: BTreeSet<LaneKey> = [LaneKey::new(2, 0)].into();
+    let only_wave_3: BTreeSet<LaneKey> = [LaneKey::new(3, 0)].into();
+
+    // Step 0: wave 3 reached both ranks while head wave 2 is missing on rank 1.
+    // Wave 3 is recorded delivered, but FIFO prevents admitting wave 3 ahead of wave 2.
+    let (d0, d1) = boundary_pair(&world, 0, 2, &both, &only_wave_3);
+    assert!(d0.unwrap().admit.is_empty());
+    assert!(d1.unwrap().admit.is_empty());
+
+    // At one fixed observation time, only the delivered wave is past its
+    // grace. Scheduling either rank later must not age the missing FIFO head.
+    {
+        let mut state = world.lock();
+        let grace = Duration::from_millis(50);
+        let now = state.joins[0].announced_at;
+        state.joins[1].announced_at = now - grace - Duration::from_nanos(1);
+        assert!(world.expire_undelivered_at(&mut state, grace, now).is_none());
+    }
+    let (d0, d1) = boundary_pair(&world, 1, 2, &both, &only_wave_3);
+    assert!(d0.unwrap().admit.is_empty());
+    assert!(d1.unwrap().admit.is_empty());
+
+    // Step 2: world drains (`resident == 0`), wave 2 is now on both ranks,
+    // while wave 3 is temporarily omitted from rank 1's `local`. Even though
+    // wave 3 was previously marked `delivered`, the drained boundary must only
+    // reserve cohorts present in `round.local` on this boundary (wave 2 only).
+    for rank in 0..degree {
+        world.set_live(rank, 0);
+    }
+    let (d0, d1) = boundary_pair(&world, 2, 4, &both, &only_wave_2);
+    assert_eq!(d0.unwrap().admit, vec![LaneKey::new(2, 0)]);
+    assert_eq!(d1.unwrap().admit, vec![LaneKey::new(2, 0)]);
+    let (c0, c1) = confirm_pair(
+        &world,
+        2,
+        &[(LaneKey::new(2, 0), Outcome::Admitted)],
+        &[(LaneKey::new(2, 0), Outcome::Admitted)],
+    );
+    assert_eq!(c0.unwrap().admitted, vec![LaneKey::new(2, 0)]);
+    assert_eq!(c1.unwrap().admitted, vec![LaneKey::new(2, 0)]);
+
+    // Step 3: wave 3 is present on both ranks and admits cleanly.
+    let (d0, d1) = boundary_pair(&world, 3, 4, &only_wave_3, &only_wave_3);
+    assert_eq!(d0.unwrap().admit, vec![LaneKey::new(3, 0)]);
+    assert_eq!(d1.unwrap().admit, vec![LaneKey::new(3, 0)]);
+    let (c0, c1) = confirm_pair(
+        &world,
+        3,
+        &[(LaneKey::new(3, 0), Outcome::Admitted)],
+        &[(LaneKey::new(3, 0), Outcome::Admitted)],
+    );
+    assert_eq!(c0.unwrap().admitted, vec![LaneKey::new(3, 0)]);
+    assert_eq!(c1.unwrap().admitted, vec![LaneKey::new(3, 0)]);
+    assert_eq!(world.pending_joins(), 0);
+}
+
+#[test]
+fn lockfree_quiet_fast_path_runs_tp4_burst_and_confirm_exact() {
+    let degree = 4;
+    let steps = 500u64;
+    let world = WorldAdmission::with_timeout(degree, Duration::from_secs(5));
+    world.announce_initial(1, 2, &[false, false]).unwrap();
+    for res in enter_all(&world, 1) {
+        res.unwrap();
+    }
+    for rank in 0..degree {
+        world.set_live(rank, 2);
+    }
+    let held = BTreeSet::new();
+    let peers = JoinPeers { decoding: true };
+    // Step 0 is a real boundary; after all 4 ranks depart, `quiet_fast` is armed for step 1.
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..degree)
+            .map(|rank| {
+                let held = &held;
+                let world = &world;
+                scope.spawn(move || {
+                    let d = world.boundary(rank, 0, 8, held, peers).unwrap();
+                    assert!(!d.quiet);
+                    let c = world.confirm(rank, 0, &[]).unwrap();
+                    assert_eq!(c.epoch, 0);
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    });
+    assert_ne!(
+        world.quiet_fast.load(Ordering::Acquire),
+        0,
+        "quiet_fast should be armed once every rank departed step 0"
+    );
+    // Run 500 quiet steps across 4 ranks concurrently (without external step barrier,
+    // exercising both lock-free step advance and any slow-path peer-wait fallback).
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..degree)
+            .map(|rank| {
+                let held = &held;
+                let world = &world;
+                scope.spawn(move || {
+                    for step in 1..=steps {
+                        let d = world.boundary(rank, step, 8, held, peers).unwrap();
+                        assert!(d.quiet, "rank {rank} step {step} must be quiet");
+                        assert_eq!(d.peers, peers);
+                        assert!(d.admit.is_empty());
+                        assert_eq!(d.epoch, 0);
+                        let c = world.confirm(rank, step, &[]).unwrap();
+                        assert_eq!(c.epoch, 0);
+                        assert!(c.admitted.is_empty());
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    });
+    assert_eq!(world.quiet_steps(), steps * degree as u64);
+    assert_eq!(world.epoch(), 0);
+    assert!(world.aborted_reason().is_none());
+}
+
+#[test]
+fn lockfree_quiet_fast_freezes_mid_step_and_clears_unconsumed_on_join() {
+    let degree = 4;
+    let world = WorldAdmission::with_timeout(degree, Duration::from_secs(5));
+    world.announce_initial(1, 1, &[false]).unwrap();
+    for res in enter_all(&world, 1) {
+        res.unwrap();
+    }
+    for rank in 0..degree {
+        world.set_live(rank, 1);
+    }
+    let empty = BTreeSet::new();
+    let peers = JoinPeers { decoding: true };
+
+    // Step 0 real boundary arms `quiet_fast` for step 1.
+    std::thread::scope(|scope| {
+        let hs: Vec<_> = (0..degree)
+            .map(|r| {
+                let world = &world;
+                let empty = &empty;
+                scope.spawn(move || world.boundary(r, 0, 8, empty, peers).unwrap())
+            })
+            .collect();
+        for h in hs {
+            assert!(!h.join().unwrap().quiet);
+        }
+    });
+    assert_ne!(world.quiet_fast.load(Ordering::Acquire), 0);
+
+    // Step 1 consumed by all 4 ranks lock-free -> `quiet_fast` advances to (step=2, mask=0).
+    for r in 0..degree {
+        let d = world.boundary(r, 1, 8, &empty, peers).unwrap();
+        assert!(d.quiet);
+        assert_eq!(world.confirm(r, 1, &[]).unwrap().epoch, 0);
+    }
+    assert_eq!(
+        world.quiet_fast.load(Ordering::Acquire) >> QUIET_STEP_SHIFT,
+        2
+    );
+
+    // Subcase A: unconsumed step 2 is cleared by `announce_join`, so ALL ranks take a real boundary.
+    assert!(world.announce_join(2, 1, &[false]));
+    assert_eq!(world.quiet_fast.load(Ordering::Acquire), 0);
+    let join2 = BTreeSet::from([LaneKey::new(2, 0)]);
+    std::thread::scope(|scope| {
+        let hs: Vec<_> = (0..degree)
+            .map(|r| {
+                let world = &world;
+                let join2 = &join2;
+                scope.spawn(move || {
+                    let d = world.boundary(r, 2, 8, join2, peers).unwrap();
+                    assert!(!d.quiet, "unconsumed step 2 must become a real boundary");
+                    assert_eq!(d.admit, vec![LaneKey::new(2, 0)]);
+                    let c = world
+                        .confirm(r, 2, &[(LaneKey::new(2, 0), Outcome::Admitted)])
+                        .unwrap();
+                    assert_eq!(c.epoch, 1);
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+    });
+    assert_eq!(world.epoch(), 1);
+
+    // Step 3 real empty boundary re-arms `quiet_fast` for step 4.
+    std::thread::scope(|scope| {
+        let hs: Vec<_> = (0..degree)
+            .map(|r| {
+                let world = &world;
+                let empty = &empty;
+                scope.spawn(move || world.boundary(r, 3, 8, empty, peers).unwrap())
+            })
+            .collect();
+        for h in hs {
+            assert!(!h.join().unwrap().quiet);
+        }
+    });
+    assert_eq!(
+        world.quiet_fast.load(Ordering::Acquire) >> QUIET_STEP_SHIFT,
+        4
+    );
+
+    // Subcase B: Rank 0 consumes step 4 lock-free BEFORE `announce_join` arrives.
+    // Step 4 MUST stay frozen as quiet for ranks 1..3; step 5 adopts join 3.
+    let d0 = world.boundary(0, 4, 8, &empty, peers).unwrap();
+    assert!(d0.quiet);
+    assert_eq!(d0.epoch, 1);
+    assert!(world.announce_join(3, 1, &[false]));
+    assert_eq!(world.quiet_fast.load(Ordering::Acquire), 0);
+    let join3 = BTreeSet::from([LaneKey::new(3, 0)]);
+    for r in 1..degree {
+        let d = world.boundary(r, 4, 8, &join3, peers).unwrap();
+        assert!(d.quiet, "rank {r} must observe frozen quiet step 4");
+        assert_eq!(d.epoch, 1);
+        assert_eq!(world.confirm(r, 4, &[]).unwrap().epoch, 1);
+    }
+    assert_eq!(world.confirm(0, 4, &[]).unwrap().epoch, 1);
+    std::thread::scope(|scope| {
+        let hs: Vec<_> = (0..degree)
+            .map(|r| {
+                let world = &world;
+                let join3 = &join3;
+                scope.spawn(move || {
+                    let d = world.boundary(r, 5, 8, join3, peers).unwrap();
+                    assert!(!d.quiet, "step 5 must take a real boundary for join 3");
+                    assert_eq!(d.admit, vec![LaneKey::new(3, 0)]);
+                    let c = world
+                        .confirm(r, 5, &[(LaneKey::new(3, 0), Outcome::Admitted)])
+                        .unwrap();
+                    assert_eq!(c.epoch, 2);
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+    });
+    assert_eq!(world.epoch(), 2);
+    assert!(world.aborted_reason().is_none());
+}
+
+#[test]
+fn lockfree_quiet_fast_aborts_cleanly_and_wide_world_falls_back() {
+    // 1. Abort seals both `quiet_fast` and `confirm_fast` immediately.
+    let world = WorldAdmission::with_timeout(2, Duration::from_secs(5));
+    world.announce_initial(1, 1, &[false]).unwrap();
+    for res in enter_all(&world, 1) {
+        res.unwrap();
+    }
+    set_live_all(&world);
+    let empty = BTreeSet::new();
+    let (d0, d1) = boundary_pair(&world, 0, 4, &empty, &empty);
+    assert!(!d0.unwrap().quiet);
+    assert!(!d1.unwrap().quiet);
+    assert_ne!(world.quiet_fast.load(Ordering::Acquire), 0);
+    world.abort("boom");
+    assert_eq!(world.quiet_fast.load(Ordering::Acquire), 0);
+    assert_eq!(world.confirm_fast.load(Ordering::Acquire), 0);
+    assert!(world
+        .boundary(0, 1, 4, &empty, JoinPeers::default())
+        .unwrap_err()
+        .0
+        .contains("boom"));
+    assert!(world.confirm(0, 0, &[]).unwrap_err().0.contains("boom"));
+
+    // 2. Wide world (degree 16 > MAX_QUIET_FAST_DEGREE) works transparently on mutex path.
+    let wide = WorldAdmission::with_timeout(16, Duration::from_secs(5));
+    wide.announce_initial(1, 1, &[false]).unwrap();
+    for res in enter_all(&wide, 1) {
+        res.unwrap();
+    }
+    for r in 0..16 {
+        wide.set_live(r, 1);
+    }
+    for step in 0..=3u64 {
+        std::thread::scope(|scope| {
+            let hs: Vec<_> = (0..16)
+                .map(|r| {
+                    let wide = &wide;
+                    let empty = &empty;
+                    scope.spawn(move || {
+                        let d = wide
+                            .boundary(r, step, 4, empty, JoinPeers { decoding: true })
+                            .unwrap();
+                        assert_eq!(d.quiet, step > 0);
+                        let c = wide.confirm(r, step, &[]).unwrap();
+                        assert_eq!(c.epoch, 0);
+                    })
+                })
+                .collect();
+            for h in hs {
+                h.join().unwrap();
+            }
+        });
+    }
+    assert_eq!(wide.quiet_fast.load(Ordering::Acquire), 0);
+    assert_eq!(wide.quiet_steps(), 16 * 3);
+}
+
+#[test]
+fn lockfree_quiet_fast_concurrent_front_join_stress() {
+    let degree = 4;
+    let total_steps = 160u64;
+    let total_joins = 16u64;
+    let world = Arc::new(WorldAdmission::with_timeout(degree, Duration::from_secs(5)));
+    world.announce_initial(1, 1, &[false]).unwrap();
+    for res in enter_all(&world, 1) {
+        res.unwrap();
+    }
+    for r in 0..degree {
+        world.set_live(r, 1);
+    }
+    let delivered = Arc::new(Mutex::new(BTreeSet::<LaneKey>::new()));
+    let step_barrier = Arc::new(std::sync::Barrier::new(degree));
+    let front_delivered_all = std::sync::Barrier::new(degree + 1);
+    let decisions: Vec<Mutex<Vec<Decision>>> = (0..degree).map(|_| Mutex::new(Vec::new())).collect();
+
+    std::thread::scope(|scope| {
+        let front_world = Arc::clone(&world);
+        let front_delivered = Arc::clone(&delivered);
+        let delivered_all = &front_delivered_all;
+        let front = scope.spawn(move || {
+            for idx in 0..total_joins {
+                let wave = 2 + idx;
+                std::thread::yield_now();
+                let kind = front_world.announce_cohort(wave, 1, &[false]).unwrap();
+                assert_eq!(kind, CohortKind::Join);
+                front_delivered.lock().unwrap().insert(LaneKey::new(wave, 0));
+            }
+            delivered_all.wait();
+        });
+
+        let ranks: Vec<_> = (0..degree)
+            .map(|rank| {
+                let world = Arc::clone(&world);
+                let delivered = Arc::clone(&delivered);
+                let barrier = Arc::clone(&step_barrier);
+                let log = &decisions[rank];
+                let delivered_all = &front_delivered_all;
+                scope.spawn(move || {
+                    for step in 0..total_steps {
+                        // Keep the concurrent portion, but give every singleton a
+                        // real boundary after publication even if the front ran last.
+                        if step == total_steps - total_joins {
+                            delivered_all.wait();
+                        }
+                        let held = delivered.lock().unwrap().clone();
+                        let d = world
+                            .boundary(rank, step, 32, &held, JoinPeers { decoding: true })
+                            .unwrap();
+                        let results: Vec<_> =
+                            d.admit.iter().map(|&key| (key, Outcome::Admitted)).collect();
+                        let c = world.confirm(rank, step, &results).unwrap();
+                        assert_eq!(c.admitted, d.admit);
+                        log.lock().unwrap().push(d);
+                        barrier.wait();
+                    }
+                })
+            })
+            .collect();
+
+        front.join().unwrap();
+        for handle in ranks {
+            handle.join().unwrap();
+        }
+    });
+
+    assert_eq!(world.epoch(), total_joins);
+    assert_eq!(world.pending_joins(), 0);
+    assert!(world.aborted_reason().is_none());
+    let base = decisions[0].lock().unwrap();
+    for (rank, log) in decisions.iter().enumerate().skip(1) {
+        assert_eq!(
+            *log.lock().unwrap(),
+            *base,
+            "rank {rank} must observe the exact same decision sequence as rank 0"
+        );
+    }
+}
+
+/// Above `refill::WIDTH` (`resident >= 16`) with `peers.decoding == true`,
+/// consecutive fresh single-lane HTTP arrivals delivered on every rank are
+/// coalesced in strict FIFO order up to `busy_join_limit` (using the leader's
+/// measured short-turn admission cost once observed), stopping cleanly at any
+/// undelivered gap and handling partial retries without losing FIFO order.
+#[test]
+fn busy_wide_wave_admits_delivered_singleton_fifo_prefix_up_to_measured_turn_limit() {
+    let world = WorldAdmission::with_timeout(4, Duration::from_secs(5));
+    world.announce_initial(1, 56, &[false; 56]).unwrap();
+    start_initial_on_idle_ranks(&world, 1);
+    for rank in 0..4 {
+        world.set_live(rank, 56);
+    }
+    let waves: Vec<LaneKey> = (2..=9).map(|w| LaneKey::new(w, 0)).collect();
+    for &key in &waves {
+        assert!(world.announce_join(key.wave, 1, &[false]));
+    }
+    let run_step = |step: u64,
+                    held_per_rank: &[BTreeSet<LaneKey>; 4],
+                    retry_key: Option<LaneKey>|
+     -> (Decision, Confirmation) {
+        let mut decisions = Vec::with_capacity(4);
+        let mut confirmations = Vec::with_capacity(4);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (rank, held_rank) in held_per_rank.iter().enumerate() {
+                let held = held_rank.clone();
+                let world_ref = &world;
+                handles.push(scope.spawn(move || {
+                    let d = world_ref
+                        .boundary(rank, step, 8, &held, JoinPeers { decoding: true })
+                        .unwrap();
+                    let results: Vec<_> = d
+                        .admit
+                        .iter()
+                        .map(|&k| {
+                            let outcome = if Some(k) == retry_key && rank == 2 {
+                                Outcome::Retry
+                            } else {
+                                Outcome::Admitted
+                            };
+                            (k, outcome)
+                        })
+                        .collect();
+                    let c = world_ref.confirm(rank, step, &results).unwrap();
+                    (d, c)
+                }));
+            }
+            for h in handles {
+                let (d, c) = h.join().unwrap();
+                decisions.push(d);
+                confirmations.push(c);
+            }
+        });
+        for rank in 1..4 {
+            assert_eq!(decisions[rank], decisions[0]);
+            assert_eq!(confirmations[rank], confirmations[0]);
+        }
+        (decisions.remove(0), confirmations.remove(0))
+    };
+
+    // Two turns fit the ordinary 101.8 ms budget; at 56 resident lanes
+    // the third fresh FIFO reservation need not wait a decode round.
+    let all: BTreeSet<LaneKey> = waves.iter().copied().collect();
+    let held_all = [all.clone(), all.clone(), all.clone(), all.clone()];
+    let (d0, c0) = run_step(0, &held_all, None);
+    assert_eq!(d0.admit, waves[..3]);
+    assert_eq!(d0.width_deferred, 5);
+    assert_eq!(c0.admitted, waves[..3]);
+
+    // Only w5 is delivered on all ranks. Do not use a credit to cross
+    // the missing w6 or pull w7 forward.
+    let mut rem: BTreeSet<LaneKey> = waves[3..].iter().copied().collect();
+    let mut rank3_missing_w6 = rem.clone();
+    rank3_missing_w6.remove(&waves[4]);
+    let held_gap = [rem.clone(), rem.clone(), rem.clone(), rank3_missing_w6];
+    let (d1, c1) = run_step(1, &held_gap, None);
+    assert_eq!(d1.admit, vec![waves[3]]);
+    assert_eq!(d1.width_deferred, 0);
+    assert_eq!(c1.admitted, vec![waves[3]]);
+    rem.remove(&waves[3]);
+
+    // Step 2: leader publishes measured Blackwell short-turn cost (12 ms ->
+    // 101.8 / 12 = 8 turns). The remaining four fit the original budget;
+    // rank 2 retries w6 while w7..w9 settle normally.
+    world.observe_join_turn_cost_us(12_000);
+    let held_rem = [rem.clone(), rem.clone(), rem.clone(), rem.clone()];
+    let (d2, c2) = run_step(2, &held_rem, Some(waves[4]));
+    assert_eq!(d2.admit, waves[4..].to_vec());
+    assert_eq!(d2.width_deferred, 0);
+    assert_eq!(c2.retry, vec![waves[4]]);
+    assert_eq!(c2.admitted, waves[5..]);
+
+    // Step 3: retried w6 finishes cleanly on the next boundary.
+    let only_w6: BTreeSet<LaneKey> = [waves[4]].into_iter().collect();
+    let held_w6 = [
+        only_w6.clone(),
+        only_w6.clone(),
+        only_w6.clone(),
+        only_w6.clone(),
+    ];
+    let (d3, c3) = run_step(3, &held_w6, None);
+    assert_eq!(d3.admit, vec![waves[4]]);
+    assert_eq!(c3.admitted, vec![waves[4]]);
+    assert_eq!(world.pending_joins(), 0);
+    assert_eq!(world.epoch(), 8);
+}
+
+#[test]
+fn busy_join_limit_scales_above_sixty_four_while_keeping_narrow_fleets_unchanged() {
+    // At resident + eligible <= 64, behavior stays bit-identical to the legacy rule.
+    assert_eq!(busy_join_limit_with_cost(16, 16, 36_000), 3);
+    assert_eq!(busy_join_limit_with_cost(32, 32, 36_000), 3);
+    assert_eq!(busy_join_limit_with_cost(60, 4, 89_000), 1);
+    assert_eq!(busy_join_limit_with_cost(48, 16, 89_000), 1);
+
+    // Above 64 total lanes, admission scales to >= 32 (or ceil(fleet / 16))
+    // so C128-C512 fleets replenish finished turns instead of starving at 1/step.
+    assert_eq!(busy_join_limit_with_cost(60, 5, 89_000), 5);
+    assert_eq!(busy_join_limit_with_cost(80, 176, 89_000), 32);
+    assert_eq!(busy_join_limit_with_cost(200, 312, 89_000), 32);
+    assert_eq!(busy_join_limit_with_cost(512, 256, 89_000), 48);
+
+    // Drive WorldAdmission with 80 resident lanes and 40 eligible joiners (C120):
+    // 32 joiners admit in one FIFO boundary instead of 1.
+    let world = WorldAdmission::with_timeout(1, Duration::from_secs(5));
+    world.announce_initial(1, 80, &[false; 80]).unwrap();
+    world.enter_wave(0, 1).unwrap();
+    world.set_live(0, 80);
+    let burst = keys(2, 40);
+    assert!(world.announce_join(2, burst.len(), &[]));
+    let held: BTreeSet<LaneKey> = burst.iter().copied().collect();
+    let decision = world
+        .boundary(0, 1, 40, &held, JoinPeers { decoding: true })
+        .unwrap();
+    assert_eq!(decision.admit, burst[..32]);
+    assert_eq!(decision.width_deferred, 8);
 }

@@ -1,4 +1,4 @@
-//! ABI-4 completion-record **table reader** — the S1 piece
+//! ABI-4 completion-record **table reader** — the S1 piece of `docs/55` §7.
 //!
 //! The serving path reads a completion row in two places and neither reads all of it:
 //! `session::read_record_full` returns the eight header words, and
@@ -541,7 +541,7 @@ pub fn read_header(
 /// `completion_token_capacity`. Returns [`crate::mtp::Record`], the tree's
 /// single completion definition, after applying [`Record::check`] — so fields
 /// 8..15 are bounded before a caller sees them. The record is transport-valid,
-/// not necessarily *committable*: is the transaction that decides
+/// not necessarily *committable*: `docs/55` §4 is the transaction that decides
 /// that against a lane, a graph and a reserved length.
 pub fn read_record(
     buffer: &[u8],
@@ -700,7 +700,7 @@ pub fn read_record_or_no_sample(
 mod tests {
     use super::*;
 
-    /// The measured publisher record,:
+    /// The measured publisher record, `docs/10-inference-plan.md:252`:
     /// `1 7 54 2 -1 2 0 0 0 0 0 0 -1 53 0 1 -1 …`.
     const MEASURED: [i64; RECORD_WORDS] = [
         1, 7, 54, 2, -1, 2, 0, 0, 0, 0, 0, 0, -1, 53, 0, 1, -1, -1, -1, -1, -1, -1, -1, -1,
@@ -944,7 +944,7 @@ mod tests {
     #[test]
     fn the_measured_refusal_is_transport_valid() {
         // status 3 / error 72 is a *device* refusal: the reader must hand it on, and
-        // the state machine is what refuses to advance on it.
+        // `docs/55` §4's state machine is what refuses to advance on it.
         let (buf, layout) = one_row(&REFUSED);
         let rec = read_record(&buf, &layout, 0, 0).unwrap();
         assert_eq!((rec.status, rec.error), (3, 72));
@@ -954,12 +954,12 @@ mod tests {
 
     /// A speculative row: the fields the runtime does not read today.
     ///
-    /// These are the values a captured catalogue's second round scripts:
-    /// graph `speculative1x3`, drafts `[21, 22]` accepted, sample 23 —
-    /// as the device oracle emits them: generation 7, prompt 53,
+    /// These are the values `fixtures/mtp-catalog-and-rounds.json` scripts for its
+    /// second round — graph `speculative1x3`, drafts `[21, 22]` accepted, sample 23 —
+    /// as the device oracle emits them (`docs/55` §3.3/§4): generation 7, prompt 53,
     /// consumed 57, generated 5, emitted 3, offered 2, accepted 2, cursor 56, width 3.
     /// The sequence is not scripted by the fixture, so it is arbitrary here; the copy
-    /// mask is 0 because the oracle stages no copies.
+    /// mask is 0 because the oracle stages no copies (a `docs/55` §9 non-goal).
     #[test]
     fn a_speculative_row_reads_fields_8_to_15() {
         let words: [i64; RECORD_WORDS] = [
@@ -1095,7 +1095,7 @@ mod tests {
         let layout = RecordLayout::from_shape(&[2, 8]).unwrap();
         let mut buf = bytes_of(&[1, 7, 54, 2, -1, 2, 0, 0]);
         // Lane 1 is a *plausible* record: a reader that crossed the boundary would
-        // return generation 1, consumed 54, status 2... and look correct.
+        // return generation 1, consumed 54, status 2 ... and look correct.
         buf.extend(bytes_of(&[1, 7, 60, 8, 99, 2, 0, 0]));
         assert_eq!(
             read_record(&buf, &layout, 0, 0),
@@ -1450,7 +1450,7 @@ mod tests {
         }
     }
 
-    /// The measured publisher record from `MEASURED`:
+    /// The measured publisher record from `MEASURED` (docs/10:252):
     /// `gen=1 seq=7 consumed=54 generated=2 sampled=-1 status=2`, with the
     /// status-3 refusal word cleared. This is the real status-2 row the
     /// predicate must accept.
@@ -1469,7 +1469,7 @@ mod tests {
 
     #[test]
     fn state_transfer_refuses_a_consumed_endpoint_that_prefills_elsewhere() {
-        // Issue row 27: status 2 with consumed != prefix_len passes today, and
+        // Issue #402 row 27: status 2 with consumed != prefix_len passes today, and
         // the suffix then prefills at the wrong position.
         let row = transfer_header(1, 7, 128, 2, -1, 2);
         let facts = StateTransferFacts {

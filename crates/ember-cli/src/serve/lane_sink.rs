@@ -21,6 +21,7 @@
 //! ladder rungs still stage and launch in lockstep with the peers (so the launch
 //! sequence cannot split), but none of their bytes reach the client.
 
+use std::borrow::Cow;
 use std::io::Write;
 use std::net::TcpStream;
 use std::time::Duration;
@@ -200,6 +201,10 @@ impl Drop for LaneHolds {
 
 /// One lane's client, and the only door its bytes can leave through.
 pub(crate) struct LaneSink {
+    /// RAII rank-migration accounting guard for live Wide P2P lane rebalancing.
+    /// Declared BEFORE `conn` so drop order reverts router migration accounting
+    /// right before closing the TCP stream triggers `DpLaneLease::drop`.
+    rebalance_guard: Option<crate::rank_group::MigratedRankGuard>,
     conn: NetConn,
     /// The bounded SSE writer task once the header is committed. `None` on a
     /// buffered lane and before `start_batch_streams` attaches it.
@@ -222,6 +227,7 @@ pub(crate) struct LaneSink {
 impl LaneSink {
     pub(crate) fn new(conn: NetConn) -> Self {
         Self {
+            rebalance_guard: None,
             conn,
             out: None,
             holds: LaneHolds::default(),
@@ -229,6 +235,30 @@ impl LaneSink {
             staging: false,
             staged: Vec::new(),
             in_flight: false,
+        }
+    }
+
+    /// Record a live Wide P2P migration of this lane from `src_rank` to
+    /// `dst_rank`, keeping `DpRankAssigner` active counts exact across
+    /// subsequent arrivals, repeated migrations, normal completion, and early
+    /// client disconnects.
+    pub(crate) fn record_rank_migration(
+        &mut self,
+        world: &std::sync::Arc<crate::rank_group::RankWorld>,
+        src_rank: usize,
+        dst_rank: usize,
+    ) {
+        if src_rank == dst_rank {
+            return;
+        }
+        if let Some(guard) = self.rebalance_guard.as_mut() {
+            guard.move_to(dst_rank);
+        } else {
+            self.rebalance_guard = Some(crate::rank_group::MigratedRankGuard::new(
+                std::sync::Arc::clone(world),
+                src_rank,
+                dst_rank,
+            ));
         }
     }
 
@@ -477,13 +507,39 @@ impl LaneSink {
         closed
     }
 
+    /// Whether the client socket has disconnected.
+    ///
+    /// For a Linux `StreamMux`-backed streaming lane, the background I/O thread
+    /// monitors `POLLRDHUP`/`POLLHUP`/`POLLERR` and write errors, updating
+    /// `StreamOut::failed` so the GPU serving thread pays a single atomic load
+    /// with zero syscalls. For non-streaming, pre-stream, or fallback thread
+    /// writers, fall back to a non-blocking `MSG_PEEK` probe.
+    pub(crate) fn client_disconnected(&self) -> bool {
+        if let Some(out) = self.out.as_ref() {
+            if out.failed() {
+                if let Some(trace) = &self.conn.direct {
+                    trace.cut();
+                }
+                return true;
+            }
+            if out.is_mux() {
+                return false;
+            }
+        }
+        self.peer_closed()
+    }
+
     /// **The publication choke point.**
     ///
     /// Every lane byte is written here. While any [`LaneFact`] is held the
     /// frame is dropped and `Ok(())` is returned: the caller's publication was
     /// not an error, it is simply not this lane's to make yet. The plan that
     /// carries the fact releases it.
-    pub(crate) fn send(&mut self, route: LaneReplyRoute, frame: &[u8]) -> std::io::Result<()> {
+    pub(crate) fn send<'a>(
+        &mut self,
+        route: LaneReplyRoute,
+        frame: impl Into<Cow<'a, [u8]>>,
+    ) -> std::io::Result<()> {
         debug_assert!(
             !self.owed
                 || matches!(
@@ -496,7 +552,7 @@ impl LaneSink {
             self.holds.slot
         );
         self.assert_ordered(route);
-        self.write_gated(frame)
+        self.write_gated(frame.into())
     }
 
     /// No direct write may overtake a frame the publication thread has not
@@ -546,7 +602,15 @@ impl LaneSink {
             return self.stage_frame(frame);
         }
         match self.out.as_mut() {
-            Some(out) => out.send_frame(frame),
+            Some(out) => {
+                let result = out.send_frame(frame);
+                if result.is_err() {
+                    if let Some(trace) = &self.conn.direct {
+                        trace.cut();
+                    }
+                }
+                result
+            }
             None => {
                 let result = self.conn.write_all(&frame).and_then(|()| self.conn.flush());
                 drop(frame);
@@ -555,18 +619,28 @@ impl LaneSink {
         }
     }
 
-    fn write_gated(&mut self, frame: &[u8]) -> std::io::Result<()> {
+    fn write_gated(&mut self, frame: Cow<'_, [u8]>) -> std::io::Result<()> {
         if self.is_held() {
             return Ok(());
         }
         if self.staging {
-            return self.stage_frame(frame.to_vec());
+            return self.stage_frame(frame.into_owned());
         }
         let started = super::host_trace::armed().then(std::time::Instant::now);
         let written = match self.out.as_mut() {
-            Some(out) => out.write_all(frame),
+            // Like Write::write_all, an empty slice takes no queue slot.
+            Some(_) if frame.is_empty() => Ok(()),
+            Some(out) => {
+                let result = out.send_frame(frame.into_owned());
+                if result.is_err() {
+                    if let Some(trace) = &self.conn.direct {
+                        trace.cut();
+                    }
+                }
+                result
+            }
             None => {
-                self.conn.write_all(frame)?;
+                self.conn.write_all(&frame)?;
                 self.conn.flush()
             }
         };
@@ -597,7 +671,7 @@ impl LaneSink {
             &cors,
         );
         self.conn.mark_started();
-        if let Err(e) = self.send(route, &bytes) {
+        if let Err(e) = self.send(route, bytes) {
             crate::serve_log::err(format_args!(
                 "[  warn  ] client left before the response: {e}"
             ));
@@ -681,7 +755,7 @@ impl LaneSink {
                 retry_after,
                 &cors,
             );
-            wrote |= self.send(LaneReplyRoute::Terminal, &bytes).is_ok();
+            wrote |= self.send(LaneReplyRoute::Terminal, bytes).is_ok();
             self.conn.mark_started();
         }
         wrote

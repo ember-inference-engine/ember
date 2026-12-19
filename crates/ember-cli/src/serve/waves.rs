@@ -197,7 +197,7 @@ impl DeferredWave {
 /// zero free lanes while `drain_waiting` is true, and the front forms no new
 /// join cohorts. The cohort present at the park is finite, so the world reaches
 /// this gate after its drain — one cohort tail plus at most two boundaries, not
-/// the whole run (FLIPCHECK risk 5).
+/// the whole run (FLIPCHECK risk 5, docs/481 §3).
 ///
 /// Wave mode does not use this seam: its wave ends when the lanes drain, and
 /// [`Serving::run_deferred`] runs there.
@@ -265,7 +265,7 @@ pub(crate) fn cancel_gone_lane(lane: &mut Live, e: &anyhow::Error, metrics: &mut
     lane.gone = true;
     lane.stopped = true;
     lane.done = true;
-    note_offline_completion(metrics, &lane.chunk.id, lane.out.len());
+    note_offline_completion(metrics, lane.public_id(), lane.out.len());
     true
 }
 

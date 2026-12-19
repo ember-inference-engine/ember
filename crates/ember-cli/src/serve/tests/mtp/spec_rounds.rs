@@ -259,7 +259,7 @@ fn a_suppressed_stop_in_a_speculative_round_commits_and_continues() {
     }
 }
 
-/// The earlier check's B1 vector through the wave commit and the reply seam:
+/// The #447 review's B1 vector through the wave commit and the reply seam:
 /// `min_tokens = 1`, admission 900, `[10, <|im_end|>, 12, 13]`. The lane
 /// ends at the stop and publishes `[10]`; the device counter is 5, but the
 /// gated usage a reply reports is 3 (admission + content + terminal), never
@@ -288,7 +288,7 @@ fn an_honored_stop_in_a_speculative_round_uses_the_logical_count() {
             let offered = (length.saturating_sub(1)).min(plan.named.graph.drafts);
             assert!(
                 offered >= 3,
-                "the round must emit the earlier checker's four-token vector"
+                "the round must emit the reviewer's four-token vector"
             );
             let mut drafts: Vec<u32> = (0..offered as u32).map(|index| 100 + index).collect();
             drafts[0] = 10;
@@ -424,6 +424,12 @@ fn a_committed_mtp_outcome_notes_the_first_published_token() {
     assert_eq!(metrics.errors, 0);
 }
 
+/// Review ticket: a lone request in a world must enter the speculative
+/// ladder through the step plan, not a rank-local probe. Four rank
+/// servings, one lane, the measured gb202 catalog and the first request's
+/// dense sample: every rank's report and the world plan carry
+/// `Speculative`, the reason is the probe (`probe-speculative`), and the
+/// admission seam on every rank reads that same plan arm.
 #[test]
 fn four_ranks_one_lane_mtp_plan_carries_the_speculative_arm() {
     use crate::launch_plan::plan_step;
@@ -496,7 +502,7 @@ fn four_ranks_one_lane_mtp_plan_carries_the_speculative_arm() {
     }
 }
 
-/// B1 of the earlier check: a lane prefilled dense carries no MTP sidecar, so
+/// B1 of the #442 review: a lane prefilled dense carries no MTP sidecar, so
 /// its decode step must report the arm the lane runs. A measured dense
 /// window plus the official prior would price a speculative *prefill*
 /// (`ProbeSpeculative`), and the pre-fix report fell through to that table
@@ -519,7 +525,7 @@ fn a_dense_prefilled_decode_step_reports_the_arm_the_lane_runs() {
         serving.mtp = true;
         serving.mtp_catalog = Some(catalog.clone());
         serving.mtp_policy = mtp_seam_policy(&catalog);
-        // The earlier check's inputs: the dense window exists and the official
+        // The reviewer's inputs: the dense window exists and the official
         // prior prices the unmeasured round, so the table would pick a
         // speculative arm for a prefill.
         serving
@@ -680,6 +686,10 @@ fn a_decode_step_reports_each_lanes_own_arm_and_the_dense_floor() {
     assert!(plan_step(&[empty]).arms.is_empty(), "no lane, no arm");
 }
 
+/// The regression the GPU receipt named: a joiner's prefill runs before
+/// the boundary plan, and the plan it can see may still name its slot from
+/// the request that last used it. `plan.lanes` alone must not hand the new
+/// request the old arm; only a plan submitted before this prefill may.
 #[test]
 fn a_joiner_does_not_inherit_a_previous_plans_dense_arm() {
     use crate::launch_plan::StepPlan;
@@ -700,11 +710,11 @@ fn a_joiner_does_not_inherit_a_previous_plans_dense_arm() {
     serving.current_plan = Some(Arc::new(StepPlan {
         generation: 4,
         step: 9,
-        lanes: vec![0],
+        lanes: vec![0].into(),
         arm: Some(SpecArm::Dense),
         arm_reason: Some(ArmReason::Planned),
         arm_cohort: Some(1),
-        costs: Some(serving.mtp_costs.clone()),
+        costs: Some(Arc::new(serving.mtp_costs.clone())),
         acceptance: Some(serving.mtp_acceptance),
         ..StepPlan::default()
     }));
@@ -940,6 +950,8 @@ fn a_refused_mtp_record_does_not_touch_a_committing_sibling() {
     );
 }
 
+/// A failure before any per-lane record is read is wave-level: every MTP
+/// lane's prefix pin, snapshot row, ticket and permit returns.
 #[test]
 fn a_speculative_wave_launch_failure_releases_every_lease() {
     let mut lane_a = test_live(pair().0);

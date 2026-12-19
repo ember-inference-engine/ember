@@ -1,3 +1,4 @@
+//! The `publication` sink tests; split out of `publication.rs` unchanged.
 use super::*;
 
 /// What one real single-request sink run emitted: the parsed SSE frames,
@@ -54,6 +55,7 @@ pub(crate) fn run_single_request_sink(text: &str, stops: &[String]) -> SingleReq
     let mut responses_sent = 0usize;
     let mut messages_sent = 0usize;
     let mut usage_sent = 0u64;
+    let mut frame = Vec::new();
     let publications = if ids.is_empty() {
         vec![0]
     } else {
@@ -62,6 +64,7 @@ pub(crate) fn run_single_request_sink(text: &str, stops: &[String]) -> SingleReq
     for end in publications {
         let mut publish = SingleRequestNonLogprobSink {
             stream: &mut conn.stream,
+            frame: &mut frame,
             tokenizer: &tokenizer,
             chunk: &chunk,
             stops,
@@ -89,6 +92,7 @@ pub(crate) fn run_single_request_sink(text: &str, stops: &[String]) -> SingleReq
         stop_final.set(Some(flush));
         let mut publish = SingleRequestNonLogprobSink {
             stream: &mut conn.stream,
+            frame: &mut frame,
             tokenizer: &tokenizer,
             chunk: &chunk,
             stops,
@@ -292,7 +296,7 @@ fn an_empty_stop_is_refused_before_the_completion_sink() {
 /// sink emits the empty-stop frames and terminal stop reason.
 #[test]
 fn single_request_sink_contract_image_chat_emits_stop_frames() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/api/quad64.png");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/quad64.png");
     let req = serde_json::json!({
         "messages": [{"role": "user", "content": "describe"}],
         "image_path": path,
@@ -324,4 +328,88 @@ fn single_request_sink_contract_audio_chat_emits_cross_token_stop_frames() {
     let run = run_single_request_sink("hi STOP tail", &stop_strings(&req));
     assert_eq!(run.content, "hi ");
     assert_eq!(run.finish.as_deref(), Some("stop"));
+}
+
+/// A warmed single-request chat publication serializes its SSE frame into the
+/// request's reusable buffer: no frame allocation on the token path, and the
+/// emitted bytes are the same `write_sse_delta` frame.
+#[test]
+fn single_request_chat_publication_reuses_the_frame() {
+    let text = "the quick brown fox jumps over the lazy dog.";
+    let (tokenizer, ids) = byte_tokenizer(text);
+    let chunk = ChunkMeta::new("reuse-model");
+    let stops: Vec<String> = Vec::new();
+    let stop_final = std::cell::Cell::new(None);
+    let mut publication = PublicationState::default();
+    let mut sent = 0usize;
+    let mut first_content = None;
+    let mut role_sent = false;
+    let mut reasoning_sent = 0usize;
+    let mut responses_sent = 0usize;
+    let mut messages_sent = 0usize;
+    let mut usage_sent = 0u64;
+    let mut frame = Vec::with_capacity(1024);
+    let mut warm = std::io::sink();
+    for end in 1..ids.len() {
+        let mut sink = SingleRequestNonLogprobSink {
+            stream: &mut warm,
+            frame: &mut frame,
+            tokenizer: &tokenizer,
+            chunk: &chunk,
+            stops: &stops,
+            stop_final: &stop_final,
+            publication: &mut publication,
+            sent: &mut sent,
+            first_content: &mut first_content,
+            role_sent: &mut role_sent,
+            reasoning_sent: &mut reasoning_sent,
+            reasoning_expected: false,
+            responses_stream: None,
+            messages_stream: None,
+            completion_plan: None,
+            responses_sent: &mut responses_sent,
+            messages_sent: &mut messages_sent,
+            prompt_len: 0,
+            continuous_usage_stats: false,
+            usage_sent: &mut usage_sent,
+        };
+        sink.publish(&ids[..end]).expect("warm publication");
+    }
+    let mut quiet = std::io::sink();
+    let (count, ()) = crate::serve::tests::alloc_probe::count_allocations(|| {
+        let mut sink = SingleRequestNonLogprobSink {
+            stream: &mut quiet,
+            frame: &mut frame,
+            tokenizer: &tokenizer,
+            chunk: &chunk,
+            stops: &stops,
+            stop_final: &stop_final,
+            publication: &mut publication,
+            sent: &mut sent,
+            first_content: &mut first_content,
+            role_sent: &mut role_sent,
+            reasoning_sent: &mut reasoning_sent,
+            reasoning_expected: false,
+            responses_stream: None,
+            messages_stream: None,
+            completion_plan: None,
+            responses_sent: &mut responses_sent,
+            messages_sent: &mut messages_sent,
+            prompt_len: 0,
+            continuous_usage_stats: false,
+            usage_sent: &mut usage_sent,
+        };
+        sink.publish(&ids).expect("warmed publication");
+    });
+    assert_eq!(
+        count.allocations, 0,
+        "a warmed single-request frame is built in place"
+    );
+    let mut expected = Vec::new();
+    write_sse_delta(&mut expected, ".", &chunk, false, None, None).expect("reference frame");
+    assert_eq!(
+        &frame[..],
+        &expected[..],
+        "the warmed frame's bytes changed"
+    );
 }

@@ -97,7 +97,7 @@ pub fn image_geometry(pkg: &PackageContracts) -> Result<Option<ImageFrontend>> {
             // v6 reader moved Gemma 4 to layout/preparation 11 and oneof field
             // 11. Format 6's field 9 is either the pinned upstream
             // `PatchMergeImageSettings` (patch 14, pixel bounds, CLIP-style
-            // normalisation) or the local packaged Gemma 4 dialect (patch 16,
+            // normalisation) or the local flarepack Gemma 4 dialect (patch 16,
             // field 2 = patch area); both are validated at the contract site.
             if let Some(p) = pkg.frontend.image.and_then(|i| i.patch_merge) {
                 p.validate().map_err(anyhow::Error::msg)?;
@@ -515,8 +515,17 @@ pub fn image_token(pkg: &PackageContracts) -> u32 {
         .unwrap_or(ember_core::stage::IMAGE_TOKEN)
 }
 
-/// Exercise image coverage and token-span checks together without starting a server.
-#[cfg(test)]
+/// The shared image admission used by the HTTP seam and `ember infer`.
+///
+/// The CLI calls this with the rendered prompt before it builds a ladder, and
+/// the server takes the same decisions from the same helpers at its own seam
+/// ([`image_support_error`] and `ember_core::stage::validate_image_runs`), so
+/// `ember infer` cannot stage a ladder the server would refuse: the package's
+/// declared limits, bucket coverage for every image (no largest-bucket
+/// fallback), and the rendered prompt's image runs are all checked here.
+/// `tokens` is the fully rendered prompt, in order; its image tokens delimit
+/// one run per image.
+/// A request with no images is admitted unconditionally.
 pub fn admit_image_request(
     pkg: &PackageContracts,
     tokens: &[u32],
@@ -536,3 +545,4 @@ pub fn admit_image_request(
     }
     Ok(())
 }
+

@@ -1,0 +1,164 @@
+{
+  "schema": 1,
+  "date": "2026-10-27",
+  "note": "Pinned package corpus for T10-01. Paths are absolute because the package bytes are not stored in git. Every sha256 was measured on this host; expected_serve is a runtime contract, not a GPU claim (this cell has no GPU).",
+  "packages": [
+    {
+      "id": "qwen35-08b-v4",
+      "path": "/artifacts/t10-matrix/qwen35-08b/pkg4.safetensors",
+      "bytes": 1558985744,
+      "sha256": "c636eb6074e78a01e8c6000783e622057fe76adcc05cc736190ac91b6336c4c5",
+      "source": "flarepack plan/pack from /models/Qwen/Qwen3.5-0.8B, model-id Qwen/Qwen3.5-0.8B, seed 0x2a*32",
+      "model": "Qwen/Qwen3.5-0.8B",
+      "format": 4,
+      "signed_groups": 4,
+      "context": 262144,
+      "page_tokens": 16,
+      "concurrency": 8,
+      "ranks": 1,
+      "graphs": 44,
+      "assets": [
+        "chat_template",
+        "tokenizer"
+      ],
+      "content_id": "4472e8c56237f031b2987834308b9b354da5d7acde743240af752bbe87344976",
+      "package_id": "5ba7ea153f993201d86f132593d43ab29140770303e52d809c02f9afb87e822b",
+      "ember_verify": "pass (4/4 groups; content id recomputed and matched)",
+      "flarepack_verify": "pass (content_id_verified=true)",
+      "expected_serve": "boot (GPU not available in this cell)"
+    },
+    {
+      "id": "qwen35-08b-v6",
+      "path": "/artifacts/t10-matrix/qwen35-08b/pkg6.safetensors",
+      "bytes": 1525578739,
+      "sha256": "8f19dfa5517c817062a48908b089efeb290b4d4a0912039fc12048a75b36fc57",
+      "source": "same plan/walks/cubins/assets as qwen35-08b-v4, --format 6",
+      "model": "Qwen/Qwen3.5-0.8B",
+      "format": 6,
+      "signed_groups": "3 shared + 1 rank",
+      "context": 262144,
+      "page_tokens": 16,
+      "concurrency": 8,
+      "ranks": 1,
+      "graphs": 44,
+      "assets": [
+        "chat_template",
+        "tokenizer"
+      ],
+      "content_id": "4472e8c56237f031b2987834308b9b354da5d7acde743240af752bbe87344976",
+      "package_id": "5ba7ea153f993201d86f132593d43ab29140770303e52d809c02f9afb87e822b",
+      "ember_verify": "pass (4/4 groups; stored data and 77 resources; content id recomputed and matched)",
+      "flarepack_verify": "pass (content_id_verified=true)",
+      "expected_serve": "boot (GPU not available in this cell)"
+    },
+    {
+      "id": "qwen35-08b-vision-v4",
+      "path": "/artifacts/t10-matrix/vision/pkg4.safetensors",
+      "bytes": 1773294197,
+      "sha256": "96bd69800dc2c9b1c1f6ad6925ac0b90375bc2dd85346c98f6760ddcbffad04f",
+      "source": "flarepack plan --include-vision from /models/Qwen/Qwen3.5-0.8B, model-id Qwen/Qwen3.5-0.8B-vision, seed 0x2a*32",
+      "model": "Qwen/Qwen3.5-0.8B-vision",
+      "format": 4,
+      "signed_groups": 4,
+      "context": 262144,
+      "page_tokens": 16,
+      "concurrency": 8,
+      "ranks": 1,
+      "graphs": 60,
+      "assets": [
+        "chat_template",
+        "tokenizer"
+      ],
+      "vision_graphs": [
+        "vision256",
+        "vision1024"
+      ],
+      "content_id": "0c89dbea047aeb6d222c4f3d392a5d9705bd62918cf595e583b618b78c0181e0",
+      "package_id": "c0140111074b8164a8593ae67c48f53d8dde31e7563f44b28b3947d59eed1a62",
+      "ember_verify": "pass (4/4 groups; content id recomputed and matched)",
+      "flarepack_verify": "pass (content_id_verified=true)",
+      "expected_serve": "boot with vision (GPU not available in this cell)"
+    },
+    {
+      "id": "gemma4-e2b-v6",
+      "path": "/artifacts/t10-matrix/e2b-explicit/pkg6.safetensors",
+      "bytes": 10289955017,
+      "sha256": "94e825dbafb54b6263ab8c1b792db4951db3945609518d0be27afdec0907071c",
+      "source": "replanned at flarepack 45d4ab7 with explicit --model-id google/gemma-4-E2B-it (plan sha256 471cf78b..., byte-identical to the recorded plan), then packed with --repro-check; two builds byte-identical; cmp-equal to the sibling e2b/pkg6.safetensors (both 94e825db\u2026)",
+      "model": "google/gemma-4-E2B-it",
+      "format": 6,
+      "signed_groups": "3 shared + 1 rank",
+      "context": 131072,
+      "page_tokens": 16,
+      "concurrency": 8,
+      "ranks": 1,
+      "graphs": 65,
+      "assets": [
+        "chat_template",
+        "tokenizer"
+      ],
+      "content_id": "1520246789247c5230b7fdd6904682aa8f449dc6ffc59d2e35026b23ce9b0aa5",
+      "package_id": "7c590fd5e414a722995b6f7087a2ff1578fe8b03cf041793c9780cf4803e449d",
+      "ember_verify": "pass (4/4 groups; stored data, 115 resources; content id recomputed and matched)",
+      "flarepack_verify": "pass (content_id_verified=true)",
+      "expected_serve": "boot with vision+audio on a reader with operation 13 (GPU not available in this cell)"
+    },
+    {
+      "id": "qwen35-08b-store-v4",
+      "path": "/models/flarepack-latest/qwen3.5-0.8b/pkg.safetensors",
+      "bytes": 1770161019,
+      "sha256": "df9bfc5482f373bfc4db4bc18faedb463bbfc6df717dd464041e1c43cca33e83",
+      "source": "published store package, 2026-10-25",
+      "model": "Qwen/Qwen3.5-0.8B",
+      "format": 4,
+      "signed_groups": 4,
+      "context": 262144,
+      "page_tokens": "cache 128 / serving 64",
+      "concurrency": 4,
+      "ranks": 1,
+      "graphs": 51,
+      "assets": [
+        "chat_template",
+        "tokenizer"
+      ],
+      "content_id": null,
+      "package_id": "476d60807fb5dd6c746da235a3e20f795f89d283847ce1c3dec0d81cc9e75644",
+      "ember_verify": "pass (4/4 groups; content absent, legacy)",
+      "flarepack_verify": "pass (legacy package_id only)",
+      "expected_serve": "refused before CUDA: cache contract says 128 tokens/page, serving contract says 64"
+    },
+    {
+      "id": "gemma4-e2b-store-v4",
+      "path": "/models/flarepack-latest/gemma-4-e2b-it/pkg.safetensors",
+      "bytes": 9363973126,
+      "sha256": "f5327de23c9b3b75866cc30b5a25e9d46e55ca1fc807ff329479bf7968c72b36",
+      "source": "published store package, 2026-10-25",
+      "model": "google/gemma-4-E2B-it",
+      "format": 4,
+      "signed_groups": 4,
+      "context": 262144,
+      "page_tokens": "cache 128 / serving 64",
+      "concurrency": 4,
+      "ranks": 1,
+      "graphs": 35,
+      "assets": [
+        "chat_template",
+        "tokenizer"
+      ],
+      "content_id": null,
+      "package_id": "c27027e33b2fa520222476b498f665c47e721c19b1e266aea6f7b183e33ee3c9",
+      "ember_verify": "pass (4/4 groups; content absent, legacy)",
+      "flarepack_verify": "pass (legacy package_id only)",
+      "expected_serve": "refused before CUDA: cache contract says 128 tokens/page, serving contract says 64"
+    }
+  ],
+  "blocked": [
+    {
+      "id": "qwen38-27b-qad",
+      "path": null,
+      "source": "/models/local-inference-lab/Qwen3.8-27B-NVFP4-QAD",
+      "model": "Qwen/Qwen3.8-27B-NVFP4-QAD",
+      "reason": "flarepack plan refuses the checkpoint: 'mixed quant layouts: 192 nvfp4-packed weights alongside float8 tensors; a single-format package cannot carry both'. No package was invented. Log: /artifacts/t10-matrix/logs/30-qad-plan.txt"
+    }
+  ]
+}

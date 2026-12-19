@@ -1,6 +1,37 @@
-//! Speculative decoding as a per-lane state transaction. [`device_round`]
-//! models the completion records emitted by a packed launch; [`commit_round`]
-//! uses the accepted rows to publish tokens and advance the lane.
+//! Speculative (MTP) round state machine — the pure model behind `docs/55`.
+//!
+//! This module is a design artifact for wave-2 speculative decoding
+//! (`docs/55-mtp-speculative-decoding-design.md`). It contains no CUDA, no
+//! session and no server wiring: only the per-lane state transaction a runtime
+//! must perform around one `speculative{B}x{W}` launch, and the ABI-4
+//! completion-record contract that drives it. The sources it encodes are:
+//!
+//! - `helios/manifest.md` (upstream, ABI 4): the 24-field completion record
+//!   with its eight-word header, its reserved fields and its transport
+//!   invariants;
+//! - `helios/model-contract.md` (upstream): `SPECULATIVE` as one complete
+//!   captured operation with extents B/D/W/P, the single length source, the
+//!   per-lane cap `min(D + 1, W)` and the completion cursor
+//!   `max(consumed - lag, 0)`;
+//! - `docs/mtp-design.md` (upstream): "a speculative round is a state
+//!   transaction" — draft, verify, accept, commit with EOS/budget clipping,
+//!   the terminal token remaining pending, and no transition at the limit;
+//! - the reference capture `fixtures/frame-request-mtp.log.gz` against
+//!   `fixtures/gb202-manifest.bin`: the staged shape of a real round
+//!   (`query_lengths = W`, seven `copy_*` proposal slots, W rows of PLE
+//!   weights and scales), plus the package's 19 declared speculative graphs in
+//!   `fixtures/mtp-catalog-and-rounds.json`.
+//!
+//! Ember's current `--mtp`/`--spec-steps` path (`infer.rs`) replays a captured
+//! speculative frame: it stages the mailbox rows, launches, and prints the
+//! record's counters. It has no proposal stream, no acceptance, no rollback and
+//! no publication rule — that is the scaffolding this module replaces in the
+//! integration slices of `docs/55`. Nothing here claims a speedup.
+//!
+//! The device side is modelled by [`device_round`], an oracle that emits
+//! records by the same rules. A GPU slice can diff real completion records
+//! against this oracle; the host side ([`commit_round`]) is what turns a
+//! record into published text and lane state.
 
 pub mod abi4;
 pub mod metrics;
@@ -33,6 +64,13 @@ pub struct SpecGraph {
 }
 
 impl SpecGraph {
+    /// Parse `speculative{B}x{W}[p{P}]` into the rectangular default
+    /// `D = W - 1`, `P = B * W`, or `packed-speculative{B}x{W}-drafts{D}-tokens{P}`
+    /// with every extent named. Widths live in `1..=128` per ABI 6; `D <= W`
+    /// and `B <= P <= B * W` (the bounds are checked, never assumed). The
+    /// reference catalog (`fixtures/mtp-catalog-and-rounds.json`) tops out at
+    /// `speculative1x6` (five drafts — the checkpoint default) and at
+    /// `P = 16` rows.
     pub fn from_name(name: &str) -> Option<Self> {
         if let Some(rest) = name.strip_prefix("packed-speculative") {
             let (b, rest) = rest.split_once('x')?;
@@ -95,6 +133,27 @@ impl SpecGraph {
     /// (`helios/model-contract.md`). For a rectangular program this is `W`.
     pub fn lane_limit(&self) -> usize {
         self.width.min(self.drafts + 1)
+    }
+
+    /// View of this graph with `sa_extension_depth` additional host-staged
+    /// deterministic SA tail drafts accounted for in `drafts` (capped at
+    /// `width - 1`). Returns `*self` unchanged when `sa_extension_depth == 0`.
+    #[must_use]
+    #[inline]
+    pub const fn with_sa_extension_depth(self, sa_extension_depth: usize) -> Self {
+        if sa_extension_depth == 0 {
+            return self;
+        }
+        let max_drafts = self.width.saturating_sub(1);
+        let total_drafts = self.drafts.saturating_add(sa_extension_depth);
+        Self {
+            drafts: if total_drafts < max_drafts {
+                total_drafts
+            } else {
+                max_drafts
+            },
+            ..self
+        }
     }
 }
 
@@ -922,14 +981,14 @@ pub enum RoundFault {
     /// The round is a rollback: the host may retry it at a narrower width,
     /// because a width-one round still carries the guaranteed target token.
     /// This is deliberately not [`RoundFault::Device`]: fabricating
-    /// `device error 0` named a success word as a failure.
+    /// `device error 0` named a success word as a failure (`docs/440`).
     Suppressed { status: i64, emitted: usize },
     /// Field 15 must equal the submitted graph's token capacity.
     Width { record: usize, graph: usize },
     /// Offered drafts must fit the graph: `offered <= W - 1`.
     Offered { offered: usize, drafts: usize },
     /// A grammar or host-stop lane runs width one; a wide record is refused
-    /// structurally, not merely by policy.
+    /// structurally, not merely by policy (`docs/mtp-design.md`).
     WidthOne { emitted: usize },
     /// A record may not carry more rows than the length the lane reserved:
     /// `offered + 1 <= planned` and `emitted <= planned`
@@ -1036,7 +1095,7 @@ impl std::error::Error for RoundFault {}
 /// policy at the completion record as well, because a `min_tokens` window can
 /// suppress a terminal the device already clipped. Both fields are
 /// vLLM-compatible request controls, accepted only behind ember's benchmark
-/// gate.
+/// gate (`docs/186`).
 ///
 /// `min_tokens` counts tokens generated **before** the candidate terminal id,
 /// matching vLLM: a terminal sampled at position `n` (zero-based) is suppressed
@@ -1143,7 +1202,7 @@ pub struct Lane {
     /// Published content, in order, duplicates included.
     pub text: Vec<u32>,
     /// Grammar-constrained requests run width one until the runtime can mask
-    /// conditional draft prefixes:
+    /// conditional draft prefixes (`docs/mtp-design.md`, grammar rounds):
     /// "grammar-constrained MTP requests use width one".
     pub grammar: bool,
     /// Host-side stop strings, matched on the published stream across round
@@ -1244,8 +1303,8 @@ impl Lane {
     }
     /// A lane the prefill has just admitted: the prompt is consumed and the
     /// last prefill launch has already emitted and published one token
-    ///
-    /// .
+    /// (`docs/20-generation-loop.md`: `Launch 4. prefill256 pending=1596
+    /// rec=1,4,53,1`; `docs/24` reads the same launch as `emitted=1 gen=1`).
     /// That token is therefore counted, published and pending — a lane that
     /// starts at `generated = 0` refuses its first speculative record with
     /// `GeneratedDelta` and can publish one token past the budget.
@@ -1266,7 +1325,7 @@ impl Lane {
     /// (serve clamps to `>= 1`, `serve.rs:683`) and publishes nothing.
     ///
     /// `context_tokens` must be the window this boot actually backs (the page
-    /// window, not the package's advertised context: serve
+    /// window of `docs/43`), not the package's advertised context: serve
     /// enforces the backed window, so a lane is only refused before admission
     /// when those are the same number.
     pub fn admit(generation: i64, prompt_tokens: usize, first_token: u32, limits: &Limits) -> Self {
@@ -1313,12 +1372,12 @@ impl Lane {
 
     /// The grammar reported completion on the prefix just committed
     /// (`crates/ember-core/src/grammar.rs` `GrammarStep::Complete`,
-    /// grammar exhaustion is a normal
+    /// `docs/59-structured-output-slices.md`): grammar exhaustion is a normal
     /// end, not an error. Only committed tokens advance the grammar, so the
     /// caller notes this after the commit that completed it; a later
     /// `commit_round` then refuses with `NoTransition`.
     ///
-    /// Precedence: `Grammar` **upgrades** `Length` — a grammar
+    /// Precedence (`docs/55` §4.0): `Grammar` **upgrades** `Length` — a grammar
     /// that completes on the round which spends the budget (or fills the
     /// context) is still a grammar completion — but it never replaces `Stop`
     /// (a terminal id or a stop string already ended the lane) or `Device`.
@@ -1410,7 +1469,7 @@ pub fn lane_ceiling_after(
     if lane.grammar || lane.stop_strings.iter().any(|s| !s.is_empty()) {
         // Width one, structurally: a conditional draft prefix has no grammar
         // mask and a host stop can complete inside one round, so neither may be
-        // verified wide. `choose_width` is the policy;
+        // verified wide (`docs/mtp-design.md`). `choose_width` is the policy;
         // this is the plan, and `commit_round` refuses a wide record outright.
         // The context tail still bounds it: a lane at the edge reserves nothing.
         return ceiling.min(1);
@@ -1596,7 +1655,7 @@ pub enum End {
     Stop,
     /// The output budget (`max_tokens`) is spent.
     Length,
-    /// The grammar reported completion.
+    /// The grammar reported completion (`docs/59`).
     Grammar,
     /// The device reported finished (`status == 2`) with no terminal token, no
     /// stop string and budget left. `finish_reason` for it is a serving
@@ -1610,7 +1669,7 @@ impl End {
     /// `length` for a spent budget or a full context.
     ///
     /// `Grammar` returns `None` although the schema case is `stop`
-    /// the same completion is `tool_calls` when the request
+    /// (`docs/59:87`): the same completion is `tool_calls` when the request
     /// declares tools, and the model cannot see the request. `Device` returns
     /// `None` for the same reason — S2/S4 map both against the measured
     /// non-MTP path rather than this type guessing.
@@ -1626,7 +1685,7 @@ impl End {
 /// Earliest occurrence of any non-empty stop string in `stream`, as a start
 /// index. Empty stop strings match nothing: a zero-length stop would truncate
 /// every round. Ordered matching across token and round boundaries is what
-/// keeps multi-token stops honest.
+/// keeps multi-token stops honest (`docs/mtp-design.md`, host stops).
 pub fn earliest_stop(stream: &[u32], stops: &[Vec<u32>]) -> Option<usize> {
     if stream.is_empty() || stops.is_empty() {
         return None;
@@ -1958,7 +2017,7 @@ pub fn commit_round_into(
     // `generated` (the delta check above), so a round that spent the output
     // budget leaves it beyond the request: the end is `length` whatever the
     // word says. Reading it there would also let one rank's stale copy of the
-    // word decide the finish alone.
+    // word decide the finish alone (#998).
     let pending_terminal = terminated.is_none()
         && record.status == 2
         && (record.generated as usize) < limits.max_new_tokens
@@ -2178,7 +2237,7 @@ impl DeviceLane {
     /// Run one round of width `graph.width` on this lane and produce its
     /// completion record. A finished lane, and a lane already at its output
     /// budget, execute no transition and answer inactive (status 0), the way
-    /// an unsubmitted slot reads: "Requests already at
+    /// an unsubmitted slot reads (`docs/mtp-design.md`: "Requests already at
     /// their limit execute no state transition").
     pub fn round(
         &mut self,

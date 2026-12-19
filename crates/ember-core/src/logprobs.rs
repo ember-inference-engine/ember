@@ -4,7 +4,8 @@
 //! `completion_logprobs: int32[2, lanes, positions, 2+2K]` (the frame table;
 //! eight positions for ABI-4/ABI-5, the ABI-6 completion capacity otherwise) and
 //! `logprob_requested: int32[lanes]` (the host gate) — and its sampling graphs
-//! carry the four-launch reduction that fills the table for gated lanes.
+//! carry the four-launch reduction that fills the table for gated lanes
+//! (`docs/41-logprobs-feasibility.md`, `docs/56-logprobs-implementation.md`).
 //!
 //! Everything in this module is pure and CPU-testable. It mirrors the reference
 //! implementation exactly, because the numbers are a contract:
@@ -315,7 +316,7 @@ pub struct TokenLogprob {
 ///   a mismatch is a wrong-frame or stale read and fails, never returns a
 ///   plausible entry;
 /// * the chosen logprob (word 1) and every alternative's logprob (words
-///   `3+2i` are `f32::from_bits` of the stored int32; NaN is an error;
+///   `3+2i`) are `f32::from_bits` of the stored int32; NaN is an error;
 /// * alternatives must arrive in strictly decreasing logprob order, ties in
 ///   strictly increasing id order (equal id at equal logprob is a duplicate and
 ///   an error);
@@ -339,6 +340,16 @@ pub fn decode_frame(
     decode_frame_bounded(frame, lanes, geometry, None)
 }
 
+#[inline]
+fn read_le_i32(bytes: &[u8]) -> i32 {
+    i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+#[inline]
+fn read_le_f32(bytes: &[u8]) -> f32 {
+    f32::from_bits(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
 /// [`decode_frame`] with the package's vocabulary as a hard bound. The
 /// producer can only emit ids the sampler could have chosen; a row naming an
 /// id outside the signed vocabulary is a malformed/stale table, not a token to
@@ -357,7 +368,10 @@ pub fn decode_frame_bounded(
             geometry.frame_bytes()
         )));
     }
-    let word = |at: usize| i32::from_le_bytes(frame[at * 4..at * 4 + 4].try_into().unwrap());
+    // Every accepted token id is a non-negative `i32` (`<= i32::MAX < u32::MAX`),
+    // so `u32::MAX` is an exact branchless sentinel for `vocabulary == None`.
+    let vocab_limit = vocabulary.unwrap_or(u32::MAX);
+    let row_bytes = geometry.fields * 4;
     let mut out = Vec::with_capacity(lanes.len());
     for lane in lanes {
         let mut entries = Vec::with_capacity(lane.tokens.len());
@@ -372,84 +386,143 @@ pub fn decode_frame_bounded(
                 "generation logprob emitted count exceeds the frame".to_string(),
             ));
         }
-        if !lane.selection.is_empty() && !geometry.selection_ids {
+        let is_selection = !lane.selection.is_empty();
+        if is_selection && !geometry.selection_ids {
             return Err(Error::Execution(
                 "generation logprob selection requires logprob_token_ids in the package"
                     .to_string(),
             ));
         }
-        let count = if lane.selection.is_empty() {
-            geometry.top_k
-        } else {
+        let count = if is_selection {
             lane.selection.len()
+        } else {
+            geometry.top_k
         };
         if count > MAX_LOGPROB_TOKEN_IDS || LOGPROB_PAIR_FIELDS * (1 + count) > geometry.fields {
             return Err(Error::Execution(
                 "generation logprob selection exceeds the copied width".to_string(),
             ));
         }
-        for (position, &expected) in lane.tokens.iter().enumerate() {
-            let base = (lane.slot * geometry.positions + position) * geometry.fields;
-            let int = |at: usize| word(base + at);
-            let float = |at: usize| f32::from_bits(int(at) as u32);
-            let chosen = int(0);
-            if chosen < 0 || chosen as u64 != expected as u64 {
-                return Err(Error::Execution(
-                    "generated token is missing its raw logprob record".to_string(),
-                ));
-            }
-            if vocabulary.is_some_and(|limit| chosen as u32 >= limit) {
-                return Err(Error::Execution(format!(
-                    "generation logprob chosen token {chosen} is outside the package vocabulary"
-                )));
-            }
-            if float(1).is_nan() {
-                return Err(Error::Execution(
-                    "generated token is missing its raw logprob record".to_string(),
-                ));
-            }
-            let mut value = TokenLogprob {
-                token: chosen as u32,
-                logprob: float(1),
-                top: Vec::with_capacity(count),
-            };
-            for i in 0..count {
-                let at = LOGPROB_PAIR_FIELDS * (1 + i);
-                let id = int(at);
-                if lane.selection.is_empty() {
+        let alt_end = 8 + count * 8;
+        let lane_byte_base = lane.slot * geometry.positions * row_bytes;
+        if !is_selection {
+            for (position, &expected) in lane.tokens.iter().enumerate() {
+                let row_start = lane_byte_base + position * row_bytes;
+                let row = &frame[row_start..row_start + row_bytes];
+                let chosen = read_le_i32(&row[0..4]);
+                if chosen < 0 || chosen as u32 != expected {
+                    return Err(Error::Execution(
+                        "generated token is missing its raw logprob record".to_string(),
+                    ));
+                }
+                let chosen_u32 = chosen as u32;
+                if chosen_u32 >= vocab_limit {
+                    return Err(Error::Execution(format!(
+                        "generation logprob chosen token {chosen} is outside the package vocabulary"
+                    )));
+                }
+                let chosen_lp = read_le_f32(&row[4..8]);
+                if chosen_lp.is_nan() {
+                    return Err(Error::Execution(
+                        "generated token is missing its raw logprob record".to_string(),
+                    ));
+                }
+                let mut top = Vec::with_capacity(count);
+                let mut prev_id = 0u32;
+                let mut prev_lp = 0.0f32;
+                for (i, pair) in row[8..alt_end].chunks_exact(8).enumerate() {
+                    let id = read_le_i32(&pair[0..4]);
                     if id < 0 {
                         break;
                     }
-                } else if id < 0 || id as u32 != lane.selection[i] {
+                    let id_u32 = id as u32;
+                    if id_u32 >= vocab_limit {
+                        return Err(Error::Execution(format!(
+                            "generation logprob alternative {id} is outside the package vocabulary"
+                        )));
+                    }
+                    let lp = read_le_f32(&pair[4..8]);
+                    if lp.is_nan() {
+                        return Err(Error::Execution(
+                            "invalid generation logprob alternative".to_string(),
+                        ));
+                    }
+                    // Both `prev_lp` and `lp` are proven non-NaN; IEEE-754 `==`
+                    // equates `-0.0` and `+0.0`, matching `tiebreak::ordered_after`.
+                    if i > 0 && !(prev_lp > lp || (prev_lp == lp && prev_id < id_u32)) {
+                        return Err(Error::Execution(
+                            "generation logprob alternatives are not ordered".to_string(),
+                        ));
+                    }
+                    prev_id = id_u32;
+                    prev_lp = lp;
+                    top.push((id_u32, lp));
+                }
+                entries.push(TokenLogprob {
+                    token: chosen_u32,
+                    logprob: chosen_lp,
+                    top,
+                });
+            }
+        } else {
+            let selection = lane.selection;
+            for (position, &expected) in lane.tokens.iter().enumerate() {
+                let row_start = lane_byte_base + position * row_bytes;
+                let row = &frame[row_start..row_start + row_bytes];
+                let chosen = read_le_i32(&row[0..4]);
+                if chosen < 0 || chosen as u32 != expected {
                     return Err(Error::Execution(
-                        "generation logprob ID does not match the requested selection".to_string(),
+                        "generated token is missing its raw logprob record".to_string(),
                     ));
                 }
-                if vocabulary.is_some_and(|limit| id as u32 >= limit) {
+                let chosen_u32 = chosen as u32;
+                if chosen_u32 >= vocab_limit {
                     return Err(Error::Execution(format!(
-                        "generation logprob alternative {id} is outside the package vocabulary"
+                        "generation logprob chosen token {chosen} is outside the package vocabulary"
                     )));
                 }
-                let lp = float(at + 1);
-                if lp.is_nan() {
+                let chosen_lp = read_le_f32(&row[4..8]);
+                if chosen_lp.is_nan() {
                     return Err(Error::Execution(
-                        "invalid generation logprob alternative".to_string(),
+                        "generated token is missing its raw logprob record".to_string(),
                     ));
                 }
-                if lane.selection.is_empty()
-                    && i > 0
-                    && !crate::tiebreak::ordered_after(value.top[i - 1], (id as u32, lp))
-                {
-                    return Err(Error::Execution(
-                        "generation logprob alternatives are not ordered".to_string(),
-                    ));
+                let mut top = Vec::with_capacity(count);
+                let mut seen_chosen = false;
+                for (pair, &want_id) in row[8..alt_end].chunks_exact(8).zip(selection) {
+                    let id = read_le_i32(&pair[0..4]);
+                    if id < 0 || id as u32 != want_id {
+                        return Err(Error::Execution(
+                            "generation logprob ID does not match the requested selection"
+                                .to_string(),
+                        ));
+                    }
+                    let id_u32 = id as u32;
+                    if id_u32 >= vocab_limit {
+                        return Err(Error::Execution(format!(
+                            "generation logprob alternative {id} is outside the package vocabulary"
+                        )));
+                    }
+                    let lp = read_le_f32(&pair[4..8]);
+                    if lp.is_nan() {
+                        return Err(Error::Execution(
+                            "invalid generation logprob alternative".to_string(),
+                        ));
+                    }
+                    if id_u32 == chosen_u32 {
+                        seen_chosen = true;
+                    }
+                    top.push((id_u32, lp));
                 }
-                value.top.push((id as u32, lp));
+                if !seen_chosen {
+                    top.push((chosen_u32, chosen_lp));
+                }
+                entries.push(TokenLogprob {
+                    token: chosen_u32,
+                    logprob: chosen_lp,
+                    top,
+                });
             }
-            if !lane.selection.is_empty() && !value.top.iter().any(|&(id, _)| id == value.token) {
-                value.top.push((value.token, value.logprob));
-            }
-            entries.push(value);
         }
         out.push(entries);
     }
@@ -727,6 +800,304 @@ where
     }
 }
 
+const DEC_PAIRS: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+/// Precomputed decimal bytes for every `u8`: `[len, d0, d1, d2]`.
+const U8_DEC: [[u8; 4]; 256] = {
+    let mut table = [[0u8; 4]; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        if i >= 100 {
+            table[i] = [
+                3,
+                b'0' + (i / 100) as u8,
+                b'0' + ((i / 10) % 10) as u8,
+                b'0' + (i % 10) as u8,
+            ];
+        } else if i >= 10 {
+            table[i] = [2, b'0' + (i / 10) as u8, b'0' + (i % 10) as u8, 0];
+        } else {
+            table[i] = [1, b'0' + i as u8, 0, 0];
+        }
+        i += 1;
+    }
+    table
+};
+
+/// Precomputed `,NNN` decimal bytes for subsequent elements in a JSON byte array:
+/// `[len, b',', d0, d1, d2]`.
+const U8_COMMA_DEC: [[u8; 5]; 256] = {
+    let mut table = [[0u8; 5]; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let e = U8_DEC[i];
+        table[i] = [e[0] + 1, b',', e[1], e[2], e[3]];
+        i += 1;
+    }
+    table
+};
+
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+fn swar_json_special_mask(word: u64) -> u64 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const QUOTE: u64 = LO * (b'"' as u64);
+    const SLASH: u64 = LO * (b'\\' as u64);
+    let ctrl = !word & !((word & 0x7f7f_7f7f_7f7f_7f7f) + (LO * 0x60)) & HI;
+    let q = word ^ QUOTE;
+    let has_q = q.wrapping_sub(LO) & !q & HI;
+    let s = word ^ SLASH;
+    let has_s = s.wrapping_sub(LO) & !s & HI;
+    ctrl | has_q | has_s
+}
+
+#[inline]
+fn write_json_escaped_byte(out: &mut Vec<u8>, b: u8) {
+    match b {
+        b'"' => out.extend_from_slice(b"\\\""),
+        b'\\' => out.extend_from_slice(b"\\\\"),
+        0x08 => out.extend_from_slice(b"\\b"),
+        0x0c => out.extend_from_slice(b"\\f"),
+        b'\n' => out.extend_from_slice(b"\\n"),
+        b'\r' => out.extend_from_slice(b"\\r"),
+        b'\t' => out.extend_from_slice(b"\\t"),
+        _ => out.extend_from_slice(&[
+            b'\\',
+            b'u',
+            b'0',
+            b'0',
+            HEX_LOWER[(b >> 4) as usize],
+            HEX_LOWER[(b & 0x0f) as usize],
+        ]),
+    }
+}
+
+/// Append the escaped body of a valid UTF-8 slice into `out` (without quotes)
+/// using zero-`unsafe` 8-byte SWAR scanning.
+#[inline]
+fn write_json_str_body(out: &mut Vec<u8>, bytes: &[u8]) {
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        let word = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        let mask = swar_json_special_mask(word);
+        if mask == 0 {
+            i += 8;
+            continue;
+        }
+        let pos = i + (mask.trailing_zeros() >> 3) as usize;
+        if start < pos {
+            out.extend_from_slice(&bytes[start..pos]);
+        }
+        write_json_escaped_byte(out, bytes[pos]);
+        i = pos + 1;
+        start = i;
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            if start < i {
+                out.extend_from_slice(&bytes[start..i]);
+            }
+            write_json_escaped_byte(out, b);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
+    }
+}
+
+/// Append decimal ASCII digits of `v` into `out` via a 2-digit lookup table.
+#[inline]
+pub fn write_u64_ascii(out: &mut Vec<u8>, mut v: u64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    while v >= 100 {
+        let rem = (v % 100) as usize * 2;
+        v /= 100;
+        pos -= 2;
+        buf[pos] = DEC_PAIRS[rem];
+        buf[pos + 1] = DEC_PAIRS[rem + 1];
+    }
+    if v >= 10 {
+        let rem = (v as usize) * 2;
+        pos -= 2;
+        buf[pos] = DEC_PAIRS[rem];
+        buf[pos + 1] = DEC_PAIRS[rem + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + v as u8;
+    }
+    out.extend_from_slice(&buf[pos..]);
+}
+
+#[inline]
+fn is_plain_ascii_json(bytes: &[u8]) -> bool {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        let word = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        if ((word & HI) | swar_json_special_mask(word)) != 0 {
+            return false;
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !(0x20..0x80).contains(&b) || b == b'"' || b == b'\\' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Append one logprob token string as a quoted JSON string into `out`,
+/// matching `WireTokenText` / `chat_content` byte-for-byte with zero heap
+/// allocations even for invalid UTF-8 byte-fallback pieces.
+#[inline]
+pub fn write_logprob_token_text(out: &mut Vec<u8>, id: u32, bytes: &[u8], token_ids: bool) {
+    if token_ids {
+        out.extend_from_slice(b"\"token_id:");
+        write_u64_ascii(out, u64::from(id));
+        out.push(b'"');
+        return;
+    }
+    out.push(b'"');
+    if is_plain_ascii_json(bytes) {
+        out.extend_from_slice(bytes);
+    } else if std::str::from_utf8(bytes).is_ok() {
+        write_json_str_body(out, bytes);
+    } else {
+        const REPLACEMENT_UTF8: [u8; 3] = [0xef, 0xbf, 0xbd];
+        for chunk in bytes.utf8_chunks() {
+            if !chunk.valid().is_empty() {
+                write_json_str_body(out, chunk.valid().as_bytes());
+            }
+            if !chunk.invalid().is_empty() {
+                out.extend_from_slice(&REPLACEMENT_UTF8);
+            }
+        }
+    }
+    out.push(b'"');
+}
+
+/// Append one widened `f64::from(logprob)` value as JSON (`null` for
+/// non-finite values), matching `serde_json` bit-for-bit.
+#[inline]
+pub fn write_logprob_f32(out: &mut Vec<u8>, logprob: f32) {
+    let v = f64::from(logprob);
+    if v.is_finite() {
+        serde_json::to_writer(&mut *out, &v).expect("finite f64 serialises to Vec<u8>");
+    } else {
+        out.extend_from_slice(b"null");
+    }
+}
+
+#[inline]
+fn write_u8_bytes_array(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.reserve(bytes.len() * 4 + 2);
+    out.push(b'[');
+    if let Some((&first, rest)) = bytes.split_first() {
+        let e = &U8_DEC[first as usize];
+        out.extend_from_slice(&e[1..1 + usize::from(e[0])]);
+        for &b in rest {
+            let e = &U8_COMMA_DEC[b as usize];
+            out.extend_from_slice(&e[1..1 + usize::from(e[0])]);
+        }
+    }
+    out.push(b']');
+}
+
+impl<'a, F> ChatContentWire<'a, F>
+where
+    F: Fn(u32) -> Option<&'a [u8]>,
+{
+    /// Serialize `{"content":[...]}` directly into `out` byte-for-byte
+    /// identically to `serde_json::to_writer(&mut out, self)` and
+    /// [`chat_content`], bypassing `serde` field/sequence dispatch.
+    pub fn write_json_into(&self, out: &mut Vec<u8>) {
+        if self.entries.is_empty() {
+            out.extend_from_slice(br#"{"content":[]}"#);
+            return;
+        }
+        let est_top = if self.options.selection {
+            self.entries.first().map_or(0, |e| e.top.len())
+        } else {
+            self.options.top
+        };
+        out.reserve(
+            16 + self
+                .entries
+                .len()
+                .saturating_mul(72 + est_top.saturating_mul(64)),
+        );
+        out.extend_from_slice(br#"{"content":["#);
+        for (entry_idx, entry) in self.entries.iter().enumerate() {
+            if entry_idx > 0 {
+                out.push(b',');
+            }
+            let bytes = (self.bytes_of)(entry.token)
+                .expect("chat_content_wire validated every token id upfront");
+            out.extend_from_slice(br#"{"token":"#);
+            write_logprob_token_text(out, entry.token, bytes, self.options.token_ids);
+            out.extend_from_slice(br#","logprob":"#);
+            write_logprob_f32(out, entry.logprob);
+            out.extend_from_slice(br#","bytes":"#);
+            write_u8_bytes_array(out, bytes);
+            out.extend_from_slice(br#","top_logprobs":["#);
+            let top_len = if self.options.selection {
+                entry.top.len()
+            } else {
+                self.options.top.min(entry.top.len())
+            };
+            for (alt_idx, &(id, lp)) in entry.top[..top_len].iter().enumerate() {
+                if alt_idx > 0 {
+                    out.push(b',');
+                }
+                let alt_bytes = (self.bytes_of)(id)
+                    .expect("chat_content_wire validated every top token id upfront");
+                out.extend_from_slice(br#"{"token":"#);
+                write_logprob_token_text(out, id, alt_bytes, self.options.token_ids);
+                out.extend_from_slice(br#","logprob":"#);
+                write_logprob_f32(out, lp);
+                out.extend_from_slice(br#","bytes":"#);
+                write_u8_bytes_array(out, alt_bytes);
+                out.push(b'}');
+            }
+            out.extend_from_slice(b"]}");
+        }
+        out.extend_from_slice(b"]}");
+    }
+}
+
 /// Build the zero-allocation wire form of [`chat_content`], validating every
 /// referenced token ID upfront in the exact same order.
 pub fn chat_content_wire<'a, F>(
@@ -812,6 +1183,9 @@ pub fn chat_content(
     Ok(Value::Object(root))
 }
 
+/// The request contract after PR #17's honesty rules: a supported package
+/// honours `logprobs`/`top_logprobs` within its bounds; anything a package
+/// cannot serve is a 400 with a named code, never a silent `null`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogprobPlan {
     /// Alternatives per entry in the response: the request's `top_logprobs`.
@@ -825,7 +1199,8 @@ pub struct LogprobPlan {
 
 /// Why a logprob request is refused. Messages follow the reference
 /// (`helios/src/server/protocol/decode.rs`, `helios/src/server/request.rs`) so
-/// clients see the same text from either runtime; the codes are ember's.
+/// clients see the same text from either runtime; the codes are ember's
+/// (`docs/35-http-error-contract.md`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogprobRejection {
     /// `top_logprobs` was set without `logprobs: true`.
@@ -956,12 +1331,12 @@ pub fn validate_chat_logprobs_protocol(
 ///   `logprob_token_id_counts` (`LogprobGeometry::selection_ids`).
 /// * `logprobs` — the request's `logprobs` flag, when present and non-null.
 /// * `top_logprobs` — the raw integer when present and non-null (a negative
-///   value is out of range, exactly like a non-integer on the wire.
+///   value is out of range, exactly like a non-integer on the wire).
 /// * `logprob_token_ids` — the number of explicit ids requested, when present
 ///   and non-null (the caller parses, type-checks and de-duplicates the array;
 ///   this function checks the protocol width and the package capability).
 /// * `prompt_logprobs` — the raw integer when present and non-null; no package
-///   ember owns can serve it, so every in-range value is refused
+///   ember owns can serve it (`docs/41` §4), so every in-range value is refused
 ///   with the reference's re-export message.
 ///
 /// `Ok(None)` means the request wants no logprobs and the response keeps
@@ -981,7 +1356,7 @@ pub fn validate_chat_logprobs(
     validate_chat_logprobs_protocol(logprobs, top_logprobs, logprob_token_ids, prompt_logprobs)?;
     if prompt_logprobs.is_some() {
         // Prompt logprobs need `--prompt-logprobs` scored graphs and two
-        // prompt buffers; no owned package has either.
+        // prompt buffers; no owned package has either (`docs/41` §4).
         return Err(R::PromptLogprobsUnavailable);
     }
     let ids = logprob_token_ids.unwrap_or(0);
@@ -1083,13 +1458,13 @@ mod tests {
 
     #[test]
     fn a_package_without_the_buffers_has_no_capability() {
-        // The packager signature: records, masks, no logprob buffers
-        let packager = vec![
+        // The flarepack signature: records, masks, no logprob buffers (docs/41 §2.2).
+        let flarepack = vec![
             binding("completion_records", "int64", &[2, 4, 24]),
             binding("sampling_grammar_mask", "int32", &[4, 7760]),
             binding("admission_top_k", "int32", &[4]),
         ];
-        assert_eq!(LogprobGeometry::from_buffers(&packager).unwrap(), None);
+        assert_eq!(LogprobGeometry::from_buffers(&flarepack).unwrap(), None);
     }
 
     #[test]
@@ -1919,5 +2294,143 @@ mod tests {
             .expect("missing token must error")
             .to_string();
         assert_eq!(err_wire, err_dom);
+    }
+
+    #[test]
+    fn chat_content_wire_write_json_into_matches_serde_and_dom_exhaustively() {
+        let mut vocab: std::collections::HashMap<u32, Vec<u8>> = std::collections::HashMap::new();
+        // Every single byte 0x00..=0xFF individually and embedded inside an 18-byte span
+        // (exercising both SWAR 8-byte lanes and scalar tails, valid ASCII, C0 controls,
+        // quotes/backslashes, and invalid UTF-8 lead/continuation bytes).
+        for b in 0u8..=255 {
+            vocab.insert(u32::from(b), vec![b]);
+            let mut wide = b"prefix_0".to_vec();
+            wide.push(b);
+            wide.extend_from_slice(b"_suffix_9");
+            vocab.insert(256 + u32::from(b), wide);
+        }
+        // Empty, valid multi-byte UTF-8, mixed valid+invalid UTF-8, and overlong/truncated sequences.
+        vocab.insert(600, Vec::new());
+        vocab.insert(
+            601,
+            "hello \"world\" \\ \t\n\r\x08\x0c\x00\x1f"
+                .as_bytes()
+                .to_vec(),
+        );
+        vocab.insert(
+            602,
+            "αβγ 日本語 🚀 plain_ascii_1234567890".as_bytes().to_vec(),
+        );
+        vocab.insert(
+            603,
+            vec![0xf0, 0x9f, 0x98, b'"', 0xff, 0xfe, b'\\', 0x01, b'z'],
+        );
+        vocab.insert(604, vec![0xc0, 0xaf, 0xe0, 0x80, 0x80, 0xed, 0xa0, 0x80]);
+
+        let lps = [
+            0.0f32,
+            -0.0f32,
+            -0.123_456_7,
+            -1.5e-38,
+            -1.0e20,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        let mut entries = Vec::new();
+        for id in 0u32..=511 {
+            let lp = lps[(id as usize) % lps.len()];
+            let alt0 = (id + 1) % 512;
+            let alt1 = 600 + (id % 5);
+            entries.push(TokenLogprob {
+                token: id,
+                logprob: lp,
+                top: vec![(alt0, -0.5), (alt1, lps[((id + 3) as usize) % lps.len()])],
+            });
+        }
+
+        for token_ids in [false, true] {
+            for selection in [false, true] {
+                for top in [0usize, 1, 20] {
+                    let opts = ResponseOptions {
+                        top,
+                        token_ids,
+                        selection,
+                    };
+                    let wire =
+                        chat_content_wire(&entries, opts, |id| vocab.get(&id).map(Vec::as_slice))
+                            .expect("wire");
+                    let mut direct = Vec::new();
+                    wire.write_json_into(&mut direct);
+                    let via_serde = serde_json::to_vec(&wire).expect("serde");
+                    assert_eq!(direct, via_serde, "direct != serde for {opts:?}");
+                }
+            }
+        }
+        // Spot-check against full Value DOM as well.
+        let opts = ResponseOptions {
+            top: 2,
+            token_ids: false,
+            selection: false,
+        };
+        let subset = &entries[..32];
+        let dom = chat_content(subset, opts, &|id| vocab.get(&id).cloned()).expect("dom");
+        let wire =
+            chat_content_wire(subset, opts, |id| vocab.get(&id).map(Vec::as_slice)).expect("wire");
+        let mut direct = Vec::new();
+        wire.write_json_into(&mut direct);
+        assert_eq!(String::from_utf8(direct).unwrap(), dom.to_string());
+
+        let mut empty_buf = Vec::new();
+        ChatContentWire::empty(|_: u32| None).write_json_into(&mut empty_buf);
+        assert_eq!(empty_buf, br#"{"content":[]}"#);
+    }
+
+    #[test]
+    fn decode_frame_bounded_fast_order_matches_tiebreak_across_special_floats() {
+        let scores = [
+            f32::INFINITY,
+            1.0f32,
+            0.0f32,
+            -0.0f32,
+            -f32::from_bits(1),
+            -0.5f32,
+            f32::NEG_INFINITY,
+        ];
+        let g = LogprobGeometry {
+            frames: 2,
+            lanes: 1,
+            positions: 1,
+            fields: 6,
+            top_k: 2,
+            selection_ids: false,
+        };
+        for &a_lp in &scores {
+            for &b_lp in &scores {
+                for (a_id, b_id) in [(5u32, 6u32), (5, 5), (6, 5)] {
+                    let mut frame = vec![0u8; g.frame_bytes()];
+                    let words: [i32; 6] = [
+                        5,
+                        (-0.1f32).to_bits() as i32,
+                        a_id as i32,
+                        a_lp.to_bits() as i32,
+                        b_id as i32,
+                        b_lp.to_bits() as i32,
+                    ];
+                    for (idx, w) in words.iter().enumerate() {
+                        frame[idx * 4..idx * 4 + 4].copy_from_slice(&w.to_le_bytes());
+                    }
+                    let lanes = [LaneTokens::emitted(0, &[5])];
+                    let got_ok = decode_frame_bounded(&frame, &lanes, &g, Some(100)).is_ok();
+                    let want_ok = crate::tiebreak::ordered_after((a_id, a_lp), (b_id, b_lp));
+                    assert_eq!(
+                        got_ok, want_ok,
+                        "order mismatch for ({a_id}, {a_lp:?}) -> ({b_id}, {b_lp:?})"
+                    );
+                }
+            }
+        }
     }
 }

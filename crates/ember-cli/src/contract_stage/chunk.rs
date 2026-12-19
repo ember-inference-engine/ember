@@ -91,7 +91,14 @@ impl<'a> TerminalIndex<'a> {
         let mut has_terminals = false;
         let mut terminal_bases = std::collections::HashSet::with_hasher(FxBuildHasher);
         for g in graphs {
-            if g.kind == kind::TERMINAL_PREFILL {
+            if !ember_core::is_served_graph_name(&g.name)
+                || ember_core::is_narrow_graph_name(&g.name)
+            {
+                continue;
+            }
+            if g.kind == kind::TERMINAL_PREFILL
+                && !crate::prefill_policy::is_packed_prefill(&g.name)
+            {
                 has_terminals = true;
                 if let Some(base) = g.name.strip_prefix("terminal_") {
                     terminal_bases.insert(base);
@@ -105,6 +112,14 @@ impl<'a> TerminalIndex<'a> {
     }
 
     pub(super) fn is_ladder_prefill(&self, graph: &ember_core::GraphContract) -> bool {
+        if !ember_core::is_served_graph_name(&graph.name)
+            || ember_core::is_narrow_graph_name(&graph.name)
+            || crate::prefill_policy::is_packed_prefill(&graph.name)
+            || crate::prefill_policy::is_coexec_prefill(&graph.name)
+            || crate::prefill_policy::is_cp_prefill(&graph.name)
+        {
+            return false;
+        }
         match graph.kind {
             kind::TERMINAL_PREFILL => true,
             kind::PREFILL => {
@@ -121,16 +136,62 @@ pub(crate) fn is_ladder_prefill(
     graphs: &[ember_core::GraphContract],
     graph: &ember_core::GraphContract,
 ) -> bool {
+    if !ember_core::is_served_graph_name(&graph.name)
+        || ember_core::is_narrow_graph_name(&graph.name)
+        || crate::prefill_policy::is_packed_prefill(&graph.name)
+        || crate::prefill_policy::is_coexec_prefill(&graph.name)
+        || crate::prefill_policy::is_cp_prefill(&graph.name)
+    {
+        return false;
+    }
     match graph.kind {
         kind::TERMINAL_PREFILL => true,
         kind::PREFILL => {
             let mut terminals = graphs
                 .iter()
-                .filter(|g| g.kind == kind::TERMINAL_PREFILL)
+                .filter(|g| {
+                    ember_core::is_served_graph_name(&g.name)
+                        && !ember_core::is_narrow_graph_name(&g.name)
+                        && g.kind == kind::TERMINAL_PREFILL
+                        && !crate::prefill_policy::is_packed_prefill(&g.name)
+                })
                 .peekable();
             terminals.peek().is_none()
                 || (!crate::prefill_policy::is_piped_prefill(&graph.name)
                     && terminals.all(|t| t.name.strip_prefix("terminal_") != Some(&graph.name)))
+        }
+        _ => false,
+    }
+}
+
+/// Mirror of [`is_ladder_prefill`] scoped strictly to embedded `narrow-*`
+/// TP-Attention + EP-MoE prefill graphs so narrow encoder-only prefills match
+/// only against `narrow-terminal_*` twins and never pollute the wide ladder.
+pub(crate) fn is_narrow_ladder_prefill(
+    graphs: &[ember_core::GraphContract],
+    graph: &ember_core::GraphContract,
+) -> bool {
+    let Some(tail) = ember_core::strip_narrow_graph_prefix(&graph.name) else {
+        return false;
+    };
+    if crate::prefill_policy::is_packed_prefill(tail) {
+        return false;
+    }
+    match graph.kind {
+        kind::TERMINAL_PREFILL => true,
+        kind::PREFILL => {
+            let mut terminals = graphs
+                .iter()
+                .filter_map(|g| {
+                    let t = ember_core::strip_narrow_graph_prefix(&g.name)?;
+                    (g.kind == kind::TERMINAL_PREFILL
+                        && !crate::prefill_policy::is_packed_prefill(t))
+                    .then_some(t)
+                })
+                .peekable();
+            terminals.peek().is_none()
+                || (!crate::prefill_policy::is_piped_prefill(tail)
+                    && terminals.all(|t| t.strip_prefix("terminal_") != Some(tail)))
         }
         _ => false,
     }
@@ -148,6 +209,11 @@ pub(super) const PREFILL_CHUNK_DEFAULT: usize = 128;
 
 /// The chunk width the ladder may use, set once from `--prefill-chunk`.
 ///
+/// 128 is the conservative default because the *reference* package's prefill graphs are
+/// enormous (a 2,048-token rung did not finish instantiating in nine minutes). A package
+/// whose rungs are small can do better: instantiation is lazy (`ensure_built`), so a wider
+/// rung costs nothing until the first prompt that needs it. The measurement that decides
+/// the value is in docs/28-server-plan.md.
 pub(super) static PREFILL_CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
 /// Pin the widest prefill chunk this process will use.
@@ -157,9 +223,17 @@ pub fn set_prefill_chunk(tokens: usize) {
 
 thread_local! {
     /// A per-thread chunk cap for one lane's ladder build, set by
-    /// [`with_prefill_chunk_cap`]. `None` outside such a scope, so the
-    /// process-wide [`PREFILL_CHUNK`] applies.
+    /// [`with_prefill_chunk_cap`] or [`with_prefill_chunk_caps`]. `None`
+    /// outside such a scope, so the process-wide [`PREFILL_CHUNK`] applies.
     static PREFILL_CHUNK_CAP: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    /// Optional wider chunk cap exclusively for non-terminal encoder-only
+    /// (`GraphOperation::PREFILL`) chunks inside a `TERMINAL_PREFILL` export
+    /// (`terminal::defer_to_terminal_*`), set by [`with_prefill_chunk_caps`].
+    /// `None` outside such a scope or inside [`with_prefill_chunk_cap`], so
+    /// encoder-only chunks inherit the terminal chunk cap unless explicitly
+    /// widened.
+    static ENCODER_PREFILL_CHUNK_CAP: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -173,15 +247,43 @@ thread_local! {
 /// thread keep the boot chunk. The previous value is restored through a
 /// guard, so a panic or an early `?` cannot leak the cap.
 ///
+/// Because the scope covers the whole ladder build, the shared selector
+/// (`prefill_policy::chunk_ladder`) and the #333 final-chunk guard inside
+/// `fit_prefill_windows` both see the cap: a joiner never samples from
+/// `prefill256` just because the boot chunk was wider. Any outer
+/// [`with_prefill_chunk_caps`] encoder override is cleared inside this scope
+/// so nested callers (such as media ladders) never inherit a widened encoder
+/// cap.
 pub fn with_prefill_chunk_cap<R>(cap: Option<usize>, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<usize>);
+    with_prefill_chunk_caps(cap, None, f)
+}
+
+/// Run `f` with [`prefill_chunk`] reporting `terminal_cap` while allowing
+/// non-terminal encoder-only chunks in `TERMINAL_PREFILL` deferral to widen up
+/// to `encoder_cap`.
+///
+/// On a `TERMINAL_PREFILL` export (DeepSeek V4.1), non-terminal `prefill<cap>`
+/// graphs are `EncoderOnly` and never overlap decode in `HeteroSplit`; only
+/// complete `terminal_prefill<cap>` launches overlap decoding peers. Keeping
+/// `terminal_cap` at `--admission-prefill-chunk` (2,048) while lifting
+/// `encoder_cap` to `--prefill-chunk` (4,096) doubles `EncoderOnly` throughput
+/// on multi-chunk cold prompts without breaking `HeteroSplit` overlap on the
+/// closing terminal chunk.
+pub fn with_prefill_chunk_caps<R>(
+    terminal_cap: Option<usize>,
+    encoder_cap: Option<usize>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<usize>, Option<usize>);
     impl Drop for Restore {
         fn drop(&mut self) {
             PREFILL_CHUNK_CAP.with(|slot| slot.set(self.0));
+            ENCODER_PREFILL_CHUNK_CAP.with(|slot| slot.set(self.1));
         }
     }
-    let previous = PREFILL_CHUNK_CAP.with(|slot| slot.replace(cap));
-    let _restore = Restore(previous);
+    let prev_terminal = PREFILL_CHUNK_CAP.with(|slot| slot.replace(terminal_cap));
+    let prev_encoder = ENCODER_PREFILL_CHUNK_CAP.with(|slot| slot.replace(encoder_cap));
+    let _restore = Restore(prev_terminal, prev_encoder);
     f()
 }
 
@@ -191,6 +293,13 @@ pub(super) fn prefill_chunk() -> usize {
         return cap.max(1);
     }
     *PREFILL_CHUNK.get().unwrap_or(&PREFILL_CHUNK_DEFAULT)
+}
+
+#[must_use]
+pub(super) fn encoder_prefill_chunk_cap() -> Option<usize> {
+    ENCODER_PREFILL_CHUNK_CAP
+        .with(|slot| slot.get())
+        .map(|cap| cap.max(1))
 }
 
 /// How narrow a graph is, from its trailing numbers: `decode1` -> (1, 0),
@@ -219,6 +328,9 @@ pub(super) fn twin_key(name: &str) -> (usize, usize) {
 
 /// Whether `name` is one of the package's maintenance snapshot graphs.
 ///
+/// The serving ladder names a snapshot from `smallest_twin`; a caller that must
+/// stage no checkpoint (the single-request path of a world, `docs/400` §8)
+/// drops exactly those launches and keeps the rest of the ladder's order.
 pub fn is_snapshot_graph(pkg: &PackageContracts, name: &str) -> bool {
     pkg.model
         .graphs
@@ -226,15 +338,21 @@ pub fn is_snapshot_graph(pkg: &PackageContracts, name: &str) -> bool {
         .any(|graph| graph.name == name && graph.kind == kind::SNAPSHOT)
 }
 
+/// The snapshot graph a one-lane ladder stages (`smallest_twin`): the one the
+/// MTP prefill ladder ends with, and the one `--reply-continue` launches at a
+/// finished lane's decode end (docs/1049-reply-continue.md).
 pub fn lane_snapshot_graph(pkg: &PackageContracts) -> Option<String> {
     smallest_twin(&pkg.model.graphs, kind::SNAPSHOT)
 }
 
-/// The narrowest graph of a kind: `decode1` before `decode16`, `snapshot1` before
-/// `snapshot16`. A package declares every batch width, and the first one in file
-/// order is not the one a single request wants.
+/// The narrowest wide/TP graph of a kind: `decode1` before `decode16`,
+/// `snapshot1` before `snapshot16`. Embedded `narrow-*` graphs are excluded so
+/// dual-mode packages (e.g. `narrow-resume1` sorting ahead of `resume1`) never
+/// hijack wide/rank-local selectors.
 pub(super) fn smallest_twin(contracts: &[ember_core::GraphContract], kind: u64) -> Option<String> {
-    smallest_twin_where(contracts, kind, |_| true)
+    smallest_twin_where(contracts, kind, |c| {
+        !ember_core::is_narrow_graph_name(&c.name)
+    })
 }
 
 /// `smallest_twin` over the candidates `keep` admits.
@@ -274,6 +392,8 @@ pub(crate) fn resume_graph_name(model: &ModelContract) -> Option<String> {
     smallest_twin(&model.graphs, kind::RESUME)
 }
 
+/// The ladder for a **full hit**: a request whose whole prompt is a resident
+/// checkpoint (`--exact-resume`, docs/998).
 ///
 /// `restore` copies the checkpoint row (KV pages, recurrent state, saved final
 /// hidden vector and, for an MTP row, the draft pairs) into the request's row
@@ -299,6 +419,37 @@ pub fn default_ladder_full_hit(
         if let Some(name) = smallest_decode(model) {
             for _ in 1..budget.max(1) {
                 names.push(name.clone());
+            }
+        }
+    }
+    let windows = vec![None; names.len()];
+    Ok((names, windows))
+}
+
+/// [`CompiledContractCache`]-backed counterpart of [`default_ladder_full_hit`].
+pub(crate) fn default_ladder_full_hit_cached(
+    cache: &CompiledContractCache,
+    budget: u32,
+    decode: bool,
+) -> Result<(Vec<String>, Vec<Option<(usize, usize)>>)> {
+    let restore = cache
+        .restore_graph()
+        .ok_or_else(|| anyhow::anyhow!("the package declares no restore graph"))?;
+    let resume = cache.resume_graph().ok_or_else(|| {
+        anyhow::anyhow!("the package declares no resume graph, so a full hit cannot sample")
+    })?;
+    let extra_decodes = if decode && cache.decode_graph().is_some() {
+        budget.max(1) as usize - 1
+    } else {
+        0
+    };
+    let mut names = Vec::with_capacity(2 + extra_decodes);
+    names.push(restore.to_owned());
+    names.push(resume.to_owned());
+    if decode {
+        if let Some(name) = cache.decode_graph() {
+            for _ in 1..budget.max(1) {
+                names.push(name.to_owned());
             }
         }
     }
@@ -340,6 +491,26 @@ pub(crate) fn prefill_buckets(contracts: &[ember_core::GraphContract]) -> Vec<(u
 
 /// The widest prefill rung the boot's joiner seed instantiates.
 ///
+/// The capped ladder itself may name any plain bucket up to
+/// `--admission-prefill-chunk`, but a *seed* is a boot-time optimization and
+/// must not put an unbounded set of graphs on the boot's critical path. The
+/// nine-minute figure this bound inherited belongs to the *older* reference
+/// build (`docs/28`:2661,2747: a 2,048-token rung never finished
+/// instantiating, on the server's only CUDA thread, with `/health` dark behind
+/// it). The tree's current measurement of the reference package is `docs/492`
+/// §1.1: on `gb202-tp4-202611120923` the cold `prefill4096` instantiate is
+/// ≈0.4 s and the cold `prefill1024` ≈0.18 s (each the excess of a cold chunk
+/// over that ladder's 346 / 424 ms p50). This cap is therefore a trade, not a
+/// claim that the wide rungs cannot instantiate: 1,024 is the widest rung the
+/// cached-turn receipt watches build — the first join's tail built
+/// `prefill1024` in ~150–200 ms (`david/ember#564` c23339, `docs/613` §2) —
+/// and a raised cap keeps the wide rungs lazy rather than spending a ~0.4 s
+/// build and its resident executable per wide rung before the listener. Rungs
+/// above 1,024 stay lazy at the default 2,048 cap and when the operator
+/// raises it further (`docs/610` §1's lever): a 2,048 rung pays its first-use
+/// build once, in a join tail, as the c95481 A/B that set the default did. So the
+/// seed set is the plain buckets at or under
+/// `min(cap, MAX_SEEDED_PREFILL_CHUNK)`.
 pub(super) const MAX_SEEDED_PREFILL_CHUNK: usize = 1024;
 
 /// The prefill rungs a joiner-capped ladder can name, ascending by capacity.
@@ -369,7 +540,7 @@ pub(crate) fn joiner_prefill_rungs(model: &ModelContract, cap: usize) -> Vec<(us
 
 /// An audio tower record that this package cannot run.
 ///
-/// packaged writes `audio64..750` with no field-2 inputs and no audio
+/// flarepack writes `audio64..750` with no field-2 inputs and no audio
 /// `GraphOperation` (the upstream protocol reserves 13 but has no audio
 /// `ValueSource`), so their `kind` falls through to `DECODE`. Without an
 /// `AudioCapacity`, `request_audio` refuses every audio request by name before a
@@ -381,10 +552,56 @@ pub(super) fn inert_audio_graph(model: &ModelContract, graph: &ember_core::Graph
     model.audio.is_none() && graph.name.starts_with("audio")
 }
 
-/// The narrowest text decode graph. Audio towers the package cannot run are not
-/// candidates, so a text ladder never stages one in place of a decode.
-pub(super) fn smallest_decode(model: &ModelContract) -> Option<String> {
+/// The narrowest text decode graph. Audio towers the package cannot run and
+/// embedded `narrow-*` graphs are not candidates, so a wide text ladder never
+/// stages one in place of a wide decode.
+pub(crate) fn smallest_decode(model: &ModelContract) -> Option<String> {
     smallest_twin_where(&model.graphs, kind::DECODE, |graph| {
         !inert_audio_graph(model, graph)
+            && !ember_core::is_narrow_graph_name(&graph.name)
+            && !ember_core::is_cp_decode_graph_name(&graph.name)
     })
+}
+
+#[cfg(test)]
+mod narrow_prefill_tests {
+    use super::*;
+
+    fn g(name: &str, kind: u64) -> ember_core::GraphContract {
+        ember_core::GraphContract {
+            name: name.into(),
+            kind,
+            state_rows_per_request: 1,
+            draft_cursor_lag: None,
+            pending_token: None,
+            inputs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn wide_and_narrow_ladder_prefills_stay_strictly_isolated() {
+        let graphs = vec![
+            g("prefill2048", kind::PREFILL),
+            g("terminal_prefill2048", kind::TERMINAL_PREFILL),
+            g("prefill128", kind::PREFILL),
+            g("narrow-prefill2048", kind::PREFILL),
+            g("narrow-terminal_prefill2048", kind::TERMINAL_PREFILL),
+            g("narrow-prefill128", kind::PREFILL),
+        ];
+        // Wide ladder ignores `narrow-*` completely.
+        assert!(!is_ladder_prefill(&graphs, &graphs[0]));
+        assert!(is_ladder_prefill(&graphs, &graphs[1]));
+        assert!(is_ladder_prefill(&graphs, &graphs[2]));
+        assert!(!is_ladder_prefill(&graphs, &graphs[3]));
+        assert!(!is_ladder_prefill(&graphs, &graphs[4]));
+        assert!(!is_ladder_prefill(&graphs, &graphs[5]));
+
+        // Narrow ladder matches `narrow-prefill2048` against `narrow-terminal_prefill2048` only.
+        assert!(!is_narrow_ladder_prefill(&graphs, &graphs[0]));
+        assert!(!is_narrow_ladder_prefill(&graphs, &graphs[1]));
+        assert!(!is_narrow_ladder_prefill(&graphs, &graphs[2]));
+        assert!(!is_narrow_ladder_prefill(&graphs, &graphs[3]));
+        assert!(is_narrow_ladder_prefill(&graphs, &graphs[4]));
+        assert!(is_narrow_ladder_prefill(&graphs, &graphs[5]));
+    }
 }

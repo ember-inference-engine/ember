@@ -18,9 +18,27 @@ pub(crate) struct SelectionCatalog<'a> {
     /// emitted under it. `None` on the replay call and inside an outer
     /// decision that records its own candidates.
     pub(crate) decision_id: Option<u64>,
+    /// Validated SA tail extension depth from
+    /// [`SpeculativeCatalog::sa_extension_depth`] (`0` on non-SA catalogues and
+    /// on recorded replays whose `policy.draft_tokens` already carries the
+    /// validated boot depth).
+    pub(crate) sa_extension_depth: usize,
 }
 
 impl SelectionCatalog<'_> {
+    #[inline]
+    pub(crate) fn policy_max_width(&self, policy: &VerificationPolicy, width_one: bool) -> usize {
+        if width_one || policy.draft_tokens == 0 {
+            1
+        } else {
+            policy
+                .draft_tokens
+                .saturating_add(1)
+                .saturating_add(self.sa_extension_depth)
+                .min(MAX_SPECULATIVE_WIDTH)
+        }
+    }
+
     pub(crate) fn select(
         &self,
         lanes: &[ServingLane],
@@ -45,37 +63,45 @@ impl SelectionCatalog<'_> {
         if lanes.is_empty() {
             bail!("a speculative wave needs at least one lane");
         }
-        let width_one = force_width_one || lanes.iter().any(ServingLane::width_one);
+        let mut width_one = force_width_one;
         let mut live_inline = [0usize; 64];
         let mut live_heap = Vec::new();
         let live: &[usize] = if lanes.len() <= live_inline.len() {
             let mut n = 0usize;
             for (index, lane) in lanes.iter().enumerate() {
+                if !width_one && lane.width_one() {
+                    width_one = true;
+                }
                 if !lane.lane.is_finished() {
+                    if !lane.has_legal_transition() {
+                        bail!(
+                            "live lane {index} has no legal transition (budget, context or pending state)"
+                        );
+                    }
                     live_inline[n] = index;
                     n += 1;
                 }
             }
             &live_inline[..n]
         } else {
-            live_heap.extend(
-                lanes
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, lane)| (!lane.lane.is_finished()).then_some(index)),
-            );
+            live_heap.reserve(lanes.len());
+            for (index, lane) in lanes.iter().enumerate() {
+                if !width_one && lane.width_one() {
+                    width_one = true;
+                }
+                if !lane.lane.is_finished() {
+                    if !lane.has_legal_transition() {
+                        bail!(
+                            "live lane {index} has no legal transition (budget, context or pending state)"
+                        );
+                    }
+                    live_heap.push(index);
+                }
+            }
             &live_heap
         };
         if live.is_empty() {
             bail!("a speculative wave needs at least one live lane");
-        }
-        for &index in live {
-            let lane = &lanes[index];
-            if !lane.has_legal_transition() {
-                bail!(
-                    "live lane {index} has no legal transition (budget, context or pending state)"
-                );
-            }
         }
         // The mask is priced against the boot's measured round table, so it is
         // a serving decision (`plan_with_costs`). The fixed-width compatibility
@@ -94,14 +120,7 @@ impl SelectionCatalog<'_> {
                 lanes: live.len(),
             }));
         }
-        let max_width = if width_one || policy.draft_tokens == 0 {
-            1
-        } else {
-            policy
-                .draft_tokens
-                .saturating_add(1)
-                .min(MAX_SPECULATIVE_WIDTH)
-        };
+        let max_width = self.policy_max_width(policy, width_one);
 
         // The reference's per-round cohort mask (ported in `mtp_cohort`):
         // every captured shape prices its own mask of up to `shape.batch`
@@ -139,7 +158,7 @@ impl SelectionCatalog<'_> {
                 && (if width_one {
                     named.graph.width == 1
                 } else {
-                    named.graph.width <= max_width
+                    named.graph.width <= max_width && named.graph.drafts <= policy.draft_tokens
                 })
                 // The host can place a pending Engram row only when the packed
                 // order is one position per lane (width one) or there is one
@@ -174,46 +193,56 @@ impl SelectionCatalog<'_> {
                     && can_launch(named)
             })
         });
+        const INLINE_B1: usize = 16;
+        let mut b1_stack = [0usize; INLINE_B1];
+        let mut b1_len = 0usize;
+        let mut b1_heap: Vec<usize> = Vec::new();
         let controller = if measured_width_choice && prior_pin.is_none() && pinned.is_none() {
             let costs = costs.expect("the measured width choice prices a cost table");
-            let max_p = self
-                .graphs
-                .iter()
-                .filter(|g| {
-                    g.graph.batch == 1
-                        && g.graph.packed <= crate::mtp_width::MAX_WIDTH
-                        && can_launch(g)
-                        && rung_width(g) > 1
-                })
-                .map(|g| g.graph.packed)
-                .max()
-                .unwrap_or(0);
-            let fresh = lanes[live[0]].lane.generated <= 1;
-            let eval_extents = |extents: &mut [usize]| {
-                for named in self
-                    .graphs
-                    .iter()
-                    .filter(|g| g.graph.batch == 1 && can_launch(g))
-                {
-                    let p = named.graph.packed;
-                    let extent = rung_width(named);
-                    if extent > 1 && p < extents.len() {
-                        extents[p] = extents[p].max(extent);
+            let mut max_p = 0usize;
+            let mut extents_small = [0usize; 9];
+            let mut extents_wide: Option<[usize; crate::mtp_width::MAX_WIDTH + 1]> = None;
+            for (idx, g) in self.graphs.iter().enumerate() {
+                if g.graph.batch != 1 || !can_launch(g) {
+                    continue;
+                }
+                if b1_heap.is_empty() && b1_len < INLINE_B1 {
+                    b1_stack[b1_len] = idx;
+                    b1_len += 1;
+                } else {
+                    if b1_heap.is_empty() {
+                        b1_heap.reserve(INLINE_B1 + 8);
+                        b1_heap.extend_from_slice(&b1_stack[..b1_len]);
+                    }
+                    b1_heap.push(idx);
+                }
+                let p = g.graph.packed;
+                if p <= crate::mtp_width::MAX_WIDTH {
+                    let extent = rung_width(g);
+                    if extent > 1 {
+                        if p > max_p {
+                            max_p = p;
+                        }
+                        if p < extents_small.len() && extents_wide.is_none() {
+                            extents_small[p] = extents_small[p].max(extent);
+                        } else {
+                            let wide = extents_wide.get_or_insert_with(|| {
+                                let mut full = [0usize; crate::mtp_width::MAX_WIDTH + 1];
+                                full[..extents_small.len()].copy_from_slice(&extents_small);
+                                full
+                            });
+                            wide[p] = wide[p].max(extent);
+                        }
                     }
                 }
-                let choice = costs
-                    .width_estimate()
-                    .choose_extents(&extents[..=max_p], fresh);
-                let chosen_extent = choice.map(|c| extents[c.width]);
-                (choice, chosen_extent)
+            }
+            let fresh = lanes[live[0]].lane.generated <= 1;
+            let extents: &[usize] = match extents_wide.as_ref() {
+                Some(wide) => &wide[..=max_p],
+                None => &extents_small[..=max_p],
             };
-            let (choice, chosen_extent) = if max_p <= 8 {
-                let mut extents = [0usize; 9];
-                eval_extents(&mut extents)
-            } else {
-                let mut extents = [0usize; crate::mtp_width::MAX_WIDTH + 1];
-                eval_extents(&mut extents)
-            };
+            let choice = costs.width_estimate().choose_extents(extents, fresh);
+            let chosen_extent = choice.map(|c| extents[c.width]);
             Some((choice, costs, chosen_extent))
         } else {
             None
@@ -226,8 +255,27 @@ impl SelectionCatalog<'_> {
         let forced_name = pinned.map(|named| named.name.as_str());
         let mut best: Option<Candidate<'_>> = None;
         let mut narrowest_batch: Option<usize> = None;
-        for (index, named) in self.graphs.iter().enumerate() {
-            if !can_launch(named) {
+        let fast_b1_only = forced_width.is_some() && self.decision_id.is_none();
+        let b1_indices: &[usize] = if b1_heap.is_empty() {
+            &b1_stack[..b1_len]
+        } else {
+            &b1_heap
+        };
+        let mut iter_pos = 0usize;
+        let iter_len = if fast_b1_only {
+            b1_indices.len()
+        } else {
+            self.graphs.len()
+        };
+        while iter_pos < iter_len {
+            let index = if fast_b1_only {
+                b1_indices[iter_pos]
+            } else {
+                iter_pos
+            };
+            iter_pos += 1;
+            let named = &self.graphs[index];
+            if !fast_b1_only && !can_launch(named) {
                 if let Some(decision_id) = self.decision_id {
                     let reason = launch_ineligible_reason(
                         named,
@@ -260,11 +308,11 @@ impl SelectionCatalog<'_> {
             // noisy round never prices it.
             let prepared = if let (Some(costs), true) = (costs, measured_width_choice) {
                 let (lengths, value) = cost_width(named, &lanes[live[0]], policy)?;
-                let window = costs.fresh_window_at(now, &named.name);
-                let samples = window.map_or(0, |window| window.samples);
-                let measured = window.filter(|_| samples >= ROUND_COST_MIN_SAMPLES);
-                let duration = measured.and_then(|_| costs.median_at(now, &named.name));
-                let rate = measured.map(|window| window.rate());
+                let fresh = costs.fresh_window_with_median_at(now, &named.name);
+                let samples = fresh.map_or(0, |(window, _)| window.samples);
+                let measured = fresh.filter(|_| samples >= ROUND_COST_MIN_SAMPLES);
+                let duration = measured.and_then(|(_, median)| median);
+                let rate = measured.map(|(window, _)| window.rate());
                 (lengths, value, duration, samples, rate)
             } else {
                 let prepared = if width_one {
@@ -391,40 +439,354 @@ impl SelectionCatalog<'_> {
         costs: Option<&RoundCosts>,
         now: std::time::Instant,
     ) -> Option<(RoundPlan, f64, Option<u64>)> {
-        let max_width = policy
-            .draft_tokens
-            .saturating_add(1)
-            .min(MAX_SPECULATIVE_WIDTH);
+        if self.host_staged_engram {
+            return None;
+        }
+        if live.len() > crate::mtp_cohort::LaneMask::CAPACITY {
+            return self.select_cohort_wide_fallback(lanes, live, policy, costs, now);
+        }
+        let max_width = self.policy_max_width(policy, false);
         let max_drafts = max_width.saturating_sub(1);
-        let mut forecast_curves = CurveCache::empty();
-        let mut survival_curves = CurveCache::empty();
-        // Rank compact choices. Only the winner needs an owned graph and a
-        // submission plan indexed by the original (possibly sparse) lanes.
-        let mut best: Option<(&NamedSpecGraph, crate::mtp_cohort::Choice, Option<u64>)> = None;
+        let mut base_ceilings = crate::mtp_cohort::InlineBuf::<
+            usize,
+            { crate::mtp_cohort::INLINE_WAVE_LANES },
+        >::filled(live.len(), 0);
+        let mut skipped = crate::mtp_cohort::InlineBuf::<
+            u32,
+            { crate::mtp_cohort::INLINE_WAVE_LANES },
+        >::filled(live.len(), 0);
         // A shape narrower than the lanes at the wait bound could not hold
         // them all; the next round would force the same set again.
-        let forced = live
-            .iter()
-            .filter(|&&index| lanes[index].skipped >= crate::mtp_cohort::MAX_COHORT_SKIP_ROUNDS)
-            .count();
-        // `prune_padding`: a captured batch wider than the live cohort is
-        // padding once a narrower batch can hold it. gb202's 4-row graph with
-        // two lanes tripped the device scatter index; the exact 2-row ran.
+        let mut forced = 0usize;
+        let mut any_ceiling = false;
+        for (pos, &index) in live.iter().enumerate() {
+            let lane = &lanes[index];
+            let skip = lane.skipped;
+            if skip >= crate::mtp_cohort::MAX_COHORT_SKIP_ROUNDS {
+                forced += 1;
+            }
+            let base = if lane.lane.is_finished() || lane.lane.pending.is_none() {
+                0
+            } else {
+                let remaining = lane.lane.remaining(&lane.limits);
+                let by_context = lane
+                    .limits
+                    .context_tokens
+                    .saturating_sub(lane.lane.consumed);
+                let c = remaining.min(by_context).min(max_width);
+                if c == 0 {
+                    0
+                } else if lane.lane.grammar || lane.lane.stop_strings.iter().any(|s| !s.is_empty())
+                {
+                    1
+                } else {
+                    c
+                }
+            };
+            base_ceilings[pos] = base;
+            skipped[pos] = skip;
+            any_ceiling |= base > 0;
+        }
+        if !any_ceiling {
+            return None;
+        }
+        // Identify which curve families the eligible slice of the catalogue
+        // actually references so single-family catalogues (all DSV4.1 packs)
+        // never materialize the unused family, and collect eligible graph
+        // indices into contiguous per-batch runs ordered by ascending `packed`.
+        // Sweeping batch runs descending establishes the full-wave incumbent
+        // first so smaller batches prune in O(1), while ascending `packed`
+        // inside each batch keeps `CohortFamily` incremental scans monotonic
+        // and aligns with `RoundCosts`'s cursor order.
+        let mut need_forecast = false;
+        let mut need_survival = false;
         let mut narrowest_live_batch: Option<usize> = None;
-        for named in self.graphs {
+        let mut elig_stack = [0u16; 128];
+        let mut elig_len = 0usize;
+        let mut elig_heap: Vec<usize> = Vec::new();
+        let mut runs_stack = [(0usize, 0usize, 0usize, true); 16];
+        let mut runs_len = 0usize;
+        let mut runs_heap: Vec<(usize, usize, usize, bool)> = Vec::new();
+        let mut prev_packed = 0usize;
+        for (idx, named) in self.graphs.iter().enumerate() {
             let graph = &named.graph;
-            // A width-one shape verifies no draft, so it is not a packed mask
-            // candidate. The reference still runs it as a speculative round
-            // that absorbs the MTP feedback (`policy.rs:280-289`); Ember runs
-            // it as its own boundary (`serve::LegacyKind::WidthOne`).
-            // The host-staged Engram gate is the same rule as `can_launch`: a
-            // wide multi-lane packed round's draft positions are device-owned,
-            // and the host cannot place their rows.
             if narrowest_live_batch.is_some_and(|narrowest| graph.batch > narrowest) {
                 break;
             }
             if graph.width <= 1
                 || graph.drafts == 0
+                || graph.drafts > policy.draft_tokens
+                || graph.width > max_width
+                || graph.batch == 0
+                || graph.batch < forced
+                || (policy.max_verification_tokens != 0
+                    && graph.packed > policy.max_verification_tokens)
+            {
+                continue;
+            }
+            if narrowest_live_batch.is_none() && graph.batch >= live.len() {
+                narrowest_live_batch = Some(graph.batch);
+            }
+            if named.device_prefix {
+                need_forecast = true;
+            } else {
+                need_survival = true;
+            }
+            let pos = if elig_heap.is_empty() {
+                if elig_len < elig_stack.len() && idx <= usize::from(u16::MAX) {
+                    let p = elig_len;
+                    elig_stack[p] = idx as u16;
+                    elig_len += 1;
+                    p
+                } else {
+                    elig_heap.reserve(self.graphs.len());
+                    elig_heap.extend(elig_stack[..elig_len].iter().map(|&v| usize::from(v)));
+                    let p = elig_heap.len();
+                    elig_heap.push(idx);
+                    p
+                }
+            } else {
+                let p = elig_heap.len();
+                elig_heap.push(idx);
+                p
+            };
+            if runs_heap.is_empty() {
+                if runs_len > 0 && runs_stack[runs_len - 1].0 == graph.batch {
+                    runs_stack[runs_len - 1].2 = pos + 1;
+                    if graph.packed < prev_packed {
+                        runs_stack[runs_len - 1].3 = false;
+                    }
+                } else if runs_len < runs_stack.len() {
+                    runs_stack[runs_len] = (graph.batch, pos, pos + 1, true);
+                    runs_len += 1;
+                } else {
+                    runs_heap.extend_from_slice(&runs_stack);
+                    runs_heap.push((graph.batch, pos, pos + 1, true));
+                }
+            } else if let Some(last) = runs_heap.last_mut().filter(|r| r.0 == graph.batch) {
+                last.2 = pos + 1;
+                if graph.packed < prev_packed {
+                    last.3 = false;
+                }
+            } else {
+                runs_heap.push((graph.batch, pos, pos + 1, true));
+            }
+            prev_packed = graph.packed;
+        }
+        if !need_forecast && !need_survival {
+            return None;
+        }
+        let batch_runs: &[(usize, usize, usize, bool)] = if runs_heap.is_empty() {
+            &runs_stack[..runs_len]
+        } else {
+            &runs_heap
+        };
+        if elig_heap.is_empty() {
+            for &(_batch, start, end, sorted) in batch_runs {
+                if !sorted {
+                    let slice = &mut elig_stack[start..end];
+                    if slice.len() <= 32 {
+                        for i in 1..slice.len() {
+                            let cur = slice[i];
+                            let cur_packed = self.graphs[usize::from(cur)].graph.packed;
+                            let mut j = i;
+                            while j > 0
+                                && self.graphs[usize::from(slice[j - 1])].graph.packed > cur_packed
+                            {
+                                slice[j] = slice[j - 1];
+                                j -= 1;
+                            }
+                            slice[j] = cur;
+                        }
+                    } else {
+                        slice.sort_unstable_by_key(|&i| {
+                            (self.graphs[usize::from(i)].graph.packed, i)
+                        });
+                    }
+                }
+            }
+        } else {
+            for &(_batch, start, end, sorted) in batch_runs {
+                if !sorted {
+                    let slice = &mut elig_heap[start..end];
+                    if slice.len() <= 32 {
+                        for i in 1..slice.len() {
+                            let cur = slice[i];
+                            let cur_packed = self.graphs[cur].graph.packed;
+                            let mut j = i;
+                            while j > 0 && self.graphs[slice[j - 1]].graph.packed > cur_packed {
+                                slice[j] = slice[j - 1];
+                                j -= 1;
+                            }
+                            slice[j] = cur;
+                        }
+                    } else {
+                        slice.sort_unstable_by_key(|&i| (self.graphs[i].graph.packed, i));
+                    }
+                }
+            }
+        }
+        let mut best_lengths = crate::mtp_cohort::InlineBuf::<
+            usize,
+            { crate::mtp_cohort::INLINE_WAVE_LANES },
+        >::filled(live.len(), 0);
+        let cost_clock = costs.map(|c| c.fresh_clock(now));
+        let use_stack_elig = elig_heap.is_empty();
+        let elig_stack_ref = &elig_stack[..elig_len];
+        let elig_heap_ref = &elig_heap[..];
+        let chosen = crate::mtp_cohort::with_cohort_families(
+            live.len(),
+            max_drafts,
+            f64::from(policy.alpha),
+            OUTPUT_TOKEN_VALUE,
+            DECODE_AGE_PRICE,
+            &base_ceilings,
+            &skipped,
+            need_forecast,
+            need_survival,
+            |pos, dst| lanes[live[pos]].forecast.fill_curve_into(dst),
+            |pos, dst| lanes[live[pos]].survival.fill_curve_into(dst),
+            |mut forecast_family, mut survival_family| {
+                // Rank compact summaries; only a candidate that beats the
+                // incumbent writes into `best_lengths`, and only the final
+                // winner allocates `RoundPlan`.
+                let mut best: Option<(
+                    &NamedSpecGraph,
+                    crate::mtp_cohort::ChoiceSummary,
+                    Option<u64>,
+                )> = None;
+                let mut cost_cursor = 0usize;
+                for &(_batch, start, end, _) in batch_runs.iter().rev() {
+                    for pos in start..end {
+                        let idx = if use_stack_elig {
+                            usize::from(elig_stack_ref[pos])
+                        } else {
+                            elig_heap_ref[pos]
+                        };
+                        let named = &self.graphs[idx];
+                        let graph = &named.graph;
+                        // The one-lane path's three-sample gate: below it a shape is
+                        // still the exploration candidate, so one cold round never
+                        // prices it. The median is the nine-round cost ring.
+                        let duration_us = costs.zip(cost_clock).and_then(|(costs, clock)| {
+                            costs
+                                .fresh_window_and_median_cursor_clock(
+                                    clock,
+                                    &named.name,
+                                    &mut cost_cursor,
+                                )
+                                .filter(|&(samples, _)| samples >= ROUND_COST_MIN_SAMPLES)
+                                .and_then(|(_, median)| median)
+                        });
+                        // An unmeasured exploration incumbent (`duration_ns == 0`)
+                        // strictly outranks every measured shape in `ValueRate::compare`.
+                        if duration_us.unwrap_or(0) > 0
+                            && best
+                                .as_ref()
+                                .is_some_and(|(_, incumbent, _)| incumbent.rate.duration_ns == 0)
+                        {
+                            continue;
+                        }
+                        let cap = graph
+                            .width
+                            .min(graph.drafts.saturating_add(1))
+                            .min(graph.packed.max(1));
+                        let family = if named.device_prefix {
+                            forecast_family
+                                .as_deref_mut()
+                                .expect("forecast family prepared for device-prefix graph")
+                        } else {
+                            survival_family
+                                .as_deref_mut()
+                                .expect("survival family prepared for host-allocated graph")
+                        };
+                        if let (Some(micros), Some((_, incumbent, _))) =
+                            (duration_us, best.as_ref())
+                        {
+                            if family.upper_bound_cannot_beat(
+                                graph.batch,
+                                cap,
+                                graph.packed,
+                                micros,
+                                incumbent.rate,
+                            ) {
+                                continue;
+                            }
+                        }
+                        let Some(summary) =
+                            family.eval_shape(graph.batch, cap, graph.packed, duration_us)
+                        else {
+                            continue;
+                        };
+                        let better = best.as_ref().is_none_or(|(other, incumbent, _)| {
+                            summary
+                                .rate
+                                .compare(incumbent.rate)
+                                .then_with(|| summary.active_count.cmp(&incumbent.active_count))
+                                .then_with(|| other.graph.batch.cmp(&graph.batch))
+                                .then_with(|| other.name.cmp(&named.name))
+                                .is_gt()
+                        });
+                        if better {
+                            family.write_last_lengths(named.device_prefix, &mut best_lengths);
+                            best = Some((named, summary, duration_us));
+                        }
+                    }
+                }
+                best
+            },
+        );
+        let (named, summary, duration) = chosen?;
+        let mut lengths = vec![None; lanes.len()];
+        let mut submitted = Vec::with_capacity(summary.active_count as usize);
+        let mut total_rows = 0;
+        for (&index, &length) in live.iter().zip(best_lengths.iter()) {
+            if length > 0 {
+                lengths[index] = Some(length);
+                submitted.push(index);
+                total_rows += length;
+            }
+        }
+        let plan = RoundPlan {
+            named: named.clone(),
+            lengths,
+            submitted,
+            total_rows,
+            width_reason: None,
+            probe: costs.is_some() && duration.is_none(),
+            ledger_decision: self.decision_id,
+        };
+        Some((plan, summary.expected_tokens, duration))
+    }
+
+    /// Reference path retained for waves exceeding `LaneMask::CAPACITY` (512)
+    /// and for differential parity tests against [`Self::select_cohort`].
+    fn select_cohort_wide_fallback(
+        &self,
+        lanes: &[ServingLane],
+        live: &[usize],
+        policy: &VerificationPolicy,
+        costs: Option<&RoundCosts>,
+        now: std::time::Instant,
+    ) -> Option<(RoundPlan, f64, Option<u64>)> {
+        let max_width = self.policy_max_width(policy, false);
+        let max_drafts = max_width.saturating_sub(1);
+        let mut forecast_curves = CurveCache::empty();
+        let mut survival_curves = CurveCache::empty();
+        let mut best: Option<(&NamedSpecGraph, crate::mtp_cohort::Choice, Option<u64>)> = None;
+        let forced = live
+            .iter()
+            .filter(|&&index| lanes[index].skipped >= crate::mtp_cohort::MAX_COHORT_SKIP_ROUNDS)
+            .count();
+        let mut narrowest_live_batch: Option<usize> = None;
+        for named in self.graphs {
+            let graph = &named.graph;
+            if narrowest_live_batch.is_some_and(|narrowest| graph.batch > narrowest) {
+                break;
+            }
+            if graph.width <= 1
+                || graph.drafts == 0
+                || graph.drafts > policy.draft_tokens
                 || graph.width > max_width
                 || graph.batch == 0
                 || graph.batch < forced
@@ -437,10 +799,6 @@ impl SelectionCatalog<'_> {
             if narrowest_live_batch.is_none() && graph.batch >= live.len() {
                 narrowest_live_batch = Some(graph.batch);
             }
-            // A device-prefix graph prices the confidence forecast; a
-            // host-allocated graph prices accepted survival
-            // (`rounds.rs:133-139`). Materialize each curve family at most once
-            // per `select_cohort` call, and only if an eligible graph needs it.
             let cache = if named.device_prefix {
                 forecast_curves.get_or_populate(lanes, live, max_drafts, true);
                 &forecast_curves
@@ -451,7 +809,7 @@ impl SelectionCatalog<'_> {
             let make_input = |(position, &index): (usize, &usize)| {
                 let lane = &lanes[index];
                 let ceiling = mtp::lane_ceiling(&lane.lane, &lane.limits, graph)
-                    .min(policy.draft_tokens.saturating_add(1))
+                    .min(max_width)
                     .min(graph.width)
                     .min(graph.packed.max(1));
                 crate::mtp_cohort::LaneInput {
@@ -483,9 +841,6 @@ impl SelectionCatalog<'_> {
                 width: graph.width,
                 packed: graph.packed,
                 device_prefix: named.device_prefix,
-                // The one-lane path's three-sample gate: below it a shape is
-                // still the exploration candidate, so one cold round never
-                // prices it. The median is the nine-round cost ring.
                 duration_us: costs.and_then(|costs| {
                     costs
                         .fresh_window_and_median_at(now, &named.name)
@@ -663,6 +1018,10 @@ pub(crate) enum LegacyChoice {
     Packed(RoundPlan, f64, Option<u64>),
 }
 
+/// The reference's #823 measured-window rule over already-seeded sidecar
+/// lanes. This is the code production runs below the wide floor and the code a
+/// replay runs from the recorded lanes/costs, so a divergent price shows up as
+/// a divergent choice rather than a re-implementation gap.
 pub(crate) fn legacy_choice(
     catalog: &SelectionCatalog,
     costs: &RoundCosts,
@@ -736,7 +1095,6 @@ pub(crate) struct SelectionGroup {
 }
 
 impl SelectionGroup {
-    #[cfg(test)]
     pub(crate) fn kind_name(&self) -> &'static str {
         match self.kind {
             SelectionGroupKind::Dense => "dense",
@@ -850,7 +1208,9 @@ fn launch_ineligible_reason(
         Some("batch_below_wave")
     } else if width_one && named.graph.width != 1 {
         Some("not_width_one")
-    } else if !width_one && named.graph.width > max_width {
+    } else if !width_one
+        && (named.graph.width > max_width || named.graph.drafts > policy.draft_tokens)
+    {
         Some("width_above_draft_ceiling")
     } else if host_staged_engram && live > 1 && named.graph.width > 1 {
         Some("host_staged_engram_rows")
@@ -874,6 +1234,12 @@ fn emit_ineligible(
     costs: Option<&RoundCosts>,
     now: std::time::Instant,
 ) {
+    let fresh = costs.and_then(|costs| costs.fresh_window_with_median_at(now, &named.name));
+    let fresh_window = fresh.map(|(window, _)| window);
+    let median_us = match fresh {
+        Some((_, median)) => median,
+        None => costs.and_then(|costs| costs.median_at(now, &named.name)),
+    };
     let candidate = crate::planner_ledger::select::MtpCandidate {
         decision_id,
         index,
@@ -890,19 +1256,15 @@ fn emit_ineligible(
         value_bits: 0,
         expected_tokens_bits: 0,
         duration_us: None,
-        samples: costs
-            .and_then(|costs| costs.fresh_window_at(now, &named.name))
-            .map_or(0, |window| window.samples),
+        samples: fresh_window.map_or(0, |window| window.samples),
         rate_bits: 0,
         rank_rate_bits: 0,
         class: 0,
-        fresh_window: window_snapshot(
-            costs.and_then(|costs| costs.fresh_window_at(now, &named.name)),
-        ),
+        fresh_window: window_snapshot(fresh_window),
         rank_window: window_snapshot(
             costs.and_then(|costs| costs.rank_window_at(now, &named.name)),
         ),
-        median_us: costs.and_then(|costs| costs.median_at(now, &named.name)),
+        median_us,
         switch: None,
         width_choice: None,
     };
@@ -1030,6 +1392,7 @@ mod width_one_select_tests {
             host_staged_engram: false,
             prior_packed: 3,
             decision_id: None,
+            sa_extension_depth: catalog.sa_extension_depth(),
         };
         let policy = VerificationPolicy {
             adaptive: true,
@@ -1107,6 +1470,183 @@ mod width_one_select_tests {
                             expected.as_slice(),
                             "n={n} device_prefix={device_prefix} max_drafts={max_drafts} pos={pos}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn select_cohort_matches_wide_fallback_bit_exact_across_catalogues_and_states() {
+        let names: Vec<_> = include_str!("../../../../fixtures/mtp-catalogue-72a332e7.txt")
+            .lines()
+            .filter(|name| name.starts_with("packed-speculative"))
+            .collect();
+        let dev_catalog = packed_device_catalog(&names);
+        let mut mixed_graphs: Vec<NamedSpecGraph> = dev_catalog.graphs.to_vec();
+        for (i, g) in mixed_graphs.iter_mut().enumerate() {
+            if i % 3 == 0 {
+                g.device_prefix = false;
+            }
+        }
+        let now = std::time::Instant::now();
+        let mut warm_costs = RoundCosts::new();
+        for (i, named) in dev_catalog.graphs.iter().enumerate() {
+            let us = 5_000 + 100 * named.graph.packed as u64 + (i as u64 % 5) * 37;
+            for _ in 0..ROUND_COST_MIN_SAMPLES {
+                warm_costs.observe_at(now, &named.name, us, 4, RoundKind::Steady);
+            }
+        }
+        let mut partial_costs = RoundCosts::new();
+        for (i, named) in dev_catalog.graphs.iter().enumerate() {
+            if i % 2 == 0 {
+                let us = 4_800 + 95 * named.graph.packed as u64;
+                for _ in 0..ROUND_COST_MIN_SAMPLES {
+                    partial_costs.observe_at(now, &named.name, us, 4, RoundKind::Steady);
+                }
+            }
+        }
+        let mut small_wins_costs = RoundCosts::new();
+        for named in dev_catalog.graphs.iter() {
+            // Make smaller batches disproportionately fast so batch-descending
+            // upper-bound pruning must NOT reject genuine smaller-batch winners.
+            let us = if named.graph.batch <= 4 {
+                500 + 25 * named.graph.packed as u64
+            } else {
+                12_000 + 400 * named.graph.packed as u64
+            };
+            for _ in 0..ROUND_COST_MIN_SAMPLES {
+                small_wins_costs.observe_at(now, &named.name, us, 4, RoundKind::Steady);
+            }
+        }
+        let empty_costs = RoundCosts::new();
+
+        for (cat_idx, graphs) in [dev_catalog.graphs.as_ref(), mixed_graphs.as_slice()]
+            .into_iter()
+            .enumerate()
+        {
+            for host_staged_engram in [false, true] {
+                let selection = SelectionCatalog {
+                    graphs,
+                    host_staged_engram,
+                    prior_packed: ROUND_COST_PRIOR_PACKED,
+                    decision_id: None,
+                    sa_extension_depth: 0,
+                };
+                for &(n, alpha, skip_mode, sparse, budget) in &[
+                    (2usize, 1.0f32, 0u8, false, 0usize),
+                    (4, 0.6, 1, true, 32),
+                    (8, 1.0, 2, false, 64),
+                    (16, 0.6, 1, true, 128),
+                    (32, 0.0, 0, false, 128),
+                    (32, 1.0, 0, false, 128),
+                    (32, 0.6, 1, false, 65),
+                    (64, 1.3, 2, false, 128),
+                    (72, 0.6, 1, false, 128),
+                ] {
+                    let admission = ember_core::mtp::Record {
+                        generation: 1,
+                        sequence: 1,
+                        consumed: 32,
+                        generated: 1,
+                        sampled: 10,
+                        status: 1,
+                        error: 0,
+                        emitted: 1,
+                        offered: 0,
+                        accepted: 0,
+                        copy_mask: 0,
+                        draft_cursor: -1,
+                        width: 1,
+                        tokens: vec![10, -1, -1, -1, -1, -1, -1, -1],
+                    };
+                    let mut lanes = Vec::with_capacity(n + usize::from(sparse) * 2);
+                    for i in 0..n {
+                        let max_tokens = 3 + (i % 7);
+                        let mut l = ServingLane::from_admission_record(
+                            &admission,
+                            1,
+                            32,
+                            10,
+                            max_tokens,
+                            512,
+                            vec![2],
+                            EosPolicy::default(),
+                            1000,
+                            false,
+                            i % 13 == 0,
+                        )
+                        .unwrap();
+                        l.forecast.observe_round(7, i % 8, i % 2 == 0, 1, None);
+                        l.survival
+                            .observe_round(7, (i + 3) % 8, i % 3 == 0, 1, None);
+                        l.skipped = match skip_mode {
+                            0 => 0,
+                            1 => (i % 3) as u32,
+                            _ => {
+                                if i == 0 {
+                                    crate::mtp_cohort::MAX_COHORT_SKIP_ROUNDS
+                                } else {
+                                    0
+                                }
+                            }
+                        };
+                        lanes.push(l);
+                        if sparse && i == 1 {
+                            let finished = ServingLane::from_admission_record(
+                                &admission,
+                                1,
+                                32,
+                                2,
+                                1,
+                                512,
+                                vec![2],
+                                EosPolicy::default(),
+                                1000,
+                                false,
+                                false,
+                            )
+                            .unwrap();
+                            assert!(finished.lane.is_finished());
+                            lanes.push(finished);
+                        }
+                    }
+                    let live: Vec<usize> = lanes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, l)| (!l.lane.is_finished()).then_some(i))
+                        .collect();
+                    let policy = VerificationPolicy {
+                        draft_tokens: 7,
+                        adaptive: true,
+                        max_verification_tokens: budget,
+                        alpha,
+                    };
+                    for costs in [&warm_costs, &partial_costs, &small_wins_costs, &empty_costs] {
+                        let got = selection.select_cohort(&lanes, &live, &policy, Some(costs), now);
+                        let exp = selection.select_cohort_wide_fallback(
+                            &lanes,
+                            &live,
+                            &policy,
+                            Some(costs),
+                            now,
+                        );
+                        match (got, exp) {
+                            (Some((gp, ge, gd)), Some((ep, ee, ed))) => {
+                                assert_eq!(
+                                    gp.named.name, ep.named.name,
+                                    "cat={cat_idx} n={n} alpha={alpha} skip={skip_mode}"
+                                );
+                                assert_eq!(gp.lengths, ep.lengths);
+                                assert_eq!(gp.submitted, ep.submitted);
+                                assert_eq!(gp.total_rows, ep.total_rows);
+                                assert_eq!(gp.probe, ep.probe);
+                                assert_eq!(ge.to_bits(), ee.to_bits());
+                                assert_eq!(gd, ed);
+                            }
+                            (None, None) => {}
+                            _ => panic!("presence mismatch cat={cat_idx} n={n} alpha={alpha}"),
+                        }
                     }
                 }
             }

@@ -1,7 +1,7 @@
 //! CPU reference collectives over a rank link.
 //!
 //! This module is the deterministic, single-process reference for the
-//! collectives sketched: all-reduce sum,
+//! collectives sketched in `docs/57-scaling-design.md`: all-reduce sum,
 //! all-gather and pairwise send/receive. It exists so the CPU implementation and
 //! tests can share one interface with future transport implementations.
 //!

@@ -5,13 +5,17 @@
 //! (`slot * pages_per_request`), so every lane was charged for the whole context
 //! up front and a finished request's pages could not serve the next one. The pool
 //! makes the mapping explicit: capacity is fixed, leases are taken per request,
-//! and freeing a lease returns its exact ids to a deterministic first-fit free
-//! list.
+//! and freeing a lease returns its exact ids to the configured deterministic
+//! free-list policy ([`PageAllocPolicy::FirstFit`] or [`PageAllocPolicy::Buddy`]).
 //!
 //! The allocator is deliberately boring and CPU-only:
 //!
-//! * **first-fit, deterministic** — free ids live in an ordered set, so a lease
-//!   takes the lowest free ids. The same request order yields the same page ids.
+//! * **deterministic allocation policy** — [`PageAllocPolicy::FirstFit`] (used
+//!   by [`PagePool::new`], [`PagePool::with_hygiene`], and `--deterministic`
+//!   boots) draws lowest-first from an ordered set; [`PageAllocPolicy::Buddy`]
+//!   (used by default non-deterministic serving boots) prefers contiguous
+//!   buddy runs and adjacent growth via [`PagePool::lease_after`] while
+//!   staying deterministic for any fixed request order.
 //! * **all or nothing** — a lease either owns every page it asked for or returns
 //!   [`KvPoolExhausted`]; there is no silent short allocation, which would make a
 //!   page table describe pages the request does not own.
@@ -89,6 +93,16 @@ pub enum PagePoolError {
     /// A re-stamp named tag zero, which every surface reserves for "free".
     /// The lease is unchanged.
     InvalidTag,
+    /// A tier-migration swap supplied a destination lease whose page count did
+    /// not match the number of positions being migrated. Both leases are
+    /// unchanged.
+    InvalidMigration { expected: usize, got: usize },
+    /// A tier-migration swap named a page position outside the source lease.
+    /// Both leases are unchanged.
+    MigrationIndexOutOfRange { index: usize, len: usize },
+    /// A tier-migration swap named the same page position twice. Both leases
+    /// are unchanged.
+    DuplicateMigrationIndex { index: usize },
 }
 
 impl std::fmt::Display for PagePoolError {
@@ -108,6 +122,17 @@ impl std::fmt::Display for PagePoolError {
                 f.write_str("cannot append a lease from another page pool; page ids are pool-local")
             }
             Self::InvalidTag => f.write_str("cannot re-stamp a lease with tag zero"),
+            Self::InvalidMigration { expected, got } => write!(
+                f,
+                "tier migration expected {expected} destination page(s), got {got}"
+            ),
+            Self::MigrationIndexOutOfRange { index, len } => write!(
+                f,
+                "tier migration position {index} is outside the {len}-page source lease"
+            ),
+            Self::DuplicateMigrationIndex { index } => {
+                write!(f, "tier migration position {index} appears more than once")
+            }
         }
     }
 }
@@ -138,6 +163,34 @@ pub struct PagePoolStats {
     pub pages_cleared_on_reuse: u64,
     /// Pages cleared when a snapshot alias was released (`strict`).
     pub alias_pages_cleared: u64,
+}
+
+/// Physical memory tier backing a page inside a two-tier [`PagePool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PageTier {
+    /// Device GDDR7 VRAM (`page_id < vram_boundary`).
+    Vram,
+    /// Host-NUMA CUDA VMM (`vram_boundary <= page_id < capacity`).
+    HostVmm,
+}
+
+/// Per-tier breakdown for a two-tier VRAM + Host-NUMA VMM [`PagePool`].
+///
+/// On pure-VRAM single-tier pools (`host_vmm_capacity == 0`), `vram_capacity`
+/// equals `capacity` and all `host_vmm_*` counters are zero. For every
+/// [`KvHygiene`] mode (including `Strict`, which reserves page 0):
+/// - `vram_in_use + vram_free + vram_reserved == vram_capacity`
+/// - `host_vmm_in_use + host_vmm_free + host_vmm_reserved == host_vmm_capacity`
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PagePoolTierStats {
+    pub vram_capacity: usize,
+    pub vram_in_use: usize,
+    pub vram_free: usize,
+    pub vram_reserved: usize,
+    pub host_vmm_capacity: usize,
+    pub host_vmm_in_use: usize,
+    pub host_vmm_free: usize,
+    pub host_vmm_reserved: usize,
 }
 
 /// One page tag to check against the pool's current tags.
@@ -177,15 +230,323 @@ impl std::fmt::Display for PageTagMismatch {
 
 impl std::error::Error for PageTagMismatch {}
 
+/// Allocation policy for physical page ids inside a [`PagePool`].
+///
+/// - [`PageAllocPolicy::FirstFit`] takes the lowest free page ids on every
+///   lease. It is the historical default of [`PagePool::new`] and deterministic
+///   unit/replay tests.
+/// - [`PageAllocPolicy::Buddy`] maintains power-of-2 aligned buddy free lists
+///   and extends contiguous runs via [`PagePool::lease_after`] (inspired by
+///   DeepInfer's `BuddyBlockAllocator`), collapsing `PageRun` fragmentation
+///   under multi-turn churn while staying 100% deterministic.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PageAllocPolicy {
+    #[default]
+    FirstFit,
+    Buddy,
+}
+
+/// Two-level hierarchical bitset for one buddy order.
+///
+/// Bit `idx` in `bits` is `1` iff aligned block `idx << order` is currently
+/// free at this order. `summary` has bit `w` set iff `bits[w] != 0`, and
+/// `min_summary` is a lower bound on the first nonzero word in `summary`,
+/// giving O(1) insert, O(1) buddy-coalesce/claim removal, and amortized O(1)
+/// lowest-block pop (scanning zero summary words lazily when `min_summary`
+/// trails past removed blocks) matching `BTreeSet::pop_first` bit-for-bit
+/// without heap tree nodes.
+#[derive(Debug)]
+struct OrderBitset {
+    bits: Vec<u64>,
+    summary: Vec<u64>,
+    min_summary: usize,
+    len: usize,
+}
+
+impl OrderBitset {
+    fn with_blocks(num_blocks: usize) -> Self {
+        let words = num_blocks.div_ceil(64);
+        let summary_words = words.div_ceil(64);
+        Self {
+            bits: vec![0u64; words],
+            summary: vec![0u64; summary_words],
+            min_summary: summary_words,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn contains(&self, block_idx: usize) -> bool {
+        let w = block_idx >> 6;
+        self.bits
+            .get(w)
+            .is_some_and(|&word| (word & (1u64 << (block_idx & 63))) != 0)
+    }
+
+    #[inline]
+    fn insert(&mut self, block_idx: usize) {
+        let w = block_idx >> 6;
+        debug_assert!(
+            w < self.bits.len(),
+            "OrderBitset::insert block_idx={block_idx} (word {w}) out of bounds (words={})",
+            self.bits.len()
+        );
+        let mask = 1u64 << (block_idx & 63);
+        let word = &mut self.bits[w];
+        if (*word & mask) == 0 {
+            let was_zero = *word == 0;
+            *word |= mask;
+            self.len += 1;
+            if was_zero {
+                let sw = w >> 6;
+                self.summary[sw] |= 1u64 << (w & 63);
+                if sw < self.min_summary {
+                    self.min_summary = sw;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, block_idx: usize) -> bool {
+        let w = block_idx >> 6;
+        let Some(word) = self.bits.get_mut(w) else {
+            return false;
+        };
+        let mask = 1u64 << (block_idx & 63);
+        if (*word & mask) == 0 {
+            return false;
+        }
+        *word &= !mask;
+        self.len -= 1;
+        if *word == 0 {
+            let sw = w >> 6;
+            self.summary[sw] &= !(1u64 << (w & 63));
+            if self.len == 0 {
+                self.min_summary = self.summary.len();
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn pop_lowest(&mut self) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        let mut sw = self.min_summary;
+        while self.summary[sw] == 0 {
+            sw += 1;
+        }
+        self.min_summary = sw;
+        let w = (sw << 6) + self.summary[sw].trailing_zeros() as usize;
+        let word = &mut self.bits[w];
+        let bit = word.trailing_zeros() as usize;
+        *word &= *word - 1;
+        self.len -= 1;
+        if *word == 0 {
+            self.summary[sw] &= !(1u64 << (w & 63));
+            if self.len == 0 {
+                self.min_summary = self.summary.len();
+            } else if self.summary[sw] == 0 {
+                self.min_summary = sw + 1;
+            }
+        }
+        Some((w << 6) + bit)
+    }
+
+    #[cfg(test)]
+    fn iter_starts(&self, order: usize) -> Vec<u64> {
+        let mut out = Vec::with_capacity(self.len);
+        for (w, &bits) in self.bits.iter().enumerate() {
+            let mut word = bits;
+            let base = (w as u64) << 6;
+            while word != 0 {
+                let tz = word.trailing_zeros() as u64;
+                out.push((base + tz) << order);
+                word &= word - 1;
+            }
+        }
+        out
+    }
+}
+
+/// Deterministic power-of-2 buddy free lists mirroring `Inner::free_bits`.
+///
+/// Invariant: every free page id in `Inner::free_bits` is covered by exactly
+/// one aligned `[start, start + 2^order)` entry across `orders`, and no two
+/// sibling buddy blocks coexist unmerged.
+#[derive(Debug, Default)]
+struct BuddyFreeLists {
+    orders: Vec<OrderBitset>,
+    non_empty_mask: u64,
+}
+
+impl BuddyFreeLists {
+    fn new(capacity: usize) -> Self {
+        if capacity == 0 {
+            return Self::default();
+        }
+        let max_order = capacity.next_power_of_two().trailing_zeros().min(62) as usize;
+        let mut orders = Vec::with_capacity(max_order + 1);
+        for order in 0..=max_order {
+            let num_blocks = if order >= usize::BITS as usize {
+                1
+            } else {
+                ((capacity - 1) >> order) + 1
+            };
+            orders.push(OrderBitset::with_blocks(num_blocks));
+        }
+        Self {
+            orders,
+            non_empty_mask: 0,
+        }
+    }
+
+    fn max_order(&self) -> usize {
+        self.orders.len().saturating_sub(1)
+    }
+
+    fn insert_block(&mut self, mut start: u64, mut order: usize) {
+        let max_order = self.max_order();
+        while order < max_order {
+            let block_idx = (start >> order) as usize;
+            let buddy_idx = block_idx ^ 1;
+            if self.orders[order].remove(buddy_idx) {
+                if self.orders[order].is_empty() {
+                    self.non_empty_mask &= !(1u64 << order);
+                }
+                start &= !(1u64 << order);
+                order += 1;
+            } else {
+                break;
+            }
+        }
+        self.orders[order].insert((start >> order) as usize);
+        self.non_empty_mask |= 1u64 << order;
+    }
+
+    fn insert_range(&mut self, mut start: u64, mut len: u64) {
+        let max_order = self.max_order();
+        while len > 0 {
+            let align_order = if start == 0 {
+                max_order
+            } else {
+                (start.trailing_zeros() as usize).min(max_order)
+            };
+            let len_order = (63 - len.leading_zeros()) as usize;
+            let order = align_order.min(len_order).min(max_order);
+            let block_len = 1u64 << order;
+            self.insert_block(start, order);
+            start += block_len;
+            len -= block_len;
+        }
+    }
+
+    fn pop_lowest(&mut self, order: usize) -> Option<u64> {
+        let block_idx = self.orders[order].pop_lowest()?;
+        if self.orders[order].is_empty() {
+            self.non_empty_mask &= !(1u64 << order);
+        }
+        Some((block_idx as u64) << order)
+    }
+
+    /// Claim every page in `[cur, end)` from the buddy free lists, splitting
+    /// any covering blocks and returning unused prefix/suffix remainders.
+    fn claim_contiguous_run(&mut self, mut cur: u64, end: u64) {
+        while cur < end {
+            let mut mask = self.non_empty_mask;
+            let mut found = false;
+            while mask != 0 {
+                let order = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let block_idx = (cur >> order) as usize;
+                if self.orders[order].remove(block_idx) {
+                    if self.orders[order].is_empty() {
+                        self.non_empty_mask &= !(1u64 << order);
+                    }
+                    let block_len = 1u64 << order;
+                    let base = (block_idx as u64) << order;
+                    let block_end = base + block_len;
+                    let take_end = end.min(block_end);
+                    if cur > base {
+                        self.insert_range(base, cur - base);
+                    }
+                    if take_end < block_end {
+                        self.insert_range(take_end, block_end - take_end);
+                    }
+                    cur = take_end;
+                    found = true;
+                    break;
+                }
+            }
+            debug_assert!(found, "free page {cur} missing from buddy free lists");
+            if !found {
+                break;
+            }
+        }
+    }
+
+    fn insert_pages(&mut self, pages: &[u64]) {
+        self.insert_pages_shifted(pages, 0);
+    }
+
+    /// Return `pages` (each shifted down by `offset`) into the buddy free lists
+    /// with zero heap allocations and zero sorting. Because [`Self::insert_block`]
+    /// eagerly merges every pair of free sibling buddies up to `max_order`,
+    /// buddy coalescing is strictly commutative and produces the exact same
+    /// canonical free-block set in any input order; streaming ascending runs
+    /// directly handles both sorted leases and multi-run continuations in O(N).
+    fn insert_pages_shifted(&mut self, pages: &[u64], offset: u64) {
+        if pages.is_empty() {
+            return;
+        }
+        let mut run_start = pages[0] - offset;
+        let mut run_len = 1u64;
+        for &raw_p in &pages[1..] {
+            let p = raw_p - offset;
+            if p == run_start + run_len {
+                run_len += 1;
+            } else {
+                self.insert_range(run_start, run_len);
+                run_start = p;
+                run_len = 1;
+            }
+        }
+        self.insert_range(run_start, run_len);
+    }
+}
+
 #[derive(Debug)]
 struct Inner {
     capacity: usize,
+    /// First physical page id backed by Host-NUMA VMM instead of device VRAM.
+    /// Pages `0..vram_boundary` live in VRAM; pages `vram_boundary..capacity`
+    /// live in Host-NUMA VMM. Equals `capacity` for pure-VRAM single-tier pools.
+    vram_boundary: usize,
     /// Dense bitset of free physical page ids: bit `i` is `1` iff page `i` is
     /// currently free. Bits `>= capacity` are always `0`.
     free_bits: Vec<u64>,
     free_count: usize,
+    /// Free page count strictly below `vram_boundary` (O(1) VRAM-first gating).
+    vram_free_count: usize,
     /// Lower bound on the first word index in `free_bits` containing a set bit.
     min_free_word: usize,
+    /// Active allocation policy (`FirstFit` or `Buddy`).
+    policy: PageAllocPolicy,
+    /// Buddy free lists covering `[0, vram_boundary)` when
+    /// `policy == PageAllocPolicy::Buddy`.
+    buddy: Option<BuddyFreeLists>,
+    /// Buddy free lists covering `[vram_boundary, capacity)` (indexed relative
+    /// to `vram_boundary`) when `policy == PageAllocPolicy::Buddy` and
+    /// `vram_boundary < capacity`.
+    host_buddy: Option<BuddyFreeLists>,
     /// The live tag of each page id, indexed by id. Zero means free/never
     /// owned.
     tags: Vec<u64>,
@@ -204,6 +565,162 @@ struct Inner {
     frozen: bool,
 }
 
+fn clear_free_range_in(free_bits: &mut [u64], min_free_word: &mut usize, start: u64, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let mut p = start as usize;
+    let end = p + len;
+    while p < end {
+        let w = p >> 6;
+        let bit = p & 63;
+        let take = (64 - bit).min(end - p);
+        let mask = if take == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << take) - 1) << bit
+        };
+        free_bits[w] &= !mask;
+        p += take;
+    }
+    while *min_free_word < free_bits.len() && free_bits[*min_free_word] == 0 {
+        *min_free_word += 1;
+    }
+}
+
+fn contiguous_free_bounded(
+    free_bits: &[u64],
+    start: u64,
+    limit: usize,
+    region_end: usize,
+) -> usize {
+    if limit == 0 || start >= region_end as u64 {
+        return 0;
+    }
+    let max_len = limit.min(region_end - start as usize);
+    let mut taken = 0usize;
+    let mut p = start as usize;
+    while taken < max_len {
+        let w = p >> 6;
+        let bit = p & 63;
+        let word = free_bits[w] >> bit;
+        let avail = (64 - bit).min(max_len - taken);
+        let ones = word.trailing_ones() as usize;
+        let step = ones.min(avail);
+        taken += step;
+        p += step;
+        if step < avail {
+            break;
+        }
+    }
+    taken
+}
+
+/// Pop `count` free pages strictly from `[region_start, region_end)` using
+/// `buddy` (whose coordinates are relative to `region_start`).
+#[allow(clippy::too_many_arguments)]
+fn take_buddy_region(
+    buddy: &mut BuddyFreeLists,
+    free_bits: &mut [u64],
+    min_free_word: &mut usize,
+    region_start: usize,
+    region_end: usize,
+    after_page: Option<u64>,
+    count: usize,
+    dst: &mut Vec<u64>,
+) {
+    if count == 0 {
+        return;
+    }
+    let base_u64 = region_start as u64;
+    let mut remaining = count;
+    if let Some(last) = after_page {
+        if let Some(next) = last.checked_add(1) {
+            if next >= base_u64 && next < region_end as u64 {
+                let contig = contiguous_free_bounded(free_bits, next, remaining, region_end);
+                if contig > 0 {
+                    let local_next = next - base_u64;
+                    buddy.claim_contiguous_run(local_next, local_next + contig as u64);
+                    clear_free_range_in(free_bits, min_free_word, next, contig);
+                    dst.extend(next..next + contig as u64);
+                    remaining -= contig;
+                }
+            }
+        }
+    }
+    if remaining > 0 {
+        let mut inline_runs = [(0u64, 0usize); 16];
+        let mut inline_len = 0usize;
+        let mut overflow_runs: Vec<(u64, usize)> = Vec::new();
+        while remaining > 0 {
+            let max_order = buddy.max_order();
+            let target_k = (remaining.next_power_of_two().trailing_zeros() as usize).min(max_order);
+            let ge_mask = buddy.non_empty_mask & (!0u64 << target_k);
+            let (local_base, take) = if ge_mask != 0 {
+                let k = ge_mask.trailing_zeros() as usize;
+                let local_base = buddy
+                    .pop_lowest(k)
+                    .expect("non-empty order bit implies at least one block");
+                let block_len = 1usize << k;
+                let take = remaining.min(block_len);
+                if take < block_len {
+                    buddy.insert_range(local_base + take as u64, (block_len - take) as u64);
+                }
+                (local_base, take)
+            } else {
+                debug_assert_ne!(
+                    buddy.non_empty_mask, 0,
+                    "free_count={remaining} remaining with empty buddy lists"
+                );
+                let k = (63 - buddy.non_empty_mask.leading_zeros()) as usize;
+                let local_base = buddy
+                    .pop_lowest(k)
+                    .expect("non-empty order bit implies at least one block");
+                (local_base, 1usize << k)
+            };
+            let phys_base = base_u64 + local_base;
+            clear_free_range_in(free_bits, min_free_word, phys_base, take);
+            let mut run_len = take;
+            remaining -= take;
+            // Extend immediately into any contiguous free suffix inside the same
+            // tier so non-power-of-two prompts re-absorb their own exact tail
+            // without crossing `region_end`.
+            if remaining > 0 {
+                let after = phys_base + run_len as u64;
+                let extra = contiguous_free_bounded(free_bits, after, remaining, region_end);
+                if extra > 0 {
+                    let local_after = after - base_u64;
+                    buddy.claim_contiguous_run(local_after, local_after + extra as u64);
+                    clear_free_range_in(free_bits, min_free_word, after, extra);
+                    run_len += extra;
+                    remaining -= extra;
+                }
+            }
+            if inline_len < inline_runs.len() && overflow_runs.is_empty() {
+                inline_runs[inline_len] = (phys_base, run_len);
+                inline_len += 1;
+            } else {
+                if overflow_runs.is_empty() {
+                    overflow_runs.reserve(inline_len + 8);
+                    overflow_runs.extend_from_slice(&inline_runs[..inline_len]);
+                }
+                overflow_runs.push((phys_base, run_len));
+            }
+        }
+        let runs = if overflow_runs.is_empty() {
+            &mut inline_runs[..inline_len]
+        } else {
+            overflow_runs.as_mut_slice()
+        };
+        if runs.len() > 1 {
+            runs.sort_unstable_by_key(|&(base, _)| base);
+        }
+        for &(base, take) in runs.iter() {
+            dst.extend(base..base + take as u64);
+        }
+    }
+}
+
 impl Inner {
     fn in_use(&self) -> usize {
         // Page 0 withheld by `strict` is not leased by a request, so it must
@@ -211,6 +728,30 @@ impl Inner {
         self.capacity
             .saturating_sub(self.free_count)
             .saturating_sub(usize::from(self.hygiene.reserved_page().is_some()))
+    }
+
+    fn tier_stats(&self) -> PagePoolTierStats {
+        let reserved = self.hygiene.reserved_page().map(|r| r as usize);
+        let vram_reserved = usize::from(reserved.is_some_and(|r| r < self.vram_boundary));
+        let host_reserved =
+            usize::from(reserved.is_some_and(|r| r >= self.vram_boundary && r < self.capacity));
+        let host_vmm_capacity = self.capacity.saturating_sub(self.vram_boundary);
+        let host_vmm_free = self.free_count.saturating_sub(self.vram_free_count);
+        PagePoolTierStats {
+            vram_capacity: self.vram_boundary,
+            vram_in_use: self
+                .vram_boundary
+                .saturating_sub(self.vram_free_count)
+                .saturating_sub(vram_reserved),
+            vram_free: self.vram_free_count,
+            vram_reserved,
+            host_vmm_capacity,
+            host_vmm_in_use: host_vmm_capacity
+                .saturating_sub(host_vmm_free)
+                .saturating_sub(host_reserved),
+            host_vmm_free,
+            host_vmm_reserved: host_reserved,
+        }
     }
 
     /// Issue a fresh tag. Zero means "free" and `u64::MAX` means "page outside
@@ -230,6 +771,7 @@ impl Inner {
         if count == 0 {
             return;
         }
+        let start_len = dst.len();
         let mut remaining = count;
         let mut w = self.min_free_word;
         while remaining > 0 {
@@ -260,11 +802,211 @@ impl Inner {
         }
         self.min_free_word = w;
         self.free_count -= count;
+        let vram_taken = count.min(self.vram_free_count);
+        debug_assert_eq!(
+            dst[start_len..]
+                .iter()
+                .filter(|&&p| (p as usize) < self.vram_boundary)
+                .count(),
+            vram_taken
+        );
+        self.vram_free_count -= vram_taken;
+    }
+
+    /// Pop `count` free page ids using the buddy allocator, strictly draining
+    /// VRAM pages `< vram_boundary` before touching Host-VMM pages
+    /// `>= vram_boundary`. Caller must verify `count <= self.free_count`.
+    fn take_buddy(&mut self, after_page: Option<u64>, count: usize, dst: &mut Vec<u64>) {
+        if count == 0 {
+            return;
+        }
+        let vram_take = count.min(self.vram_free_count);
+        if vram_take > 0 {
+            let buddy = self
+                .buddy
+                .as_mut()
+                .expect("VRAM buddy free lists present under Buddy policy");
+            take_buddy_region(
+                buddy,
+                &mut self.free_bits,
+                &mut self.min_free_word,
+                0,
+                self.vram_boundary,
+                after_page,
+                vram_take,
+                dst,
+            );
+            self.vram_free_count -= vram_take;
+        }
+        let host_take = count - vram_take;
+        if host_take > 0 {
+            debug_assert_eq!(
+                self.vram_free_count, 0,
+                "Host-VMM pages must never be allocated while VRAM pages remain free"
+            );
+            let host_buddy = self
+                .host_buddy
+                .as_mut()
+                .expect("Host-VMM buddy free lists present when host tier has pages");
+            take_buddy_region(
+                host_buddy,
+                &mut self.free_bits,
+                &mut self.min_free_word,
+                self.vram_boundary,
+                self.capacity,
+                after_page,
+                host_take,
+                dst,
+            );
+        }
+        self.free_count -= count;
+    }
+
+    fn take_pages(&mut self, after_page: Option<u64>, count: usize, dst: &mut Vec<u64>) {
+        match self.policy {
+            PageAllocPolicy::FirstFit => self.take_lowest(count, dst),
+            PageAllocPolicy::Buddy => self.take_buddy(after_page, count, dst),
+        }
+    }
+
+    fn tier_free_count(&self, tier: PageTier) -> usize {
+        match tier {
+            PageTier::Vram => self.vram_free_count,
+            PageTier::HostVmm => self.free_count.saturating_sub(self.vram_free_count),
+        }
+    }
+
+    /// Pop `count` lowest free page ids strictly within `[range_start, range_end)`.
+    /// Caller must verify `count <= available` inside that range.
+    fn take_lowest_in_range(
+        &mut self,
+        range_start: usize,
+        range_end: usize,
+        tier: PageTier,
+        count: usize,
+        dst: &mut Vec<u64>,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let mut remaining = count;
+        let first_word = range_start >> 6;
+        let last_word = (range_end - 1) >> 6;
+        let start_bit = range_start & 63;
+        let end_rem = range_end & 63;
+        let end_mask = if end_rem == 0 {
+            u64::MAX
+        } else {
+            (1u64 << end_rem) - 1
+        };
+
+        let mut w = if range_start == 0 {
+            self.min_free_word
+        } else {
+            first_word.max(self.min_free_word)
+        };
+        while remaining > 0 && w <= last_word {
+            let mut allowed = u64::MAX;
+            if w == first_word && start_bit != 0 {
+                allowed &= u64::MAX << start_bit;
+            }
+            if w == last_word {
+                allowed &= end_mask;
+            }
+            let mut word = self.free_bits[w] & allowed;
+            if word == 0 {
+                w += 1;
+                continue;
+            }
+            let base = (w as u64) << 6;
+            if word == u64::MAX && remaining >= 64 {
+                for bit in 0..64u64 {
+                    dst.push(base + bit);
+                }
+                self.free_bits[w] = 0;
+                remaining -= 64;
+                w += 1;
+                continue;
+            }
+            let mut taken_mask = 0u64;
+            while word != 0 && remaining > 0 {
+                let tz = word.trailing_zeros() as u64;
+                dst.push(base + tz);
+                taken_mask |= 1u64 << tz;
+                word &= word - 1;
+                remaining -= 1;
+            }
+            self.free_bits[w] &= !taken_mask;
+            w += 1;
+        }
+        debug_assert_eq!(remaining, 0, "tier range must satisfy verified free count");
+        while self.min_free_word < self.free_bits.len() && self.free_bits[self.min_free_word] == 0 {
+            self.min_free_word += 1;
+        }
+        self.free_count -= count;
+        if tier == PageTier::Vram {
+            self.vram_free_count -= count;
+        }
+    }
+
+    fn take_pages_in_tier(&mut self, tier: PageTier, count: usize, dst: &mut Vec<u64>) {
+        if count == 0 {
+            return;
+        }
+        match (self.policy, tier) {
+            (PageAllocPolicy::FirstFit, PageTier::Vram) => {
+                self.take_lowest_in_range(0, self.vram_boundary, PageTier::Vram, count, dst);
+            }
+            (PageAllocPolicy::FirstFit, PageTier::HostVmm) => {
+                self.take_lowest_in_range(
+                    self.vram_boundary,
+                    self.capacity,
+                    PageTier::HostVmm,
+                    count,
+                    dst,
+                );
+            }
+            (PageAllocPolicy::Buddy, PageTier::Vram) => {
+                let buddy = self
+                    .buddy
+                    .as_mut()
+                    .expect("VRAM buddy free lists present under Buddy policy");
+                take_buddy_region(
+                    buddy,
+                    &mut self.free_bits,
+                    &mut self.min_free_word,
+                    0,
+                    self.vram_boundary,
+                    None,
+                    count,
+                    dst,
+                );
+                self.vram_free_count -= count;
+                self.free_count -= count;
+            }
+            (PageAllocPolicy::Buddy, PageTier::HostVmm) => {
+                let host_buddy = self
+                    .host_buddy
+                    .as_mut()
+                    .expect("Host-VMM buddy free lists present when host tier has pages");
+                take_buddy_region(
+                    host_buddy,
+                    &mut self.free_bits,
+                    &mut self.min_free_word,
+                    self.vram_boundary,
+                    self.capacity,
+                    None,
+                    count,
+                    dst,
+                );
+                self.free_count -= count;
+            }
+        }
     }
 
     fn return_pages(&mut self, pages: &[u64]) -> Result<(), PagePoolError> {
         // A frozen pool is the stop disposition of a rank that abandoned a
-        // launch it cannot prove complete: the pages may still be
+        // launch it cannot prove complete (#563): the pages may still be
         // written by that launch, so they are never re-leased. The process is
         // exiting, so the ids and their tags are simply retained.
         if self.frozen {
@@ -275,6 +1017,7 @@ impl Inner {
         // duplicate, or already-free page.
         let mut min_w = self.min_free_word;
         let mut applied = 0usize;
+        let mut vram_returned = 0usize;
         for &page in pages {
             if page >= self.capacity as u64 {
                 for &prev in &pages[..applied] {
@@ -300,10 +1043,67 @@ impl Inner {
             if w < min_w {
                 min_w = w;
             }
+            if p < self.vram_boundary {
+                vram_returned += 1;
+            }
             applied += 1;
         }
         self.min_free_word = min_w;
         self.free_count += applied;
+        self.vram_free_count += vram_returned;
+        if self.policy == PageAllocPolicy::Buddy {
+            if self.host_buddy.is_none() || vram_returned == pages.len() {
+                if let Some(buddy) = self.buddy.as_mut() {
+                    buddy.insert_pages(pages);
+                }
+            } else if vram_returned == 0 {
+                let boundary = self.vram_boundary as u64;
+                if let Some(host_buddy) = self.host_buddy.as_mut() {
+                    host_buddy.insert_pages_shifted(pages, boundary);
+                }
+            } else {
+                // Single-pass zero-allocation split across VRAM and Host-NUMA VMM
+                // buddy lists, streaming contiguous ascending runs per tier.
+                let boundary = self.vram_boundary as u64;
+                let mut vram_run: Option<(u64, u64)> = None;
+                let mut host_run: Option<(u64, u64)> = None;
+                for &p in pages {
+                    if p < boundary {
+                        match &mut vram_run {
+                            Some((start, len)) if p == *start + *len => *len += 1,
+                            Some((start, len)) => {
+                                if let Some(buddy) = self.buddy.as_mut() {
+                                    buddy.insert_range(*start, *len);
+                                }
+                                *start = p;
+                                *len = 1;
+                            }
+                            None => vram_run = Some((p, 1)),
+                        }
+                    } else {
+                        let lp = p - boundary;
+                        match &mut host_run {
+                            Some((start, len)) if lp == *start + *len => *len += 1,
+                            Some((start, len)) => {
+                                if let Some(host_buddy) = self.host_buddy.as_mut() {
+                                    host_buddy.insert_range(*start, *len);
+                                }
+                                *start = lp;
+                                *len = 1;
+                            }
+                            None => host_run = Some((lp, 1)),
+                        }
+                    }
+                }
+                if let (Some((start, len)), Some(buddy)) = (vram_run, self.buddy.as_mut()) {
+                    buddy.insert_range(start, len);
+                }
+                if let (Some((start, len)), Some(host_buddy)) = (host_run, self.host_buddy.as_mut())
+                {
+                    host_buddy.insert_range(start, len);
+                }
+            }
+        }
         for &page in pages {
             self.tags[page as usize] = 0;
         }
@@ -312,10 +1112,17 @@ impl Inner {
     }
 }
 
-/// A fixed set of KV page ids with first-fit leases.
+/// A fixed set of KV page ids with configurable deterministic allocation
+/// ([`PageAllocPolicy::FirstFit`] or [`PageAllocPolicy::Buddy`]).
 #[derive(Debug, Clone)]
 pub struct PagePool {
     inner: Arc<Mutex<Inner>>,
+    /// Immutable pool geometry/config cached lock-free on the handle so
+    /// hot-path tier/bounds/policy/hygiene queries never acquire `inner`.
+    capacity: usize,
+    vram_boundary: usize,
+    policy: PageAllocPolicy,
+    hygiene: KvHygiene,
 }
 
 impl PagePool {
@@ -334,6 +1141,34 @@ impl PagePool {
     /// [`PagePool::stats`] reports it as `reserved_pages`.
     #[must_use]
     pub fn with_hygiene(capacity_pages: usize, hygiene: KvHygiene) -> Self {
+        Self::with_hygiene_and_policy(capacity_pages, hygiene, PageAllocPolicy::FirstFit)
+    }
+
+    /// A pool over page ids `0..capacity_pages` with explicit hygiene and
+    /// allocation policy ([`PageAllocPolicy::FirstFit`] or
+    /// [`PageAllocPolicy::Buddy`]).
+    #[must_use]
+    pub fn with_hygiene_and_policy(
+        capacity_pages: usize,
+        hygiene: KvHygiene,
+        policy: PageAllocPolicy,
+    ) -> Self {
+        Self::with_tiers(capacity_pages, 0, hygiene, policy)
+    }
+
+    /// A two-tier VRAM + Host-NUMA VMM pool over contiguous physical page ids:
+    /// - `0..vram_pages` live in device VRAM and are strictly preferred by both
+    ///   [`PageAllocPolicy::FirstFit`] and [`PageAllocPolicy::Buddy`].
+    /// - `vram_pages..vram_pages + host_vmm_pages` live in Host-NUMA CUDA VMM
+    ///   and are leased only once all VRAM pages are exhausted.
+    #[must_use]
+    pub fn with_tiers(
+        vram_pages: usize,
+        host_vmm_pages: usize,
+        hygiene: KvHygiene,
+        policy: PageAllocPolicy,
+    ) -> Self {
+        let capacity_pages = vram_pages.saturating_add(host_vmm_pages);
         let hygiene = PageHygiene::new(hygiene, capacity_pages);
         let words = capacity_pages.div_ceil(64);
         let mut free_bits = vec![u64::MAX; words];
@@ -342,19 +1177,70 @@ impl PagePool {
             free_bits[words - 1] = (1u64 << rem) - 1;
         }
         let mut free_count = capacity_pages;
-        if let Some(reserved) = hygiene.reserved_page() {
+        let mut vram_free_count = vram_pages;
+        let reserved = hygiene.reserved_page();
+        if let Some(reserved) = reserved {
             let idx = reserved as usize;
             if idx < capacity_pages {
                 free_bits[idx >> 6] &= !(1u64 << (idx & 63));
                 free_count -= 1;
+                if idx < vram_pages {
+                    vram_free_count -= 1;
+                }
             }
         }
+        let (buddy, host_buddy) = match policy {
+            PageAllocPolicy::FirstFit => (None, None),
+            PageAllocPolicy::Buddy => {
+                let mut vram_lists = BuddyFreeLists::new(vram_pages);
+                if vram_pages > 0 {
+                    match reserved {
+                        Some(r) if (r as usize) < vram_pages => {
+                            if r > 0 {
+                                vram_lists.insert_range(0, r);
+                            }
+                            let after = r + 1;
+                            if (after as usize) < vram_pages {
+                                vram_lists.insert_range(after, vram_pages as u64 - after);
+                            }
+                        }
+                        _ => vram_lists.insert_range(0, vram_pages as u64),
+                    }
+                }
+                let host_lists = if host_vmm_pages > 0 {
+                    let mut lists = BuddyFreeLists::new(host_vmm_pages);
+                    match reserved {
+                        Some(r) if (r as usize) >= vram_pages && (r as usize) < capacity_pages => {
+                            let local_r = r - vram_pages as u64;
+                            if local_r > 0 {
+                                lists.insert_range(0, local_r);
+                            }
+                            let after = local_r + 1;
+                            if (after as usize) < host_vmm_pages {
+                                lists.insert_range(after, host_vmm_pages as u64 - after);
+                            }
+                        }
+                        _ => lists.insert_range(0, host_vmm_pages as u64),
+                    }
+                    Some(lists)
+                } else {
+                    None
+                };
+                (Some(vram_lists), host_lists)
+            }
+        };
+        let hygiene_mode = hygiene.mode();
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 capacity: capacity_pages,
+                vram_boundary: vram_pages,
                 free_bits,
                 free_count,
+                vram_free_count,
                 min_free_word: 0,
+                policy,
+                buddy,
+                host_buddy,
                 tags: vec![0; capacity_pages],
                 next_tag: 1,
                 watermark: 0,
@@ -366,7 +1252,106 @@ impl PagePool {
                 hygiene,
                 frozen: false,
             })),
+            capacity: capacity_pages,
+            vram_boundary: vram_pages,
+            policy,
+            hygiene: hygiene_mode,
         }
+    }
+
+    /// Physical page id boundary separating VRAM (`< vram_boundary`) from
+    /// Host-NUMA VMM (`>= vram_boundary`). Equals `capacity()` on pure-VRAM pools.
+    #[inline]
+    #[must_use]
+    pub fn vram_boundary(&self) -> usize {
+        self.vram_boundary
+    }
+
+    /// Whether `page_id` belongs to the Host-NUMA VMM tier (`>= vram_boundary`).
+    #[inline]
+    #[must_use]
+    pub fn is_host_vmm_page(&self, page_id: u64) -> bool {
+        page_id >= self.vram_boundary as u64 && page_id < self.capacity as u64
+    }
+
+    /// Physical memory tier holding `page_id`, or `None` when out of range.
+    #[inline]
+    #[must_use]
+    pub fn page_tier(&self, page_id: u64) -> Option<PageTier> {
+        if page_id >= self.capacity as u64 {
+            None
+        } else if (page_id as usize) < self.vram_boundary {
+            Some(PageTier::Vram)
+        } else {
+            Some(PageTier::HostVmm)
+        }
+    }
+
+    /// Whether this pool has any Host-NUMA CUDA VMM spillover pages configured.
+    #[inline]
+    #[must_use]
+    pub fn has_host_vmm_tier(&self) -> bool {
+        self.capacity > self.vram_boundary
+    }
+
+    /// Lease exactly `pages` ids strictly from `tier` (`PageTier::Vram` or
+    /// `PageTier::HostVmm`).
+    ///
+    /// Unlike [`Self::lease`], this never spills across tiers: demoting cold
+    /// prefixes to Host-NUMA VMM requests `PageTier::HostVmm` even while VRAM
+    /// still has free headroom, and promoting hot pages back to GDDR7 requests
+    /// `PageTier::Vram` and fails closed with [`KvPoolExhausted`] if VRAM is
+    /// full.
+    ///
+    /// # Errors
+    /// [`KvPoolExhausted`] when fewer than `pages` are free in `tier`. No page
+    /// is taken in that case.
+    pub fn lease_in_tier(
+        &self,
+        tier: PageTier,
+        pages: usize,
+    ) -> Result<PageLease, KvPoolExhausted> {
+        let mut inner = self.lock();
+        let available = inner.tier_free_count(tier);
+        if pages > available {
+            inner.refusals += 1;
+            return Err(KvPoolExhausted {
+                wanted: pages,
+                available,
+            });
+        }
+        let mut ids = Vec::with_capacity(pages);
+        inner.take_pages_in_tier(tier, pages, &mut ids);
+        let tag = inner.fresh_tag();
+        for &id in &ids {
+            inner.tags[id as usize] = tag;
+        }
+        let in_use = inner.in_use();
+        inner.watermark = inner.watermark.max(in_use);
+        inner.leases += 1;
+        inner.pages_leased += pages as u64;
+        inner.last_lease_pages = pages;
+        inner.max_lease_pages = inner.max_lease_pages.max(pages);
+        let to_clear = inner.hygiene.lease(&ids);
+        Ok(PageLease {
+            pool: Arc::clone(&self.inner),
+            pages: Some(ids),
+            tag,
+            to_clear,
+        })
+    }
+
+    /// Per-tier capacity, in-use, and free counts for VRAM and Host-NUMA VMM.
+    #[must_use]
+    pub fn tier_stats(&self) -> PagePoolTierStats {
+        self.lock().tier_stats()
+    }
+
+    /// The allocation policy this pool uses.
+    #[inline]
+    #[must_use]
+    pub fn policy(&self) -> PageAllocPolicy {
+        self.policy
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -377,9 +1362,10 @@ impl PagePool {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    #[inline]
     #[must_use]
     pub fn capacity(&self) -> usize {
-        self.lock().capacity
+        self.capacity
     }
 
     #[must_use]
@@ -426,7 +1412,7 @@ impl PagePool {
     /// Stop recycling pages: every lease that is live now keeps its ids for the
     /// rest of the process, and dropping it returns nothing.
     ///
-    /// This is the dispose-at-exit half of the rule: a launch this rank could
+    /// This is the dispose-at-exit half of #563's rule: a launch this rank could
     /// not prove complete may still write the pages of its rows, so no page it
     /// names may reach another owner. A frozen pool therefore ignores returns
     /// (and their tags stay live, so a later `verify_all` still names the owner)
@@ -443,12 +1429,29 @@ impl PagePool {
         self.lock().frozen
     }
 
-    /// Lease exactly `pages` ids, first-fit from the lowest free ids.
+    /// Lease exactly `pages` ids according to the pool's [`PageAllocPolicy`].
     ///
     /// # Errors
     /// [`KvPoolExhausted`] when fewer than `pages` are free. No page is taken in
     /// that case.
     pub fn lease(&self, pages: usize) -> Result<PageLease, KvPoolExhausted> {
+        self.lease_after(None, pages)
+    }
+
+    /// Lease exactly `pages` ids, preferring physical pages immediately
+    /// following `after_page` when the pool uses [`PageAllocPolicy::Buddy`] so
+    /// decode growth and multi-turn continuations stay in one contiguous
+    /// physical run. Falls back identically to [`Self::lease`] under
+    /// [`PageAllocPolicy::FirstFit`].
+    ///
+    /// # Errors
+    /// [`KvPoolExhausted`] when fewer than `pages` are free. No page is taken in
+    /// that case.
+    pub fn lease_after(
+        &self,
+        after_page: Option<u64>,
+        pages: usize,
+    ) -> Result<PageLease, KvPoolExhausted> {
         let mut inner = self.lock();
         if pages > inner.free_count {
             inner.refusals += 1;
@@ -458,7 +1461,7 @@ impl PagePool {
             });
         }
         let mut ids = Vec::with_capacity(pages);
-        inner.take_lowest(pages, &mut ids);
+        inner.take_pages(after_page, pages, &mut ids);
         let tag = inner.fresh_tag();
         for &id in &ids {
             inner.tags[id as usize] = tag;
@@ -482,9 +1485,10 @@ impl PagePool {
     ///
     /// This is the admission primitive for a wave of lanes: the whole sum must
     /// fit before any id moves, so a wave either owns every page it asked for or
-    /// holds nothing. Group `i` receives the next `pages[i]` free ids first-fit
-    /// (lowest first), in input order, which is exactly what the same sequence
-    /// of [`Self::lease`] calls would have returned.
+    /// holds nothing. Group `i` receives `pages[i]` free ids according to the
+    /// pool's configured [`PageAllocPolicy`] (lowest-first under `FirstFit`, or
+    /// contiguous buddy runs under `Buddy`), in input order, which is exactly
+    /// what the same sequence of [`Self::lease`] calls would have returned.
     ///
     /// An empty `pages` returns an empty vector and changes no counter.
     ///
@@ -510,7 +1514,7 @@ impl PagePool {
         let mut largest = 0usize;
         for &count in pages {
             let mut lane = Vec::with_capacity(count);
-            inner.take_lowest(count, &mut lane);
+            inner.take_pages(None, count, &mut lane);
             let tag = inner.fresh_tag();
             for &id in &lane {
                 inner.tags[id as usize] = tag;
@@ -574,9 +1578,10 @@ impl PagePool {
     }
 
     /// The hygiene policy this pool was built with.
+    #[inline]
     #[must_use]
     pub fn hygiene(&self) -> KvHygiene {
-        self.lock().hygiene.mode()
+        self.hygiene
     }
 
     /// Release a snapshot alias: `strict` returns the page ids the caller must
@@ -807,6 +1812,46 @@ impl PageLease {
         Ok(())
     }
 
+    /// Take every page owned by `head` and place them before this lease's own
+    /// pages in token order without returning a single id to the pool.
+    ///
+    /// This is the interior-merge counterpart of [`Self::append`]: when a
+    /// parent checkpoint is folded into its only child, the parent's pages
+    /// precede the child's pages in the child's advertised `pages` list, so
+    /// prepending keeps `lease.pages()` aligned 1:1 with the tail of
+    /// `entry.pages` (required by live VMM tier migration and hit promotion).
+    /// Moved ids are re-tagged to this lease's ownership epoch and `head` is
+    /// left freed so dropping it is a no-op.
+    ///
+    /// # Errors
+    /// [`PagePoolError::AlreadyFreed`] if either lease was already returned, or
+    /// [`PagePoolError::ForeignLease`] when the ids belong to another pool. In
+    /// both cases neither lease's page list changes.
+    pub fn prepend(&mut self, head: &mut PageLease) -> Result<(), PagePoolError> {
+        if !Arc::ptr_eq(&self.pool, &head.pool) {
+            return Err(PagePoolError::ForeignLease);
+        }
+        if self.pages.is_none() {
+            return Err(PagePoolError::AlreadyFreed);
+        }
+        let Some(mut head_pages) = head.pages.take() else {
+            return Err(PagePoolError::AlreadyFreed);
+        };
+        {
+            let mut inner = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            for page in &head_pages {
+                inner.tags[*page as usize] = self.tag;
+            }
+        }
+        let tail_pages = self.pages.take().expect("checked live above");
+        head_pages.extend(tail_pages);
+        self.pages = Some(head_pages);
+        let mut merged_clear = std::mem::take(&mut head.to_clear);
+        merged_clear.append(&mut self.to_clear);
+        self.to_clear = merged_clear;
+        Ok(())
+    }
+
     /// Re-stamp every page of this lease under `tag` and adopt it.
     ///
     /// A parent-linked checkpoint chain shares one ownership epoch: the head's
@@ -836,6 +1881,211 @@ impl PageLease {
             }
         }
         self.tag = tag;
+        Ok(())
+    }
+
+    /// Count `(vram_pages, host_vmm_pages)` currently held by this lease.
+    #[must_use]
+    pub fn tier_counts(&self) -> (usize, usize) {
+        let Some(pages) = self.pages.as_ref() else {
+            return (0, 0);
+        };
+        let boundary = {
+            let inner = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            inner.vram_boundary as u64
+        };
+        let mut vram = 0usize;
+        let mut host = 0usize;
+        for &p in pages {
+            if p < boundary {
+                vram += 1;
+            } else {
+                host += 1;
+            }
+        }
+        (vram, host)
+    }
+
+    /// Atomically commit a physical page tier migration on this lease.
+    ///
+    /// Replaces `self.pages()[positions[i]]` with `dst.pages()[i]` for every
+    /// `i`, re-stamping the newly adopted destination pages under `self.tag()`
+    /// so [`PagePool::verify_all`] keeps validating this lease under one epoch,
+    /// and returns a live [`PageLease`] owning the displaced old source pages
+    /// (dropping it returns those pages cleanly to their source tier).
+    ///
+    /// If validation fails for any reason, neither lease nor any page tag is
+    /// modified (callers simply drop `dst` to roll back leak-free).
+    ///
+    /// # Errors
+    /// - [`PagePoolError::ForeignLease`] if `dst` belongs to a different pool.
+    /// - [`PagePoolError::AlreadyFreed`] if either lease was already freed.
+    /// - [`PagePoolError::InvalidMigration`] if `positions.len() != dst.len()`.
+    /// - [`PagePoolError::MigrationIndexOutOfRange`] if any position `>= self.len()`.
+    /// - [`PagePoolError::DuplicateMigrationIndex`] if any position appears twice.
+    pub fn swap_migrated_pages(
+        &mut self,
+        positions: &[usize],
+        mut dst: PageLease,
+    ) -> Result<PageLease, PagePoolError> {
+        if !Arc::ptr_eq(&self.pool, &dst.pool) {
+            return Err(PagePoolError::ForeignLease);
+        }
+        let Some(self_pages) = self.pages.as_ref() else {
+            return Err(PagePoolError::AlreadyFreed);
+        };
+        let Some(dst_pages) = dst.pages.as_ref() else {
+            return Err(PagePoolError::AlreadyFreed);
+        };
+        if positions.len() != dst_pages.len() {
+            return Err(PagePoolError::InvalidMigration {
+                expected: positions.len(),
+                got: dst_pages.len(),
+            });
+        }
+        let mut seen = BTreeSet::new();
+        for &pos in positions {
+            if pos >= self_pages.len() {
+                return Err(PagePoolError::MigrationIndexOutOfRange {
+                    index: pos,
+                    len: self_pages.len(),
+                });
+            }
+            if !seen.insert(pos) {
+                return Err(PagePoolError::DuplicateMigrationIndex { index: pos });
+            }
+        }
+
+        // All invariants verified; take `dst` pages and commit atomically.
+        let dst_pages = dst.pages.take().expect("checked live above");
+        let self_pages = self.pages.as_mut().expect("checked live above");
+        let mut old_pages = Vec::with_capacity(positions.len());
+        {
+            let mut inner = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            for (&pos, &new_page) in positions.iter().zip(dst_pages.iter()) {
+                let old_page = self_pages[pos];
+                self_pages[pos] = new_page;
+                inner.tags[new_page as usize] = self.tag;
+                inner.tags[old_page as usize] = dst.tag;
+                old_pages.push(old_page);
+            }
+        }
+        let displaced_to_clear = if !self.to_clear.is_empty() && !old_pages.is_empty() {
+            let replaced: BTreeSet<u64> = old_pages.iter().copied().collect();
+            let (displaced_clear, kept_clear): (Vec<u64>, Vec<u64>) =
+                self.to_clear.drain(..).partition(|p| replaced.contains(p));
+            self.to_clear = kept_clear;
+            displaced_clear
+        } else {
+            Vec::new()
+        };
+        self.to_clear.append(&mut dst.to_clear);
+        Ok(PageLease {
+            pool: Arc::clone(&self.pool),
+            pages: Some(old_pages),
+            tag: dst.tag,
+            to_clear: displaced_to_clear,
+        })
+    }
+
+    /// Partition this lease in place according to `keep(index, page_id)`:
+    /// entries where `keep` returns `true` remain in `self` (preserving order),
+    /// and entries where `keep` returns `false` move atomically into the
+    /// returned [`PageLease`] without briefly freeing any page or disturbing
+    /// ownership tags.
+    ///
+    /// Used by CP sharded-KV decode to drop the `(W - 1) / W` non-owned pages
+    /// back to [`PagePool`] in `0 ms` while retaining the `1 / W` rank-owned
+    /// pages under the lane's existing ownership tag.
+    ///
+    /// # Errors
+    /// [`PagePoolError::AlreadyFreed`] if this lease was already returned.
+    pub fn partition_by_index(
+        &mut self,
+        mut keep: impl FnMut(usize, u64) -> bool,
+    ) -> Result<PageLease, PagePoolError> {
+        let Some(ids) = self.pages.take() else {
+            return Err(PagePoolError::AlreadyFreed);
+        };
+        let mut kept = Vec::with_capacity(ids.len());
+        let mut dropped = Vec::new();
+        for (idx, id) in ids.into_iter().enumerate() {
+            if keep(idx, id) {
+                kept.push(id);
+            } else {
+                dropped.push(id);
+            }
+        }
+        let dropped_clear = if self.to_clear.is_empty() || dropped.is_empty() {
+            Vec::new()
+        } else {
+            let dropped_set: BTreeSet<u64> = dropped.iter().copied().collect();
+            let (drop_c, keep_c): (Vec<u64>, Vec<u64>) = self
+                .to_clear
+                .drain(..)
+                .partition(|page| dropped_set.contains(page));
+            self.to_clear = keep_c;
+            drop_c
+        };
+        self.pages = Some(kept);
+        Ok(PageLease {
+            pool: Arc::clone(&self.pool),
+            pages: Some(dropped),
+            tag: self.tag,
+            to_clear: dropped_clear,
+        })
+    }
+
+    /// Append `tail` into `self` (re-tagging `tail`'s pages to `self.tag()`)
+    /// and place the combined page list in exact `canonical_order`.
+    ///
+    /// Fails closed without mutating either lease if `canonical_order` is not
+    /// an exact permutation of `self.pages() ∪ tail.pages()`. Used when
+    /// reassembling sharded-KV pages (`owner(g) = g % W`) back into canonical
+    /// logical page order `[0..P)` so downstream `split_prefix` / `SessionCache`
+    /// invariants stay exact.
+    pub fn append_ordered(
+        &mut self,
+        tail: &mut PageLease,
+        canonical_order: &[u64],
+    ) -> Result<(), PagePoolError> {
+        if !Arc::ptr_eq(&self.pool, &tail.pool) {
+            return Err(PagePoolError::ForeignLease);
+        }
+        let Some(self_pages) = self.pages.as_ref() else {
+            return Err(PagePoolError::AlreadyFreed);
+        };
+        let Some(tail_pages) = tail.pages.as_ref() else {
+            return Err(PagePoolError::AlreadyFreed);
+        };
+        let expected_len = self_pages.len().saturating_add(tail_pages.len());
+        if canonical_order.len() != expected_len {
+            return Err(PagePoolError::InvalidMigration {
+                expected: expected_len,
+                got: canonical_order.len(),
+            });
+        }
+        let mut combined = Vec::with_capacity(expected_len);
+        combined.extend_from_slice(self_pages);
+        combined.extend_from_slice(tail_pages);
+        combined.sort_unstable();
+        let mut wanted = canonical_order.to_vec();
+        wanted.sort_unstable();
+        if combined != wanted {
+            return Err(PagePoolError::InvalidMigration {
+                expected: expected_len,
+                got: canonical_order.len(),
+            });
+        }
+        let tail_taken = tail.pages.take().expect("checked live above");
+        {
+            let mut inner = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            for page in &tail_taken {
+                inner.tags[*page as usize] = self.tag;
+            }
+        }
+        self.pages = Some(canonical_order.to_vec());
+        self.to_clear.append(&mut tail.to_clear);
         Ok(())
     }
 
@@ -888,7 +2138,7 @@ mod tests {
         assert_eq!(pool.watermark(), 3, "watermark is a high-water mark");
     }
 
-    /// a stop that abandons a launch it cannot prove complete must not
+    /// #563: a stop that abandons a launch it cannot prove complete must not
     /// let that launch's pages reach another owner. A frozen pool ignores
     /// returns, so a dropped lease keeps its ids and its tag.
     #[test]
@@ -1600,6 +2850,55 @@ mod tests {
     }
 
     #[test]
+    fn a_prepend_places_parent_pages_before_child_pages_and_retags_them() {
+        let pool = PagePool::new(8);
+        let mut parent = pool.lease(2).expect("two parent pages");
+        let mut child = pool.lease(2).expect("two child pages");
+        let child_tag = child.tag();
+        assert_eq!(parent.pages(), &[0, 1]);
+        assert_eq!(child.pages(), &[2, 3]);
+        assert_ne!(parent.tag(), child_tag);
+
+        child.prepend(&mut parent).expect("both leases are live");
+        assert_eq!(
+            child.pages(),
+            &[0, 1, 2, 3],
+            "prepended parent pages must stay in logical token order before child tail"
+        );
+        assert!(parent.pages().is_empty(), "the parent lease keeps no ids");
+        assert_eq!(pool.in_use(), 4, "no page was freed or duplicated");
+        let checks: Vec<PageTagCheck> = child
+            .pages()
+            .iter()
+            .map(|&page| PageTagCheck {
+                row: 0,
+                slot: 0,
+                page,
+                expected: child_tag,
+            })
+            .collect();
+        assert!(
+            pool.verify_all(&checks).is_empty(),
+            "prepended parent pages carry the child lease's ownership epoch"
+        );
+
+        let other = PagePool::new(8);
+        let mut foreign = other.lease(1).expect("foreign page");
+        assert_eq!(
+            child.prepend(&mut foreign),
+            Err(PagePoolError::ForeignLease)
+        );
+        assert_eq!(child.pages(), &[0, 1, 2, 3]);
+        assert_eq!(foreign.pages(), &[0]);
+
+        assert_eq!(child.prepend(&mut parent), Err(PagePoolError::AlreadyFreed));
+        assert_eq!(child.pages(), &[0, 1, 2, 3]);
+
+        drop(child);
+        assert_eq!(pool.in_use(), 0, "dropping merged lease returns all four");
+    }
+
+    #[test]
     fn an_append_refuses_a_freed_or_foreign_lease_without_changing_either() {
         let pool = PagePool::new(8);
         let other = PagePool::new(8);
@@ -1685,5 +2984,1317 @@ mod tests {
         let prefix = second.split_prefix(70).expect("cross-word split");
         assert_eq!(prefix.clear_list(), &(1u64..=70).collect::<Vec<_>>()[..]);
         assert_eq!(second.clear_list(), &(71u64..=139).collect::<Vec<_>>()[..]);
+    }
+
+    fn count_runs(ids: &[u64]) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let mut runs = 1usize;
+        for w in ids.windows(2) {
+            if w[1] != w[0] + 1 {
+                runs += 1;
+            }
+        }
+        runs
+    }
+
+    fn assert_buddy_matches_bitset(pool: &PagePool) {
+        let free_ids = pool.free_ids();
+        let inner = pool.lock();
+        let buddy = inner.buddy.as_ref().expect("buddy free lists present");
+        let mut covered = BTreeSet::new();
+        for (order, set) in buddy.orders.iter().enumerate() {
+            let bit = 1u64 << order;
+            assert_eq!(
+                (buddy.non_empty_mask & bit) != 0,
+                !set.is_empty(),
+                "non_empty_mask out of sync at order {order}"
+            );
+            // Verify summary bitset and min_summary invariant against raw `bits`.
+            let mut count = 0usize;
+            let mut first_nz_summary = set.summary.len();
+            for (w, &word) in set.bits.iter().enumerate() {
+                count += word.count_ones() as usize;
+                let sw = w >> 6;
+                let sbit = (set.summary[sw] >> (w & 63)) & 1;
+                assert_eq!(
+                    sbit != 0,
+                    word != 0,
+                    "summary bit mismatch at order={order} word={w}"
+                );
+                if word != 0 && first_nz_summary == set.summary.len() {
+                    first_nz_summary = sw;
+                }
+            }
+            assert_eq!(set.len, count, "len mismatch at order={order}");
+            assert!(
+                set.min_summary <= first_nz_summary,
+                "min_summary ({}) passed first nonzero summary word ({first_nz_summary}) at order={order}",
+                set.min_summary
+            );
+            let block_len = 1u64 << order;
+            let starts = set.iter_starts(order);
+            for &start in &starts {
+                assert_eq!(
+                    start & (block_len - 1),
+                    0,
+                    "unaligned buddy block {start} at order {order}"
+                );
+                if order < buddy.max_order() {
+                    let sib = start ^ block_len;
+                    assert!(
+                        !set.contains((sib >> order) as usize),
+                        "unmerged sibling pair ({start}, {sib}) at order {order}"
+                    );
+                }
+                for p in start..start + block_len {
+                    assert!(
+                        covered.insert(p),
+                        "overlapping buddy coverage for page {p} at order {order}"
+                    );
+                }
+            }
+        }
+        let expected: BTreeSet<u64> = free_ids.into_iter().collect();
+        assert_eq!(
+            covered, expected,
+            "buddy free lists diverged from free_bits"
+        );
+    }
+
+    #[test]
+    fn buddy_policy_extends_after_last_page_and_preserves_exact_invariants() {
+        for (cap, hygiene) in [
+            (1, KvHygiene::Off),
+            (1, KvHygiene::Strict),
+            (8, KvHygiene::Strict),
+            (200, KvHygiene::Off),
+            (200, KvHygiene::Strict),
+        ] {
+            let pool = PagePool::with_hygiene_and_policy(cap, hygiene, PageAllocPolicy::Buddy);
+            assert_eq!(pool.policy(), PageAllocPolicy::Buddy);
+            assert_buddy_matches_bitset(&pool);
+        }
+
+        let pool = PagePool::with_hygiene_and_policy(64, KvHygiene::Off, PageAllocPolicy::Buddy);
+        let mut a = pool.lease(5).expect("5 pages");
+        assert_eq!(a.pages(), &[0, 1, 2, 3, 4]);
+        assert_buddy_matches_bitset(&pool);
+
+        // `lease_after(Some(4), 3)` must extend contiguously with [5, 6, 7]
+        // instead of jumping to another block.
+        let mut grow = pool.lease_after(Some(4), 3).expect("contiguous extend");
+        assert_eq!(grow.pages(), &[5, 6, 7]);
+        a.append(&mut grow).expect("append");
+        assert_eq!(a.pages(), &[0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(count_runs(a.pages()), 1);
+        assert_buddy_matches_bitset(&pool);
+
+        // Create two fragmented 1-page holes at 0 and 2, plus a large free region [8..64).
+        let p0 = a.split_prefix(1).unwrap();
+        let p1 = a.split_prefix(1).unwrap();
+        let p2 = a.split_prefix(1).unwrap();
+        drop(p0);
+        drop(p2);
+        assert_buddy_matches_bitset(&pool);
+
+        // Requesting 16 pages under Buddy must take one single contiguous run
+        // [16..32) instead of shredding into 0, 2, 8..22 like FirstFit.
+        let big = pool.lease(16).expect("16 pages");
+        assert_eq!(
+            count_runs(big.pages()),
+            1,
+            "expected 1 contiguous run, got {:?}",
+            big.pages()
+        );
+        assert_buddy_matches_bitset(&pool);
+
+        // Free everything and confirm complete buddy coalescing back to one order-6 block [0..64).
+        drop(p1);
+        drop(a);
+        drop(big);
+        assert_eq!(pool.free_pages(), 64);
+        assert_buddy_matches_bitset(&pool);
+        let inner = pool.lock();
+        let buddy = inner.buddy.as_ref().unwrap();
+        assert_eq!(buddy.non_empty_mask, 1u64 << 6);
+        assert_eq!(buddy.orders[6].iter_starts(6), vec![0]);
+    }
+
+    #[test]
+    fn buddy_policy_collapses_page_runs_under_multiturn_churn_vs_first_fit() {
+        // Simulate a 4,096-page rank under mixed 139-page cold prompts + 1..6-page
+        // decode growths and steady eviction churn, measuring total PageRuns across
+        // 800 allocations.
+        let run_churn = |policy: PageAllocPolicy| -> (usize, usize) {
+            let pool = PagePool::with_hygiene_and_policy(4_096, KvHygiene::Strict, policy);
+            let mut active: Vec<PageLease> = Vec::new();
+            let mut total_runs = 0usize;
+            let mut large_runs = 0usize;
+            let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+            let mut next_u64 = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+
+            for step in 0..800usize {
+                let want = if step % 5 == 0 {
+                    139 // ~17,792-token cold prompt at 128 tok/page
+                } else {
+                    1 + (next_u64() as usize % 6) // 1..6 page turn suffix / decode growth
+                };
+                while pool.free_pages() < want + 64 && !active.is_empty() {
+                    let victim = next_u64() as usize % active.len();
+                    active.swap_remove(victim);
+                }
+                let lease = if want <= 6 && !active.is_empty() && (step % 2 == 1) {
+                    let target = next_u64() as usize % active.len();
+                    let last = active[target].pages().last().copied();
+                    let mut tail = pool.lease_after(last, want).expect("tail lease");
+                    active[target].append(&mut tail).expect("append");
+                    if step % 20 == 0 && policy == PageAllocPolicy::Buddy {
+                        assert_buddy_matches_bitset(&pool);
+                    }
+                    continue;
+                } else {
+                    pool.lease(want).expect("fresh lease")
+                };
+                let runs = count_runs(lease.pages());
+                total_runs += runs;
+                if want == 139 {
+                    large_runs += runs;
+                }
+                active.push(lease);
+                if step % 20 == 0 && policy == PageAllocPolicy::Buddy {
+                    assert_buddy_matches_bitset(&pool);
+                }
+            }
+            drop(active);
+            assert_eq!(pool.free_pages(), 4_095);
+            if policy == PageAllocPolicy::Buddy {
+                assert_buddy_matches_bitset(&pool);
+            }
+            (total_runs, large_runs)
+        };
+
+        let (ff_total, ff_large) = run_churn(PageAllocPolicy::FirstFit);
+        let (bd_total, bd_large) = run_churn(PageAllocPolicy::Buddy);
+        eprintln!(
+            "[buddy-churn] FirstFit total_runs={ff_total} large139_runs={ff_large} | \
+             Buddy total_runs={bd_total} large139_runs={bd_large}"
+        );
+        assert!(
+            bd_large * 2 <= ff_large,
+            "expected Buddy to cut 139-page run fragmentation >=2x (ff={ff_large}, buddy={bd_large})"
+        );
+        assert!(
+            bd_total < ff_total,
+            "expected Buddy to cut total run fragmentation (ff={ff_total}, buddy={bd_total})"
+        );
+    }
+
+    /// Independent verbatim `BTreeSet`-backed buddy reference used to verify
+    /// bit-for-bit identical deterministic page assignments across arbitrary
+    /// lease, `lease_after`, `lease_wave`, split, append, and out-of-order
+    /// return sequences.
+    struct RefBuddyPool {
+        capacity: usize,
+        free_bits: Vec<u64>,
+        free_count: usize,
+        orders: Vec<BTreeSet<u64>>,
+        non_empty_mask: u64,
+    }
+
+    impl RefBuddyPool {
+        fn new(capacity: usize, reserved: Option<u64>) -> Self {
+            let words = capacity.div_ceil(64);
+            let mut free_bits = vec![u64::MAX; words];
+            let rem = capacity & 63;
+            if rem != 0 {
+                free_bits[words - 1] = (1u64 << rem) - 1;
+            }
+            let mut free_count = capacity;
+            if let Some(r) = reserved {
+                let idx = r as usize;
+                if idx < capacity {
+                    free_bits[idx >> 6] &= !(1u64 << (idx & 63));
+                    free_count -= 1;
+                }
+            }
+            let max_order = if capacity == 0 {
+                0
+            } else {
+                capacity.next_power_of_two().trailing_zeros().min(62) as usize
+            };
+            let mut this = Self {
+                capacity,
+                free_bits,
+                free_count,
+                orders: if capacity == 0 {
+                    Vec::new()
+                } else {
+                    vec![BTreeSet::new(); max_order + 1]
+                },
+                non_empty_mask: 0,
+            };
+            if capacity > 0 {
+                match reserved {
+                    Some(r) if (r as usize) < capacity => {
+                        if r > 0 {
+                            this.insert_range(0, r);
+                        }
+                        let after = r + 1;
+                        if (after as usize) < capacity {
+                            this.insert_range(after, capacity as u64 - after);
+                        }
+                    }
+                    _ => this.insert_range(0, capacity as u64),
+                }
+            }
+            this
+        }
+
+        fn max_order(&self) -> usize {
+            self.orders.len().saturating_sub(1)
+        }
+
+        fn insert_block(&mut self, mut start: u64, mut order: usize) {
+            let max_order = self.max_order();
+            while order < max_order {
+                let buddy = start ^ (1u64 << order);
+                if self.orders[order].remove(&buddy) {
+                    if self.orders[order].is_empty() {
+                        self.non_empty_mask &= !(1u64 << order);
+                    }
+                    start &= !(1u64 << order);
+                    order += 1;
+                } else {
+                    break;
+                }
+            }
+            self.orders[order].insert(start);
+            self.non_empty_mask |= 1u64 << order;
+        }
+
+        fn insert_range(&mut self, mut start: u64, mut len: u64) {
+            let max_order = self.max_order();
+            while len > 0 {
+                let align_order = if start == 0 {
+                    max_order
+                } else {
+                    (start.trailing_zeros() as usize).min(max_order)
+                };
+                let len_order = (63 - len.leading_zeros()) as usize;
+                let order = align_order.min(len_order).min(max_order);
+                let block_len = 1u64 << order;
+                self.insert_block(start, order);
+                start += block_len;
+                len -= block_len;
+            }
+        }
+
+        fn pop_lowest(&mut self, order: usize) -> Option<u64> {
+            let start = self.orders[order].pop_first()?;
+            if self.orders[order].is_empty() {
+                self.non_empty_mask &= !(1u64 << order);
+            }
+            Some(start)
+        }
+
+        fn claim_contiguous_run(&mut self, mut cur: u64, end: u64) {
+            while cur < end {
+                let mut mask = self.non_empty_mask;
+                while mask != 0 {
+                    let order = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let block_len = 1u64 << order;
+                    let base = cur & !(block_len - 1);
+                    if self.orders[order].remove(&base) {
+                        if self.orders[order].is_empty() {
+                            self.non_empty_mask &= !(1u64 << order);
+                        }
+                        let block_end = base + block_len;
+                        let take_end = end.min(block_end);
+                        if cur > base {
+                            self.insert_range(base, cur - base);
+                        }
+                        if take_end < block_end {
+                            self.insert_range(take_end, block_end - take_end);
+                        }
+                        cur = take_end;
+                        break;
+                    }
+                }
+            }
+        }
+
+        fn contiguous_free_from(&self, start: u64, limit: usize) -> usize {
+            let mut taken = 0usize;
+            while taken < limit && (start as usize + taken) < self.capacity {
+                let p = start as usize + taken;
+                if (self.free_bits[p >> 6] & (1u64 << (p & 63))) == 0 {
+                    break;
+                }
+                taken += 1;
+            }
+            taken
+        }
+
+        fn clear_range(&mut self, start: u64, len: usize) {
+            for p in start as usize..start as usize + len {
+                self.free_bits[p >> 6] &= !(1u64 << (p & 63));
+            }
+        }
+
+        fn lease_after(&mut self, after: Option<u64>, count: usize) -> Vec<u64> {
+            let mut dst = Vec::with_capacity(count);
+            let mut remaining = count;
+            if let Some(last) = after {
+                if let Some(next) = last.checked_add(1) {
+                    let contig = self.contiguous_free_from(next, remaining);
+                    if contig > 0 {
+                        self.claim_contiguous_run(next, next + contig as u64);
+                        self.clear_range(next, contig);
+                        dst.extend(next..next + contig as u64);
+                        remaining -= contig;
+                    }
+                }
+            }
+            if remaining > 0 {
+                let mut runs = Vec::new();
+                while remaining > 0 {
+                    let max_order = self.max_order();
+                    let target_k =
+                        (remaining.next_power_of_two().trailing_zeros() as usize).min(max_order);
+                    let ge_mask = self.non_empty_mask & (!0u64 << target_k);
+                    let (base, take) = if ge_mask != 0 {
+                        let k = ge_mask.trailing_zeros() as usize;
+                        let base = self.pop_lowest(k).unwrap();
+                        let block_len = 1usize << k;
+                        let take = remaining.min(block_len);
+                        if take < block_len {
+                            self.insert_range(base + take as u64, (block_len - take) as u64);
+                        }
+                        (base, take)
+                    } else {
+                        let k = (63 - self.non_empty_mask.leading_zeros()) as usize;
+                        let base = self.pop_lowest(k).unwrap();
+                        (base, 1usize << k)
+                    };
+                    self.clear_range(base, take);
+                    let mut run_len = take;
+                    remaining -= take;
+                    if remaining > 0 {
+                        let next = base + run_len as u64;
+                        let extra = self.contiguous_free_from(next, remaining);
+                        if extra > 0 {
+                            self.claim_contiguous_run(next, next + extra as u64);
+                            self.clear_range(next, extra);
+                            run_len += extra;
+                            remaining -= extra;
+                        }
+                    }
+                    runs.push((base, run_len));
+                }
+                if runs.len() > 1 {
+                    runs.sort_unstable_by_key(|&(b, _)| b);
+                }
+                for (b, l) in runs {
+                    dst.extend(b..b + l as u64);
+                }
+            }
+            self.free_count -= count;
+            dst
+        }
+
+        fn return_pages(&mut self, pages: &[u64]) {
+            for &p in pages {
+                self.free_bits[p as usize >> 6] |= 1u64 << (p as usize & 63);
+            }
+            self.free_count += pages.len();
+            if pages.is_empty() {
+                return;
+            }
+            let mut sorted = pages.to_vec();
+            sorted.sort_unstable();
+            let mut start = sorted[0];
+            let mut len = 1u64;
+            for &p in &sorted[1..] {
+                if p == start + len {
+                    len += 1;
+                } else {
+                    self.insert_range(start, len);
+                    start = p;
+                    len = 1;
+                }
+            }
+            self.insert_range(start, len);
+        }
+    }
+
+    #[test]
+    fn hierarchical_bitset_buddy_matches_btreeset_reference_oracle_bit_for_bit() {
+        for &(cap, hygiene) in &[
+            (0usize, KvHygiene::Off),
+            (1, KvHygiene::Off),
+            (1, KvHygiene::Strict),
+            (63, KvHygiene::Off),
+            (64, KvHygiene::Strict),
+            (65, KvHygiene::Off),
+            (4_096, KvHygiene::Strict),
+            (8_300, KvHygiene::Off),   // spans > 2 summary words at order 0
+            (279_889, KvHygiene::Off), // production C1024/C2048 scale (69 summary words at order 0)
+        ] {
+            let pool = PagePool::with_hygiene_and_policy(cap, hygiene, PageAllocPolicy::Buddy);
+            let reserved = (hygiene == KvHygiene::Strict && cap > 0).then_some(0);
+            let mut oracle = RefBuddyPool::new(cap, reserved);
+            assert_buddy_matches_bitset(&pool);
+            if cap <= 1 {
+                continue;
+            }
+
+            let mut rng = 0xD1B5_4A32_D192_ED03u64 ^ (cap as u64);
+            let mut next_u64 = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+
+            let mut live: Vec<(PageLease, Vec<u64>)> = Vec::new();
+            let steps = if cap >= 100_000 {
+                800
+            } else if cap >= 4_096 {
+                2_000
+            } else {
+                400
+            };
+            let audit_stride = if cap >= 100_000 { 200 } else { 100 };
+            for step in 0..steps {
+                let op = next_u64() % 10;
+                if op < 3 && !live.is_empty() {
+                    // Return an arbitrary lease (possibly built by append/split out of order).
+                    let idx = next_u64() as usize % live.len();
+                    let (mut lease, pages) = live.swap_remove(idx);
+                    lease.free().unwrap();
+                    oracle.return_pages(&pages);
+                } else if op == 3 && !live.is_empty() {
+                    // Split a prefix and return the tail (tests partial/unsorted returns).
+                    let idx = next_u64() as usize % live.len();
+                    let len = live[idx].1.len();
+                    if len > 1 {
+                        let split = 1 + (next_u64() as usize % (len - 1));
+                        let prefix_lease = live[idx].0.split_prefix(split).unwrap();
+                        let tail_pages = live[idx].1.split_off(split);
+                        let old_tail = std::mem::replace(&mut live[idx].0, prefix_lease);
+                        drop(old_tail);
+                        oracle.return_pages(&tail_pages);
+                    }
+                } else if op == 4 && live.len() >= 2 {
+                    // Append a lower-id lease onto a higher-id lease so later drop exercises unsorted >1-run returns.
+                    let a = next_u64() as usize % live.len();
+                    let b = (a + 1) % live.len();
+                    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                    let (mut tail_lease, tail_pages) = live.swap_remove(hi);
+                    live[lo].0.append(&mut tail_lease).unwrap();
+                    live[lo].1.extend(tail_pages);
+                } else if op == 5 && pool.free_pages() >= 4 {
+                    // Multi-lane wave lease.
+                    let lanes = 2 + (next_u64() as usize % 4);
+                    let mut reqs = Vec::with_capacity(lanes);
+                    let mut rem = pool.free_pages();
+                    for _ in 0..lanes {
+                        if rem == 0 {
+                            break;
+                        }
+                        let w = 1 + (next_u64() as usize % rem.min(32));
+                        reqs.push(w);
+                        rem -= w;
+                    }
+                    let leases = pool.lease_wave(&reqs).unwrap();
+                    for (lease, &w) in leases.into_iter().zip(&reqs) {
+                        let expected = oracle.lease_after(None, w);
+                        assert_eq!(
+                            lease.pages(),
+                            expected.as_slice(),
+                            "cap={cap} step={step} wave"
+                        );
+                        live.push((lease, expected));
+                    }
+                } else if pool.free_pages() > 0 {
+                    // Lease or lease_after (decode growth / cold prompt / >16-fragment worst case).
+                    let max_want = pool.free_pages().min(if cap >= 100_000 {
+                        if step % 5 == 0 {
+                            8_192
+                        } else {
+                            256
+                        }
+                    } else if step % 9 == 0 {
+                        180
+                    } else {
+                        19
+                    });
+                    let want = 1 + (next_u64() as usize % max_want);
+                    let after = if !live.is_empty() && (next_u64() % 2 == 0) {
+                        let t = next_u64() as usize % live.len();
+                        live[t].1.last().copied()
+                    } else {
+                        None
+                    };
+                    let lease = pool.lease_after(after, want).unwrap();
+                    let expected = oracle.lease_after(after, want);
+                    assert_eq!(
+                        lease.pages(),
+                        expected.as_slice(),
+                        "cap={cap} step={step} after={after:?} want={want}"
+                    );
+                    live.push((lease, expected));
+                }
+                assert_eq!(pool.free_pages(), oracle.free_count);
+                if step % audit_stride == 0 {
+                    assert_buddy_matches_bitset(&pool);
+                }
+            }
+            for (mut lease, pages) in live {
+                lease.free().unwrap();
+                oracle.return_pages(&pages);
+            }
+            assert_eq!(pool.free_pages(), oracle.free_count);
+            assert_buddy_matches_bitset(&pool);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_buddy_page_pool_280k_c1024_churn() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // C1024/C2048 279,889-page rank pool under continuous churn:
+        // (a) moderate fragmentation (~800 holes, 139-page cold prompts + 1..3-page decode growth)
+        // (b) heavy C2048 fragmentation (~20,000 fragmented holes across 280k pages, stressing
+        //     deep buddy trees, `lease_after` contiguous claims, and multi-order coalescing).
+        const CAP: usize = 279_889;
+
+        // Scenario 1: C1024 mixed cold-prompt + decode-growth churn.
+        {
+            const STEPS: usize = 40_000;
+            let pool =
+                PagePool::with_hygiene_and_policy(CAP, KvHygiene::Off, PageAllocPolicy::Buddy);
+            let mut live: Vec<PageLease> = Vec::with_capacity(2_500);
+            let mut rng = 0x5EED_CAFE_BABE_1234u64;
+            let mut next_u64 = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            while pool.free_pages() > CAP / 6 {
+                let want = if (next_u64() % 5) == 0 {
+                    139
+                } else {
+                    1 + (next_u64() as usize % 32)
+                };
+                if want > pool.free_pages() {
+                    break;
+                }
+                live.push(pool.lease(want).unwrap());
+            }
+            for _ in 0..800 {
+                if !live.is_empty() {
+                    let idx = next_u64() as usize % live.len();
+                    live.swap_remove(idx);
+                }
+            }
+            let t0 = Instant::now();
+            let mut ops = 0usize;
+            for step in 0..STEPS {
+                let want = if step % 8 == 0 {
+                    139
+                } else if step % 4 == 0 {
+                    16
+                } else {
+                    1 + (next_u64() as usize % 3)
+                };
+                while pool.free_pages() < want + 256 && !live.is_empty() {
+                    let idx = next_u64() as usize % live.len();
+                    let dropped = live.swap_remove(idx);
+                    drop(black_box(dropped));
+                    ops += 1;
+                }
+                if want <= 3 && !live.is_empty() {
+                    let idx = next_u64() as usize % live.len();
+                    let after = live[idx].pages().last().copied();
+                    let mut tail = pool.lease_after(after, want).unwrap();
+                    live[idx].append(&mut tail).unwrap();
+                } else {
+                    let lease = pool.lease(want).unwrap();
+                    live.push(black_box(lease));
+                }
+                ops += 1;
+            }
+            let elapsed_ns = t0.elapsed().as_nanos() as f64;
+            println!(
+                "BENCH_PAGE_POOL_BUDDY_C1024 cap={CAP} ops={ops} total_ms={:.3} ns_per_op={:.1}",
+                elapsed_ns / 1e6,
+                elapsed_ns / ops as f64,
+            );
+            drop(live);
+            assert_eq!(pool.free_pages(), CAP);
+        }
+
+        // Scenario 2: Heavy C2048 fragmentation (~20,000 scattered 1..8-page holes across 280k
+        // pages) with continuous 1..4-page decode-growth `lease_after` and 1..16-page churn.
+        {
+            const STEPS: usize = 60_000;
+            let pool =
+                PagePool::with_hygiene_and_policy(CAP, KvHygiene::Off, PageAllocPolicy::Buddy);
+            let mut live: Vec<PageLease> = Vec::with_capacity(60_000);
+            let mut rng = 0xCAFE_BABE_9E37_79B9u64;
+            let mut next_u64 = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            while pool.free_pages() >= 8 {
+                let want = 1 + (next_u64() as usize % 7);
+                live.push(pool.lease(want).unwrap());
+            }
+            // Release every second lease to create ~30k fragmented buddy blocks across orders 0..3.
+            let mut kept = Vec::with_capacity(live.len() / 2 + 1);
+            for (i, lease) in live.into_iter().enumerate() {
+                if i % 2 == 0 {
+                    kept.push(lease);
+                }
+            }
+            let mut live = kept;
+            let t0 = Instant::now();
+            let mut ops = 0usize;
+            for step in 0..STEPS {
+                let want = if step % 16 == 0 {
+                    13
+                } else if step % 4 == 0 {
+                    5
+                } else {
+                    1 + (next_u64() as usize % 3)
+                };
+                if (step % 2 == 0) && !live.is_empty() {
+                    let idx = next_u64() as usize % live.len();
+                    let dropped = live.swap_remove(idx);
+                    drop(black_box(dropped));
+                    ops += 1;
+                }
+                if want <= 3 && !live.is_empty() && (step % 3 != 0) {
+                    let idx = next_u64() as usize % live.len();
+                    let after = live[idx].pages().last().copied();
+                    let mut tail = pool.lease_after(after, want).unwrap();
+                    live[idx].append(&mut tail).unwrap();
+                } else {
+                    let lease = pool.lease(want).unwrap();
+                    live.push(black_box(lease));
+                }
+                ops += 1;
+            }
+            let elapsed_ns = t0.elapsed().as_nanos() as f64;
+            println!(
+                "BENCH_PAGE_POOL_BUDDY_FRAG20K cap={CAP} ops={ops} total_ms={:.3} ns_per_op={:.1}",
+                elapsed_ns / 1e6,
+                elapsed_ns / ops as f64,
+            );
+            drop(live);
+            assert_eq!(pool.free_pages(), CAP);
+        }
+    }
+
+    #[test]
+    fn tiered_pool_strictly_prefers_vram_before_host_vmm_under_first_fit_and_buddy() {
+        for policy in [PageAllocPolicy::FirstFit, PageAllocPolicy::Buddy] {
+            for hygiene in [KvHygiene::Off, KvHygiene::Strict] {
+                let pool = PagePool::with_tiers(32, 64, hygiene, policy);
+                let reserved = usize::from(hygiene.reserves_page_zero());
+                assert_eq!(pool.vram_boundary(), 32);
+                assert_eq!(pool.capacity(), 96);
+                let ts0 = pool.tier_stats();
+                assert_eq!(ts0.vram_capacity, 32);
+                assert_eq!(ts0.vram_free, 32 - reserved);
+                assert_eq!(ts0.vram_in_use, 0);
+                assert_eq!(ts0.vram_reserved, reserved);
+                assert_eq!(
+                    ts0.vram_in_use + ts0.vram_free + ts0.vram_reserved,
+                    ts0.vram_capacity
+                );
+                assert_eq!(ts0.host_vmm_capacity, 64);
+                assert_eq!(ts0.host_vmm_free, 64);
+                assert_eq!(ts0.host_vmm_in_use, 0);
+                assert_eq!(ts0.host_vmm_reserved, 0);
+                assert_eq!(
+                    ts0.host_vmm_in_use + ts0.host_vmm_free + ts0.host_vmm_reserved,
+                    ts0.host_vmm_capacity
+                );
+
+                // Fragment VRAM into two non-contiguous halves; a lease requesting
+                // all remaining VRAM MUST still stay 100% inside VRAM (never jump
+                // to a larger contiguous Host-VMM buddy block while VRAM has room).
+                let l1 = pool.lease(8).unwrap();
+                let l2 = pool.lease(8).unwrap();
+                let l3 = pool.lease(8).unwrap();
+                let l4 = pool.lease(8 - reserved).unwrap();
+                assert_eq!(pool.tier_stats().vram_free, 0);
+                assert_eq!(pool.tier_stats().host_vmm_in_use, 0);
+                assert!(l1.pages().iter().all(|&p| !pool.is_host_vmm_page(p)));
+                assert!(l4.pages().iter().all(|&p| !pool.is_host_vmm_page(p)));
+
+                // Free l1 and l3 (two disjoint 8-page VRAM holes = 16 free VRAM pages).
+                drop(l1);
+                drop(l3);
+                assert_eq!(pool.tier_stats().vram_free, 16);
+
+                // Requesting 16 pages MUST take both VRAM holes, 0 Host-VMM pages!
+                let big_vram = pool.lease(16).unwrap();
+                assert!(
+                    big_vram.pages().iter().all(|&p| !pool.is_host_vmm_page(p)),
+                    "policy={policy:?} hygiene={hygiene:?} leaked into Host-VMM while VRAM had 16 free pages: {:?}",
+                    big_vram.pages()
+                );
+                assert_eq!(pool.tier_stats().vram_free, 0);
+                assert_eq!(pool.tier_stats().host_vmm_in_use, 0);
+
+                // Now VRAM is full; next lease spills cleanly into Host-VMM (`>= 32`).
+                let spill = pool.lease(20).unwrap();
+                assert!(spill.pages().iter().all(|&p| pool.is_host_vmm_page(p)));
+                let ts_spill = pool.tier_stats();
+                assert_eq!(ts_spill.vram_free, 0);
+                assert_eq!(ts_spill.host_vmm_in_use, 20);
+                assert_eq!(ts_spill.host_vmm_free, 44);
+                assert_eq!(
+                    ts_spill.vram_in_use + ts_spill.host_vmm_in_use,
+                    pool.in_use()
+                );
+
+                // Free 6 VRAM pages and request 10 -> MUST take 6 VRAM + 4 Host-VMM.
+                drop(l2);
+                let mixed = pool.lease_after(spill.pages().last().copied(), 10).unwrap();
+                let vram_in_mixed = mixed
+                    .pages()
+                    .iter()
+                    .filter(|&&p| !pool.is_host_vmm_page(p))
+                    .count();
+                let host_in_mixed = mixed
+                    .pages()
+                    .iter()
+                    .filter(|&&p| pool.is_host_vmm_page(p))
+                    .count();
+                assert_eq!(vram_in_mixed, 8);
+                assert_eq!(host_in_mixed, 2);
+                assert_eq!(pool.tier_stats().vram_free, 0);
+                assert_eq!(pool.tier_stats().host_vmm_in_use, 22);
+
+                drop(mixed);
+                drop(spill);
+                drop(big_vram);
+                drop(l4);
+                assert_eq!(pool.tier_stats(), ts0);
+            }
+        }
+    }
+
+    #[test]
+    fn tiered_pool_preserves_tier_invariants_under_randomized_churn() {
+        let mut rng = 0x1337_beef_cafe_9999u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for hygiene in [KvHygiene::Off, KvHygiene::Strict] {
+            let reserved = usize::from(hygiene.reserves_page_zero());
+            for policy in [PageAllocPolicy::FirstFit, PageAllocPolicy::Buddy] {
+                let pool = PagePool::with_tiers(64, 128, hygiene, policy);
+                let mut live: Vec<PageLease> = Vec::new();
+                for step in 0..500 {
+                    if !live.is_empty() && (next() % 3 == 0) {
+                        let idx = (next() as usize) % live.len();
+                        drop(live.swap_remove(idx));
+                    } else {
+                        let want = 1 + ((next() as usize) % 24);
+                        let after = if !live.is_empty() && (next() % 2 == 0) {
+                            live[(next() as usize) % live.len()].pages().last().copied()
+                        } else {
+                            None
+                        };
+                        if let Ok(lease) = pool.lease_after(after, want) {
+                            // Invariant: if any page in this lease is Host-VMM, VRAM must now be 100% full!
+                            if lease.pages().iter().any(|&p| pool.is_host_vmm_page(p)) {
+                                assert_eq!(
+                                    pool.tier_stats().vram_free,
+                                    0,
+                                    "hygiene={hygiene:?} policy={policy:?} step={step}: allocated Host-VMM page while VRAM had free pages"
+                                );
+                            }
+                            live.push(lease);
+                        }
+                    }
+                    let ts = pool.tier_stats();
+                    assert_eq!(ts.vram_capacity + ts.host_vmm_capacity, pool.capacity());
+                    assert_eq!(ts.vram_free + ts.host_vmm_free, pool.free_pages());
+                    assert_eq!(ts.vram_in_use + ts.host_vmm_in_use, pool.in_use());
+                    assert_eq!(
+                        ts.vram_reserved + ts.host_vmm_reserved,
+                        pool.stats().reserved_pages
+                    );
+                    assert_eq!(
+                        ts.vram_in_use + ts.vram_free + ts.vram_reserved,
+                        ts.vram_capacity
+                    );
+                    assert_eq!(
+                        ts.host_vmm_in_use + ts.host_vmm_free + ts.host_vmm_reserved,
+                        ts.host_vmm_capacity
+                    );
+                }
+                drop(live);
+                assert_eq!(pool.free_pages(), 192 - reserved);
+                assert_eq!(pool.tier_stats().vram_free, 64 - reserved);
+                assert_eq!(pool.tier_stats().vram_reserved, reserved);
+                assert_eq!(pool.tier_stats().host_vmm_free, 128);
+                assert_eq!(pool.tier_stats().host_vmm_reserved, 0);
+
+                // Also verify pure-Host-VMM edge case (`vram_pages == 0`) reconciles
+                // reserved page 0 inside the host tier under `Strict`.
+                let host_only = PagePool::with_tiers(0, 16, hygiene, policy);
+                let hts = host_only.tier_stats();
+                assert_eq!(hts.vram_capacity, 0);
+                assert_eq!(hts.vram_reserved, 0);
+                assert_eq!(hts.host_vmm_capacity, 16);
+                assert_eq!(hts.host_vmm_reserved, reserved);
+                assert_eq!(hts.host_vmm_free, 16 - reserved);
+                let hlease = host_only.lease(4).unwrap();
+                assert!(hlease
+                    .pages()
+                    .iter()
+                    .all(|&p| host_only.is_host_vmm_page(p)));
+                let hts2 = host_only.tier_stats();
+                assert_eq!(
+                    hts2.host_vmm_in_use + hts2.host_vmm_free + hts2.host_vmm_reserved,
+                    hts2.host_vmm_capacity
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lease_in_tier_enforces_strict_tier_isolation_across_unaligned_boundaries() {
+        // Non-64-aligned `vram_boundary = 70` and `host_vmm = 90` exercises
+        // partial bitset word masks on both start and end boundaries.
+        for policy in [PageAllocPolicy::FirstFit, PageAllocPolicy::Buddy] {
+            for hygiene in [KvHygiene::Off, KvHygiene::ReuseAsync, KvHygiene::Strict] {
+                let pool = PagePool::with_tiers(70, 90, hygiene, policy);
+                let reserved = usize::from(matches!(hygiene, KvHygiene::Strict));
+                assert!(pool.has_host_vmm_tier());
+                assert_eq!(pool.page_tier(0), Some(PageTier::Vram));
+                assert_eq!(pool.page_tier(69), Some(PageTier::Vram));
+                assert_eq!(pool.page_tier(70), Some(PageTier::HostVmm));
+                assert_eq!(pool.page_tier(159), Some(PageTier::HostVmm));
+                assert_eq!(pool.page_tier(160), None);
+
+                // Lease directly from HostVmm even while VRAM is 100% free.
+                let host_a = pool.lease_in_tier(PageTier::HostVmm, 75).unwrap();
+                assert_eq!(host_a.tier_counts(), (0, 75));
+                assert!(host_a
+                    .pages()
+                    .iter()
+                    .all(|&p| pool.page_tier(p) == Some(PageTier::HostVmm)));
+                assert_eq!(pool.tier_stats().vram_free, 70 - reserved);
+                assert_eq!(pool.tier_stats().host_vmm_free, 15);
+
+                // Exceeding remaining HostVmm fails closed without touching VRAM.
+                let err = pool.lease_in_tier(PageTier::HostVmm, 16).unwrap_err();
+                assert_eq!(
+                    err,
+                    KvPoolExhausted {
+                        wanted: 16,
+                        available: 15
+                    }
+                );
+                assert_eq!(pool.tier_stats().vram_free, 70 - reserved);
+
+                // Lease directly from Vram until full, then verify fail-closed.
+                let vram_a = pool.lease_in_tier(PageTier::Vram, 70 - reserved).unwrap();
+                assert_eq!(vram_a.tier_counts(), (70 - reserved, 0));
+                assert!(vram_a
+                    .pages()
+                    .iter()
+                    .all(|&p| pool.page_tier(p) == Some(PageTier::Vram)));
+                let verr = pool.lease_in_tier(PageTier::Vram, 1).unwrap_err();
+                assert_eq!(
+                    verr,
+                    KvPoolExhausted {
+                        wanted: 1,
+                        available: 0
+                    }
+                );
+
+                // Freeing returns every page cleanly to its exact originating tier.
+                drop(host_a);
+                drop(vram_a);
+                let ts = pool.tier_stats();
+                assert_eq!(ts.vram_free, 70 - reserved);
+                assert_eq!(ts.host_vmm_free, 90);
+                assert_eq!(pool.free_ids().len(), 160 - reserved);
+            }
+        }
+    }
+
+    #[test]
+    fn swap_migrated_pages_demotes_and_promotes_preserving_tags_and_rollback() {
+        for policy in [PageAllocPolicy::FirstFit, PageAllocPolicy::Buddy] {
+            let pool = PagePool::with_tiers(32, 64, KvHygiene::ReuseAsync, policy);
+            let mut prefix = pool.lease(12).unwrap();
+            let orig_tag = prefix.tag();
+            assert_eq!(prefix.tier_counts(), (12, 0));
+
+            // Demote the first 8 pages from VRAM to HostVmm while keeping the
+            // trailing 4 hot pages in VRAM.
+            let mut host_dst = pool.lease_in_tier(PageTier::HostVmm, 8).unwrap();
+            host_dst.mark_cleared();
+            let positions: Vec<usize> = (0..8).collect();
+            let displaced = prefix.swap_migrated_pages(&positions, host_dst).unwrap();
+            assert_eq!(prefix.tier_counts(), (4, 8));
+            assert_eq!(displaced.tier_counts(), (8, 0));
+            assert_eq!(prefix.tag(), orig_tag);
+
+            // Every page in `prefix` (both migrated HostVmm and untouched VRAM)
+            // must verify under `orig_tag`, and `displaced` under its own tag.
+            let checks: Vec<PageTagCheck> = prefix
+                .pages()
+                .iter()
+                .enumerate()
+                .map(|(i, &page)| PageTagCheck {
+                    row: 0,
+                    slot: i as i64,
+                    page,
+                    expected: orig_tag,
+                })
+                .collect();
+            assert!(pool.verify_all(&checks).is_empty());
+
+            // Dropping `displaced` immediately frees those 8 VRAM pages.
+            drop(displaced);
+            assert_eq!(pool.tier_stats().vram_in_use, 4);
+            assert_eq!(pool.tier_stats().vram_free, 28);
+            assert_eq!(pool.tier_stats().host_vmm_in_use, 8);
+
+            // Promote 4 of those HostVmm pages back to VRAM.
+            let vram_dst = pool.lease_in_tier(PageTier::Vram, 4).unwrap();
+            let old_host = prefix.swap_migrated_pages(&[0, 2, 4, 6], vram_dst).unwrap();
+            assert_eq!(prefix.tier_counts(), (8, 4));
+            assert_eq!(old_host.tier_counts(), (0, 4));
+            drop(old_host);
+            assert_eq!(pool.tier_stats().vram_in_use, 8);
+            assert_eq!(pool.tier_stats().host_vmm_in_use, 4);
+
+            // Fail-closed error cases must leave `prefix` completely untouched.
+            let snapshot = prefix.pages().to_vec();
+            let bad_len = pool.lease_in_tier(PageTier::HostVmm, 2).unwrap();
+            assert_eq!(
+                prefix.swap_migrated_pages(&[0], bad_len).unwrap_err(),
+                PagePoolError::InvalidMigration {
+                    expected: 1,
+                    got: 2
+                }
+            );
+            let bad_dup = pool.lease_in_tier(PageTier::HostVmm, 2).unwrap();
+            assert_eq!(
+                prefix.swap_migrated_pages(&[1, 1], bad_dup).unwrap_err(),
+                PagePoolError::DuplicateMigrationIndex { index: 1 }
+            );
+            let bad_oob = pool.lease_in_tier(PageTier::HostVmm, 1).unwrap();
+            assert_eq!(
+                prefix.swap_migrated_pages(&[12], bad_oob).unwrap_err(),
+                PagePoolError::MigrationIndexOutOfRange { index: 12, len: 12 }
+            );
+            let foreign_pool = PagePool::with_tiers(8, 8, KvHygiene::Off, policy);
+            let foreign_dst = foreign_pool.lease_in_tier(PageTier::HostVmm, 1).unwrap();
+            assert_eq!(
+                prefix.swap_migrated_pages(&[0], foreign_dst).unwrap_err(),
+                PagePoolError::ForeignLease
+            );
+            assert_eq!(prefix.pages(), snapshot.as_slice());
+
+            drop(prefix);
+            assert_eq!(pool.tier_stats().vram_free, 32);
+            assert_eq!(pool.tier_stats().host_vmm_free, 64);
+        }
+    }
+
+    #[test]
+    fn swap_migrated_pages_preserves_pending_clear_entries_on_displaced_lease() {
+        let pool = PagePool::with_tiers(16, 16, KvHygiene::ReuseAsync, PageAllocPolicy::FirstFit);
+        // Dirty VRAM pages 0..6 by leasing and freeing once under ReuseAsync.
+        let initial = pool.lease(6).unwrap();
+        drop(initial);
+
+        // Re-lease 6 dirty VRAM pages without calling `mark_cleared()`.
+        let mut prefix = pool.lease(6).unwrap();
+        assert_eq!(prefix.clear_list().len(), 6);
+        let displaced_expected = vec![prefix.pages()[1], prefix.pages()[4]];
+        let retained_expected = vec![
+            prefix.pages()[0],
+            prefix.pages()[2],
+            prefix.pages()[3],
+            prefix.pages()[5],
+        ];
+
+        // Lease 2 fresh HostVmm destination pages (clean on first use).
+        let host_dst = pool.lease_in_tier(PageTier::HostVmm, 2).unwrap();
+        assert!(host_dst.clear_list().is_empty());
+
+        let displaced = prefix.swap_migrated_pages(&[1, 4], host_dst).unwrap();
+        assert_eq!(displaced.clear_list(), displaced_expected.as_slice());
+        assert_eq!(prefix.clear_list(), retained_expected.as_slice());
+
+        // Now dirty two HostVmm pages and migrate them into `prefix`: their
+        // pending clear entries transfer onto `prefix.clear_list()`.
+        let dirty_host_seed = pool.lease_in_tier(PageTier::HostVmm, 2).unwrap();
+        drop(dirty_host_seed);
+        let dirty_host_dst = pool.lease_in_tier(PageTier::HostVmm, 2).unwrap();
+        let dirty_host_ids = dirty_host_dst.clear_list().to_vec();
+        assert_eq!(dirty_host_ids.len(), 2);
+
+        let displaced2 = prefix.swap_migrated_pages(&[0, 5], dirty_host_dst).unwrap();
+        assert_eq!(
+            displaced2.clear_list(),
+            &[retained_expected[0], retained_expected[3]]
+        );
+        let mut expected_prefix_clear = vec![retained_expected[1], retained_expected[2]];
+        expected_prefix_clear.extend_from_slice(&dirty_host_ids);
+        assert_eq!(prefix.clear_list(), expected_prefix_clear.as_slice());
+    }
+
+    #[test]
+    fn buddy_zero_alloc_return_matches_sorted_oracle_across_orders_and_two_tier() {
+        // 1. Verify BuddyFreeLists order-independence bit-for-bit across every order
+        //    on sorted, reversed, multi-run, and pseudo-random shuffled inputs.
+        const CAP: usize = 512;
+        let mut base_pages: Vec<u64> = (0..CAP as u64).filter(|p| p % 5 != 0).collect();
+        let mut sorted_buddy = BuddyFreeLists::new(CAP);
+        sorted_buddy.insert_pages(&base_pages);
+
+        let mut rev_pages = base_pages.clone();
+        rev_pages.reverse();
+        let mut rev_buddy = BuddyFreeLists::new(CAP);
+        rev_buddy.insert_pages(&rev_pages);
+
+        let mut shuffled = base_pages.clone();
+        let mut state = 0x5EED_1234_5678_9ABCu64;
+        for i in (1..shuffled.len()).rev() {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let j = (state >> 33) as usize % (i + 1);
+            shuffled.swap(i, j);
+        }
+        let mut shuf_buddy = BuddyFreeLists::new(CAP);
+        shuf_buddy.insert_pages(&shuffled);
+
+        for order in 0..=sorted_buddy.max_order() {
+            assert_eq!(
+                rev_buddy.orders[order].iter_starts(order),
+                sorted_buddy.orders[order].iter_starts(order),
+                "reversed insert diverged at order {order}"
+            );
+            assert_eq!(
+                shuf_buddy.orders[order].iter_starts(order),
+                sorted_buddy.orders[order].iter_starts(order),
+                "shuffled insert diverged at order {order}"
+            );
+        }
+        assert_eq!(rev_buddy.non_empty_mask, sorted_buddy.non_empty_mask);
+        assert_eq!(shuf_buddy.non_empty_mask, sorted_buddy.non_empty_mask);
+        let _ = &mut base_pages;
+
+        // 2. Two-tier mixed VRAM + Host-VMM return coalesces back to full capacity
+        //    with zero leaks and exact order bitset restoration.
+        let pool = PagePool::with_tiers(128, 256, KvHygiene::Strict, PageAllocPolicy::Buddy);
+        // Hold `pool.inner` mutex on the SAME thread and verify all 7 lock-free
+        // immutable accessors return exact values without deadlocking!
+        {
+            let _guard = pool.inner.lock().unwrap();
+            assert_eq!(pool.capacity(), 384);
+            assert_eq!(pool.vram_boundary(), 128);
+            assert_eq!(pool.policy(), PageAllocPolicy::Buddy);
+            assert_eq!(pool.hygiene(), KvHygiene::Strict);
+            assert!(pool.has_host_vmm_tier());
+            assert!(!pool.is_host_vmm_page(0));
+            assert!(!pool.is_host_vmm_page(127));
+            assert!(pool.is_host_vmm_page(128));
+            assert!(pool.is_host_vmm_page(383));
+            assert!(!pool.is_host_vmm_page(384));
+            assert_eq!(pool.page_tier(1), Some(PageTier::Vram));
+            assert_eq!(pool.page_tier(128), Some(PageTier::HostVmm));
+            assert_eq!(pool.page_tier(384), None);
+        }
+
+        // Interleave VRAM and Host-VMM pages inside one mixed lease via append + swap,
+        // then drop and verify both tier buddy trees coalesce cleanly.
+        let mut mixed = pool.lease_in_tier(PageTier::Vram, 32).unwrap();
+        let mut host_a = pool.lease_in_tier(PageTier::HostVmm, 24).unwrap();
+        let mut vram_b = pool.lease_in_tier(PageTier::Vram, 16).unwrap();
+        let mut host_b = pool.lease_in_tier(PageTier::HostVmm, 40).unwrap();
+        mixed.append(&mut host_a).unwrap();
+        mixed.append(&mut vram_b).unwrap();
+        mixed.append(&mut host_b).unwrap();
+        assert_eq!(mixed.tier_counts(), (48, 64));
+        drop(mixed);
+        assert_eq!(pool.tier_stats().vram_free, 127); // page 0 reserved under Strict
+        assert_eq!(pool.tier_stats().host_vmm_free, 256);
+        let pure_host = pool.lease_in_tier(PageTier::HostVmm, 128).unwrap();
+        drop(pure_host);
+        assert_eq!(pool.tier_stats().host_vmm_free, 256);
+    }
+
+    #[test]
+    #[ignore = "PR4 off-card CPU benchmark: two-tier Buddy return & lock-free PagePool accessors"]
+    fn bench_page_pool_two_tier_return_and_lockfree_accessors() {
+        use std::time::Instant;
+
+        let pool = PagePool::with_tiers(16_384, 32_768, KvHygiene::Off, PageAllocPolicy::Buddy);
+
+        // 1. Two-tier mixed VRAM + Host-VMM Buddy lease+return churn (zero-alloc return).
+        {
+            const ITERS: usize = 8_192;
+            let t0 = Instant::now();
+            for _ in 0..ITERS {
+                let mut l = pool.lease_in_tier(PageTier::Vram, 32).unwrap();
+                let mut h = pool.lease_in_tier(PageTier::HostVmm, 32).unwrap();
+                l.append(&mut h).unwrap();
+                drop(l);
+            }
+            let ns = t0.elapsed().as_secs_f64() * 1e9 / ITERS as f64;
+            eprintln!("PR4_BENCH page_pool_two_tier_mixed64_lease_return ns_per_op={ns:.1}");
+        }
+
+        // 2. 8-thread concurrent immutable accessor queries (lock-free vs Mutex).
+        {
+            const THREADS: usize = 8;
+            const QUERIES: usize = 500_000;
+            let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+            let t0 = Instant::now();
+            let mut sum = 0usize;
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..THREADS)
+                    .map(|tid| {
+                        let p = pool.clone();
+                        let b = Arc::clone(&barrier);
+                        s.spawn(move || {
+                            b.wait();
+                            let mut local = 0usize;
+                            for i in 0..QUERIES {
+                                let pid = ((i + tid * 97) % 49_152) as u64;
+                                local += usize::from(p.is_host_vmm_page(pid));
+                                local += usize::from(p.page_tier(pid) == Some(PageTier::Vram));
+                                local += usize::from(p.has_host_vmm_tier());
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    sum += h.join().unwrap();
+                }
+            });
+            let total_q = THREADS * QUERIES * 3;
+            let ns = t0.elapsed().as_secs_f64() * 1e9 / total_q as f64;
+            eprintln!(
+                "PR4_BENCH page_pool_8t_immutable_accessors queries={total_q} ns_per_query={ns:.2} sum={sum}"
+            );
+        }
+    }
+
+    #[test]
+    fn partition_by_index_and_append_ordered_preserve_tags_clear_lists_and_pool_invariants() {
+        let pool = PagePool::with_hygiene(64, KvHygiene::Strict);
+        // Dirty all pages once so `to_clear` propagation is exercised.
+        {
+            let dirty = pool.lease(32).expect("seed dirty");
+            drop(dirty);
+        }
+        let mut lease = pool.lease(16).expect("lease 16 logical pages");
+        let original_tag = lease.tag();
+        let original_pages: Vec<u64> = lease.pages().to_vec();
+        assert_eq!(pool.in_use(), 16);
+
+        // Rank 1 keeps g % 4 == 1 (4 pages), atomically moving 12 pages to `dropped`.
+        let dropped = lease
+            .partition_by_index(|idx, _| idx % 4 == 1)
+            .expect("partition succeeds");
+        assert_eq!(lease.len(), 4);
+        assert_eq!(dropped.len(), 12);
+        assert_eq!(
+            lease.pages(),
+            &[
+                original_pages[1],
+                original_pages[5],
+                original_pages[9],
+                original_pages[13]
+            ]
+        );
+        assert_eq!(lease.clear_list().len(), 4);
+        assert_eq!(dropped.clear_list().len(), 12);
+        assert_eq!(
+            pool.in_use(),
+            16,
+            "no page freed before dropped is released"
+        );
+
+        drop(dropped);
+        assert_eq!(pool.in_use(), 4, "3/4 of pages immediately freed to pool");
+        assert!(pool
+            .verify_all(lease.pages().iter().map(|&page| PageTagCheck {
+                row: 0,
+                slot: 0,
+                page,
+                expected: original_tag,
+            }))
+            .is_empty());
+
+        // Reassemble 12 fresh pages into canonical logical order `[0..16)`.
+        let mut fresh = pool.lease(12).expect("lease 12 replacement pages");
+        let mut canonical = vec![0u64; 16];
+        let mut fresh_idx = 0usize;
+        for (g, slot) in canonical.iter_mut().enumerate() {
+            if g % 4 == 1 {
+                *slot = lease.pages()[g / 4];
+            } else {
+                *slot = fresh.pages()[fresh_idx];
+                fresh_idx += 1;
+            }
+        }
+        // Reject non-permutation without mutating either lease.
+        let mut bad_order = canonical.clone();
+        bad_order[0] = bad_order[1];
+        assert!(lease.append_ordered(&mut fresh, &bad_order).is_err());
+        assert_eq!(lease.len(), 4);
+        assert_eq!(fresh.len(), 12);
+
+        lease
+            .append_ordered(&mut fresh, &canonical)
+            .expect("append_ordered succeeds");
+        assert_eq!(lease.pages(), canonical.as_slice());
+        assert_eq!(pool.in_use(), 16);
+        assert!(pool
+            .verify_all(lease.pages().iter().map(|&page| PageTagCheck {
+                row: 0,
+                slot: 0,
+                page,
+                expected: original_tag,
+            }))
+            .is_empty());
+        drop(fresh);
+        assert_eq!(pool.in_use(), 16, "empty moved tail drop frees nothing");
+        drop(lease);
+        assert_eq!(pool.in_use(), 0, "final release returns 100% of pages");
     }
 }

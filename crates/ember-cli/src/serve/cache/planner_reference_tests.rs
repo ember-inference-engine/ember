@@ -19,8 +19,30 @@ fn reference_idle_victim(
                     .any(|other| other.parent_slot() == Some(entry.slot))
         })
         .min_by_key(|(_, entry)| {
+            // Independent oracle key tuple (does not delegate to `idle_victim_rank`
+            // or `cache_entry_protection_tier`) so a regression in production
+            // ordering fails this batched-vs-sequential cross-check.
+            let within_protected = entry.last_active_ms != 0
+                && now_ms.saturating_sub(entry.last_active_ms) < CACHE_PROTECTED_WINDOW_MS;
+            let tier: u8 = if !within_protected {
+                0
+            } else if entry.is_shared_or_forked() {
+                3
+            } else if entry.is_reused() {
+                2
+            } else if entry.parent_slot().is_some() {
+                1
+            } else {
+                0
+            };
+            let active = entry.last_active_ms != 0
+                && now_ms.saturating_sub(entry.last_active_ms) < CACHE_ACTIVE_WINDOW_MS;
+            let band = gdsf_value_band(entry, now_ms, &EvictionContext::default());
             (
-                cache_entry_active(entry, now_ms),
+                !entry.is_reply(),
+                tier,
+                active,
+                band,
                 entry.last_used,
                 entry.seq,
                 entry.slot,
@@ -153,6 +175,7 @@ fn fixture() -> std::collections::VecDeque<CachedPrefix> {
             stored_turns: 0,
             had_child: false,
             shared_or_forked: false,
+            reused: false,
         });
         entry.last_used = (slot % 3) as u64;
         entry.seq = (slot % 4) as u64;
@@ -161,6 +184,39 @@ fn fixture() -> std::collections::VecDeque<CachedPrefix> {
         cached.push_back(entry);
     }
     cached
+}
+
+#[test]
+fn branch_budget_certificate_never_hides_a_retirement() {
+    let mut rows = fixture();
+    let check = |rows: &std::collections::VecDeque<CachedPrefix>| {
+        for row in rows {
+            let size = chain_branch_root(rows, row.slot)
+                .map_or(0, |root| chain_branch_members(rows, root).len());
+            for limit in 0..=rows.len() {
+                if branch_fits_budget(rows, row.slot, limit) {
+                    assert!(size <= limit, "slot={} size={size} limit={limit}", row.slot);
+                }
+            }
+        }
+    };
+    check(&rows);
+    // Shared head 1 is outside branch 2 -> 3 -> 4.
+    assert!(branch_fits_budget(&rows, 4, 3));
+    assert!(!branch_fits_budget(&rows, 4, 2));
+    let sibling = rows.iter_mut().find(|row| row.slot == 5).unwrap();
+    let link = sibling.link.as_mut().unwrap();
+    link.parent = Some(2);
+    link.reply = true;
+    check(&rows);
+    assert!(!branch_fits_budget(&rows, 4, 3));
+    // A missing parent, a cycle, and a duplicate slot.
+    rows[0].link.as_mut().unwrap().parent = Some(-1);
+    check(&rows);
+    rows[0].link.as_mut().unwrap().parent = Some(4);
+    check(&rows);
+    rows[0].slot = 2;
+    check(&rows);
 }
 
 #[test]
@@ -292,6 +348,7 @@ fn take_with_descendants_01_bfs_matches_reference_across_random_orders() {
                         stored_turns: 0,
                         had_child: false,
                         shared_or_forked: false,
+                        reused: false,
                     });
                     entry
                 })
@@ -366,6 +423,7 @@ fn reclaim_interior_row_matches_reference_with_reply_children_and_forks() {
             stored_turns: 0,
             had_child: false,
             shared_or_forked: false,
+            reused: false,
         });
         entry.seq = seq;
         entry.last_used = seq;
@@ -381,6 +439,7 @@ fn reclaim_interior_row_matches_reference_with_reply_children_and_forks() {
         stored_turns: 0,
         had_child: false,
         shared_or_forked: false,
+        reused: false,
     });
     fork_child.seq = 13;
     fork_child.last_used = 13;
@@ -542,4 +601,177 @@ fn multi_victim_insert_and_predecessor_extend_preserve_exact_order() {
     let pred_slots: Vec<i64> = released.iter().map(|e| e.slot).collect();
     assert_eq!(pred_slots, vec![201, 202, 203, 204, 205, 206]);
     assert!(cached.iter().any(|e| e.slot == 250));
+}
+
+/// Reference O(n²) oracle for [`reclaim_interior_row_with`], checking that both
+/// the dense slot table (`span <= DENSE_SLOT_LIMIT`, `32,768`) and sparse
+/// `HashMap` fallback (`span > 32,768`) match across all four
+/// `(only_unhit_private, allow_private_branch_root)` modes, duplicates,
+/// self-parent cycles, dangling parents, forks, reply children, shared/forked
+/// flags, pins, reservations, and `(last_used, seq)` ties.
+#[test]
+fn reclaim_interior_row_with_dense_and_sparse_match_reference() {
+    #[allow(clippy::too_many_arguments)]
+    fn oracle(
+        cached: &std::collections::VecDeque<CachedPrefix>,
+        slot_lo: i64,
+        slot_hi: i64,
+        reserved: &std::collections::BTreeSet<i64>,
+        options: InteriorReclaimOptions,
+    ) -> Option<i64> {
+        let mut best: Option<(u64, u64, i64)> = None;
+        for (index, entry) in cached.iter().enumerate() {
+            if entry.in_use
+                || entry.shared_readers > 0
+                || entry.is_head()
+                || entry.is_reply()
+                || entry.lease.is_none()
+                || entry.poisoned
+                || entry.row_reuse_inflight
+                || entry.slot < slot_lo
+                || entry.slot > slot_hi
+            {
+                continue;
+            }
+            if options.only_unhit_private && (entry.was_hit() || entry.is_shared_or_forked()) {
+                continue;
+            }
+            let kids: Vec<usize> = cached
+                .iter()
+                .enumerate()
+                .filter(|(_, other)| other.parent_slot() == Some(entry.slot))
+                .map(|(i, _)| i)
+                .collect();
+            if kids.len() != 1 {
+                continue;
+            }
+            let child_index = kids[0];
+            let child = &cached[child_index];
+            if child_index == index
+                || child.slot == entry.slot
+                || child.lease.is_none()
+                || child.poisoned
+                || cached
+                    .iter()
+                    .any(|other| other.slot == child.slot && other.is_reply())
+            {
+                continue;
+            }
+            let first_parent = cached
+                .iter()
+                .find(|other| other.slot == entry.slot)
+                .and_then(CachedPrefix::parent_slot);
+            let is_branch_root = first_parent.is_some_and(|parent| {
+                cached
+                    .iter()
+                    .find(|other| other.slot == parent)
+                    .and_then(CachedPrefix::parent_slot)
+                    .is_none()
+            });
+            if is_branch_root && (!options.allow_private_branch_root || entry.is_shared_or_forked())
+            {
+                continue;
+            }
+            if reserved.contains(&entry.slot) {
+                continue;
+            }
+            if best.is_some_and(|(used, seq, _)| (entry.last_used, entry.seq) >= (used, seq)) {
+                continue;
+            }
+            best = Some((entry.last_used, entry.seq, entry.slot));
+        }
+        best.map(|(_, _, slot)| slot)
+    }
+
+    let boot = test_boot(0x31, 16);
+    for (stride_offset, label, expect_sparse) in [
+        (0i64, "dense", false),
+        (22_000i64, "dense-c2048", false),
+        (40_000i64, "sparse", true),
+    ] {
+        for only_unhit_private in [false, true] {
+            for allow_private_branch_root in [false, true] {
+                let options = InteriorReclaimOptions {
+                    only_unhit_private,
+                    allow_private_branch_root,
+                };
+                let pool = ember_core::page_pool::PagePool::new(256);
+                let mut cached = std::collections::VecDeque::new();
+                // (slot, parent, reply, seq, last_used, shared_or_forked, in_use)
+                let specs: [(i64, Option<i64>, bool, u64, u64, bool, bool); 16] = [
+                    // Shared head 10 -> shared branch root 11 (must never merge) -> leaf 12
+                    (10, None, false, 1, 1, true, false),
+                    (11, Some(10), false, 2, 2, true, false),
+                    (12, Some(11), false, 3, 3, false, false),
+                    // Branch with hit branch root 21 -> hit interior 22 -> unhit interior 23 -> leaf 24
+                    (21, Some(10), false, 4, 10, false, false),
+                    (22, Some(21), false, 5, 11, false, false),
+                    (23, Some(22), false, 15, 15, false, false),
+                    (24, Some(23), false, 16, 16, false, false),
+                    // Branch with unhit private branch root 31 -> leaf 32
+                    (31, Some(10), false, 6, 6, false, false),
+                    (32, Some(31), false, 17, 17, false, false),
+                    // Reply-guarded interior 41 -> reply 42 (skip)
+                    (41, Some(21), false, 1, 1, false, false),
+                    (42, Some(41), true, 18, 18, false, false),
+                    // Self-parent cycle 51 (skip)
+                    (51, Some(51), false, 1, 1, false, false),
+                    // Dangling parent 61 -> leaf 62 (treated as branch root)
+                    (61, Some(9999), false, 8, 8, false, false),
+                    (62, Some(61), false, 19, 19, false, false),
+                    // Pinned interior 71 (skip) + wide slot forcing sparse path
+                    (71, Some(23), false, 1, 1, false, true),
+                    (72 + stride_offset, Some(71), false, 20, 20, false, false),
+                ];
+                let tag_seed = pool.lease(1).expect("seed tag");
+                let tag = tag_seed.tag();
+                for (slot, parent, reply, seq, last_used, shared, in_use) in specs {
+                    let mut entry = cached_for(&boot, &[slot as u32; 16], slot, 0, 8);
+                    let mut l = pool.lease(1).expect("lease");
+                    l.adopt_tag(tag).expect("tag");
+                    entry.lease = Some(l);
+                    entry.pages = vec![slot as i32];
+                    entry.link = Some(ChainLink {
+                        parent,
+                        reply,
+                        stored_alloc: 0,
+                        stored_turns: 0,
+                        had_child: false,
+                        shared_or_forked: shared,
+                        reused: false,
+                    });
+                    entry.seq = seq;
+                    entry.last_used = last_used;
+                    entry.in_use = in_use;
+                    cached.push_back(entry);
+                }
+                let reserved = std::collections::BTreeSet::from([61i64]);
+                let lo = 10;
+                let hi = 72 + stride_offset;
+                let span = usize::try_from(hi - lo + 1).unwrap();
+                assert_eq!(
+                    span > DENSE_SLOT_LIMIT,
+                    expect_sparse,
+                    "{label}: span={span} vs DENSE_SLOT_LIMIT={DENSE_SLOT_LIMIT}"
+                );
+                let expected = oracle(&cached, lo, hi, &reserved, options);
+                let mut released = Vec::new();
+                let got = reclaim_interior_row_with(
+                    &mut cached,
+                    lo,
+                    hi,
+                    &reserved,
+                    &mut |_| true,
+                    options,
+                    &mut released,
+                );
+                assert_eq!(
+                    got, expected,
+                    "{label} unhit={only_unhit_private} root={allow_private_branch_root}"
+                );
+                assert_eq!(released.len(), usize::from(expected.is_some()));
+                drop(tag_seed);
+            }
+        }
+    }
 }

@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod fleet;
+pub(crate) mod json_wire;
 pub(crate) mod select;
 pub(crate) mod wave;
 
@@ -129,6 +130,7 @@ pub(crate) fn catalogue(catalog: Option<&crate::mtp_serve::SpeculativeCatalog>) 
 
 struct Stream {
     output: BufWriter<File>,
+    scratch: Vec<u8>,
     started: Instant,
     next: u64,
     trace_ns: u64,
@@ -151,8 +153,32 @@ impl Stream {
             kind,
             data,
         };
-        serde_json::to_writer(&mut self.output, &row)?;
-        self.output.write_all(b"\n")?;
+        self.scratch.clear();
+        serde_json::to_writer(&mut self.scratch, &row)?;
+        self.scratch.push(b'\n');
+        self.output.write_all(&self.scratch)?;
+        self.next += 1;
+        self.rounds += u64::from(kind == "round_finish");
+        Ok(())
+    }
+
+    fn record_raw(
+        &mut self,
+        kind: &str,
+        write_data: impl FnOnce(&mut json_wire::BudgetVecWriter<'_>) -> std::io::Result<()>,
+    ) -> Result<()> {
+        let elapsed_ns = self.started.elapsed().as_nanos() as u64;
+        let mut writer = json_wire::BudgetVecWriter::new(&mut self.scratch, u64::MAX);
+        writer.write_all(b"{\"seq\":")?;
+        json_wire::write_u64(&mut writer, self.next)?;
+        writer.write_all(b",\"elapsed_ns\":")?;
+        json_wire::write_u64(&mut writer, elapsed_ns)?;
+        writer.write_all(b",\"kind\":")?;
+        json_wire::write_json_str(&mut writer, kind)?;
+        writer.write_all(b",\"data\":")?;
+        write_data(&mut writer)?;
+        writer.write_all(b"}\n")?;
+        self.output.write_all(&self.scratch)?;
         self.next += 1;
         self.rounds += u64::from(kind == "round_finish");
         Ok(())
@@ -223,6 +249,7 @@ pub(crate) fn open_at(
     header["start_unix_ns"] = json!(start_ns);
     let mut stream = Stream {
         output: BufWriter::with_capacity(128 * 1024, file),
+        scratch: Vec::with_capacity(64 * 1024),
         started: Instant::now(),
         next: 0,
         trace_ns: 0,
@@ -245,6 +272,53 @@ pub(crate) fn event<T: Serialize>(kind: &'static str, data: impl FnOnce() -> T) 
         return;
     }
     event_enabled(kind, data);
+}
+
+#[inline]
+pub(crate) fn event_raw(
+    kind: &'static str,
+    write_data: impl FnOnce(&mut json_wire::BudgetVecWriter<'_>) -> std::io::Result<()>,
+) {
+    if !enabled() {
+        return;
+    }
+    if fleet::gate_closed() {
+        fleet::abandon_active(fleet::Abort::Budget);
+        return;
+    }
+    event_raw_enabled(kind, write_data);
+}
+
+#[cold]
+fn event_raw_enabled(
+    kind: &str,
+    write_data: impl FnOnce(&mut json_wire::BudgetVecWriter<'_>) -> std::io::Result<()>,
+) {
+    let start = Instant::now();
+    let failed = OUTPUT.with_borrow_mut(|slot| {
+        let stream = slot.as_mut().expect("active planner ledger");
+        match stream {
+            Output::Full(stream) => {
+                stream
+                    .record_raw(kind, write_data)
+                    .expect("writing planner ledger");
+                stream.trace_ns += start.elapsed().as_nanos() as u64;
+                None
+            }
+            Output::Fleet(stream) => match stream.record_raw(kind, write_data) {
+                Ok(()) => {
+                    let elapsed = start.elapsed().as_nanos() as u64;
+                    stream.add_trace_ns(elapsed);
+                    fleet::observe_event(stream.bytes(), stream.trace_ns());
+                    None
+                }
+                Err(_) => Some(stream.failure().unwrap_or(fleet::Abort::Io)),
+            },
+        }
+    });
+    if let Some(reason) = failed {
+        fleet::abandon_active(reason);
+    }
 }
 
 #[cold]

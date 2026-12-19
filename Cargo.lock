@@ -403,9 +403,12 @@ dependencies = [
 
 [[package]]
 name = "ember-capture"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
+ "clap",
+ "ember-core",
+ "ember-cuda",
  "hex",
  "serde",
  "serde_json",
@@ -414,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "ember-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -424,10 +427,14 @@ dependencies = [
  "ember-capture",
  "ember-core",
  "ember-cuda",
+ "ember-export",
+ "ember-ir",
  "ember-ref",
+ "ember-repro",
  "flate2",
  "hex",
  "libc",
+ "memchr",
  "png",
  "serde",
  "serde_json",
@@ -439,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "ember-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -462,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "ember-cuda"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "cudarc",
@@ -472,10 +479,52 @@ dependencies = [
 ]
 
 [[package]]
-name = "ember-ref"
-version = "0.2.0"
+name = "ember-export"
+version = "0.3.0"
 dependencies = [
+ "anyhow",
  "ember-core",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "ember-ir"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "ember-core",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "ember-ref"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "ember-core",
+ "thiserror",
+]
+
+[[package]]
+name = "ember-repro"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "ed25519-dalek",
+ "ember-core",
+ "ember-export",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
 ]
 
 [[package]]

@@ -10,6 +10,7 @@
 //! plan, so a queued/prefetched round whose successor was invalidated still
 //! reports the identity the device was actually launched with.
 use super::*;
+use crate::mtp_cohort::LaneMask;
 #[cfg(test)]
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
@@ -41,8 +42,8 @@ pub(crate) struct LaunchIdentity {
     pub(crate) executed_graph: String,
     /// Lane positions in the submitted compact mask, in launch-row order.
     pub(crate) mask: Vec<usize>,
-    /// The same positions as the wave choice's 0-based `u64` bitmask.
-    pub(crate) mask_bits: u64,
+    /// The same positions as the wave choice's 0-based 512-lane bitmask.
+    pub(crate) mask_bits: LaneMask,
     pub(crate) lengths: Vec<Option<usize>>,
     pub(crate) slots: Vec<i64>,
     pub(crate) generations: Vec<i64>,
@@ -53,12 +54,8 @@ pub(crate) struct LaunchIdentity {
 }
 
 impl LaunchIdentity {
-    fn mask_bits(mask: &[usize]) -> u64 {
-        mask.iter().fold(0u64, |bits, &position| {
-            bits | 1u64
-                .checked_shl(u32::try_from(position).unwrap_or(u32::MAX))
-                .unwrap_or(0)
-        })
+    fn mask_bits(mask: &[usize]) -> LaneMask {
+        crate::planner_ledger::select::lane_mask_from_positions(mask)
     }
 }
 
@@ -232,7 +229,7 @@ pub(crate) fn take_launch(sequence: i64) -> Option<LaunchIdentity> {
     LAUNCHES.with_borrow_mut(|launches| launches.remove(&sequence))
 }
 
-/// Number of launch/stage identities still owned by this rank. A deployment
+/// Number of launch/stage identities still owned by this rank. A fleet
 /// segment must not publish while one exists: an orphaned queued successor
 /// retired at a later boundary would close its attempt outside the stream.
 pub(crate) fn pending_identity_count() -> usize {
@@ -241,7 +238,7 @@ pub(crate) fn pending_identity_count() -> usize {
     launches.saturating_add(stages)
 }
 
-/// Clear every executor identity cursor at a deployment segment or skipped-wave
+/// Clear every executor identity cursor at a fleet segment or skipped-wave
 /// boundary. Counters restart with the segment, whose sequence starts at 0.
 pub(crate) fn reset_segment_state() {
     NEXT_ATTEMPT.with(|next| next.set(1));
@@ -319,7 +316,7 @@ struct LaunchEvent<'a> {
     selected_graph: &'a str,
     executed_graph: &'a str,
     mask: &'a [usize],
-    mask_bits: u64,
+    mask_bits: LaneMask,
     slots: &'a [i64],
     lengths: &'a [Option<usize>],
     generations: &'a [i64],
@@ -344,7 +341,7 @@ struct DenseLaunchEvent<'a> {
     selected_graph: &'a str,
     executed_graph: &'a str,
     mask: &'a [usize],
-    mask_bits: u64,
+    mask_bits: LaneMask,
     slots: &'a [i64],
     lengths: &'a [Option<usize>],
     generations: &'a [i64],
@@ -372,7 +369,7 @@ struct StageEvent<'a> {
     selected_graph: &'a str,
     executed_graph: &'a str,
     mask: &'a [usize],
-    mask_bits: u64,
+    mask_bits: LaneMask,
     slots: [i64; 1],
     lengths: &'a [Option<usize>],
     generations: [i64; 1],
@@ -395,7 +392,7 @@ struct OutcomeEvent<'a, R: serde::Serialize> {
     selected_graph: &'a str,
     executed_graph: &'a str,
     mask: &'a [usize],
-    mask_bits: u64,
+    mask_bits: LaneMask,
     slots: &'a [i64],
     lengths: &'a [Option<usize>],
     generations: &'a [i64],
@@ -427,7 +424,7 @@ struct TerminalEvent<'a> {
     selected_graph: &'a str,
     executed_graph: &'a str,
     mask: &'a [usize],
-    mask_bits: u64,
+    mask_bits: LaneMask,
     slots: &'a [i64],
     lengths: &'a [Option<usize>],
     generations: &'a [i64],
@@ -453,7 +450,7 @@ struct FenceEvent<'a> {
     selected_graph: &'a str,
     executed_graph: &'a str,
     mask: &'a [usize],
-    mask_bits: u64,
+    mask_bits: LaneMask,
     slots: [i64; 0],
     lengths: &'a [Option<usize>],
     generations: [i64; 0],
@@ -867,7 +864,7 @@ impl serde::Serialize for SpecRows<'_> {
         // stack (up to 64 lanes, covering all shipped concurrency limits)
         // instead of scanning `identity.mask` twice per lane (`O(L^2)`).
         let n = self.group_live.len();
-        let mut inline = [None::<usize>; 64];
+        let mut inline = [None::<usize>; 512];
         let mut heap = if n > inline.len() {
             vec![None::<usize>; n]
         } else {
@@ -2136,13 +2133,50 @@ mod tests {
         );
         assert_eq!(lanes[66]["masked"], false);
         assert_eq!(lanes[66]["confidence_present"], false);
+        // `submitted` = [0, 5, 65, 5] must preserve bit 65 in word 1 (`1 << 1 = 2`).
+        assert_eq!(
+            spec_out["data"]["mask_bits"],
+            json!([33u64, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64])
+        );
 
         let dense_out = rows
             .iter()
             .find(|row| row["kind"] == "outcome" && row["data"]["kind"] == "dense")
             .expect("dense outcome row");
+        // Dense launch had 2 lanes (< 64), so `mask_bits` stays a legacy plain u64.
+        assert_eq!(dense_out["data"]["mask_bits"], json!(3u64));
         assert_eq!(dense_out["data"]["lanes"][0]["emitted"], 1);
         assert_eq!(dense_out["data"]["lanes"][1]["emitted"], Value::Null);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn launch_mask_bits_preserves_all_512_lanes_without_dropping_high_bits() {
+        let positions = vec![0usize, 63, 64, 128, 255, 256, 511];
+        let mask = LaunchIdentity::mask_bits(&positions);
+        assert_eq!(mask.iter_ones().collect::<Vec<_>>(), positions);
+        assert!(!mask.fits_u64());
+        let json = serde_json::to_value(mask).unwrap();
+        assert_eq!(
+            json,
+            json!([
+                1u64 | (1u64 << 63),
+                1u64,
+                1u64,
+                1u64 << 63,
+                1u64,
+                0u64,
+                0u64,
+                1u64 << 63
+            ])
+        );
+        assert_eq!(serde_json::from_value::<LaneMask>(json).unwrap(), mask);
+
+        let low = LaunchIdentity::mask_bits(&[0, 63]);
+        assert!(low.fits_u64());
+        assert_eq!(
+            serde_json::to_value(low).unwrap(),
+            json!(1u64 | (1u64 << 63))
+        );
     }
 }

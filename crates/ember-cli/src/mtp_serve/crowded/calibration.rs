@@ -79,6 +79,51 @@ impl Pricing {
             .collect()
     }
 
+    /// Precompute per-depth population multipliers once per wave so wide cohorts
+    /// do not repeat the same `actual / predicted` divisions on every lane.
+    #[inline]
+    pub(crate) fn population_factors(&self, depths: usize) -> [(f64, bool); D] {
+        let depths = depths.min(D);
+        let mut out = [(1.0, false); D];
+        for (depth, slot) in out.iter_mut().enumerate().take(depths) {
+            *slot = self.population_estimate(depth).factor();
+        }
+        out
+    }
+
+    /// Calibrate a mean forecast directly into `out`, up to `out.len().min(D)`,
+    /// reusing precomputed [`Self::population_factors`] for the wave.
+    #[inline]
+    pub(crate) fn correct_into_with_pop(
+        &self,
+        slot: usize,
+        generation: i64,
+        out: &mut [f64],
+        counts: Option<&mut FactorCounts>,
+        pop_factors: &[(f64, bool); D],
+        mean: impl Fn(usize) -> f64,
+    ) {
+        let depths = out.len().min(D);
+        let req_estimates = self
+            .request_for(slot, generation)
+            .map(|request| request.estimates.as_slice());
+        let mut minimum: f64 = 1.0;
+        let mut hits = 0usize;
+        for (depth, dst) in out[..depths].iter_mut().enumerate() {
+            let (factor, hit) = match req_estimates.and_then(|est| est.get(depth)) {
+                Some(estimate) if estimate.weight > 0.0 => estimate.factor(),
+                _ => pop_factors[depth],
+            };
+            minimum = minimum.min(mean(depth) * factor);
+            *dst = minimum;
+            hits += usize::from(hit);
+        }
+        if let Some(counts) = counts {
+            counts.reads += depths;
+            counts.hits += hits;
+        }
+    }
+
     /// Calibrate a mean forecast directly into `out`, up to `out.len().min(D)`.
     ///
     /// Each depth is multiplied by its own factor before the running minimum

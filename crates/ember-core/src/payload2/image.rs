@@ -1,3 +1,4 @@
+//! The synthetic payload image and fixture carrier, moved out of `payload2/mod.rs` unchanged.
 use super::*;
 
 impl Drop for SyntheticPayload {

@@ -1,3 +1,5 @@
+//! Round 2 of #1147: the structural frame rule and the string-argument rule.
+//!
 //! The fixtures are the builder's 22 failure bundles as content-free skeletons:
 //! every marker, tag, attribute and close in order with the model's text
 //! replaced by typed placeholders. Bundle numbers are the builder's own from
@@ -305,12 +307,12 @@ fn representative_round2_shapes_have_the_expected_outcome() {
 
 #[test]
 fn an_unbalanced_close_after_a_discarded_close_is_still_an_error() {
-    // The first parameter close is the real end, and
+    // The frozen TC-019 shape: the first parameter close is the real end, and
     // "b" before the invoke close is the declared frame's grammar break.
     let text = "<｜DSML｜ calls><｜DSML｜ invoke name=\"lookup\">\
                 <｜DSML｜ parameter name=\"query\" string=\"true\">a\
                 </｜DSML｜ parameter>b</｜DSML｜ invoke></｜DSML｜ calls>";
-    let error = parse_native(config(&["lookup"]), text).expect_err("unbalanced parameter close");
+    let error = parse_native(config(&["lookup"]), text).expect_err("frozen TC-019");
     assert_eq!(error.stage, ember_core::tool_parser::NativeStage::Emit);
     assert_eq!(
         error.message,
@@ -331,3 +333,107 @@ fn a_string_value_with_an_unbalanced_inner_open_still_ends_as_an_error() {
     assert!(error.message.contains("incomplete"), "{}", error.message);
 }
 
+/// The builder's content-free skeletons, section by section. The serving
+/// projection starts after the shared reasoning close (an example before it
+/// is reasoning, not a call), exactly as `split_answer`/`native_view` do.
+fn builder_skeletons() -> Vec<(u32, String)> {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tool_frame_skeletons.txt");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let mut out: Vec<(u32, String)> = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("### ") {
+            let id = rest
+                .split_whitespace()
+                .next()
+                .and_then(|id| id.parse().ok())
+                .expect("skeleton id");
+            out.push((id, String::new()));
+        } else if let Some((_, body)) = out.last_mut() {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    out
+}
+
+fn declared_names(body: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = body;
+    while let Some(at) = rest.find("name=\"") {
+        rest = &rest[at + "name=\"".len()..];
+        let Some(end) = rest.find('"') else { break };
+        let name = &rest[..end];
+        if name.contains("declared") && !names.iter().any(|seen| seen == name) {
+            names.push(name.to_owned());
+        }
+        rest = &rest[end..];
+    }
+    names
+}
+
+#[test]
+fn the_builder_skeletons_match_the_model_intent() {
+    let cases = [
+        (1, 1),
+        (2, 1),
+        (3, 2),
+        (4, 0),
+        (5, 1),
+        (6, 1),
+        (7, 1),
+        (8, 1),
+        (9, 1),
+        (10, 1),
+        (11, 1),
+        (12, 1),
+        (13, 2),
+        (14, 2),
+        (15, 1),
+        (16, 1),
+        (17, 0),
+        (18, 1),
+        (19, 1),
+        (20, 1),
+        (21, 1),
+        (22, 1),
+        (23, 2),
+        (24, 1),
+        (25, 1),
+    ];
+    let skeletons = builder_skeletons();
+    assert_eq!(skeletons.len(), 25, "25 skeletons");
+    for (id, calls) in cases {
+        let (_, body) = skeletons
+            .iter()
+            .find(|(skeleton, _)| *skeleton == id)
+            .unwrap_or_else(|| panic!("skeleton {id}"));
+        let projected = ember_core::reasoning::reasoning_close(body)
+            .map(|close| &body[close.end()..])
+            .unwrap_or(body)
+            .trim_start_matches(['\n', '\r']);
+        let mut config = config(&[]);
+        config.declared_tools = Some(declared_names(body));
+        let output = parse_native(config, projected)
+            .unwrap_or_else(|error| panic!("skeleton {id}: {error:?}\n{projected}"));
+        assert_eq!(output.calls.len(), calls, "skeleton {id}: {output:?}");
+        if calls == 0 {
+            assert!(
+                output
+                    .content
+                    .as_deref()
+                    .is_some_and(|text| !text.trim().is_empty()),
+                "skeleton {id}: text: {output:?}"
+            );
+        } else {
+            assert!(
+                output
+                    .calls
+                    .iter()
+                    .all(|call| call.name.contains("declared")),
+                "skeleton {id}: declared names: {output:?}"
+            );
+        }
+    }
+}

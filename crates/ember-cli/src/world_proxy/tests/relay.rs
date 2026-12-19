@@ -41,6 +41,12 @@ pub(super) fn a_four_rank_initial_text_difference_aborts() {
     assert!(reason.contains("rank 3"), "{reason}");
 }
 
+/// The four-rank buffered case #517 is about: every body agrees, but rank
+/// 3's own lane record differs. The cohort's records, not the shared
+/// `/internal/record` table (all four ranks answer the same table digest
+/// here), must abort the world before the publish loop; without that read
+/// the agreeing bodies publish `200` even though the committed rows
+/// diverge.
 #[test]
 pub(super) fn a_four_rank_buffered_initial_divergent_cohort_record_aborts() {
     const OK: &str = "{\"id\":\"cmpl-ember-aa\",\"choices\":[{\"text\":\" OK\"}]}";
@@ -382,6 +388,11 @@ pub(super) fn a_four_rank_join_text_difference_aborts() {
     assert!(reason.contains("lane 1"), "{reason}");
 }
 
+/// Review 3315's masked-difference reproducer: rank 1 differs only in
+/// metadata and rank 3 rendered different text on the same join lane.
+/// Classifying only the first differing rank kept the world up while rank
+/// 3 had sampled different tokens. Every differing rank is classified now,
+/// so rank 3's text difference aborts.
 #[test]
 pub(super) fn a_four_rank_join_classifies_every_differing_rank() {
     const OK: &str = "{\"id\":\"cmpl-ember-aa\",\"choices\":[{\"text\":\" OK\"}]}";
@@ -582,6 +593,9 @@ pub(super) fn a_join_sample_ignores_metadata_and_catches_text_and_token_ids() {
         ),
         "a body that drops the published ids is not the same sample"
     );
+    // The two reproducers from review 3315: identical rendered text does
+    // not make a different `finish_reason`, usage, tool name or unnamed
+    // renderer key metadata.
     assert!(
         !sampled_content_agrees(
             br#"{"choices":[{"text":" OK","finish_reason":"stop"}],"usage":{"completion_tokens":2}}"#,
@@ -703,6 +717,7 @@ pub(super) fn a_streaming_request_in_continuous_mode_keeps_the_relay() {
     );
 }
 
+/// Wave mode keeps #321's streaming request intact unchanged.
 #[test]
 pub(super) fn a_streaming_request_in_wave_mode_stays_a_relay() {
     let world = RankWorld::new(world_gpus(1)).unwrap();
@@ -904,9 +919,10 @@ pub(super) fn an_oversized_body_is_answered_413_at_the_accept_loop() {
     assert!(world.abort_reason().is_none(), "{:?}", world.abort_reason());
 }
 
-/// One live worker survives every reap. Once a short worker exits, the next
-/// spawn must replace its finished handle, not accumulate another. Exercise
-/// that same transition past the old 64-handle slack without any TCP churn.
+/// One parked pool worker survives while a second reusable worker handles
+/// `SLACK + 1` sequential short tasks without spawning extra threads or
+/// accumulating handles past `(spawned = 2, active = 1)`, then joins cleanly
+/// to `(0, 0)` on `stop()`.
 #[test]
 pub(super) fn a_long_lived_front_does_not_retain_finished_connection_workers() {
     const SLACK: usize = 64;
@@ -920,11 +936,11 @@ pub(super) fn a_long_lived_front_does_not_retain_finished_connection_workers() {
         let done = done.clone();
         connections.spawn(move || done.send(i).unwrap());
         assert_eq!(completed.recv_timeout(Duration::from_secs(5)).unwrap(), i);
-        // A send precedes thread exit. Observe the actual JoinHandle finish
-        // before scheduling another spawn, so only the parked worker is live.
+        // Wait for the short task's worker to return to the pool idle state so
+        // only the parked worker remains active.
         let deadline = Instant::now() + Duration::from_secs(5);
         while connections.worker_counts().1 > 1 {
-            assert!(Instant::now() < deadline, "worker {i} did not exit");
+            assert!(Instant::now() < deadline, "worker {i} did not become idle");
             std::thread::yield_now();
         }
         assert_eq!(connections.worker_counts(), (2, 1), "after worker {i}");
@@ -1073,6 +1089,58 @@ pub(super) fn a_streaming_join_relays_sse_and_publishes_one_done() {
     assert!(world.abort_reason().is_none(), "{:?}", world.abort_reason());
 }
 
+/// A content-coded chat reaches the client before the rank finishes, not
+/// just as an SSE-shaped body buffered until EOF.
+#[test]
+fn compressed_chat_relays_its_first_delta_before_four_ranks_finish() {
+    use std::io::{BufRead, BufReader};
+
+    const DELTA: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"live\"}}]}\n";
+    let frames = format!("{DELTA}\ndata: [DONE]\n\n");
+    let gate = Arc::new(AnswerGate::default());
+    let (started, _started_rx) = std::sync::mpsc::channel();
+    let ports: Vec<_> = (0..4)
+        .map(|_| gated_streaming_rank(frames.as_str(), "aa", None, gate.clone(), started.clone()))
+        .collect();
+    let world = RankWorld::new(world_gpus(4)).unwrap();
+    world.install_request_auth(None);
+    let (mut client, mut server) = pair();
+    let body = zstd::encode_all(br#"{"stream":true}"#.as_slice(), 1).unwrap();
+    write!(client, "POST /v1/chat/completions HTTP/1.1\r\nContent-Encoding: zstd\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+    client.write_all(&body).unwrap();
+    let wave = vec![Incoming {
+        request: read_request(&mut server).unwrap(),
+        stream: ClientStream::tcp(server, false),
+        head_at: Instant::now(),
+        _lane: crate::serve::drain::Lane::untracked(),
+        capture: None,
+    }];
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    std::thread::scope(|scope| {
+        let dispatch = scope.spawn(|| dispatch_wave(wave, &ports, &world));
+        let _release = ReleaseOnDrop(gate.clone());
+        let mut reader = BufReader::new(client);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, DELTA);
+        gate.release();
+        let mut tail = String::new();
+        reader.read_to_string(&mut tail).unwrap();
+        assert_eq!(tail, "\ndata: [DONE]\n\n");
+        dispatch.join().unwrap().unwrap();
+    });
+}
+
 /// A running streaming cohort is not disturbed by a join: the first lane
 /// keeps its stream open while the second cohort is dispatched and commits,
 /// and both clients end with exactly one `[DONE]`. This needs a rank that
@@ -1214,6 +1282,8 @@ pub(super) fn non_chat_streaming_continuous_lanes_stay_buffered() {
                 headers: Vec::new(),
                 body: STREAMING.as_bytes().to_vec(),
                 stream: true,
+                body_affinity_hash: None,
+                body_content_prefixes: None,
             },
             head_at: Instant::now(),
             _lane: crate::serve::drain::Lane::untracked(),
@@ -1305,6 +1375,8 @@ pub(super) fn publish_stream_error_writes_one_terminal_frame() {
         headers: Vec::new(),
         body: br#"{"stream":true}"#.to_vec(),
         stream: true,
+        body_affinity_hash: None,
+        body_content_prefixes: None,
     };
     let mut started_sink = TestSink::default();
     let mut broken_sink = TestSink::default();
@@ -1386,6 +1458,8 @@ pub(super) fn publish_stream_error_writes_one_terminal_frame() {
         headers: Vec::new(),
         body: br#"{"stream":true}"#.to_vec(),
         stream: true,
+        body_affinity_hash: None,
+        body_content_prefixes: None,
     };
     let mut messages_started = TestSink::default();
     let mut messages_fresh = TestSink::default();
@@ -1450,6 +1524,8 @@ pub(super) fn an_aborted_stream_lane_is_retryable_before_it_starts() {
         headers: Vec::new(),
         body: br#"{"stream":true}"#.to_vec(),
         stream: true,
+        body_affinity_hash: None,
+        body_content_prefixes: None,
     };
     let relay = |started: bool| LaneRelay {
         responses: Vec::new(),
@@ -1502,6 +1578,8 @@ pub(super) fn an_aborted_stream_lane_is_retryable_before_it_starts() {
         headers: Vec::new(),
         body: br#"{"stream":true}"#.to_vec(),
         stream: true,
+        body_affinity_hash: None,
+        body_content_prefixes: None,
     };
     let mut messages_sink = TestSink::default();
     let mut messages_lanes = [StreamLane {
@@ -1524,6 +1602,12 @@ pub(super) fn an_aborted_stream_lane_is_retryable_before_it_starts() {
     );
 }
 
+/// The world front's drain over real sockets, against a mock rank
+/// (david/ember#998). The world front owns the gate: the admin route needs
+/// a configured bearer token, a draining world refuses a new generation with
+/// `503 server_draining` and `Retry-After` before any rank sees it, and
+/// `/health` still relays to the ranks so the draining `503` keeps their
+/// merged fields beside `"state":"draining"`.
 #[test]
 pub(super) fn a_draining_world_front_refuses_new_lanes_and_relays_health() {
     if !crate::serve::shutdown::test_clock::isolated_drain_test() {
@@ -1648,6 +1732,8 @@ pub(super) fn a_draining_world_front_refuses_new_lanes_and_relays_health() {
     assert!(world.abort_reason().is_none(), "{:?}", world.abort_reason());
 }
 
+/// W43: a lane the front accepted but had not put in a cohort gets a typed
+/// answer when the world aborts, not a bare FIN.
 ///
 /// Before this change the abort branches of `run_wave` and `run_continuous`
 /// returned without touching `deferred` or the accept channel: the queues were
@@ -1688,6 +1774,51 @@ pub(super) fn an_aborted_world_answers_queued_lanes_typed_per_envelope() {
         !messages.contains("rank_world_error"),
         "the front's envelope has no place on this surface: {messages}"
     );
+}
+
+#[test]
+fn split_sse_blocks_publish_complete_frames_and_hold_the_dispatchable_suffix() {
+    let frames: &[&[u8]] = &[
+        b"event: response.output_text.delta\ndata: {\"delta\":\"x\"}\n\n",
+        b"event: response.function_call_arguments.delta\ndata: {\"delta\":\"{}\"}\n\n",
+        b"event: response.function_call_arguments.done\ndata: {}\n\n",
+        b"event: response.completed\ndata: {}\n\n",
+        b"data: ignored after commit\n\n",
+    ];
+    let raw = frames.concat();
+    let first_end = frames[0].len();
+    let second_end = first_end + frames[1].len();
+    for width in 1..=raw.len() {
+        let mut client = Vec::new();
+        let mut held = Vec::new();
+        let (mut pos, mut seen, mut seq) = (0, false, 0);
+        let mut read = 0;
+        for chunk in raw.chunks(width) {
+            read += chunk.len();
+            pos += drain_sse_blocks(
+                &raw[pos..read],
+                chunk.len(),
+                &mut client,
+                StreamCommit::Responses,
+                &mut held,
+                &mut seen,
+                &mut seq,
+            )
+            .unwrap();
+            let sent = if read >= second_end {
+                second_end
+            } else if read >= first_end {
+                first_end
+            } else {
+                0
+            };
+            assert_eq!(client, raw[..sent], "width={width} read={read}");
+        }
+        assert!(seen);
+        assert_eq!(seq, 2);
+        assert_eq!(held, frames[2..4].concat());
+        assert_eq!(pos, raw.len());
+    }
 }
 
 #[test]
@@ -1780,4 +1911,289 @@ pub(super) fn relay_lane_poll_forwards_sse_and_cancels_stalled_peers_immediately
         assert_eq!(peer.read(&mut [0]).unwrap(), 0, "rank {rank} must see EOF");
     }
     assert!(cancel.join().unwrap().broken);
+}
+
+/// Under a cold-arrival burst of 128+ simultaneous connections, the bounded
+/// `AcceptedConnections` pool must never spawn more than `max_workers` threads,
+/// must complete every queued task, and must join all workers on `stop()`.
+#[test]
+pub(super) fn accepted_connections_bounds_worker_threads_under_burst_and_drains_cleanly() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let connections = AcceptedConnections::with_max_workers(4);
+    let completed = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+
+    for _ in 0..128 {
+        let completed = Arc::clone(&completed);
+        let max_active = Arc::clone(&max_active);
+        let active = Arc::clone(&active);
+        connections.spawn(move || {
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            max_active.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(1));
+            active.fetch_sub(1, Ordering::SeqCst);
+            completed.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while completed.load(Ordering::SeqCst) < 128 && Instant::now() < deadline {
+        assert!(
+            connections.worker_counts().0 <= 4,
+            "spawned workers exceeded cap: {:?}",
+            connections.worker_counts()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(completed.load(Ordering::SeqCst), 128);
+    assert!(
+        max_active.load(Ordering::SeqCst) <= 4,
+        "concurrent active workers exceeded cap: {}",
+        max_active.load(Ordering::SeqCst)
+    );
+    assert!(connections.worker_counts().0 <= 4);
+    connections.stop();
+    assert_eq!(connections.worker_counts(), (0, 0));
+
+    // Also verify default production cap under a 256-task burst.
+    let prod = AcceptedConnections::default();
+    let prod_done = Arc::new(AtomicUsize::new(0));
+    for _ in 0..256 {
+        let done = Arc::clone(&prod_done);
+        prod.spawn(move || {
+            std::thread::sleep(Duration::from_millis(1));
+            done.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while prod_done.load(Ordering::SeqCst) < 256 && Instant::now() < deadline {
+        assert!(
+            prod.worker_counts().0 <= MAX_ACCEPT_WORKERS,
+            "default pool exceeded MAX_ACCEPT_WORKERS ({MAX_ACCEPT_WORKERS}): {:?}",
+            prod.worker_counts()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(prod_done.load(Ordering::SeqCst), 256);
+    assert!(prod.worker_counts().0 <= MAX_ACCEPT_WORKERS);
+    prod.stop();
+    assert_eq!(prod.worker_counts(), (0, 0));
+}
+
+/// Under a bounded accept pool (`max_workers = 2`) with both silent connects
+/// and stalled-mid-body clients overflowing into the pending queue, stopping
+/// the front after a world abort must wake every active AND queued socket via
+/// `SHUT_RD`, answer each client with `503 rank_world_aborted`, and join every
+/// pool worker promptly without waiting on the 60 s client read timeout.
+#[test]
+pub(super) fn stopping_the_front_wakes_active_and_queued_silent_and_stalled_accept_clients() {
+    let world = RankWorld::new(world_gpus(1)).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+
+    // Two stalled-mid-body clients + two silent-connect clients (> max_workers=2).
+    let mut clients = Vec::new();
+    for i in 0..4 {
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        if i % 2 == 0 {
+            client
+                .write_all(
+                    b"POST /v1/completions HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\n\r\n",
+                )
+                .unwrap();
+        }
+        clients.push(client);
+    }
+
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let connections = Arc::new(AcceptedConnections::with_max_workers(2));
+    let heads = Arc::new(HeadArrivals::default());
+    let front = {
+        let world = Arc::clone(&world);
+        let connections = Arc::clone(&connections);
+        let heads = Arc::clone(&heads);
+        std::thread::spawn(move || {
+            accept_loop(
+                listener,
+                Vec::new(),
+                world,
+                IncomingSink::Unbounded(tx),
+                Some(heads),
+                connections,
+            )
+        })
+    };
+
+    // Wait until accept_loop has tracked all 4 sockets (2 active workers + 2 queued).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while connections
+        .open
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len()
+        < 4
+    {
+        assert!(Instant::now() < deadline, "accept_loop did not track all 4 clients");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        connections.worker_counts().0 <= 2,
+        "pool exceeded max_workers=2: {:?}",
+        connections.worker_counts()
+    );
+
+    let stop_start = Instant::now();
+    world.abort(0, "bounded accept pool stop test");
+    front.join().expect("accept loop joins on abort");
+    connections.stop();
+    assert!(
+        stop_start.elapsed() < Duration::from_secs(5),
+        "bounded accept pool stop stalled: {:?}",
+        stop_start.elapsed()
+    );
+    assert_eq!(connections.worker_counts(), (0, 0));
+    assert_eq!(heads.outstanding(), 0);
+    for (idx, mut client) in clients.into_iter().enumerate() {
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 503 ") && response.contains("rank_world_aborted"),
+            "client {idx} unexpected response: {response:?}"
+        );
+    }
+}
+
+/// On Linux, 64 simultaneous slow-loris connections (32 silent TCP connects +
+/// 32 stalled-mid-body POSTs, exceeding `max_workers = 4` by 16x) must sit in
+/// the single `world-accept-io` epoll reader without consuming `AcceptPool`
+/// worker threads or head-of-line blocking `/health` or complete generation
+/// requests.
+#[cfg(target_os = "linux")]
+#[test]
+pub(super) fn slow_loris_clients_do_not_block_health_or_generation_admission() {
+    let world = RankWorld::new(world_gpus(1)).unwrap();
+    let rank_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let rank_port = rank_listener.local_addr().unwrap().port();
+    let rank_server = std::thread::spawn(move || {
+        let (mut sock, _) = rank_listener.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let req = read_request(&mut sock).unwrap();
+        assert_eq!(req.path, "/health");
+        let body = r#"{"status":"ok","ready":true,"graphs_seeded":1,"graphs_lazy":0}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(reply.as_bytes()).unwrap();
+    });
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let connections = Arc::new(AcceptedConnections::with_max_workers(4));
+    let heads = Arc::new(HeadArrivals::default());
+    let front = {
+        let world = Arc::clone(&world);
+        let connections = Arc::clone(&connections);
+        let heads = Arc::clone(&heads);
+        std::thread::spawn(move || {
+            accept_loop(
+                listener,
+                vec![rank_port],
+                world,
+                IncomingSink::Unbounded(tx),
+                Some(heads),
+                connections,
+            )
+        })
+    };
+
+    // Park 64 slow-loris clients (32 silent + 32 stalled mid-body) >> max_workers=4.
+    let mut stalled = Vec::with_capacity(64);
+    for i in 0..64 {
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        if i % 2 == 0 {
+            client
+                .write_all(
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nContent-Length: 16\r\n\r\n{",
+                )
+                .unwrap();
+        }
+        stalled.push(client);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while connections
+        .open
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len()
+        < 64
+    {
+        assert!(Instant::now() < deadline, "accept_loop did not track 64 slow-loris clients");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // 1. `/health` must answer promptly while all 64 slow-loris sockets are parked.
+    let health_start = Instant::now();
+    let mut health_client = TcpStream::connect(address).unwrap();
+    health_client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    health_client
+        .write_all(b"GET /health HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut health_resp = String::new();
+    health_client.read_to_string(&mut health_resp).unwrap();
+    assert!(
+        health_resp.starts_with("HTTP/1.1 200 OK"),
+        "health blocked or failed under 64 slow-loris clients: {health_resp:?}"
+    );
+    assert!(
+        health_start.elapsed() < Duration::from_secs(2),
+        "health latency stalled behind slow-loris clients: {:?}",
+        health_start.elapsed()
+    );
+
+    // 2. A complete generation request must reach `IncomingSink` immediately too.
+    let gen_start = Instant::now();
+    let mut gen_client = TcpStream::connect(address).unwrap();
+    let payload = r#"{"messages":[{"role":"user","content":"fast"}],"stream":true}"#;
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    gen_client.write_all(req.as_bytes()).unwrap();
+    let incoming = rx.recv_timeout(Duration::from_secs(2)).expect("generation request admitted");
+    assert_eq!(incoming.request.body, payload.as_bytes());
+    assert!(
+        gen_start.elapsed() < Duration::from_secs(2),
+        "generation admission stalled behind slow-loris clients: {:?}",
+        gen_start.elapsed()
+    );
+    drop(incoming);
+    drop(gen_client);
+
+    // Thread count stays O(1): 1 `world-accept-io` + at most `max_workers=4` pool threads.
+    assert!(
+        connections.worker_counts().0 <= 5,
+        "accept threads exceeded O(1) bound: {:?}",
+        connections.worker_counts()
+    );
+
+    rank_server.join().unwrap();
+    world.abort(0, "slow-loris cleanup");
+    front.join().expect("accept loop joins on abort");
+    connections.stop();
+    assert_eq!(connections.worker_counts(), (0, 0));
+    assert_eq!(heads.outstanding(), 0);
+    drop(stalled);
 }

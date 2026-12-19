@@ -149,7 +149,7 @@ fn a_queued_batch_abort_answers_the_remaining_jobs() {
     );
 }
 
-/// The 200 is committed when the admitted request's prefill
+/// Review 394: the 200 is committed when the admitted request's prefill
 /// starts, not at the first token, so a 40 s prefill does not leave the
 /// client with no bytes. A client that already left is still marked gone
 /// without being prefetched, and its sibling keeps its stream.
@@ -269,6 +269,9 @@ fn a_committed_batch_stream_sends_keepalives_until_its_first_frame() {
     );
 }
 
+/// Review 394 note 5: the early return at a failed first-byte commit must
+/// release the prefix ticket and the snapshot reservation. A leaked row is
+/// `503 snapshot_capacity` until restart.
 #[test]
 fn a_failed_first_byte_commit_releases_the_prefix_and_snapshot() {
     let mut serving = replay_serving(false, &[], false);
@@ -303,7 +306,7 @@ fn a_failed_first_byte_commit_releases_the_prefix_and_snapshot() {
     );
 }
 
-/// A wave abort must flush a deferred continuous lane's
+/// Review 394 note 8: a wave abort must flush a deferred continuous lane's
 /// buffered answer before the lane is dropped. The typed failure is written
 /// into the deferred Vec; dropping the connection without releasing it is a
 /// silent close.
@@ -387,7 +390,7 @@ fn the_single_path_keepalive_stops_before_the_first_frame() {
     );
 }
 
-/// A deferred continuous lane must still get the bounded
+/// Review 394 B2: a deferred continuous lane must still get the bounded
 /// writer at release. Without it every delta after release is written on the
 /// shared decode step, so one slow client stalls the whole wave.
 #[test]
@@ -531,13 +534,13 @@ fn token_usage_renders_per_name_after_an_authenticated_answer() {
     let mut metrics = Metrics::default();
     // One authenticated answered request: the name is what the auth seam put
     // on the connection, the numbers are what `record_answer` moved for it.
-    let client_a: std::sync::Arc<str> = "client-a".into();
-    record_answer(&mut metrics, 7, 3, 2, 0, Some(&client_a));
+    let cell_a: std::sync::Arc<str> = "cell-a".into();
+    record_answer(&mut metrics, 7, 3, 2, 0, Some(&cell_a));
     record_answer(&mut metrics, 5, 1, 0, 0, None);
     record_unauthorized(&mut metrics);
     record_unauthorized(&mut metrics);
 
-    let usage = metrics.token_usage.get("client-a").expect("one row");
+    let usage = metrics.token_usage.get("cell-a").expect("one row");
     assert_eq!(
         *usage,
         TokenUsage {
@@ -551,27 +554,27 @@ fn token_usage_renders_per_name_after_an_authenticated_answer() {
 
     let text = metrics_body(&metrics);
     assert!(
-        text.contains("ember_token_requests_total{token=\"client-a\"} 1\n"),
+        text.contains("ember_token_requests_total{token=\"cell-a\"} 1\n"),
         "{text}"
     );
     assert!(
-        text.contains("ember_token_prompt_tokens_total{token=\"client-a\"} 7\n"),
+        text.contains("ember_token_prompt_tokens_total{token=\"cell-a\"} 7\n"),
         "{text}"
     );
     assert!(
-        text.contains("ember_token_completion_tokens_total{token=\"client-a\"} 3\n"),
+        text.contains("ember_token_completion_tokens_total{token=\"cell-a\"} 3\n"),
         "{text}"
     );
     assert!(
-        text.contains("ember_token_cached_tokens_total{token=\"client-a\"} 2\n"),
+        text.contains("ember_token_cached_tokens_total{token=\"cell-a\"} 2\n"),
         "{text}"
     );
     assert!(text.contains("ember_unauthorized_total 2\n"), "{text}");
 
     let json = metrics_json(&metrics, None);
-    assert_eq!(json["ember_token_requests_total{token=\"client-a\"}"], 1);
-    assert_eq!(json["ember_token_prompt_tokens_total{token=\"client-a\"}"], 7);
-    assert_eq!(json["ember_token_cached_tokens_total{token=\"client-a\"}"], 2);
+    assert_eq!(json["ember_token_requests_total{token=\"cell-a\"}"], 1);
+    assert_eq!(json["ember_token_prompt_tokens_total{token=\"cell-a\"}"], 7);
+    assert_eq!(json["ember_token_cached_tokens_total{token=\"cell-a\"}"], 2);
     assert_eq!(json["ember_unauthorized_total"], 2);
 
     // A boot with no authenticated answer yet still names every series.

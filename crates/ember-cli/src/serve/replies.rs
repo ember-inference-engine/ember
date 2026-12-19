@@ -196,6 +196,9 @@ pub(crate) fn reject_chat_input(conn: &mut NetConn, metrics: &mut Metrics, err: 
     }
 }
 
+/// Answer with the envelope of the wire family, optionally with a typed code.
+/// Used by the routes whose clients parse Flare's envelopes rather than ember's
+/// docs/35 vocabulary; the existing OpenAI routes keep `reply_error`.
 pub(crate) fn reply_protocol_error(
     conn: &mut NetConn,
     metrics: &mut Metrics,
@@ -222,6 +225,10 @@ pub(crate) fn http_code(status: &str) -> u16 {
         .unwrap_or(500)
 }
 
+/// Refuse a generation request in the envelope its route uses. Chat keeps the
+/// docs/35 body; Completions uses the same OpenAI envelope with its typed code;
+/// Messages uses the Anthropic `{"type":"error",...}` body (its `code` argument
+/// is ignored by `reply_protocol_error`).
 pub(crate) fn reply_capacity_error(
     conn: &mut NetConn,
     metrics: &mut Metrics,
@@ -251,6 +258,9 @@ pub(crate) fn reply_capacity_error(
     }
 }
 
+/// Refuse one generation request in the envelope its route uses: chat keeps the
+/// docs/35 body and its typed code, and every protocol route gets the same
+/// status, message and code through [`reply_protocol_error`].
 ///
 /// The batch seams answer a row before it has a lane, so they cannot use the
 /// lane sink; this is their one refusal writer for everything that is not a
@@ -306,7 +316,7 @@ pub(crate) fn status_line(status: u16) -> &'static str {
 }
 
 /// The `x-request-id` a generation response carries. The official runtime
-/// always mints one; this server also
+/// always mints one (`helios/src/server/http.rs:39-43`); this server also
 /// echoes a client-supplied visible-ASCII id so a caller that already tagged
 /// the request keeps its correlation key. An absent or malformed header gets
 /// the same `{prefix}-ember-{token}` identity the renderers use.
@@ -332,7 +342,7 @@ pub(crate) fn generation_request_id(headers: &str, path: &str) -> String {
 }
 
 /// The methods the official router defines for one path
-///. `HEAD` is part
+/// (`helios/src/server.rs:417-425`, `server/models.rs:151-161`). `HEAD` is part
 /// of a `get` route in axum. `None` means the path is not a route here, so a
 /// request keeps its existing 404 rather than inventing a 405.
 pub(crate) fn allowed_methods(path: &str) -> Option<&'static str> {
@@ -341,6 +351,8 @@ pub(crate) fn allowed_methods(path: &str) -> Option<&'static str> {
         | "/v1/completions"
         | "/v1/messages"
         | "/v1/messages/count_tokens"
+        | "/tokenize"
+        | "/detokenize"
         | "/api/chat"
         | "/api/generate" => Some("POST"),
         "/v1/responses" => Some("GET, HEAD, POST"),
@@ -431,6 +443,8 @@ pub(crate) fn canonical_route(path: &str) -> &str {
         "/anthropic/v1/messages/count_tokens" => "/v1/messages/count_tokens",
         "/models" | "/anthropic/v1/models" => "/v1/models",
         "/chat/completions" => "/v1/chat/completions",
+        "/v1/tokenize" => "/tokenize",
+        "/v1/detokenize" => "/detokenize",
         _ => path,
     }
 }
@@ -601,7 +615,6 @@ impl Default for GraphSeedStatus {
 }
 
 impl GraphSeedStatus {
-    #[cfg(test)]
     pub(crate) fn complete() -> Self {
         Self {
             counts: std::sync::atomic::AtomicU64::new(Self::pack(0, 0)),
@@ -666,6 +679,15 @@ impl GraphSeedStatus {
 
 /// The reference's `/health` success body, plus this boot's Engram warm state
 /// and graph readiness.
+///
+/// `status` and the 200 stay exactly as the reference had them: neither the
+/// warm nor the graph seed gates the 200. Readiness is instead the conjunction
+/// of `engram_warm.state` being terminal (`done`/`off`/`skipped`) and
+/// `graphs_ready`; a client that needs a first token without a first-use graph
+/// build waits for both in the 200 body instead of inferring readiness from
+/// `status`. The `settle` step of `tools/engine-compare` is that client: it
+/// requires every `/health` signal the body publishes, so `warm done` with
+/// `graphs_ready:false` still holds the measured cells.
 ///
 /// `graphs_ready` covers the catalogue seed plan only. The decode rungs are
 /// built by the decode ladder on first use (or stay lazy under its own
@@ -812,6 +834,7 @@ pub(crate) fn advertises_tools(
 /// the loaded package, never from the route list: `thinking` stays absent until
 /// the runtime can honor it.
 pub(crate) fn ollama_discovery(serving: &Serving) -> OllamaDiscovery {
+    let audio_towers = serving.contract && !serving.is_dp_ep_world();
     OllamaDiscovery {
         model_id: serving.model_id.clone(),
         // The addressable window, not the declared context alone: a package
@@ -820,7 +843,7 @@ pub(crate) fn ollama_discovery(serving: &Serving) -> OllamaDiscovery {
         context_length: serving.context_limit_tokens(),
         vocab_size: serving.contracts.model.vocabulary,
         vision: advertises_vision(serving.contract, &serving.contracts),
-        audio: advertises_audio(serving.contract, &serving.contracts),
+        audio: advertises_audio(audio_towers, &serving.contracts),
         tools: advertises_tools(
             serving.contract,
             serving.mtp,
@@ -873,7 +896,16 @@ pub(crate) fn model_card(serving: &Serving) -> serde_json::Value {
     // boot does not over-advertise. `--max-new-tokens` lowers it further; a
     // boot with neither a declared window nor a mapped KV advertises the cap
     // alone (zero without one).
-    let window = serving.request_window_tokens();
+    // The public front compares discovery across ranks. Independent DP pools
+    // need not match; advertise what every owner can serve, without clamping
+    // the larger owners' actual request windows.
+    let dp_world = serving
+        .rank_world_ref()
+        .filter(|world| world.parallelism().is_dp_ep());
+    let window = dp_world.map_or_else(
+        || serving.request_window_tokens(),
+        |world| serving.request_window_for_pages(world.smallest_mapped_kv_pages()),
+    );
     let default_max_tokens = serving.defaults.max_new_tokens.map_or(window, |cap| {
         let cap = cap.max(0) as u64;
         if window == 0 {
@@ -883,6 +915,7 @@ pub(crate) fn model_card(serving: &Serving) -> serde_json::Value {
         }
     });
     let vision = &serving.contracts.model.vision;
+    let audio_towers = serving.contract && dp_world.is_none();
     let vision_served = advertises_vision(serving.contract, &serving.contracts);
     // The card publishes what the package declares: its eight scalar defaults
     // and, exactly once, the inclusive ranges. An absent range is not invented
@@ -922,12 +955,14 @@ pub(crate) fn model_card(serving: &Serving) -> serde_json::Value {
             .logprob_geometry
             .as_ref()
             .map_or(0, |geometry| geometry.top_k as u64),
-        serving.max_batch as u64,
+        serving
+            .max_batch
+            .saturating_mul(dp_world.map_or(1, |world| world.degree())) as u64,
         serving.prefill_chunk,
         default_max_tokens,
         sampling,
         &image_limits,
-        advertises_audio(serving.contract, &serving.contracts),
+        advertises_audio(audio_towers, &serving.contracts),
         vec!["text"],
         advertises_tools(
             serving.contract,
@@ -945,6 +980,18 @@ pub(crate) fn model_card(serving: &Serving) -> serde_json::Value {
     // may carry `ember_test` instead of inferring it from a 400.
     card["flare"]["test_requests"] = serde_json::json!(serving.allow_test_requests);
     card["flare"]["test_request_fields"] = serde_json::json!(TEST_REQUEST_FIELDS);
+    // An experimental overlay is part of the served model's identity, not a
+    // client control. The stock boot omits the block exactly as before; a
+    // selected boot publishes the whole count its preflight proved applied.
+    if let Some(overlay) = &serving.overlay {
+        card["flare"]["overlay"] = serde_json::json!({
+            "active": true,
+            "experimental": true,
+            "package": overlay.package,
+            "deployment": overlay.deployment,
+            "nodes_replaced": overlay.nodes_replaced,
+        });
+    }
     card
 }
 
@@ -1022,19 +1069,22 @@ pub(crate) fn safe_request_message(err: &anyhow::Error) -> String {
 ///   `invalid_tool_call`;
 /// - a declared malformed frame answers `500`
 ///   `native_tool_frame_malformed`, the reference engine's status and the one
-///   agents retry.
+///   agents retry (`docs/1147-tool-frame-undeclared.md`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NativeToolRefusal {
     pub(crate) code: &'static str,
     /// The HTTP status the client sees. A forced choice is `422`; a malformed
     /// frame naming a declared tool is `500`, the status the reference engine
-    /// uses and the one agent clients retry.
+    /// uses and the one agent clients retry (`docs/1147`).
     pub(crate) status: u16,
     pub(crate) message: String,
     /// The visible completion at the seam that refused. The bundle records
     /// this even when the caller has no token vector (a feed refusal inside a
     /// streaming sink).
     pub(crate) raw_completion: Option<String>,
+    /// Snapshot of the generated prefix for a streaming refusal. The outer
+    /// run may have no output vector (direct) or a later one (deferred).
+    pub(super) generated_token_ids: Option<Box<[u32]>>,
 }
 
 impl NativeToolRefusal {
@@ -1047,6 +1097,7 @@ impl NativeToolRefusal {
                       completed tool call"
                 .to_owned(),
             raw_completion: None,
+            generated_token_ids: None,
         }
     }
 
@@ -1067,15 +1118,21 @@ impl NativeToolRefusal {
             status: 422,
             message: format!("native tool call parse failed: {message}"),
             raw_completion: None,
+            generated_token_ids: None,
         }
     }
 
+    /// A frame naming a declared tool that the grammar cannot follow. The turn
+    /// is a failed tool call, not an answer: text plus `stop` is
+    /// indistinguishable from a final answer and ends an agent loop. `500` is
+    /// what the reference engine returns and what omp retries (`docs/1147`).
     pub(crate) fn frame(message: impl Into<String>) -> Self {
         Self {
             code: "native_tool_frame_malformed",
             status: 500,
             message: format!("native tool call frame is malformed: {}", message.into()),
             raw_completion: None,
+            generated_token_ids: None,
         }
     }
 
@@ -1093,6 +1150,14 @@ impl std::fmt::Display for NativeToolRefusal {
 
 impl std::error::Error for NativeToolRefusal {}
 
+/// A lane ended at the plan's boundary because at least one rank lost it while
+/// another still held it healthy. It is not a generic internal error: the
+/// client's stream is about to be closed by the world, and the terminal frame
+/// must name the retirement so a truncated answer is never published as a
+/// success. `#394` owns the terminal-frame shape; this is the typed cause it
+/// carries. The display is deliberately rank-independent — it never names the
+/// lost rank or its local cause — because the faulting rank writes the same
+/// terminal as its peers and the world front compares those bytes.
 #[derive(Debug)]
 pub(crate) struct LaneRetired {
     pub(crate) slot: i64,
@@ -1259,6 +1324,10 @@ pub(crate) fn error_response_for(
         .downcast_ref::<crate::launch_plan::StepFailure>()
         .is_some_and(crate::launch_plan::StepFailure::wave_scoped)
     {
+        // The one shared plan refused this step on every rank before any of
+        // them launched it (#998: a boundary whose wide partition no rank
+        // could stage). The wave is failed typed, the world keeps serving,
+        // and a retry is planned by a fresh board round in the next wave.
         (
             "503 Service Unavailable",
             protocol
@@ -1277,7 +1346,7 @@ pub(crate) fn error_response_for(
         )
     } else if let Some(limit) = err.downcast_ref::<crate::contract_stage::ContextLimit>() {
         // A request the cache this boot mapped cannot hold: the client can make it
-        // fit, so it is a request error and the body names the limit.
+        // fit, so it is a request error and the body names the limit (docs/43).
         (
             "400 Bad Request",
             protocol.failure(400, "context_limit", limit).to_string(),
@@ -1293,7 +1362,7 @@ pub(crate) fn error_response_for(
     } else if let Some(exhausted) = err.downcast_ref::<KvPoolExhausted>() {
         // The fixed pool has no free pages for this request. It is a service
         // capacity refusal (in-flight requests will return pages), and the body
-        // names wanted/free/shortfall.
+        // names wanted/free/shortfall (docs/83).
         (
             "503 Service Unavailable",
             protocol
@@ -1316,10 +1385,17 @@ pub(crate) fn error_response_for(
             "503 Service Unavailable",
             protocol.failure(503, "page_lease_busy", busy).to_string(),
         )
+    } else if let Some(slots) = err.downcast_ref::<FeatureSlotCapacity>() {
+        (
+            "503 Service Unavailable",
+            protocol
+                .failure(503, "feature_slot_capacity", slots)
+                .to_string(),
+        )
     } else if let Some(mismatch) = err.downcast_ref::<PageTagMismatch>() {
         // The row's staged pages were re-leased after its launch. This is an
         // internal ownership fault, not a request error: answer that row with
-        // the exact row/slot/page/tags and publish no token.
+        // the exact row/slot/page/tags and publish no token (docs/167).
         (
             "500 Internal Server Error",
             protocol
@@ -1386,7 +1462,7 @@ pub(crate) fn error_response_for(
     } else if let Some(refusal) = err.downcast_ref::<SamplingRefusal>() {
         // A request refusal raised after admission (the one-request path's
         // `SINGLE_PATH_REFUSAL`) is still the client's request error, never
-        // the generic 500.
+        // the generic 500 (#998 c51878 answered one `internal_error`).
         (
             refusal.status(),
             protocol
@@ -1415,6 +1491,7 @@ pub(crate) fn error_response_for(
 /// staging source. A package that carries no signed declarations still refuses
 /// at [`crate::contract_stage::PackageContracts::load_signed`], so this
 /// selection never turns "no template and no contracts" into a served boot.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn contract_staging_selected(explicit: bool, template: Option<&Path>) -> bool {
     explicit || template.is_none()

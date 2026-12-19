@@ -1,3 +1,4 @@
+//! The format-6 package tests, moved out of `format6.rs` unchanged.
     use super::*;
     use crate::pb::{put_bytes, put_msg, put_str, put_u64};
     use ed25519_dalek::{Signer, SigningKey};

@@ -1,4 +1,4 @@
-//! The DSML frame and string-value state machines.
+//! The DSML frame and string-value state machines (round 2 of #1147).
 //!
 //! These are Ember's own recovery rules on top of the format facts in
 //! `facts.rs`: an outer opener is a call only when a declared invoke follows
@@ -7,6 +7,68 @@
 use super::*;
 
 impl NativeParser {
+    /// The matched DSML opener contains neither quotes nor `>`. Only its
+    /// attribute suffix can change quote state or terminate the tag.
+    fn dsml_tag_end(&self, opener_len: usize) -> Option<usize> {
+        find_tag_end(&self.buf[opener_len..]).map(|offset| opener_len + offset)
+    }
+
+    /// Bounded variant of [`Self::dsml_tag_end`] that only considers tags whose
+    /// total length (`end + 1`) is at most `max_total_len` bytes.
+    fn dsml_tag_end_up_to(&self, opener_len: usize, max_total_len: usize) -> Option<usize> {
+        let max_suffix = max_total_len.checked_sub(opener_len)?;
+        find_tag_end_up_to(&self.buf[opener_len..], max_suffix).map(|offset| opener_len + offset)
+    }
+
+    /// Decide a complete invoke header while its bytes are still in the cursor.
+    /// A declared call needs only the parsed name; text recovery publishes the
+    /// original bytes, including whitespace and quoting, straight from the cursor.
+    fn consume_dsml_invoke_tag(
+        &mut self,
+        opener_len: usize,
+        end: usize,
+        events: &mut Vec<NativeEvent>,
+    ) -> Result<DsmlInvokeDecision, NativeParseError> {
+        let decision = self.decide_dsml_invoke(opener_len, end);
+        if matches!(
+            decision,
+            Ok(DsmlInvokeDecision::TextInvoke | DsmlInvokeDecision::TextFrame)
+        ) {
+            self.note_anomaly(NativeAnomaly::UnstructuredFrameAsText);
+            if self.mode == Mode::DsmlOuter && !self.frame_text {
+                self.emit_frame_text("", events);
+            }
+            self.emit_content_prefix(end + 1, events);
+        } else {
+            self.drain_buf(end + 1);
+        }
+        decision
+    }
+
+    fn decide_dsml_invoke(
+        &mut self,
+        opener_len: usize,
+        end: usize,
+    ) -> Result<DsmlInvokeDecision, NativeParseError> {
+        let raw_attrs = &self.buf[opener_len..end];
+        let (name, valid) = match parse_attrs(raw_attrs) {
+            Some(attrs) if attrs.name_count > 1 => return Err(self.fail_finish(CONTRADICTORY)),
+            Some(attrs) => (attrs.name, true),
+            // Broken syntax after a declared name must still be a call error.
+            None => (lenient_attribute(raw_attrs, "name"), false),
+        };
+        let Some(name) = name.filter(|name| !name.is_empty()) else {
+            return Ok(DsmlInvokeDecision::TextFrame);
+        };
+        if !self.frame_name_is_call(&name)? {
+            return Ok(DsmlInvokeDecision::TextInvoke);
+        }
+        if !valid {
+            return Err(self.fail_emit(AMBIGUOUS));
+        }
+        Ok(DsmlInvokeDecision::Call(name))
+    }
+
     pub(super) fn step_dsml_outer(
         &mut self,
         events: &mut Vec<NativeEvent>,
@@ -30,15 +92,14 @@ impl NativeParser {
             return Ok(false);
         }
         // A prefix that may still become an invoke opener is held.
-        if is_partial_invoke_open(&self.buf) || is_partial_marker(&self.buf, DSML_OUTER_CLOSE) {
+        if is_partial_marker(&self.buf, &self.kinds, DSML_INVOKE_OPEN)
+            || is_partial_marker(&self.buf, &self.kinds, DSML_OUTER_CLOSE)
+        {
             return Ok(false);
         }
-        let invoke_opener = dsml_invoke_open_len(&self.buf);
+        let invoke_opener = dsml_marker_len(&self.buf, &self.kinds, DSML_INVOKE_OPEN);
         if invoke_opener.is_none() {
-            let outer_close = DSML_OUTER_CLOSE
-                .iter()
-                .find(|marker| self.buf.starts_with(**marker))
-                .map(|marker| marker.len());
+            let outer_close = dsml_marker_len(&self.buf, &self.kinds, DSML_OUTER_CLOSE);
             if let Some(len) = outer_close {
                 if self.dsml_invokes > 0 {
                     // The frame opened real calls; this is its ordinary close.
@@ -62,22 +123,19 @@ impl NativeParser {
             return Ok(true);
         }
         let opener_len = invoke_opener.expect("checked above");
-        let Some(end) = find_tag_end(&self.buf) else {
-            if self.frame_prefix.len().saturating_add(self.buf.len()) > bound {
-                let tail = self.take_buf();
+        let max_tag_len = bound.saturating_sub(self.frame_prefix.len());
+        let Some(end) = self.dsml_tag_end_up_to(opener_len, max_tag_len) else {
+            if self.frame_prefix.len().saturating_add(self.buf.len()) >= bound {
                 self.note_anomaly(NativeAnomaly::UnstructuredFrameAsText);
-                self.emit_frame_text(&tail, events);
+                self.emit_frame_text("", events);
+                self.emit_content_prefix(opener_len, events);
                 self.dsml_text_outer_depth = 0;
                 self.mode = Mode::DsmlTextFrame;
                 return Ok(true);
             }
             return Ok(false);
         };
-        let tag = self.buf[..end + 1].to_owned();
-        let raw_attrs = self.buf[opener_len..end].to_owned();
-        let attrs = parse_attrs(&raw_attrs);
-        self.drain_buf(end + 1);
-        match self.decide_dsml_invoke(attrs.as_ref(), &raw_attrs)? {
+        match self.consume_dsml_invoke_tag(opener_len, end, events)? {
             DsmlInvokeDecision::Call(name) => {
                 self.frame_prefix.clear();
                 if !self.begin_call(name, events)? {
@@ -88,14 +146,10 @@ impl NativeParser {
                 self.mode = Mode::DsmlInvoke;
             }
             DsmlInvokeDecision::TextInvoke => {
-                self.note_anomaly(NativeAnomaly::UnstructuredFrameAsText);
-                self.emit_frame_text(&tag, events);
                 self.dsml_invokes += 1;
                 self.mode = Mode::DsmlTextInvoke;
             }
             DsmlInvokeDecision::TextFrame => {
-                self.note_anomaly(NativeAnomaly::UnstructuredFrameAsText);
-                self.emit_frame_text(&tag, events);
                 self.dsml_invokes = 0;
                 self.dsml_text_outer_depth = 0;
                 self.mode = Mode::DsmlTextFrame;
@@ -169,17 +223,19 @@ impl NativeParser {
         let head = self.buf[..pos].to_owned();
         self.drain_buf(pos);
         self.emit_content_text(&head, events);
-        let Some(opener_len) = dsml_invoke_open_len(&self.buf) else {
-            unreachable!("find_either_marker matched an invoke opener")
-        };
-        let Some(end) = find_tag_end(&self.buf) else {
+        let bound = self.dsml_lookahead_bound();
+        let opener_len = len;
+        let Some(end) = self.dsml_tag_end_up_to(opener_len, bound) else {
+            if self.buf.len() >= bound {
+                self.note_anomaly(NativeAnomaly::UnstructuredFrameAsText);
+                self.emit_content_prefix(opener_len, events);
+                self.dsml_text_outer_depth = 0;
+                self.mode = Mode::DsmlTextFrame;
+                return Ok(true);
+            }
             return Ok(false);
         };
-        let tag = self.buf[..end + 1].to_owned();
-        let raw_attrs = self.buf[opener_len..end].to_owned();
-        let attrs = parse_attrs(&raw_attrs);
-        self.drain_buf(end + 1);
-        match self.decide_dsml_invoke(attrs.as_ref(), &raw_attrs)? {
+        match self.consume_dsml_invoke_tag(opener_len, end, events)? {
             DsmlInvokeDecision::Call(name) => {
                 self.frame_prefix.clear();
                 if !self.begin_call(name, events)? {
@@ -190,14 +246,10 @@ impl NativeParser {
                 self.mode = Mode::DsmlInvoke;
             }
             DsmlInvokeDecision::TextInvoke => {
-                self.note_anomaly(NativeAnomaly::UnstructuredFrameAsText);
-                self.emit_content_text(&tag, events);
                 self.dsml_invokes += 1;
                 self.mode = Mode::DsmlTextInvoke;
             }
             DsmlInvokeDecision::TextFrame => {
-                self.note_anomaly(NativeAnomaly::UnstructuredFrameAsText);
-                self.emit_content_text(&tag, events);
                 self.dsml_text_outer_depth = 0;
                 self.mode = Mode::DsmlTextFrame;
             }
@@ -213,23 +265,19 @@ impl NativeParser {
         opener: &str,
         events: &mut Vec<NativeEvent>,
     ) -> Result<bool, NativeParseError> {
+        let bound = self.dsml_lookahead_bound();
         let opener_len = opener.len();
-        let Some(end) = find_tag_end(&self.buf) else {
-            if self.buf.len() > self.dsml_lookahead_bound() {
-                let tail = self.take_buf();
+        let Some(end) = self.dsml_tag_end_up_to(opener_len, bound) else {
+            if self.buf.len() >= bound {
                 self.note_anomaly(NativeAnomaly::UnstructuredFrameAsText);
-                self.emit_content_text(&tail, events);
+                self.emit_content_prefix(opener_len, events);
                 self.dsml_bare_invoke = true;
                 self.mode = Mode::DsmlTextInvoke;
                 return Ok(true);
             }
             return Ok(false);
         };
-        let tag = self.buf[..end + 1].to_owned();
-        let raw_attrs = self.buf[opener_len..end].to_owned();
-        let attrs = parse_attrs(&raw_attrs);
-        self.drain_buf(end + 1);
-        match self.decide_dsml_invoke(attrs.as_ref(), &raw_attrs)? {
+        match self.consume_dsml_invoke_tag(opener_len, end, events)? {
             DsmlInvokeDecision::Call(name) => {
                 if !self.begin_call(name, events)? {
                     return Ok(false);
@@ -240,15 +288,11 @@ impl NativeParser {
                 self.mode = Mode::DsmlInvoke;
             }
             DsmlInvokeDecision::TextInvoke => {
-                self.note_anomaly(NativeAnomaly::UnstructuredFrameAsText);
-                self.emit_content_text(&tag, events);
                 self.dsml_bare_invoke = true;
                 self.dsml_invokes = 1;
                 self.mode = Mode::DsmlTextInvoke;
             }
             DsmlInvokeDecision::TextFrame => {
-                self.note_anomaly(NativeAnomaly::UnstructuredFrameAsText);
-                self.emit_content_text(&tag, events);
                 self.dsml_bare_invoke = false;
                 self.dsml_invokes = 0;
                 self.dsml_text_outer_depth = 0;
@@ -309,14 +353,32 @@ impl NativeParser {
                     "</｜DSML｜ tool_calls>",
                     "</｜DSML｜tool_calls>",
                 ];
+                let bound = self.dsml_lookahead_bound();
                 let rest = len;
-                let Some((_, _, inside_value)) = find_either_marker(
-                    &self.buf[rest..],
-                    &self.kinds[rest..],
-                    VALUE_MARKERS,
-                    FRAME_MARKERS,
-                ) else {
-                    return Ok(false);
+                let decision = bound.checked_sub(rest).and_then(|max_offset| {
+                    find_either_marker_up_to(
+                        &self.buf[rest..],
+                        &self.kinds[rest..],
+                        VALUE_MARKERS,
+                        FRAME_MARKERS,
+                        max_offset,
+                    )
+                });
+                let inside_value = match decision {
+                    Some((_, _, inside_value)) => inside_value,
+                    None => {
+                        let safe = safe_prefix_len_either(
+                            &self.buf[rest..],
+                            &self.kinds[rest..],
+                            VALUE_MARKERS,
+                            FRAME_MARKERS,
+                        );
+                        if rest.saturating_add(safe) > bound {
+                            true
+                        } else {
+                            return Ok(false);
+                        }
+                    }
                 };
                 let opener = self.buf[..len].to_owned();
                 self.drain_buf(len);
@@ -350,29 +412,24 @@ impl NativeParser {
         if self.buf.is_empty() {
             return Ok(false);
         }
-        let Some((pos, len, is_parameter)) = find_either_marker(
-            &self.buf,
-            &self.kinds,
-            DSML_PARAMETER_OPEN,
-            DSML_INVOKE_CLOSE,
-        ) else {
-            let safe = safe_prefix_len_either(
-                &self.buf,
-                &self.kinds,
-                DSML_PARAMETER_OPEN,
-                DSML_INVOKE_CLOSE,
-            );
-            if !self.buf[..safe].trim().is_empty() {
-                return Err(self.fail_emit(AMBIGUOUS));
-            }
-            self.drain_buf(safe);
-            return Ok(false);
+        // Leading whitespace is gone. A later marker cannot make any
+        // intervening byte legal, so only examine the marker at the cursor.
+        // A lone `<` is a compatible prefix of both spellings of either tag.
+        let is_close = self.buf.starts_with("</");
+        let markers = if is_close {
+            DSML_INVOKE_CLOSE
+        } else {
+            DSML_PARAMETER_OPEN
         };
-        if !self.buf[..pos].trim().is_empty() {
-            return Err(self.fail_emit(AMBIGUOUS));
-        }
-        if !is_parameter {
-            self.drain_buf(pos + len);
+        let Some(len) = dsml_marker_len(&self.buf, &self.kinds, markers) else {
+            return if is_partial_marker(&self.buf, &self.kinds, markers) {
+                Ok(false)
+            } else {
+                Err(self.fail_emit(AMBIGUOUS))
+            };
+        };
+        if is_close {
+            self.drain_buf(len);
             self.finish_call(events)?;
             if self.dsml_bare_invoke {
                 self.dsml_bare_invoke = false;
@@ -382,8 +439,13 @@ impl NativeParser {
             }
             return Ok(true);
         }
-        let after = pos + len;
-        let tag_end = find_tag_end(&self.buf[pos..]).map(|offset| pos + offset);
+        let after = len;
+        // Both a complete header and the malformed-header recovery below
+        // need a literal `>`. Until one arrives neither scan can succeed.
+        if !self.buf[after..].contains('>') {
+            return Ok(false);
+        }
+        let tag_end = self.dsml_tag_end(after);
         let close_marker = match tag_end {
             Some(end) => end.checked_sub(after).and_then(|max_offset| {
                 find_marker_up_to(
@@ -454,6 +516,26 @@ impl NativeParser {
         Ok(true)
     }
 
+    /// TC-019: an unmatched invoke close after a parameter close was
+    /// discarded as content is a malformed tail, not part of the value.
+    pub(super) fn value_invoke_close_is_malformed(&self) -> bool {
+        self.dsml_value_discarded_close && self.dsml_value_invoke_depth == 0
+    }
+
+    fn stream_dsml_value_prefix(
+        &mut self,
+        bytes: usize,
+        events: &mut Vec<NativeEvent>,
+    ) -> Result<(), NativeParseError> {
+        // Value streaming updates call/output state without reading either
+        // input cursor. Lend it the bytes before drain_buf can compact them.
+        let buf = std::mem::replace(&mut self.buf, BufCursor::new());
+        let result = self.stream_value_chunk(&buf[..bytes], events);
+        self.buf = buf;
+        self.drain_buf(bytes); // consume both cursors even on a value-bound error
+        result
+    }
+
     /// A DSML string value may contain the frame grammar itself: an agent
     /// writing a file, a command or an example into a `string="true"`
     /// parameter. The value is scanned as balanced parameter/invoke nesting
@@ -465,7 +547,7 @@ impl NativeParser {
     ///
     /// The buffer may hold the whole value plus the closing tags that end it,
     /// so a length check at entry would count those tags against the bound and
-    /// refuse a value that is exactly at it. The value bytes are
+    /// refuse a value that is exactly at it (TC-017). The value bytes are
     /// charged as they drain; only the one path that can hold an unterminated
     /// inner tag is bounded here.
     pub(super) fn step_dsml_value(
@@ -473,30 +555,28 @@ impl NativeParser {
         events: &mut Vec<NativeEvent>,
     ) -> Result<bool, NativeParseError> {
         loop {
-            let Some((pos, len, index)) = find_marker(&self.buf, &self.kinds, DSML_VALUE_TAGS)
-            else {
-                let safe = safe_prefix_len(&self.buf, &self.kinds, DSML_VALUE_TAGS);
+            let (safe, tag) = scan_value_tag(&self.buf, &self.kinds);
+            let Some(index) = tag else {
                 if safe == 0 {
                     self.stream_value_chunk("", events)?;
-                } else if safe == self.buf.len() && safe >= 256 {
+                } else if safe == self.buf.len() && safe >= 256 && self.buf.head == 0 {
+                    // Release a large whole allocation. With an advanced head,
+                    // take_buf would copy the tail and retain the allocation.
                     let piece = self.take_buf();
                     self.stream_value_chunk(&piece, events)?;
                 } else {
-                    let piece = self.buf[..safe].to_owned();
-                    self.drain_buf(safe);
-                    self.stream_value_chunk(&piece, events)?;
+                    self.stream_dsml_value_prefix(safe, events)?;
                 }
                 return Ok(false);
             };
-            if pos > 0 {
-                let piece = self.buf[..pos].to_owned();
-                self.drain_buf(pos);
-                self.stream_value_chunk(&piece, events)?;
-                continue;
+            if safe > 0 {
+                self.stream_dsml_value_prefix(safe, events)?;
             }
+            let marker = DSML_VALUE_TAGS[index];
+            let len = marker.len();
             match dsml_value_tag(index) {
                 DsmlValueTag::ParameterOpen | DsmlValueTag::InvokeOpen => {
-                    let tag_end = find_tag_end(&self.buf);
+                    let tag_end = self.dsml_tag_end(len);
                     // An inner open with no `>` before the value's close is a
                     // fragment the model wrote as text, not a nested tag. Do
                     // not raise the depth for it, or the real close would be
@@ -523,9 +603,8 @@ impl NativeParser {
                         false
                     };
                     if unterminated {
-                        let marker = self.buf[..len].to_owned();
                         self.drain_buf(len);
-                        self.stream_value_chunk(&marker, events)?;
+                        self.stream_value_chunk(marker, events)?;
                         continue;
                     }
                     let Some(end) = tag_end else {
@@ -534,9 +613,7 @@ impl NativeParser {
                         }
                         return Ok(false);
                     };
-                    let tag = self.buf[..end + 1].to_owned();
-                    self.drain_buf(end + 1);
-                    self.stream_value_chunk(&tag, events)?;
+                    self.stream_dsml_value_prefix(end + 1, events)?;
                     if dsml_value_tag(index) == DsmlValueTag::ParameterOpen {
                         self.dsml_value_param_depth += 1;
                     } else {
@@ -545,13 +622,12 @@ impl NativeParser {
                 }
                 DsmlValueTag::ParameterClose => {
                     if self.dsml_value_param_depth > 0 {
-                        let close = self.buf[..len].to_owned();
                         self.drain_buf(len);
-                        self.stream_value_chunk(&close, events)?;
+                        self.stream_value_chunk(marker, events)?;
                         self.dsml_value_param_depth -= 1;
                         continue;
                     }
-                    match dsml_close_follower(&self.buf[len..]) {
+                    match dsml_close_follower(&self.buf[len..], &self.kinds[len..]) {
                         DsmlCloseFollower::Ends => {
                             self.drain_buf(len);
                             // An empty value has no chunk to initialise the
@@ -571,39 +647,76 @@ impl NativeParser {
                         {
                             // No bounded follower can still arrive; this close
                             // is content.
-                            let close = self.buf[..len].to_owned();
                             self.drain_buf(len);
-                            self.stream_value_chunk(&close, events)?;
+                            self.stream_value_chunk(marker, events)?;
                             self.dsml_value_discarded_close = true;
                         }
                         DsmlCloseFollower::NeedMore => return Ok(false),
                         DsmlCloseFollower::Content => {
-                            let close = self.buf[..len].to_owned();
                             self.drain_buf(len);
-                            self.stream_value_chunk(&close, events)?;
+                            self.stream_value_chunk(marker, events)?;
                             self.dsml_value_discarded_close = true;
                         }
                     }
                 }
                 DsmlValueTag::InvokeClose => {
+                    if self.value_invoke_close_is_malformed() {
+                        return Err(self.fail_emit(AMBIGUOUS));
+                    }
                     if self.dsml_value_invoke_depth > 0 {
-                        let close = self.buf[..len].to_owned();
                         self.drain_buf(len);
-                        self.stream_value_chunk(&close, events)?;
+                        self.stream_value_chunk(marker, events)?;
                         self.dsml_value_invoke_depth -= 1;
                         continue;
                     }
-                    if self.dsml_value_discarded_close {
-                        // A parameter close already ended the value; bytes
-                        // before the call's invoke close are the malformed
-                        // tail.
-                        return Err(self.fail_emit(AMBIGUOUS));
-                    }
-                    let close = self.buf[..len].to_owned();
                     self.drain_buf(len);
-                    self.stream_value_chunk(&close, events)?;
+                    self.stream_value_chunk(marker, events)?;
                 }
             }
         }
     }
+}
+
+/// Bytes safe to stream and, if complete, the value tag that follows.
+fn scan_value_tag(buf: &str, kinds: &[Provenance]) -> (usize, Option<usize>) {
+    let bytes = buf.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = buf[from..].find('<') {
+        let pos = from + rel;
+        let tail = &bytes[pos..];
+        // Every entry in `DSML_VALUE_TAGS` begins with `<｜` (0x3C, 0xEF, ...)
+        // or `</｜` (0x3C, 0x2F, 0xEF, ...). Skip ordinary `<` characters in
+        // source code (`Vec<T>`, `a < b`, `<div>`, `</div>`) in one check.
+        let candidates: &[usize] = if tail.len() == 1 {
+            &[0, 1, 2, 3, 4, 5, 6, 7]
+        } else {
+            match tail[1] {
+                0xEF => &[0, 1, 4, 5],
+                b'/' => {
+                    if tail.len() >= 3 && tail[2] != 0xEF {
+                        from = pos + 1;
+                        continue;
+                    }
+                    &[2, 3, 6, 7]
+                }
+                _ => {
+                    from = pos + 1;
+                    continue;
+                }
+            }
+        };
+        for &index in candidates {
+            let marker = DSML_VALUE_TAGS[index];
+            let n = tail.len().min(marker.len());
+            if tail[..n] == marker.as_bytes()[..n]
+                && marker_prefix_matches(&kinds[pos..pos + n], marker)
+            {
+                // The spellings are prefix-free and contain no second '<',
+                // so neither a complete nor a partial match can hide another.
+                return (pos, (n == marker.len()).then_some(index));
+            }
+        }
+        from = pos + 1;
+    }
+    (buf.len(), None)
 }

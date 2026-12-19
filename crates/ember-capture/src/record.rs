@@ -769,6 +769,69 @@ fn sidecar(dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(dir.join(relative))
 }
 
+pub(crate) fn first_diff_serial(a: &[u8], b: &[u8]) -> Option<usize> {
+    const CHUNK: usize = 64;
+    let common = a.len().min(b.len());
+    let mut off = 0usize;
+    let ac = a[..common].chunks_exact(CHUNK);
+    let bc = b[..common].chunks_exact(CHUNK);
+    let a_rem = ac.remainder();
+    let b_rem = bc.remainder();
+    for (ca, cb) in ac.zip(bc) {
+        if ca != cb {
+            let pos = ca
+                .iter()
+                .zip(cb)
+                .position(|(x, y)| x != y)
+                .expect("chunks differ");
+            return Some(off + pos);
+        }
+        off += CHUNK;
+    }
+    if let Some(pos) = a_rem.iter().zip(b_rem).position(|(x, y)| x != y) {
+        return Some(off + pos);
+    }
+    (a.len() != b.len()).then_some(common)
+}
+
+pub(crate) fn first_diff(a: &[u8], b: &[u8]) -> Option<usize> {
+    let common = a.len().min(b.len());
+    let workers = if common >= 512 * 1024 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(common / (128 * 1024))
+    } else {
+        1
+    };
+    if workers <= 1 {
+        return first_diff_serial(a, b);
+    }
+    let chunk = common.div_ceil(workers);
+    let found = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for w in 0..workers {
+            let lo = w * chunk;
+            if lo >= common {
+                break;
+            }
+            let hi = (lo + chunk).min(common);
+            handles.push(
+                scope.spawn(move || first_diff_serial(&a[lo..hi], &b[lo..hi]).map(|pos| lo + pos)),
+            );
+        }
+        let mut best = None;
+        for h in handles {
+            let res = h.join().expect("first_diff worker panicked");
+            if best.is_none() {
+                best = res;
+            }
+        }
+        best
+    });
+    found.or_else(|| (a.len() != b.len()).then_some(common))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1043,6 +1106,54 @@ mod tests {
         let error = DigestRecord::load(&dir).expect_err("short hash");
         assert!(error.to_string().contains("not 32"), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn first_diff_matches_naive_across_chunk_boundaries() {
+        let naive = |a: &[u8], b: &[u8]| -> Option<usize> {
+            a.iter()
+                .zip(b.iter())
+                .position(|(x, y)| x != y)
+                .or_else(|| (a.len() != b.len()).then(|| a.len().min(b.len())))
+        };
+        for len in [0usize, 1, 7, 63, 64, 65, 127, 128, 129, 255, 256, 257] {
+            let a: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+                .collect();
+            assert_eq!(first_diff(&a, &a), naive(&a, &a));
+            if len > 0 {
+                for pos in [
+                    0,
+                    1.min(len - 1),
+                    len / 2,
+                    63.min(len - 1),
+                    64.min(len - 1),
+                    65.min(len - 1),
+                    127.min(len - 1),
+                    128.min(len - 1),
+                    len - 1,
+                ] {
+                    let mut b = a.clone();
+                    b[pos] ^= 0x5a;
+                    assert_eq!(first_diff(&a, &b), naive(&a, &b), "len={len} pos={pos}");
+                }
+            }
+            let mut longer = a.clone();
+            longer.push(0x42);
+            assert_eq!(first_diff(&a, &longer), naive(&a, &longer));
+            assert_eq!(first_diff(&longer, &a), naive(&longer, &a));
+        }
+        // Large slice >= 512 KiB exercises parallel first_diff.
+        let big_len = 600 * 1024usize;
+        let big_a: Vec<u8> = (0..big_len)
+            .map(|i| (i.wrapping_mul(17) & 0xff) as u8)
+            .collect();
+        assert_eq!(first_diff(&big_a, &big_a), None);
+        for pos in [0usize, 131_071, 131_072, 300_123, big_len - 1] {
+            let mut big_b = big_a.clone();
+            big_b[pos] ^= 0x80;
+            assert_eq!(first_diff(&big_a, &big_b), Some(pos), "big pos={pos}");
+        }
     }
 
     #[test]

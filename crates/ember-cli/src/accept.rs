@@ -1,3 +1,5 @@
+//! Shared permit accounting for the HTTP accept side (`docs/57` §2.2/V15,
+//! `docs/65-scaling-implementation-plan.md` §1.2).
 //!
 //! Pure and I/O-free: the bounded poll front (`serve/front.rs`) asks for one
 //! permit per accepted, still-reading socket and holds it in that socket's
@@ -11,6 +13,9 @@ use std::sync::Arc;
 
 /// The permit budget of the HTTP front.
 ///
+/// `Unbounded` is the documented diagnostics-only escape of `docs/57` A0
+/// (`--max-connections 0`): it never refuses and reports itself so the caller can
+/// print a warning and label the metric. It is never a serving mode.
 #[derive(Debug)]
 pub(crate) enum Limit {
     Bounded(Arc<Budget>),
@@ -61,6 +66,9 @@ impl Drop for Permit {
 }
 
 impl Limit {
+    /// A bounded front. `permits == 0` is a configuration error, not a silent
+    /// unbounded mode (`docs/57` §2.2); `--max-connections 0` maps to
+    /// [`Limit::unbounded_diagnostics`] instead.
     pub(crate) fn bounded(permits: usize) -> Result<Self, String> {
         if permits == 0 {
             return Err("--max-connections must be at least 1".into());
@@ -68,6 +76,7 @@ impl Limit {
         Ok(Self::Bounded(Arc::new(Budget::new(permits))))
     }
 
+    /// The `--max-connections 0` diagnostics escape (`docs/57` A0): never refuses.
     pub(crate) fn unbounded_diagnostics() -> Self {
         Self::Unbounded
     }

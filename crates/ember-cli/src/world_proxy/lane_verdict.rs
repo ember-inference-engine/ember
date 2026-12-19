@@ -10,6 +10,11 @@ use super::*;
 
 /// What one continuous lane's own relay proved, and the client action it needs.
 ///
+/// The old dispatcher decided the whole cohort after every relay had finished,
+/// so a lane that ended first waited for its slowest sibling's stream (the C4
+/// median turn's 0.635 s client−server decode gap, david/ember#603). A verdict
+/// is computed as soon as that lane's relay returns and is applied on that
+/// lane's thread; the other lanes never gate it.
 pub(super) enum LaneVerdict {
     /// Write the withheld commit block and finish the lane.
     Commit,

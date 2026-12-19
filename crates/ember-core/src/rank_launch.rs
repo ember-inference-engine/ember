@@ -1,4 +1,4 @@
-//! Executable rank-launch harness for the two shapes
+//! Executable rank-launch harness for the two shapes in `docs/57` §3.9.
 //!
 //! Slice 1 (`rank.rs` + `rank_transport.rs`) defined the rank/device contract
 //! and a coordinator-side state machine. This module adds the missing half: a
@@ -21,7 +21,7 @@
 //! context, launch a graph, execute a collective, distribute a package, open a
 //! rank-zero HTTP listener, or measure anything. `serve`/`infer` still refuse
 //! every multi-rank package before mapping (`rank::refuse_multi_rank`); no CLI
-//! selects one of these topologies. See.
+//! selects one of these topologies. See `docs/79-rank-launch-slice2.md`.
 
 use crate::rank::{
     BufferDecl, DevicePlacement, GraphDecl, LayoutDigest, RankId, RankPlacements, Topology,
@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The wire's maximum frame body, matching the upstream 64 MiB packet bound
-/// named A larger length prefix is refused before allocation.
+/// named in `docs/57` §3.9. A larger length prefix is refused before allocation.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------

@@ -1,3 +1,4 @@
+//! The `executor` tests, moved out of `executor.rs` unchanged.
     use super::*;
     use crate::rank::collective::TensorData;
     use crate::rank::plan::{RankSection, RankTable as PlanTable};

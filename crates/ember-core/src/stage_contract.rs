@@ -15,7 +15,7 @@
 //!
 //! * which buffers a graph stages - the contract's inputs, in the contract's order
 //!   (the publisher's own `cuMemcpyBatchAsync_v2` calls arrive in exactly that
-//!   order for every graph of a packager package;
+//!   order for every graph of a flarepack package);
 //! * where each buffer lives - the plan's `device` + `offset` + allocation VA;
 //! * how wide a staged row is - `shape[1..].product()` from the package's own
 //!   buffer table, the same expression `packing.rs` uses for `input.width`;
@@ -30,15 +30,26 @@
 //! ladder of `init -> prefill<bucket> -> snapshot -> decode...`, exactly what the
 //! reference package needs too. That is the caller's `--graphs` list.
 
+use std::mem::MaybeUninit;
+
 use crate::contract::{ContractInput, GraphContract};
 use crate::frame::FrameWrite;
 use crate::plan::{dtype_width, BufferBinding, LoadPlan};
 use crate::stage::{admission_top_k, Sampling};
 
 mod compiled;
+mod compiled_prefill_direct;
+mod compiled_single;
+mod compiled_spec_direct;
+mod compiled_zero_live_direct;
 pub use compiled::{
-    CompiledGraphStage, DirectStageOutcome, DirectStageSummary, StagedPayload, StagedWrite,
+    CompiledGraphStage, DirectStageOutcome, DirectStageSummary, LocalPlanned, LocalStageWrite,
+    LocalWritePayload, StagedPayload, StagedWrite,
 };
+pub use compiled_prefill_direct::{
+    DirectGrammarOverride, DirectGrammarReportBytes, DirectGrammarRow,
+};
+pub use compiled_spec_direct::{DirectSpecOverrides, DirectSpecSink};
 
 /// One admitted request inside a batched launch.
 ///
@@ -140,7 +151,7 @@ pub struct StageCtx<'a> {
     /// The official Flare packer sizes a submission array by
     /// `config.limits.request_capacity()` and seeds it with `binding.padding`
     /// before overwriting one row per live lane
-    /// (`helios/src/model/packing.rs:468-475`,
+    /// (`/tmp/flare-18b16e17/helios/src/model/packing.rs:468-475`,
     /// `:776-801`). A padded `decodeN` wave launches the live cohort through a
     /// wider captured graph, so its dead rows are exactly those trailing
     /// capacity rows; staging only the live rows would leave a previous
@@ -187,7 +198,7 @@ pub struct StageCtx<'a> {
     /// The request's grammar mask, packed as the package reads it (one int32
     /// word per 32 vocab ids), and whether the sampler should apply it. `None`
     /// or `false` stages exactly what an unconstrained request stages today:
-    /// an all-ones mask and a disabled flag.
+    /// an all-ones mask and a disabled flag (docs/50 slice 2).
     pub grammar: Option<(&'a [u32], bool)>,
 }
 
@@ -215,9 +226,8 @@ pub struct Planned {
 }
 
 impl Planned {
-    #[cfg(test)]
     #[must_use]
-    fn total_bytes(&self) -> usize {
+    pub fn total_bytes(&self) -> usize {
         self.writes.iter().map(|w| w.len).sum()
     }
 
@@ -276,7 +286,7 @@ impl Planned {
 /// `InputIndexing`, from the contract's field 3.
 /// `GraphOperation::speculative`: the only graph kind whose page-table row is
 /// staged from the view's source slice at column 0. The dense and prefill
-/// graphs keep the pre- rule (whole row, view offset inside it); their
+/// graphs keep the pre-#367 rule (whole row, view offset inside it); their
 /// device input is GPU-confirmed and must not change with the speculative
 /// stager.
 const SPECULATIVE_KIND: u64 = 8;
@@ -366,17 +376,217 @@ pub fn plan_graph(
     ctx: &StageCtx,
     launch: usize,
 ) -> Planned {
-    plan_graph_skip_resident_masks(contract, plan, ctx, launch, 0)
+    plan_graph_skip_resident_masks(contract, plan, ctx, launch, SlotMask::EMPTY)
+}
+
+/// Compact 512-slot bitmask (`[u64; 8]`) naming physical request slots whose
+/// unconstrained `sampling_grammar_mask` rows are already resident in VRAM (or
+/// staged directly by the caller), or tracking duplicate physical slots in a
+/// wave without per-wave `HashSet` allocation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SlotMask([u64; Self::WORDS]);
+
+impl SlotMask {
+    /// Maximum number of physical request slots representable by [`SlotMask`].
+    pub const CAPACITY: usize = 512;
+    /// Number of 64-bit words backing [`SlotMask`].
+    pub const WORDS: usize = Self::CAPACITY / 64;
+    /// Empty mask (no slots set).
+    pub const EMPTY: Self = Self([0; Self::WORDS]);
+    /// Full mask (all 512 slots `0..512` set).
+    pub const ALL: Self = Self([u64::MAX; Self::WORDS]);
+
+    /// Construct a mask from the low 64 slot bits (`0..64`).
+    #[inline]
+    #[must_use]
+    pub const fn from_u64(low: u64) -> Self {
+        let mut words = [0u64; Self::WORDS];
+        words[0] = low;
+        Self(words)
+    }
+
+    /// Mask containing a single slot bit (`EMPTY` if `slot >= CAPACITY`).
+    #[inline]
+    #[must_use]
+    pub const fn bit(slot: usize) -> Self {
+        let mut words = [0u64; Self::WORDS];
+        let word = slot >> 6;
+        if word < Self::WORDS {
+            words[word] = 1u64 << (slot & 63);
+        }
+        Self(words)
+    }
+
+    /// Mask with slots `0..count.min(CAPACITY)` set.
+    #[inline]
+    #[must_use]
+    pub fn all(count: usize) -> Self {
+        let count = count.min(Self::CAPACITY);
+        if count == 0 {
+            return Self::EMPTY;
+        }
+        if count <= 64 {
+            let low = if count == 64 {
+                u64::MAX
+            } else {
+                (1u64 << count) - 1
+            };
+            return Self::from_u64(low);
+        }
+        let mut words = [0u64; Self::WORDS];
+        let full = count >> 6;
+        let rem = count & 63;
+        for slot in &mut words[..full] {
+            *slot = u64::MAX;
+        }
+        if rem > 0 {
+            words[full] = (1u64 << rem) - 1;
+        }
+        Self(words)
+    }
+
+    /// Set bit `slot` (no-op if `slot >= CAPACITY`).
+    #[inline]
+    pub fn set(&mut self, slot: usize) {
+        let word = slot >> 6;
+        if word < Self::WORDS {
+            self.0[word] |= 1u64 << (slot & 63);
+        }
+    }
+
+    /// Clear bit `slot` (no-op if `slot >= CAPACITY`).
+    #[inline]
+    pub fn clear(&mut self, slot: usize) {
+        let word = slot >> 6;
+        if word < Self::WORDS {
+            self.0[word] &= !(1u64 << (slot & 63));
+        }
+    }
+
+    /// Whether bit `slot` is set.
+    #[inline]
+    #[must_use]
+    pub const fn contains(self, slot: usize) -> bool {
+        let word = slot >> 6;
+        word < Self::WORDS && ((self.0[word] >> (slot & 63)) & 1) != 0
+    }
+
+    /// Whether non-negative signed physical slot `slot` is set.
+    #[inline]
+    #[must_use]
+    pub const fn contains_i64(self, slot: i64) -> bool {
+        if slot < 0 {
+            return false;
+        }
+        let s = slot as u64;
+        if s >= Self::CAPACITY as u64 {
+            return false;
+        }
+        self.contains(s as usize)
+    }
+
+    /// Whether zero slot bits are set.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        (self.0[0]
+            | self.0[1]
+            | self.0[2]
+            | self.0[3]
+            | self.0[4]
+            | self.0[5]
+            | self.0[6]
+            | self.0[7])
+            == 0
+    }
+
+    /// Whether at least one slot bit is set.
+    #[inline]
+    #[must_use]
+    pub const fn any(self) -> bool {
+        !self.is_empty()
+    }
+
+    /// Whether every bit set in `self` is also set in `other`.
+    #[inline]
+    #[must_use]
+    pub const fn is_subset_of(self, other: Self) -> bool {
+        ((self.0[0] & !other.0[0])
+            | (self.0[1] & !other.0[1])
+            | (self.0[2] & !other.0[2])
+            | (self.0[3] & !other.0[3])
+            | (self.0[4] & !other.0[4])
+            | (self.0[5] & !other.0[5])
+            | (self.0[6] & !other.0[6])
+            | (self.0[7] & !other.0[7]))
+            == 0
+    }
+
+    /// Return `self` with all bits at index `>= slots` cleared in `O(1)`
+    /// word-level bit operations.
+    #[inline]
+    #[must_use]
+    pub const fn truncate(self, slots: usize) -> Self {
+        if slots >= Self::CAPACITY {
+            return self;
+        }
+        let mut words = [0u64; Self::WORDS];
+        let full = slots >> 6;
+        let rem = slots & 63;
+        let mut i = 0;
+        while i < full {
+            words[i] = self.0[i];
+            i += 1;
+        }
+        if rem > 0 {
+            words[full] = self.0[full] & ((1u64 << rem) - 1);
+        }
+        Self(words)
+    }
+}
+
+impl From<u64> for SlotMask {
+    #[inline]
+    fn from(low: u64) -> Self {
+        Self::from_u64(low)
+    }
+}
+
+impl std::ops::BitOr for SlotMask {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        Self([
+            self.0[0] | rhs.0[0],
+            self.0[1] | rhs.0[1],
+            self.0[2] | rhs.0[2],
+            self.0[3] | rhs.0[3],
+            self.0[4] | rhs.0[4],
+            self.0[5] | rhs.0[5],
+            self.0[6] | rhs.0[6],
+            self.0[7] | rhs.0[7],
+        ])
+    }
+}
+
+impl std::ops::BitOrAssign for SlotMask {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        for (dst, src) in self.0.iter_mut().zip(rhs.0) {
+            *dst |= src;
+        }
+    }
 }
 
 /// [`plan_graph`] that omits authoring unconstrained `REQUEST_ROW`
 /// `sampling_grammar_mask` writes for physical request slots whose bit is set
-/// in `skip_unconstrained_grammar_slots` (slots `< 64`).
+/// in `skip_unconstrained_grammar_slots` (slots `< 512`).
 ///
 /// Callers must set bit `s` only when device VRAM for physical slot `s` is
 /// already confirmed to hold the all-ones unconstrained mask (and cleared on
-/// any non-speculative write or failure). Passing `0` is byte-identical to
-/// [`plan_graph`].
+/// any non-speculative write or failure). Passing [`SlotMask::EMPTY`] is
+/// byte-identical to [`plan_graph`].
 struct PlanLookup<'a> {
     plan: &'a LoadPlan,
     buffers: Option<std::collections::HashMap<&'a str, &'a BufferBinding>>,
@@ -455,7 +665,7 @@ pub fn plan_graph_skip_resident_masks(
     plan: &LoadPlan,
     ctx: &StageCtx,
     launch: usize,
-    skip_unconstrained_grammar_slots: u64,
+    skip_unconstrained_grammar_slots: SlotMask,
 ) -> Planned {
     let mut out = Planned::default();
     let est_writes =
@@ -557,7 +767,9 @@ pub fn plan_graph_skip_resident_masks(
         // overwrites the block of a lane that is still live, and the
         // overwritten lane decodes the other request's KV under its own
         // completion row. Stage one write per lane, at that lane's slot.
-        if !ctx.lanes.is_empty() && input.indexing == indexing::REQUEST_ROW {
+        if (!ctx.lanes.is_empty() || is_zero_live_batch(ctx))
+            && input.indexing == indexing::REQUEST_ROW
+        {
             // Resolve the plan buffer and covering allocation once for all
             // lanes instead of repeating linear lookups and `StageCtx` clones
             // per lane.
@@ -571,32 +783,65 @@ pub fn plan_graph_skip_resident_masks(
                 out.skipped.push(input.name.clone());
                 continue;
             };
-            let skip_resident_mask = skip_unconstrained_grammar_slots != 0
-                && source_of(input.source) == ValueSource::GrammarMask
+            if ctx.lanes.is_empty() {
+                continue;
+            }
+            let src = source_of(input.source);
+            let width = dtype_width(&buffer.dtype);
+            let row = buffer
+                .shape
+                .get(1..)
+                .map_or(1, |s| s.iter().product::<u64>())
+                .max(1);
+            let row_bytes = row.checked_mul(width);
+            let skip_resident_mask = skip_unconstrained_grammar_slots.any()
+                && src == ValueSource::GrammarMask
                 && input.value_offset == 0
                 && ctx.grammar.is_none()
                 && !ctx.compact_request_rows;
-            let mask_row_valid = if skip_resident_mask {
-                let width = dtype_width(&buffer.dtype);
-                let row = buffer
-                    .shape
-                    .get(1..)
-                    .map_or(1, |s| s.iter().product::<u64>())
-                    .max(1);
-                matches!(width, 1 | 4 | 8)
-                    && row.checked_mul(width).is_some_and(|n| n <= buffer.capacity)
-            } else {
-                false
-            };
-            let mut lane_ctx = ctx.clone();
+            let mask_row_valid = skip_resident_mask
+                && matches!(width, 1 | 4 | 8)
+                && row_bytes.is_some_and(|n| n <= buffer.capacity);
             let saved_len = out.writes.len();
             let mut failed = false;
+            if input.value_offset == 0 && matches!(width, 1 | 4 | 8) {
+                let page_offset = if src == ValueSource::PageTable {
+                    ctx.cache
+                        .and_then(|c| c.page_tables.iter().find(|t| t.buffer == input.name))
+                        .map_or(0, |t| t.page_offset as usize)
+                } else {
+                    0
+                };
+                if try_stage_batched_request_row_direct(
+                    src,
+                    input.padding,
+                    &input.name,
+                    device,
+                    offset,
+                    alloc_va,
+                    buffer.capacity,
+                    width,
+                    row,
+                    row_bytes,
+                    page_offset,
+                    contract,
+                    ctx,
+                    launch,
+                    mask_row_valid,
+                    skip_unconstrained_grammar_slots,
+                    &mut out.writes,
+                    &mut failed,
+                ) {
+                    if failed {
+                        out.writes.truncate(saved_len);
+                        out.skipped.push(input.name.clone());
+                    }
+                    continue;
+                }
+            }
+            let mut lane_ctx = ctx.clone();
             for lane in ctx.lanes {
-                if mask_row_valid
-                    && u64::try_from(lane.slot).is_ok_and(|slot| {
-                        slot < 64 && (skip_unconstrained_grammar_slots & (1u64 << slot)) != 0
-                    })
-                {
+                if mask_row_valid && skip_unconstrained_grammar_slots.contains_i64(lane.slot) {
                     continue;
                 }
                 lane_ctx.lanes = std::slice::from_ref(lane);
@@ -629,15 +874,13 @@ pub fn plan_graph_skip_resident_masks(
             }
             continue;
         }
-        if skip_unconstrained_grammar_slots != 0
+        if skip_unconstrained_grammar_slots.any()
             && input.indexing == indexing::REQUEST_ROW
             && source_of(input.source) == ValueSource::GrammarMask
             && input.value_offset == 0
             && ctx.grammar.is_none()
             && !ctx.compact_request_rows
-            && u64::try_from(ctx.slot).is_ok_and(|slot| {
-                slot < 64 && (skip_unconstrained_grammar_slots & (1u64 << slot)) != 0
-            })
+            && skip_unconstrained_grammar_slots.contains_i64(ctx.slot)
         {
             if let Some(buffer) = lookup.buffer(&input.name) {
                 if let (Some(device), Some(_offset)) = (buffer.device.as_ref(), buffer.offset) {
@@ -812,6 +1055,19 @@ fn stage(
 /// first use. The layout products are read by up to four separate inputs, so
 /// one derivation per launch is enough; text-only launches handled by
 /// [`stage_direct_bytes`] skip allocating `TokenLayout` altogether.
+/// Whether contract input source code `source` stages `LiveRows`.
+pub fn is_live_rows_source(source: u64) -> bool {
+    source_of(source) == ValueSource::LiveRows
+}
+
+/// Explicit zero-live DP-EP participant submission (`lanes == []`,
+/// `padded_submission_rows == true`, `slot < 0`). Stages `live_rows = 0` and
+/// `binding.padding` across all `concurrency` submission rows while leaving
+/// every `REQUEST_ROW` buffer (resident slots `0..N`) untouched.
+fn is_zero_live_batch(ctx: &StageCtx) -> bool {
+    ctx.lanes.is_empty() && ctx.padded_submission_rows && ctx.slot < 0
+}
+
 fn stage_with_layout(
     input: &ContractInput,
     buffer: &BufferBinding,
@@ -835,7 +1091,8 @@ fn stage_with_layout(
     };
     let row = row.max(1);
     // How many rows this request fills.
-    let batched = !ctx.lanes.is_empty();
+    let zero_live = is_zero_live_batch(ctx);
+    let batched = !ctx.lanes.is_empty() || zero_live;
     let count = match input.indexing {
         // A batched prefill packs every lane's tokens back to back.
         indexing::PACKED_TOKEN if batched => ctx.lanes.iter().map(|l| l.tokens.len() as u64).sum(),
@@ -865,10 +1122,10 @@ fn stage_with_layout(
     };
     if count == 0 {
         // An audio tower contract may carry the prefill-scoped index row even
-        // though the tower has no prompt tokens. The graph does not read it;
-        // an explicit empty write clears the "skipped input" gate without
-        // publishing another launch's rows.
-        return input.is_audio_tensor().then(|| (0, Vec::new()));
+        // though the tower has no prompt tokens; a zero-live DP-EP participant
+        // likewise carries zero packed tokens. An explicit empty write clears
+        // the "skipped input" gate without publishing another launch's rows.
+        return (input.is_audio_tensor() || zero_live).then(|| (0, Vec::new()));
     }
     // Where the row starts: a request row is indexed by the request's slot, a
     // submission row by its position in this submission (zero - one request).
@@ -891,14 +1148,13 @@ fn stage_with_layout(
         let bytes = audio_tensor(input, ctx.audio, ctx)?;
         return (bytes.len() as u64 <= buffer.capacity).then_some((0, bytes));
     }
-    // Upstream's advisory lookahead pair feeds only
+    // Upstream's advisory lookahead pair (hyperflare-inference #566) feeds only
     // the prefill graph's Engram prefetch mailbox, which Ember never reads: its
     // own delivery hashes the next chunk from the host prompt
     // (`engram_delivery.rs`). Stage the contract's "no following chunk" value,
     // zero lengths and zero tokens, so the advisory hash reads defined,
-    // in-vocabulary bytes instead of whatever the arena held
-    // (`EMBER_NO_ZERO_ARENAS`). The token buffer is sized by the export's
-    // prefill chunk, so the packed write is clamped to it.
+    // in-vocabulary bytes instead of stale arena bytes. The token buffer is
+    // sized by the export's prefill chunk, so the packed write is clamped to it.
     if matches!(
         source_of(input.source),
         ValueSource::PromptLookaheadToken | ValueSource::PromptLookaheadLength
@@ -912,30 +1168,13 @@ fn stage_with_layout(
     // The sampling parameters are floats, not integers: six f32 values laid out
     // in the order the admission block reads them.
     if source_of(input.source) == ValueSource::SamplingParameters {
-        let s = ctx.sampling;
-        let mut bytes = Vec::with_capacity(24);
-        // The field order of this block is the one the publisher's frame uses
-        // ([temperature, top_p, min_p, repeat, presence, frequency]).
-        let order = [
-            s.temperature,
-            s.top_p,
-            s.min_p,
-            s.repeat_penalty,
-            s.presence_penalty,
-            s.frequency_penalty,
-        ];
-        for v in order {
-            bytes.extend_from_slice(&v.to_le_bytes());
-        }
-        return Some((0, bytes));
+        return Some((0, encode_sampling_parameters_bytes(ctx.sampling)));
     }
     let fill = input.padding;
-    if input.value_offset == 0 {
-        if let Some(direct) =
-            stage_direct_bytes(input, buffer, contract, ctx, width, row, count, start, fill)
-        {
-            return direct;
-        }
+    if let Some(direct) =
+        stage_direct_bytes(input, buffer, contract, ctx, width, row, count, start, fill)
+    {
+        return direct;
     }
     // An `init` stages what its own contract declares, never a value this build
     // substitutes. The generic contract declares `state_source_slots` as a
@@ -977,6 +1216,7 @@ fn stage_with_layout(
                     | ValueSource::CopyGrammarCount
                     | ValueSource::SamplingSeed
                     | ValueSource::SamplingTopK
+                    | ValueSource::ImageFeatureSlot
             ));
     let values = if batched {
         let live_rows = ctx.lanes.len() as u64;
@@ -1022,7 +1262,7 @@ fn stage_with_layout(
     // then only the lane rows get `value + value_offset`). Applying the offset
     // to the whole array turns `state_operation`'s 0 padding into 1 and
     // `state_source_slots`' -1 padding into the live state row. The official
-    // runtime stages `[1, 0,...]` and `[-1, -1,...]` for the same `init1`
+    // runtime stages `[1, 0, ...]` and `[-1, -1, ...]` for the same `init1`
     // launch; these bytes are part of the staged-input diff.
     // The padded submission arrays are the request capacity, not the live lane
     // count. A package that declared a smaller buffer would otherwise write
@@ -1069,15 +1309,15 @@ fn stage_with_layout(
     Some((start * width, bytes))
 }
 
-/// Direct byte-encoding fast paths for hot `REQUEST_ROW` / constant-fill
-/// staging inputs when `input.value_offset == 0`. Avoids allocating an
-/// intermediate `Vec<i64>` and running per-element `checked_add` loops (for
-/// example, a 32-lane DSV4.1 `sampling_grammar_mask` is 517,120 bytes of
-/// `0xFF`).
+/// Direct byte-encoding fast paths for hot single-lane and batched staging
+/// inputs. Avoids allocating an intermediate `Vec<i64>` and running per-element
+/// `checked_add` loops (for example, DSV4.1's 517 KiB histogram, 16 KiB/517 KiB
+/// grammar masks, packed tokens/positions, and single-lane `SUBMISSION_ROW` /
+/// `ACTIVE_ROW` / `SCALAR` inputs including `value_offset != 0`).
 ///
 /// Returns `Some(result)` when the fast path fully decided the staging outcome
-/// (including `Some(None)` on a capacity refusal), or `None` to fall back to
-/// the generic `i64` path.
+/// (including `Some(None)` on a capacity refusal or integer overflow), or
+/// `None` to fall back to the generic `i64` path.
 #[allow(clippy::too_many_arguments)]
 fn stage_direct_bytes(
     input: &ContractInput,
@@ -1094,9 +1334,64 @@ fn stage_direct_bytes(
     if !matches!(width, 1 | 4 | 8) {
         return None;
     }
-    let batched = !ctx.lanes.is_empty();
+    let batched = !ctx.lanes.is_empty() || is_zero_live_batch(ctx);
     let src = source_of(input.source);
     let byte_off = start.checked_mul(width)?;
+    let is_spec_prefix_limit = input.is_speculative_prefix_limit();
+
+    // Single-lane scalar / `Constant` / `LiveRows` inputs on `SUBMISSION_ROW`
+    // (`row == 1`) or `SCALAR | ACTIVE_ROW | REQUEST_ROW` (`count == 1`),
+    // including `value_offset != 0` (`init1`'s `state_source_slots` /
+    // `state_operation`). Encodes directly into little-endian bytes without an
+    // intermediate `Vec<i64>`.
+    if !batched
+        && ((input.indexing == indexing::SUBMISSION_ROW && row == 1)
+            || matches!(
+                input.indexing,
+                indexing::SCALAR | indexing::ACTIVE_ROW | indexing::REQUEST_ROW
+            ))
+    {
+        let is_prefill = crate::contract::is_prefill_operation(contract.kind);
+        let total_elems_u64 = if input.indexing == indexing::SUBMISSION_ROW {
+            count
+        } else {
+            row
+        };
+        if let Ok(total_elems) = usize::try_from(total_elems_u64) {
+            if matches!(src, Constant | LiveRows) {
+                let base = i64::from(src == LiveRows);
+                let Some(v_eff) = base.checked_add(input.value_offset) else {
+                    return Some(None);
+                };
+                let bytes = if input.indexing == indexing::SUBMISSION_ROW {
+                    encode_single_row_scalar_bytes(width, total_elems, v_eff, fill)?
+                } else {
+                    encode_uniform_value_bytes(width, total_elems, v_eff)?
+                };
+                return Some(Some((byte_off, bytes)));
+            }
+            if let Some(v0) = single_lane_scalar_value(src, is_spec_prefix_limit, is_prefill, ctx) {
+                let Some(v0_eff) = v0.checked_add(input.value_offset) else {
+                    return Some(None);
+                };
+                let tail_eff = if input.indexing == indexing::SUBMISSION_ROW || total_elems <= 1 {
+                    fill
+                } else {
+                    let Some(t) = fill.checked_add(input.value_offset) else {
+                        return Some(None);
+                    };
+                    t
+                };
+                let bytes = encode_single_row_scalar_bytes(width, total_elems, v0_eff, tail_eff)?;
+                return Some(Some((byte_off, bytes)));
+            }
+        }
+    }
+
+    // All remaining direct encoders below assume `input.value_offset == 0`.
+    if input.value_offset != 0 {
+        return None;
+    }
 
     // Constant -1 byte fill (0xFF for int8/int32/int64).
     let is_const_all_ones = match src {
@@ -1163,20 +1458,29 @@ fn stage_direct_bytes(
     {
         if let Some((words, true)) = ctx.grammar {
             let row_usize = usize::try_from(row).ok()?;
-            if words.len() != row_usize || words.iter().all(|&w| w == 0) {
+            if words.len() != row_usize || words_all_zero(words) {
                 return Some(None);
             }
-            let bytes = words
-                .iter()
-                .map(|w| w.to_le_bytes())
-                .collect::<Vec<[u8; 4]>>()
-                .into_flattened();
+            let bytes = encode_u32s_le_bytes(words);
             return Some(Some((byte_off, bytes)));
         }
     }
 
-    // `PromptHistogram` (int32, single row): accumulate directly in `i32`
-    // instead of allocating a `vocab`-wide `Vec<i64>`.
+    // Single-lane `EosTokenIds` (`ACTIVE_ROW | SCALAR | REQUEST_ROW`): encode
+    // stop ids followed by `-1` (`0xFF`) directly into bytes.
+    if src == EosTokenIds
+        && matches!(width, 4 | 8)
+        && !batched
+        && count == 1
+        && input.indexing != indexing::SUBMISSION_ROW
+    {
+        let row_usize = usize::try_from(row).ok()?;
+        let bytes = encode_eos_token_ids_bytes(width, row_usize, ctx.eos_ids)?;
+        return Some(Some((byte_off, bytes)));
+    }
+
+    // Count into the final little-endian words. Init and restore each stage
+    // a whole vocabulary row, even when only a short suffix needs prefill.
     if src == PromptHistogram
         && width == 4
         && !batched
@@ -1184,13 +1488,8 @@ fn stage_direct_bytes(
         && input.indexing != indexing::SUBMISSION_ROW
     {
         let row_usize = usize::try_from(row).ok()?;
-        let mut counts = vec![fill as i32; row_usize];
-        for &t in ctx.prompt {
-            if let Some(v) = counts.get_mut(t as usize) {
-                *v = v.wrapping_add(1);
-            }
-        }
-        return Some(Some((byte_off, i32s(&counts))));
+        let bytes = encode_prompt_histogram_bytes(row_usize, fill, ctx.prompt)?;
+        return Some(Some((byte_off, bytes)));
     }
 
     // Speculative page-table source slice (int32, non-submission-row).
@@ -1218,10 +1517,7 @@ fn stage_direct_bytes(
         if batched && nbytes > buffer.capacity {
             return Some(None);
         }
-        let mut bytes = vec![0u8; n * 4];
-        for (dst, &p) in bytes.chunks_exact_mut(4).zip(&slice[..n]) {
-            dst.copy_from_slice(&p.to_le_bytes());
-        }
+        let bytes = encode_i32s_le_bytes(&slice[..n]);
         return Some(Some((byte_off, bytes)));
     }
 
@@ -1246,14 +1542,7 @@ fn stage_direct_bytes(
             let mut bytes = match fill {
                 0 => vec![0u8; nbytes],
                 -1 => vec![0xFFu8; nbytes],
-                _ => {
-                    let pat = (fill as i32).to_le_bytes();
-                    let mut v = Vec::with_capacity(nbytes);
-                    for _ in 0..total_elems {
-                        v.extend_from_slice(&pat);
-                    }
-                    v
-                }
+                _ => vec![(fill as i32).to_le_bytes(); total_elems].into_flattened(),
             };
             for (l, lane) in ctx.lanes.iter().enumerate() {
                 let row_base = l * width_cols + page_offset;
@@ -1262,22 +1551,11 @@ fn stage_direct_bytes(
                 }
                 let copy_n = lane.pages.len().min(total_elems - row_base);
                 let dst = &mut bytes[row_base * 4..(row_base + copy_n) * 4];
-                for (slot, &p) in dst.chunks_exact_mut(4).zip(&lane.pages[..copy_n]) {
-                    slot.copy_from_slice(&p.to_le_bytes());
-                }
+                write_i32s_le_slice(dst, &lane.pages[..copy_n]);
             }
             return Some(Some((byte_off, bytes)));
         } else {
-            let slots = usize::try_from(count).ok()?.checked_add(page_offset)?;
-            let nbytes = slots.checked_mul(4)?;
-            let mut bytes = Vec::with_capacity(nbytes);
-            let fill_le = (fill as i32).to_le_bytes();
-            for _ in 0..page_offset {
-                bytes.extend_from_slice(&fill_le);
-            }
-            for &p in ctx.pages {
-                bytes.extend_from_slice(&p.to_le_bytes());
-            }
+            let bytes = encode_single_dense_page_table_bytes(ctx.pages, page_offset, fill)?;
             return Some(Some((byte_off, bytes)));
         }
     }
@@ -1296,43 +1574,15 @@ fn stage_direct_bytes(
                 return None;
             }
             let total_tokens = usize::try_from(count).ok()?;
-            let nbytes = (count).checked_mul(width)?;
+            let nbytes = count.checked_mul(width)?;
             if nbytes > buffer.capacity {
                 return Some(None);
             }
-            let mut bytes = Vec::with_capacity(total_tokens.checked_mul(width as usize)?);
-            if width == 4 {
-                for l in ctx.lanes {
-                    for &t in l.tokens {
-                        bytes.extend_from_slice(&(t as i32).to_le_bytes());
-                    }
-                }
-            } else {
-                for l in ctx.lanes {
-                    for &t in l.tokens {
-                        bytes.extend_from_slice(&i64::from(t).to_le_bytes());
-                    }
-                }
-            }
+            let bytes = encode_batched_prompt_tokens_bytes(ctx.lanes, total_tokens, width)?;
             return Some(Some((byte_off, bytes)));
-        } else {
-            let n = ctx.tokens.len();
-            if n as u64 == count {
-                let bytes = if width == 4 {
-                    ctx.tokens
-                        .iter()
-                        .map(|&t| (t as i32).to_le_bytes())
-                        .collect::<Vec<[u8; 4]>>()
-                        .into_flattened()
-                } else {
-                    ctx.tokens
-                        .iter()
-                        .map(|&t| i64::from(t).to_le_bytes())
-                        .collect::<Vec<[u8; 8]>>()
-                        .into_flattened()
-                };
-                return Some(Some((byte_off, bytes)));
-            }
+        } else if ctx.tokens.len() as u64 == count {
+            let bytes = encode_single_prompt_tokens_bytes(ctx.tokens, width);
+            return Some(Some((byte_off, bytes)));
         }
     }
 
@@ -1345,71 +1595,49 @@ fn stage_direct_bytes(
     {
         if batched {
             let axes = usize::try_from(row.max(1)).ok()?;
-            let total_elems = usize::try_from(count).ok()?.checked_mul(axes)?;
+            let total_tokens = usize::try_from(count).ok()?;
+            let total_elems = total_tokens.checked_mul(axes)?;
             let nbytes = (total_elems as u64).checked_mul(width)?;
             if nbytes > buffer.capacity {
                 return Some(None);
             }
-            let mut bytes = Vec::with_capacity(usize::try_from(nbytes).ok()?);
-            if width == 8 {
-                for l in ctx.lanes {
-                    for k in 0..l.tokens.len() {
-                        let le = (l.consumed + k as i64).to_le_bytes();
-                        for _ in 0..axes {
-                            bytes.extend_from_slice(&le);
-                        }
-                    }
-                }
-            } else {
-                for l in ctx.lanes {
-                    for k in 0..l.tokens.len() {
-                        let le = ((l.consumed + k as i64) as i32).to_le_bytes();
-                        for _ in 0..axes {
-                            bytes.extend_from_slice(&le);
-                        }
-                    }
-                }
-            }
+            let bytes =
+                encode_batched_prompt_positions_bytes(ctx.lanes, total_tokens, axes, width)?;
             return Some(Some((byte_off, bytes)));
         } else if row == 3 && ctx.tokens.len() as u64 == count {
-            let n = ctx.tokens.len();
-            let start_pos = ctx.positions_start as i64;
-            let nbytes = n.checked_mul(3)?.checked_mul(width as usize)?;
-            let mut bytes = Vec::with_capacity(nbytes);
-            if width == 8 {
-                for k in 0..n {
-                    let le = (start_pos + k as i64).to_le_bytes();
-                    bytes.extend_from_slice(&le);
-                    bytes.extend_from_slice(&le);
-                    bytes.extend_from_slice(&le);
-                }
-            } else {
-                for k in 0..n {
-                    let le = ((start_pos + k as i64) as i32).to_le_bytes();
-                    bytes.extend_from_slice(&le);
-                    bytes.extend_from_slice(&le);
-                    bytes.extend_from_slice(&le);
-                }
-            }
+            let bytes = encode_single_prompt_positions_3axis_bytes(
+                ctx.tokens.len(),
+                ctx.positions_start as i64,
+                width,
+            )?;
             return Some(Some((byte_off, bytes)));
         }
     }
 
     // Text-only image-layout auxiliaries (`ctx.images.is_empty()`): constant
-    // `-1` / `0` fills without allocating `TokenLayout` or `Vec<i64>`.
-    if !batched
-        && ctx.images.is_empty()
+    // `-1` / `0` fills without allocating `TokenLayout` or `Vec<i64>`. Both
+    // single-request and multi-request packed text prefills stage `count`
+    // packed-token entries here.
+    if ctx.images.is_empty()
         && input.indexing == indexing::PACKED_TOKEN
         && row == 1
-        && ctx.tokens.len() as u64 == count
+        && (batched || ctx.tokens.len() as u64 == count)
     {
         match src {
             ImageFeatureIndex => {
-                let len = usize::try_from(count.checked_mul(width)?).ok()?;
+                let nbytes = count.checked_mul(width)?;
+                if nbytes > buffer.capacity {
+                    return Some(None);
+                }
+                let len = usize::try_from(nbytes).ok()?;
                 return Some(Some((byte_off, vec![0xFFu8; len])));
             }
             ImageLeftContext | ImageRightContext => {
-                let len = usize::try_from(count.checked_mul(width)?).ok()?;
+                let nbytes = count.checked_mul(width)?;
+                if nbytes > buffer.capacity {
+                    return Some(None);
+                }
+                let len = usize::try_from(nbytes).ok()?;
                 return Some(Some((byte_off, vec![0x00u8; len])));
             }
             _ => {}
@@ -1418,7 +1646,6 @@ fn stage_direct_bytes(
 
     // Batched `SUBMISSION_ROW` per-lane scalar inputs (`row == 1`, `width` 4 or 8):
     // encode live lane rows and trailing `fill` directly into bytes.
-    let is_spec_prefix_limit = input.is_speculative_prefix_limit();
     if batched
         && input.indexing == indexing::SUBMISSION_ROW
         && row == 1
@@ -1450,17 +1677,8 @@ fn stage_direct_bytes(
         if ctx.padded_submission_rows && (out_rows as u64).checked_mul(width)? > buffer.capacity {
             return Some(None);
         }
-        let nbytes = out_rows.checked_mul(width as usize)?;
-        let mut bytes = Vec::with_capacity(nbytes);
-        let write_val = |buf: &mut Vec<u8>, v: i64| {
-            if width == 8 {
-                buf.extend_from_slice(&v.to_le_bytes());
-            } else {
-                buf.extend_from_slice(&(v as i32).to_le_bytes());
-            }
-        };
-        for l in ctx.lanes {
-            let v = if is_spec_prefix_limit {
+        let bytes = encode_submission_scalar_bytes(width, ctx.lanes, out_rows, fill, |l| {
+            if is_spec_prefix_limit {
                 l.tokens.len() as i64
             } else {
                 match src {
@@ -1475,12 +1693,8 @@ fn stage_direct_bytes(
                     SamplingTopK => i64::from(admission_top_k(l.top_k)),
                     _ => unreachable!(),
                 }
-            };
-            write_val(&mut bytes, v);
-        }
-        for _ in live_n..out_rows {
-            write_val(&mut bytes, fill);
-        }
+            }
+        })?;
         return Some(Some((byte_off, bytes)));
     }
 
@@ -1497,6 +1711,18 @@ fn stage_direct_bytes(
         } else {
             (v as i32).to_le_bytes().to_vec()
         };
+        return Some(Some((byte_off, bytes)));
+    }
+
+    // Batched `ImageFeatureSlot` (`SCALAR`): per-lane constant `ctx.feature_slot`
+    // (skip when `lanes.len() * width > buffer.capacity`).
+    if batched && src == ImageFeatureSlot && input.indexing == indexing::SCALAR {
+        let live_n = ctx.lanes.len();
+        let nbytes = (live_n as u64).checked_mul(width)?;
+        if nbytes > buffer.capacity {
+            return Some(None);
+        }
+        let bytes = encode_uniform_value_bytes(width, live_n, ctx.feature_slot)?;
         return Some(Some((byte_off, bytes)));
     }
 
@@ -1521,16 +1747,7 @@ fn stage_direct_bytes(
             return Some(None);
         }
         let n = usize::try_from(total_elems).ok()?;
-        let mut bytes = Vec::with_capacity(usize::try_from(nbytes).ok()?);
-        for idx in 0..n {
-            let v = if idx == 0 { 0 } else { fill };
-            match width {
-                8 => bytes.extend_from_slice(&v.to_le_bytes()),
-                4 => bytes.extend_from_slice(&(v as i32).to_le_bytes()),
-                1 => bytes.push(v as u8),
-                _ => unreachable!(),
-            }
-        }
+        let bytes = encode_unconstrained_grammar_enabled_bytes(width, n, fill)?;
         return Some(Some((byte_off, bytes)));
     }
 
@@ -1557,18 +1774,1227 @@ fn stage_direct_bytes(
             }
             return Some(Some((byte_off, bytes)));
         } else if count == 1 {
-            let nbytes = row_usize.checked_mul(8)?;
-            let mut bytes = vec![0u8; nbytes];
-            let live_cols = (occupied as usize).min(row_usize);
-            for c in 0..live_cols {
-                let v = ctx.state_slot + c as i64;
-                bytes[c * 8..(c + 1) * 8].copy_from_slice(&v.to_le_bytes());
-            }
+            let bytes = encode_single_live_state_rows_bytes(row_usize, occupied, ctx.state_slot)?;
             return Some(Some((byte_off, bytes)));
         }
     }
 
     None
+}
+
+/// Shared hoisted per-lane encoder for batched `REQUEST_ROW` inputs with
+/// `value_offset == 0` and `width` in `1 | 4 | 8`, avoiding per-lane
+/// `StageCtx::clone()`, `dtype_width` parsing, shape product recomputation,
+/// and `cache.page_tables` linear scans.
+#[allow(clippy::too_many_arguments)]
+fn try_stage_batched_request_row_direct(
+    src: ValueSource,
+    padding: i64,
+    input_name: &str,
+    device: &str,
+    target_offset: u64,
+    alloc_va: u64,
+    capacity: u64,
+    width: u64,
+    row: u64,
+    row_bytes: Option<u64>,
+    page_offset: usize,
+    contract: &GraphContract,
+    ctx: &StageCtx,
+    launch: usize,
+    skip_resident_mask: bool,
+    skip_unconstrained_grammar_slots: SlotMask,
+    out_writes: &mut Vec<FrameWrite>,
+    failed: &mut bool,
+) -> bool {
+    use ValueSource::*;
+    let Some(row_bytes) = row_bytes else {
+        return false;
+    };
+    let lane_row_offset = |slot: i64| -> Option<u64> {
+        if ctx.compact_request_rows {
+            Some(0)
+        } else {
+            (slot.max(0) as u64).checked_mul(row_bytes)
+        }
+    };
+    match src {
+        GrammarMask | CopyTokenIds | CopyConsumedTokens | CopyGrammarMask
+            if !(src == GrammarMask && ctx.grammar.is_some_and(|(_, on)| on)) =>
+        {
+            if row_bytes > capacity {
+                *failed = true;
+                return true;
+            }
+            let Ok(len) = usize::try_from(row_bytes) else {
+                *failed = true;
+                return true;
+            };
+            for lane in ctx.lanes {
+                if skip_resident_mask && skip_unconstrained_grammar_slots.contains_i64(lane.slot) {
+                    continue;
+                }
+                let Some(row_offset) = lane_row_offset(lane.slot) else {
+                    *failed = true;
+                    return true;
+                };
+                let at = target_offset + row_offset;
+                out_writes.push(FrameWrite {
+                    launch,
+                    buffer: input_name.to_string(),
+                    offset: at,
+                    alloc: Some(device.to_string()),
+                    len,
+                    data: Some(vec![0xFFu8; len]),
+                    addr: alloc_va + at,
+                    synchronous: false,
+                    stream: None,
+                });
+            }
+            true
+        }
+        CopyTokenCount | CopyGeneration | CopyGrammarCount if matches!(padding, 0 | -1) => {
+            if row_bytes > capacity {
+                *failed = true;
+                return true;
+            }
+            let Ok(len) = usize::try_from(row_bytes) else {
+                *failed = true;
+                return true;
+            };
+            let fill_byte = if padding == 0 { 0x00u8 } else { 0xFFu8 };
+            for lane in ctx.lanes {
+                let Some(row_offset) = lane_row_offset(lane.slot) else {
+                    *failed = true;
+                    return true;
+                };
+                let at = target_offset + row_offset;
+                out_writes.push(FrameWrite {
+                    launch,
+                    buffer: input_name.to_string(),
+                    offset: at,
+                    alloc: Some(device.to_string()),
+                    len,
+                    data: Some(vec![fill_byte; len]),
+                    addr: alloc_va + at,
+                    synchronous: false,
+                    stream: None,
+                });
+            }
+            true
+        }
+        LiveStateRows if width == 8 => {
+            if row_bytes > capacity {
+                *failed = true;
+                return true;
+            }
+            let Ok(len) = usize::try_from(row_bytes) else {
+                *failed = true;
+                return true;
+            };
+            let Ok(row_usize) = usize::try_from(row) else {
+                *failed = true;
+                return true;
+            };
+            let occupied = ctx
+                .execution_rows
+                .max(contract.state_rows_per_request)
+                .max(1);
+            let live_cols = (occupied as usize).min(row_usize);
+            for lane in ctx.lanes {
+                let Some(row_offset) = lane_row_offset(lane.slot) else {
+                    *failed = true;
+                    return true;
+                };
+                let mut bytes = vec![0u8; len];
+                for c in 0..live_cols {
+                    let v = lane.state_slot + c as i64;
+                    bytes[c * 8..(c + 1) * 8].copy_from_slice(&v.to_le_bytes());
+                }
+                let at = target_offset + row_offset;
+                out_writes.push(FrameWrite {
+                    launch,
+                    buffer: input_name.to_string(),
+                    offset: at,
+                    alloc: Some(device.to_string()),
+                    len,
+                    data: Some(bytes),
+                    addr: alloc_va + at,
+                    synchronous: false,
+                    stream: None,
+                });
+            }
+            true
+        }
+        PageTable if contract.kind == SPECULATIVE_KIND && width == 4 => {
+            let row_usize = row as usize;
+            for lane in ctx.lanes {
+                if lane.pages.is_empty() {
+                    *failed = true;
+                    return true;
+                }
+                let Some(row_offset) = lane_row_offset(lane.slot) else {
+                    *failed = true;
+                    return true;
+                };
+                let slice = lane.pages.get(page_offset..).unwrap_or(&[]);
+                let n = slice.len().min(row_usize);
+                let Some(nbytes) = (n as u64).checked_mul(4) else {
+                    *failed = true;
+                    return true;
+                };
+                if nbytes > capacity {
+                    *failed = true;
+                    return true;
+                }
+                let bytes = encode_i32s_le_bytes(&slice[..n]);
+                let at = target_offset + row_offset;
+                out_writes.push(FrameWrite {
+                    launch,
+                    buffer: input_name.to_string(),
+                    offset: at,
+                    alloc: Some(device.to_string()),
+                    len: bytes.len(),
+                    data: Some(bytes),
+                    addr: alloc_va + at,
+                    synchronous: false,
+                    stream: None,
+                });
+            }
+            true
+        }
+        PageTable if width == 4 => {
+            if row_bytes > capacity {
+                *failed = true;
+                return true;
+            }
+            let Ok(nbytes) = usize::try_from(row_bytes) else {
+                *failed = true;
+                return true;
+            };
+            let Ok(width_cols) = usize::try_from(row) else {
+                *failed = true;
+                return true;
+            };
+            for lane in ctx.lanes {
+                if lane.pages.is_empty() {
+                    *failed = true;
+                    return true;
+                }
+                let Some(row_offset) = lane_row_offset(lane.slot) else {
+                    *failed = true;
+                    return true;
+                };
+                let mut bytes = match padding {
+                    0 => vec![0u8; nbytes],
+                    -1 => vec![0xFFu8; nbytes],
+                    pad => vec![(pad as i32).to_le_bytes(); width_cols].into_flattened(),
+                };
+                if page_offset < width_cols {
+                    let copy_n = lane.pages.len().min(width_cols - page_offset);
+                    let dst = &mut bytes[page_offset * 4..(page_offset + copy_n) * 4];
+                    write_i32s_le_slice(dst, &lane.pages[..copy_n]);
+                }
+                let at = target_offset + row_offset;
+                out_writes.push(FrameWrite {
+                    launch,
+                    buffer: input_name.to_string(),
+                    offset: at,
+                    alloc: Some(device.to_string()),
+                    len: nbytes,
+                    data: Some(bytes),
+                    addr: alloc_va + at,
+                    synchronous: false,
+                    stream: None,
+                });
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn single_lane_scalar_value(
+    src: ValueSource,
+    is_spec_prefix_limit: bool,
+    is_prefill: bool,
+    ctx: &StageCtx,
+) -> Option<i64> {
+    use ValueSource::*;
+    if is_spec_prefix_limit {
+        return Some(ctx.tokens.len() as i64);
+    }
+    Some(match src {
+        RequestSlot => ctx.slot,
+        RequestGeneration => ctx.generation,
+        QueryLength => ctx.tokens.len() as i64,
+        SampleEnabled => i64::from(ctx.sample),
+        PendingToken => ctx.pending,
+        PromptAndPendingToken if !is_prefill => ctx.pending,
+        LiveStateRow => ctx.state_slot,
+        PrefixStateRow => ctx.prefix_slot,
+        SnapshotStateRow => ctx.snapshot_slot,
+        ConsumedTokens => ctx.consumed,
+        SnapshotConsumedTokens => ctx.snapshot_consumed,
+        PrefillRow => 0,
+        SamplingSeed => ctx.sampling.seed as i64,
+        SamplingTopK => i64::from(admission_top_k(ctx.sampling.top_k)),
+        MaxNewTokens => i64::from(ctx.max_new_tokens),
+        EosCount => ctx.eos_count as i64,
+        GrammarEnabled => i64::from(ctx.grammar.is_some_and(|(_, on)| on)),
+        ImageFeatureSlot => ctx.feature_slot,
+        CopyTokenCount | CopyGeneration | CopyGrammarCount => 0,
+        _ => return None,
+    })
+}
+
+#[inline]
+pub(super) fn encode_sampling_parameters_array(s: &Sampling) -> [u8; 24] {
+    // The field order of this block is the one the publisher's frame uses
+    // ([temperature, top_p, min_p, repeat, presence, frequency]).
+    let mut buf = [0u8; 24];
+    buf[0..4].copy_from_slice(&s.temperature.to_le_bytes());
+    buf[4..8].copy_from_slice(&s.top_p.to_le_bytes());
+    buf[8..12].copy_from_slice(&s.min_p.to_le_bytes());
+    buf[12..16].copy_from_slice(&s.repeat_penalty.to_le_bytes());
+    buf[16..20].copy_from_slice(&s.presence_penalty.to_le_bytes());
+    buf[20..24].copy_from_slice(&s.frequency_penalty.to_le_bytes());
+    buf
+}
+
+#[inline]
+fn encode_sampling_parameters_bytes(s: &Sampling) -> Vec<u8> {
+    encode_sampling_parameters_array(s).to_vec()
+}
+
+/// Encode `total_elems` elements of width `1 | 4 | 8` where element 0 is `v0`
+/// and elements `1..total_elems` are `tail`.
+#[inline]
+fn encode_single_row_scalar_bytes(
+    width: u64,
+    total_elems: usize,
+    v0: i64,
+    tail: i64,
+) -> Option<Vec<u8>> {
+    if total_elems == 0 {
+        return Some(Vec::new());
+    }
+    if total_elems == 1 {
+        return Some(match width {
+            8 => v0.to_le_bytes().to_vec(),
+            4 => (v0 as i32).to_le_bytes().to_vec(),
+            1 => vec![v0 as u8],
+            _ => return None,
+        });
+    }
+    let w = width as usize;
+    let nbytes = total_elems.checked_mul(w)?;
+    if tail == 0 || tail == -1 {
+        let mut bytes = if tail == 0 {
+            vec![0x00u8; nbytes]
+        } else {
+            vec![0xFFu8; nbytes]
+        };
+        match width {
+            8 => bytes[..8].copy_from_slice(&v0.to_le_bytes()),
+            4 => bytes[..4].copy_from_slice(&(v0 as i32).to_le_bytes()),
+            1 => bytes[0] = v0 as u8,
+            _ => return None,
+        }
+        return Some(bytes);
+    }
+    Some(match width {
+        8 => {
+            let mut out = vec![tail.to_le_bytes(); total_elems];
+            out[0] = v0.to_le_bytes();
+            out.into_flattened()
+        }
+        4 => {
+            let mut out = vec![(tail as i32).to_le_bytes(); total_elems];
+            out[0] = (v0 as i32).to_le_bytes();
+            out.into_flattened()
+        }
+        1 => {
+            let mut out = vec![tail as u8; total_elems];
+            out[0] = v0 as u8;
+            out
+        }
+        _ => return None,
+    })
+}
+
+/// Encode `total_elems` identical elements of value `val` and width `1 | 4 | 8`.
+#[inline]
+fn encode_uniform_value_bytes(width: u64, total_elems: usize, val: i64) -> Option<Vec<u8>> {
+    if total_elems == 0 {
+        return Some(Vec::new());
+    }
+    let nbytes = total_elems.checked_mul(width as usize)?;
+    if val == 0 {
+        return Some(vec![0x00u8; nbytes]);
+    }
+    if val == -1 {
+        return Some(vec![0xFFu8; nbytes]);
+    }
+    Some(match width {
+        8 => vec![val.to_le_bytes(); total_elems].into_flattened(),
+        4 => vec![(val as i32).to_le_bytes(); total_elems].into_flattened(),
+        1 => vec![val as u8; total_elems],
+        _ => return None,
+    })
+}
+
+#[inline]
+fn encode_eos_token_ids_bytes(width: u64, row_usize: usize, eos_ids: &[u32]) -> Option<Vec<u8>> {
+    let w = width as usize;
+    let nbytes = row_usize.checked_mul(w)?;
+    let mut bytes = vec![0xFFu8; nbytes];
+    let n = eos_ids.len().min(row_usize);
+    if width == 4 {
+        for (dst, &e) in bytes[..n * 4].chunks_exact_mut(4).zip(&eos_ids[..n]) {
+            dst.copy_from_slice(&(e as i32).to_le_bytes());
+        }
+    } else if width == 8 {
+        for (dst, &e) in bytes[..n * 8].chunks_exact_mut(8).zip(&eos_ids[..n]) {
+            dst.copy_from_slice(&i64::from(e).to_le_bytes());
+        }
+    } else {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[inline]
+fn encode_prompt_histogram_bytes(row_usize: usize, fill: i64, prompt: &[u32]) -> Option<Vec<u8>> {
+    let nbytes = row_usize.checked_mul(4)?;
+    let fill_i32 = fill as i32;
+    if fill_i32 == 0 || fill_i32 == -1 {
+        // `vec![0u8; nbytes]` lowers directly to `alloc_zeroed` (`calloc`),
+        // avoiding 126 minor page faults on DSV4.1's 517 KiB vocabulary row
+        // when `prompt` is empty or sparse; `vec![0xFFu8; nbytes]` lowers
+        // directly to SIMD `memset`.
+        let mut bytes = if fill_i32 == 0 {
+            vec![0u8; nbytes]
+        } else {
+            vec![0xFFu8; nbytes]
+        };
+        let (chunks, _) = bytes.as_chunks_mut::<4>();
+        for &t in prompt {
+            if let Some(slot) = chunks.get_mut(t as usize) {
+                *slot = i32::from_le_bytes(*slot).wrapping_add(1).to_le_bytes();
+            }
+        }
+        return Some(bytes);
+    }
+    let mut counts = vec![fill_i32.to_le_bytes(); row_usize];
+    for &t in prompt {
+        if let Some(v) = counts.get_mut(t as usize) {
+            *v = i32::from_le_bytes(*v).wrapping_add(1).to_le_bytes();
+        }
+    }
+    Some(counts.into_flattened())
+}
+
+#[inline]
+fn encode_single_live_state_rows_bytes(
+    row_usize: usize,
+    occupied: u64,
+    state_slot: i64,
+) -> Option<Vec<u8>> {
+    let nbytes = row_usize.checked_mul(8)?;
+    let mut bytes = vec![0u8; nbytes];
+    let live_cols = (occupied as usize).min(row_usize);
+    for (c, dst) in bytes[..live_cols * 8].chunks_exact_mut(8).enumerate() {
+        let v = state_slot + c as i64;
+        dst.copy_from_slice(&v.to_le_bytes());
+    }
+    Some(bytes)
+}
+
+/// Cached runtime detection of x86_64 AVX2 (Zen 3+ safe, no AVX-512).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2_stage() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    // 0 = uninitialized, 1 = absent, 2 = present
+    static AVX2_STATE: AtomicU8 = AtomicU8::new(0);
+    match AVX2_STATE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let detected = std::is_x86_feature_detected!("avx2");
+            AVX2_STATE.store(if detected { 2 } else { 1 }, Ordering::Relaxed);
+            detected
+        }
+    }
+}
+
+/// Returns `true` iff every word in `words` is zero, using 128 B/iter 4×-unrolled
+/// runtime-dispatched AVX2 (`_mm256_or_si256` + `_mm256_testz_si256`) on x86_64.
+#[inline]
+pub(super) fn words_all_zero(words: &[u32]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if words.len() >= 8 && has_avx2_stage() {
+            // SAFETY: `has_avx2_stage()` confirmed AVX2 support at runtime; the
+            // helper only reads within `words`.
+            return unsafe { words_all_zero_avx2(words) };
+        }
+    }
+    words.iter().all(|&w| w == 0)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn words_all_zero_avx2(words: &[u32]) -> bool {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256};
+
+    let mut ptr = words.as_ptr();
+    let mut rem = words.len();
+    while rem >= 32 {
+        // SAFETY: `rem >= 32`, so `ptr..ptr+32` (128 bytes) is valid for unaligned loads.
+        let (v0, v1, v2, v3) = unsafe {
+            (
+                _mm256_loadu_si256(ptr.cast::<__m256i>()),
+                _mm256_loadu_si256(ptr.add(8).cast::<__m256i>()),
+                _mm256_loadu_si256(ptr.add(16).cast::<__m256i>()),
+                _mm256_loadu_si256(ptr.add(24).cast::<__m256i>()),
+            )
+        };
+        let acc = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
+        if _mm256_testz_si256(acc, acc) == 0 {
+            return false;
+        }
+        // SAFETY: Advancing by 32 stays within or one-past `words`.
+        ptr = unsafe { ptr.add(32) };
+        rem -= 32;
+    }
+    while rem >= 8 {
+        // SAFETY: `rem >= 8`, so `ptr..ptr+8` (32 bytes) is valid for an unaligned load.
+        let v = unsafe { _mm256_loadu_si256(ptr.cast::<__m256i>()) };
+        if _mm256_testz_si256(v, v) == 0 {
+            return false;
+        }
+        // SAFETY: Advancing by 8 stays within or one-past `words`.
+        ptr = unsafe { ptr.add(8) };
+        rem -= 8;
+    }
+    words[words.len() - rem..].iter().all(|&w| w == 0)
+}
+
+#[inline]
+fn write_u32s_le_uninit(dst: &mut [MaybeUninit<u8>], src: &[u32]) {
+    debug_assert_eq!(dst.len(), src.len() * 4);
+    if src.is_empty() {
+        return;
+    }
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: On little-endian targets `u32` has identical byte order to LE
+        // bytes; `dst.len() == src.len() * 4` and `MaybeUninit<u8>` matches `u8`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src.as_ptr().cast::<u8>(),
+                dst.as_mut_ptr().cast::<u8>(),
+                dst.len(),
+            );
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (slot, &w) in dst.chunks_exact_mut(4).zip(src) {
+            let b = w.to_le_bytes();
+            // SAFETY: `slot.len() == 4` and `MaybeUninit<u8>` matches `u8`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(b.as_ptr(), slot.as_mut_ptr().cast::<u8>(), 4);
+            }
+        }
+    }
+}
+
+#[inline]
+fn write_i32s_le_uninit(dst: &mut [MaybeUninit<u8>], src: &[i32]) {
+    debug_assert_eq!(dst.len(), src.len() * 4);
+    if src.is_empty() {
+        return;
+    }
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: On little-endian targets `i32` has identical byte order to LE
+        // bytes; `dst.len() == src.len() * 4` and `MaybeUninit<u8>` matches `u8`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src.as_ptr().cast::<u8>(),
+                dst.as_mut_ptr().cast::<u8>(),
+                dst.len(),
+            );
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (slot, &v) in dst.chunks_exact_mut(4).zip(src) {
+            let b = v.to_le_bytes();
+            // SAFETY: `slot.len() == 4` and `MaybeUninit<u8>` matches `u8`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(b.as_ptr(), slot.as_mut_ptr().cast::<u8>(), 4);
+            }
+        }
+    }
+}
+
+#[inline]
+fn write_i32s_le_slice(dst: &mut [u8], src: &[i32]) {
+    debug_assert_eq!(dst.len(), src.len() * 4);
+    if src.is_empty() {
+        return;
+    }
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: On little-endian targets `i32` matches LE byte order and
+        // `dst.len() == src.len() * 4`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(), dst.as_mut_ptr(), dst.len());
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (slot, &v) in dst.chunks_exact_mut(4).zip(src) {
+            slot.copy_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+#[inline]
+pub(super) fn encode_u32s_le_bytes(words: &[u32]) -> Vec<u8> {
+    let nbytes = words.len() * 4;
+    let mut out = Vec::with_capacity(nbytes);
+    write_u32s_le_uninit(&mut out.spare_capacity_mut()[..nbytes], words);
+    // SAFETY: `write_u32s_le_uninit` initialized all `nbytes` bytes.
+    unsafe {
+        out.set_len(nbytes);
+    }
+    out
+}
+
+#[inline]
+pub(super) fn encode_i32s_le_bytes(vals: &[i32]) -> Vec<u8> {
+    let nbytes = vals.len() * 4;
+    let mut out = Vec::with_capacity(nbytes);
+    write_i32s_le_uninit(&mut out.spare_capacity_mut()[..nbytes], vals);
+    // SAFETY: `write_i32s_le_uninit` initialized all `nbytes` bytes.
+    unsafe {
+        out.set_len(nbytes);
+    }
+    out
+}
+
+#[inline]
+fn write_le_i64_uninit(dst: &mut [MaybeUninit<u8>], val: i64) {
+    let bytes = val.to_le_bytes();
+    // SAFETY: `dst.len() >= 8` is guaranteed by `chunks_exact_mut(8)`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.as_mut_ptr().cast::<u8>(), 8);
+    }
+}
+
+#[inline]
+fn write_le_i32_uninit(dst: &mut [MaybeUninit<u8>], val: i32) {
+    let bytes = val.to_le_bytes();
+    // SAFETY: `dst.len() >= 4` is guaranteed by `chunks_exact_mut(4)`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.as_mut_ptr().cast::<u8>(), 4);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn widen_u32_to_i64_le_avx2(dst: &mut [MaybeUninit<u8>], tokens: &[u32]) {
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm256_cvtepu32_epi64, _mm256_storeu_si256, _mm_loadu_si128,
+    };
+
+    debug_assert_eq!(dst.len(), tokens.len() * 8);
+    let mut src = tokens.as_ptr();
+    let mut out = dst.as_mut_ptr().cast::<u8>();
+    let mut rem = tokens.len();
+    while rem >= 8 {
+        // SAFETY: `rem >= 8` guarantees 32 bytes readable from `src` and 64 bytes
+        // writable at `out`. `_mm256_cvtepu32_epi64` zero-extends each `u32`
+        // identically to `i64::from(u32)`.
+        unsafe {
+            let lo = _mm_loadu_si128(src.cast::<__m128i>());
+            let hi = _mm_loadu_si128(src.add(4).cast::<__m128i>());
+            let w0 = _mm256_cvtepu32_epi64(lo);
+            let w1 = _mm256_cvtepu32_epi64(hi);
+            _mm256_storeu_si256(out.cast::<__m256i>(), w0);
+            _mm256_storeu_si256(out.add(32).cast::<__m256i>(), w1);
+            src = src.add(8);
+            out = out.add(64);
+        }
+        rem -= 8;
+    }
+    if rem >= 4 {
+        // SAFETY: `rem >= 4` guarantees 16 bytes readable from `src` and 32 bytes writable at `out`.
+        unsafe {
+            let lo = _mm_loadu_si128(src.cast::<__m128i>());
+            let w0 = _mm256_cvtepu32_epi64(lo);
+            _mm256_storeu_si256(out.cast::<__m256i>(), w0);
+        }
+        rem -= 4;
+    }
+    let done = tokens.len() - rem;
+    for (slot, &t) in dst[done * 8..].chunks_exact_mut(8).zip(&tokens[done..]) {
+        write_le_i64_uninit(slot, i64::from(t));
+    }
+}
+
+#[inline]
+fn write_u32s_as_i64_le_uninit(dst: &mut [MaybeUninit<u8>], tokens: &[u32]) {
+    debug_assert_eq!(dst.len(), tokens.len() * 8);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if tokens.len() >= 4 && has_avx2_stage() {
+            // SAFETY: `has_avx2_stage()` confirmed AVX2 support at runtime;
+            // `dst.len() == tokens.len() * 8`.
+            unsafe {
+                widen_u32_to_i64_le_avx2(dst, tokens);
+            }
+            return;
+        }
+    }
+    for (slot, &t) in dst.chunks_exact_mut(8).zip(tokens) {
+        write_le_i64_uninit(slot, i64::from(t));
+    }
+}
+
+#[inline]
+fn fill_ramp_i64_scalar(dst: &mut [MaybeUninit<u8>], base: i64, count: usize, axes: usize) {
+    debug_assert_eq!(dst.len(), count * axes * 8);
+    if axes == 1 {
+        for (k, chunk) in dst.chunks_exact_mut(8).enumerate() {
+            write_le_i64_uninit(chunk, base.wrapping_add(k as i64));
+        }
+    } else if axes == 3 {
+        for (k, chunk) in dst.chunks_exact_mut(24).enumerate() {
+            let le = base.wrapping_add(k as i64).to_le_bytes();
+            let mut triple = [0u8; 24];
+            triple[0..8].copy_from_slice(&le);
+            triple[8..16].copy_from_slice(&le);
+            triple[16..24].copy_from_slice(&le);
+            // SAFETY: `chunk.len() == 24` and `MaybeUninit<u8>` matches `u8`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(triple.as_ptr(), chunk.as_mut_ptr().cast::<u8>(), 24);
+            }
+        }
+    } else {
+        let stride = axes * 8;
+        for (k, token_slice) in dst.chunks_exact_mut(stride).enumerate() {
+            let v = base.wrapping_add(k as i64);
+            for axis_slot in token_slice.chunks_exact_mut(8) {
+                write_le_i64_uninit(axis_slot, v);
+            }
+        }
+    }
+}
+
+#[inline]
+fn fill_ramp_i32_scalar(dst: &mut [MaybeUninit<u8>], base: i32, count: usize, axes: usize) {
+    debug_assert_eq!(dst.len(), count * axes * 4);
+    if axes == 1 {
+        for (k, chunk) in dst.chunks_exact_mut(4).enumerate() {
+            write_le_i32_uninit(chunk, base.wrapping_add(k as i32));
+        }
+    } else if axes == 3 {
+        for (k, chunk) in dst.chunks_exact_mut(12).enumerate() {
+            let le = base.wrapping_add(k as i32).to_le_bytes();
+            let mut triple = [0u8; 12];
+            triple[0..4].copy_from_slice(&le);
+            triple[4..8].copy_from_slice(&le);
+            triple[8..12].copy_from_slice(&le);
+            // SAFETY: `chunk.len() == 12` and `MaybeUninit<u8>` matches `u8`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(triple.as_ptr(), chunk.as_mut_ptr().cast::<u8>(), 12);
+            }
+        }
+    } else {
+        let stride = axes * 4;
+        for (k, token_slice) in dst.chunks_exact_mut(stride).enumerate() {
+            let v = base.wrapping_add(k as i32);
+            for axis_slot in token_slice.chunks_exact_mut(4) {
+                write_le_i32_uninit(axis_slot, v);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_ramp_i64_axis1_avx2(dst: &mut [MaybeUninit<u8>], base: i64, count: usize) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_add_epi64, _mm256_set1_epi64x, _mm256_setr_epi64x, _mm256_storeu_si256,
+    };
+
+    debug_assert_eq!(dst.len(), count * 8);
+    let vecs = count / 4;
+    let mut cur = _mm256_setr_epi64x(
+        base,
+        base.wrapping_add(1),
+        base.wrapping_add(2),
+        base.wrapping_add(3),
+    );
+    let step = _mm256_set1_epi64x(4);
+    let mut out = dst.as_mut_ptr().cast::<u8>();
+    for _ in 0..vecs {
+        // SAFETY: `vecs * 32 <= dst.len()`, so `out` is valid for an unaligned 32B store.
+        unsafe {
+            _mm256_storeu_si256(out.cast::<__m256i>(), cur);
+            out = out.add(32);
+        }
+        cur = _mm256_add_epi64(cur, step);
+    }
+    let done = vecs * 4;
+    if done < count {
+        fill_ramp_i64_scalar(
+            &mut dst[done * 8..],
+            base.wrapping_add(done as i64),
+            count - done,
+            1,
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_ramp_i64_axis3_avx2(dst: &mut [MaybeUninit<u8>], base: i64, count: usize) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_add_epi64, _mm256_permute4x64_epi64, _mm256_set1_epi64x,
+        _mm256_setr_epi64x, _mm256_storeu_si256,
+    };
+
+    debug_assert_eq!(dst.len(), count * 24);
+    let quads = count / 4;
+    let mut cur = _mm256_setr_epi64x(
+        base,
+        base.wrapping_add(1),
+        base.wrapping_add(2),
+        base.wrapping_add(3),
+    );
+    let step = _mm256_set1_epi64x(4);
+    let mut out = dst.as_mut_ptr().cast::<u8>();
+    for _ in 0..quads {
+        // Expand [a, b, c, d] -> [a,a,a,b], [b,b,c,c], [c,d,d,d] (96 bytes = 12 x i64).
+        let v0 = _mm256_permute4x64_epi64::<0x40>(cur);
+        let v1 = _mm256_permute4x64_epi64::<0xA5>(cur);
+        let v2 = _mm256_permute4x64_epi64::<0xFE>(cur);
+        // SAFETY: `quads * 96 <= dst.len()`, so `out..out+96` is valid for three unaligned 32B stores.
+        unsafe {
+            _mm256_storeu_si256(out.cast::<__m256i>(), v0);
+            _mm256_storeu_si256(out.add(32).cast::<__m256i>(), v1);
+            _mm256_storeu_si256(out.add(64).cast::<__m256i>(), v2);
+            out = out.add(96);
+        }
+        cur = _mm256_add_epi64(cur, step);
+    }
+    let done = quads * 4;
+    if done < count {
+        fill_ramp_i64_scalar(
+            &mut dst[done * 24..],
+            base.wrapping_add(done as i64),
+            count - done,
+            3,
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_ramp_i32_axis1_avx2(dst: &mut [MaybeUninit<u8>], base: i32, count: usize) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_add_epi32, _mm256_set1_epi32, _mm256_setr_epi32, _mm256_storeu_si256,
+    };
+
+    debug_assert_eq!(dst.len(), count * 4);
+    let vecs = count / 8;
+    let mut cur = _mm256_setr_epi32(
+        base,
+        base.wrapping_add(1),
+        base.wrapping_add(2),
+        base.wrapping_add(3),
+        base.wrapping_add(4),
+        base.wrapping_add(5),
+        base.wrapping_add(6),
+        base.wrapping_add(7),
+    );
+    let step = _mm256_set1_epi32(8);
+    let mut out = dst.as_mut_ptr().cast::<u8>();
+    for _ in 0..vecs {
+        // SAFETY: `vecs * 32 <= dst.len()`, so `out` is valid for an unaligned 32B store.
+        unsafe {
+            _mm256_storeu_si256(out.cast::<__m256i>(), cur);
+            out = out.add(32);
+        }
+        cur = _mm256_add_epi32(cur, step);
+    }
+    let done = vecs * 8;
+    if done < count {
+        fill_ramp_i32_scalar(
+            &mut dst[done * 4..],
+            base.wrapping_add(done as i32),
+            count - done,
+            1,
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_ramp_i32_axis3_avx2(dst: &mut [MaybeUninit<u8>], base: i32, count: usize) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_add_epi32, _mm256_permutevar8x32_epi32, _mm256_set1_epi32,
+        _mm256_setr_epi32, _mm256_storeu_si256,
+    };
+
+    debug_assert_eq!(dst.len(), count * 12);
+    let octs = count / 8;
+    let mut cur = _mm256_setr_epi32(
+        base,
+        base.wrapping_add(1),
+        base.wrapping_add(2),
+        base.wrapping_add(3),
+        base.wrapping_add(4),
+        base.wrapping_add(5),
+        base.wrapping_add(6),
+        base.wrapping_add(7),
+    );
+    let step = _mm256_set1_epi32(8);
+    let idx0 = _mm256_setr_epi32(0, 0, 0, 1, 1, 1, 2, 2);
+    let idx1 = _mm256_setr_epi32(2, 3, 3, 3, 4, 4, 4, 5);
+    let idx2 = _mm256_setr_epi32(5, 5, 6, 6, 6, 7, 7, 7);
+    let mut out = dst.as_mut_ptr().cast::<u8>();
+    for _ in 0..octs {
+        // Expand 8 x i32 -> 24 x i32 (96 bytes) via three cross-lane VPERMD permutes.
+        let v0 = _mm256_permutevar8x32_epi32(cur, idx0);
+        let v1 = _mm256_permutevar8x32_epi32(cur, idx1);
+        let v2 = _mm256_permutevar8x32_epi32(cur, idx2);
+        // SAFETY: `octs * 96 <= dst.len()`, so `out..out+96` is valid for three unaligned 32B stores.
+        unsafe {
+            _mm256_storeu_si256(out.cast::<__m256i>(), v0);
+            _mm256_storeu_si256(out.add(32).cast::<__m256i>(), v1);
+            _mm256_storeu_si256(out.add(64).cast::<__m256i>(), v2);
+            out = out.add(96);
+        }
+        cur = _mm256_add_epi32(cur, step);
+    }
+    let done = octs * 8;
+    if done < count {
+        fill_ramp_i32_scalar(
+            &mut dst[done * 12..],
+            base.wrapping_add(done as i32),
+            count - done,
+            3,
+        );
+    }
+}
+
+#[inline]
+fn fill_ramp_uninit(
+    dst: &mut [MaybeUninit<u8>],
+    base: i64,
+    count: usize,
+    axes: usize,
+    width: u64,
+    use_avx2: bool,
+) {
+    if count == 0 {
+        return;
+    }
+    if width == 8 {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 && count >= 4 {
+            if axes == 3 {
+                // SAFETY: `use_avx2` verified AVX2 support at runtime; `dst.len() == count * 24`.
+                unsafe { fill_ramp_i64_axis3_avx2(dst, base, count) };
+                return;
+            }
+            if axes == 1 {
+                // SAFETY: `use_avx2` verified AVX2 support at runtime; `dst.len() == count * 8`.
+                unsafe { fill_ramp_i64_axis1_avx2(dst, base, count) };
+                return;
+            }
+        }
+        let _ = use_avx2;
+        fill_ramp_i64_scalar(dst, base, count, axes);
+    } else {
+        let base32 = base as i32;
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 && count >= 8 {
+            if axes == 3 {
+                // SAFETY: `use_avx2` verified AVX2 support at runtime; `dst.len() == count * 12`.
+                unsafe { fill_ramp_i32_axis3_avx2(dst, base32, count) };
+                return;
+            }
+            if axes == 1 {
+                // SAFETY: `use_avx2` verified AVX2 support at runtime; `dst.len() == count * 4`.
+                unsafe { fill_ramp_i32_axis1_avx2(dst, base32, count) };
+                return;
+            }
+        }
+        let _ = use_avx2;
+        fill_ramp_i32_scalar(dst, base32, count, axes);
+    }
+}
+
+#[inline]
+fn encode_single_dense_page_table_bytes(
+    pages: &[i32],
+    page_offset: usize,
+    fill: i64,
+) -> Option<Vec<u8>> {
+    if page_offset == 0 {
+        let _ = pages.len().checked_mul(4)?;
+        return Some(encode_i32s_le_bytes(pages));
+    }
+    let slots = pages.len().checked_add(page_offset)?;
+    let nbytes = slots.checked_mul(4)?;
+    let prefix_bytes = page_offset * 4;
+    let mut out = Vec::with_capacity(nbytes);
+    {
+        let spare = &mut out.spare_capacity_mut()[..nbytes];
+        let (prefix, tail) = spare.split_at_mut(prefix_bytes);
+        if fill == 0 {
+            // SAFETY: `prefix` is valid for writes of `prefix_bytes` bytes.
+            unsafe { std::ptr::write_bytes(prefix.as_mut_ptr(), 0x00, prefix_bytes) };
+        } else if fill == -1 {
+            // SAFETY: `prefix` is valid for writes of `prefix_bytes` bytes.
+            unsafe { std::ptr::write_bytes(prefix.as_mut_ptr(), 0xFF, prefix_bytes) };
+        } else {
+            let pat = fill as i32;
+            for slot in prefix.chunks_exact_mut(4) {
+                write_le_i32_uninit(slot, pat);
+            }
+        }
+        write_i32s_le_uninit(tail, pages);
+    }
+    // SAFETY: Both `prefix` and `tail` (covering `0..nbytes`) are fully initialized.
+    unsafe {
+        out.set_len(nbytes);
+    }
+    Some(out)
+}
+
+#[inline]
+fn encode_single_prompt_tokens_bytes(tokens: &[u32], width: u64) -> Vec<u8> {
+    if width == 4 {
+        encode_u32s_le_bytes(tokens)
+    } else {
+        let nbytes = tokens.len() * 8;
+        let mut out = Vec::with_capacity(nbytes);
+        write_u32s_as_i64_le_uninit(&mut out.spare_capacity_mut()[..nbytes], tokens);
+        // SAFETY: `write_u32s_as_i64_le_uninit` initialized all `nbytes` bytes.
+        unsafe {
+            out.set_len(nbytes);
+        }
+        out
+    }
+}
+
+#[inline]
+fn encode_batched_prompt_tokens_bytes(
+    lanes: &[Lane<'_>],
+    total_tokens: usize,
+    width: u64,
+) -> Option<Vec<u8>> {
+    let nbytes = total_tokens.checked_mul(width as usize)?;
+    let mut out = Vec::with_capacity(nbytes);
+    {
+        let spare = &mut out.spare_capacity_mut()[..nbytes];
+        let mut off = 0usize;
+        if width == 4 {
+            for l in lanes {
+                let len = l.tokens.len() * 4;
+                write_u32s_le_uninit(&mut spare[off..off + len], l.tokens);
+                off += len;
+            }
+        } else {
+            for l in lanes {
+                let len = l.tokens.len() * 8;
+                write_u32s_as_i64_le_uninit(&mut spare[off..off + len], l.tokens);
+                off += len;
+            }
+        }
+        debug_assert_eq!(off, nbytes);
+    }
+    // SAFETY: Every lane's slice in `0..nbytes` was initialized (`sum(tokens.len()) == total_tokens`).
+    unsafe {
+        out.set_len(nbytes);
+    }
+    Some(out)
+}
+
+#[inline]
+fn encode_single_prompt_positions_3axis_bytes(
+    n: usize,
+    start_pos: i64,
+    width: u64,
+) -> Option<Vec<u8>> {
+    let nbytes = n.checked_mul(3)?.checked_mul(width as usize)?;
+    let mut out = Vec::with_capacity(nbytes);
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = has_avx2_stage();
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+    fill_ramp_uninit(
+        &mut out.spare_capacity_mut()[..nbytes],
+        start_pos,
+        n,
+        3,
+        width,
+        use_avx2,
+    );
+    // SAFETY: `fill_ramp_uninit` initialized all `nbytes` bytes.
+    unsafe {
+        out.set_len(nbytes);
+    }
+    Some(out)
+}
+
+#[inline]
+fn encode_batched_prompt_positions_bytes(
+    lanes: &[Lane<'_>],
+    total_tokens: usize,
+    axes: usize,
+    width: u64,
+) -> Option<Vec<u8>> {
+    let total_elems = total_tokens.checked_mul(axes)?;
+    let nbytes = total_elems.checked_mul(width as usize)?;
+    let token_bytes = axes * (width as usize);
+    let mut out = Vec::with_capacity(nbytes);
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = (axes == 1 || axes == 3) && has_avx2_stage();
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+    {
+        let spare = &mut out.spare_capacity_mut()[..nbytes];
+        let mut off = 0usize;
+        for l in lanes {
+            let count = l.tokens.len();
+            let len = count * token_bytes;
+            fill_ramp_uninit(
+                &mut spare[off..off + len],
+                l.consumed,
+                count,
+                axes,
+                width,
+                use_avx2,
+            );
+            off += len;
+        }
+        debug_assert_eq!(off, nbytes);
+    }
+    // SAFETY: Every lane's slice in `0..nbytes` was initialized (`sum(tokens.len()) == total_tokens`).
+    unsafe {
+        out.set_len(nbytes);
+    }
+    Some(out)
+}
+
+/// Encode `lanes.len()` per-lane scalar values (width 4 or 8) followed by
+/// `out_rows - lanes.len()` padding entries directly into little-endian bytes.
+/// Uses bulk uniform fills (`0x00` / `0xFF`) for zero-live and padded tails.
+#[inline]
+fn encode_submission_scalar_bytes(
+    width: u64,
+    lanes: &[Lane<'_>],
+    out_rows: usize,
+    padding: i64,
+    mut value_of: impl FnMut(&Lane<'_>) -> i64,
+) -> Option<Vec<u8>> {
+    let w = width as usize;
+    let nbytes = out_rows.checked_mul(w)?;
+    let live_n = lanes.len();
+    if live_n == 0 {
+        return Some(match padding {
+            0 => vec![0x00u8; nbytes],
+            -1 => vec![0xFFu8; nbytes],
+            _ => {
+                let mut bytes = Vec::with_capacity(nbytes);
+                if width == 8 {
+                    let pat = padding.to_le_bytes();
+                    for _ in 0..out_rows {
+                        bytes.extend_from_slice(&pat);
+                    }
+                } else {
+                    let pat = (padding as i32).to_le_bytes();
+                    for _ in 0..out_rows {
+                        bytes.extend_from_slice(&pat);
+                    }
+                }
+                bytes
+            }
+        });
+    }
+    let mut bytes = if live_n < out_rows && padding == -1 {
+        vec![0xFFu8; nbytes]
+    } else {
+        vec![0x00u8; nbytes]
+    };
+    let (live_dst, pad_dst) = bytes.split_at_mut(live_n * w);
+    if width == 8 {
+        for (slot, lane) in live_dst.chunks_exact_mut(8).zip(lanes) {
+            slot.copy_from_slice(&value_of(lane).to_le_bytes());
+        }
+        if !pad_dst.is_empty() && !matches!(padding, 0 | -1) {
+            let pat = padding.to_le_bytes();
+            for slot in pad_dst.chunks_exact_mut(8) {
+                slot.copy_from_slice(&pat);
+            }
+        }
+    } else {
+        for (slot, lane) in live_dst.chunks_exact_mut(4).zip(lanes) {
+            slot.copy_from_slice(&(value_of(lane) as i32).to_le_bytes());
+        }
+        if !pad_dst.is_empty() && !matches!(padding, 0 | -1) {
+            let pat = (padding as i32).to_le_bytes();
+            for slot in pad_dst.chunks_exact_mut(4) {
+                slot.copy_from_slice(&pat);
+            }
+        }
+    }
+    Some(bytes)
+}
+
+/// Encode an unconstrained `GrammarEnabled` buffer (`width` 1, 4, or 8):
+/// element 0 is `0`, remaining elements `1..total_elems` are `padding`.
+#[inline]
+fn encode_unconstrained_grammar_enabled_bytes(
+    width: u64,
+    total_elems: usize,
+    padding: i64,
+) -> Option<Vec<u8>> {
+    let w = width as usize;
+    let nbytes = total_elems.checked_mul(w)?;
+    if padding == 0 {
+        return Some(vec![0x00u8; nbytes]);
+    }
+    if padding == -1 {
+        let mut bytes = vec![0xFFu8; nbytes];
+        if bytes.len() >= w {
+            bytes[..w].fill(0);
+        }
+        return Some(bytes);
+    }
+    let mut bytes = Vec::with_capacity(nbytes);
+    for idx in 0..total_elems {
+        let v = if idx == 0 { 0 } else { padding };
+        match width {
+            8 => bytes.extend_from_slice(&v.to_le_bytes()),
+            4 => bytes.extend_from_slice(&(v as i32).to_le_bytes()),
+            1 => bytes.push(v as u8),
+            _ => return None,
+        }
+    }
+    Some(bytes)
 }
 
 /// One input's values, `count * row` of them, filled with `fill` where the
@@ -1741,6 +3167,11 @@ fn batched_values(
         // grammar path's explicit per-row writes still override this if it ever
         // shares a batch.
         GrammarMask => Some(vec![-1; row as usize * lanes.len()]),
+        // Text-only packed prefill carries no images; stage the sentinel
+        // `ctx.feature_slot` (`-1`) for every active submission row instead of
+        // leaving lanes `1..N` at the buffer's padding value.
+        ImageFeatureSlot => Some(vec![ctx.feature_slot; lanes.len()]),
+        EosCount => Some(lanes.iter().map(|l| l.eos_count as i64).collect()),
         _ => None,
     }
 }
@@ -1785,7 +3216,7 @@ fn row_values(
         0
     };
     // The source-slice rule belongs to the speculative graph kind; a dense or
-    // prefill page table keeps the pre- extent (`count + page_offset`) so
+    // prefill page table keeps the pre-#367 extent (`count + page_offset`) so
     // its GPU-confirmed bytes do not move with `--mtp`.
     let source_slice = page_table && contract.kind == SPECULATIVE_KIND;
     let slots = if source_slice {
@@ -1860,16 +3291,9 @@ fn row_values(
             }
         }
         ImageRightContext => {
-            // The SigLIP lane's control: with the span zeroed the tower still runs
-            // and the answer goes wrong in a specific way (their forced-causal run
-            // prints Red/Blue/Blue/Green). Keeping the control makes "the span is
-            // doing the work" a measurement rather than a claim.
-            static ZERO_RIGHT_CONTEXT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let zero = *ZERO_RIGHT_CONTEXT
-                .get_or_init(|| std::env::var_os("EMBER_ZERO_RIGHT_CONTEXT").is_some());
             let l = layout_ref(ctx, cached_layout);
             for (k, v) in l.right.iter().enumerate() {
-                put(k, if zero { 0 } else { *v });
+                put(k, *v);
             }
         }
         PageTable => {
@@ -1882,7 +3306,7 @@ fn row_values(
                 }
             } else {
                 // Dense/prefill keep the view's page offset inside the row, as
-                // the GPU-confirmed path staged it before.
+                // the GPU-confirmed path staged it before #367.
                 for (k, p) in ctx.pages.iter().enumerate() {
                     put(page_offset as usize + k, i64::from(*p));
                 }
@@ -2555,5 +3979,440 @@ mod direct_stage_parity_tests {
                 map.buffer(&b.name).map(|x| x.offset)
             );
         }
+    }
+
+    #[test]
+    fn zero_live_dp_ep_submission_stages_zero_live_rows_padded_slots_and_preserves_request_rows() {
+        let mk_buf = |name: &str, dtype: &str, shape: Vec<u64>, cap: u64, off: u64| BufferBinding {
+            name: name.to_string(),
+            device: Some("device-0".to_string()),
+            offset: Some(off),
+            capacity: cap,
+            dtype: dtype.to_string(),
+            shape,
+            arena_selector: None,
+        };
+        let plan = LoadPlan {
+            reservations: Vec::new(),
+            allocations: vec![Allocation {
+                name: "device-0".into(),
+                va: 0x2_0000_0000,
+                size: 8192,
+                declared: 8192,
+                storage: String::new(),
+                extents: 0,
+                stored: 0,
+                arena: 0,
+                memory: crate::manifest::Memory::Device,
+            }],
+            model_bytes: 0,
+            stored_bytes: 0,
+            modules: 1,
+            kernels: 1,
+            graphs: 1,
+            concurrency: 4,
+            state_pool_bytes: 0,
+            scheduler_buffers: 8,
+            buffers: vec![
+                mk_buf("live_rows", "int32", vec![1], 4, 0),
+                mk_buf("row_slot_ids", "int32", vec![4], 16, 64),
+                mk_buf("sample_enabled", "int32", vec![4], 16, 128),
+                mk_buf("query_lengths", "int32", vec![4], 16, 192),
+                mk_buf("speculative_prefix_limits", "int32", vec![4], 16, 256),
+                mk_buf("token_ids", "int32", vec![1024], 4096, 512),
+                mk_buf("request_state_rows", "int64", vec![4, 8], 256, 4608),
+                mk_buf("submission_sequence", "int64", vec![1], 8, 5120),
+            ],
+            violations: Vec::new(),
+            notes: Vec::new(),
+        };
+        let contract = GraphContract {
+            name: "packed-speculative4x8-drafts7-tokens8".to_string(),
+            kind: SPECULATIVE_KIND,
+            pending_token: None,
+            state_rows_per_request: 8,
+            draft_cursor_lag: None,
+            inputs: vec![
+                ContractInput {
+                    name: "live_rows".into(),
+                    tensor: None,
+                    source: ValueSource::LiveRows as u64,
+                    indexing: indexing::SCALAR,
+                    padding: 0,
+                    value_offset: 0,
+                },
+                ContractInput {
+                    name: "row_slot_ids".into(),
+                    tensor: None,
+                    source: ValueSource::RequestSlot as u64,
+                    indexing: indexing::SUBMISSION_ROW,
+                    padding: -1,
+                    value_offset: 0,
+                },
+                ContractInput {
+                    name: "sample_enabled".into(),
+                    tensor: None,
+                    source: ValueSource::SampleEnabled as u64,
+                    indexing: indexing::SUBMISSION_ROW,
+                    padding: 0,
+                    value_offset: 0,
+                },
+                ContractInput {
+                    name: "query_lengths".into(),
+                    tensor: None,
+                    source: ValueSource::QueryLength as u64,
+                    indexing: indexing::SUBMISSION_ROW,
+                    padding: 0,
+                    value_offset: 0,
+                },
+                ContractInput {
+                    name: "speculative_prefix_limits".into(),
+                    tensor: None,
+                    source: ValueSource::PromptToken as u64,
+                    indexing: indexing::SUBMISSION_ROW,
+                    padding: 0,
+                    value_offset: 0,
+                },
+                ContractInput {
+                    name: "token_ids".into(),
+                    tensor: None,
+                    source: ValueSource::PromptToken as u64,
+                    indexing: indexing::PACKED_TOKEN,
+                    padding: 0,
+                    value_offset: 0,
+                },
+                ContractInput {
+                    name: "request_state_rows".into(),
+                    tensor: None,
+                    source: ValueSource::LiveStateRows as u64,
+                    indexing: indexing::REQUEST_ROW,
+                    padding: 0,
+                    value_offset: 0,
+                },
+                ContractInput {
+                    name: "submission_sequence".into(),
+                    tensor: None,
+                    source: ValueSource::Constant as u64,
+                    indexing: indexing::SCALAR,
+                    padding: 0,
+                    value_offset: 0,
+                },
+            ],
+        };
+        let sampling = crate::stage::Sampling::default();
+        let ctx = StageCtx {
+            slot: -1,
+            generation: 0,
+            seq: 42,
+            tokens: &[],
+            prompt: &[],
+            positions_start: 0,
+            consumed: 0,
+            snapshot_consumed: 0,
+            pending: 0,
+            pages: &[],
+            state_slot: 0,
+            execution_rows: 8,
+            snapshot_slot: 0,
+            prefix_slot: 0,
+            concurrency: 4,
+            lanes: &[],
+            compact_request_rows: false,
+            padded_submission_rows: true,
+            cache: None,
+            image: None,
+            images: &[],
+            feature_slot: -1,
+            feature_offset: 0,
+            image_token: crate::stage::IMAGE_TOKEN,
+            audio: None,
+            audio_feature_slot: -1,
+            audio_feature_offset: 0,
+            audio_token: 0,
+            sampling: &sampling,
+            max_new_tokens: 1,
+            eos_ids: &[],
+            eos_count: 0,
+            sample: false,
+            grammar: None,
+        };
+        let planned = plan_graph(&contract, &plan, &ctx, 0);
+        assert!(
+            planned.skipped.is_empty(),
+            "zero-live DP-EP staging must not skip inputs: {:?}",
+            planned.skipped
+        );
+        let find_i32s = |name: &str| -> Vec<i32> {
+            let w = planned
+                .writes
+                .iter()
+                .find(|w| w.buffer == name)
+                .unwrap_or_else(|| panic!("missing write for {name}"));
+            w.data
+                .as_ref()
+                .unwrap()
+                .chunks_exact(4)
+                .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+        assert_eq!(find_i32s("live_rows"), vec![0]);
+        assert_eq!(find_i32s("row_slot_ids"), vec![-1, -1, -1, -1]);
+        assert_eq!(find_i32s("sample_enabled"), vec![0, 0, 0, 0]);
+        assert_eq!(find_i32s("query_lengths"), vec![0, 0, 0, 0]);
+        assert_eq!(find_i32s("speculative_prefix_limits"), vec![0, 0, 0, 0]);
+        assert!(
+            !planned
+                .writes
+                .iter()
+                .any(|w| w.buffer == "request_state_rows"),
+            "zero-live submission must never overwrite active REQUEST_ROW slots"
+        );
+    }
+
+    #[test]
+    fn avx2_stage_encoders_and_zero_mask_match_scalar_across_edge_lengths() {
+        // 1) words_all_zero across 0..=137 words with single non-zero bit at every offset.
+        for len in [0usize, 1, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64, 65, 137] {
+            let mut buf = vec![0u32; len];
+            assert!(words_all_zero(&buf), "all-zero len={len}");
+            for pos in 0..len {
+                for bit in [1u32, 1u32 << 15, 1u32 << 31] {
+                    buf[pos] = bit;
+                    assert!(!words_all_zero(&buf), "len={len} pos={pos} bit={bit:#x}");
+                }
+                buf[pos] = 0;
+            }
+        }
+
+        // 2) Single & batched prompt token encoders (width 4 & 8), including high-bit u32 values.
+        for len in [0usize, 1, 3, 4, 5, 7, 8, 9, 15, 16, 33, 129] {
+            let tokens: Vec<u32> = (0..len)
+                .map(|i| {
+                    if i % 5 == 0 {
+                        0x8000_0000u32.wrapping_add(i as u32 * 997)
+                    } else {
+                        (i as u32).wrapping_mul(131_542_391) ^ 0x55AA_1234
+                    }
+                })
+                .collect();
+            let want4: Vec<u8> = tokens
+                .iter()
+                .flat_map(|&t| (t as i32).to_le_bytes())
+                .collect();
+            let want8: Vec<u8> = tokens
+                .iter()
+                .flat_map(|&t| i64::from(t).to_le_bytes())
+                .collect();
+            assert_eq!(encode_single_prompt_tokens_bytes(&tokens, 4), want4);
+            assert_eq!(encode_single_prompt_tokens_bytes(&tokens, 8), want8);
+        }
+
+        // 3) Single 3-axis mRoPE positions (width 4 & 8) across lengths & negative start_pos.
+        for len in [0usize, 1, 3, 4, 5, 7, 8, 9, 15, 16, 31, 32, 33, 65] {
+            for start_pos in [-7i64, 0, 127, 65_535] {
+                let want8: Vec<u8> = (0..len)
+                    .flat_map(|k| {
+                        let le = start_pos.wrapping_add(k as i64).to_le_bytes();
+                        [le, le, le].into_iter().flatten()
+                    })
+                    .collect();
+                let want4: Vec<u8> = (0..len)
+                    .flat_map(|k| {
+                        let le = (start_pos.wrapping_add(k as i64) as i32).to_le_bytes();
+                        [le, le, le].into_iter().flatten()
+                    })
+                    .collect();
+                assert_eq!(
+                    encode_single_prompt_positions_3axis_bytes(len, start_pos, 8).unwrap(),
+                    want8
+                );
+                assert_eq!(
+                    encode_single_prompt_positions_3axis_bytes(len, start_pos, 4).unwrap(),
+                    want4
+                );
+            }
+        }
+
+        // 4) Batched prompt tokens + batched prompt positions (axes 1, 2, 3; width 4 & 8).
+        let t0: Vec<u32> = (0..13).map(|i| 100 + i).collect();
+        let t1: Vec<u32> = (0..37).map(|i| 0xFFFF_FF00 + i).collect();
+        let t2: Vec<u32> = vec![42];
+        let pages = [1i32, 2];
+        fn mk_lane<'a>(slot: i64, consumed: i64, tokens: &'a [u32], pages: &'a [i32]) -> Lane<'a> {
+            Lane {
+                slot,
+                generation: 1,
+                consumed,
+                pending: 0,
+                tokens,
+                pages,
+                state_slot: slot,
+                seed: 0,
+                top_k: 0,
+                sample: false,
+                eos_count: 0,
+            }
+        }
+        let lanes = [
+            mk_lane(0, 5, &t0, &pages),
+            mk_lane(1, 1024, &t1, &pages),
+            mk_lane(2, -3, &t2, &pages),
+        ];
+        let total = t0.len() + t1.len() + t2.len();
+        for width in [4u64, 8] {
+            let want_toks: Vec<u8> = lanes
+                .iter()
+                .flat_map(|l| l.tokens.iter())
+                .flat_map(|&t| {
+                    if width == 4 {
+                        (t as i32).to_le_bytes().to_vec()
+                    } else {
+                        i64::from(t).to_le_bytes().to_vec()
+                    }
+                })
+                .collect();
+            assert_eq!(
+                encode_batched_prompt_tokens_bytes(&lanes, total, width).unwrap(),
+                want_toks
+            );
+            for axes in [1usize, 2, 3] {
+                let want_pos: Vec<u8> = lanes
+                    .iter()
+                    .flat_map(|l| {
+                        (0..l.tokens.len()).flat_map(move |k| {
+                            let v = l.consumed.wrapping_add(k as i64);
+                            let bytes = if width == 4 {
+                                (v as i32).to_le_bytes().to_vec()
+                            } else {
+                                v.to_le_bytes().to_vec()
+                            };
+                            std::iter::repeat_n(bytes, axes).flatten()
+                        })
+                    })
+                    .collect();
+                assert_eq!(
+                    encode_batched_prompt_positions_bytes(&lanes, total, axes, width).unwrap(),
+                    want_pos,
+                    "axes={axes} width={width}"
+                );
+            }
+        }
+
+        // 5) Dense page table encoding with page_offset 0 and > 0 and fills 0, -1, 77.
+        let pg = [10i32, -1, 4096, 7, 99];
+        for page_offset in [0usize, 3] {
+            for fill in [0i64, -1, 77] {
+                let mut want = Vec::new();
+                for _ in 0..page_offset {
+                    want.extend_from_slice(&(fill as i32).to_le_bytes());
+                }
+                for &p in &pg {
+                    want.extend_from_slice(&p.to_le_bytes());
+                }
+                assert_eq!(
+                    encode_single_dense_page_table_bytes(&pg, page_offset, fill).unwrap(),
+                    want
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU A/B microbenchmark for stage_contract AVX2 positions, token widening, and zero-mask scan"]
+    fn bench_stage_contract_avx2_encoders() {
+        // 4,096-token chunked prefill (96 KiB 3-axis i64 positions, 32 KiB i64 tokens)
+        // stays below glibc's 128 KiB mmap threshold so allocator page faults don't
+        // swamp CPU encoding time; also measure the 993 KiB grammar zero-mask scan.
+        let n_pos = 4_096usize;
+        let tokens: Vec<u32> = (0..n_pos as u32).map(|i| i.wrapping_mul(37) ^ 17).collect();
+        // 248,320-bit grammar mask = 7,760 u32 words (31,040 B) and 993 KiB (254,208 words).
+        let zero_mask = vec![0u32; 254_208];
+
+        let pos_iters = 4_000u32;
+        let tok_iters = 8_000u32;
+        let mask_iters = 2_000u32;
+
+        // 1) 3-axis i64 mRoPE positions (4K tokens = 96 KiB): AVX2 vs scalar triple collect.
+        let mut last_new = Vec::new();
+        let mut last_old = Vec::new();
+        for _ in 0..100 {
+            last_new =
+                encode_single_prompt_positions_3axis_bytes(std::hint::black_box(n_pos), 128, 8)
+                    .unwrap();
+        }
+        let mut pos_new_ns = 0.0f64;
+        let mut pos_old_ns = 0.0f64;
+        for _ in 0..pos_iters {
+            let t0 = std::time::Instant::now();
+            last_new =
+                encode_single_prompt_positions_3axis_bytes(std::hint::black_box(n_pos), 128, 8)
+                    .unwrap();
+            std::hint::black_box(last_new.as_ptr());
+            pos_new_ns += t0.elapsed().as_secs_f64() * 1e9;
+
+            let t1 = std::time::Instant::now();
+            let n = std::hint::black_box(n_pos);
+            last_old = (0..n)
+                .map(|k| {
+                    let le = (128i64 + k as i64).to_le_bytes();
+                    let mut triple = [0u8; 24];
+                    triple[0..8].copy_from_slice(&le);
+                    triple[8..16].copy_from_slice(&le);
+                    triple[16..24].copy_from_slice(&le);
+                    triple
+                })
+                .collect::<Vec<[u8; 24]>>()
+                .into_flattened();
+            std::hint::black_box(last_old.as_ptr());
+            pos_old_ns += t1.elapsed().as_secs_f64() * 1e9;
+        }
+        let pos_new_us = pos_new_ns / (1e3 * f64::from(pos_iters));
+        let pos_old_us = pos_old_ns / (1e3 * f64::from(pos_iters));
+        assert_eq!(last_new, last_old);
+
+        // 2) u32 -> i64 token widening (4K tokens = 32 KiB): AVX2 vs scalar collect.
+        for _ in 0..100 {
+            last_new = encode_single_prompt_tokens_bytes(std::hint::black_box(&tokens), 8);
+        }
+        let mut tok_new_ns = 0.0f64;
+        let mut tok_old_ns = 0.0f64;
+        for _ in 0..tok_iters {
+            let t2 = std::time::Instant::now();
+            last_new = encode_single_prompt_tokens_bytes(std::hint::black_box(&tokens), 8);
+            std::hint::black_box(last_new.as_ptr());
+            tok_new_ns += t2.elapsed().as_secs_f64() * 1e9;
+
+            let t3 = std::time::Instant::now();
+            last_old = std::hint::black_box(&tokens)
+                .iter()
+                .map(|&t| i64::from(t).to_le_bytes())
+                .collect::<Vec<[u8; 8]>>()
+                .into_flattened();
+            std::hint::black_box(last_old.as_ptr());
+            tok_old_ns += t3.elapsed().as_secs_f64() * 1e9;
+        }
+        let tok_new_us = tok_new_ns / (1e3 * f64::from(tok_iters));
+        let tok_old_us = tok_old_ns / (1e3 * f64::from(tok_iters));
+        assert_eq!(last_new, last_old);
+
+        // 3) All-zero grammar mask scan (993 KiB): 128 B/iter AVX2 vs scalar iter().all().
+        let t4 = std::time::Instant::now();
+        for _ in 0..mask_iters {
+            assert!(words_all_zero(std::hint::black_box(&zero_mask)));
+        }
+        let mask_new_us = t4.elapsed().as_secs_f64() * 1e6 / f64::from(mask_iters);
+
+        let t5 = std::time::Instant::now();
+        for _ in 0..mask_iters {
+            assert!(std::hint::black_box(&zero_mask).iter().all(|&w| w == 0));
+        }
+        let mask_old_us = t5.elapsed().as_secs_f64() * 1e6 / f64::from(mask_iters);
+
+        eprintln!(
+            "BENCH_STAGE_CONTRACT pos4k_old_us={pos_old_us:.2} pos4k_new_us={pos_new_us:.2} pos_speedup={:.2}x | tok4k_old_us={tok_old_us:.2} tok4k_new_us={tok_new_us:.2} tok_speedup={:.2}x | mask993k_old_us={mask_old_us:.1} mask993k_new_us={mask_new_us:.1} mask_speedup={:.2}x",
+            pos_old_us / pos_new_us,
+            tok_old_us / tok_new_us,
+            mask_old_us / mask_new_us
+        );
     }
 }

@@ -93,6 +93,11 @@ fn a_prefill_that_published_into_the_record_continues_to_decode() {
     assert_eq!(lane.pending, -1, "the page keeps the consumed input");
 }
 
+/// The empty-`200` shape from the GPU receipt: the lane's `200` SSE header
+/// is already committed when the sampling prefill publishes nothing. The
+/// lane must end with one terminal frame whose code names the cause
+/// (`sampling_no_publication`), never an empty success stream and never the
+/// generic `internal_error`.
 #[test]
 fn a_no_publication_prefill_writes_a_named_terminal_frame() {
     let (server, client) = pair();
@@ -251,7 +256,7 @@ fn unpublished_decode_lanes_are_settled_without_their_siblings() {
     );
 }
 
-/// The boot-1 abort: a typed `sampling_no_publication` terminal frame is
+/// The #370 boot-1 abort: a typed `sampling_no_publication` terminal frame is
 /// part of the SSE body the world front compares byte for byte across ranks.
 /// Each rank mints its own lane id for the same streamed lane, so a message
 /// that embeds that id makes a request-local failure disagree everywhere and

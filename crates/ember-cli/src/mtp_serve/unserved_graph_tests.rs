@@ -1,5 +1,11 @@
 //! A package may declare graphs this build does not serve.
 //!
+//! Recipes #49 can add `copy-speculative{B}x{W}` rounds (kind SPECULATIVE,
+//! `draft_source = 2`) beside the MTP catalogue. Those graphs must not fail
+//! the load, must be listed at boot, and must never enter the catalog the
+//! scheduler selects from. The package-level facts they also move (the union
+//! of declared widths and a completion row wider than eight tokens) must be
+//! tolerated without changing what today's served graphs stage.
 use super::*;
 use ember_core::completion::{read_record, RecordLayout};
 use ember_core::contract::{
@@ -57,6 +63,9 @@ fn base_round(name: &str, device_prefix: bool) -> GraphContract {
     }
 }
 
+/// Recipes #49 commit 3: the forward round plus the four copy rows, exact
+/// `query_lengths` (no GPU prefix limits) and `draft_source = 2` on the
+/// execution row. The prepared contract only carries name/op/inputs.
 fn copy_round(name: &str) -> GraphContract {
     let mut graph = base_round(name, false);
     for (buffer, source) in [
@@ -112,6 +121,8 @@ fn push_plan_buffer(plan: &mut LoadPlan, name: &str, shape: &[u64], dtype: &str)
     });
 }
 
+/// A plan backing every buffer the stored inputs name, with the #49
+/// completion table: `completion_words = 16 + completion_token_capacity`.
 fn synthetic_plan(completion_words: u64) -> LoadPlan {
     let mut plan = LoadPlan {
         reservations: Vec::new(),
@@ -157,6 +168,9 @@ fn synthetic_plan(completion_words: u64) -> LoadPlan {
     plan
 }
 
+/// The #49 package-level declaration: the union of the MTP widths and the
+/// copy widths, the maximum width as the completion capacity, and a token
+/// capacity grown to cover the copy shapes.
 fn payload2_facts() -> SpecPackageFacts {
     SpecPackageFacts {
         manifest_version: 2,
@@ -201,7 +215,7 @@ fn a_package_with_copy_only_graphs_loads_and_serves_the_same_catalogue() {
     let facts = payload2_facts();
 
     let eligibility = SpeculativeCatalog::validate_package(&with_copy, &plan, &facts)
-        .expect("copy-only graphs must not refuse the package");
+        .expect("#49's copy-only graphs must not refuse the package");
     let PackageEligibility::Eligible(catalog) = eligibility else {
         panic!("a package with served MTP graphs must stay speculative: {eligibility:?}");
     };
@@ -259,7 +273,7 @@ fn a_package_with_copy_only_graphs_loads_and_serves_the_same_catalogue() {
 #[test]
 fn a_completion_table_wider_than_eight_tokens_keeps_its_declared_stride() {
     let plan = synthetic_plan(40);
-    let layout = require_abi4_records(&plan).expect("the package declares 16 + 24 words per row");
+    let layout = require_abi4_records(&plan).expect("#49 declares 16 + 24 words per row");
     assert_eq!(layout.words(), 40);
     // A 40-word completion table declares 24 token slots (`16 + 24`);
     // `RecordLayout` preserves that full declared capacity.

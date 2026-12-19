@@ -1,7 +1,7 @@
 //! The request frame: what the scheduler writes before a graph launch.
 //!
-//! Derived from a capture of the publisher's own runtime and the scheduler
-//! table in `bundle.f7`.
+//! Derived from a capture of the publisher's own runtime (`docs/08-frame.md`,
+//! `fixtures/frame-request.log`) and the scheduler table in `bundle.f7`.
 //!
 //! A frame is a list of small writes to named buffers. The names, capacities and
 //! addresses come from the manifest; the encoding comes from the capture. Both
@@ -54,6 +54,16 @@ impl Sampling {
             && self.top_k == other.top_k
     }
 
+    /// Whether any prompt-histogram penalty (`repeat_penalty`, `presence_penalty`,
+    /// or `frequency_penalty`) is active. When `false`, every GPU sampling kernel
+    /// skips the prompt histogram and neutral all-zero rows produce bit-identical
+    /// logits.
+    #[must_use]
+    #[inline]
+    pub fn has_active_penalties(&self) -> bool {
+        self.repeat_penalty != 1.0 || self.presence_penalty != 0.0 || self.frequency_penalty != 0.0
+    }
+
     /// The greedy triple: one candidate (`top_k = 1`), no nucleus cutoff
     /// (`top_p = 1`), no min-p floor. `--greedy` and a client
     /// `temperature: 0` both apply it after resolution, so the lane keeps a
@@ -67,7 +77,7 @@ impl Sampling {
 
 /// The largest `top_k` the admission wire field can hold.
 ///
-/// `admission_top_k` is an `int32` count. The resolved value comes
+/// `admission_top_k` is an `int32` count (`docs/41`). The resolved value comes
 /// from the package range (already `i32`) or the fallback clamp; this constant
 /// names the widest non-negative count a client can still ask for on a package
 /// that declares no range.
@@ -1067,6 +1077,14 @@ pub struct ResumeSpec {
 }
 
 /// Build a request frame for *any* prompt from the protocol template.
+///
+/// The template is a captured frame with one request in it; everything that
+/// depends on that request (the admission parameters, the prompt, the chunk
+/// lengths, the per-block counters) is replaced here. The template therefore
+/// behaves as a protocol constant rather than a capture of the request being
+/// served: `ember infer --prompt ... --synth` needs no capture of its own.
+/// Tokens one KV page holds when the package cannot say.
+///
 /// A package that declares a cache states this twice - `ModelContract.cache.page_tokens`
 /// and the second dimension of its cache planes, `[pages, page_tokens, kv_heads,
 /// head_dim]` - and both must be read before falling back here. The reference package

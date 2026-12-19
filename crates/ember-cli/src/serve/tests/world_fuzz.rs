@@ -1,7 +1,71 @@
+//! The mask-on world fuzzer: four simulated ranks, one real step board and one
+//! real launch gate, random lane schedules.
+//!
+//! The ticket shape (`FUZZ THE WORLD`): a wave of 8 to 32 masked live lanes,
+//! random joins and finishes at every round, and a
+//! per-rank random view of every rank-local timing input. The plan, the board,
+//! the vote and the gate are production code; the device is absent, so the
+//! gate is the execution seam a CPU test can run.
+//!
+//! Every round submits one boundary report from each rank, takes the world's
+//! fallback round when the boundary reports a join or a retirement, and then
+//! executes the plan's decode launches through [`Serving::launch`] and the
+//! shared [`crate::rank_group::RankWorld`] gate. The four rank threads must
+//! agree on the ordered graph list and on the physical lane order; a
+//! disagreement reports the seed, the four choices and the local inputs that
+//! produced them.
+//!
+//! Every seed runs from both start states. [`Start::Cold`] is the boot's first
+//! wave: a fresh world and four fresh `Serving`s, no plan yet, generation 1,
+//! gate ordinals at zero. [`Start::Warm`] first runs one complete earlier wave
+//! on every rank — eight fixed lanes, two boundaries, the second retiring all
+//! eight and admitting eight fixed replacement lanes — through the same
+//! production boundary the measured rounds use, then drops the wave's
+//! remaining lanes and calls `begin_wave(2)` so the measured schedule starts
+//! on a fresh generation. The prefix draws its lane records from its own RNG stream
+//! salted from the seed, so the measured schedule's stream is byte-identical
+//! between the two arms.
+//!
+//! Warm reaches: each rank's `plan_seq` (three after the prefix), `generation`
+//! (two), gate ordinals and the gate's prior-generation history; the step
+//! board's plan keys and two completed earlier rounds; the `begin_wave`
+//! abandon/reap hooks (on empty state, see below); and the retired physical
+//! slots 0..=7 the earlier wave used, which the measured schedule's lanes
+//! start at and reuse. It does not reach the parts of a real boot this replay
+//! has no seam for: `built` stays empty and `request_ready` false (no graph is
+//! instantiated), there is no CUDA session (nothing is staged or launched on a
+//! device), no admission through `Serving` (lanes are built directly, so they
+//! carry no prefix ticket or session-cache row), no KV pool (`replay_serving`
+//! leaves `kv_pool` empty) and no Engram delivery (the mailbox and delivery
+//! FIFO are untouched, which is also why
+//! `abandon_prepared_successor`/`reap_fenced_specs` run with nothing to
+//! abandon or reap). `submission` stays zero too: only the prefill and
+//! spec-staging paths bump it, and this harness runs neither.
+//!
+//! `SIM4_WORLD_FUZZ_START=cold|warm|both` selects the arms (default `both`),
+//! for bisecting a failure to one start state. The arms must see the same
+//! measured lane state (the prefix's rounds and gate entries are sliced off
+//! before any per-round comparison). Each arm checks its own launch list for
+//! agreement across the four ranks.
+//!
+//! The sweep is ignored by default. Run one shard with:
+//!
+//! ```text
+//! SIM4_WORLD_FUZZ_SEED=1000000 SIM4_WORLD_FUZZ_COUNT=500 \
+//! SIM4_WORLD_FUZZ_SHARD=0 SIM4_WORLD_FUZZ_SHARDS=6 \
+//!   tools/sim4 --ignored sim4_fuzz_world_schedules --nocapture
+//! ```
+//!
+//! `SIM4_WORLD_FUZZ_TRACE=1` prints every round's four choices (for replaying
+//! one seed); mismatches always print.
+
 use super::*;
 use crate::mtp_serve::{RoundKind, VerificationPolicy};
 use crate::serve::mtp::CohortKind;
 
+/// The catalog the fuzzer prices against. The checked-in gb202 manifest
+/// predates the ML8 packed catalogue, so the replay installs the graph names
+/// the mask cells run, on the fixture's bindings.
 const FUZZ_GRAPHS: [&str; 9] = [
     "speculative8x1",
     "speculative16x1",
@@ -14,6 +78,7 @@ const FUZZ_GRAPHS: [&str; 9] = [
     "packed-speculative2x4-drafts3-tokens8",
 ];
 
+/// The live-lane draws the ticket names.
 const FUZZ_LANES: [usize; 5] = [8, 12, 16, 24, 32];
 
 /// The most rounds one seed may hold.
@@ -196,6 +261,8 @@ fn fresh_lane(
     }
 }
 
+/// The catalog the replay prices: the fixture's bindings under the ML8 graph
+/// names. Built once per test; every rank clones it.
 fn fuzz_catalog() -> crate::mtp_serve::SpeculativeCatalog {
     let mut catalog = mtp_seam_catalog();
     let template = catalog.graphs[0].clone();
@@ -225,7 +292,7 @@ fn fuzz_lane(conn: &RankConn, spec: &LaneSpec) -> Live {
     let mut live = test_live(conn.lane());
     live.sink.set_slot(spec.slot);
     live.slot = spec.slot;
-    live.ids = vec![1; spec.prompt];
+    live.ids = vec![1; spec.prompt].into();
     live.budget = spec.budget as u32;
     live.out = host.lane.text.clone();
     live.pending = host.lane.pending.map(i64::from).unwrap_or(-1);
@@ -338,6 +405,9 @@ struct SkewArm {
     entry: u64,
 }
 
+/// The wide-successor arm (#998): every rank runs the window board after each
+/// steady wide round's launches; `fault` names what `rank` does late at the
+/// `board`-th one (0-based).
 #[derive(Clone, Copy, Debug)]
 struct WindowArm {
     rank: usize,
@@ -1027,7 +1097,13 @@ fn run_rank(
         ..Default::default()
     };
     serving.decode_wave = DecodeWave::Batched;
-    set_dense_test_widths(&mut serving);
+    // The gb202 contract names the dense decode ladder (decode16/8/4/2/1) the
+    // mask's dense groups price.
+    let manifest = include_bytes!("../../../../../fixtures/gb202-manifest.bin");
+    serving.contracts.model = ember_core::Metadata::parse(manifest, u64::MAX)
+        .expect("the gb202 manifest")
+        .model_contract()
+        .expect("a model contract");
     serving.begin_wave(1);
 
     let launches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1423,6 +1499,8 @@ fn env_usize(name: &str, default: usize) -> usize {
 #[test]
 fn sim4_world_fuzz_agrees_on_one_schedule() {
     let _serial = fuzz_gate_serial();
+    // This seed draws the 32-lane target, so the CI arm gates the widest
+    // shape the ticket names, not only the 16/17-lane band.
     let schedule = schedule_for(1_000_008);
     let mut cold_results: Option<Vec<Result<RankRun>>> = None;
     let mut warm_results: Option<Vec<Result<RankRun>>> = None;
@@ -1679,6 +1757,10 @@ fn sim4_world_fuzz_survives_a_wave_scoped_gate_skew() {
     }
 }
 
+/// The wide-successor arm (#998, review point 1): one rank reaches a window
+/// board only after every peer's has timed out. Every rank discards that
+/// window plan, the boundary's fresh board decides, the ranks agree on every
+/// round and the world is not aborted.
 #[test]
 fn sim4_world_fuzz_discards_a_timed_out_window_board_on_every_rank() {
     let _serial = fuzz_gate_serial();
@@ -1733,6 +1815,15 @@ fn sim4_world_fuzz_discards_a_timed_out_window_board_on_every_rank() {
     }
 }
 
+/// The C8 wedge (#998 c57006 part 3): every client hangs up while a window
+/// board's round is on the device, as at the end of a bench cell. The peers
+/// see the hang-up at that round's publication, one rank a round later. The
+/// window plan was agreed before any rank saw it, so whether the boundary
+/// installs it, or takes a fresh board with the next key, must not depend on
+/// which round a rank saw the socket close: one rank off by one key timed out
+/// the board and paired every later plan round with the wrong wave. Every
+/// rank must take the same boards, retire the lanes at the same boundary and
+/// drain the wave without an abort.
 #[test]
 fn sim4_world_fuzz_drains_a_hangup_one_rank_sees_a_round_late() {
     let _serial = fuzz_gate_serial();
@@ -1784,6 +1875,17 @@ fn sim4_world_fuzz_drains_a_hangup_one_rank_sees_a_round_late() {
     }
 }
 
+/// The sweep: every seed in the requested band, one shard at a time.
+///
+/// ```text
+/// SIM4_WORLD_FUZZ_SEED=1000000 SIM4_WORLD_FUZZ_COUNT=1000 \
+/// SIM4_WORLD_FUZZ_SHARDS=6 SIM4_WORLD_FUZZ_SHARD=0 \
+///   tools/sim4 --ignored sim4_fuzz_world_schedules --nocapture
+/// ```
+///
+/// A disagreement is printed with its seed, round, four choices and four
+/// input views; the sweep continues to the end of its band, then fails with
+/// every failing seed.
 #[test]
 #[ignore = "the mask-on world fuzzer: set SIM4_WORLD_FUZZ_SEED/COUNT and run --nocapture"]
 fn sim4_fuzz_world_schedules() {
@@ -1805,6 +1907,9 @@ fn sim4_fuzz_world_schedules() {
     let mut graph_hist: std::collections::BTreeMap<String, usize> = Default::default();
     let mut max_rounds = 0usize;
     for index in 0..count {
+        // Shards interleave; the stride samples a wider band without
+        // claiming every seed in it (the ticket's range is 1,000,000 to
+        // 1,999,999).
         let seed = seed_start + shard as u64 + index as u64 * (shards * stride) as u64;
         let schedule = schedule_for(seed);
         let mut cold_results: Option<Vec<Result<RankRun>>> = None;
@@ -1875,6 +1980,10 @@ fn sim4_fuzz_world_schedules() {
     );
     eprintln!("[ world fuzz ] live-lane histogram: {lane_hist:?}");
     eprintln!("[ world fuzz ] graph histogram: {graph_hist:?}");
+    // A regression that stopped drawing a ticket width would otherwise pass
+    // this sweep. A band of 500 seeds cannot miss any of the five targets
+    // (each has probability 1/5 per seed); shorter diagnostic runs print the
+    // histograms without the assertion.
     if count >= 500 {
         for lanes in FUZZ_LANES {
             assert!(
