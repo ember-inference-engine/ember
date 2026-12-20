@@ -4,6 +4,20 @@
 //! (wave 1, the remainder of the cache glue).
 use super::*;
 
+/// Transient capacity deferral returned by [`Serving::prefix_admit_inner_checked`]
+/// before any prefix reader pin, snapshot row, or refusal counter is mutated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::serve) enum PrefixAdmitDefer {
+    NoRow,
+    VramTierBusy,
+}
+
+impl From<PrefixNoRow> for PrefixAdmitDefer {
+    fn from(PrefixNoRow: PrefixNoRow) -> Self {
+        Self::NoRow
+    }
+}
+
 /// How admission takes a selected parked image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HostRoute {
@@ -420,8 +434,49 @@ impl Serving {
         requires_spec_checkpoint: bool,
         cache_salt: Option<crate::prefix_cache::CacheSalt>,
     ) -> Result<PrefixAdmission, PrefixNoRow> {
+        self.prefix_admit_with_cohort_arm_and_salt_vram_gate(
+            route,
+            lives,
+            lane,
+            ids,
+            budget,
+            streaming,
+            reasoning_expected,
+            images,
+            audio,
+            ownership,
+            fresh_page_base,
+            allow_hit,
+            requires_spec_checkpoint,
+            cache_salt,
+            false,
+        )
+        .map_err(|_| PrefixNoRow)
+    }
+
+    /// Variant of [`Self::prefix_admit_with_cohort_arm_and_salt`] that enforces
+    /// active-VRAM admission backpressure when `defer_on_vram_busy` is true.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prefix_admit_with_cohort_arm_and_salt_vram_gate(
+        &mut self,
+        route: PrefixRoute,
+        lives: &[Live],
+        lane: usize,
+        ids: &[u32],
+        budget: u32,
+        streaming: bool,
+        reasoning_expected: bool,
+        images: &[ember_core::VisionInputs],
+        audio: bool,
+        ownership: PrefixOwnership,
+        fresh_page_base: i64,
+        allow_hit: bool,
+        requires_spec_checkpoint: bool,
+        cache_salt: Option<crate::prefix_cache::CacheSalt>,
+        defer_on_vram_busy: bool,
+    ) -> Result<PrefixAdmission, PrefixAdmitDefer> {
         let owner = self.cache_events.begin_owner();
-        let mut result = self.prefix_admit_inner(
+        let mut result = self.prefix_admit_inner_checked(
             route,
             lives,
             lane,
@@ -437,6 +492,7 @@ impl Serving {
             requires_spec_checkpoint,
             false,
             cache_salt,
+            defer_on_vram_busy,
         );
         match result.as_mut() {
             Ok(admission) => admission.cache_owner = owner,
@@ -621,11 +677,7 @@ impl Serving {
     }
 
     /// The session-cache admission counters every successful admission moves.
-    fn note_session_admission(
-        &mut self,
-        ids: &[u32],
-        result: &Result<PrefixAdmission, PrefixNoRow>,
-    ) {
+    fn note_session_admission<E>(&mut self, ids: &[u32], result: &Result<PrefixAdmission, E>) {
         if !self.session_cache {
             return;
         }
@@ -652,6 +704,66 @@ impl Serving {
         }
     }
 
+    /// Ensure a fresh (miss/bypass) admission fits inside GDDR7 VRAM plus the
+    /// active decode-growth reserve (`vmm_active_vram_reserve_pages`) before
+    /// recording refusal/bypass metrics or reserving a snapshot row.
+    ///
+    /// Reclaims unpinned VRAM `peer_block_cache` and demotes cold idle VRAM
+    /// prefixes into L2 Host-VMM first; defers with `VramTierBusy` only when
+    /// active lanes saturate GDDR7 VRAM (`defer_on_vram_busy == !lives.is_empty()`).
+    fn ensure_fresh_vram_for_join(
+        &mut self,
+        ids_len: usize,
+        budget: u32,
+        ownership: PrefixOwnership,
+        defer_on_vram_busy: bool,
+    ) -> Result<(), PrefixAdmitDefer> {
+        if !defer_on_vram_busy {
+            return Ok(());
+        }
+        let Some(pool) = self
+            .kv_pool
+            .as_ref()
+            .filter(|p| p.has_host_vmm_tier())
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let want_pages = match ownership {
+            PrefixOwnership::Batch { .. } => {
+                pooled_admission_pages(self.page_tokens, ids_len, budget, 0, true)
+            }
+            PrefixOwnership::Single => page_count_for(self.page_tokens, ids_len, budget),
+        };
+        let mut stats = pool.tier_stats();
+        let want_vram_free = self
+            .vmm_active_vram_reserve_pages(stats)
+            .saturating_add(want_pages);
+        if stats.vram_free >= want_vram_free {
+            return Ok(());
+        }
+        if !self.peer_block_cache.is_empty() {
+            let need = want_vram_free.saturating_sub(stats.vram_free);
+            if self
+                .peer_block_cache
+                .evict_unpinned_vram(need, stats.vram_capacity as u64)
+                > 0
+            {
+                stats = pool.tier_stats();
+                if stats.vram_free >= want_vram_free {
+                    return Ok(());
+                }
+            }
+        }
+        if stats.host_vmm_free > 0 || stats.host_vmm_in_use > 0 {
+            self.reclaim_vram_to_host_vmm_for_admission(want_vram_free);
+        }
+        if pool.tier_stats().vram_free < want_vram_free {
+            return Err(PrefixAdmitDefer::VramTierBusy);
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prefix_admit_inner(
         &mut self,
@@ -671,6 +783,47 @@ impl Serving {
         opt_out: bool,
         cache_salt: Option<crate::prefix_cache::CacheSalt>,
     ) -> Result<PrefixAdmission, PrefixNoRow> {
+        self.prefix_admit_inner_checked(
+            route,
+            lives,
+            lane,
+            ids,
+            budget,
+            streaming,
+            reasoning_expected,
+            images,
+            audio,
+            ownership,
+            fresh_page_base,
+            allow_hit,
+            dense_reader,
+            opt_out,
+            cache_salt,
+            false,
+        )
+        .map_err(|_| PrefixNoRow)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prefix_admit_inner_checked(
+        &mut self,
+        route: PrefixRoute,
+        lives: &[Live],
+        lane: usize,
+        ids: &[u32],
+        budget: u32,
+        streaming: bool,
+        reasoning_expected: bool,
+        images: &[ember_core::VisionInputs],
+        audio: bool,
+        ownership: PrefixOwnership,
+        fresh_page_base: i64,
+        allow_hit: bool,
+        dense_reader: bool,
+        opt_out: bool,
+        cache_salt: Option<crate::prefix_cache::CacheSalt>,
+        defer_on_vram_busy: bool,
+    ) -> Result<PrefixAdmission, PrefixAdmitDefer> {
         // Flare's row epoch belongs to the physical request slot, so a wave
         // admitting slots 0 and 1 stages generation 1 in both rows. Every
         // caller passes that slot: the continuous boundary and the replacement
@@ -691,6 +844,7 @@ impl Serving {
         let request_slot = lane as i64;
         // Reuse off: today's inert path, no policy, no ticket, no prefix metric.
         if !self.prefix_cache {
+            self.ensure_fresh_vram_for_join(ids.len(), budget, ownership, defer_on_vram_busy)?;
             let snapshot_slot =
                 self.fresh_snapshot_slot(lives, lane, ids, budget, fresh_page_base)?;
             return Ok(fresh_prefix_admission(
@@ -723,10 +877,23 @@ impl Serving {
         } else {
             prefix_decision(route, &facts, true)
         };
-        match decision {
-            PolicyDecision::Eligible => {}
-            PolicyDecision::Bypass(_) => self.prefix_hook.note_bypass(decision.code()),
-            PolicyDecision::Refused(_) => self.prefix_hook.note_refusal(decision.code()),
+        if !decision.is_eligible() {
+            self.ensure_fresh_vram_for_join(ids.len(), budget, ownership, defer_on_vram_busy)?;
+            match decision {
+                PolicyDecision::Eligible => {}
+                PolicyDecision::Bypass(_) => self.prefix_hook.note_bypass(decision.code()),
+                PolicyDecision::Refused(_) => self.prefix_hook.note_refusal(decision.code()),
+            }
+            let snapshot_slot =
+                self.fresh_snapshot_slot(lives, lane, ids, budget, fresh_page_base)?;
+            let ticket = self.prefix_hook.grant_fresh();
+            return Ok(fresh_prefix_admission(
+                self.admission_epoch(request_slot),
+                Some(ticket),
+                snapshot_slot,
+                fresh_page_base,
+                Some(PrefixDecisionView::from_policy(decision)),
+            ));
         }
         // The wave/join admission plan owns the hit decision. A rank that
         // reported a hit its peers did not has already been outvoted; the miss
@@ -737,7 +904,8 @@ impl Serving {
         // at one admission, overriding the hit the plan allowed.
         #[cfg(test)]
         let allow_hit = crate::serve::sim4::cache_lookup_allows_hit(allow_hit);
-        if decision.is_eligible() && !allow_hit {
+        if !allow_hit {
+            self.ensure_fresh_vram_for_join(ids.len(), budget, ownership, defer_on_vram_busy)?;
             self.prefix_hook.note_refusal("plan");
             let snapshot_slot =
                 self.fresh_snapshot_slot(lives, lane, ids, budget, fresh_page_base)?;
@@ -756,429 +924,496 @@ impl Serving {
 
         // A live hit for an eligible request with complete identity and a whole,
         // page-covering cached span.
-        if decision.is_eligible() {
-            let Some(boot) = self.prefix_boot.as_ref() else {
-                self.prefix_hook.note_refusal("identity");
-                let snapshot_slot =
-                    self.fresh_snapshot_slot(lives, lane, ids, budget, fresh_page_base)?;
-                let ticket = self.prefix_hook.grant_fresh();
-                return Ok(fresh_prefix_admission(
-                    self.admission_epoch(request_slot),
-                    Some(ticket),
-                    snapshot_slot,
-                    fresh_page_base,
-                    Some(PrefixDecisionView {
-                        decision: "miss",
-                        reason: "identity",
-                    }),
-                ));
-            };
-            let render = prefix_render(reasoning_expected, &self.render);
-            // Resident and parked candidates must pass exactly the same key
-            // and arm checks. Build the metadata key with an empty token vec
-            // and borrow `ids` directly so admission never copies 170k-340k
-            // prompt tokens per rank.
-            let live = boot.key_with_salt(Vec::new(), render, cache_salt);
-            let mode = boot.mode;
-            let page_tokens = self.page_tokens.max(1);
-            let live_domain = live.domain_digest();
-            let reused = self
-                .session_cache
-                .then(|| {
-                    self.pending_resident_lookup.take().filter(|c| {
-                        c.ring_key == (self.cached.ring_id(), self.cached.epoch())
-                            && c.domain == live_domain
-                            && c.page_tokens == page_tokens
-                            && c.tokens_ptr == ids.as_ptr() as usize
-                            && c.tokens_len == ids.len()
-                            && c.dense_reader == dense_reader
-                            && c.budget == budget
-                    })
-                })
-                .flatten();
-            let (chain, mut lookup) = if let Some(cached) = reused {
-                self.pending_local_chain = None;
-                (Some(cached.chain), cached.lookup)
-            } else {
-                let precomputed_chain = self.pending_local_chain.take();
-                let chain = self.session_cache.then(|| {
-                    precomputed_chain
-                        .filter(|c| {
-                            c.block_tokens() == page_tokens
-                                && c.domain() == live_domain
-                                && c.tokens() == ids.len()
-                        })
-                        .unwrap_or_else(|| {
-                            crate::prompt_token_cache::PromptTokenCache::chain_for_mutex(
-                                &self.prompt_tokens,
-                                ids,
-                                page_tokens,
-                                live_domain,
-                            )
-                        })
-                });
-                let lookup =
-                    self.resident_prefix_lookup(&live, ids, chain.clone(), budget, dense_reader);
-                (chain, lookup)
-            };
-            let floor = lookup.index.map_or(0, |i| self.cached[i].key.span());
-            // A post-plan promotion re-admits the entry `host_restore_finish`
-            // just published. Scanning the parked tier again could select a
-            // different, older image and start a second restore while the
-            // first entry is being pinned; the resident lookup above already
-            // names the only hit this admission may consume.
-            if let Some(live_chain) = chain
-                .as_ref()
-                .filter(|_| !self.suppress_host_candidate && floor < ids.len())
-            {
-                let exact = self.prefix_exact(true);
-                let candidate = self.select_best_host_candidate(
-                    &live,
-                    ids,
-                    live_chain,
-                    floor,
-                    mode,
-                    dense_reader,
-                    exact,
-                );
-                if let Some((span, id, origin, arm)) = candidate {
-                    let route = host_restore_route(
-                        self.host_restore_defer,
-                        self.host_candidate_bytes(id).unwrap_or(u64::MAX),
-                        self.host_restore_quantum(),
-                    );
-                    match route {
-                        HostRoute::Paced => {
-                            // A continuous join may not block the world on a
-                            // multi-quantum synchronous copy. Enqueue a
-                            // per-lane paced ticket; the scheduler feeds one
-                            // bounded quantum per real decode round in FIFO
-                            // order and the step plan's all-Ready vote
-                            // authorises promotion. The lane's sentinel slot
-                            // keeps every ordinary prefix path from naming a
-                            // row that is not published yet.
-                            if self.host_restore_begin(id, request_slot, lives) {
-                                return Ok(PrefixAdmission {
-                                    resume: crate::contract_stage::Resume {
-                                        prefix_len: span,
-                                        prefix_slot: HOST_RETURN_PENDING_SLOT,
-                                        snapshot_slot: HOST_RETURN_PENDING_SLOT,
-                                        generation: self.admission_epoch(request_slot),
-                                        page_base: fresh_page_base,
-                                    },
-                                    ticket: None,
-                                    view: Some(PrefixDecisionView::hit()),
-                                    checkpoint_arm: Some(arm),
-                                    host_origin: Some(origin),
-                                    cache_owner: 0,
-                                });
-                            }
-                            // A refused preparation can still have retired idle
-                            // entries trying to reserve pages. Its previous
-                            // resident deque index is no longer safe to consume.
-                            lookup = self.resident_prefix_lookup(
-                                &live,
-                                ids,
-                                chain.clone(),
-                                budget,
-                                dense_reader,
-                            );
-                        }
-                        HostRoute::Sync => {
-                            // Non-join admissions (wave start, single request,
-                            // C1) have no decoding peers to protect, and an
-                            // image within one paced quantum costs a join no
-                            // more than one paced slice. Either restores here,
-                            // beside any pending paced tickets.
-                            //
-                            // Even a failed upload may have reclaimed idle
-                            // entries. Never keep a deque index across the
-                            // reservation. The host record is only offered when
-                            // the world can vote on the same fenced origin; the
-                            // second lookup sees the restored entry or leaves
-                            // the miss it already had.
-                            self.host_restore(id, lives);
-                            lookup = self.resident_prefix_lookup(
-                                &live,
-                                ids,
-                                chain.clone(),
-                                budget,
-                                dense_reader,
-                            );
-                        }
-                    }
-                }
-            }
-            if let Some(reason) = self
-                .prefix_boot
-                .as_ref()
-                .and_then(|boot| boot.unknown_reason())
-            {
-                self.prefix_hook.note_refusal(reason);
-            } else {
-                let mut miss_reason = lookup.reason;
-                if let Some(index) = lookup.index {
-                    // The cached entry owns only its stored prefix pages. The
-                    // request's longer window is read from that source and its
-                    // suffix is owned independently: `lease_admission` validates
-                    // it against live lanes and the backing, and evicts only
-                    // entries whose stored bytes it actually overwrites.
-                    let source = &self.cached[index];
-                    let window = restore_destination(
-                        source,
-                        ids.len(),
-                        budget,
-                        self.page_tokens,
-                        self.backed_pages(),
-                        self.prefix_exact(true),
-                    );
-                    // The source's own snapshot state is what this restore
-                    // reads: no destination page may alias it. A pooled entry
-                    // has an id list rather than a range, and it intersects a
-                    // live lane only if both leases name the same id -- which
-                    // the pool cannot grant twice. Checked before pinning so a
-                    // rejected hit releases nothing.
-                    let source_pooled = source.pooled();
-                    let source_state_conflicts = window.is_none_or(|window| {
-                        if source_pooled {
-                            // Dedicated snapshot rows have no KV alias, and the
-                            // composed page list is the source's own ids plus a
-                            // disjoint suffix.
-                            false
-                        } else {
-                            range_overlaps_alias(
-                                window.page_base,
-                                window.total_pages,
-                                &source.snapshot_pages,
-                            )
-                        }
-                    });
-                    // A pooled source is an exact id list, so the legacy
-                    // base/page window arithmetic does not apply. No other
-                    // lane can own a source id: the entry holds those ids
-                    // through its own lease, and every live lease is disjoint.
-                    // A hit's composed window starts with the ids of the entry
-                    // it restores (read-only); only its suffix lease is owned.
-                    // Comparing the source against the whole composed list made
-                    // a lane reading a shared head look like the head's owner,
-                    // so the next conversation with that head was refused as
-                    // `window_overlap` and prefilled it (the C4 misses).
-                    // Compare the owned suffix only; the id check remains as a
-                    // pool-alias defence. A legacy source still needs the whole
-                    // destination window checked against the wave (M3).
-                    let lane_conflicts = if source_pooled {
-                        let total_lane_pages: usize = lives
-                            .iter()
-                            .filter(|lane| !lane.pages.is_empty())
-                            .map(|lane| live_owned_pages(lane, self.page_tokens).len())
-                            .sum();
-                        if total_lane_pages == 0 || source.pages.is_empty() {
-                            false
-                        } else if source.pages.len().saturating_mul(total_lane_pages) <= 256 {
-                            lives.iter().any(|lane| {
-                                !lane.pages.is_empty()
-                                    && source.owns_any(live_owned_pages(lane, self.page_tokens))
-                            })
-                        } else {
-                            let owned = PageIdSet::from_slice(&source.pages);
-                            lives.iter().any(|lane| {
-                                !lane.pages.is_empty()
-                                    && live_owned_pages(lane, self.page_tokens)
-                                        .iter()
-                                        .any(|&page| owned.contains(page))
-                            })
-                        }
-                    } else {
-                        let live_windows: Vec<(i64, usize)> = lives
-                            .iter()
-                            .map(|lane| {
-                                let pages = if lane.pages.is_empty() {
-                                    page_count_for(self.page_tokens, lane.ids.len(), lane.budget)
-                                } else {
-                                    lane.pages.len()
-                                };
-                                (lane.resume.page_base, pages)
-                            })
-                            .collect();
-                        // A hit may be adjacent to a live lane, but it may not
-                        // share a page with one: the whole destination window
-                        // (restored prefix plus its new suffix) is a lease this
-                        // admission will stage. When that window conflicts,
-                        // take the miss path and let placement find a free
-                        // base; a valid request must not become
-                        // `503 page_lease_busy` merely because a cached entry
-                        // sits next to another lane's live range.
-                        window.is_some_and(|window| {
-                            restore_window_overlaps_live(&window, &live_windows)
-                                || live_windows.iter().any(|&(base, pages)| {
-                                    range_overlaps_alias(base, pages, &source.snapshot_pages)
-                                })
-                        })
-                    };
-                    if let Some(window) = window {
-                        if source_state_conflicts {
-                            miss_reason = "aliased_pages";
-                        } else if lane_conflicts {
-                            // The source is not pinned; its destination window
-                            // overlaps an already-admitted lane on a static
-                            // boot, or a pooled lane's owned suffix names an id
-                            // the source's lease already holds (a pool alias).
-                            // Naming this `in_use` conflated it with the
-                            // pinned-source refusal and made receipts
-                            // unattributable.
-                            miss_reason = "window_overlap";
-                        } else {
-                            // Promote any `HostVmm`-demoted pages in this hit's
-                            // chain back into GDDR7 VRAM before claiming `in_use`
-                            // (preserving the urgent VRAM reserve plus this
-                            // request's upcoming suffix pages).
-                            if source_pooled {
-                                let suffix_pages = window
-                                    .total_pages
-                                    .saturating_sub(self.cached[index].pages.len());
-                                self.promote_cached_chain_on_hit(index, suffix_pages);
-                            }
-                            // Promote and pin before allocating: `alloc_slot_for`
-                            // may reclaim the row it returns, and it must never
-                            // take this source.
-                            let shared_read = self.cached[index].in_use;
-                            let reuse_row = self.hit_reuses_entry_row(
-                                &self.cached[index],
-                                shared_read,
-                                route,
-                                ownership,
-                            );
-                            if shared_read {
-                                self.metrics.session_shared_reads += 1;
-                            }
-                            self.prefix_seq += 1;
-                            let hit_seq = self.prefix_seq;
-                            let hit_now_ms = self.cache_now_ms();
-                            let (
-                                slot,
-                                len,
-                                checkpoint_arm,
-                                host_origin,
-                                was_reply,
-                                entry_seq,
-                                entry_page_base,
-                            ) = self.cached.promote_hit_to_front(
-                                index,
-                                &mut self.resident_chain_index,
-                                |entry| {
-                                    entry.claim_reader();
-                                    entry.mark_reused();
-                                    // The entry's own row is this request's destination:
-                                    // no second reader may attach until the finalizer
-                                    // commits the extension (or invalidates the entry).
-                                    entry.row_reuse_inflight = reuse_row;
-                                    entry.last_used = hit_seq;
-                                    entry.last_active_ms = hit_now_ms;
-                                    (
-                                        entry.slot,
-                                        entry.key.span(),
-                                        entry.arm,
-                                        entry.host_origin,
-                                        entry.is_reply(),
-                                        entry.seq,
-                                        entry
-                                            .pages
-                                            .first()
-                                            .map_or(entry.page_base.max(0), |p| i64::from(*p)),
-                                    )
-                                },
-                            );
-                            self.host_tier.record_prefix_hit(entry_seq);
-                            let page_base = if source_pooled {
-                                entry_page_base
-                            } else {
-                                window.page_base
-                            };
-                            // A continued reply leaf frees its exact parent's
-                            // row before this turn takes its destination row.
-                            if !reuse_row {
-                                self.take_over_continued_reply(slot);
-                            }
-                            let destination = if reuse_row {
-                                self.metrics.session_row_reuses += 1;
-                                Some(slot)
-                            } else {
-                                self.alloc_slot_for(lives, ids, budget, page_base)
-                            };
-                            if let Some(snapshot_slot) = destination {
-                                if was_reply {
-                                    self.reply_continue_gate.note_hit();
-                                }
-                                let ticket = self.prefix_hook.grant_hit();
-                                return Ok(PrefixAdmission {
-                                    resume: crate::contract_stage::Resume {
-                                        prefix_len: len,
-                                        prefix_slot: slot,
-                                        snapshot_slot,
-                                        generation: self.admission_epoch(request_slot),
-                                        page_base,
-                                    },
-                                    ticket: Some(ticket),
-                                    view: Some(PrefixDecisionView::hit()),
-                                    checkpoint_arm: Some(checkpoint_arm),
-                                    host_origin,
-                                    cache_owner: 0,
-                                });
-                            }
-                            // No alias row for the hit's destination: release the
-                            // source and run the full prefill instead of a 503.
-                            // This is main's `cache_hit` fallback, now with the
-                            // ticket closed truthfully as a miss.
-                            self.release_prefix(slot);
-                            self.prefix_hook.note_refusal("snapshot_capacity");
-                            let snapshot_slot = self.fresh_snapshot_slot(
-                                lives,
-                                lane,
-                                ids,
-                                budget,
-                                fresh_page_base,
-                            )?;
-                            let ticket = self.prefix_hook.grant_fresh();
-                            return Ok(fresh_prefix_admission(
-                                self.admission_epoch(request_slot),
-                                Some(ticket),
-                                snapshot_slot,
-                                fresh_page_base,
-                                Some(PrefixDecisionView {
-                                    decision: "miss",
-                                    reason: "snapshot_capacity",
-                                }),
-                            ));
-                        }
-                    } else {
-                        miss_reason = "page_window";
-                    }
-                }
-                self.prefix_hook.note_refusal(miss_reason);
-                let snapshot_slot =
-                    self.fresh_snapshot_slot(lives, lane, ids, budget, fresh_page_base)?;
-                let ticket = self.prefix_hook.grant_fresh();
-                let view = PrefixDecisionView {
+        let Some(boot) = self.prefix_boot.as_ref() else {
+            self.ensure_fresh_vram_for_join(ids.len(), budget, ownership, defer_on_vram_busy)?;
+            self.prefix_hook.note_refusal("identity");
+            let snapshot_slot =
+                self.fresh_snapshot_slot(lives, lane, ids, budget, fresh_page_base)?;
+            let ticket = self.prefix_hook.grant_fresh();
+            return Ok(fresh_prefix_admission(
+                self.admission_epoch(request_slot),
+                Some(ticket),
+                snapshot_slot,
+                fresh_page_base,
+                Some(PrefixDecisionView {
                     decision: "miss",
-                    reason: miss_reason,
-                };
-                return Ok(fresh_prefix_admission(
-                    self.admission_epoch(request_slot),
-                    Some(ticket),
-                    snapshot_slot,
-                    fresh_page_base,
-                    Some(view),
-                ));
+                    reason: "identity",
+                }),
+            ));
+        };
+        let render = prefix_render(reasoning_expected, &self.render);
+        // Resident and parked candidates must pass exactly the same key
+        // and arm checks. Build the metadata key with an empty token vec
+        // and borrow `ids` directly so admission never copies 170k-340k
+        // prompt tokens per rank.
+        let live = boot.key_with_salt(Vec::new(), render, cache_salt);
+        let mode = boot.mode;
+        let page_tokens = self.page_tokens.max(1);
+        let live_domain = live.domain_digest();
+        let reused = self
+            .session_cache
+            .then(|| {
+                self.pending_resident_lookup.take().filter(|c| {
+                    c.ring_key == (self.cached.ring_id(), self.cached.epoch())
+                        && c.domain == live_domain
+                        && c.page_tokens == page_tokens
+                        && c.tokens_ptr == ids.as_ptr() as usize
+                        && c.tokens_len == ids.len()
+                        && c.dense_reader == dense_reader
+                        && c.budget == budget
+                })
+            })
+            .flatten();
+        let (chain, mut lookup) = if let Some(cached) = reused {
+            self.pending_local_chain = None;
+            (Some(cached.chain), cached.lookup)
+        } else {
+            let precomputed_chain = self.pending_local_chain.take();
+            let chain = self.session_cache.then(|| {
+                precomputed_chain
+                    .filter(|c| {
+                        c.block_tokens() == page_tokens
+                            && c.domain() == live_domain
+                            && c.tokens() == ids.len()
+                    })
+                    .unwrap_or_else(|| {
+                        crate::prompt_token_cache::PromptTokenCache::chain_for_mutex(
+                            &self.prompt_tokens,
+                            ids,
+                            page_tokens,
+                            live_domain,
+                        )
+                    })
+            });
+            let lookup =
+                self.resident_prefix_lookup(&live, ids, chain.clone(), budget, dense_reader);
+            (chain, lookup)
+        };
+        let floor = lookup.index.map_or(0, |i| self.cached[i].key.span());
+        // A post-plan promotion re-admits the entry `host_restore_finish`
+        // just published. Scanning the parked tier again could select a
+        // different, older image and start a second restore while the
+        // first entry is being pinned; the resident lookup above already
+        // names the only hit this admission may consume.
+        if let Some(live_chain) = chain
+            .as_ref()
+            .filter(|_| !self.suppress_host_candidate && floor < ids.len())
+        {
+            let exact = self.prefix_exact(true);
+            let candidate = self.select_best_host_candidate(
+                &live,
+                ids,
+                live_chain,
+                floor,
+                mode,
+                dense_reader,
+                exact,
+            );
+            if let Some((span, id, origin, arm)) = candidate {
+                let route = host_restore_route(
+                    self.host_restore_defer,
+                    self.host_candidate_bytes(id).unwrap_or(u64::MAX),
+                    self.host_restore_quantum(),
+                );
+                match route {
+                    HostRoute::Paced => {
+                        // A continuous join may not block the world on a
+                        // multi-quantum synchronous copy. Enqueue a
+                        // per-lane paced ticket; the scheduler feeds one
+                        // bounded quantum per real decode round in FIFO
+                        // order and the step plan's all-Ready vote
+                        // authorises promotion. The lane's sentinel slot
+                        // keeps every ordinary prefix path from naming a
+                        // row that is not published yet.
+                        if self.host_restore_begin(id, request_slot, lives) {
+                            return Ok(PrefixAdmission {
+                                resume: crate::contract_stage::Resume {
+                                    prefix_len: span,
+                                    prefix_slot: HOST_RETURN_PENDING_SLOT,
+                                    snapshot_slot: HOST_RETURN_PENDING_SLOT,
+                                    generation: self.admission_epoch(request_slot),
+                                    page_base: fresh_page_base,
+                                },
+                                ticket: None,
+                                view: Some(PrefixDecisionView::hit()),
+                                checkpoint_arm: Some(arm),
+                                host_origin: Some(origin),
+                                cache_owner: 0,
+                            });
+                        }
+                        // A refused preparation can still have retired idle
+                        // entries trying to reserve pages. Its previous
+                        // resident deque index is no longer safe to consume.
+                        lookup = self.resident_prefix_lookup(
+                            &live,
+                            ids,
+                            chain.clone(),
+                            budget,
+                            dense_reader,
+                        );
+                    }
+                    HostRoute::Sync => {
+                        // Non-join admissions (wave start, single request,
+                        // C1) have no decoding peers to protect, and an
+                        // image within one paced quantum costs a join no
+                        // more than one paced slice. Either restores here,
+                        // beside any pending paced tickets.
+                        //
+                        // Even a failed upload may have reclaimed idle
+                        // entries. Never keep a deque index across the
+                        // reservation. The host record is only offered when
+                        // the world can vote on the same fenced origin; the
+                        // second lookup sees the restored entry or leaves
+                        // the miss it already had.
+                        self.host_restore(id, lives);
+                        lookup = self.resident_prefix_lookup(
+                            &live,
+                            ids,
+                            chain.clone(),
+                            budget,
+                            dense_reader,
+                        );
+                    }
+                }
             }
         }
+        if let Some(reason) = self
+            .prefix_boot
+            .as_ref()
+            .and_then(|boot| boot.unknown_reason())
+        {
+            self.ensure_fresh_vram_for_join(ids.len(), budget, ownership, defer_on_vram_busy)?;
+            self.prefix_hook.note_refusal(reason);
+            let snapshot_slot =
+                self.fresh_snapshot_slot(lives, lane, ids, budget, fresh_page_base)?;
+            let ticket = self.prefix_hook.grant_fresh();
+            return Ok(fresh_prefix_admission(
+                self.admission_epoch(request_slot),
+                Some(ticket),
+                snapshot_slot,
+                fresh_page_base,
+                Some(PrefixDecisionView::from_policy(decision)),
+            ));
+        }
+        let mut miss_reason = lookup.reason;
+        if let Some(index) = lookup.index {
+            // The cached entry owns only its stored prefix pages. The
+            // request's longer window is read from that source and its
+            // suffix is owned independently: `lease_admission` validates
+            // it against live lanes and the backing, and evicts only
+            // entries whose stored bytes it actually overwrites.
+            let source = &self.cached[index];
+            let window = restore_destination(
+                source,
+                ids.len(),
+                budget,
+                self.page_tokens,
+                self.backed_pages(),
+                self.prefix_exact(true),
+            );
+            // The source's own snapshot state is what this restore
+            // reads: no destination page may alias it. A pooled entry
+            // has an id list rather than a range, and it intersects a
+            // live lane only if both leases name the same id -- which
+            // the pool cannot grant twice. Checked before pinning so a
+            // rejected hit releases nothing.
+            let source_pooled = source.pooled();
+            let source_state_conflicts = window.is_none_or(|window| {
+                if source_pooled {
+                    // Dedicated snapshot rows have no KV alias, and the
+                    // composed page list is the source's own ids plus a
+                    // disjoint suffix.
+                    false
+                } else {
+                    range_overlaps_alias(
+                        window.page_base,
+                        window.total_pages,
+                        &source.snapshot_pages,
+                    )
+                }
+            });
+            // A pooled source is an exact id list, so the legacy
+            // base/page window arithmetic does not apply. No other
+            // lane can own a source id: the entry holds those ids
+            // through its own lease, and every live lease is disjoint.
+            // A hit's composed window starts with the ids of the entry
+            // it restores (read-only); only its suffix lease is owned.
+            // Comparing the source against the whole composed list made
+            // a lane reading a shared head look like the head's owner,
+            // so the next conversation with that head was refused as
+            // `window_overlap` and prefilled it (the C4 misses).
+            // Compare the owned suffix only; the id check remains as a
+            // pool-alias defence. A legacy source still needs the whole
+            // destination window checked against the wave (M3).
+            let lane_conflicts = if source_pooled {
+                let total_lane_pages: usize = lives
+                    .iter()
+                    .filter(|lane| !lane.pages.is_empty())
+                    .map(|lane| live_owned_pages(lane, self.page_tokens).len())
+                    .sum();
+                if total_lane_pages == 0 || source.pages.is_empty() {
+                    false
+                } else if source.pages.len().saturating_mul(total_lane_pages) <= 256 {
+                    lives.iter().any(|lane| {
+                        !lane.pages.is_empty()
+                            && source.owns_any(live_owned_pages(lane, self.page_tokens))
+                    })
+                } else {
+                    let owned = PageIdSet::from_slice(&source.pages);
+                    lives.iter().any(|lane| {
+                        !lane.pages.is_empty()
+                            && live_owned_pages(lane, self.page_tokens)
+                                .iter()
+                                .any(|&page| owned.contains(page))
+                    })
+                }
+            } else {
+                let live_windows: Vec<(i64, usize)> = lives
+                    .iter()
+                    .map(|lane| {
+                        let pages = if lane.pages.is_empty() {
+                            page_count_for(self.page_tokens, lane.ids.len(), lane.budget)
+                        } else {
+                            lane.pages.len()
+                        };
+                        (lane.resume.page_base, pages)
+                    })
+                    .collect();
+                // A hit may be adjacent to a live lane, but it may not
+                // share a page with one: the whole destination window
+                // (restored prefix plus its new suffix) is a lease this
+                // admission will stage. When that window conflicts,
+                // take the miss path and let placement find a free
+                // base; a valid request must not become
+                // `503 page_lease_busy` merely because a cached entry
+                // sits next to another lane's live range.
+                window.is_some_and(|window| {
+                    restore_window_overlaps_live(&window, &live_windows)
+                        || live_windows.iter().any(|&(base, pages)| {
+                            range_overlaps_alias(base, pages, &source.snapshot_pages)
+                        })
+                })
+            };
+            if let Some(window) = window {
+                if source_state_conflicts {
+                    miss_reason = "aliased_pages";
+                } else if lane_conflicts {
+                    // The source is not pinned; its destination window
+                    // overlaps an already-admitted lane on a static
+                    // boot, or a pooled lane's owned suffix names an id
+                    // the source's lease already holds (a pool alias).
+                    // Naming this `in_use` conflated it with the
+                    // pinned-source refusal and made receipts
+                    // unattributable.
+                    miss_reason = "window_overlap";
+                } else {
+                    // Promote any `HostVmm`-demoted pages in this hit's
+                    // chain back into GDDR7 VRAM before claiming `in_use`
+                    // (preserving the urgent VRAM reserve plus this
+                    // request's upcoming suffix pages). Batch lanes grow
+                    // pages incrementally (`pooled_admission_pages`), so
+                    // reserve the actual admission quantum rather than
+                    // the full `max_tokens` decode ceiling. May evict
+                    // cold idle L2 Host-VMM entries when Host-VMM is
+                    // full, so refresh `index` from the returned position.
+                    let suffix_pages = if source_pooled {
+                        match ownership {
+                            PrefixOwnership::Batch { .. } => pooled_admission_pages(
+                                self.page_tokens,
+                                ids.len(),
+                                budget,
+                                self.cached[index].pages.len(),
+                                true,
+                            ),
+                            PrefixOwnership::Single => window
+                                .total_pages
+                                .saturating_sub(self.cached[index].pages.len()),
+                        }
+                    } else {
+                        0
+                    };
+                    let mut index = if source_pooled {
+                        self.promote_cached_chain_on_hit_gated(
+                            index,
+                            suffix_pages,
+                            defer_on_vram_busy,
+                        )
+                    } else {
+                        index
+                    };
+                    // Active-VRAM admission backpressure: Host-NUMA VMM
+                    // is an L2 warm cache for idle sessions, never active
+                    // prefill/decode overflow while other lanes are live.
+                    // Defer cleanly BEFORE pinning `in_use` or recording
+                    // hit/refusal counters if this hit still carries any
+                    // `HostVmm` page or GDDR7 VRAM cannot cover its
+                    // suffix plus the active decode-growth reserve.
+                    if defer_on_vram_busy && source_pooled {
+                        if let Some(pool) = self
+                            .kv_pool
+                            .as_ref()
+                            .filter(|p| p.has_host_vmm_tier())
+                            .cloned()
+                        {
+                            let mut stats = pool.tier_stats();
+                            let vram_boundary = stats.vram_capacity as u64;
+                            let total_capacity =
+                                stats.vram_capacity.saturating_add(stats.host_vmm_capacity) as u64;
+                            let still_has_host_vmm = self.cached[index].pages.iter().any(|&p| {
+                                u64::try_from(p)
+                                    .is_ok_and(|pid| pid >= vram_boundary && pid < total_capacity)
+                            });
+                            if still_has_host_vmm
+                                || self.cached_chain_has_unsettled_vmm_promotion(index)
+                            {
+                                return Err(PrefixAdmitDefer::VramTierBusy);
+                            }
+                            let want_vram_free = self
+                                .vmm_active_vram_reserve_pages(stats)
+                                .saturating_add(suffix_pages);
+                            if stats.vram_free < want_vram_free {
+                                index = self.reclaim_vram_to_host_vmm_excluding_chain(
+                                    index,
+                                    want_vram_free,
+                                );
+                                stats = pool.tier_stats();
+                                if stats.vram_free < want_vram_free {
+                                    return Err(PrefixAdmitDefer::VramTierBusy);
+                                }
+                            }
+                        }
+                    }
+                    // Promote and pin before allocating: `alloc_slot_for`
+                    // may reclaim the row it returns, and it must never
+                    // take this source.
+                    let shared_read = self.cached[index].in_use;
+                    let reuse_row = self.hit_reuses_entry_row(
+                        &self.cached[index],
+                        shared_read,
+                        route,
+                        ownership,
+                    );
+                    if shared_read {
+                        self.metrics.session_shared_reads += 1;
+                    }
+                    self.prefix_seq += 1;
+                    let hit_seq = self.prefix_seq;
+                    let hit_now_ms = self.cache_now_ms();
+                    let (
+                        slot,
+                        len,
+                        checkpoint_arm,
+                        host_origin,
+                        was_reply,
+                        entry_seq,
+                        entry_page_base,
+                    ) = self.cached.promote_hit_to_front(
+                        index,
+                        &mut self.resident_chain_index,
+                        |entry| {
+                            entry.claim_reader();
+                            entry.mark_reused();
+                            // The entry's own row is this request's destination:
+                            // no second reader may attach until the finalizer
+                            // commits the extension (or invalidates the entry).
+                            entry.row_reuse_inflight = reuse_row;
+                            entry.last_used = hit_seq;
+                            entry.last_active_ms = hit_now_ms;
+                            (
+                                entry.slot,
+                                entry.key.span(),
+                                entry.arm,
+                                entry.host_origin,
+                                entry.is_reply(),
+                                entry.seq,
+                                entry
+                                    .pages
+                                    .first()
+                                    .map_or(entry.page_base.max(0), |p| i64::from(*p)),
+                            )
+                        },
+                    );
+                    self.host_tier.record_prefix_hit(entry_seq);
+                    let page_base = if source_pooled {
+                        entry_page_base
+                    } else {
+                        window.page_base
+                    };
+                    // A continued reply leaf frees its exact parent's
+                    // row before this turn takes its destination row.
+                    if !reuse_row {
+                        self.take_over_continued_reply(slot);
+                    }
+                    let destination = if reuse_row {
+                        self.metrics.session_row_reuses += 1;
+                        Some(slot)
+                    } else {
+                        self.alloc_slot_for(lives, ids, budget, page_base)
+                    };
+                    if let Some(snapshot_slot) = destination {
+                        if was_reply {
+                            self.reply_continue_gate.note_hit();
+                        }
+                        let ticket = self.prefix_hook.grant_hit();
+                        return Ok(PrefixAdmission {
+                            resume: crate::contract_stage::Resume {
+                                prefix_len: len,
+                                prefix_slot: slot,
+                                snapshot_slot,
+                                generation: self.admission_epoch(request_slot),
+                                page_base,
+                            },
+                            ticket: Some(ticket),
+                            view: Some(PrefixDecisionView::hit()),
+                            checkpoint_arm: Some(checkpoint_arm),
+                            host_origin,
+                            cache_owner: 0,
+                        });
+                    }
+                    // No alias row for the hit's destination: release the
+                    // source and run the full prefill instead of a 503.
+                    // This is main's `cache_hit` fallback, now with the
+                    // ticket closed truthfully as a miss.
+                    self.release_prefix(slot);
+                    self.ensure_fresh_vram_for_join(
+                        ids.len(),
+                        budget,
+                        ownership,
+                        defer_on_vram_busy,
+                    )?;
+                    self.prefix_hook.note_refusal("snapshot_capacity");
+                    let snapshot_slot =
+                        self.fresh_snapshot_slot(lives, lane, ids, budget, fresh_page_base)?;
+                    let ticket = self.prefix_hook.grant_fresh();
+                    return Ok(fresh_prefix_admission(
+                        self.admission_epoch(request_slot),
+                        Some(ticket),
+                        snapshot_slot,
+                        fresh_page_base,
+                        Some(PrefixDecisionView {
+                            decision: "miss",
+                            reason: "snapshot_capacity",
+                        }),
+                    ));
+                }
+            } else {
+                miss_reason = "page_window";
+            }
+        }
+        self.ensure_fresh_vram_for_join(ids.len(), budget, ownership, defer_on_vram_busy)?;
+        self.prefix_hook.note_refusal(miss_reason);
         let snapshot_slot = self.fresh_snapshot_slot(lives, lane, ids, budget, fresh_page_base)?;
         let ticket = self.prefix_hook.grant_fresh();
+        let view = PrefixDecisionView {
+            decision: "miss",
+            reason: miss_reason,
+        };
         Ok(fresh_prefix_admission(
             self.admission_epoch(request_slot),
             Some(ticket),
             snapshot_slot,
             fresh_page_base,
-            Some(PrefixDecisionView::from_policy(decision)),
+            Some(view),
         ))
     }
 

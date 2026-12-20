@@ -2685,8 +2685,7 @@ impl Serving {
             // confidence forecast uses the pre-round count instead
             // (`helios/src/scheduler/rounds.rs:213`).
             let generated_after = u32::try_from(record.generated).unwrap_or(u32::MAX);
-            let generated_before =
-                generated_after.saturating_sub(u32::try_from(record.emitted).unwrap_or(u32::MAX));
+            let generated_before = outcome.generated_before(lane.lane.generated);
             let rejected = record.emitted > record.accepted;
             let extent =
                 crate::mtp_serve::survival_extent(record.offered, record.accepted, rejected);
@@ -3096,22 +3095,27 @@ impl Serving {
         &self,
         frame: &ember_core::frame::Frame,
     ) -> Result<(Vec<Vec<u8>>, wave_upload::UploadCounts)> {
-        self.enqueue_spec_frame_on(frame, self.stream)
+        let (buffers, result) = self.enqueue_spec_frame_on(frame, self.stream);
+        // Grouped callers guard their own frame on error. Protect any extra
+        // packed allocation that cannot be returned through their error path.
+        match result {
+            Ok(counts) => Ok((buffers, counts)),
+            Err(error) => {
+                if !buffers.is_empty() && self.s.cuda.stream_sync(self.stream).is_err() {
+                    std::mem::forget(buffers);
+                }
+                Err(error)
+            }
+        }
     }
 
-    /// [`Self::enqueue_spec_frame`] on an explicit stream.
-    ///
-    /// The successor's H2D copies run on a staging stream gated by the current
-    /// round's completion event. They must not be issued on the serving stream:
-    /// a copy enqueued behind a running graph is executed only after the graph,
-    /// which is the host boundary the redesign is removing. The caller keeps
-    /// the returned zero fallbacks (and the frame) alive until the staging
-    /// event has fired.
-    pub(crate) fn enqueue_spec_frame_on(
+    /// Return any submitted packed storage even on partial failure. Standalone
+    /// writes can also borrow `frame` directly, independent of these buffers.
+    fn enqueue_spec_frame_on(
         &self,
         frame: &ember_core::frame::Frame,
         stream: u64,
-    ) -> Result<(Vec<Vec<u8>>, wave_upload::UploadCounts)> {
+    ) -> (Vec<Vec<u8>>, Result<wave_upload::UploadCounts>) {
         let writes = frame.block(0);
         let mut counts = wave_upload::UploadCounts::default();
         let (packed, err) = wave_upload::enqueue_writes_coalesced_pageable_with(
@@ -3127,18 +3131,7 @@ impl Serving {
                 Ok(())
             },
         );
-        if let Some(error) = err {
-            if let Some(buf) = packed {
-                // At least one async copy was enqueued from `buf`. Drain
-                // `stream` before dropping it; if the drain fails, leak `buf`
-                // instead of freeing host memory under live DMA (#563).
-                if self.s.cuda.stream_sync(stream).is_err() {
-                    std::mem::forget(buf);
-                }
-            }
-            return Err(error);
-        }
-        Ok((packed.into_iter().collect(), counts))
+        (packed.into_iter().collect(), err.map_or(Ok(counts), Err))
     }
 
     /// The round-cost table a speculative round plans from: the installed
@@ -3802,48 +3795,30 @@ impl Serving {
                     }
                 };
                 let consumer = self.spec_consumer_event()?;
-                let slot_event = match self.wide_stage.c1_uploads[slot_idx].done_event {
-                    Some(ev) => ev,
-                    None => {
-                        let ev = self.s.cuda.event_create_disable_timing()?;
-                        self.wide_stage.c1_uploads[slot_idx].done_event = Some(ev);
-                        ev
+                let slot = &mut self.wide_stage.c1_uploads[slot_idx];
+                let cuda = &self.s.cuda;
+                let submitted = cuda.stream_wait_event(upload, consumer).and_then(|()| {
+                    slot.submit_with(|arena, prior| {
+                        let event = match prior {
+                            Some(event) => event,
+                            None => cuda.event_create_disable_timing()?,
+                        };
+                        arena.enqueue_copies_on(cuda, upload, "MTP C1 staged round")?;
+                        cuda.event_record(event, upload)?;
+                        Ok(event)
+                    })
+                });
+                let slot_event = match submitted {
+                    Ok(event) => event,
+                    Err(error) => {
+                        slot.upload.clear_pending_resident();
+                        self.wide_stage.clear_c1_resident_tracking();
+                        self.wave_resident.invalidate();
+                        return Err(error);
                     }
                 };
-                if let Err(error) = self.s.cuda.stream_wait_event(upload, consumer) {
-                    self.wide_stage.c1_uploads[slot_idx]
-                        .upload
-                        .clear_pending_resident();
-                    self.wide_stage.clear_c1_resident_tracking();
-                    self.wave_resident.invalidate();
-                    return Err(error);
-                }
-                if let Err(error) = self.wide_stage.c1_uploads[slot_idx]
-                    .upload
-                    .enqueue_copies_on(&self.s.cuda, upload, "MTP C1 staged round")
-                {
-                    self.wide_stage.c1_uploads[slot_idx]
-                        .upload
-                        .clear_pending_resident();
-                    self.wide_stage.clear_c1_resident_tracking();
-                    self.wave_resident.invalidate();
-                    return Err(error);
-                }
-                if let Err(error) = self.s.cuda.event_record(slot_event, upload) {
-                    // Drop the event handle from the slot so a previously
-                    // completed event can never prove this round's copies done.
-                    self.wide_stage.c1_uploads[slot_idx].done_event = None;
-                    self.wide_stage.c1_uploads[slot_idx]
-                        .upload
-                        .clear_pending_resident();
-                    self.wide_stage.clear_c1_resident_tracking();
-                    self.wave_resident.invalidate();
-                    return Err(error);
-                }
-                let counts = self.wide_stage.c1_uploads[slot_idx].upload.counts();
-                let ops = self.wide_stage.c1_uploads[slot_idx]
-                    .upload
-                    .take_pending_resident();
+                let counts = slot.upload.counts();
+                let ops = slot.upload.take_pending_resident();
                 self.wide_stage
                     .set_c1_pending_resident(sequence, self.wave_resident.epoch(), ops);
                 self.wide_stage.c1_upload_next = 1 - slot_idx;
@@ -3852,7 +3827,7 @@ impl Serving {
             PackedC1::Fallback(frame, report) => {
                 self.wide_stage.clear_c1_resident_tracking();
                 self.wave_resident.invalidate();
-                if during_flight {
+                let (stream, event) = if during_flight {
                     let upload = match self.spec_upload_stream {
                         Some(stream) => stream,
                         None => {
@@ -3862,15 +3837,26 @@ impl Serving {
                         }
                     };
                     let consumer = self.spec_consumer_event()?;
-                    self.s.cuda.stream_wait_event(upload, consumer)?;
-                    let (zeros, counts) = self.enqueue_spec_frame_on(&frame, upload)?;
                     let event = self.spec_upload_event()?;
-                    self.s.cuda.event_record(event, upload)?;
-                    (report, zeros, Some(frame), Some(event), counts)
+                    self.s.cuda.stream_wait_event(upload, consumer)?;
+                    (upload, Some(event))
                 } else {
-                    let (zeros, counts) = self.enqueue_spec_frame(&frame)?;
-                    (report, zeros, Some(frame), None, counts)
-                }
+                    (self.stream, None)
+                };
+                let (buffers, submitted) = self.enqueue_spec_frame_on(&frame, stream);
+                let (frame, buffers, counts) = wave_upload::finish_c1_pageable(
+                    frame,
+                    buffers,
+                    submitted,
+                    || {
+                        if let Some(event) = event {
+                            self.s.cuda.event_record(event, stream)?;
+                        }
+                        Ok(())
+                    },
+                    || !shutdown::requested() && self.s.cuda.stream_sync(stream).is_ok(),
+                )?;
+                (report, buffers, Some(frame), event, counts)
             }
         };
         self.note_spec_frame_built(during_flight);
@@ -4610,8 +4596,7 @@ impl Serving {
                 // sidecar's generation from `lane` before publication.
                 let sidecar = lane.mtp.as_mut().expect("committed sidecar");
                 let generated_after = u32::try_from(sidecar.lane.generated).unwrap_or(u32::MAX);
-                let generated_before = generated_after
-                    .saturating_sub(u32::try_from(outcome.round_tokens).unwrap_or(u32::MAX));
+                let generated_before = outcome.generated_before(sidecar.lane.generated);
                 // Use the device record's emitted count (not published content
                 // length) so an EOS-terminating correction/bonus token keeps
                 // `rejected = true` and matches the GPU's survival extent.

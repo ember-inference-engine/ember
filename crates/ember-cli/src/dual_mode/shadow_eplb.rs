@@ -2582,12 +2582,16 @@ impl ShadowEplbController {
                     self.config.local_experts,
                     self.config.expert_layout,
                 )?;
+                // Record the bank before the device write: `upload_shadow_table`
+                // may copy the quiesced table and then fail its fence, so the
+                // failing bank must be included in rollback to its pre-quiesce
+                // table even though its host slots were never mutated.
+                quiesced_prev.push((idx, layer, rank, prev_slots, prev_table));
                 if let Err(err) = backend.upload_shadow_table(layer, rank, &quiesced_table) {
                     quiesce_err = Some(err);
                     break;
                 }
                 self.banks[idx].clone_slots_from(&quiesced_slots);
-                quiesced_prev.push((idx, layer, rank, prev_slots, prev_table));
             }
             if quiesce_err.is_none() {
                 if let Err(err) = backend.sync_all_ranks() {
@@ -2654,7 +2658,9 @@ impl ShadowEplbController {
                 backend.upload_shadow_table(patch.layer, patch.rank, &patch.shadow_local_expert_id)
             {
                 let mut rollback_errors = 0usize;
-                for (rb_layer, rb_rank, rb_table) in pre_phase3_tables.iter().take(uploaded).rev() {
+                for (rb_layer, rb_rank, rb_table) in
+                    pre_phase3_tables.iter().take(uploaded + 1).rev()
+                {
                     if backend
                         .upload_shadow_table(*rb_layer, *rb_rank, rb_table)
                         .is_err()
@@ -3055,6 +3061,7 @@ mod tests {
         tables: Vec<Vec<Vec<i32>>>,
         fail_on_copy_index: Option<usize>,
         fail_on_upload_index: Option<usize>,
+        fail_after_write_upload_index: Option<usize>,
         immediate_copy_write: bool,
         copies_attempted: usize,
         sync_calls: usize,
@@ -3094,6 +3101,7 @@ mod tests {
                 tables,
                 fail_on_copy_index: None,
                 fail_on_upload_index: None,
+                fail_after_write_upload_index: None,
                 immediate_copy_write: false,
                 copies_attempted: 0,
                 sync_calls: 0,
@@ -3180,6 +3188,9 @@ mod tests {
                 bail!("injected shadow table upload failure at upload #{idx}");
             }
             self.tables[layer][rank].copy_from_slice(shadow_local_expert_id);
+            if self.fail_after_write_upload_index == Some(idx) {
+                bail!("injected shadow table post-write upload failure at upload #{idx}");
+            }
             Ok(())
         }
     }
@@ -3794,15 +3805,19 @@ mod tests {
         assert_eq!(ctrl.refresh_epoch(), 0);
         assert_eq!(ctrl.resident_slots(0, 0).unwrap(), &[Some(1), Some(3)]);
         assert_eq!(ctrl.resident_slots(0, 1).unwrap(), &[Some(0), Some(2)]);
-        assert_eq!(backend.uploads.len(), 2);
+        assert_eq!(backend.uploads.len(), 3);
         let expected_r0 =
             build_shadow_expert_table(&[Some(1), Some(3)], 0, 2, 4, EpExpertLayout::Interleaved)
                 .unwrap();
-        assert_eq!(backend.uploads[1], (0, 0, expected_r0));
+        let expected_r1 =
+            build_shadow_expert_table(&[Some(0), Some(2)], 1, 2, 4, EpExpertLayout::Interleaved)
+                .unwrap();
+        assert_eq!(backend.uploads[1], (0, 1, expected_r1));
+        assert_eq!(backend.uploads[2], (0, 0, expected_r0));
         assert!(backend.sync_calls >= 1);
 
         // Case 2: Both second Phase-0b upload (call #1) and rollback (call #2) fail;
-        // error surfaces rollback failure count and host accurately keeps quiesced slots.
+        // rollback #2 targets rank 1 while rank 0's rollback (#3) succeeds.
         let mut backend2 = QuiesceFailBackend {
             uploads: Vec::new(),
             calls: 0,
@@ -3816,7 +3831,7 @@ mod tests {
             "err2={err2}"
         );
         assert_eq!(ctrl.refresh_epoch(), 0);
-        assert_eq!(ctrl.resident_slots(0, 0).unwrap(), &[None, Some(3)]);
+        assert_eq!(ctrl.resident_slots(0, 0).unwrap(), &[Some(1), Some(3)]);
         assert_eq!(ctrl.resident_slots(0, 1).unwrap(), &[Some(0), Some(2)]);
     }
 
@@ -4941,4 +4956,6 @@ mod tests {
         assert_eq!(m.remote_deflected_bps, 2000);
         assert_eq!(ctrl.oracle_topk_remote_deflected_bps(), 8000);
     }
+
+    mod wave2_tests;
 }

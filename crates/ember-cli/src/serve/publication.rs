@@ -142,6 +142,7 @@ impl Serving {
         joining: &mut Vec<Live>,
         first_error: &mut Option<anyhow::Error>,
     ) {
+        self.drain_pending_async_reply_if_needed();
         if done.len() <= 1 {
             for lane in done {
                 if self.lane_failure_waits_for_plan(&lane) {
@@ -223,7 +224,9 @@ impl Serving {
         lives: &mut Vec<Live>,
         first_error: &mut Option<anyhow::Error>,
     ) {
-        if done.len() <= 1 {
+        self.drain_pending_async_reply_if_needed();
+        let defer_async = self.can_defer_dp_ep_reply_snapshot();
+        if done.len() <= 1 && !defer_async {
             for lane in done {
                 if let Some(held) = self.finish_lane(lane, first_error) {
                     lives.push(held);
@@ -251,24 +254,29 @@ impl Serving {
             }
             let mut defer_reply = false;
             self.finish_lane_inner_with_reply_mode(&mut lane, first_error, Some(&mut defer_reply));
+            self.note_ledger_lane_end(&lane);
             if defer_reply {
                 deferred_replies.push(lane);
             } else {
-                self.note_ledger_lane_end(&lane);
                 self.release_lane_pages(&mut lane);
             }
         }
 
         // Pass 2: pipeline all eligible reply snapshots behind one stream sync
-        // per conflict-free sub-burst while their state rows and KV pages stay pinned.
+        // per conflict-free sub-burst (or event-fenced asynchronously under
+        // multi-rank DP-EP) while their state rows and KV pages stay pinned.
         if !deferred_replies.is_empty() {
-            self.publish_lane_replies_batch(&mut deferred_replies);
+            if defer_async {
+                self.publish_lane_replies_batch_async(&mut deferred_replies);
+            } else {
+                self.publish_lane_replies_batch(&mut deferred_replies);
+            }
         }
 
-        // Pass 3: record ledger end and release remaining unkept KV pages now
-        // that every reply snapshot has settled and stored its tail pages.
+        // Pass 3: release remaining unkept KV pages for lanes whose reply
+        // snapshot settled synchronously (deferred async lanes release their
+        // pages when `poll_async_reply_snapshots` / drain completes).
         for mut lane in deferred_replies {
-            self.note_ledger_lane_end(&lane);
             self.release_lane_pages(&mut lane);
         }
     }

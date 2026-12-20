@@ -56,6 +56,7 @@ use crate::rank_group::{
 };
 use deferred_joins::{fail_deferred_joins, DeferredDpEpJoin, DeferredDpEpPayload};
 use prefill_select::PrefillSelectContext;
+pub(in crate::serve) use wide_p2p_hydration::{AsyncWideHydrationSlot, WidePeerHydrationStep};
 
 /// Internal path the DP-EP world front sends (tagged with `X-Ember-Wave-*`) to
 /// ranks that own zero client requests in a wave so they join the lockstep EP
@@ -206,6 +207,13 @@ pub(crate) fn purge_stale_dp_ep_joins(
             if let Some(world) = world {
                 world.dp_ep_join_consumed(rank, tag.id);
             }
+        }
+        // The poll front claims `batch_prep` and kicks off background prep for
+        // stamped DP-EP joins before enqueueing the job. A purged join will
+        // never consume that entry, so discard it (invalidating any in-flight
+        // guard epoch) just like the deferred-join stale/disconnected paths.
+        if let (Some(world), Some((_, path, _, headers))) = (world, job.request.as_ref()) {
+            deferred_joins::discard_dp_ep_batch_prep(world, path, headers);
         }
         let mut conn = NetConn::new(job.stream);
         let expired = job
@@ -1199,7 +1207,8 @@ impl Serving {
                             lane_wait >= crate::dp_ep_schedule::DP_EP_PREFILL_STARVE_STEPS;
                         let starved_wait = if starved { lane_wait } else { 0 };
                         let is_pioneer = lane.active_shared_head_pioneer().is_some();
-                        let remaining = prefill_select::lane_remaining_tokens(lane, report);
+                        let remaining =
+                            prefill_select::lane_remaining_tokens_at(lane, report, step_offset);
                         let finishing_in_progress = (prefill_select::lane_in_progress(lane)
                             || step_offset > 0)
                             && remaining <= prefill_select::DP_EP_PREFILL_FINISH_THROUGH_MAX_TOKENS;
@@ -2372,10 +2381,12 @@ impl Serving {
         graph: &str,
         trace_step: i64,
         first_error: &mut Option<anyhow::Error>,
+        homogeneous_world: Option<&RankWorld>,
     ) -> Result<()> {
         // Same round seam as the speculative step: the live count at entry
         // keys this rank's device-time row and opens the always-on summary,
         // which the dense commit notes.
+        self.drain_pending_async_reply_if_needed();
         self.begin_dp_ep_decode_round(lives.len(), false);
         let mut ready = std::mem::take(lives);
         let waiting: Vec<_> = ready
@@ -2389,6 +2400,8 @@ impl Serving {
         }
         ready.sort_by_key(|lane| lane.slot);
 
+        let baseline =
+            homogeneous_world.map(|world| (world, self.graph_builds, std::time::Instant::now()));
         let finished = {
             #[cfg(test)]
             if self.s.session.is_none() {
@@ -2457,6 +2470,11 @@ impl Serving {
             }
         };
 
+        // The coexec pacer needs the decode-only baseline, not the cost of
+        // rendering final replies or waiting for a heterogeneous sibling.
+        if let Some((world, builds_before, began)) = baseline {
+            self.dp_ep_record_homogeneous_duration(world, graph, builds_before, began);
+        }
         self.settle_finished_lanes(finished, &mut ready, first_error);
         ready.extend(waiting);
         *lives = ready;
@@ -2790,7 +2808,7 @@ impl Serving {
                     de.dual_mode.cp_sharded_kv().install_menu(cp_menu);
                 }
             }
-            self.sync_parked_checkpoints_to_dual_mode(de);
+            self.sync_parked_checkpoints_published_only(de);
             de.dual_mode.sync_rank_narrow_pioneers(
                 self.rank,
                 lives.iter().filter_map(|l| {
@@ -2813,6 +2831,7 @@ impl Serving {
                            barriers: &mut Vec<NetConn>,
                            err: &anyhow::Error| {
             serving.clear_dp_ep_step_stall();
+            serving.drain_async_wide_peer_hydration_blocking();
             if let Some(mut de) = dual_epoch.take() {
                 serving.restore_dual_mode_digests(&mut de);
             }
@@ -2824,6 +2843,7 @@ impl Serving {
             write_barrier_error(barriers, &err.to_string());
             world.dp_ep_publish_prefill_backlog(serving.rank, 0);
             world.dp_ep_clear_epoch(serving.generation);
+            serving.drain_async_reply_snapshots_blocking();
         };
 
         loop {
@@ -2854,10 +2874,16 @@ impl Serving {
                 return Err(BatchFailure::Wave(err));
             }
             self.note_plan_progress();
-            // A continuous DP-EP epoch can run for minutes without returning to
-            // the dispatch loop; take deferred overflow host rows here too,
-            // matching TP4 `serve/batch.rs`.
-            self.adopt_deferred_host_rows();
+            self.poll_async_reply_snapshots();
+            // Pre-admission wave boundary: retire any completed async VMM D2H
+            // demotions / H2D promotions from the previous GPU step in O(1)
+            // non-blocking `cuEventQuery` and adopt deferred overflow host rows.
+            // Full `step_vmm_tier_maintenance` runs right after admission below
+            // so freshly-finished lanes demote asynchronously in parallel with
+            // the upcoming GPU step rather than being synchronously drained
+            // microseconds later during admission.
+            self.adopt_deferred_host_rows_pre_admit();
+            self.poll_async_wide_peer_hydration();
             self.update_host_pin_pressure(lives.len().saturating_add(deferred_joins.len()));
 
             if continuous {
@@ -2869,6 +2895,7 @@ impl Serving {
                     &mut lives,
                     &mut barrier_conns,
                     prev_wide_fleet_lanes > 0,
+                    &mut wide_cp_helpers,
                 );
             } else if !deferred_joins.is_empty() {
                 self.prune_disconnected_dp_ep_joins(&world, &mut deferred_joins);
@@ -2910,7 +2937,7 @@ impl Serving {
                     self.sweep_done_lanes(&mut lives, &mut first_error);
                     if let Some(de) = dual_epoch.as_mut() {
                         if de.dual_mode.active_mode() == crate::dual_mode::ExecutionMode::Narrow {
-                            self.sync_parked_checkpoints_to_dual_mode(de);
+                            self.sync_parked_checkpoints_published_only(de);
                         }
                     }
                     if let Err(err) =
@@ -2929,6 +2956,11 @@ impl Serving {
                     }
                 }
             }
+            // Post-admission wave boundary: run async Two-Tier VMM maintenance
+            // after `settle_and_grow_dp_ep_lanes` and deferred join admission so
+            // newly-finished lanes demote on `copy_stream` concurrently with the
+            // upcoming GPU step (1-branch no-op on pure-VRAM boots).
+            self.step_vmm_tier_maintenance();
 
             world.dp_ep_publish_prefill_backlog(
                 self.rank,
@@ -2986,7 +3018,7 @@ impl Serving {
                             let metrics_due = lives.is_empty()
                                 || last_metrics_publish.elapsed() >= DP_EP_METRICS_REFRESH_INTERVAL;
                             if cached_changed || metrics_due {
-                                self.sync_parked_checkpoints_to_dual_mode(dm_epoch);
+                                self.sync_parked_checkpoints_published_only(dm_epoch);
                             }
                             if metrics_due {
                                 self.drain_shadow_probe_metrics();
@@ -3299,6 +3331,7 @@ impl Serving {
 
             if matches!(decision.kind, DpEpStepKind::Done) {
                 self.clear_dp_ep_step_stall();
+                self.drain_async_reply_snapshots_blocking();
                 wide_cp_helpers.release_all(self, &world);
                 world.dp_ep_publish_prefill_backlog(self.rank, 0);
                 if let Some(de) = dual_epoch.as_ref() {
@@ -3319,6 +3352,7 @@ impl Serving {
             }
             if matches!(decision.kind, DpEpStepKind::WaitJoin) {
                 self.clear_dp_ep_step_stall();
+                self.poll_async_reply_snapshots();
                 wide_cp_helpers.release_all(self, &world);
                 prefill_waited = 0;
                 prefill_streak = 0;
@@ -3326,7 +3360,12 @@ impl Serving {
                 coexec_prefill_streak = 0;
                 local_prefill_streak = 0;
                 prefill_bypassed = 0;
-                if world.dp_ep_pending_joins_for(self.rank) > 0 {
+                if self.has_pending_async_wide_peer_hydration() {
+                    if !self.poll_async_wide_peer_hydration() {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        self.poll_async_wide_peer_hydration();
+                    }
+                } else if world.dp_ep_pending_joins_for(self.rank) > 0 {
                     if let Ok(job) = work.recv_timeout(DP_EP_JOIN_WAIT_SLICE) {
                         ingest_job(queue, &mut self.metrics, job);
                     }
@@ -3544,12 +3583,11 @@ impl Serving {
                         return Err(BatchFailure::Wave(err));
                     }
                     if active {
-                        self.dp_ep_record_prefill_duration(
+                        self.dp_ep_record_homogeneous_duration(
                             &world,
                             &decision.graph,
                             builds_before,
                             step_began,
-                            true,
                         );
                     }
                     self.sweep_done_lanes(&mut lives, &mut first_error);
@@ -3601,12 +3639,11 @@ impl Serving {
                         return Err(BatchFailure::Wave(err));
                     }
                     if record_duration {
-                        self.dp_ep_record_prefill_duration(
+                        self.dp_ep_record_homogeneous_duration(
                             &world,
                             &decision.graph,
                             builds_before,
                             step_began,
-                            true,
                         );
                     }
                     self.sweep_done_lanes(&mut lives, &mut first_error);
@@ -3728,6 +3765,7 @@ impl Serving {
                             &decision.graph,
                             trace_step,
                             &mut first_error,
+                            Some(&world),
                         )
                     } else {
                         self.launch_dp_ep_zero_live(&decision.graph)
@@ -3807,6 +3845,7 @@ impl Serving {
                                 &g,
                                 trace_step,
                                 &mut first_error,
+                                None,
                             );
                             if res.is_ok() {
                                 trace_step = trace_step.saturating_add(1);
@@ -3929,7 +3968,7 @@ impl Serving {
             let wide_cached_changed = self.cached_head_sig() != cached_before;
             if wide_cached_changed || (!steady_wide_fast && wide_metrics_due) {
                 if let Some(de) = dual_epoch.as_mut() {
-                    self.sync_parked_checkpoints_to_dual_mode(de);
+                    self.sync_parked_checkpoints_published_only(de);
                 }
             }
             if wide_metrics_due {
@@ -3939,12 +3978,13 @@ impl Serving {
             }
         }
 
+        self.drain_async_wide_peer_hydration_blocking();
         wide_cp_helpers.release_all(self, &world);
         self.host_restore_abort_all();
         self.sweep_done_lanes(&mut lives, &mut first_error);
         if let Some(mut de) = dual_epoch.take() {
             self.cleanup_dual_mode_epoch(&mut de);
-            self.sync_parked_checkpoints_to_dual_mode(&mut de);
+            self.sync_parked_checkpoints_published_only(&mut de);
             self.restore_dual_mode_digests(&mut de);
         }
         if !deferred_joins.is_empty() {
@@ -3959,6 +3999,7 @@ impl Serving {
                 self.context_dead,
             );
         }
+        self.drain_async_reply_snapshots_blocking();
         self.drain_shadow_probe_metrics();
         self.publish_metrics_snapshot();
         write_barrier_ok(&mut barrier_conns);

@@ -589,8 +589,8 @@ pub fn image_block(format: ChatFormat, image_tokens: u32) -> (String, &'static s
 
 /// Insert every image of a request in the order the request named them.
 ///
-/// Gemma 4 puts the span at the start of the user turn (the reference message
-/// content is `[image, text]`); every other family puts it before the marker
+/// Gemma 4 puts the span at the start of the current (last) user turn (the
+/// reference message content is `[image, text]`); every other family puts it before the marker
 /// that closes the turn. One insert per image would reverse Gemma 4's spans,
 /// because every insert lands at the same start position while the request's
 /// image runs and feature offsets stay in request order.
@@ -615,15 +615,16 @@ fn image_insertion(rendered: &str, format: ChatFormat, images: &[u32]) -> Option
     }
     // Gemma 4's reference message content is `[image, text]`, and its processor
     // expands the marker where it sits: the image span is at the start of the
-    // user turn, not after the question. Ember receives the text and image as
+    // current user turn, not after the question. Ember receives the text and image as
     // separate request fields, so without this it inserted the span after the
     // text. That is a different token sequence from the reference (the b12x
     // acceptance transcript is image rows 5..260), and it changed prompt-sensitive
     // answers such as "Is there a red square?" while leaving the corner questions
-    // intact.
+    // intact. In a multi-turn chat the current request's image belongs to the
+    // last user turn, not the first one.
     let at = match format {
         ChatFormat::Gemma4 => rendered
-            .find("<|turn>user\n")
+            .rfind("<|turn>user\n")
             .map(|i| i + "<|turn>user\n".len())
             .or_else(|| rendered.rfind(before)),
         _ => rendered.rfind(before),
@@ -1030,6 +1031,26 @@ mod tests {
             .contains("hi<start_of_image><image_soft_token><image_soft_token><end_of_turn>"));
     }
 
+    /// In a multi-turn Gemma 4 prompt the request's appended image belongs to
+    /// the current (last) user turn, not to the first user turn in history.
+    #[test]
+    fn gemma4_appended_images_land_in_the_last_user_turn() {
+        let mut prompt = String::from(
+            "<|turn>user\nfirst<turn|>\n<|turn>model\nanswered<turn|>\n<|turn>user\nsecond<turn|>\n<|turn>model\n",
+        );
+        insert_images(&mut prompt, ChatFormat::Gemma4, &[2]);
+        assert_eq!(
+            prompt,
+            "<|turn>user\nfirst<turn|>\n<|turn>model\nanswered<turn|>\n\
+             <|turn>user\n<|image><|image|><|image|><image|>second<turn|>\n<|turn>model\n",
+            "the image span starts the last user turn only"
+        );
+        let second_turn = prompt.rfind("<|turn>user\n").unwrap();
+        let image = prompt.find("<|image>").unwrap();
+        assert!(!prompt[..second_turn].contains("<|image>"));
+        assert!(image > second_turn && image < prompt.find("second<turn|>").unwrap());
+    }
+
     /// A second image must follow the first, not precede it: composing the
     /// blocks in one insert keeps prompt order equal to request order, which is
     /// the order the layout and the tower's feature offsets use.
@@ -1105,8 +1126,8 @@ mod tests {
         );
     }
 
-    /// Gemma 4's own `insert_images` moves the span to the first user turn, but a
-    /// placeholder must land where the part did: the second user turn here.
+    /// Gemma 4's own `insert_images` targets a user turn's start, but a
+    /// placeholder must land where the part did.
     #[test]
     fn a_gemma4_placeholder_moves_the_span_to_the_part() {
         let placeholder = image_placeholder(1);

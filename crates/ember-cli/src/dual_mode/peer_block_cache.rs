@@ -273,6 +273,11 @@ pub(crate) struct DualModePeerBlockCache {
     /// empty-VRAM `evict_unpinned_vram` calls execute in O(1) without scanning
     /// `self.slots`.
     unpinned_vram_memo: Cell<Option<(u64, usize)>>,
+    /// Cached `(vram_limit, unpinned_host_vmm_pages)` count maintained in O(1)
+    /// across all unpinned-set transitions so empty-HostVmm
+    /// `evict_unpinned_host_vmm` calls return in O(1) without popping and
+    /// reinserting pure-VRAM peer blocks during sustained L2 maintenance.
+    unpinned_host_vmm_memo: Cell<Option<(u64, usize)>>,
     metrics: Arc<PeerBlockCacheMetrics>,
 }
 
@@ -292,6 +297,7 @@ impl Default for DualModePeerBlockCache {
             delta_floor_epoch: 0,
             next_lru: 0,
             unpinned_vram_memo: Cell::new(None),
+            unpinned_host_vmm_memo: Cell::new(None),
             metrics: Arc::new(PeerBlockCacheMetrics::default()),
         }
     }
@@ -309,12 +315,30 @@ impl DualModePeerBlockCache {
         })
     }
 
+    fn slot_host_vmm_pages(slot: &PeerSlot, vram_limit: u64) -> usize {
+        slot.lease.as_ref().map_or(0, |lease| {
+            lease
+                .pages()
+                .iter()
+                .filter(|&&pid| pid >= vram_limit)
+                .count()
+        })
+    }
+
     #[inline]
     fn note_unpinned_vram_add(&self, slot_idx: u32) {
+        let slot = &self.slots[slot_idx as usize];
         if let Some((limit, count)) = self.unpinned_vram_memo.get() {
-            let delta = Self::slot_vram_pages(&self.slots[slot_idx as usize], limit);
+            let delta = Self::slot_vram_pages(slot, limit);
             if delta > 0 {
                 self.unpinned_vram_memo
+                    .set(Some((limit, count.saturating_add(delta))));
+            }
+        }
+        if let Some((limit, count)) = self.unpinned_host_vmm_memo.get() {
+            let delta = Self::slot_host_vmm_pages(slot, limit);
+            if delta > 0 {
+                self.unpinned_host_vmm_memo
                     .set(Some((limit, count.saturating_add(delta))));
             }
         }
@@ -322,14 +346,26 @@ impl DualModePeerBlockCache {
 
     #[inline]
     fn note_unpinned_vram_sub(&self, slot_idx: u32) {
+        let slot = &self.slots[slot_idx as usize];
         if let Some((limit, count)) = self.unpinned_vram_memo.get() {
-            let delta = Self::slot_vram_pages(&self.slots[slot_idx as usize], limit);
+            let delta = Self::slot_vram_pages(slot, limit);
             if delta > 0 {
                 debug_assert!(
                     count >= delta,
                     "unpinned_vram_memo underflow: count={count} delta={delta}"
                 );
                 self.unpinned_vram_memo
+                    .set(Some((limit, count.saturating_sub(delta))));
+            }
+        }
+        if let Some((limit, count)) = self.unpinned_host_vmm_memo.get() {
+            let delta = Self::slot_host_vmm_pages(slot, limit);
+            if delta > 0 {
+                debug_assert!(
+                    count >= delta,
+                    "unpinned_host_vmm_memo underflow: count={count} delta={delta}"
+                );
+                self.unpinned_host_vmm_memo
                     .set(Some((limit, count.saturating_sub(delta))));
             }
         }
@@ -562,18 +598,20 @@ impl DualModePeerBlockCache {
     }
 
     #[inline]
+    fn mono_precedes_heap(&self, mono: u32) -> bool {
+        mono != NONE_POS
+            && self.out_of_order.first().is_none_or(|&head| {
+                let candidate = HeapEntry {
+                    lru_seq: self.slots[mono as usize].lru_seq,
+                    slot: mono,
+                };
+                Self::heap_less(candidate, head, &self.slots)
+            })
+    }
+
+    #[inline]
     fn unpinned_pop_min(&mut self) -> u32 {
-        if self.out_of_order.is_empty() {
-            return self.pop_mono_head();
-        }
-        if self.mono_head == NONE_POS {
-            return self.heap_pop_min();
-        }
-        let mono_entry = HeapEntry {
-            lru_seq: self.slots[self.mono_head as usize].lru_seq,
-            slot: self.mono_head,
-        };
-        if Self::heap_less(mono_entry, self.out_of_order[0], &self.slots) {
+        if self.mono_precedes_heap(self.mono_head) {
             self.pop_mono_head()
         } else {
             self.heap_pop_min()
@@ -901,11 +939,8 @@ impl DualModePeerBlockCache {
     /// immediately to `kv_pool` while leaving all Host-NUMA VMM blocks
     /// (`pid >= vram_limit`) and all pinned blocks (`readers > 0`) untouched.
     ///
-    /// Returns the number of physical VRAM pages reclaimed. Pops directly from
-    /// the O(1) `(lru_seq, digest)` unpinned LRU structures (`O(K)` when VRAM
-    /// blocks are at the head, avoiding O(N log N) full-slot scans across large
-    /// caches) while preserving exact `(lru_seq, digest)` LRU eviction order
-    /// among eligible VRAM victims.
+    /// Returns the number of physical VRAM pages reclaimed. Walks the merged
+    /// `(lru_seq, digest)` order without unlinking skipped monotonic entries.
     pub(crate) fn evict_unpinned_vram(&mut self, want_pages: usize, vram_limit: u64) -> usize {
         if want_pages == 0 || self.reclaimable_pages() == 0 {
             return 0;
@@ -915,55 +950,116 @@ impl DualModePeerBlockCache {
                 return 0;
             }
         }
-        let mut victims: Vec<u32> = Vec::new();
-        let mut skipped: Vec<(u32, u64)> = Vec::new();
-        let mut freed_vram = 0usize;
-        while freed_vram < want_pages && self.reclaimable_pages() > 0 {
-            let slot_idx = self.unpinned_pop_min();
-            let (vram_pages, lru_seq) = {
-                let slot = &self.slots[slot_idx as usize];
-                (Self::slot_vram_pages(slot, vram_limit), slot.lru_seq)
-            };
-            if vram_pages > 0 {
-                freed_vram = freed_vram.saturating_add(vram_pages);
-                victims.push(slot_idx);
-            } else {
-                skipped.push((slot_idx, lru_seq));
-            }
-        }
-        let exhausted = freed_vram < want_pages;
-        for (slot_idx, lru_seq) in skipped {
-            self.unpinned_insert(slot_idx, lru_seq);
-        }
-        if exhausted {
-            // Every remaining unpinned block was inspected and holds zero pages
-            // below `vram_limit`; prime the O(1) memo so repeated calls avoid
-            // scanning Host-VMM blocks until a new VRAM block enters or unpins.
+        let freed =
+            self.evict_unpinned_tier(want_pages, |slot| Self::slot_vram_pages(slot, vram_limit));
+        if freed < want_pages {
             self.unpinned_vram_memo.set(Some((vram_limit, 0)));
         }
-        if victims.is_empty() {
+        freed
+    }
+
+    /// Count unpinned `PageLease`-backed pages at or above `vram_limit`
+    /// (`HostVmm` tier). Maintained incrementally in O(1) across inserts, pins,
+    /// unpins, and evictions for the active `vram_limit`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn reclaimable_host_vmm_pages(&self, vram_limit: u64) -> usize {
+        if self.reclaimable_pages() == 0 {
+            self.unpinned_host_vmm_memo.set(Some((vram_limit, 0)));
             return 0;
         }
-        self.epoch = self.epoch.saturating_add(1);
-        let ep = self.epoch;
-        let overflow = victims.len() > MAX_PEER_DELTA_LOG || ep == u64::MAX;
-        if overflow {
-            self.delta_log.clear();
-            self.delta_floor_epoch = ep;
-        }
-        for victim_slot in victims {
-            let digest = self.free_slot(victim_slot);
-            let removed = self.index.remove(&digest);
-            assert!(
-                removed.is_some(),
-                "unpinned VRAM digest missing from index on evict_unpinned_vram"
-            );
-            if !overflow {
-                self.record_delta(ep, digest, false);
+        if let Some((cached_limit, cached_count)) = self.unpinned_host_vmm_memo.get() {
+            if cached_limit == vram_limit {
+                return cached_count;
             }
         }
-        self.sync_metrics();
-        freed_vram
+        let mut count = 0usize;
+        for slot in &self.slots {
+            if slot.live && slot.readers == 0 {
+                count = count.saturating_add(Self::slot_host_vmm_pages(slot, vram_limit));
+            }
+        }
+        self.unpinned_host_vmm_memo.set(Some((vram_limit, count)));
+        count
+    }
+
+    /// Evict up to `want_pages` least-recently-used unpinned `PageLease`-backed
+    /// Host-NUMA VMM blocks (`pid >= vram_limit`), returning their Host-VMM
+    /// pages immediately to `kv_pool` while leaving all GDDR7 VRAM blocks
+    /// (`pid < vram_limit`) and all pinned blocks (`readers > 0`) untouched.
+    ///
+    /// Uses an O(1) negative memo mirroring [`Self::evict_unpinned_vram`] so
+    /// repeated calls when only pure-VRAM peer blocks exist return immediately
+    /// without popping and reinserting every reclaimable slot.
+    pub(crate) fn evict_unpinned_host_vmm(&mut self, want_pages: usize, vram_limit: u64) -> usize {
+        if want_pages == 0 || self.reclaimable_pages() == 0 {
+            return 0;
+        }
+        if let Some((cached_limit, cached_count)) = self.unpinned_host_vmm_memo.get() {
+            if cached_count == 0 && vram_limit >= cached_limit {
+                return 0;
+            }
+        }
+        let freed = self.evict_unpinned_tier(want_pages, |slot| {
+            Self::slot_host_vmm_pages(slot, vram_limit)
+        });
+        if freed < want_pages {
+            self.unpinned_host_vmm_memo.set(Some((vram_limit, 0)));
+        }
+        freed
+    }
+
+    /// Merge a read cursor over the monotonic list with the heap. Popping
+    /// opposite-tier list entries would turn an old skipped prefix into heap
+    /// entries on reinsertion. Only skipped heap roots need temporary storage.
+    fn evict_unpinned_tier(
+        &mut self,
+        want_pages: usize,
+        tier_pages: impl Fn(&PeerSlot) -> usize,
+    ) -> usize {
+        let mut mono = self.mono_head;
+        let mut skipped = Vec::new();
+        let mut freed = 0usize;
+        while freed < want_pages && (mono != NONE_POS || !self.out_of_order.is_empty()) {
+            let (slot, pages) = if self.mono_precedes_heap(mono) {
+                let slot = mono;
+                let entry = &self.slots[slot as usize];
+                mono = entry.mono_next;
+                let pages = tier_pages(entry);
+                if pages == 0 {
+                    continue;
+                }
+                self.unlink_mono(slot);
+                (slot, pages)
+            } else {
+                let slot = self.heap_pop_min();
+                let pages = tier_pages(&self.slots[slot as usize]);
+                if pages == 0 {
+                    skipped.push(slot);
+                    continue;
+                }
+                (slot, pages)
+            };
+            if freed == 0 {
+                self.epoch = self.epoch.saturating_add(1);
+            }
+            freed = freed.saturating_add(pages);
+            let digest = self.free_slot(slot);
+            let removed = self.index.remove(&digest);
+            assert!(removed.is_some(), "unpinned tier victim missing from index");
+            // record_delta discards entire epochs on overflow. Do not start
+            // recording a partial suffix once this batch has fallen out.
+            if self.delta_floor_epoch != self.epoch {
+                self.record_delta(self.epoch, digest, false);
+            }
+        }
+        for slot in skipped {
+            self.heap_push(slot, self.slots[slot as usize].lru_seq);
+        }
+        if freed != 0 {
+            self.sync_metrics();
+        }
+        freed
     }
 }
 
@@ -1153,6 +1249,64 @@ mod tests {
     }
 
     #[test]
+    fn oversized_tier_eviction_never_exposes_a_partial_delta_batch() {
+        let n = MAX_PEER_DELTA_LOG + 2;
+        let pool = PagePool::new(n);
+        let mut cache = DualModePeerBlockCache::default();
+        for i in 0..n {
+            let lease = pool.lease(1).unwrap();
+            cache.insert(digest_u64(i as u64), lease.pages()[0] as u32, Some(lease));
+        }
+        let before = cache.epoch();
+        assert_eq!(cache.evict_unpinned_vram(n, u64::MAX), n);
+        assert_eq!(cache.epoch(), before + 1);
+        assert!(cache.deltas_since(before).is_none());
+        assert_eq!(pool.free_pages(), n);
+        cache.insert(digest(42), 1, None);
+        assert_eq!(
+            cache.deltas_since(before + 1).unwrap(),
+            &[(before + 2, digest(42), true)]
+        );
+    }
+
+    #[test]
+    fn tier_eviction_leaves_skipped_prefix_linked_and_merges_heap_in_lru_order() {
+        use ember_core::PageTier::{HostVmm, Vram};
+        for (wanted, other) in [(Vram, HostVmm), (HostVmm, Vram)] {
+            let pool = PagePool::with_tiers(128, 128, KvHygiene::Off, Default::default());
+            let mut cache = DualModePeerBlockCache::default();
+            for k in 0..68 {
+                let tier = if k < 64 || k == 65 { other } else { wanted };
+                let lease = pool.lease_in_tier(tier, 1).unwrap();
+                cache.insert(digest(k), lease.pages()[0] as u32, Some(lease));
+                if k == 64 || k == 65 {
+                    cache.pin(digest(k)).unwrap();
+                }
+            }
+            cache.unpin(digest(65));
+            cache.unpin(digest(64));
+            let before = cache.epoch();
+            let freed = if wanted == Vram {
+                cache.evict_unpinned_vram(2, 128)
+            } else {
+                cache.evict_unpinned_host_vmm(2, 128)
+            };
+            assert_eq!(freed, 2);
+            assert_eq!(
+                cache.deltas_since(before).unwrap(),
+                &[
+                    (before + 1, digest(64), false),
+                    (before + 1, digest(66), false),
+                ]
+            );
+            assert_eq!(cache.mono_len, 65);
+            assert_eq!(cache.out_of_order.len(), 1);
+            assert_eq!(cache.evict_unpinned(65), 65);
+            assert_eq!(cache.digests().collect::<Vec<_>>(), [digest(67)]);
+        }
+    }
+
+    #[test]
     fn evict_unpinned_vram_and_reclaimable_vram_memo_match_scan_oracle() {
         let pool = PagePool::with_tiers(
             48,
@@ -1270,6 +1424,158 @@ mod tests {
                 cache.reclaimable_vram_pages(vram_limit),
                 linear_vram_count(&cache, vram_limit),
                 "step {step} reclaimable_vram_pages memo diverged from linear scan"
+            );
+        }
+    }
+
+    #[test]
+    fn evict_unpinned_host_vmm_and_memo_match_scan_oracle() {
+        let pool = PagePool::with_tiers(
+            48,
+            48,
+            KvHygiene::Off,
+            ember_core::PageAllocPolicy::default(),
+        );
+        let vram_limit = pool.tier_stats().vram_capacity as u64;
+        let mut cache = DualModePeerBlockCache::default();
+        let mut rng = 0xCAFE_BABE_1234_5678u64;
+        let mut next_id = 1u64;
+        let mut keys: Vec<BlockDigest> = Vec::new();
+        let mut pin_counts: HashMap<BlockDigest, usize> = HashMap::new();
+
+        let linear_host_vmm_count = |c: &DualModePeerBlockCache, lim: u64| -> usize {
+            c.slots
+                .iter()
+                .filter(|s| s.live && s.readers == 0)
+                .map(|s| DualModePeerBlockCache::slot_host_vmm_pages(s, lim))
+                .sum()
+        };
+
+        // First verify the O(1) negative memo short-circuit directly: with only
+        // pure-VRAM peer blocks present, the first miss primes `(vram_limit, 0)`
+        // and the second call returns 0 without moving any slot out of `mono`
+        // into `out_of_order`!
+        for k in 1..=4u64 {
+            let l = pool.lease_in_tier(ember_core::PageTier::Vram, 1).unwrap();
+            let pid = l.pages()[0] as u32;
+            let d = digest_u64(k);
+            next_id = k + 1;
+            keys.push(d);
+            cache.insert(d, pid, Some(l));
+        }
+        assert_eq!(cache.evict_unpinned_host_vmm(2, vram_limit), 0);
+        assert_eq!(cache.unpinned_host_vmm_memo.get(), Some((vram_limit, 0)));
+        // Insert 2 more VRAM blocks (kept in `mono`), then call again: O(1)
+        // memo short-circuit must leave `mono_len` intact!
+        let mono_before = cache.mono_len;
+        let l5 = pool.lease_in_tier(ember_core::PageTier::Vram, 1).unwrap();
+        let d5 = digest_u64(next_id);
+        next_id += 1;
+        keys.push(d5);
+        cache.insert(d5, l5.pages()[0] as u32, Some(l5));
+        assert_eq!(cache.mono_len, mono_before + 1);
+        assert_eq!(cache.evict_unpinned_host_vmm(2, vram_limit), 0);
+        assert_eq!(
+            cache.mono_len,
+            mono_before + 1,
+            "O(1) negative memo must short-circuit without popping/reinserting pure-VRAM blocks"
+        );
+        // A higher `vram_limit` also hits the negative memo (`vram_limit >= cached_limit`).
+        assert_eq!(cache.evict_unpinned_host_vmm(2, vram_limit + 16), 0);
+        assert_eq!(cache.mono_len, mono_before + 1);
+
+        for step in 0..400usize {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let op = (rng >> 33) % 7;
+            match op {
+                0 | 1 => {
+                    let tier = if (rng & 1) == 0 {
+                        ember_core::PageTier::Vram
+                    } else {
+                        ember_core::PageTier::HostVmm
+                    };
+                    if let Ok(lease) = pool.lease_in_tier(tier, 1) {
+                        let pid = lease.pages()[0] as u32;
+                        let d = if !keys.is_empty() && (rng >> 8).is_multiple_of(5) {
+                            keys[((rng >> 16) as usize) % keys.len()]
+                        } else {
+                            let d = digest_u64(next_id);
+                            next_id += 1;
+                            keys.push(d);
+                            d
+                        };
+                        cache.insert(d, pid, Some(lease));
+                    }
+                }
+                2 => {
+                    if !keys.is_empty() {
+                        let d = keys[((rng >> 16) as usize) % keys.len()];
+                        if cache.pin(d).is_some() {
+                            *pin_counts.entry(d).or_insert(0) += 1;
+                        }
+                    }
+                }
+                3 => {
+                    if let Some((&d, cnt)) = pin_counts.iter_mut().find(|(_, c)| **c > 0) {
+                        cache.unpin(d);
+                        *cnt -= 1;
+                    }
+                }
+                4 => {
+                    let want = (((rng >> 20) as usize) % 4) + 1;
+                    let mut oracle: Vec<(u64, BlockDigest, usize)> = cache
+                        .slots
+                        .iter()
+                        .filter(|s| s.live && s.readers == 0)
+                        .filter_map(|s| {
+                            let hp = DualModePeerBlockCache::slot_host_vmm_pages(s, vram_limit);
+                            (hp > 0).then_some((s.lru_seq, s.digest, hp))
+                        })
+                        .collect();
+                    oracle.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    let mut expected_victims = Vec::new();
+                    let mut expected_freed = 0usize;
+                    for &(_, d, hp) in &oracle {
+                        if expected_freed >= want {
+                            break;
+                        }
+                        expected_freed += hp;
+                        expected_victims.push(d);
+                    }
+                    let got_freed = cache.evict_unpinned_host_vmm(want, vram_limit);
+                    assert_eq!(
+                        got_freed, expected_freed,
+                        "step {step} HostVmm freed mismatch"
+                    );
+                    for d in expected_victims {
+                        assert_eq!(
+                            cache.lookup_page(d),
+                            None,
+                            "step {step} expected HostVmm victim must be evicted"
+                        );
+                    }
+                }
+                5 => {
+                    let want = (((rng >> 20) as usize) % 2) + 1;
+                    let _ = cache.evict_unpinned_vram(want, vram_limit);
+                }
+                _ => {
+                    if !keys.is_empty() {
+                        let d = keys[((rng >> 16) as usize) % keys.len()];
+                        let _ = cache.remove_if_unpinned(d);
+                    }
+                    let higher = vram_limit + 16;
+                    assert_eq!(
+                        cache.reclaimable_host_vmm_pages(higher),
+                        linear_host_vmm_count(&cache, higher),
+                        "step {step} higher-limit HostVmm memo mismatch"
+                    );
+                }
+            }
+            assert_eq!(
+                cache.reclaimable_host_vmm_pages(vram_limit),
+                linear_host_vmm_count(&cache, vram_limit),
+                "step {step} reclaimable_host_vmm_pages memo diverged from linear scan"
             );
         }
     }

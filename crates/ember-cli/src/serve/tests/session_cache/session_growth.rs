@@ -1403,3 +1403,113 @@ fn early_prefill_publication_defers_cold_miss_with_existing_chain_parent() {
     assert_eq!(serving.cached[0].pages, lane.pages[..6]);
     assert!(!serving.cached[0].in_use);
 }
+
+/// Per-hit source predicates (`continued_reply`, `source_chained`, source
+/// sequence) must resolve through the synced `ResidentChainIndex` slot lookup
+/// and, when that index is deliberately stale, produce the same chain child
+/// through the linear fallback. This guards the O(1) path and its fail-safe
+/// parity with the old ring scans.
+#[test]
+fn chain_hit_extension_uses_indexed_slot_lookup_and_unsynced_fallback() {
+    const PAGE: usize = 16;
+    let root_tokens: Vec<u32> = (10..80).collect();
+
+    let prepare = |synced: bool| {
+        let mut serving = pooled_hit_serving(PAGE, 16);
+        let mut root_lease = serving.kv_pool.as_ref().unwrap().lease(4).expect("4 root pages");
+        let root_pages: Vec<i32> = root_lease.pages().iter().map(|&p| p as i32).collect();
+        assert!(serving.prefix_store_with_dense(
+            &root_tokens,
+            64,
+            64,
+            false,
+            1,
+            0,
+            &root_pages,
+            Some(&mut root_lease),
+            4,
+            StateArm::Dense,
+            &[],
+            false,
+            false,
+        ));
+        assert!(
+            serving.cached[0].in_chain(),
+            "pooled session-cache store creates a chain root"
+        );
+        if synced {
+            serving
+                .resident_chain_index
+                .ensure_synced(&serving.cached, PAGE);
+            assert!(
+                matches!(
+                    serving
+                        .resident_chain_index
+                        .try_find_slot_deque_index(&serving.cached, 1),
+                    Some(Some(_))
+                ),
+                "fixture prepares the indexed slot path"
+            );
+        } else {
+            // DerefMut bumps epoch/structural_epoch without changing the ring,
+            // forcing `try_find_slot_deque_index` to return `None`.
+            let _: &mut std::collections::VecDeque<CachedPrefix> = &mut serving.cached;
+            assert!(
+                serving
+                    .resident_chain_index
+                    .try_find_slot_deque_index(&serving.cached, 1)
+                    .is_none(),
+                "fixture forces the linear fallback path"
+            );
+        }
+
+        let mut turn2_tokens = root_tokens[..64].to_vec();
+        turn2_tokens.extend(200..238);
+        let suffix = serving
+            .kv_pool
+            .as_ref()
+            .unwrap()
+            .lease(3)
+            .expect("3 suffix pages (2 prefix tail + 1 decode)");
+        let mut lane_pages = serving.cached[0].pages.clone();
+        lane_pages.extend(suffix.pages().iter().map(|&p| p as i32));
+        (serving, turn2_tokens, lane_pages, suffix)
+    };
+
+    for synced in [true, false] {
+        let (mut serving, turn2_tokens, lane_pages, mut suffix) = prepare(synced);
+        let extended = serving.prefix_finish_hit_session_with_dense(
+            None,
+            64,
+            1,
+            2,
+            &turn2_tokens,
+            96,
+            96,
+            &lane_pages,
+            Some(&mut suffix),
+            false,
+            false,
+            StateArm::Dense,
+            true,
+        );
+        assert!(
+            extended,
+            "chain hit grows under synced={synced} source lookup"
+        );
+        let root = serving
+            .cached
+            .iter()
+            .find(|entry| entry.slot == 1)
+            .expect("root checkpoint remains resident");
+        let child = serving
+            .cached
+            .iter()
+            .find(|entry| entry.slot == 2)
+            .expect("child checkpoint stored at the destination row");
+        assert_eq!(root.key.span(), 64);
+        assert_eq!(child.key.span(), 96);
+        assert_eq!(child.parent_slot(), Some(1));
+        assert!(child.in_chain());
+    }
+}

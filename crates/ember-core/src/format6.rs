@@ -144,8 +144,8 @@ pub struct Format6<'a> {
     pub official_source: String,
     pub development: bool,
     pub declared_ranks: u64,
-    /// `ModelIndex.version`: 4 uses only the primary payload; 5 permits
-    /// companion files.
+    /// `ModelIndex.version`: 4 uses only the primary payload; 5 also permits
+    /// companions on the wire, but this reader accepts only primary parts.
     pub index_version: u64,
     /// The `ModelIndex` body (`PublisherMetadata.index`).
     pub index: &'a [u8],
@@ -318,16 +318,21 @@ fn stored_data_record(m: Message<'_>, payload_len: u64, index_version: u64) -> R
         }
     }
     for part in &data.parts {
-        if !part.filename.is_empty() && index_version != 5 {
-            return Err(Error::Manifest(
-                "companion payload files require model index 5".into(),
-            ));
+        // Both stored-data verifiers take primary offsets, not filenames.
+        // Never authenticate unrelated primary bytes for a companion part.
+        if !part.filename.is_empty() {
+            let reason = if index_version == 5 {
+                "companion payload files are not supported by this reader"
+            } else {
+                "companion payload files require model index 5"
+            };
+            return Err(Error::Manifest(reason.into()));
         }
         if part.nbytes == 0
             || part
                 .offset
                 .checked_add(part.nbytes)
-                .is_none_or(|end| part.filename.is_empty() && end > payload_len)
+                .is_none_or(|end| end > payload_len)
         {
             return Err(Error::Manifest(format!(
                 "stored-data part at +{} (+{} B) is empty or out of range",

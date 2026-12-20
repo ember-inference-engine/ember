@@ -1246,6 +1246,7 @@ impl BlockChainRadixIndex {
 /// Eviction-priority heap key for [`super::Serving::select_prepark_candidate`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct PreparkVictimKey {
+    pub(super) not_host_vmm: bool,
     pub(super) not_reply: bool,
     pub(super) protection_tier: u8,
     pub(super) active: bool,
@@ -1263,10 +1264,12 @@ impl PreparkVictimKey {
         now_ms: u64,
         ctx: &crate::serve::cache::EvictionContext<'_>,
         index: usize,
+        not_host_vmm: bool,
     ) -> Self {
         let (not_reply, protection_tier, active, gdsf_band, last_used, seq, slot) =
             crate::serve::cache::idle_victim_rank_with(entry, now_ms, ctx);
         Self {
+            not_host_vmm,
             not_reply,
             protection_tier,
             active,

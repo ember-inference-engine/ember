@@ -386,6 +386,60 @@ fn narrow_two_stage_consistency_preview_waterfill_and_fallback_heap() {
 }
 
 #[test]
+fn narrow_sa_depth_above_hybrid_ceiling_clamps_preview_and_allocation() {
+    let mut rt = SaTailRuntime::new(SaTailConfig::for_test(true));
+    let tail: Vec<u32> = (300..311).collect();
+    let mut prompt = vec![10u32, 11, 12, 13, 14];
+    prompt.extend_from_slice(&tail);
+    prompt.push(999);
+    prompt.extend_from_slice(&[10, 11, 12, 13, 14]);
+    prompt.extend_from_slice(&tail);
+    prompt.push(998);
+    let out = vec![1u32];
+    let raw_drafts = [10i32, 11, 12, 13, 14];
+    let views = [(
+        0usize,
+        SaLaneView {
+            slot: 0,
+            generation: 1,
+            prompt_ids: &prompt,
+            out_ids: &out,
+            base_ceiling: 6,
+            legal_phase2_ceiling: 17,
+            mask_policy: SaMaskPolicy::Unmasked,
+        },
+    )];
+    let owned = rt.extract_narrow_owned_sa_rows(&raw_drafts, 5, 6, 5, 17, 11, &views, 1000, |_| {
+        SaTokenClass::PlainUtf8(1)
+    });
+    assert_eq!(owned.len(), 1);
+    assert_eq!(owned[0].sa_tokens.len(), 10);
+    assert_eq!(owned[0].legal_phase2_ceiling, 16);
+
+    // Feed an 11-token candidate directly so the preview and allocator clamps
+    // are exercised even independently of the automaton query cap.
+    let mut row = owned[0].clone();
+    row.sa_tokens = (300..311).collect();
+    row.legal_phase2_ceiling = 17;
+    assert_eq!(row.sa_tokens.len(), 11);
+    let merged = NarrowSaMergedBatch {
+        prop_depth: 5,
+        sa_ext_depth: 11,
+        rows: vec![Some(row)],
+    };
+    let mut preview = SaMidpointPreview::default();
+    rt.build_narrow_preview_for_leader(&merged, &[6], 6, 17, None, &mut preview);
+    assert_eq!(preview.preview_ceilings, vec![16]);
+    assert_eq!(preview.preview_conf_spans, vec![(0, 15)]);
+
+    let verify = sa_verify_graph(1, 5, 11, 17);
+    let (sa_lens, prefix_limits) =
+        rt.allocate_narrow_sa_plan(&merged, &[6], None, &verify, 11, None, None);
+    assert_eq!(sa_lens, vec![10]);
+    assert!(prefix_limits.is_empty());
+}
+
+#[test]
 fn four_class_consistency_ranks_repeated_unanimous_above_singleton_in_waterfill() {
     let mut rt = SaTailRuntime::new(SaTailConfig::for_test(true));
     // Lane 0: single-occurrence trigram [100, 101, 102] -> [200..206] (Singleton, agree = SINGLE).
@@ -1051,6 +1105,101 @@ fn bench_wide_phase2_zero_alloc_vs_legacy_ab() {
 }
 
 #[test]
+fn narrow_zero_sa_unified_waterfill_publishes_trimmed_prefix_limits() {
+    let batch = 64usize;
+    let sa_ext_d = 10usize;
+    let high = [0.98f32; 5];
+    let conf_rows: Vec<&[f32]> = (0..batch).map(|_| &high[..]).collect();
+    let conf = feedback_matrix(&conf_rows);
+    let merged = NarrowSaMergedBatch {
+        prop_depth: 5,
+        sa_ext_depth: sa_ext_d,
+        rows: vec![None; batch],
+    };
+    let base_ceilings = vec![6usize; batch];
+    let verify = sa_verify_graph(batch, 5, sa_ext_d, 256);
+    let mut rt = SaTailRuntime::new(SaTailConfig::for_test(true));
+    let (sa_lens, prefix_limits) = rt.allocate_narrow_sa_plan(
+        &merged,
+        &base_ceilings,
+        None,
+        &verify,
+        sa_ext_d,
+        Some(&conf),
+        None,
+    );
+    assert_eq!(sa_lens, vec![0u8; batch]);
+    assert_eq!(prefix_limits, vec![4u8; batch]);
+    assert!(prefix_limits.iter().map(|&v| usize::from(v)).sum::<usize>() <= verify.graph.packed);
+
+    let buffers = SaExtensionBuffers {
+        packed_drafts_va: 0x1000,
+        drafts_va: 0x2000,
+        lengths_va: 0x3000,
+        prefix_limits_va: 0x4000,
+        max_batch: batch,
+        prop_depth: 5,
+        ext_depth: sa_ext_d,
+    };
+    let owned_slot_gens: Vec<Option<(usize, u64)>> = (0..batch).map(|row| Some((row, 1))).collect();
+    let mut updated = vec![1usize; batch];
+    let mut uploaded = Vec::new();
+    let mut captured_copies = Vec::new();
+    let (total_rows, dirty_prefix) = rt
+        .stage_and_upload_narrow_phase2_into(
+            buffers,
+            &merged,
+            &base_ceilings,
+            &sa_lens,
+            &prefix_limits,
+            &verify,
+            sa_ext_d,
+            &owned_slot_gens,
+            &mut updated,
+            |bytes, copies| {
+                uploaded.extend_from_slice(bytes);
+                captured_copies.extend_from_slice(copies);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(updated, vec![4usize; batch]);
+    assert_eq!(total_rows, 256);
+    assert_eq!(dirty_prefix, Some(batch * 4));
+    assert_eq!(
+        captured_copies,
+        vec![(buffers.prefix_limits_va, 0, batch * 4)]
+    );
+    for chunk in uploaded.chunks_exact(4) {
+        assert_eq!(i32::from_le_bytes(chunk.try_into().unwrap()), 4);
+    }
+
+    // A tight verifier whose packed capacity is below
+    // `row_count + prop_width` (but still above `row_count`) must also run
+    // unified waterfill and publish trimmed prefix limits: the earlier
+    // `min_unified_cap` gate must not skip the zero-SA trim path.
+    let tight_cap = batch + 5;
+    assert!(tight_cap < batch + 6 && tight_cap > batch);
+    let tight_verify = sa_verify_graph(batch, 5, sa_ext_d, tight_cap);
+    let (tight_lens, tight_limits) = rt.allocate_narrow_sa_plan(
+        &merged,
+        &base_ceilings,
+        None,
+        &tight_verify,
+        sa_ext_d,
+        Some(&conf),
+        None,
+    );
+    assert_eq!(tight_lens, vec![0u8; batch]);
+    assert_eq!(tight_limits.len(), batch);
+    assert!(tight_limits.iter().all(|&v| usize::from(v) <= 6));
+    assert_eq!(
+        tight_limits.iter().map(|&v| usize::from(v)).sum::<usize>(),
+        tight_cap
+    );
+}
+
+#[test]
 fn wide_and_narrow_batched_mlp_match_single_lane_queries_bit_for_bit() {
     let n_lanes = 36usize;
     let mut prompts: Vec<Vec<u32>> = Vec::with_capacity(n_lanes);
@@ -1244,4 +1393,175 @@ fn wide_and_narrow_batched_mlp_match_single_lane_queries_bit_for_bit() {
     }
     assert!(!batch_rows.is_empty());
     assert_eq!(batch_rows, single_rows);
+}
+
+#[test]
+fn wide_unified_zero_sa_trimmed_prefix_limits_stay_within_packed_budget() {
+    let batch = 64usize;
+    let prompt: Vec<u32> = vec![
+        100, 101, 102, 103, 104, 400, 401, 402, 403, 404, 405, 999, 100, 101, 102, 103, 104, 400,
+        401, 402, 403, 404, 405, 998,
+    ];
+    let out = vec![1u32];
+    let mut views = Vec::with_capacity(batch);
+    let mut raw_drafts = Vec::with_capacity(batch * 5);
+    for row in 0..batch {
+        views.push(SaLaneView {
+            slot: row,
+            generation: (row + 1) as u64,
+            prompt_ids: &prompt,
+            out_ids: &out,
+            base_ceiling: 6,
+            legal_phase2_ceiling: 16,
+            mask_policy: SaMaskPolicy::Unmasked,
+        });
+        raw_drafts.extend_from_slice(&[100, 101, 102, 103, 104]);
+    }
+    let high = [0.98f32; 5];
+    let conf_rows: Vec<&[f32]> = (0..batch).map(|_| &high[..]).collect();
+    let conf = feedback_matrix(&conf_rows);
+    let verify = sa_verify_graph(batch, 5, 10, 256);
+
+    let mut rt = SaTailRuntime::new(SaTailConfig::for_test(true));
+    let mut preview = SaMidpointPreview::default();
+    rt.build_midpoint_preview(
+        &raw_drafts,
+        5,
+        6,
+        5,
+        16,
+        10,
+        &views,
+        Some(&conf),
+        100_000,
+        |_| SaTokenClass::PlainUtf8(1),
+        &mut preview,
+    );
+    assert!(preview.any_sa_candidate);
+    assert!(preview.have_confidence);
+
+    let staged = rt.build_phase2_plan(&preview, &verify, 10, None);
+    assert_eq!(staged.triggered_lanes, 0);
+    assert_eq!(staged.total_sa_tokens, 0);
+    assert_eq!(staged.updated_prefix_limits, vec![4; batch]);
+    assert_eq!(staged.plan.prefix_limits, staged.updated_prefix_limits);
+    assert!(staged.plan.sa_extension_lengths.iter().all(|&len| len == 0));
+    assert!(staged.updated_prefix_limits.iter().sum::<i32>() as usize <= verify.graph.packed);
+
+    let mut ctrl = SplitDepthController::new();
+    ctrl.sa_tail = SaTailRuntime::new(SaTailConfig::for_test(true));
+    let mut staged_preview = SaMidpointPreview::default();
+    ctrl.sa_tail.build_midpoint_preview(
+        &raw_drafts,
+        5,
+        6,
+        5,
+        16,
+        10,
+        &views,
+        Some(&conf),
+        100_000,
+        |_| SaTokenClass::PlainUtf8(1),
+        &mut staged_preview,
+    );
+    let buffers = SaExtensionBuffers {
+        drafts_va: 0x3000_0000,
+        lengths_va: 0x2000_0000,
+        prefix_limits_va: 0x1000_0000,
+        packed_drafts_va: 0x4000_0000,
+        max_batch: batch,
+        prop_depth: 5,
+        ext_depth: 10,
+    };
+    let mut plan = RoundPlan {
+        named: verify.clone(),
+        lengths: vec![Some(6); batch],
+        submitted: (0..batch).collect(),
+        total_rows: batch * 6,
+        width_reason: None,
+        probe: false,
+        ledger_decision: None,
+    };
+    let mut uploaded = Vec::new();
+    let mut copies = Vec::new();
+    let dirty = ctrl
+        .stage_and_upload_wide_sa_phase2_with(
+            buffers,
+            &verify,
+            10,
+            &staged_preview,
+            &mut plan,
+            |src, descs| {
+                uploaded = src.to_vec();
+                copies = descs.to_vec();
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(dirty, Some(batch * 4));
+    assert_eq!(plan.lengths, vec![Some(4); batch]);
+    assert_eq!(plan.total_rows, batch * 4);
+    assert_eq!(plan.named.graph.drafts, 5);
+    assert_eq!(copies, vec![(buffers.prefix_limits_va, 0, batch * 4)]);
+    assert_eq!(uploaded.len(), batch * 4);
+    for chunk in uploaded.chunks_exact(4) {
+        assert_eq!(i32::from_le_bytes(chunk.try_into().unwrap()), 4);
+    }
+}
+
+#[test]
+fn preview_base_ceiling_clamps_to_legal_phase2_ceiling() {
+    let mut rt = SaTailRuntime::new(SaTailConfig::for_test(true));
+    let prompt: Vec<u32> = (100..116).collect();
+    let out = vec![100u32];
+    let views = [
+        // Opaque row: base ceiling 6 exceeds its 4-token legal KV headroom.
+        SaLaneView {
+            slot: 0,
+            generation: 1,
+            prompt_ids: &prompt,
+            out_ids: &out,
+            base_ceiling: 6,
+            legal_phase2_ceiling: 4,
+            mask_policy: SaMaskPolicy::Unmasked,
+        },
+        // SA-eligible row keeps the full Phase-1 ceiling and extends.
+        SaLaneView {
+            slot: 1,
+            generation: 2,
+            prompt_ids: &prompt,
+            out_ids: &out,
+            base_ceiling: 6,
+            legal_phase2_ceiling: 16,
+            mask_policy: SaMaskPolicy::Unmasked,
+        },
+    ];
+    let raw_drafts = [
+        101i32, 102, 103, 104, 105, // row 0
+        101, 102, 103, 104, 105, // row 1
+    ];
+    let mut preview = SaMidpointPreview::default();
+    rt.build_midpoint_preview(
+        &raw_drafts,
+        5,
+        6,
+        5,
+        16,
+        10,
+        &views,
+        None,
+        1000,
+        |_| SaTokenClass::PlainUtf8(1),
+        &mut preview,
+    );
+    assert!(preview.any_sa_candidate);
+    assert_eq!(preview.base_ceilings, vec![4, 6]);
+    assert_eq!(preview.phase2_ceilings, vec![4, 16]);
+    assert_eq!(preview.preview_ceilings, vec![4, 16]);
+
+    let verify = sa_verify_graph(2, 5, 10, 64);
+    let staged = rt.build_phase2_plan(&preview, &verify, 10, None);
+    assert_eq!(staged.updated_prefix_limits[0], 4);
+    assert_eq!(staged.plan.prefix_limits[0], 4);
+    assert_eq!(staged.updated_prefix_limits[1], 16);
 }

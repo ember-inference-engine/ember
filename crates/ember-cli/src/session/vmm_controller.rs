@@ -25,7 +25,7 @@
 //!    error), orders the compute stream behind the copy event via
 //!    `cuStreamWaitEvent`, and updates lock-free atomic telemetry.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -241,6 +241,9 @@ impl VmmTierMetrics {
 
 #[derive(Debug)]
 struct PendingStreamEvent {
+    /// Strictly monotonic FIFO sequence number assigned when this event is
+    /// enqueued on `copy_stream` (`1, 2, ...`).
+    seq: u64,
     event: u64,
     /// Displaced source leases held alive until `event` signals complete on the
     /// GPU (empty for sparse-prefetch completion events; one or more leases
@@ -251,6 +254,12 @@ struct PendingStreamEvent {
     /// cross-rank BAR1 P2P advertisements until `event` signals complete on
     /// the GPU (empty for demotions and sparse prefetches).
     promoted_slots: Vec<i64>,
+    /// Cached-prefix slots (root + idle descendants) whose pages were demoted
+    /// into Host-NUMA VMM by this async copy and require `compute_stream` to
+    /// wait on `event` before reading, strict-clearing, parking, or releasing
+    /// their `HostVmm` pages while `event` has not yet signaled (empty for
+    /// promotions and sparse prefetches).
+    demoted_slots: Vec<i64>,
 }
 
 /// FIFO stream-ordered retirement queue holding in-flight GPU completion events
@@ -260,11 +269,31 @@ pub(crate) struct VmmInFlightRetirementQueue {
     pending: VecDeque<PendingStreamEvent>,
     free_events: Vec<u64>,
     max_free_events: usize,
+    /// Strictly monotonic counter assigning [`PendingStreamEvent::seq`].
+    next_event_seq: u64,
+    /// `(compute_stream, max_seq)` of the highest `copy_stream` event sequence
+    /// number that `compute_stream` has already been ordered behind via
+    /// `cuStreamWaitEvent`. Because both streams execute in strict FIFO order,
+    /// any event with `seq <= max_seq` is already visible to all subsequent
+    /// operations on the same `compute_stream`.
+    fenced_compute_stream: Option<(u64, u64)>,
     /// Reference count of in-flight Host-VMM -> VRAM promotions per resident
     /// cached-prefix slot. A slot stays excluded from cross-rank BAR1 P2P
     /// publication until every promotion event touching it has completed on
     /// the GPU.
     unsettled_promoted_counts: HashMap<i64, u32>,
+    /// Slots whose promotion wave failed both event synchronization/recording
+    /// and fallback recovery (fail-closed permanent taint forcing synchronous
+    /// copy-stream drain on any future targeted fence).
+    permanently_unsettled_promoted_slots: HashSet<i64>,
+    /// Reference count of in-flight VRAM -> Host-VMM demotions per resident
+    /// cached-prefix slot. Cold L2 evictions and hit reads only fence
+    /// `compute_stream` when a targeted slot is still unsettled here.
+    unsettled_demoted_counts: HashMap<i64, u32>,
+    /// Slots whose demotion wave failed both event synchronization/recording
+    /// and fallback recovery (fail-closed permanent taint forcing synchronous
+    /// copy-stream drain on any future targeted fence).
+    permanently_unsettled_demoted_slots: HashSet<i64>,
 }
 
 impl VmmInFlightRetirementQueue {
@@ -278,7 +307,38 @@ impl VmmInFlightRetirementQueue {
             pending: VecDeque::new(),
             free_events: precreated_events,
             max_free_events: max_free,
+            next_event_seq: 0,
+            fenced_compute_stream: None,
             unsettled_promoted_counts: HashMap::new(),
+            permanently_unsettled_promoted_slots: HashSet::new(),
+            unsettled_demoted_counts: HashMap::new(),
+            permanently_unsettled_demoted_slots: HashSet::new(),
+        }
+    }
+
+    #[inline]
+    fn alloc_event_seq(&mut self) -> u64 {
+        self.next_event_seq = self.next_event_seq.saturating_add(1);
+        self.next_event_seq
+    }
+
+    #[inline]
+    fn is_compute_stream_fenced_through(&self, compute_stream: u64, seq: u64) -> bool {
+        matches!(
+            self.fenced_compute_stream,
+            Some((s, fenced_seq)) if s == compute_stream && seq <= fenced_seq
+        )
+    }
+
+    #[inline]
+    fn record_compute_stream_fenced(&mut self, compute_stream: u64, seq: u64) {
+        match self.fenced_compute_stream {
+            Some((s, prev_seq)) if s == compute_stream => {
+                self.fenced_compute_stream = Some((s, prev_seq.max(seq)));
+            }
+            _ => {
+                self.fenced_compute_stream = Some((compute_stream, seq));
+            }
         }
     }
 
@@ -305,6 +365,7 @@ impl VmmInFlightRetirementQueue {
     }
 
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn latest_event(&self) -> Option<u64> {
         self.pending.back().map(|p| p.event)
     }
@@ -313,12 +374,30 @@ impl VmmInFlightRetirementQueue {
     /// displaced GDDR7 VRAM lease (`pid < vram_boundary`) that draining would
     /// return to [`PagePool`].
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn has_in_flight_displaced_vram(&self, vram_boundary: u64) -> bool {
         self.pending.iter().any(|p| {
             p.displaced
                 .iter()
                 .any(|lease| lease.pages().iter().any(|&pid| pid < vram_boundary))
         })
+    }
+
+    /// O(pending) count of displaced GDDR7 VRAM pages (`pid < vram_boundary`)
+    /// held by in-flight copy events that draining would return to [`PagePool`].
+    #[must_use]
+    pub(crate) fn in_flight_displaced_vram_pages(&self, vram_boundary: u64) -> usize {
+        self.pending
+            .iter()
+            .flat_map(|p| p.displaced.iter())
+            .map(|lease| {
+                lease
+                    .pages()
+                    .iter()
+                    .filter(|&&pid| pid < vram_boundary)
+                    .count()
+            })
+            .sum()
     }
 
     /// Record that the most recently enqueued in-flight copy event promotes
@@ -356,8 +435,15 @@ impl VmmInFlightRetirementQueue {
             && self.unsettled_promoted_counts.contains_key(&slot)
     }
 
+    /// O(1) check whether any promoted slot is permanently unsettled after a
+    /// prior copy-stream failure.
+    #[inline]
     #[must_use]
-    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn has_permanently_unsettled_promotions(&self) -> bool {
+        !self.permanently_unsettled_promoted_slots.is_empty()
+    }
+
+    #[must_use]
     pub(crate) fn unsettled_promoted_slot_count(&self) -> usize {
         self.unsettled_promoted_counts.len()
     }
@@ -365,7 +451,13 @@ impl VmmInFlightRetirementQueue {
     /// Transfer unsettled-promotion tracking when `snapshot_overflow` rekeys a
     /// physical state-pool row `old_slot` onto virtual slot `new_slot`.
     pub(crate) fn rekey_unsettled_promoted_slot(&mut self, old_slot: i64, new_slot: i64) {
-        if old_slot == new_slot || self.unsettled_promoted_counts.is_empty() {
+        if old_slot == new_slot {
+            return;
+        }
+        if self.permanently_unsettled_promoted_slots.remove(&old_slot) {
+            self.permanently_unsettled_promoted_slots.insert(new_slot);
+        }
+        if self.unsettled_promoted_counts.is_empty() {
             return;
         }
         let Some(count) = self.unsettled_promoted_counts.remove(&old_slot) else {
@@ -377,6 +469,75 @@ impl VmmInFlightRetirementQueue {
             for slot in &mut pending.promoted_slots {
                 if *slot == old_slot {
                     *slot = new_slot;
+                }
+            }
+        }
+    }
+
+    /// O(1) check whether any async VRAM -> Host-VMM demotion is currently
+    /// unsettled on the GPU copy stream.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_unsettled_demotions(&self) -> bool {
+        !self.unsettled_demoted_counts.is_empty()
+    }
+
+    /// O(1) check whether any demoted slot is permanently unsettled after a
+    /// prior copy-stream failure.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_permanently_unsettled_demotions(&self) -> bool {
+        !self.permanently_unsettled_demoted_slots.is_empty()
+    }
+
+    /// O(1) check whether `slot` has any in-flight VRAM -> Host-VMM demotion
+    /// whose GPU completion event has not yet signaled.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_slot_demotion_unsettled(&self, slot: i64) -> bool {
+        !self.unsettled_demoted_counts.is_empty()
+            && self.unsettled_demoted_counts.contains_key(&slot)
+    }
+
+    #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn unsettled_demoted_slot_count(&self) -> usize {
+        self.unsettled_demoted_counts.len()
+    }
+
+    /// Transfer unsettled-demotion tracking when `snapshot_overflow` rekeys a
+    /// physical state-pool row `old_slot` onto virtual slot `new_slot`.
+    pub(crate) fn rekey_unsettled_demoted_slot(&mut self, old_slot: i64, new_slot: i64) {
+        if old_slot == new_slot {
+            return;
+        }
+        if self.permanently_unsettled_demoted_slots.remove(&old_slot) {
+            self.permanently_unsettled_demoted_slots.insert(new_slot);
+        }
+        if self.unsettled_demoted_counts.is_empty() {
+            return;
+        }
+        let Some(count) = self.unsettled_demoted_counts.remove(&old_slot) else {
+            return;
+        };
+        let entry = self.unsettled_demoted_counts.entry(new_slot).or_insert(0);
+        *entry = entry.saturating_add(count);
+        for pending in &mut self.pending {
+            for slot in &mut pending.demoted_slots {
+                if *slot == old_slot {
+                    *slot = new_slot;
+                }
+            }
+        }
+    }
+
+    fn settle_demoted_slots(&mut self, demoted_slots: &[i64]) {
+        for &slot in demoted_slots {
+            if let Some(count) = self.unsettled_demoted_counts.get_mut(&slot) {
+                if *count <= 1 {
+                    self.unsettled_demoted_counts.remove(&slot);
+                } else {
+                    *count -= 1;
                 }
             }
         }
@@ -413,30 +574,41 @@ impl VmmInFlightRetirementQueue {
     }
 
     pub(crate) fn push_in_flight(&mut self, event: u64, displaced: Option<PageLease>) {
+        let seq = self.alloc_event_seq();
         self.pending.push_back(PendingStreamEvent {
+            seq,
             event,
             displaced: displaced.into_iter().collect(),
             promoted_slots: Vec::new(),
+            demoted_slots: Vec::new(),
         });
     }
 
-    /// Push one coalesced wave event fencing every displaced source lease and
-    /// every promoted cached-prefix slot queued during a single maintenance
-    /// wave on `copy_stream`.
+    /// Push one coalesced wave event fencing every displaced source lease,
+    /// promoted cached-prefix slot, and demoted cached-prefix slot queued
+    /// during a single maintenance wave on `copy_stream`.
     pub(crate) fn push_in_flight_wave(
         &mut self,
         event: u64,
         displaced: Vec<PageLease>,
         promoted_slots: Vec<i64>,
+        demoted_slots: Vec<i64>,
     ) {
         for &slot in &promoted_slots {
             let count = self.unsettled_promoted_counts.entry(slot).or_insert(0);
             *count = count.saturating_add(1);
         }
+        for &slot in &demoted_slots {
+            let count = self.unsettled_demoted_counts.entry(slot).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+        let seq = self.alloc_event_seq();
         self.pending.push_back(PendingStreamEvent {
+            seq,
             event,
             displaced,
             promoted_slots,
+            demoted_slots,
         });
     }
 
@@ -446,12 +618,23 @@ impl VmmInFlightRetirementQueue {
         for &slot in slots {
             let count = self.unsettled_promoted_counts.entry(slot).or_insert(0);
             *count = count.saturating_add(1);
+            self.permanently_unsettled_promoted_slots.insert(slot);
+        }
+    }
+
+    /// Permanently mark `slots` as having an unsettled `HostVmm` demotion after
+    /// both wave-event commit and synchronous `stream_sync` fallback failed.
+    pub(crate) fn mark_demoted_slots_permanently_unsettled(&mut self, slots: &[i64]) {
+        for &slot in slots {
+            let count = self.unsettled_demoted_counts.entry(slot).or_insert(0);
+            *count = count.saturating_add(1);
+            self.permanently_unsettled_demoted_slots.insert(slot);
         }
     }
 
     /// Non-blocking FIFO poll of `pending` events. Drops every completed
-    /// `displaced` lease back to [`PagePool`], settles promoted slots whose
-    /// refcount reaches zero, and recycles completed CUDA events. Returns
+    /// `displaced` lease back to [`PagePool`], settles promoted/demoted slots
+    /// whose refcount reaches zero, and recycles completed CUDA events. Returns
     /// `(retired_leases, fully_settled_promoted_slots, result)` so partial
     /// completions prior to a `cuEventQuery` error are still accounted for.
     pub(crate) fn poll_retirements_with_promotions<B: VmmCopyBackend>(
@@ -473,6 +656,9 @@ impl VmmInFlightRetirementQueue {
             if !done.promoted_slots.is_empty() {
                 settled_promoted_slots += self.settle_promoted_slots(&done.promoted_slots);
             }
+            if !done.demoted_slots.is_empty() {
+                self.settle_demoted_slots(&done.demoted_slots);
+            }
             retired_leases += done.displaced.len();
             drop(done.displaced);
             self.return_unused_event(done.event, backend);
@@ -484,8 +670,9 @@ impl VmmInFlightRetirementQueue {
     /// pressure recovery). Returns `(retired_leases, settled_promoted_slots, result)`.
     ///
     /// Fail-closed: if `event_sync` fails on an entry, its displaced leases are
-    /// withheld (forgotten) AND its `promoted_slots` remain marked unsettled so
-    /// sibling ranks can never read unproven VRAM pages.
+    /// withheld (forgotten), its `promoted_slots` remain marked unsettled so
+    /// sibling ranks can never read unproven VRAM pages, and its `demoted_slots`
+    /// are permanently tainted so future targeted fences fail closed.
     pub(crate) fn drain_all_with_promotions<B: VmmCopyBackend>(
         &mut self,
         backend: &mut B,
@@ -495,16 +682,23 @@ impl VmmInFlightRetirementQueue {
         while let Some(front) = self.pending.pop_front() {
             if let Err(err) = backend.event_sync(front.event) {
                 // Fail-closed: if `event_sync` fails, DMA reading `displaced`
-                // or writing promoted VRAM pages may still be active; withhold
-                // every displaced lease and keep `promoted_slots` unsettled.
+                // or writing migrated pages may still be active; withhold
+                // every displaced lease and keep promoted/demoted slots unsettled.
                 for displaced in front.displaced {
                     std::mem::forget(displaced);
                 }
+                self.permanently_unsettled_promoted_slots
+                    .extend(front.promoted_slots.iter().copied());
+                self.permanently_unsettled_demoted_slots
+                    .extend(front.demoted_slots.iter().copied());
                 let _ = backend.event_destroy(front.event);
                 return (retired_leases, settled_promoted_slots, Err(err));
             }
             if !front.promoted_slots.is_empty() {
                 settled_promoted_slots += self.settle_promoted_slots(&front.promoted_slots);
+            }
+            if !front.demoted_slots.is_empty() {
+                self.settle_demoted_slots(&front.demoted_slots);
             }
             retired_leases += front.displaced.len();
             drop(front.displaced);
@@ -527,10 +721,10 @@ impl VmmInFlightRetirementQueue {
     ///   demotions queued behind it keep executing asynchronously.
     ///
     /// Fail-closed: on `event_sync` error, forgets every displaced lease and
-    /// leaves `promoted_slots` marked unsettled. Subsequent calls stay
-    /// fail-closed (`Err`) as long as any orphaned slot remains permanently
-    /// unsettled in `unsettled_promoted_counts`, even after healthy newer
-    /// promotion events drain cleanly.
+    /// leaves `promoted_slots` / `demoted_slots` marked unsettled. Subsequent
+    /// calls stay fail-closed (`Err`) as long as any orphaned slot remains
+    /// permanently unsettled in `unsettled_promoted_counts`, even after healthy
+    /// newer promotion events drain cleanly.
     pub(crate) fn drain_unsettled_promotions_with_promotions<B: VmmCopyBackend>(
         &mut self,
         backend: &mut B,
@@ -556,11 +750,18 @@ impl VmmInFlightRetirementQueue {
                     for displaced in front.displaced {
                         std::mem::forget(displaced);
                     }
+                    self.permanently_unsettled_promoted_slots
+                        .extend(front.promoted_slots.iter().copied());
+                    self.permanently_unsettled_demoted_slots
+                        .extend(front.demoted_slots.iter().copied());
                     let _ = backend.event_destroy(front.event);
                     return (retired_leases, settled_promoted_slots, Err(err));
                 }
                 if !front.promoted_slots.is_empty() {
                     settled_promoted_slots += self.settle_promoted_slots(&front.promoted_slots);
+                }
+                if !front.demoted_slots.is_empty() {
+                    self.settle_demoted_slots(&front.demoted_slots);
                 }
                 retired_leases += front.displaced.len();
                 drop(front.displaced);
@@ -588,18 +789,175 @@ impl VmmInFlightRetirementQueue {
     }
 
     /// Order `compute_stream` behind the most recently recorded copy-stream
-    /// event without stalling the host thread.
+    /// event without stalling the host thread (skipping redundant waits when
+    /// `compute_stream` is already ordered at or past that event).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn fence_compute_stream<B: VmmCopyBackend>(
-        &self,
+        &mut self,
         compute_stream: u64,
         backend: &mut B,
     ) -> Result<Option<u64>> {
-        let Some(event) = self.latest_event() else {
+        let Some(back) = self.pending.back() else {
             return Ok(None);
         };
-        backend.stream_wait_event(compute_stream, event)?;
-        Ok(Some(event))
+        let target_seq = back.seq;
+        let target_event = back.event;
+        if self.is_compute_stream_fenced_through(compute_stream, target_seq) {
+            return Ok(None);
+        }
+        backend.stream_wait_event(compute_stream, target_event)?;
+        self.record_compute_stream_fenced(compute_stream, target_seq);
+        Ok(Some(target_event))
+    }
+
+    /// Order `compute_stream` behind ONLY the latest unsettled `copy_stream`
+    /// demotion event that wrote any slot in `slots`, skipping
+    /// `stream_wait_event` completely when no targeted slot has an unsettled
+    /// demotion or `compute_stream` is already ordered past that event.
+    pub(crate) fn fence_compute_stream_for_demoted_slots<B: VmmCopyBackend>(
+        &mut self,
+        compute_stream: u64,
+        slots: &[i64],
+        backend: &mut B,
+    ) -> Result<Option<u64>> {
+        if slots.is_empty() || self.unsettled_demoted_counts.is_empty() {
+            return Ok(None);
+        }
+        let mut has_unsettled = false;
+        for &slot in slots {
+            if self.permanently_unsettled_demoted_slots.contains(&slot) {
+                bail!(
+                    "VMM demoted slot {slot} remains permanently unsettled after a prior copy-stream failure"
+                );
+            }
+            if self.unsettled_demoted_counts.contains_key(&slot) {
+                has_unsettled = true;
+            }
+        }
+        if !has_unsettled {
+            return Ok(None);
+        }
+        let already_fenced_seq = match self.fenced_compute_stream {
+            Some((s, seq)) if s == compute_stream => seq,
+            _ => 0,
+        };
+        let mut target: Option<(u64, u64)> = None;
+        for pending in self.pending.iter().rev() {
+            if pending.seq <= already_fenced_seq {
+                break;
+            }
+            if pending.demoted_slots.is_empty() {
+                continue;
+            }
+            if slots
+                .iter()
+                .any(|slot| pending.demoted_slots.contains(slot))
+            {
+                target = Some((pending.seq, pending.event));
+                break;
+            }
+        }
+        let Some((target_seq, target_event)) = target else {
+            return Ok(None);
+        };
+        backend.stream_wait_event(compute_stream, target_event)?;
+        self.record_compute_stream_fenced(compute_stream, target_seq);
+        Ok(Some(target_event))
+    }
+
+    /// Order `compute_stream` behind ONLY the latest unsettled `copy_stream`
+    /// promotion event that wrote any slot in `slots`, skipping
+    /// `stream_wait_event` completely when no targeted slot has an unsettled
+    /// promotion or `compute_stream` is already ordered past that event.
+    pub(crate) fn fence_compute_stream_for_promoted_slots<B: VmmCopyBackend>(
+        &mut self,
+        compute_stream: u64,
+        slots: &[i64],
+        backend: &mut B,
+    ) -> Result<Option<u64>> {
+        if slots.is_empty() || self.unsettled_promoted_counts.is_empty() {
+            return Ok(None);
+        }
+        let mut has_unsettled = false;
+        for &slot in slots {
+            if self.permanently_unsettled_promoted_slots.contains(&slot) {
+                bail!(
+                    "VMM promoted slot {slot} remains permanently unsettled after a prior copy-stream failure"
+                );
+            }
+            if self.unsettled_promoted_counts.contains_key(&slot) {
+                has_unsettled = true;
+            }
+        }
+        if !has_unsettled {
+            return Ok(None);
+        }
+        let already_fenced_seq = match self.fenced_compute_stream {
+            Some((s, seq)) if s == compute_stream => seq,
+            _ => 0,
+        };
+        let mut target: Option<(u64, u64)> = None;
+        for pending in self.pending.iter().rev() {
+            if pending.seq <= already_fenced_seq {
+                break;
+            }
+            if pending.promoted_slots.is_empty() {
+                continue;
+            }
+            if slots
+                .iter()
+                .any(|slot| pending.promoted_slots.contains(slot))
+            {
+                target = Some((pending.seq, pending.event));
+                break;
+            }
+        }
+        let Some((target_seq, target_event)) = target else {
+            return Ok(None);
+        };
+        backend.stream_wait_event(compute_stream, target_event)?;
+        self.record_compute_stream_fenced(compute_stream, target_seq);
+        Ok(Some(target_event))
+    }
+
+    /// Order `compute_stream` behind the latest unsettled `copy_stream`
+    /// demotion event (used for standalone `HostVmm` [`PageLease`] releases
+    /// that carry no cached slot ID), skipping when no demotion is unsettled or
+    /// `compute_stream` is already ordered past it.
+    pub(crate) fn fence_compute_stream_for_demotions<B: VmmCopyBackend>(
+        &mut self,
+        compute_stream: u64,
+        backend: &mut B,
+    ) -> Result<Option<u64>> {
+        if !self.permanently_unsettled_demoted_slots.is_empty() {
+            bail!(
+                "{} VMM demoted slot(s) remain permanently unsettled after a prior copy-stream failure",
+                self.permanently_unsettled_demoted_slots.len()
+            );
+        }
+        if self.unsettled_demoted_counts.is_empty() {
+            return Ok(None);
+        }
+        let already_fenced_seq = match self.fenced_compute_stream {
+            Some((s, seq)) if s == compute_stream => seq,
+            _ => 0,
+        };
+        let mut target: Option<(u64, u64)> = None;
+        for pending in self.pending.iter().rev() {
+            if pending.seq <= already_fenced_seq {
+                break;
+            }
+            if !pending.demoted_slots.is_empty() {
+                target = Some((pending.seq, pending.event));
+                break;
+            }
+        }
+        let Some((target_seq, target_event)) = target else {
+            return Ok(None);
+        };
+        backend.stream_wait_event(compute_stream, target_event)?;
+        self.record_compute_stream_fenced(compute_stream, target_seq);
+        Ok(Some(target_event))
     }
 
     /// Leak all in-flight displaced leases and clear event handles without
@@ -612,7 +970,11 @@ impl VmmInFlightRetirementQueue {
             }
         }
         self.free_events.clear();
+        self.fenced_compute_stream = None;
         self.unsettled_promoted_counts.clear();
+        self.permanently_unsettled_promoted_slots.clear();
+        self.unsettled_demoted_counts.clear();
+        self.permanently_unsettled_demoted_slots.clear();
     }
 
     /// Drain all in-flight events and destroy every pooled CUDA event handle.
@@ -1063,12 +1425,27 @@ impl VmmTierRuntime {
         self.parked_resync_epoch = self.parked_resync_epoch.saturating_add(1);
     }
 
+    /// Monotonic count of parked-checkpoint resync triggers (settled promotions
+    /// or partial-retire subtree rollbacks), excluding pure cold demotions.
+    #[inline]
+    #[must_use]
+    pub(crate) fn parked_resync_epoch(&self) -> u64 {
+        self.parked_resync_epoch
+    }
+
     /// Attach `slots` (root + idle descendants) to the latest in-flight copy
     /// event so cross-rank BAR1 P2P publication hides them until the async
     /// Host-VMM -> VRAM copy completes on the GPU.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn note_latest_event_promoted_slots(&mut self, slots: &[i64]) {
         self.retirements.attach_promoted_slots_to_latest(slots);
+    }
+
+    /// Dedicated async copy-stream handle owned by this runtime.
+    #[inline]
+    #[must_use]
+    pub(crate) fn copy_stream(&self) -> u64 {
+        self.copy_stream
     }
 
     /// O(1) check whether this rank has any unsettled async Host-VMM -> VRAM
@@ -1079,13 +1456,55 @@ impl VmmTierRuntime {
         self.retirements.has_unsettled_promotions()
     }
 
+    /// O(1) count of resident slots currently covered by an unsettled async
+    /// Host-VMM -> VRAM promotion.
+    #[inline]
+    #[must_use]
+    pub(crate) fn unsettled_promoted_slot_count(&self) -> usize {
+        self.retirements.unsettled_promoted_slot_count()
+    }
+
+    /// O(1) check whether any promoted slot is permanently unsettled after a
+    /// prior copy-stream failure.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_permanently_unsettled_promotions(&self) -> bool {
+        self.retirements.has_permanently_unsettled_promotions()
+    }
+
+    /// O(1) check whether this rank has any unsettled async VRAM -> Host-VMM
+    /// demotion whose GPU copy event has not yet signaled.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_unsettled_demotions(&self) -> bool {
+        self.retirements.has_unsettled_demotions()
+    }
+
+    /// O(1) check whether any demoted slot is permanently unsettled after a
+    /// prior copy-stream failure.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_permanently_unsettled_demotions(&self) -> bool {
+        self.retirements.has_permanently_unsettled_demotions()
+    }
+
     /// Whether any in-flight copy event holds displaced GDDR7 VRAM pages that
     /// draining would immediately return to [`PagePool`].
     #[inline]
     #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn has_in_flight_displaced_vram(&self) -> bool {
         self.retirements
             .has_in_flight_displaced_vram(self.vram_pages)
+    }
+
+    /// Exact number of displaced GDDR7 VRAM pages held by in-flight copy
+    /// events that draining would immediately return to [`PagePool`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn in_flight_displaced_vram_pages(&self) -> usize {
+        self.retirements
+            .in_flight_displaced_vram_pages(self.vram_pages)
     }
 
     /// O(1) check whether `slot` has an unsettled async Host-VMM -> VRAM
@@ -1096,11 +1515,30 @@ impl VmmTierRuntime {
         self.retirements.is_slot_promotion_unsettled(slot)
     }
 
+    /// O(1) check whether `slot` has an unsettled async VRAM -> Host-VMM
+    /// demotion whose GPU copy event has not yet signaled.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_slot_demotion_unsettled(&self, slot: i64) -> bool {
+        self.retirements.is_slot_demotion_unsettled(slot)
+    }
+
     /// Transfer unsettled-promotion tracking when `snapshot_overflow` rekeys a
     /// physical state-pool row `old_slot` onto virtual slot `new_slot`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn rekey_unsettled_promoted_slot(&mut self, old_slot: i64, new_slot: i64) {
         self.retirements
             .rekey_unsettled_promoted_slot(old_slot, new_slot);
+    }
+
+    /// Transfer both unsettled-promotion and unsettled-demotion tracking when
+    /// `snapshot_overflow` rekeys a physical state-pool row `old_slot` onto
+    /// virtual slot `new_slot`.
+    pub(crate) fn rekey_unsettled_slot(&mut self, old_slot: i64, new_slot: i64) {
+        self.retirements
+            .rekey_unsettled_promoted_slot(old_slot, new_slot);
+        self.retirements
+            .rekey_unsettled_demoted_slot(old_slot, new_slot);
     }
 
     /// Leak in-flight displaced leases and detach CUDA teardown handles for
@@ -1168,14 +1606,51 @@ impl VmmTierRuntime {
         res.map(|()| retired)
     }
 
-    /// Order `compute_stream` behind the latest in-flight copy-stream event.
+    /// Order `compute_stream` behind the latest in-flight copy-stream event
+    /// (skipping redundant waits when `compute_stream` is already ordered past
+    /// it).
     pub(crate) fn fence_compute_stream<B: VmmCopyBackend>(
-        &self,
+        &mut self,
         compute_stream: u64,
         backend: &mut B,
     ) -> Result<Option<u64>> {
         self.retirements
             .fence_compute_stream(compute_stream, backend)
+    }
+
+    /// Order `compute_stream` behind ONLY the latest unsettled `copy_stream`
+    /// demotion event targeting any slot in `slots`.
+    pub(crate) fn fence_compute_stream_for_demoted_slots<B: VmmCopyBackend>(
+        &mut self,
+        compute_stream: u64,
+        slots: &[i64],
+        backend: &mut B,
+    ) -> Result<Option<u64>> {
+        self.retirements
+            .fence_compute_stream_for_demoted_slots(compute_stream, slots, backend)
+    }
+
+    /// Order `compute_stream` behind ONLY the latest unsettled `copy_stream`
+    /// promotion event targeting any slot in `slots`.
+    pub(crate) fn fence_compute_stream_for_promoted_slots<B: VmmCopyBackend>(
+        &mut self,
+        compute_stream: u64,
+        slots: &[i64],
+        backend: &mut B,
+    ) -> Result<Option<u64>> {
+        self.retirements
+            .fence_compute_stream_for_promoted_slots(compute_stream, slots, backend)
+    }
+
+    /// Order `compute_stream` behind the latest unsettled `copy_stream`
+    /// demotion event (for standalone `HostVmm` leases carrying no slot ID).
+    pub(crate) fn fence_compute_stream_for_demotions<B: VmmCopyBackend>(
+        &mut self,
+        compute_stream: u64,
+        backend: &mut B,
+    ) -> Result<Option<u64>> {
+        self.retirements
+            .fence_compute_stream_for_demotions(compute_stream, backend)
     }
 
     /// Migrate the selected logical `positions` of `lease` asynchronously on
@@ -1332,20 +1807,22 @@ impl VmmTierRuntime {
     }
 
     /// Record ONE coalesced non-timing CUDA event on `self.copy_stream`
-    /// covering every displaced lease and promoted slot queued during a
-    /// maintenance wave.
+    /// covering every displaced lease, promoted slot, and demoted slot queued
+    /// during a maintenance wave.
     ///
     /// Fail-closed fallback: if acquiring or recording the event fails, drains
     /// `self.copy_stream` synchronously (`stream_sync`) and retires `displaced`
     /// safely; if `stream_sync` ALSO fails, withholds (forgets) every displaced
-    /// lease and permanently marks `promoted_slots` unsettled.
+    /// lease and permanently marks `promoted_slots` and `demoted_slots`
+    /// unsettled.
     pub(crate) fn commit_wave_event<B: VmmCopyBackend>(
         &mut self,
         displaced: Vec<PageLease>,
         promoted_slots: Vec<i64>,
+        demoted_slots: Vec<i64>,
         backend: &mut B,
     ) -> Result<VmmWaveCommitOutcome> {
-        if displaced.is_empty() && promoted_slots.is_empty() {
+        if displaced.is_empty() && promoted_slots.is_empty() && demoted_slots.is_empty() {
             return Ok(VmmWaveCommitOutcome::Empty);
         }
         let event_res = self.retirements.acquire_event(backend).and_then(|event| {
@@ -1359,8 +1836,12 @@ impl VmmTierRuntime {
         });
         match event_res {
             Ok(event) => {
-                self.retirements
-                    .push_in_flight_wave(event, displaced, promoted_slots);
+                self.retirements.push_in_flight_wave(
+                    event,
+                    displaced,
+                    promoted_slots,
+                    demoted_slots,
+                );
                 Ok(VmmWaveCommitOutcome::Recorded(event))
             }
             Err(event_err) => {
@@ -1370,6 +1851,8 @@ impl VmmTierRuntime {
                     }
                     self.retirements
                         .mark_slots_permanently_unsettled(&promoted_slots);
+                    self.retirements
+                        .mark_demoted_slots_permanently_unsettled(&demoted_slots);
                     return Err(event_err.context(format!(
                         "VMM wave-end event commit failed and stream_sync fallback failed ({sync_err}); displaced leases withheld"
                     )));
@@ -1403,6 +1886,7 @@ impl VmmTierRuntime {
             self.latent_bytes_per_page,
             candidates,
             self.config.policy,
+            || self.in_flight_displaced_vram_pages(),
         );
         let mut report = VmmRebalanceStepReport {
             retired_leases_before_step: retired_before,
@@ -1490,7 +1974,7 @@ impl VmmTierRuntime {
                 }
             }
         }
-        let commit_res = self.commit_wave_event(wave_displaced, Vec::new(), backend);
+        let commit_res = self.commit_wave_event(wave_displaced, Vec::new(), Vec::new(), backend);
         if let Some(err) = loop_err {
             return Err(err);
         }
@@ -1588,8 +2072,9 @@ mod tests {
     fn runtime_config_defaults_and_validation() {
         let defaults = VmmTierRuntimeConfig::default();
         defaults.validate().unwrap();
-        assert_eq!(defaults.policy.demote_high_water_bps, 8_500);
-        assert_eq!(defaults.policy.demote_low_water_bps, 7_500);
+        assert_eq!(defaults.policy.demote_high_water_bps, 9_000);
+        assert_eq!(defaults.policy.demote_urgent_water_bps, 9_750);
+        assert_eq!(defaults.policy.demote_low_water_bps, 8_200);
         assert_eq!(defaults.policy.promote_min_vram_free_bps, 3_000);
         assert_eq!(defaults.staging_ring_pages, 0);
 
@@ -1683,6 +2168,44 @@ mod tests {
         // Clean shutdown destroys every pooled event handle cleanly.
         assert_eq!(rt.retirements.shutdown(&mut backend).unwrap(), 0);
         assert_eq!(backend.destroyed_events, vec![ev1]);
+    }
+
+    #[test]
+    fn repeated_rebalance_credits_pending_returns_before_the_wave_cap() {
+        let planes = dsv41_mock_planes(64);
+        let mut backend = MockVmmBackend::new(&planes);
+        backend.auto_ready_events = false;
+        let pool = PagePool::with_tiers(32, 32, KvHygiene::Off, PageAllocPolicy::FirstFit);
+        let mut cfg = VmmTierRuntimeConfig::default();
+        cfg.policy.demote_high_water_bps = 8_000;
+        cfg.policy.demote_low_water_bps = 5_000;
+        cfg.policy.max_demote_bytes_per_step = 5 * 90_624;
+        let mut rt = VmmTierRuntime::new_mock(planes, 32, 32, 9, Some(&pool), cfg).unwrap();
+        let mut cold = pool.lease_in_tier(PageTier::Vram, 28).unwrap();
+
+        // Until retirement the pool still reports 28 used. Twelve pages
+        // total, not five on every poll, suffice to reach 16/32.
+        for expected in [5, 5, 2, 0] {
+            let (vram_pages, host_vmm_pages) = cold.tier_counts();
+            let candidate = RebalanceCandidate {
+                id: 1,
+                active_readers: 0,
+                is_live_decode: false,
+                hit_count: 0,
+                last_access_step: 1,
+                vram_pages,
+                host_vmm_pages,
+            };
+            let step = rt
+                .step_rebalance_leases(&pool, &[candidate], &mut [(1, &mut cold)], &mut backend)
+                .unwrap();
+            assert_eq!(step.pages_demoted, expected);
+            assert_eq!(step.last_event.is_some(), expected != 0);
+            assert_eq!(pool.tier_stats().vram_in_use, 28);
+        }
+        assert_eq!(rt.drain_all(&mut backend).unwrap(), 3);
+        assert_eq!(pool.tier_stats().vram_in_use, 16);
+        assert_eq!(cold.tier_counts(), (16, 12));
     }
 
     #[test]
@@ -2447,7 +2970,7 @@ mod tests {
         let d_ok = pool.lease_in_tier(PageTier::HostVmm, 2).unwrap();
         let host_in_use_before = pool.tier_stats().host_vmm_in_use;
         let out = rt
-            .commit_wave_event(vec![d_ok], vec![55], &mut backend)
+            .commit_wave_event(vec![d_ok], vec![55], Vec::new(), &mut backend)
             .unwrap();
         assert_eq!(out, VmmWaveCommitOutcome::SyncedFallback { retired: 1 });
         assert_eq!(backend.stream_sync_calls, 1);
@@ -2461,7 +2984,7 @@ mod tests {
         let d_leak = pool.lease_in_tier(PageTier::HostVmm, 2).unwrap();
         let host_in_use_leak = pool.tier_stats().host_vmm_in_use;
         assert!(rt
-            .commit_wave_event(vec![d_leak], vec![77], &mut backend)
+            .commit_wave_event(vec![d_leak], vec![77], vec![88], &mut backend)
             .is_err());
         assert_eq!(
             pool.tier_stats().host_vmm_in_use,
@@ -2472,5 +2995,304 @@ mod tests {
             rt.is_slot_promotion_unsettled(77),
             "failed commit + failed stream_sync must keep promoted slot unsettled"
         );
+        assert!(
+            rt.is_slot_demotion_unsettled(88),
+            "failed commit + failed stream_sync must keep demoted slot unsettled"
+        );
+        assert!(
+            rt.has_permanently_unsettled_demotions(),
+            "failed commit + failed stream_sync must permanently taint demoted slot"
+        );
+        assert!(
+            rt.has_permanently_unsettled_promotions(),
+            "failed commit + failed stream_sync must permanently taint promoted slot"
+        );
+        assert!(
+            rt.fence_compute_stream_for_promoted_slots(0xBEEF, &[77], &mut backend)
+                .is_err(),
+            "permanently tainted promoted slot must fail closed on targeted promotion fence"
+        );
+    }
+
+    #[test]
+    fn unsettled_demoted_slots_targeted_fence_rekey_fifo_skip_and_fail_closed() {
+        let planes = dsv41_mock_planes(64);
+        let mut inner = MockVmmBackend::new(&planes);
+        inner.auto_ready_events = false;
+        let mut backend = FaultInjectingVmmBackend {
+            inner,
+            fail_event_create: false,
+            fail_event_sync: false,
+            event_create_calls: 0,
+        };
+        let pool = PagePool::with_tiers(24, 40, KvHygiene::Off, PageAllocPolicy::Buddy);
+        let mut rt = VmmTierRuntime::new_mock_with_events(
+            planes,
+            24,
+            40,
+            7,
+            vec![800, 801, 802, 803, 804],
+            Some(&pool),
+            VmmTierRuntimeConfig::default(),
+        )
+        .unwrap();
+
+        // Wave 1: demotes slots [10, 11] -> ev1
+        let d1 = pool.lease_in_tier(PageTier::Vram, 2).unwrap();
+        let VmmWaveCommitOutcome::Recorded(ev1) = rt
+            .commit_wave_event(vec![d1], Vec::new(), vec![10, 11], &mut backend)
+            .unwrap()
+        else {
+            panic!("expected recorded wave event 1");
+        };
+        // Wave 2: demotes slot [20] -> ev2
+        let d2 = pool.lease_in_tier(PageTier::Vram, 2).unwrap();
+        let VmmWaveCommitOutcome::Recorded(ev2) = rt
+            .commit_wave_event(vec![d2], Vec::new(), vec![20], &mut backend)
+            .unwrap()
+        else {
+            panic!("expected recorded wave event 2");
+        };
+        // Wave 3: promotes slot [30] -> ev3
+        let d3 = pool.lease_in_tier(PageTier::HostVmm, 2).unwrap();
+        let VmmWaveCommitOutcome::Recorded(ev3) = rt
+            .commit_wave_event(vec![d3], vec![30], Vec::new(), &mut backend)
+            .unwrap()
+        else {
+            panic!("expected recorded wave event 3");
+        };
+        assert_ne!(ev2, ev3);
+
+        assert!(rt.has_unsettled_demotions());
+        assert!(rt.is_slot_demotion_unsettled(10));
+        assert!(rt.is_slot_demotion_unsettled(11));
+        assert!(rt.is_slot_demotion_unsettled(20));
+        assert!(!rt.is_slot_demotion_unsettled(99));
+        assert_eq!(rt.retirements().unsettled_demoted_slot_count(), 3);
+
+        // Unrelated settled slot 99 emits ZERO stream waits.
+        assert_eq!(
+            rt.fence_compute_stream_for_demoted_slots(0xBEEF, &[99], &mut backend)
+                .unwrap(),
+            None
+        );
+        assert!(backend.inner.waited_events.is_empty());
+
+        // Overflow rekey moves unsettled demotion tracking from 11 -> 10_768.
+        rt.rekey_unsettled_slot(11, 10_768);
+        assert!(!rt.is_slot_demotion_unsettled(11));
+        assert!(rt.is_slot_demotion_unsettled(10_768));
+
+        // Fencing for rekeyed slot 10_768 waits ONLY on ev1 (NOT newer ev2/ev3!).
+        assert_eq!(
+            rt.fence_compute_stream_for_demoted_slots(0xBEEF, &[10_768], &mut backend)
+                .unwrap(),
+            Some(ev1)
+        );
+        assert_eq!(backend.inner.waited_events, vec![(0xBEEF, ev1)]);
+
+        // Fencing for sibling slot 10 (same ev1, already fenced on 0xBEEF) emits 0 redundant waits.
+        assert_eq!(
+            rt.fence_compute_stream_for_demoted_slots(0xBEEF, &[10], &mut backend)
+                .unwrap(),
+            None
+        );
+        assert_eq!(backend.inner.waited_events.len(), 1);
+
+        // Fencing for slot 20 advances 0xBEEF to ev2 (still NOT ev3!).
+        assert_eq!(
+            rt.fence_compute_stream_for_demoted_slots(0xBEEF, &[20], &mut backend)
+                .unwrap(),
+            Some(ev2)
+        );
+        assert_eq!(
+            backend.inner.waited_events,
+            vec![(0xBEEF, ev1), (0xBEEF, ev2)]
+        );
+
+        // `drain_unsettled_promotions` drains FIFO through ev3 (including ev1/ev2)
+        // and MUST also settle all demoted slots popped ahead of ev3!
+        assert_eq!(rt.drain_unsettled_promotions(&mut backend).unwrap(), 3);
+        assert!(!rt.has_unsettled_promotions());
+        assert!(!rt.has_unsettled_demotions());
+        assert_eq!(rt.retirements().unsettled_demoted_slot_count(), 0);
+
+        // Fail-closed `drain_all` on a demotion wave permanently taints slot 42
+        // even after popping the event from `pending`, and rekey transfers the taint.
+        let d4 = pool.lease_in_tier(PageTier::Vram, 2).unwrap();
+        let VmmWaveCommitOutcome::Recorded(_ev4) = rt
+            .commit_wave_event(vec![d4], Vec::new(), vec![42], &mut backend)
+            .unwrap()
+        else {
+            panic!("expected recorded wave event 4");
+        };
+        backend.fail_event_sync = true;
+        assert!(rt.drain_all(&mut backend).is_err());
+        assert!(rt.is_slot_demotion_unsettled(42));
+        assert!(rt.has_permanently_unsettled_demotions());
+        assert!(
+            rt.fence_compute_stream_for_demoted_slots(0xBEEF, &[99], &mut backend)
+                .unwrap()
+                .is_none(),
+            "unrelated slot must not trip permanent taint on slot 42"
+        );
+        assert!(
+            rt.fence_compute_stream_for_demoted_slots(0xBEEF, &[42], &mut backend)
+                .is_err(),
+            "permanently tainted demoted slot must fail closed"
+        );
+        rt.rekey_unsettled_slot(42, 10_800);
+        assert!(
+            rt.fence_compute_stream_for_demoted_slots(0xBEEF, &[10_800], &mut backend)
+                .is_err(),
+            "rekey must preserve permanent demotion taint on virtual overflow slot"
+        );
+
+        // `leak_for_abort` clears all demotion tracking cleanly.
+        rt.leak_for_abort();
+        assert!(!rt.has_unsettled_demotions());
+        assert!(!rt.has_permanently_unsettled_demotions());
+    }
+
+    #[test]
+    fn fence_compute_stream_for_promoted_slots_targets_only_matching_slots_and_fails_closed() {
+        let planes = dsv41_mock_planes(64);
+        let mut inner = MockVmmBackend::new(&planes);
+        inner.auto_ready_events = false;
+        let mut backend = FaultInjectingVmmBackend {
+            inner,
+            fail_event_create: false,
+            fail_event_sync: false,
+            event_create_calls: 0,
+        };
+        let pool = PagePool::with_tiers(24, 40, KvHygiene::Off, PageAllocPolicy::Buddy);
+        let mut rt = VmmTierRuntime::new_mock_with_events(
+            planes,
+            24,
+            40,
+            7,
+            vec![900, 901, 902, 903, 904],
+            Some(&pool),
+            VmmTierRuntimeConfig::default(),
+        )
+        .unwrap();
+
+        // Wave 1 promotes slots [10, 11] (`ev1`).
+        let d1 = pool.lease_in_tier(PageTier::HostVmm, 2).unwrap();
+        let VmmWaveCommitOutcome::Recorded(ev1) = rt
+            .commit_wave_event(vec![d1], vec![10, 11], Vec::new(), &mut backend)
+            .unwrap()
+        else {
+            panic!("expected recorded promotion wave event 1");
+        };
+        // Wave 2 promotes slot [20] (`ev2`).
+        let d2 = pool.lease_in_tier(PageTier::HostVmm, 2).unwrap();
+        let VmmWaveCommitOutcome::Recorded(ev2) = rt
+            .commit_wave_event(vec![d2], vec![20], Vec::new(), &mut backend)
+            .unwrap()
+        else {
+            panic!("expected recorded promotion wave event 2");
+        };
+        // Wave 3 demotes slot [30] (`ev3`).
+        let d3 = pool.lease_in_tier(PageTier::Vram, 2).unwrap();
+        let VmmWaveCommitOutcome::Recorded(_ev3) = rt
+            .commit_wave_event(vec![d3], Vec::new(), vec![30], &mut backend)
+            .unwrap()
+        else {
+            panic!("expected recorded demotion wave event 3");
+        };
+
+        assert_eq!(rt.unsettled_promoted_slot_count(), 3);
+        assert!(rt.is_slot_promotion_unsettled(10));
+        assert!(rt.is_slot_promotion_unsettled(11));
+        assert!(rt.is_slot_promotion_unsettled(20));
+        assert!(!rt.is_slot_promotion_unsettled(30));
+
+        // Unrelated slot 99 emits ZERO stream waits.
+        assert_eq!(
+            rt.fence_compute_stream_for_promoted_slots(0xBEEF, &[99], &mut backend)
+                .unwrap(),
+            None
+        );
+        assert!(backend.inner.waited_events.is_empty());
+
+        // Rekey moves unsettled promotion tracking from 11 -> 10_768.
+        rt.rekey_unsettled_slot(11, 10_768);
+        assert!(!rt.is_slot_promotion_unsettled(11));
+        assert!(rt.is_slot_promotion_unsettled(10_768));
+
+        // Fencing rekeyed slot 10_768 waits ONLY on `ev1` (NOT newer `ev2`/`ev3`!).
+        assert_eq!(
+            rt.fence_compute_stream_for_promoted_slots(0xBEEF, &[10_768], &mut backend)
+                .unwrap(),
+            Some(ev1)
+        );
+        assert_eq!(backend.inner.waited_events, vec![(0xBEEF, ev1)]);
+
+        // Sibling slot 10 on already-fenced `ev1` emits 0 redundant waits.
+        assert_eq!(
+            rt.fence_compute_stream_for_promoted_slots(0xBEEF, &[10], &mut backend)
+                .unwrap(),
+            None
+        );
+        assert_eq!(backend.inner.waited_events.len(), 1);
+
+        // Slot 20 advances `0xBEEF` to `ev2` (still NOT `ev3`).
+        assert_eq!(
+            rt.fence_compute_stream_for_promoted_slots(0xBEEF, &[20], &mut backend)
+                .unwrap(),
+            Some(ev2)
+        );
+        assert_eq!(
+            backend.inner.waited_events,
+            vec![(0xBEEF, ev1), (0xBEEF, ev2)]
+        );
+
+        // Completing `ev1` + `ev2` settles all 3 promoted slots via non-blocking poll.
+        backend.inner.ready_events.insert(ev1);
+        backend.inner.ready_events.insert(ev2);
+        assert_eq!(rt.poll_retirements(&mut backend).unwrap(), 2);
+        assert_eq!(rt.unsettled_promoted_slot_count(), 0);
+        assert!(!rt.has_unsettled_promotions());
+        assert!(rt.has_unsettled_demotions());
+
+        // Drain `ev3`, then verify fail-closed permanent promotion taint on `drain_all` failure
+        // and rekey transfer + `leak_for_abort` reset.
+        backend.inner.auto_ready_events = true;
+        assert_eq!(rt.drain_all(&mut backend).unwrap(), 1);
+        backend.inner.auto_ready_events = false;
+
+        let d4 = pool.lease_in_tier(PageTier::HostVmm, 2).unwrap();
+        let VmmWaveCommitOutcome::Recorded(_ev4) = rt
+            .commit_wave_event(vec![d4], vec![42], Vec::new(), &mut backend)
+            .unwrap()
+        else {
+            panic!("expected recorded promotion wave event 4");
+        };
+        backend.fail_event_sync = true;
+        assert!(rt.drain_all(&mut backend).is_err());
+        assert!(rt.is_slot_promotion_unsettled(42));
+        assert!(rt.has_permanently_unsettled_promotions());
+        assert!(
+            rt.fence_compute_stream_for_promoted_slots(0xBEEF, &[99], &mut backend)
+                .unwrap()
+                .is_none(),
+            "unrelated slot must not trip permanent promotion taint on slot 42"
+        );
+        assert!(
+            rt.fence_compute_stream_for_promoted_slots(0xBEEF, &[42], &mut backend)
+                .is_err(),
+            "permanently tainted promoted slot must fail closed"
+        );
+        rt.rekey_unsettled_slot(42, 10_800);
+        assert!(
+            rt.fence_compute_stream_for_promoted_slots(0xBEEF, &[10_800], &mut backend)
+                .is_err(),
+            "rekey must preserve permanent promotion taint on virtual overflow slot"
+        );
+
+        rt.leak_for_abort();
+        assert!(!rt.has_unsettled_promotions());
+        assert!(!rt.has_permanently_unsettled_promotions());
     }
 }

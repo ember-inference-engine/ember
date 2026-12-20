@@ -35,8 +35,8 @@ impl Payload2 {
                 _ => {}
             }
         }
-        let envelope_version = env_f1.and_then(|f| f.as_u64()).unwrap_or(0) as u32;
-        if envelope_version != FORMAT_VERSION {
+        let envelope_version = env_f1.and_then(|f| f.as_u64()).unwrap_or(0);
+        if envelope_version != u64::from(FORMAT_VERSION) {
             return Err(Error::Unsupported {
                 feature: "payload-format",
                 detail: format!(
@@ -111,16 +111,17 @@ impl Payload2 {
                 )?,
             });
         }
-        let format_version = body_format_version.unwrap_or(0) as u32;
-        if format_version != FORMAT_VERSION {
+        let raw_format_version = body_format_version.unwrap_or(0);
+        if raw_format_version != u64::from(FORMAT_VERSION) {
             return Err(Error::Unsupported {
                 feature: "payload-format",
                 detail: format!(
-                    "unsupported package body format version {format_version}; \
+                    "unsupported package body format version {raw_format_version}; \
                      this runtime requires {FORMAT_VERSION}"
                 ),
             });
         }
+        let format_version = FORMAT_VERSION;
         let model_identity = body_model_identity
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .unwrap_or_default();
@@ -182,7 +183,7 @@ impl Payload2 {
         for (dep_pos, deployment) in deployments.iter_mut().enumerate() {
             let index = deployment.index;
             let mut dep_f1: Option<crate::pb::Field<'_>> = None;
-            let mut architecture: Vec<i32> = Vec::new();
+            let mut architecture_raw: Vec<u64> = Vec::new();
             let mut dep_f3: Option<crate::pb::Field<'_>> = None;
             let mut dep_f4: Option<crate::pb::Field<'_>> = None;
             let mut dep_f5: Option<crate::pb::Field<'_>> = None;
@@ -199,10 +200,10 @@ impl Payload2 {
                         crate::pb::Val::Bytes(b) => {
                             let mut pos = 0usize;
                             while pos < b.len() {
-                                architecture.push(crate::pb::read_varint(b, &mut pos)? as i32);
+                                architecture_raw.push(crate::pb::read_varint(b, &mut pos)?);
                             }
                         }
-                        crate::pb::Val::Varint(v) => architecture.push(v as i32),
+                        crate::pb::Val::Varint(v) => architecture_raw.push(v),
                         _ => {}
                     },
                     3 if dep_f3.is_none() => dep_f3 = Some(field),
@@ -225,6 +226,19 @@ impl Payload2 {
                 }
             }
             let dep_id_bytes = dep_f1.and_then(|f| f.as_bytes());
+            let architecture = architecture_raw
+                .into_iter()
+                .map(|value| {
+                    i32::try_from(value).map_err(|_| {
+                        let deployment_id = dep_id_bytes
+                            .map(|b| String::from_utf8_lossy(b).into_owned())
+                            .unwrap_or_default();
+                        Error::Manifest(format!(
+                            "deployment {deployment_id:?} architecture entry {value} is wider than i32"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<i32>>>()?;
             let dep_tp_raw = dep_f3.and_then(|f| f.as_u64());
             let dep_serving_bytes = dep_f4.and_then(|f| f.as_bytes());
             let dep_cluster_bytes = dep_f5.and_then(|f| f.as_bytes());
@@ -234,7 +248,8 @@ impl Payload2 {
             let deployment_id = dep_id_bytes
                 .map(|b| String::from_utf8_lossy(b).into_owned())
                 .unwrap_or_default();
-            let tensor_parallel = dep_tp_raw.unwrap_or(0) as u32;
+            let tensor_parallel =
+                checked_u32(dep_tp_raw.unwrap_or(0), "deployment tensor_parallel")?;
             if architecture.len() != 2
                 || architecture[0] <= 0
                 || architecture[1] < 0
@@ -253,7 +268,7 @@ impl Payload2 {
                             "deployment {deployment_id:?} declares a zero world size"
                         )));
                     }
-                    Some(world as u32)
+                    Some(checked_u32(world, "deployment cluster world")?)
                 }
                 None => None,
             };
@@ -273,7 +288,7 @@ impl Payload2 {
             for raw_c in dep_rank_commit_raws {
                 let commitment = Msg::new(raw_c);
                 deployment.rank_commitments.push(RankCommitment {
-                    rank: commitment.u64_or(1, 0)? as u32,
+                    rank: checked_u32(commitment.u64_or(1, 0)?, "rank commitment rank")?,
                     digest: fixed_digest(commitment.bytes(2)?.unwrap_or(&[]), "rank body digest")?,
                 });
             }
@@ -1768,7 +1783,7 @@ impl Payload2 {
                     }
                 }
                 let body_rank = body_f1.and_then(|f| f.as_u64()).unwrap_or(0);
-                if body_rank as u32 != signed.rank {
+                if body_rank != u64::from(signed.rank) {
                     return Err(Error::Crypto(format!(
                         "signed rank {} carries body rank {body_rank}",
                         signed.rank

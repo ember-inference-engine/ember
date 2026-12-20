@@ -121,29 +121,6 @@ impl MailboxDelivery {
     /// `state.armed` held (`wait_hold`). Subsequent slices on the same
     /// `PendingPrefetch` observe `pending.settled == true` and skip all locks.
     fn ensure_pending_settled(&self, pending: &mut PendingPrefetch) -> Result<Vec<PrearmDone>> {
-        if pending.tables.len() != self.tables.len() {
-            bail!(
-                "Engram prefetch names {} table(s) for {} table(s)",
-                pending.tables.len(),
-                self.tables.len()
-            );
-        }
-        for (index, table) in self.tables.iter().enumerate() {
-            let (layer, slot_index, _) = &pending.tables[index];
-            if *layer != table.layer {
-                bail!(
-                    "Engram prefetch table {index} is layer {layer}, not {}",
-                    table.layer
-                );
-            }
-            if *slot_index >= table.prefetch_pool.len() {
-                bail!(
-                    "Engram layer {} prefetch slot {slot_index} is out of range ({})",
-                    table.layer,
-                    table.prefetch_pool.len()
-                );
-            }
-        }
         let mut completed = Vec::with_capacity(self.tables.len());
         if pending.settled {
             return Ok(completed);
@@ -250,6 +227,7 @@ impl MailboxDelivery {
                  ({expected_cp_shard:?})"
             );
         }
+        pending.validate_tables(&self.tables)?;
         let mut src_offsets = Vec::with_capacity(self.tables.len());
         let mut slice_rows = Vec::with_capacity(self.tables.len());
         for (index, table) in self.tables.iter().enumerate() {
@@ -280,7 +258,7 @@ impl MailboxDelivery {
         }
 
         let completed = self.ensure_pending_settled(pending)?;
-        let (generation, frame, consumer) = self.next_prefetch_frame();
+        let (generation, frame, consumer) = self.next_staging_frame()?;
         for index in 0..self.tables.len() {
             let (_, slot_index, slot) = &pending.tables[index];
             let src_row_offset = src_offsets[index];
@@ -430,6 +408,7 @@ impl MailboxDelivery {
                  ({expected_cp_shard:?})"
             );
         }
+        pending.validate_tables(&self.tables)?;
         let mut src_offsets = Vec::with_capacity(self.tables.len());
         let mut tail_rows = Vec::with_capacity(self.tables.len());
         for (index, table) in self.tables.iter().enumerate() {
@@ -461,7 +440,7 @@ impl MailboxDelivery {
         }
 
         let completed = self.ensure_pending_settled(&mut pending)?;
-        let (generation, frame, consumer) = self.next_prefetch_frame();
+        let (generation, frame, consumer) = self.next_staging_frame()?;
         let mut hold_pending = false;
         for index in 0..self.tables.len() {
             let (_, slot_index, slot) = &pending.tables[index];
@@ -555,19 +534,6 @@ impl MailboxDelivery {
         }
         Ok(generation)
     }
-
-    fn next_prefetch_frame(&self) -> (u32, usize, Option<u64>) {
-        let mut state = self.state.borrow_mut();
-        state.generation = state.generation.wrapping_add(1);
-        if state.generation == 0 {
-            state.generation = 1;
-        }
-        let generation = state.generation;
-        let frame = state.next_frame;
-        state.next_frame = (state.next_frame + 1) % STAGING_FRAMES;
-        let consumer = state.last_consumer.map(|frame| self.consumer[frame]);
-        (generation, frame, consumer)
-    }
 }
 
 #[cfg(test)]
@@ -577,6 +543,60 @@ mod tests {
         WEIGHT_ROW,
     };
     use super::*;
+
+    #[test]
+    fn ensure_pending_settled_retries_after_partial_table_failure() {
+        let (delivery, ..) = two_table_worker_delivery(2, 2);
+        let generation = 41u64;
+        let rows: Vec<usize> = delivery
+            .tables
+            .iter()
+            .map(|table| table.geometry.rows_for_tokens(4).expect("4 tokens"))
+            .collect();
+        let tables: Vec<(u32, usize, Arc<PrefetchSlot>)> = delivery
+            .tables
+            .iter()
+            .enumerate()
+            .map(|(index, table)| {
+                let slot = Arc::clone(&table.prefetch_pool[0].slot);
+                assert!(slot.arm(generation));
+                slot.publish(PrearmDone {
+                    generation,
+                    rows: rows[index],
+                    failure: (index == 1).then(|| Failure::Gather("injected".into())),
+                    gather_ns: 10 + index as u64,
+                    gather_start_ns: 100,
+                    gather_end_ns: 200,
+                });
+                (table.layer, 0usize, slot)
+            })
+            .collect();
+        let mut pending = PendingPrefetch {
+            generation,
+            tokens: 4,
+            live_tokens: 4,
+            rows,
+            tables,
+            window: Some((0, 4, 0)),
+            cp_shard: None,
+            consumed_tokens: 0,
+            settled: false,
+        };
+
+        let first = delivery
+            .ensure_pending_settled(&mut pending)
+            .expect_err("table 1 reports a gather failure");
+        assert!(first.to_string().contains("injected"), "{first}");
+        assert!(!pending.settled);
+
+        // Retrying must report the same failure immediately, not lose
+        // table 0's already-consumed completion and wait out the mailbox
+        // timeout on a table that has already finished.
+        let second = delivery
+            .ensure_pending_settled(&mut pending)
+            .expect_err("retry reports the same table 1 failure");
+        assert!(second.to_string().contains("injected"), "{second}");
+    }
 
     #[test]
     fn single_gather_serves_multi_subchunk_prefix_chain_and_final_tail_byte_exact_for_pinned_and_pageable(

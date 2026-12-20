@@ -15,7 +15,9 @@
 use anyhow::{Context, Result};
 use ember_core::stage_contract::{LocalStageWrite, LocalWritePayload};
 
-use super::{settle_pageable_prefill_with_drain, PageableUploadOwner, WaveUpload};
+use super::{
+    copies_are_contiguous, settle_pageable_prefill_with_drain, PageableUploadOwner, WaveUpload,
+};
 use crate::serve::Serving;
 
 impl WaveUpload {
@@ -31,9 +33,7 @@ impl WaveUpload {
             .ok_or_else(|| anyhow::anyhow!("wave upload arena used before its round began"))?;
         let offset = arena.put_filled(len, byte)?;
         if let Some((prev_va, prev_offset, prev_len)) = self.copies.last_mut() {
-            if (*prev_va).saturating_add(*prev_len as u64) == va
-                && (*prev_offset).saturating_add(*prev_len) == offset
-            {
+            if copies_are_contiguous(*prev_va, *prev_offset, *prev_len, va, offset) {
                 *prev_len += len;
                 return Ok(());
             }
@@ -242,9 +242,7 @@ where
             }
         }
         if let Some((prev_va, prev_off, prev_len)) = copies.last_mut() {
-            if (*prev_va).saturating_add(*prev_len as u64) == va
-                && (*prev_off).saturating_add(*prev_len) == offset
-            {
+            if copies_are_contiguous(*prev_va, *prev_off, *prev_len, va, offset) {
                 *prev_len += len;
                 continue;
             }
@@ -972,5 +970,19 @@ mod tests {
         println!(
             "BENCH dsv41_single_lane_local_state base_us={base_us} fast_us={fast_us} digest={digest_local:016x}"
         );
+    }
+
+    #[test]
+    fn copy_coalescing_rejects_wrapping_ranges() {
+        assert!(copies_are_contiguous(0x1000, 0x20, 4, 0x1004, 0x24));
+        assert!(!copies_are_contiguous(u64::MAX - 3, 0, 4, u64::MAX, 4));
+        assert!(!copies_are_contiguous(
+            0x1000,
+            usize::MAX - 3,
+            4,
+            0x1004,
+            usize::MAX
+        ));
+        assert!(!copies_are_contiguous(u64::MAX, 0, 4, 0, 4));
     }
 }

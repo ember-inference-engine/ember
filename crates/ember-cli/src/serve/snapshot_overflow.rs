@@ -2160,6 +2160,11 @@ impl SnapshotOverflow {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static OVERFLOW_VICTIM_RESCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Serving {
     #[cfg(test)]
     pub(crate) fn invalidate_overflow_sync_cache(&mut self) {
@@ -2330,9 +2335,9 @@ impl Serving {
         bits.first_clear(rows).map(|idx| first + idx as i64)
     }
 
-    /// Fallback forward scan selecting the LRU virtual victim using a complete
-    /// `parents` bitset. Only reached when a child precedes its parent in
-    /// `cached` (causing the single reverse pass to flag `need_rescan`).
+    /// Late parent bits can only remove candidates. If the reverse-pass
+    /// winner is still a leaf in the completed bitmap, no other candidate
+    /// can beat it. Only a disqualified winner requires a second pass.
     fn find_overflow_victim_in(
         cached: &crate::serve::cache::CachedRing,
         parents: &[u64],
@@ -2340,7 +2345,14 @@ impl Serving {
         first: i64,
         allow_hit_exact: bool,
         prefer_non_hit: bool,
+        provisional: Option<usize>,
     ) -> Option<usize> {
+        let index = provisional?;
+        if !bit_contains(parents, (cached[index].slot - first) as usize) {
+            return Some(index);
+        }
+        #[cfg(test)]
+        OVERFLOW_VICTIM_RESCANS.with(|n| n.set(n.get() + 1));
         let (front, back) = cached.as_slices();
         let front_len = front.len();
         if !allow_hit_exact || !prefer_non_hit {
@@ -2530,10 +2542,8 @@ impl Serving {
     /// leaf or never-hit private interior with no reuse is dead weight the
     /// reply may reclaim.
     ///
-    /// Iterates `self.cached` once in reverse: because chain children follow
-    /// their parents in insertion order, every virtual parent bit is already
-    /// set when its parent is visited, selecting the exact victim in a single
-    /// pass (with an exact forward fallback if any child precedes its parent).
+    /// A reverse pass selects a provisional leaf; a forward pass is needed
+    /// only when a later child marks that winner as a parent.
     #[cfg(test)]
     pub(crate) fn overflow_reply_row(&mut self, parent: Option<i64>) -> Option<i64> {
         self.overflow_reply_row_with_pending(parent, 0)
@@ -2636,22 +2646,13 @@ impl Serving {
             {
                 bit_set(&mut tier.scan_scratch.parents, rel as usize);
             }
-            let mut has_duplicate_ovf = false;
-            let mut need_rescan = false;
+            let mut has_duplicate_ovf = synced && tier.sync_cache.has_duplicate_ovf;
             let mut best: Option<(usize, (bool, u64, u64, i64))> = None;
 
             {
                 let (front, back) = cached.as_slices();
                 let front_len = front.len();
                 if synced {
-                    // When already synced, `sync_cache.ovf_occupied` is complete and
-                    // we track `seen_in_pass` via `mergeable_exact` scratch to detect
-                    // out-of-order children accurately without rebuilding `sync_cache`.
-                    OverflowScratch::clear_and_resize(
-                        &mut tier.scan_scratch.mergeable_exact,
-                        ovf_words,
-                    );
-                    let seen_words = tier.scan_scratch.mergeable_exact.as_mut_slice();
                     let par_words = tier.scan_scratch.parents.as_mut_slice();
                     let ex_par_words = tier.scan_scratch.exact_parents.as_mut_slice();
                     let unhit_words = tier.scan_scratch.unhit_mergeable_exact.as_mut_slice();
@@ -2668,17 +2669,11 @@ impl Serving {
                                 if !is_reply {
                                     bit_set(ex_par_words, pi);
                                 }
-                                if bit_contains(seen_words, pi) {
-                                    need_rescan = true;
-                                }
                             }
                         }
                         let rel = entry.slot.wrapping_sub(first) as u64;
                         if rel < rows_u64 {
                             let oi = rel as usize;
-                            if bit_test_and_set(seen_words, oi) {
-                                has_duplicate_ovf = true;
-                            }
                             if !entry.in_use {
                                 if !is_reply
                                     && entry_parent.is_some()
@@ -2743,9 +2738,6 @@ impl Serving {
                                 bit_set(par_words, pi);
                                 if !is_reply {
                                     bit_set(ex_par_words, pi);
-                                }
-                                if bit_contains(&sync_cache.ovf_occupied, pi) {
-                                    need_rescan = true;
                                 }
                             } else {
                                 let ph = entry_parent.wrapping_sub(hot_lo) as u64;
@@ -2868,8 +2860,6 @@ impl Serving {
             );
             let victim = if free_idx.is_some() {
                 None
-            } else if !need_rescan {
-                best.map(|(index, _)| index)
             } else {
                 Self::find_overflow_victim_in(
                     cached,
@@ -2878,6 +2868,7 @@ impl Serving {
                     first,
                     false,
                     false,
+                    best.map(|(index, _)| index),
                 )
             };
             (free_idx, has_unhit_interior, has_duplicate_ovf, victim)
@@ -2923,7 +2914,38 @@ impl Serving {
     /// KV pages (a dedicated row; an aliased row *is* KV bytes). The hot tier
     /// therefore never loses a row a restore pinned.
     pub(crate) fn demote_for_room(&mut self) {
-        if self.overflow.is_none() || !self.has_snapshot_ring() || self.free_ring_row().is_some() {
+        let Some(tier) = self.overflow.as_ref() else {
+            return;
+        };
+        if !self.has_snapshot_ring() {
+            return;
+        }
+        // Only existence matters here: the allocator still selects a row
+        // from its cursor. Avoid rebuilding occupancy from every virtual
+        // checkpoint when demotion already has a current hot-ring bitmap.
+        if tier.sync_cache.is_occupancy_synced(
+            &self.cached,
+            self.slot_lo,
+            self.slot_hi,
+            tier.base + 1,
+            tier.rows,
+            tier.device_rows,
+        ) {
+            let rows = self.slot_hi.abs_diff(self.slot_lo) as usize + 1;
+            let mut start = 0;
+            while let Some(idx) = first_clear_excluding_reserved(
+                &tier.sync_cache.hot_occupied,
+                start,
+                rows,
+                self.slot_lo,
+                &self.reserved_snapshots,
+            ) {
+                if self.snapshot_alias(self.slot_lo + idx as i64).is_none() {
+                    return;
+                }
+                start = idx + 1;
+            }
+        } else if self.free_ring_row().is_some() {
             return;
         }
         let _ = self.demote_for_room_in(self.slot_lo, self.slot_hi, |_| true);
@@ -3209,7 +3231,7 @@ impl Serving {
                         &mut self.resident_chain_index,
                     );
                 }
-                self.rekey_vmm_unsettled_promoted_slot(row, slot);
+                self.rekey_vmm_unsettled_slot(row, slot);
                 if let Some(tier) = self.overflow.as_mut() {
                     tier.sync_cache.on_demote_hot_to_overflow(
                         &self.cached,
@@ -3242,7 +3264,6 @@ impl Serving {
         let mut has_duplicate_hot = false;
         let mut has_duplicate_ovf = false;
         let mut saw_reply = false;
-        let mut need_rescan = false;
         let mut hot_victim: Option<(usize, (bool, u64, u64, i64), i64)> = None;
         let mut best_unhit_exact: Option<(usize, (u64, u64, i64))> = None;
         let mut best_reply: Option<(usize, (u64, u64, i64))> = None;
@@ -3250,7 +3271,7 @@ impl Serving {
         let ovf_words = ovf_rows.div_ceil(64);
         let hot_words = hot_span.div_ceil(64);
 
-        let (first_free, dev_used, ovf_has_interior, ovf_has_unhit_interior, rescan_victim) = {
+        let (first_free, dev_used, ovf_has_interior, ovf_has_unhit_interior, victim) = {
             let cached = &self.cached;
             let reserved = &self.reserved_snapshots;
             let tier = self.overflow.as_mut()?;
@@ -3305,9 +3326,6 @@ impl Serving {
                                 bit_set(ovf_par_words, pi);
                                 if !is_reply {
                                     bit_set(ovf_ex_par_words, pi);
-                                }
-                                if bit_contains(ovf_occ_words, pi) {
-                                    need_rescan = true;
                                 }
                             }
                         }
@@ -3469,7 +3487,7 @@ impl Serving {
                 &tier.scan_scratch.exact_parents,
                 &tier.scan_scratch.unhit_mergeable_exact,
             );
-            let rescan_victim = if first_free.is_none() && need_rescan {
+            let victim = if first_free.is_none() {
                 Self::find_overflow_victim_in(
                     cached,
                     &tier.scan_scratch.parents,
@@ -3477,6 +3495,12 @@ impl Serving {
                     ovf_first,
                     true,
                     saw_reply,
+                    virtual_ring::preferred_overflow_victim(
+                        saw_reply,
+                        best_unhit_exact,
+                        best_reply,
+                        best_hit_exact,
+                    ),
                 )
             } else {
                 None
@@ -3486,7 +3510,7 @@ impl Serving {
                 dev_used,
                 ovf_has_interior,
                 ovf_has_unhit_interior,
-                rescan_victim,
+                victim,
             )
         };
 
@@ -3595,29 +3619,6 @@ impl Serving {
             {
                 (freed, true, None)
             } else {
-                let victim = if !need_rescan {
-                    if saw_reply {
-                        best_unhit_exact
-                            .map(|(index, _)| index)
-                            .or_else(|| best_reply.map(|(index, _)| index))
-                            .or_else(|| best_hit_exact.map(|(index, _)| index))
-                    } else {
-                        match (best_unhit_exact, best_hit_exact) {
-                            (Some((ai, ak)), Some((bi, (b_shared, b_lu, b_seq, b_slot)))) => {
-                                if !b_shared && ((b_lu, b_seq, b_slot), bi) < (ak, ai) {
-                                    Some(bi)
-                                } else {
-                                    Some(ai)
-                                }
-                            }
-                            (Some((ai, _)), None) => Some(ai),
-                            (None, Some((bi, _))) => Some(bi),
-                            (None, None) => None,
-                        }
-                    }
-                } else {
-                    rescan_victim
-                };
                 // 2. Before retiring a reply leaf, fold only a never-hit
                 //    private branch root (keeping hit exact interiors intact
                 //    ahead of dead reply leaves).
@@ -3713,7 +3714,7 @@ impl Serving {
             self.cached
                 .rekey_slot_and_children_in_place(row, slot, &mut self.resident_chain_index);
         }
-        self.rekey_vmm_unsettled_promoted_slot(row, slot);
+        self.rekey_vmm_unsettled_slot(row, slot);
         if let Some(tier) = self.overflow.as_mut() {
             if !evicted {
                 tier.sync_cache.on_demote_hot_to_overflow(
@@ -3810,13 +3811,24 @@ impl Serving {
         if !self.overflow_virtual(row) {
             return None;
         }
-        let tier = self
+        let mut scratch = self
             .overflow
             .as_mut()
-            .expect("a virtual row implies the tier");
-        let scratch = tier.take_scratch();
+            .expect("a virtual row implies the tier")
+            .take_scratch();
+        if scratch.is_none() && self.has_pending_async_reply_snapshots() {
+            self.drain_async_reply_snapshots_blocking();
+            scratch = self
+                .overflow
+                .as_mut()
+                .expect("a virtual row implies the tier")
+                .take_scratch();
+        }
         if scratch.is_none() {
-            tier.no_scratch_stores += 1;
+            self.overflow
+                .as_mut()
+                .expect("a virtual row implies the tier")
+                .no_scratch_stores += 1;
         }
         scratch
     }
@@ -4075,6 +4087,23 @@ impl Serving {
         // demotion/promotion and retirement polling stay active even when
         // snapshot overflow is disabled.
         self.step_vmm_tier_maintenance();
+        self.adopt_deferred_host_rows_overflow_only();
+    }
+
+    /// Pre-admission wave-boundary variant for continuous DP-EP waves: runs
+    /// non-blocking `poll_vmm_retirements()` (retiring any completed async D2H
+    /// demotions and H2D promotions from the previous GPU step) and adopts
+    /// deferred overflow host rows WITHOUT queuing new cold demotions ahead of
+    /// `settle_and_grow_dp_ep_lanes` / `admit_deferred_dp_ep_joins_with_fleet`.
+    /// Callers follow admission with [`Self::step_vmm_tier_maintenance`] so
+    /// freshly-finished lanes demote asynchronously in parallel with the next
+    /// GPU step.
+    pub(crate) fn adopt_deferred_host_rows_pre_admit(&mut self) {
+        self.poll_vmm_retirements();
+        self.adopt_deferred_host_rows_overflow_only();
+    }
+
+    fn adopt_deferred_host_rows_overflow_only(&mut self) {
         // Publish any virtual overflow rows whose async `overflow_copy` writes
         // have finished settling on `self.stream` (~1 ns no-op when empty).
         if self

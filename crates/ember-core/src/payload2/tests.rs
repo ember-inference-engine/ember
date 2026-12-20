@@ -74,6 +74,11 @@ struct Opts {
     relocation: bool,
     bad_alignment: bool,
     bad_arch: bool,
+    /// Override `DeploymentBody.architecture` entries. `Some` writes these raw
+    /// varints instead of the default SM 12.0 pair.
+    architecture: Option<Vec<u64>>,
+    /// Write `DeploymentBody.architecture` as unpacked repeated varints.
+    architecture_unpacked: bool,
     /// `DeploymentBody.preparation` (field 10) with a `tensor_parallel`
     /// parameter of this `uint_value`; `None` omits the record.
     preparation_tp: Option<u64>,
@@ -883,11 +888,25 @@ fn fixture(opts: &Opts) -> Fixture {
     // ---- deployment body -------------------------------------------
     let mut deployment = Vec::new();
     put_str(&mut deployment, 1, "dep-0");
-    put_bytes(
-        &mut deployment,
-        2,
-        if opts.bad_arch { &[12] } else { &[12, 0] },
-    );
+    match &opts.architecture {
+        Some(values) if opts.architecture_unpacked => {
+            for value in values {
+                put_u64(&mut deployment, 2, *value);
+            }
+        }
+        Some(values) => {
+            let mut packed = Vec::new();
+            for value in values {
+                crate::pb::put_varint(&mut packed, *value);
+            }
+            put_bytes(&mut deployment, 2, &packed);
+        }
+        None => put_bytes(
+            &mut deployment,
+            2,
+            if opts.bad_arch { &[12] } else { &[12, 0] },
+        ),
+    }
     put_u64(&mut deployment, 3, 1);
     put_msg(&mut deployment, 4, &serving_contract);
     if let Some(tp) = opts.preparation_tp {

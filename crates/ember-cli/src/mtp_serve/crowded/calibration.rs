@@ -197,11 +197,14 @@ impl Pricing {
         // Only the captured prefix exists; the rest of the wire pair stays zero
         // rather than inventing a curve past the physical packet's depth.
         let pair_depth = row.confidence.len().min(D);
-        let mut cumulative = SmallF32::with_capacity(pair_depth);
+        let mut cumulative = [0.0f32; D];
         let mut prefix = 1.0f32;
-        for &confidence in row.confidence.iter().take(pair_depth) {
+        for (dst, &confidence) in cumulative[..pair_depth]
+            .iter_mut()
+            .zip(row.confidence.iter())
+        {
             prefix *= confidence;
-            cumulative.push(prefix);
+            *dst = prefix;
         }
 
         // Build the paired curves before the estimates absorb this row. Both
@@ -216,7 +219,7 @@ impl Pricing {
         let mut host = 1.0f64;
         {
             let request = self.request_for(slot, generation);
-            for (depth, &prefix) in cumulative.iter().enumerate() {
+            for (depth, &prefix) in cumulative[..pair_depth].iter().enumerate() {
                 let (factor, _) = self.factor_at(request, depth);
                 device = device.min(f64::from(prefix) * factor);
                 host = host.min(forecast.mean_at(depth) * factor);
@@ -231,25 +234,33 @@ impl Pricing {
         if self.requests.len() <= slot {
             self.requests.resize_with(slot + 1, || None);
         }
-        let fresh = match &self.requests[slot] {
-            Some(request) => request.generation != generation,
-            None => true,
-        };
-        if fresh {
-            self.requests[slot] = Some(Request {
-                generation,
-                first_at: row.generated_before,
-                estimates: vec![Estimate::default(); pair_depth],
-                at: vec![row.generated_before; pair_depth],
-            });
+        match &mut self.requests[slot] {
+            Some(request) if request.generation == generation => {
+                if request.estimates.len() < pair_depth {
+                    request.estimates.resize(pair_depth, Estimate::default());
+                    request.at.resize(pair_depth, request.first_at);
+                }
+            }
+            Some(request) => {
+                request.generation = generation;
+                request.first_at = row.generated_before;
+                request.estimates.clear();
+                request.estimates.resize(pair_depth, Estimate::default());
+                request.at.clear();
+                request.at.resize(pair_depth, row.generated_before);
+            }
+            entry @ None => {
+                *entry = Some(Request {
+                    generation,
+                    first_at: row.generated_before,
+                    estimates: vec![Estimate::default(); pair_depth],
+                    at: vec![row.generated_before; pair_depth],
+                });
+            }
         }
         let request = self.requests[slot]
             .as_mut()
             .expect("a request was just initialized for this slot");
-        if request.estimates.len() < pair_depth {
-            request.estimates.resize(pair_depth, Estimate::default());
-            request.at.resize(pair_depth, request.first_at);
-        }
         round.ensure_len(pair_depth);
         let round_aggregates = round.as_mut_slice();
 
@@ -261,14 +272,14 @@ impl Pricing {
                 None => 0.0,
             };
             let predicted = f64::from(prefix);
-            let (population_factor, _) =
-                Pricing::population_estimate_from(&self.population, depth).factor();
             let estimate = &mut request.estimates[depth];
 
             if estimate.weight == 0.0 {
                 // A cold depth starts from the device prefix and the
                 // population's current correction, with two observations of
                 // prior confidence. This row is then the third.
+                let (population_factor, _) =
+                    Pricing::population_estimate_from(&self.population, depth).factor();
                 estimate.predicted = predicted.max(0.05);
                 estimate.actual = (estimate.predicted * population_factor).min(1.0);
                 estimate.weight = 2.0;
@@ -309,7 +320,7 @@ impl Pricing {
                 evicted_one.map(|(a, h)| (f64::from(a), f64::from(h))),
             );
         }
-        if pair_depth > 1 {
+        if pair_depth > 1 && tables.len() > 1 {
             let added_pair = &self.deep.entries[self.deep.last_pushed_index()];
             let max_affected = added_pair
                 .depth

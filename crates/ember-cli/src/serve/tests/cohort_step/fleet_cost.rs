@@ -306,6 +306,7 @@ fn direct_wire_ledger_records_match_serde_snapshots_byte_for_byte() {
             .map(|named| (named.name.as_str(), &named.graph, named.device_prefix)),
         catalog.host_staged_engram(),
         &s.mtp_policy,
+        catalog.sa_extension_depth(),
         &s.measured_round_costs,
         now,
         false,

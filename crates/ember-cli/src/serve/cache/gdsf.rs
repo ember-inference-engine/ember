@@ -256,6 +256,7 @@ pub(super) fn gdsf_value_band_live(
 ///
 /// Returns `0` for pre-clock fixtures (`entry.last_active_ms == 0`) so legacy
 /// deterministic LRU tests remain bit-identical.
+#[cfg(test)]
 #[inline]
 #[must_use]
 pub(crate) fn gdsf_value_band(entry: &CachedPrefix, now_ms: u64, ctx: &EvictionContext<'_>) -> u8 {

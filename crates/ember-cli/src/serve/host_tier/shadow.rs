@@ -38,23 +38,29 @@ impl HostTier {
     }
 
     /// Clear any pending shadow pre-park quiescence observer (`PreparkWatch`)
-    /// after an asynchronous VMM migration mutated resident KV pages on
-    /// `vmm_copy_stream`, ensuring unfenced `HostTransfer::read_stream` gathers
-    /// never start on freshly migrated pages before two settled compute rounds.
+    /// when a VMM migration on `vmm_copy_stream` mutated `watch.slot` (or any
+    /// ancestor whose page swaps propagated into `watch.slot`), ensuring
+    /// unfenced `HostTransfer::read_stream` gathers never start on freshly
+    /// migrated pages before two settled compute rounds while unrelated
+    /// migrations never starve cold L2 pre-parking.
     #[inline]
-    pub(crate) fn clear_prepark_watch(&mut self) {
-        self.prepark_watch = None;
+    pub(crate) fn clear_prepark_watch_if_slot_in(&mut self, slots: &[i64]) {
+        if let Some(watch) = self.prepark_watch {
+            if slots.contains(&watch.slot) {
+                self.prepark_watch = None;
+            }
+        }
     }
 
     #[cfg(test)]
-    pub(crate) fn test_arm_prepark_watch(&mut self, slot: i64, seq: u64, vmm_migration_epoch: u64) {
+    pub(crate) fn test_arm_prepark_watch(&mut self, slot: i64, seq: u64, pages_sig: u64) {
         self.prepark_watch = Some(PreparkWatch {
             origin: [0x5A; 32],
             slot,
             seq,
             last_round: 1,
             synced_rounds: PREPARK_QUIESCE_ROUNDS.saturating_sub(1),
-            vmm_migration_epoch,
+            pages_sig,
         });
     }
 
@@ -67,6 +73,24 @@ impl HostTier {
     pub(crate) fn test_set_active_prepark_slot(&mut self, slot: Option<i64>) {
         self.test_active_prepark_slot = slot;
     }
+}
+
+/// Fast deterministic fingerprint of a [`CachedPrefix`]'s resident physical
+/// page IDs so [`PreparkWatch`] detects any page-table rewrite on the watched
+/// entry or its ancestors without resetting on unrelated VMM migrations.
+#[inline]
+pub(super) fn entry_pages_sig(entry: &CachedPrefix) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(entry.pages.len() as u64);
+    mix(entry.page_base as u64);
+    for &pid in &entry.pages {
+        mix(pid as u64);
+    }
+    h
 }
 
 /// Remaining synchronous post-step budget after a shadow slice finishes.
@@ -85,6 +109,31 @@ pub(super) fn next_shadow_remaining(
 }
 
 impl Serving {
+    /// Promote already shadow-preparked victims into [`HostTier`] in O(1)
+    /// without ever running synchronous D2H gathers on the critical serving
+    /// thread. Used by `evict_idle_host_vmm_pages_with_fence_slots` so L2
+    /// Host-VMM evictions never bounce pages `Host-VMM -> PCIe -> GPU -> PCIe
+    /// -> Host` synchronously during wave maintenance or hit promotion.
+    pub(crate) fn promote_preparked_policy_victims(&mut self, victims: &mut [CachedPrefix]) {
+        self.park_policy_victims_with(victims, false);
+    }
+
+    pub(super) fn kv_pool_under_prepark_pressure(&self) -> bool {
+        let Some(pool) = self.kv_pool.as_ref() else {
+            return false;
+        };
+        if pool.has_host_vmm_tier() {
+            let stats = pool.tier_stats();
+            return stats.host_vmm_capacity > 0
+                && stats.host_vmm_free.saturating_mul(PREPARK_KV_FREE_DEN)
+                    <= stats.host_vmm_capacity.saturating_mul(PREPARK_KV_FREE_NUM);
+        }
+        let cap = pool.capacity();
+        cap > 0
+            && pool.free_pages().saturating_mul(PREPARK_KV_FREE_DEN)
+                <= cap.saturating_mul(PREPARK_KV_FREE_NUM)
+    }
+
     /// Enqueue one bounded host-tier restore slice onto `HostTransfer`'s
     /// dedicated `write_stream` while a GPU decode wave executes on
     /// `self.stream`, without calling `cuEventSynchronize`. When no H2D
@@ -264,17 +313,20 @@ impl Serving {
                 self.host_tier.prepark_watch = None;
                 return false;
             };
-            let (slot, seq) = {
+            let (slot, seq, pages_sig) = {
                 let entry = &self.cached[cached_idx];
-                (entry.slot, entry.seq)
+                (entry.slot, entry.seq, entry_pages_sig(entry))
             };
-            let vmm_epoch = self.vmm_migration_epoch();
+            if self.slot_has_unsettled_vmm_copy(slot) {
+                self.host_tier.clear_prepark_watch_if_slot_in(&[slot]);
+                return false;
+            }
             match self.host_tier.prepark_watch.as_mut() {
                 Some(watch)
                     if watch.origin == origin
                         && watch.slot == slot
                         && watch.seq == seq
-                        && watch.vmm_migration_epoch == vmm_epoch =>
+                        && watch.pages_sig == pages_sig =>
                 {
                     if watch.last_round == round {
                         return false;
@@ -293,7 +345,7 @@ impl Serving {
                         seq,
                         last_round: round,
                         synced_rounds: 0,
-                        vmm_migration_epoch: vmm_epoch,
+                        pages_sig,
                     });
                     return false;
                 }
@@ -788,11 +840,37 @@ impl Serving {
             &preparked_buf[..preparked_len],
             Some(&self.host_tier.prefix_hits),
         );
+        let host_vmm_bounds = self
+            .kv_pool
+            .as_ref()
+            .filter(|p| p.has_host_vmm_tier())
+            .map(|p| {
+                let ts = p.tier_stats();
+                (
+                    ts.vram_capacity as u64,
+                    ts.vram_capacity.saturating_add(ts.host_vmm_capacity) as u64,
+                )
+            });
+        let not_host_vmm = |entry: &CachedPrefix| -> bool {
+            let Some((vram_boundary, total_capacity)) = host_vmm_bounds else {
+                return false;
+            };
+            !entry.lease.as_ref().is_some_and(|lease| {
+                lease
+                    .pages()
+                    .iter()
+                    .any(|&pid| pid >= vram_boundary && pid < total_capacity)
+            })
+        };
         heap_buf.clear();
         for (index, entry) in self.cached.iter().enumerate() {
             if !entry.in_use && child_count[index] == 0 {
                 heap_buf.push(Reverse(PreparkVictimKey::from_entry(
-                    entry, now_ms, &evict_ctx, index,
+                    entry,
+                    now_ms,
+                    &evict_ctx,
+                    index,
+                    not_host_vmm(entry),
                 )));
             }
         }
@@ -809,12 +887,19 @@ impl Serving {
                         if child_count[pidx] == 0 && !self.cached[pidx].in_use {
                             let parent = &self.cached[pidx];
                             heap.push(Reverse(PreparkVictimKey::from_entry(
-                                parent, now_ms, &evict_ctx, pidx,
+                                parent,
+                                now_ms,
+                                &evict_ctx,
+                                pidx,
+                                not_host_vmm(parent),
                             )));
                         }
                     }
                 };
 
+            if self.slot_has_unsettled_vmm_copy(entry.slot) {
+                continue;
+            }
             if self.host_tier.has_preparked_seq(entry.seq) {
                 unlock_parent(child_count, &mut heap);
                 continue;
@@ -1129,5 +1214,192 @@ mod tests {
         assert!(!serving.last_launch_peer_drained());
         serving.host_restore_abort_all();
         drop(pressure_lease);
+    }
+
+    #[test]
+    fn host_vmm_prepark_pressure_and_candidate_selection_prioritize_host_vmm_leaves() {
+        use crate::serve::tests::{cached_for, replay_serving, test_boot};
+        use ember_core::{KvHygiene, PageAllocPolicy, PagePool, PageTier};
+
+        let boot = test_boot(0x61, 16);
+        let mut serving = replay_serving(false, &[], false);
+        serving.page_tokens = 16;
+        serving.prefix_boot = Some(boot.clone());
+        serving.kv_planes = vec![KvPlane {
+            va: 0x1000,
+            page_bytes: 64,
+            pages: 16,
+            ..Default::default()
+        }];
+        let pool = PagePool::with_tiers(8, 8, KvHygiene::Off, PageAllocPolicy::Buddy);
+        serving.kv_pool = Some(pool.clone());
+        serving.slot_lo = 1;
+        serving.slot_hi = 16;
+        serving.host_tier = HostTier::with_bound(1 << 20);
+
+        // 1. Two-tier Host-VMM boot: VRAM 100% full (8/8) while Host-VMM is
+        //    only 50% full (4/8) must NOT trigger shadow pre-park pressure.
+        let vram_hold = pool.lease_in_tier(PageTier::Vram, 6).unwrap();
+        let host_hold = pool.lease_in_tier(PageTier::HostVmm, 4).unwrap();
+        let vram_entry_lease = pool.lease_in_tier(PageTier::Vram, 2).unwrap();
+        assert_eq!(pool.tier_stats().vram_free, 0);
+        assert_eq!(pool.tier_stats().host_vmm_free, 4);
+        assert!(
+            !serving.kv_pool_under_prepark_pressure(),
+            "plenty of Host-VMM L2 headroom must not arm shadow pre-park"
+        );
+
+        // Fill Host-VMM to 7/8 (12.5% free <= 20%) -> L2 pre-park pressure engages.
+        let host_entry_lease = pool.lease_in_tier(PageTier::HostVmm, 3).unwrap();
+        assert_eq!(pool.tier_stats().host_vmm_free, 1);
+        assert!(
+            serving.kv_pool_under_prepark_pressure(),
+            "Host-VMM <= 20% free must arm shadow pre-park ahead of L2 eviction"
+        );
+
+        // 2. Cold pure-VRAM leaf (slot 2, older last_used=1) vs newer Host-VMM
+        //    leaf (slot 4, last_used=9): `select_prepark_candidate` must prefer
+        //    the direct Host-VMM leaf ahead of the pure-VRAM leaf!
+        let mut vram_cold = cached_for(&boot, &(0..32).collect::<Vec<_>>(), 2, 0, 1);
+        vram_cold.pages = vram_entry_lease.pages().iter().map(|&p| p as i32).collect();
+        vram_cold.lease = Some(vram_entry_lease);
+        vram_cold.writer = Some((1, 2));
+        vram_cold.seq = 1;
+        vram_cold.last_used = 1;
+
+        let mut host_leaf = cached_for(&boot, &(200..248).collect::<Vec<_>>(), 4, 10, 1);
+        host_leaf.pages = host_entry_lease.pages().iter().map(|&p| p as i32).collect();
+        host_leaf.lease = Some(host_entry_lease);
+        host_leaf.writer = Some((1, 4));
+        host_leaf.seq = 3;
+        host_leaf.last_used = 9;
+
+        let sig_before = entry_pages_sig(&host_leaf);
+        serving.cached.push_back(vram_cold);
+        serving.cached.push_back(host_leaf);
+
+        let (chosen_idx, _) = serving
+            .select_prepark_candidate(64)
+            .expect("must select direct Host-VMM leaf");
+        assert_eq!(
+            serving.cached[chosen_idx].slot, 4,
+            "must prefer direct Host-VMM leaf slot 4 over colder pure-VRAM leaf slot 2"
+        );
+
+        // 3. `clear_prepark_watch_if_slot_in` keeps watch on slot 4 across
+        //    unrelated slot 99 migration, and clears it when slot 4 is touched.
+        serving.host_tier.test_arm_prepark_watch(4, 3, sig_before);
+        serving.host_tier.clear_prepark_watch_if_slot_in(&[99, 100]);
+        assert!(
+            serving.host_tier.test_has_prepark_watch(),
+            "unrelated VMM migration must not cancel quiet cold Host-VMM PreparkWatch"
+        );
+        serving.host_tier.clear_prepark_watch_if_slot_in(&[10, 4]);
+        assert!(
+            !serving.host_tier.test_has_prepark_watch(),
+            "migrated slot/descendant must immediately clear PreparkWatch"
+        );
+
+        // `entry_pages_sig` changes on any page-table rewrite.
+        serving.cached[chosen_idx].pages[0] = 0;
+        assert_ne!(entry_pages_sig(&serving.cached[chosen_idx]), sig_before);
+
+        drop((vram_hold, host_hold));
+    }
+
+    #[test]
+    fn promote_preparked_policy_victims_promotes_preparked_and_skips_sync_gather() {
+        use crate::serve::tests::{cached_for, replay_plan, replay_serving, test_boot};
+
+        let boot = test_boot(0x62, 16);
+        let mut serving = replay_serving(false, &[], false);
+        serving.page_tokens = 16;
+        serving.prefix_boot = Some(boot.clone());
+        serving.kv_planes = vec![KvPlane {
+            va: 0x1000,
+            page_bytes: 64,
+            pages: 16,
+            ..Default::default()
+        }];
+        serving.slot_lo = 1;
+        serving.slot_hi = 16;
+        serving.host_tier = HostTier::with_bound(1 << 20);
+        let mut plan = replay_plan();
+        plan.buffers.push(ember_core::plan::BufferBinding {
+            name: "state_pool".to_string(),
+            capacity: 16 * 64,
+            dtype: "uint8".to_string(),
+            shape: vec![16, 64],
+            device: None,
+            offset: Some(0),
+            arena_selector: None,
+        });
+        serving.plan_override = Some(plan);
+
+        // Victim A: NOT shadow-preparked.
+        let mut unpreparked = cached_for(&boot, &(0..16).collect::<Vec<_>>(), 2, 0, 1);
+        unpreparked.pages = vec![8];
+        unpreparked.writer = Some((1, 2));
+        unpreparked.seq = 10;
+
+        // Victim B: ALREADY shadow-preparked.
+        let mut preparked = cached_for(&boot, &(100..116).collect::<Vec<_>>(), 3, 9, 1);
+        preparked.pages = vec![9];
+        preparked.writer = Some((1, 3));
+        preparked.seq = 11;
+        let origin_b = serving
+            .entry_park_origin(&preparked, 64)
+            .expect("origin for preparked victim");
+        let image_b = HostImage::test_payload(vec![1u8; 128], vec![64], 16, 64).unwrap();
+        let rec_b = HostRecord {
+            id: 0,
+            origin: origin_b,
+            meta: stripped_meta(&preparked, origin_b),
+            image: Arc::new(image_b),
+            pages_kind: RecordPages::Full,
+            backing_key: None,
+            peer_sourced: false,
+        };
+        serving.host_tier.preparked_bytes = rec_b.bytes();
+        serving.host_tier.preparked.push_back(PreparkedEntry {
+            seq: preparked.seq,
+            record: rec_b,
+        });
+
+        // 1. Un-preparked victim with `allow_sync_gather = false`: skips sync
+        //    D2H cleanly (`Ok(())`, 0 records, never touches `host_tier.transfer`).
+        let mut fence = ParkBurstFence::Pending;
+        serving
+            .park_one_victim(&unpreparked, &[2, 3], &mut fence, false)
+            .expect(
+                "allow_sync_gather=false must skip un-preparked victim without touching transfer",
+            );
+        assert!(serving.host_tier.records.is_empty());
+
+        // Contrast: `allow_sync_gather = true` attempts synchronous transfer and
+        // fails because `host_tier.transfer` is absent.
+        let sync_err = serving
+            .park_one_victim(&unpreparked, &[2, 3], &mut fence, true)
+            .expect_err("allow_sync_gather=true must reach synchronous transfer path");
+        assert!(
+            format!("{sync_err:#}").contains("host tier transfer was not prepared"),
+            "unexpected error: {sync_err:#}"
+        );
+
+        // 2. Pre-parked victim with `allow_sync_gather = false`: O(1)-promotes
+        //    into `records` without touching `host_tier.transfer`.
+        serving
+            .park_one_victim(&preparked, &[2, 3], &mut fence, false)
+            .expect("allow_sync_gather=false must O(1)-promote pre-parked victim");
+        assert!(serving.host_tier.preparked.is_empty());
+        assert_eq!(serving.host_tier.records.len(), 1);
+        assert!(serving.host_tier.has_local_origin(origin_b));
+
+        // 3. `promote_preparked_policy_victims` always clears a watch targeting
+        //    an evicted victim even when `preparked` is empty.
+        serving.host_tier.test_arm_prepark_watch(2, 10, 0);
+        let mut evicted = vec![unpreparked];
+        serving.promote_preparked_policy_victims(&mut evicted);
+        assert!(!serving.host_tier.test_has_prepark_watch());
     }
 }

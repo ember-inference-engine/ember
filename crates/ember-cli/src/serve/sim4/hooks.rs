@@ -155,24 +155,39 @@ pub(crate) fn take_prefill_log() -> Vec<(i64, String)> {
     PREFILL_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
 }
 
+struct HooksReset {
+    previous: Option<Hooks>,
+}
+
+impl Drop for HooksReset {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        HOOKS.with(|slot| {
+            slot.replace(previous);
+        });
+    }
+}
+
 /// Run `body` on this thread with the simulator hooks installed.
 pub(crate) fn with_hooks<R>(hooks: Hooks, body: impl FnOnce() -> R) -> R {
-    HOOKS.with(|slot| {
-        let previous = slot.replace(Some(hooks));
-        let result = body();
-        slot.replace(previous);
-        result
-    })
+    let previous = HOOKS.with(|slot| slot.replace(Some(hooks)));
+    let _reset = HooksReset { previous };
+    body()
+}
+
+struct QuietLaunchesReset(bool);
+
+impl Drop for QuietLaunchesReset {
+    fn drop(&mut self) {
+        QUIET_LAUNCH_LOG.with(|quiet| quiet.set(self.0));
+    }
 }
 
 /// Run `body` on this thread with the per-entry launch log disabled.
 pub(crate) fn with_quiet_launches<R>(body: impl FnOnce() -> R) -> R {
-    QUIET_LAUNCH_LOG.with(|quiet| {
-        let previous = quiet.replace(true);
-        let result = body();
-        quiet.set(previous);
-        result
-    })
+    let previous = QUIET_LAUNCH_LOG.with(|quiet| quiet.replace(true));
+    let _reset = QuietLaunchesReset(previous);
+    body()
 }
 
 pub(crate) fn active() -> bool {
@@ -534,5 +549,61 @@ pub(crate) fn sleep_decode(width: usize) {
         if !delay.is_zero() {
             std::thread::sleep(delay);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_hooks(world: &Arc<crate::rank_group::RankWorld>, ordinal: u64) -> Hooks {
+        Hooks {
+            world: Arc::clone(world),
+            rank: 0,
+            ordinal,
+            launches: Arc::new(Mutex::new(Vec::new())),
+            prefill_delay: Duration::ZERO,
+            decode_delay: Arc::new(|_| Duration::ZERO),
+            refuse_next_state: std::cell::Cell::new(false),
+            perturbation: None,
+            perturb_calls: std::cell::Cell::new(0),
+            perturb_fired: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn with_hooks_restores_previous_state_when_body_panics() {
+        let world = Arc::new(crate::rank_group::RankWorld::new(vec![0]).expect("world"));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_hooks(test_hooks(&world, 9), || {
+                assert!(active(), "hooks are installed for the body");
+                panic!("expected test unwind");
+            });
+        }));
+        assert!(panicked.is_err(), "the body must unwind through with_hooks");
+        assert!(!active(), "a panicking body left simulator hooks installed");
+        assert_eq!(
+            next_gate_ordinal(),
+            1,
+            "the stale hooks' ordinal leaked to the next fixture"
+        );
+    }
+
+    #[test]
+    fn with_quiet_launches_restores_the_previous_flag_when_body_panics() {
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_quiet_launches(|| {
+                assert!(QUIET_LAUNCH_LOG.with(std::cell::Cell::get));
+                panic!("expected test unwind");
+            });
+        }));
+        assert!(
+            panicked.is_err(),
+            "the body must unwind through with_quiet_launches"
+        );
+        assert!(
+            !QUIET_LAUNCH_LOG.with(std::cell::Cell::get),
+            "a panicking body left the launch log quiet"
+        );
     }
 }

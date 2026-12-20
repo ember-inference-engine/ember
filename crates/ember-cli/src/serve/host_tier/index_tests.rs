@@ -2211,7 +2211,7 @@ fn park_one_victim_declined_insert_leaves_claim_unpublished_and_emits_declined_e
 
     let mut burst_fence = ParkBurstFence::Pending;
     rank0
-        .park_one_victim(&entry, &[], &mut burst_fence)
+        .park_one_victim(&entry, &[], &mut burst_fence, true)
         .expect("park_one_victim must not error when insert_record declines");
 
     assert!(rank0.host_tier.records.is_empty());

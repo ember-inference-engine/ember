@@ -435,6 +435,7 @@ fn scan_wide_tightest(
     planning: &[crate::mtp_serve::NamedSpecGraph],
     host_staged_engram: bool,
     policy: &crate::mtp_serve::VerificationPolicy,
+    sa_extension_depth: usize,
     live: usize,
 ) -> WideTightest {
     let mut out = WideTightest {
@@ -447,9 +448,7 @@ fn scan_wide_tightest(
     if host_staged_engram || live < 2 {
         return out;
     }
-    let max_width = policy
-        .draft_tokens
-        .saturating_add(1)
+    let max_width = crate::mtp_cohort::seed::policy_max_width(policy, sa_extension_depth)
         .min(crate::mtp_cohort::round::MAX_SHAPE_WIDTH);
     let budget = policy.max_verification_tokens;
     let mut best_batch: Option<usize> = None;
@@ -527,6 +526,7 @@ impl Serving {
                 catalog.planning_graphs(),
                 catalog.host_staged_engram(),
                 policy,
+                catalog.sa_extension_depth(),
                 live.len(),
             )
         });
@@ -1237,6 +1237,7 @@ impl Serving {
                     .map(|named| (named.name.as_str(), &named.graph, named.device_prefix)),
                 catalog.host_staged_engram(),
                 policy,
+                catalog.sa_extension_depth(),
                 costs,
                 now,
                 probe,
@@ -1251,6 +1252,7 @@ impl Serving {
                         .map(|named| (named.name.as_str(), &named.graph, named.device_prefix)),
                     catalog.host_staged_engram(),
                     policy,
+                    catalog.sa_extension_depth(),
                     costs,
                     now,
                     probe,
@@ -1420,7 +1422,12 @@ impl Serving {
             write_opt_usize, write_u32, write_u64, write_usize,
         };
         let policy = &self.mtp_policy;
-        let max_width = policy.draft_tokens.saturating_add(1);
+        let max_width = crate::mtp_cohort::seed::policy_max_width(
+            policy,
+            self.mtp_catalog
+                .as_ref()
+                .map_or(0, crate::mtp_serve::SpeculativeCatalog::sa_extension_depth),
+        );
         let budget = policy.max_verification_tokens;
         let host_staged_engram = self
             .mtp_catalog
@@ -1651,7 +1658,12 @@ impl Serving {
         now: std::time::Instant,
     ) -> WaveInputRecord {
         let policy = &self.mtp_policy;
-        let max_width = policy.draft_tokens.saturating_add(1);
+        let max_width = crate::mtp_cohort::seed::policy_max_width(
+            policy,
+            self.mtp_catalog
+                .as_ref()
+                .map_or(0, crate::mtp_serve::SpeculativeCatalog::sa_extension_depth),
+        );
         let budget = policy.max_verification_tokens;
         let host_staged_engram = self
             .mtp_catalog

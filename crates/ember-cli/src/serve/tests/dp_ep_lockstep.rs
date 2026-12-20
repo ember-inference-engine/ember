@@ -798,6 +798,13 @@ fn dp_ep_c1_single_owner_locks_all_four_ranks_with_three_zero_live_participants(
     let tel = harness.world.dp_ep_step_telemetry();
     assert_eq!(tel.prefill_steps, 2, "expected 2 prefill steps: {tel:?}");
     assert_eq!(tel.decode_steps, 3, "expected 3 decode steps: {tel:?}");
+    assert!(
+        harness
+            .world
+            .dp_ep_homog_graph_duration_us("decode1")
+            .is_some(),
+        "the active owner must train the decode baseline for coexec pacing"
+    );
     assert_eq!(
         tel.recent_steps.len(),
         5,
@@ -3968,6 +3975,32 @@ fn dp_ep_width_one_step_does_not_recount_stale_acceptance_estimate() {
         assert!(offered_trials2 > 0);
         assert!(accepted_drafts2 > 0);
         assert!(rank_lanes.get(slot, generation).1 > 0.0);
+
+        // Without a rank tracker the outer DP-EP wrapper does not restore
+        // mtp_acceptance, so the packed replay round itself must publish the
+        // leader's observed acceptance like the lone-lane and exact arms.
+        let unset_prior = crate::mtp_serve::AcceptanceEstimate::default();
+        serving.mtp_acceptance = unset_prior;
+        lives[0].mtp.as_mut().expect("mtp").acceptance = unset_prior;
+        let (submitted3, emitted3, offered3, accepted3) = serving
+            .dp_ep_run_active_spec_step(
+                &mut lives,
+                "packed-speculative1x8-drafts7-tokens8",
+                3,
+                &mut first_error,
+                None,
+            )
+            .expect("packed step without tracker succeeds");
+        assert!(first_error.is_none(), "unexpected error: {first_error:?}");
+        assert_eq!(submitted3, 1);
+        assert!(emitted3 >= 2, "expected multi-token commit, got {emitted3}");
+        assert_eq!((offered3, accepted3), (0, 0));
+        let published = lives[0].mtp.as_ref().expect("mtp").acceptance;
+        assert!(!published.prior, "packed round must observe acceptance");
+        assert_eq!(
+            serving.mtp_acceptance, published,
+            "the packed DP-EP replay round must publish the leader's observed acceptance"
+        );
     });
 }
 

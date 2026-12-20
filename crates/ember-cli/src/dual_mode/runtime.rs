@@ -630,6 +630,14 @@ type WideParkedSyncSlot = Mutex<(
     super::digest_cache::DualModeDigestCache,
 )>;
 
+/// Nonblocking subtree retirement stops at the first peer pin. Earlier
+/// retirements must be republished if the owner cannot complete migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubtreeRetireStatus {
+    Ready { retired_any: bool },
+    Pinned { retired_any: bool },
+}
+
 /// RAII cross-rank BAR1 P2P reader pin protecting `(owner_rank, snapshot_row)`
 /// and its parked KV pages against owner-side `SessionCache` eviction until
 /// every queued GPU copy finishes.
@@ -640,7 +648,6 @@ pub(crate) struct WidePeerHydrationPin {
     dm: Arc<DualModeWorldState>,
     checkpoint_id: u64,
     owner_rank: usize,
-    #[cfg_attr(not(test), allow(dead_code))]
     snapshot_row: usize,
     released: bool,
 }
@@ -657,7 +664,6 @@ impl WidePeerHydrationPin {
         self.owner_rank
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub(crate) fn snapshot_row(&self) -> usize {
         self.snapshot_row
@@ -703,6 +709,291 @@ pub(crate) struct PinnedWidePeerHydration {
     pub(crate) estimated_prefill_us: u64,
 }
 
+/// Test-only event and stream-sync state attached to [`DualModeWorldState`] for
+/// deterministic CPU simulation of deferred CUDA events and failed drain paths
+/// without mutating `MockVramPeerBackend`.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestAsyncWideEventState {
+    stream_syncs: AtomicUsize,
+    event_records: AtomicUsize,
+    stream_waits: AtomicUsize,
+    defer_recorded_events: AtomicBool,
+    fail_stream_sync: AtomicBool,
+    event_states: Mutex<std::collections::HashMap<(usize, u64), std::result::Result<bool, String>>>,
+}
+
+#[cfg(test)]
+impl TestAsyncWideEventState {
+    pub(crate) fn stream_sync_count(&self) -> usize {
+        self.stream_syncs.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn event_record_count(&self) -> usize {
+        self.event_records.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn stream_wait_count(&self) -> usize {
+        self.stream_waits.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_defer_recorded_events(&self, defer: bool) {
+        self.defer_recorded_events.store(defer, Ordering::Release);
+    }
+
+    pub(crate) fn set_fail_stream_sync(&self, fail: bool) {
+        self.fail_stream_sync.store(fail, Ordering::Release);
+    }
+
+    pub(crate) fn record_event(&self, rank: usize, event: u64) {
+        self.event_records.fetch_add(1, Ordering::Relaxed);
+        let ready = !self.defer_recorded_events.load(Ordering::Acquire);
+        self.event_states
+            .lock()
+            .unwrap()
+            .insert((rank, event), Ok(ready));
+    }
+
+    pub(crate) fn record_stream_wait(&self) {
+        self.stream_waits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn check_stream_sync(&self) -> Result<()> {
+        self.stream_syncs.fetch_add(1, Ordering::Relaxed);
+        if self.fail_stream_sync.load(Ordering::Acquire) {
+            anyhow::bail!("mock stream_sync failed");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn complete_event(&self, rank: usize, event: u64) {
+        self.event_states
+            .lock()
+            .unwrap()
+            .insert((rank, event), Ok(true));
+    }
+
+    pub(crate) fn fail_event(&self, rank: usize, event: u64, msg: impl Into<String>) {
+        self.event_states
+            .lock()
+            .unwrap()
+            .insert((rank, event), Err(msg.into()));
+    }
+
+    pub(crate) fn event_query(&self, rank: usize, event: u64) -> Result<bool> {
+        match self.event_states.lock().unwrap().get(&(rank, event)) {
+            Some(Ok(ready)) => Ok(*ready),
+            Some(Err(msg)) => anyhow::bail!("{msg}"),
+            None => anyhow::bail!("test async wide event ({rank}, {event:#x}) was never recorded"),
+        }
+    }
+
+    pub(crate) fn event_sync(&self, rank: usize, event: u64) -> Result<()> {
+        let mut states = self.event_states.lock().unwrap();
+        match states.get(&(rank, event)) {
+            Some(Err(msg)) => anyhow::bail!("{msg}"),
+            Some(Ok(_)) => {
+                states.insert((rank, event), Ok(true));
+                Ok(())
+            }
+            None => anyhow::bail!("test async wide event ({rank}, {event:#x}) was never recorded"),
+        }
+    }
+}
+
+/// Settlement outcome of a destination-side [`AsyncWidePinWatcher`] poll or
+/// blocking drain.
+pub(crate) enum AsyncWidePinSettle {
+    InFlight,
+    Completed(super::p2p_transfer::PointToPointTransferReceipt),
+    /// `guard` is `Some` when the destination itself observed the failure while
+    /// the source pin was still held, allowing destination rollback to run
+    /// `stream_sync(p2p_stream)` before releasing the source pin.
+    Failed {
+        err: String,
+        guard: Option<super::p2p_transfer::AsyncWidePeerHydrationInFlight>,
+    },
+}
+
+enum AsyncWidePinWatcherState {
+    InFlight {
+        guard: super::p2p_transfer::AsyncWidePeerHydrationInFlight,
+    },
+    Completed(Option<super::p2p_transfer::PointToPointTransferReceipt>),
+    Consumed,
+}
+
+/// Shared completion handle bridging one destination rank's asynchronous
+/// (`PeerTransferSync::RecordEvent`) Wide P2P prefix hydration with owner-rank
+/// eviction retirement.
+///
+/// Guarantees deadlock freedom when `dst_rank` enters a world barrier while its
+/// GPU P2P DMA is still running and `owner_rank` concurrently calls
+/// `retire_parked_slot_for_eviction_blocking`: `owner_rank` polls the recorded
+/// CUDA completion event under `self.state` (using `dst_ctx`), immediately
+/// transitions `InFlight` -> `Completed` and releases `WidePeerHydrationPin`
+/// once the hardware DMA finishes, while preserving the transfer receipt for
+/// `dst_rank` to commit into `self.cached` on its next wave boundary.
+///
+/// Lock ordering: `DualModeWorldState::async_wide_pin_waiters` (leaf) is never
+/// held while locking `AsyncWidePinWatcher::state`; `state` may acquire
+/// `DualModeLiveState` only inside `guard.complete()`/`guard.abort()`.
+/// Teardown safety: `dst_rank` always unregisters the watcher and locks
+/// `self.state` inside `force_finish_blocking`/`force_abort_for_stop` before
+/// destroying `event` or dropping its CUDA context (`dst_ctx`).
+pub(crate) struct AsyncWidePinWatcher {
+    owner_rank: usize,
+    snapshot_row: usize,
+    dst_rank: usize,
+    dst_ctx: u64,
+    event: u64,
+    state: Mutex<AsyncWidePinWatcherState>,
+}
+
+impl AsyncWidePinWatcher {
+    pub(crate) fn new(
+        owner_rank: usize,
+        snapshot_row: usize,
+        dst_rank: usize,
+        dst_ctx: u64,
+        event: u64,
+        guard: super::p2p_transfer::AsyncWidePeerHydrationInFlight,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            owner_rank,
+            snapshot_row,
+            dst_rank,
+            dst_ctx,
+            event,
+            state: Mutex::new(AsyncWidePinWatcherState::InFlight { guard }),
+        })
+    }
+
+    /// Non-blocking owner-side probe called when an eviction encounters
+    /// `EvictionRetireOutcome::PinnedByPeer`. Returns `true` if this watcher is
+    /// no longer holding its reader pin (either newly settled or already settled).
+    pub(crate) fn poll_for_owner(
+        &self,
+        query: impl FnOnce(usize, u64, u64) -> Result<bool>,
+    ) -> bool {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(*st, AsyncWidePinWatcherState::InFlight { .. }) {
+            return true;
+        }
+        match query(self.dst_rank, self.dst_ctx, self.event) {
+            Ok(false) => false,
+            Ok(true) => {
+                let prev = std::mem::replace(&mut *st, AsyncWidePinWatcherState::Completed(None));
+                if let AsyncWidePinWatcherState::InFlight { guard } = prev {
+                    let receipt = guard.complete();
+                    *st = AsyncWidePinWatcherState::Completed(Some(receipt));
+                }
+                true
+            }
+            Err(_err) => {
+                // Fail closed: keep `InFlight { guard }` and the owner-side
+                // source pin held rather than releasing source pages while a
+                // queued BAR1 P2P DMA may still be reading them. The
+                // destination rank will observe the error on its own poll or
+                // blocking drain and run `stream_sync(p2p_stream)` before
+                // releasing `guard`.
+                false
+            }
+        }
+    }
+
+    /// Non-blocking destination-side probe consuming the settled receipt or
+    /// error once the GPU event has completed (including when an owner rank
+    /// already released the pin via [`Self::poll_for_owner`]).
+    pub(crate) fn try_take_settled(
+        &self,
+        query: impl FnOnce(usize, u64, u64) -> Result<bool>,
+    ) -> AsyncWidePinSettle {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match std::mem::replace(&mut *st, AsyncWidePinWatcherState::Consumed) {
+            AsyncWidePinWatcherState::InFlight { guard } => {
+                match query(self.dst_rank, self.dst_ctx, self.event) {
+                    Ok(false) => {
+                        *st = AsyncWidePinWatcherState::InFlight { guard };
+                        AsyncWidePinSettle::InFlight
+                    }
+                    Ok(true) => AsyncWidePinSettle::Completed(guard.complete()),
+                    Err(err) => AsyncWidePinSettle::Failed {
+                        err: format!("{err:#}"),
+                        guard: Some(guard),
+                    },
+                }
+            }
+            AsyncWidePinWatcherState::Completed(Some(receipt)) => {
+                AsyncWidePinSettle::Completed(receipt)
+            }
+            AsyncWidePinWatcherState::Completed(None) => AsyncWidePinSettle::Failed {
+                err: "async wide peer hydration receipt missing".to_string(),
+                guard: None,
+            },
+            AsyncWidePinWatcherState::Consumed => AsyncWidePinSettle::Failed {
+                err: "async wide peer hydration already consumed".to_string(),
+                guard: None,
+            },
+        }
+    }
+
+    /// Blocking destination-side drain called before reusing `dual_mode_p2p_stream`,
+    /// tearing down an epoch, or dropping `Serving`.
+    pub(crate) fn force_finish_blocking(
+        &self,
+        sync: impl FnOnce(usize, u64, u64) -> Result<()>,
+    ) -> AsyncWidePinSettle {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match std::mem::replace(&mut *st, AsyncWidePinWatcherState::Consumed) {
+            AsyncWidePinWatcherState::InFlight { guard } => {
+                match sync(self.dst_rank, self.dst_ctx, self.event) {
+                    Ok(()) => AsyncWidePinSettle::Completed(guard.complete()),
+                    Err(err) => AsyncWidePinSettle::Failed {
+                        err: format!("{err:#}"),
+                        guard: Some(guard),
+                    },
+                }
+            }
+            AsyncWidePinWatcherState::Completed(Some(receipt)) => {
+                AsyncWidePinSettle::Completed(receipt)
+            }
+            AsyncWidePinWatcherState::Completed(None) => AsyncWidePinSettle::Failed {
+                err: "async wide peer hydration receipt missing".to_string(),
+                guard: None,
+            },
+            AsyncWidePinWatcherState::Consumed => AsyncWidePinSettle::Failed {
+                err: "async wide peer hydration already consumed".to_string(),
+                guard: None,
+            },
+        }
+    }
+
+    /// Immediate stop/shutdown abort releasing any held peer pin without
+    /// waiting on a dead or torn-down CUDA context.
+    pub(crate) fn force_abort_for_stop(&self) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let AsyncWidePinWatcherState::InFlight { guard } =
+            std::mem::replace(&mut *st, AsyncWidePinWatcherState::Consumed)
+        {
+            guard.abort();
+        }
+    }
+}
+
 /// Process-wide dual-mode coordination state attached to `RankWorld` when a
 /// package declares `dp_ep_narrow_lanes > 0`.
 pub(crate) struct DualModeWorldState {
@@ -739,6 +1030,10 @@ pub(crate) struct DualModeWorldState {
     /// retired-pending-unpin checkpoints (`0` enables lock-free fast paths in
     /// `is_parked_slot_p2p_pinned` during `demote_for_room_in`).
     active_p2p_pin_refs: AtomicUsize,
+    /// Monotonic counter incremented every time any cross-rank P2P reader pin
+    /// is released so `VramBusyGate` wakes even when a released pin is
+    /// immediately replaced by another pin at the same total refcount.
+    p2p_pin_release_epoch: AtomicU64,
     /// Single-atomic sum `parked_checkpoint_count + active_p2p_pin_refs`
     /// published under `sync.with_live_state` so `try_retire_parked_slot_for_eviction`
     /// has a strictly linearizable lock-free `NotRegistered` fast path when
@@ -758,12 +1053,18 @@ pub(crate) struct DualModeWorldState {
     /// authoritative parked-checkpoint publication (`0` cross-rank contention
     /// and zero dual-cache `synced_ids` races).
     wide_parked_sync: Vec<WideParkedSyncSlot>,
+    #[cfg(test)]
+    wide_parked_fast_path_hits: Vec<AtomicUsize>,
+    has_narrow_published_heads: AtomicBool,
     narrow_pioneers: Mutex<NarrowPioneerCoordinator>,
     cp_sharded_kv: super::sharded_kv::CpShardedKvCoordinator,
     inner: Mutex<DualModeInner>,
     sync: DualModeCohortSync,
+    async_wide_pin_waiters: Mutex<Vec<Arc<AsyncWidePinWatcher>>>,
     #[cfg(test)]
     test_backend: OnceLock<Arc<super::transfer::test_vram::MockVramPeerBackend>>,
+    #[cfg(test)]
+    test_async_wide_events: TestAsyncWideEventState,
 }
 
 impl std::fmt::Debug for DualModeWorldState {
@@ -811,6 +1112,7 @@ impl DualModeWorldState {
             wide_hydration_stats: WidePeerHydrationAtomicStats::default(),
             parked_checkpoint_count: AtomicUsize::new(0),
             active_p2p_pin_refs: AtomicUsize::new(0),
+            p2p_pin_release_epoch: AtomicU64::new(0),
             parked_or_pinned_count: AtomicUsize::new(0),
             parked_snapshot_ranks_mask: AtomicU64::new(0),
             parked_snapshot_max_tokens_by_rank: (0..degree).map(|_| AtomicUsize::new(0)).collect(),
@@ -818,6 +1120,9 @@ impl DualModeWorldState {
             wide_parked_sync: (0..degree)
                 .map(|_| Mutex::new((None, super::digest_cache::DualModeDigestCache::default())))
                 .collect(),
+            #[cfg(test)]
+            wide_parked_fast_path_hits: (0..degree).map(|_| AtomicUsize::new(0)).collect(),
+            has_narrow_published_heads: AtomicBool::new(false),
             narrow_pioneers: Mutex::new(NarrowPioneerCoordinator::default()),
             cp_sharded_kv: super::sharded_kv::CpShardedKvCoordinator::new(
                 degree,
@@ -834,8 +1139,11 @@ impl DualModeWorldState {
                 checkpoint_hydrations: 0,
             }),
             sync: DualModeCohortSync::new(degree, timeout, progress),
+            async_wide_pin_waiters: Mutex::new(Vec::new()),
             #[cfg(test)]
             test_backend: OnceLock::new(),
+            #[cfg(test)]
+            test_async_wide_events: TestAsyncWideEventState::default(),
         }
     }
 
@@ -852,6 +1160,11 @@ impl DualModeWorldState {
         &self,
     ) -> Option<Arc<super::transfer::test_vram::MockVramPeerBackend>> {
         self.test_backend.get().cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_async_wide_events(&self) -> &TestAsyncWideEventState {
+        &self.test_async_wide_events
     }
 
     #[must_use]
@@ -1412,6 +1725,9 @@ impl DualModeWorldState {
     pub(crate) fn unpin_parked_checkpoint(&self, checkpoint_id: u64) -> bool {
         self.sync.with_live_state(|st| {
             let ok = st.unpin_parked_checkpoint(checkpoint_id);
+            if ok {
+                self.p2p_pin_release_epoch.fetch_add(1, Ordering::Release);
+            }
             self.sync_parked_atomics(st);
             ok
         })
@@ -1463,6 +1779,10 @@ impl DualModeWorldState {
             }
             ParkedCheckpointSyncMode::Incremental => {
                 if guard.0.as_ref() == Some(&full_sig) {
+                    #[cfg(test)]
+                    if let Some(hits) = self.wide_parked_fast_path_hits.get(rank) {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                    }
                     return;
                 }
             }
@@ -1497,6 +1817,70 @@ impl DualModeWorldState {
         guard.0 = None;
     }
 
+    /// O(k) parked-checkpoint invalidation for pure cold VMM demotions on
+    /// `rank`: drops `slots` from `wide_parked_sync[rank].synced_ids` without
+    /// triggering a full `O(N)` rebuild or `force_prune_parked`, advances the
+    /// rank-local dirty signature in place when unbroken, and only acquires the
+    /// global `DualModeLiveState` lock if any demoted non-snapshot checkpoint
+    /// IDs need `O(k)` removal via `by_checkpoint_id` (snapshot checkpoints
+    /// were already retired by `retire_subtree_for_vmm_migration`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn retire_rank_wide_parked_demoted_slots(
+        &self,
+        rank: usize,
+        sorted_slots: &[i64],
+        head_sig_after: WideCachedHeadSig,
+        ring_key_before: (u64, u64),
+        ring_key_after: (u64, u64),
+        vmm_vram_page_limit: Option<u32>,
+        epoch_before: u64,
+        epoch_after: u64,
+    ) {
+        if sorted_slots.is_empty() {
+            return;
+        }
+        let Some(slot) = self.wide_parked_sync.get(rank) else {
+            return;
+        };
+        let removed_non_snapshot_ids = {
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let removed = guard.1.retire_synced_demoted_slots(
+                sorted_slots,
+                vmm_vram_page_limit,
+                epoch_before,
+                epoch_after,
+            );
+            if let Some(ref mut prev_sig) = guard.0 {
+                if prev_sig.1 == ring_key_before
+                    && prev_sig.4 == vmm_vram_page_limit
+                    && prev_sig.5 == epoch_before
+                {
+                    prev_sig.0 = head_sig_after;
+                    prev_sig.1 = ring_key_after;
+                    prev_sig.5 = epoch_after;
+                } else {
+                    guard.0 = None;
+                }
+            }
+            removed
+        };
+        if !removed_non_snapshot_ids.is_empty() {
+            self.sync.with_live_state(|st| {
+                st.remove_rank_parked_checkpoint_ids(rank, &removed_non_snapshot_ids);
+                self.sync_parked_atomics(st);
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wide_parked_fast_path_hits(&self, rank: usize) -> usize {
+        self.wide_parked_fast_path_hits
+            .get(rank)
+            .map_or(0, |c| c.load(Ordering::Relaxed))
+    }
+
     #[cfg(test)]
     pub(crate) fn wide_parked_sync_calls(&self, rank: usize) -> usize {
         self.wide_parked_sync.get(rank).map_or(0, |slot| {
@@ -1518,6 +1902,60 @@ impl DualModeWorldState {
             .with_live_state(|st| st.is_parked_slot_pinned(owner_rank, snapshot_row))
     }
 
+    pub(crate) fn register_async_wide_pin_watcher(&self, watcher: Arc<AsyncWidePinWatcher>) {
+        let mut waiters = self
+            .async_wide_pin_waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        waiters.push(watcher);
+    }
+
+    pub(crate) fn unregister_async_wide_pin_watcher(&self, watcher: &Arc<AsyncWidePinWatcher>) {
+        let mut waiters = self
+            .async_wide_pin_waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        waiters.retain(|w| !Arc::ptr_eq(w, watcher));
+    }
+
+    /// Poll any registered async Wide P2P hydration completion events targeting
+    /// `owner_rank` (and optionally `snapshot_row`), releasing completed reader
+    /// pins immediately so owner-side eviction can never deadlock behind a
+    /// destination rank waiting at a world barrier.
+    pub(crate) fn poll_async_wide_pin_watchers_for(
+        &self,
+        owner_rank: usize,
+        snapshot_row: Option<usize>,
+        mut query: impl FnMut(usize, u64, u64) -> Result<bool>,
+    ) -> bool {
+        if self.active_p2p_pin_refs.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let matching: Vec<Arc<AsyncWidePinWatcher>> = {
+            let waiters = self
+                .async_wide_pin_waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if waiters.is_empty() {
+                return false;
+            }
+            waiters
+                .iter()
+                .filter(|w| {
+                    w.owner_rank == owner_rank && snapshot_row.is_none_or(|r| w.snapshot_row == r)
+                })
+                .cloned()
+                .collect()
+        };
+        let mut settled_any = false;
+        for w in matching {
+            if w.poll_for_owner(&mut query) {
+                settled_any = true;
+            }
+        }
+        settled_any
+    }
+
     /// Linearizable owner-side eviction gate: atomically verifies zero active
     /// peer BAR1 P2P reader pins on `(owner_rank, snapshot_row)` and retires
     /// every matching parked checkpoint from lookup indices before `owner_rank`
@@ -1531,16 +1969,53 @@ impl DualModeWorldState {
         owner_rank: usize,
         snapshot_row: usize,
     ) -> EvictionRetireOutcome {
+        self.try_retire_parked_slot_for_eviction_with_poller(
+            owner_rank,
+            snapshot_row,
+            |_dst_rank, _dst_ctx, _event| {
+                #[cfg(test)]
+                if self.test_backend.get().is_some() {
+                    return self.test_async_wide_events.event_query(_dst_rank, _event);
+                }
+                Ok(false)
+            },
+        )
+    }
+
+    /// Like [`Self::try_retire_parked_slot_for_eviction`], polling any
+    /// registered async Wide P2P completion event targeting `(owner_rank,
+    /// snapshot_row)` via `poll_event` on `PinnedByPeer` before deferring.
+    pub(crate) fn try_retire_parked_slot_for_eviction_with_poller(
+        &self,
+        owner_rank: usize,
+        snapshot_row: usize,
+        mut poll_event: impl FnMut(usize, u64, u64) -> Result<bool>,
+    ) -> EvictionRetireOutcome {
         if self.parked_or_pinned_count.load(Ordering::Acquire) == 0 {
             return EvictionRetireOutcome::NotRegistered;
         }
-        let outcome = self.sync.with_live_state(|st| {
+        let mut outcome = self.sync.with_live_state(|st| {
             let out = st.try_retire_parked_slot_for_eviction(owner_rank, snapshot_row);
             if matches!(out, EvictionRetireOutcome::Retired(_)) {
                 self.sync_parked_atomics(st);
             }
             out
         });
+        if outcome == EvictionRetireOutcome::PinnedByPeer
+            && self.poll_async_wide_pin_watchers_for(
+                owner_rank,
+                Some(snapshot_row),
+                &mut poll_event,
+            )
+        {
+            outcome = self.sync.with_live_state(|st| {
+                let out = st.try_retire_parked_slot_for_eviction(owner_rank, snapshot_row);
+                if matches!(out, EvictionRetireOutcome::Retired(_)) {
+                    self.sync_parked_atomics(st);
+                }
+                out
+            });
+        }
         if outcome == EvictionRetireOutcome::PinnedByPeer {
             self.wide_hydration_stats
                 .evictions_deferred_by_pin
@@ -1549,11 +2024,195 @@ impl DualModeWorldState {
         outcome
     }
 
+    /// Check and retire a VMM subtree in traversal order under one lock,
+    /// polling registered async Wide P2P completion watchers if a slot is
+    /// currently pinned. Unlike blocking eviction, leaves the suffix after an
+    /// active pin untouched.
+    pub(crate) fn try_retire_parked_subtree(
+        &self,
+        owner_rank: usize,
+        slots: &[i64],
+    ) -> SubtreeRetireStatus {
+        self.try_retire_parked_subtree_with_poller(
+            owner_rank,
+            slots,
+            |_dst_rank, _dst_ctx, _event| {
+                #[cfg(test)]
+                if self.test_backend.get().is_some() {
+                    return self.test_async_wide_events.event_query(_dst_rank, _event);
+                }
+                Ok(false)
+            },
+        )
+    }
+
+    /// Like [`Self::try_retire_parked_subtree`], polling any registered async
+    /// Wide P2P completion event targeting a pinned slot via `poll_event`
+    /// before deferring migration.
+    pub(crate) fn try_retire_parked_subtree_with_poller(
+        &self,
+        owner_rank: usize,
+        slots: &[i64],
+        mut poll_event: impl FnMut(usize, u64, u64) -> Result<bool>,
+    ) -> SubtreeRetireStatus {
+        if slots.is_empty() || self.parked_or_pinned_count.load(Ordering::Acquire) == 0 {
+            return SubtreeRetireStatus::Ready { retired_any: false };
+        }
+        let mut retired_any = false;
+        let mut start = 0usize;
+        while start < slots.len() {
+            let pinned = self.sync.with_live_state(|st| {
+                let mut retired_pass = false;
+                let mut hit_pin: Option<(usize, usize)> = None;
+                for (offset, &slot) in slots[start..].iter().enumerate() {
+                    let Ok(row) = usize::try_from(slot) else {
+                        continue;
+                    };
+                    match st.try_retire_parked_slot_for_eviction(owner_rank, row) {
+                        EvictionRetireOutcome::NotRegistered => {}
+                        EvictionRetireOutcome::Retired(n) => {
+                            if n != 0 {
+                                retired_pass = true;
+                            }
+                        }
+                        EvictionRetireOutcome::PinnedByPeer => {
+                            hit_pin = Some((start + offset, row));
+                            break;
+                        }
+                    }
+                }
+                if retired_pass {
+                    retired_any = true;
+                    self.sync_parked_atomics(st);
+                }
+                hit_pin
+            });
+            let Some((pinned_idx, pinned_row)) = pinned else {
+                return SubtreeRetireStatus::Ready { retired_any };
+            };
+            if self.poll_async_wide_pin_watchers_for(owner_rank, Some(pinned_row), &mut poll_event)
+            {
+                start = pinned_idx;
+                continue;
+            }
+            self.wide_hydration_stats
+                .evictions_deferred_by_pin
+                .fetch_add(1, Ordering::Relaxed);
+            return SubtreeRetireStatus::Pinned { retired_any };
+        }
+        SubtreeRetireStatus::Ready { retired_any }
+    }
+
+    /// Lock-free monotonic epoch incremented on every released sibling P2P/HtoD
+    /// reader pin across the world.
+    #[inline]
+    #[must_use]
+    pub(crate) fn p2p_pin_release_epoch(&self) -> u64 {
+        self.p2p_pin_release_epoch.load(Ordering::Acquire)
+    }
+
+    /// Batched linearizable owner-side eviction retirement for multiple
+    /// physical/virtual snapshot rows under a single `DualModeLiveState` lock
+    /// acquisition, collecting only the rare rows currently pinned by a sibling
+    /// rank for bounded spin-wait retirement.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn retire_parked_slots_for_eviction_blocking(
+        &self,
+        owner_rank: usize,
+        rows: &[usize],
+    ) {
+        self.retire_parked_slots_for_eviction_blocking_with_poller(
+            owner_rank,
+            rows,
+            |_dst_rank, _dst_ctx, _event| {
+                #[cfg(test)]
+                if self.test_backend.get().is_some() {
+                    return self.test_async_wide_events.event_query(_dst_rank, _event);
+                }
+                Ok(false)
+            },
+        );
+    }
+
+    /// Like [`Self::retire_parked_slots_for_eviction_blocking`], polling
+    /// registered async Wide P2P completion events while waiting on pinned rows.
+    pub(crate) fn retire_parked_slots_for_eviction_blocking_with_poller(
+        &self,
+        owner_rank: usize,
+        rows: &[usize],
+        mut poll_event: impl FnMut(usize, u64, u64) -> Result<bool>,
+    ) {
+        if rows.is_empty() || self.parked_or_pinned_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut pinned_rows: Vec<usize> = Vec::new();
+        self.sync.with_live_state(|st| {
+            let mut retired_any = false;
+            for &row in rows {
+                match st.try_retire_parked_slot_for_eviction(owner_rank, row) {
+                    EvictionRetireOutcome::NotRegistered => {}
+                    EvictionRetireOutcome::Retired(_) => retired_any = true,
+                    EvictionRetireOutcome::PinnedByPeer => {
+                        if !pinned_rows.contains(&row) {
+                            pinned_rows.push(row);
+                        }
+                    }
+                }
+            }
+            if retired_any {
+                self.sync_parked_atomics(st);
+            }
+        });
+        if !pinned_rows.is_empty() {
+            self.wide_hydration_stats
+                .evictions_deferred_by_pin
+                .fetch_add(pinned_rows.len() as u64, Ordering::Relaxed);
+            for row in pinned_rows {
+                let mut spins = 0u32;
+                while self.try_retire_parked_slot_for_eviction_with_poller(
+                    owner_rank,
+                    row,
+                    &mut poll_event,
+                ) == EvictionRetireOutcome::PinnedByPeer
+                {
+                    spins = spins.wrapping_add(1);
+                    if spins < 256 {
+                        std::hint::spin_loop();
+                    } else if spins < 1_024 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_micros(50));
+                    }
+                }
+            }
+        }
+    }
+
     /// Retire every parked checkpoint owned by `owner_rank` and wait until all
     /// active peer P2P / HtoD reader pins referencing `owner_rank` have
     /// drained. Used during clean `Serving` teardown before `SnapshotOverflow`
     /// host/device buffers or KV planes are released.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn retire_all_parked_for_rank_blocking(&self, owner_rank: usize) {
+        self.retire_all_parked_for_rank_blocking_with_poller(
+            owner_rank,
+            |_dst_rank, _dst_ctx, _event| {
+                #[cfg(test)]
+                if self.test_backend.get().is_some() {
+                    return self.test_async_wide_events.event_query(_dst_rank, _event);
+                }
+                Ok(false)
+            },
+        );
+    }
+
+    /// Like [`Self::retire_all_parked_for_rank_blocking`], polling registered
+    /// async Wide P2P completion events while draining pins on teardown.
+    pub(crate) fn retire_all_parked_for_rank_blocking_with_poller(
+        &self,
+        owner_rank: usize,
+        mut poll_event: impl FnMut(usize, u64, u64) -> Result<bool>,
+    ) {
         if self.parked_or_pinned_count.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -1571,6 +2230,9 @@ impl DualModeWorldState {
             });
             if outcome != EvictionRetireOutcome::PinnedByPeer {
                 break;
+            }
+            if self.poll_async_wide_pin_watchers_for(owner_rank, None, &mut poll_event) {
+                continue;
             }
             spins = spins.wrapping_add(1);
             if spins < 256 {
@@ -2957,6 +3619,8 @@ impl DualModeWorldState {
         if !holders.contains(&(rank, slot)) {
             holders.push((rank, slot));
         }
+        self.has_narrow_published_heads
+            .store(true, Ordering::Release);
         if guard.active.get(&key).copied() == Some(rank) {
             guard.active.remove(&key);
         }
@@ -2969,22 +3633,32 @@ impl DualModeWorldState {
         rank: usize,
         mut still_resident: impl FnMut(i64) -> bool,
     ) {
+        if !self.has_narrow_published_heads.load(Ordering::Acquire) {
+            return;
+        }
         let mut guard = self
             .narrow_pioneers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.published.is_empty() {
+            self.has_narrow_published_heads
+                .store(false, Ordering::Release);
             return;
         }
         guard.published.retain(|_, holders| {
             holders.retain(|&(r, slot)| r != rank || still_resident(slot));
             !holders.is_empty()
         });
+        self.has_narrow_published_heads
+            .store(!guard.published.is_empty(), Ordering::Release);
     }
 
     /// Whether any rank currently advertises a synced physical shared-head
     /// checkpoint for `key` eligible for cross-rank Narrow P2P hydration.
     pub(crate) fn has_narrow_published_head(&self, key: NarrowHeadKey) -> bool {
+        if !self.has_narrow_published_heads.load(Ordering::Acquire) {
+            return false;
+        }
         let guard = self
             .narrow_pioneers
             .lock()
@@ -3495,6 +4169,8 @@ mod tests {
                 retained_leases.push(lease);
                 Ok(pid)
             },
+            |_rank, _digest, _phys_page_id| {},
+            |_rank, _page_id| {},
         )
         .unwrap();
         dual.record_checkpoint_hydration(hydrated.dma_bytes);

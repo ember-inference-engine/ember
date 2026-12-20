@@ -23,6 +23,7 @@ use crate::session::staging_va;
 use crate::session::RoundUploadArena;
 
 pub(crate) mod admission_resident;
+mod c1_upload;
 mod direct;
 #[cfg(test)]
 mod direct_resident_tests;
@@ -35,6 +36,7 @@ mod prefill_resident_tests;
 mod resident_cache;
 pub(in crate::serve) mod simd_diff;
 
+pub(super) use c1_upload::finish_c1_pageable;
 pub(crate) use resident_cache::is_resident_eligible;
 
 #[cfg(test)]
@@ -1513,6 +1515,21 @@ pub(crate) fn push_coalesced_copy(
     copies.push((va, offset, len));
 }
 
+/// Whether a copy at `(va, offset)` begins exactly at the end of a previous
+/// copy `(prev_va, prev_offset, prev_len)` in both device and host ranges,
+/// rejecting any range whose end would wrap `u64` or `usize`.
+#[inline]
+pub(super) fn copies_are_contiguous(
+    prev_va: u64,
+    prev_offset: usize,
+    prev_len: usize,
+    va: u64,
+    offset: usize,
+) -> bool {
+    prev_va.checked_add(prev_len as u64) == Some(va)
+        && prev_offset.checked_add(prev_len) == Some(offset)
+}
+
 /// Enqueue `writes` with disjoint ascending VA sorting and contiguous run
 /// coalescing while avoiding redundant host copies of unmerged frame payloads.
 ///
@@ -1783,9 +1800,7 @@ impl WaveUpload {
         if let Some((prev_va, prev_offset, prev_len)) = self.copies.last_mut() {
             // `cuMemcpyHtoDAsync` sources are contiguous in the arena, so a
             // merged copy reads one locked range and writes one device range.
-            if (*prev_va).saturating_add(*prev_len as u64) == va
-                && (*prev_offset).saturating_add(*prev_len) == offset
-            {
+            if copies_are_contiguous(*prev_va, *prev_offset, *prev_len, va, offset) {
                 *prev_len += bytes.len();
                 return Ok(());
             }
@@ -1806,9 +1821,7 @@ impl WaveUpload {
             .ok_or_else(|| anyhow::anyhow!("wave upload arena used before its round began"))?;
         let offset = arena.put_with(len, fill)?;
         if let Some((prev_va, prev_offset, prev_len)) = self.copies.last_mut() {
-            if (*prev_va).saturating_add(*prev_len as u64) == va
-                && (*prev_offset).saturating_add(*prev_len) == offset
-            {
+            if copies_are_contiguous(*prev_va, *prev_offset, *prev_len, va, offset) {
                 *prev_len += len;
                 return Ok(());
             }
@@ -2650,9 +2663,7 @@ where
             bytes.resize(offset + len, 0);
         }
         if let Some((prev_va, prev_off, prev_len)) = copies.last_mut() {
-            if (*prev_va).saturating_add(*prev_len as u64) == va
-                && (*prev_off).saturating_add(*prev_len) == offset
-            {
+            if copies_are_contiguous(*prev_va, *prev_off, *prev_len, va, offset) {
                 *prev_len += len;
                 continue;
             }

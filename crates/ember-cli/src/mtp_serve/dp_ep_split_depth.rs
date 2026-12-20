@@ -307,9 +307,13 @@ pub(crate) fn prune_dp_ep_split_rungs(
 ) -> ([usize; MAX_DP_EP_SPLIT_RUNGS], usize) {
     let mut kept = [0usize; MAX_DP_EP_SPLIT_RUNGS];
     let mut kept_len = 0usize;
+    let mut widest_eligible: Option<usize> = None;
     for (u, &p) in packeds.iter().enumerate().take(MAX_DP_EP_SPLIT_RUNGS) {
         if p < max_rank_lanes || p > max_packed {
             continue;
+        }
+        if widest_eligible.is_none_or(|prev| p >= packeds[prev]) {
+            widest_eligible = Some(u);
         }
         if p != max_packed && p < min_packed {
             continue;
@@ -319,6 +323,12 @@ pub(crate) fn prune_dp_ep_split_rungs(
         }
         kept[kept_len] = u;
         kept_len += 1;
+    }
+    if kept_len == 0 {
+        if let Some(u) = widest_eligible {
+            kept[0] = u;
+            kept_len = 1;
+        }
     }
     (kept, kept_len)
 }
@@ -981,6 +991,9 @@ impl BucketState {
                 .filter(|b| b.submitted_lanes > 0)
                 .map(|b| b.delta_e[p_idx])
                 .sum();
+            if !(raw_delta > 0.0 && raw_delta.is_finite()) {
+                continue;
+            }
             let bias_v = (exp_u + raw_delta) * (yield_v - 1.0);
             let delta_e = (raw_delta + (bias_v - bias_u)).max(0.0);
             let dt = t_v - t_u;
@@ -1584,6 +1597,9 @@ impl DpEpSplitWorldController {
                 let v = kept[m];
                 let t_v = est_us[m];
                 let raw_delta = fleet_delta(u, v);
+                if !(raw_delta > 0.0 && raw_delta.is_finite()) {
+                    continue;
+                }
                 // Anchor `bias_v` strictly on the `\mathcal{F}_{P_u}`-measurable
                 // forecast `exp_u + raw_delta` (never peeking at un-admitted
                 // confidences inside `fleet_expected(v)`).
@@ -3226,6 +3242,27 @@ mod tests {
     }
 
     #[test]
+    fn prune_dp_ep_split_rungs_retains_widest_eligible_rung_when_cap_lies_between_rungs() {
+        let packeds = [128usize, 136, 256];
+        // `max_packed = 200` lies strictly between `136` and `256`, while
+        // `min_packed = 180` exceeds `136`: must retain `136` (`kept_len == 1`)
+        // so pre-Phase-1 bypass and `elect` both select the widest legal rung
+        // under budget instead of returning `kept_len == 0`.
+        let (kept, kept_len) = prune_dp_ep_split_rungs(&packeds, 100, 180, 600, 200);
+        assert_eq!(kept_len, 1);
+        assert_eq!(packeds[kept[0]], 136);
+
+        // When no rung fits `[max_rank_lanes, max_packed]`, `kept_len` remains 0.
+        let (_, empty_len) = prune_dp_ep_split_rungs(&packeds, 220, 220, 600, 200);
+        assert_eq!(empty_len, 0);
+
+        // Exact-cap behavior when `max_packed` matches an entry in `packeds` is unchanged.
+        let (exact_kept, exact_len) = prune_dp_ep_split_rungs(&packeds, 100, 200, 600, 256);
+        assert_eq!(exact_len, 1);
+        assert_eq!(packeds[exact_kept[0]], 256);
+    }
+
+    #[test]
     fn high_budget_twelve_rung_batch_elects_midpoint_without_truncation() {
         let local = SplitDepthController::new();
         let mut world = DpEpSplitWorldController::new(4);
@@ -3418,6 +3455,79 @@ mod tests {
         let d_high = world.elect(&high_future, step + 1);
         assert_eq!(d_low.packed, 78);
         assert_eq!(d_high.packed, 78);
+    }
+
+    #[test]
+    fn zero_raw_delta_never_upgrades_or_trips_chain_audit_from_yield_variance() {
+        let mut world = DpEpSplitWorldController::new(4);
+        let packeds = [128usize, 192];
+        let make_bid = |exp_128: f64, exp_192: f64, delta: f64| {
+            let mut b = DpEpSplitMidpointBid::idle(64, 192, true);
+            b.submitted_lanes = 64;
+            b.total_ceiling = 512;
+            b.first_draft_floor = 128;
+            b.rung_count = 2;
+            b.packeds[..2].copy_from_slice(&packeds);
+            b.expected_at[..2].copy_from_slice(&[exp_128, exp_192]);
+            b.delta_e[pair_index(0, 1)] = delta;
+            b
+        };
+        // Calibrate `192` with higher realized-vs-predicted yield (`440 / 400`)
+        // than `128` (`340 / 360`) while `192` is strictly slower (`45 ms` vs `41 ms`).
+        let cal_bids: [DpEpSplitMidpointBid; 4] =
+            std::array::from_fn(|_| make_bid(90.0, 100.0, 10.0));
+        let mut step = 1u64;
+        for _ in 0..(packeds.len() * SPLIT_COST_PROBE_SAMPLES) {
+            let d = world.elect(&cal_bids, step);
+            let (emitted, wall_us) = match d.packed {
+                192 => (110, 45_000),
+                128 => (85, 41_000),
+                _ => unreachable!(),
+            };
+            for r in 0..4 {
+                world.record_outcome(
+                    r,
+                    DpEpSplitRankOutcome {
+                        world_step: step,
+                        batch: 64,
+                        packed: d.packed,
+                        submitted_lanes: 64,
+                        emitted_tokens: emitted,
+                        wall_us,
+                        steady: true,
+                    },
+                );
+            }
+            step += 1;
+        }
+
+        // Zero marginal drafts beyond `p = 128` (`raw_delta == 0.0`): rung-to-rung
+        // yield variance `exp_u * (yield_192 - yield_128)` (~40.0 tok > lambda * dt ~36.3 tok)
+        // must not fabricate phantom token gain to upgrade `elect()` or trip chained audits.
+        let zero_gain_bids: [DpEpSplitMidpointBid; 4] =
+            std::array::from_fn(|_| make_bid(100.0, 100.0, 0.0));
+        let d = world.elect(&zero_gain_bids, step);
+        assert_eq!(
+            d.packed, 128,
+            "zero raw_delta must not upgrade to slower p=192"
+        );
+        assert_eq!(d.reason, SplitVerifyReason::Dinkelbach);
+
+        let lb = spec_load_bucket(256, 64, 4);
+        let bidx = world.bucket_index(64, lb).expect("calibrated bucket");
+        assert!(
+            !world.buckets[bidx].calibrated_dinkelbach_prefers_wider_iter(
+                &packeds,
+                192,
+                128,
+                zero_gain_bids.iter(),
+                256,
+                64,
+                512,
+                128,
+            ),
+            "zero raw_delta must not trigger chained-audit wider-rung disagreement"
+        );
     }
 
     #[test]

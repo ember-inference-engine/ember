@@ -3,6 +3,20 @@
 use super::*;
 use std::borrow::Cow;
 
+/// Restore a lane's own pre-round `force_width_one` pin when its sidecar is
+/// written back after a round.
+///
+/// A grouped round that was suppressed by the device retries once at width
+/// one, setting `force_width_one` on the suppressed lanes for that recovery
+/// launch. The write-back must restore every lane's own pin regardless of the
+/// round's original `width_one` argument; restoring only when `width_one` is
+/// true leaves a retried lane permanently pinned to width one after it
+/// commits and silently drops it out of future packed cohorts.
+#[inline]
+fn restore_spec_lane_pin(lane: &mut crate::mtp_serve::ServingLane, pinned: &[bool], row: usize) {
+    lane.force_width_one = pinned[row];
+}
+
 /// Remove finished (`is_done(item)`) items from `items` in place and return
 /// them, preserving relative order in both vectors.
 ///
@@ -738,6 +752,32 @@ impl Serving {
         bypass_dp_ep_midpoint: bool,
         hetero_phase2: Option<&super::split_stage::HeteroSplitPhase2Context>,
     ) -> Result<bool> {
+        let result = self.decode_spec_group_with_hetero_inner(
+            group,
+            trace_step,
+            width_one,
+            exact,
+            stage_next,
+            bypass_dp_ep_midpoint,
+            hetero_phase2,
+        );
+        if result.is_err() {
+            self.clear_pending_split_round();
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_spec_group_with_hetero_inner(
+        &mut self,
+        group: &mut [Live],
+        trace_step: i64,
+        width_one: bool,
+        exact: Option<&RoundPlan>,
+        stage_next: bool,
+        bypass_dp_ep_midpoint: bool,
+        hetero_phase2: Option<&super::split_stage::HeteroSplitPhase2Context>,
+    ) -> Result<bool> {
         // A grouped round that is the whole one-lane round could not enter
         // the pipeline, so it stages its frame at this boundary. Name that
         // before `stage_spec_wave`'s cut; the post-cut token below is for the
@@ -910,6 +950,7 @@ impl Serving {
         let (mut read_table, mut read_pending) = self.wave_ahead.take_read_bufs();
         let masked = group.iter().any(Live::needs_packed_mask);
         let (commits, timings) = loop {
+            self.clear_pending_split_round();
             let split_seed = if dp_ep {
                 elected_split.take()
             } else if self.mtp_split_enabled && (!width_one || masked) {
@@ -1133,19 +1174,14 @@ impl Serving {
                 Ok(staged) => staged,
                 Err(error) => {
                     self.wave_ahead.restore_read_bufs(read_table, read_pending);
-                    if take_lanes {
-                        for (row, (live, mut lane)) in group.iter_mut().zip(lanes).enumerate() {
-                            lane.force_width_one = pinned[row];
-                            lane.limits.lag_tokens = saved_lags[row];
-                            live.mtp = Some(lane);
-                        }
-                    } else {
-                        for (live, lane) in group.iter_mut().zip(lanes.iter_mut()) {
-                            if let Some(target) = live.mtp.as_mut() {
-                                target.restore_moved_text(lane);
-                            }
-                        }
-                    }
+                    restore_spec_wave_lanes(
+                        group,
+                        0,
+                        lanes.into_iter(),
+                        take_lanes,
+                        pinned,
+                        saved_lags,
+                    );
                     let _ = executor_ledger::fail_attempt(self.submission, "round_error");
                     return Err(error);
                 }
@@ -1182,19 +1218,14 @@ impl Serving {
                                 &identity, &*group, &commits, None, None, tail,
                             );
                         }
-                        if take_lanes {
-                            for (row, (live, mut lane)) in group.iter_mut().zip(lanes).enumerate() {
-                                lane.force_width_one = pinned[row];
-                                lane.limits.lag_tokens = saved_lags[row];
-                                live.mtp = Some(lane);
-                            }
-                        } else {
-                            for (live, lane) in group.iter_mut().zip(lanes.iter_mut()) {
-                                if let Some(target) = live.mtp.as_mut() {
-                                    target.restore_moved_text(lane);
-                                }
-                            }
-                        }
+                        restore_spec_wave_lanes(
+                            group,
+                            0,
+                            lanes.into_iter(),
+                            take_lanes,
+                            pinned,
+                            saved_lags,
+                        );
                         anyhow::bail!(
                             "the world-planned {} round was suppressed and cannot be \
                              re-planned locally",
@@ -1368,8 +1399,7 @@ impl Serving {
                     // proposal row's confidence (`scheduler.rs:2519-2531`,
                     // `rounds.rs:206-224`).
                     let generated_after = u32::try_from(lane.lane.generated).unwrap_or(u32::MAX);
-                    let generated_before = generated_after
-                        .saturating_sub(u32::try_from(outcome.round_tokens).unwrap_or(u32::MAX));
+                    let generated_before = outcome.generated_before(lane.lane.generated);
                     let rejected = outcome.publish.device_emitted > outcome.publish.accepted;
                     let extent = crate::mtp_serve::survival_extent(
                         outcome.publish.offered,
@@ -1469,9 +1499,7 @@ impl Serving {
                         self.mtp_forecast_observed = true;
                     }
                     lane.skipped = 0;
-                    if width_one {
-                        lane.force_width_one = pinned[row];
-                    }
+                    restore_spec_lane_pin(&mut lane, pinned, row);
                     group[row].mtp = Some(lane);
                     // The grouped path has no second publication seam: the
                     // outcome is this lane's round row.
@@ -1530,21 +1558,14 @@ impl Serving {
                         }
                     }
                     if let Err(error) = applied {
-                        if take_lanes {
-                            for (offset, mut rem_lane) in lanes_iter.enumerate() {
-                                let rem_row = row + 1 + offset;
-                                if width_one {
-                                    rem_lane.force_width_one = pinned[rem_row];
-                                }
-                                group[rem_row].mtp = Some(rem_lane);
-                            }
-                        } else {
-                            for (offset, mut rem_lane) in lanes_iter.enumerate() {
-                                if let Some(target) = group[row + 1 + offset].mtp.as_mut() {
-                                    target.restore_moved_text(&mut rem_lane);
-                                }
-                            }
-                        }
+                        restore_spec_wave_lanes(
+                            group,
+                            row + 1,
+                            lanes_iter.by_ref(),
+                            take_lanes,
+                            pinned,
+                            saved_lags,
+                        );
                         self.wave_ahead
                             .restore_matrices(confidence_matrix, survival_matrix);
                         let _ =
@@ -1556,9 +1577,7 @@ impl Serving {
                     // Left out of the mask, not finished: count the skip so the
                     // next mask's age term can lift this lane.
                     lane.skipped = lane.skipped.saturating_add(1);
-                    if width_one {
-                        lane.force_width_one = pinned[row];
-                    }
+                    restore_spec_lane_pin(&mut lane, pinned, row);
                     group[row].mtp = Some(lane);
                 }
                 crate::mtp_batch::LaneCommit::Refused(refusal) => {
@@ -1974,6 +1993,15 @@ impl Serving {
     pub(crate) fn wave_sequence(&self, lanes: &[crate::mtp_serve::ServingLane]) -> i64 {
         spec_wave_sequence(self.submission, lanes)
     }
+
+    /// Drop any uncommitted split-round telemetry and pending SA tail offers
+    /// before a new attempt (including a suppressed-round retry) or after an
+    /// aborted speculative wave, so stale split state cannot leak into a fused
+    /// retry or subsequent round.
+    fn clear_pending_split_round(&mut self) {
+        self.last_split_round = None;
+        self.mtp_split_depth.sa_tail.clear_pending_round();
+    }
 }
 
 /// Whether `decode_spec_group` can take direct ownership of each lane's
@@ -2005,6 +2033,37 @@ pub(crate) fn can_take_spec_lanes(
                     .as_ref()
                     .is_some_and(|sidecar| want_feedback && sidecar.forecast.rounds() == 0)
         })
+}
+
+/// Roll the not-yet-committed sidecars of a speculative group back into its
+/// live lanes after an error aborted the round. When `take_lanes` moved the
+/// sidecars out (`live.mtp` is `None`), move each one back at `start_row + i`
+/// with its pre-round `force_width_one` and `limits.lag_tokens` restored (the
+/// wave binds the graph's declared `apply_commit_lag` on every submitted lane
+/// before staging). Otherwise restore the token buffers moved by
+/// `clone_moving_for_wave` into the still-attached sidecars.
+fn restore_spec_wave_lanes(
+    group: &mut [Live],
+    start_row: usize,
+    lanes: impl Iterator<Item = crate::mtp_serve::ServingLane>,
+    take_lanes: bool,
+    pinned: &[bool],
+    saved_lags: &[Option<usize>],
+) {
+    if take_lanes {
+        for (offset, mut lane) in lanes.enumerate() {
+            let row = start_row + offset;
+            lane.force_width_one = pinned[row];
+            lane.limits.lag_tokens = saved_lags[row];
+            group[row].mtp = Some(lane);
+        }
+    } else {
+        for (offset, mut lane) in lanes.enumerate() {
+            if let Some(target) = group[start_row + offset].mtp.as_mut() {
+                target.restore_moved_text(&mut lane);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2052,6 +2111,116 @@ mod spec_wave_partition_tests {
         let done = partition_done_in_place_by(&mut live, |lane| lane.1);
         assert!(live.is_empty());
         assert_eq!(done, [(2, true), (4, true)]);
+    }
+
+    #[test]
+    fn decode_spec_group_clears_stale_split_telemetry_and_pending_sa_round() {
+        let mut serving = crate::serve::tests::replay_dsv41_serving(&[], false);
+        let arm_stale_split = |serving: &mut Serving| {
+            let verify_graph = crate::mtp_serve::NamedSpecGraph {
+                name: "packed-verify4x16-drafts5-tokens24".to_string(),
+                graph: ember_core::mtp::SpecGraph {
+                    batch: 4,
+                    drafts: 5,
+                    width: 16,
+                    packed: 24,
+                },
+                device_prefix: true,
+                draft_bindings: false,
+                state_rows_per_request: 8,
+                draft_cursor_lag: Some(0),
+            };
+            let buffers = crate::session::sa_extension::SaExtensionBuffers {
+                drafts_va: 0x3000,
+                lengths_va: 0x2000,
+                prefix_limits_va: 0x1000,
+                packed_drafts_va: 0x4000,
+                max_batch: 4,
+                prop_depth: 5,
+                ext_depth: 10,
+            };
+            let mut preview = crate::mtp_serve::sa_tail::SaMidpointPreview::default();
+            preview.slots.push(0);
+            preview.generations.push(1);
+            let mut verify_plan = crate::mtp_serve::RoundPlan {
+                named: verify_graph.clone(),
+                lengths: vec![Some(6)],
+                submitted: vec![0],
+                total_rows: 6,
+                width_reason: None,
+                probe: false,
+                ledger_decision: None,
+            };
+            serving
+                .mtp_split_depth
+                .sa_tail
+                .pack_and_upload_wide_phase2_with(
+                    buffers,
+                    &verify_graph,
+                    10,
+                    &preview,
+                    &[0],
+                    &[6],
+                    0,
+                    0,
+                    &mut verify_plan,
+                    |_, _| Ok(()),
+                )
+                .expect("arm pending SA tail round");
+            assert!(serving.mtp_split_depth.sa_tail.is_pending());
+            serving.last_split_round = Some(crate::serve::mtp::split_stage::SplitRoundTelemetry {
+                batch: 4,
+                packed: 24,
+                draft_us: 500,
+                mid_us: 100,
+                verify_us: 1000,
+                steady: true,
+                chained: false,
+                confidence_ready: true,
+                proposal_name: "packed-proposal4x6-drafts5".to_string(),
+                verify_name: verify_graph.name,
+                reason: crate::mtp_serve::split_depth::SplitVerifyReason::Dinkelbach,
+            });
+        };
+
+        // 1. Entering the attempt loop for a non-split/fused attempt must
+        // discard any stale split telemetry and armed SA offers so
+        // `observe_split_round_commit` cannot record phantom split costs or SA
+        // tail rounds on a fused retry or subsequent fused wave.
+        arm_stale_split(&mut serving);
+        let executed = serving
+            .decode_spec_group_with_hetero(&mut [], 0, false, None, false, false, None)
+            .expect("empty fused wave succeeds");
+        assert!(executed);
+        assert!(serving.last_split_round.is_none());
+        assert!(!serving.mtp_split_depth.sa_tail.is_pending());
+        assert!(
+            serving.mtp_split_depth.measured_total_us(4, 24).is_none(),
+            "stale split telemetry must not poison SplitDepthController"
+        );
+        assert!(
+            serving.metrics.phase.snapshot().sa_tail.is_none(),
+            "stale pending SA round must not record a phantom SA tail round"
+        );
+
+        // 2. An `Err` exit from `decode_spec_group_with_hetero` must also
+        // clear split telemetry and pending SA state instead of leaking them
+        // to the next wave.
+        arm_stale_split(&mut serving);
+        let (conn, _client) = crate::serve::tests::pair();
+        let mut bad_group = vec![crate::serve::tests::test_live(conn)];
+        let err = serving.decode_spec_group_with_hetero(
+            &mut bad_group,
+            0,
+            false,
+            None,
+            false,
+            false,
+            None,
+        );
+        assert!(err.is_err());
+        assert!(serving.last_split_round.is_none());
+        assert!(!serving.mtp_split_depth.sa_tail.is_pending());
     }
 
     #[test]
@@ -2355,5 +2524,127 @@ mod spec_wave_partition_tests {
             "request-log.jsonl must preserve live.failure_bundle: {log_body}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: when `apply_mtp_commit` fails in the commit tail for one
+    /// row, the remaining `take_lanes` sidecars must return to their live
+    /// lanes with the pre-round `limits.lag_tokens` (and pin) restored, not the
+    /// `apply_commit_lag` values bound during this failed wave. An ABI-6 graph
+    /// binds `Some(0)` while a fresh post-prefill lane admitted from its record
+    /// carries `Some(1)`; leaking `Some(0)` into the remaining sidecars makes
+    /// the next round expect the wrong draft cursor.
+    #[test]
+    fn commit_tail_rollback_restores_remaining_lanes_after_commit_error() {
+        let mut group: Vec<Live> = (0..3)
+            .map(|slot| {
+                let (conn, _client) = crate::serve::tests::pair();
+                let mut live = crate::serve::tests::test_live(conn);
+                live.slot = slot;
+                let (mut sidecar, _device) = crate::serve::tests::mtp_seam_lane(8, 7, 20, 16, 512);
+                sidecar.limits.lag_tokens = Some(1);
+                sidecar.force_width_one = slot == 1;
+                live.mtp = Some(sidecar);
+                live
+            })
+            .collect();
+        let pinned: Vec<bool> = group
+            .iter()
+            .map(|live| live.mtp.as_ref().expect("sidecar").force_width_one)
+            .collect();
+        let saved_lags: Vec<Option<usize>> = group
+            .iter()
+            .map(|live| live.mtp.as_ref().expect("sidecar").limits.lag_tokens)
+            .collect();
+
+        // `take_lanes` moves every sidecar out; the wave then pins every row
+        // and binds the graph's declared lag before launching.
+        let mut lanes: Vec<crate::mtp_serve::ServingLane> = group
+            .iter_mut()
+            .map(|live| live.mtp.take().expect("sidecar"))
+            .collect();
+        for lane in &mut lanes {
+            lane.force_width_one = true;
+            lane.limits.lag_tokens = Some(0);
+        }
+        // Row 0 committed and already owns its sidecar; row 1's commit tail
+        // fails, so rows 1 and 2 are the remaining lanes rolled back.
+        group[0].mtp = Some(lanes.remove(0));
+        restore_spec_wave_lanes(&mut group, 1, lanes.into_iter(), true, &pinned, &saved_lags);
+
+        for (row, live) in group.iter().enumerate().skip(1) {
+            let sidecar = live.mtp.as_ref().expect("remaining sidecar re-attached");
+            assert_eq!(
+                sidecar.limits.lag_tokens, saved_lags[row],
+                "row {row} must restore its pre-round lag"
+            );
+            assert_eq!(
+                sidecar.force_width_one, pinned[row],
+                "row {row} must restore its pre-round pin"
+            );
+        }
+        assert_eq!(
+            group[0]
+                .mtp
+                .as_ref()
+                .expect("committed row keeps its sidecar")
+                .limits
+                .lag_tokens,
+            Some(0),
+            "the committed row keeps the graph lag and is not rolled back"
+        );
+    }
+}
+
+#[cfg(test)]
+mod spec_wave_lane_pin_tests {
+    use super::*;
+
+    /// Regression: a grouped round suppressed by the device retries at width
+    /// one by setting `force_width_one` on the suppressed lanes. Once that
+    /// retry commits (or leaves a lane idle), write-back must restore each
+    /// lane's own pre-round pin even though the round was entered with
+    /// `width_one == false`; otherwise the lane stays pinned to width one for
+    /// every later boundary and drops out of packed cohorts.
+    #[test]
+    fn suppressed_retry_commit_and_idle_writeback_restore_unpinned_lanes() {
+        let mut lanes: Vec<crate::mtp_serve::ServingLane> = [false, false, true]
+            .into_iter()
+            .map(|pinned| {
+                let mut lane = crate::serve::tests::mtp_test_sidecar();
+                lane.force_width_one = pinned;
+                lane
+            })
+            .collect();
+        let pinned: Vec<bool> = lanes.iter().map(|lane| lane.force_width_one).collect();
+        assert_eq!(pinned, [false, false, true]);
+
+        // The first packed launch is suppressed: every suppressed lane is
+        // pinned to width one for the recovery round, while the already-pinned
+        // lane keeps its own pin.
+        for lane in &mut lanes[..2] {
+            lane.force_width_one = true;
+        }
+        // The recovery round entered with `width_one == false`. Lane 0 commits
+        // and lane 1 is left idle; both sidecars write back through the same
+        // pin restoration.
+        restore_spec_lane_pin(&mut lanes[0], &pinned, 0);
+        lanes[1].skipped = lanes[1].skipped.saturating_add(1);
+        restore_spec_lane_pin(&mut lanes[1], &pinned, 1);
+        lanes[2].skipped = lanes[2].skipped.saturating_add(1);
+        restore_spec_lane_pin(&mut lanes[2], &pinned, 2);
+
+        assert_eq!(
+            lanes
+                .iter()
+                .map(|lane| lane.force_width_one)
+                .collect::<Vec<_>>(),
+            pinned,
+            "a suppressed-round retry must not leave committed or idle lanes pinned"
+        );
+        assert!(
+            !lanes[0].width_one() && !lanes[1].width_one(),
+            "recovered lanes must be packable at width > 1 on the next boundary"
+        );
+        assert!(lanes[2].width_one(), "a genuinely pinned lane stays pinned");
     }
 }

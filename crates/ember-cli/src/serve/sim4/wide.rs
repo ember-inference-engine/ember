@@ -493,6 +493,9 @@ impl Serving {
         for (row, (mut lane, commit)) in std::mem::take(live).into_iter().zip(commits).enumerate() {
             match commit {
                 LaneCommit::Committed(outcome) => {
+                    if self.is_leader() {
+                        self.mtp_acceptance = lanes[row].acceptance;
+                    }
                     let generated_after =
                         u32::try_from(lanes[row].lane.generated).unwrap_or(u32::MAX);
                     lanes[row].observe_round(
@@ -675,7 +678,10 @@ fn pending_only_table(
             Some(lag) => consumed.saturating_sub(lag) as i64,
             None => -1,
         };
-        let first = i64::from(super::sim_token(i64::try_from(slot).unwrap_or(0), 0));
+        let first = i64::from(super::sim_token(
+            i64::try_from(slot).unwrap_or(0),
+            lane.lane.generated,
+        ));
         let record = Record {
             generation: lane.lane.generation,
             sequence: lane.lane.last_sequence.unwrap_or(0).saturating_add(1),
@@ -718,4 +724,57 @@ fn pending_only_table(
         pending[index] = record.sampled;
     }
     (layout, 0, table, pending)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mtp_serve::NamedSpecGraph;
+
+    #[test]
+    fn pending_only_table_advances_the_scripted_token_step() {
+        let name = "speculative4x1";
+        let graph = SpecGraph::from_name(name).expect("speculative graph name");
+        let plan = RoundPlan {
+            named: NamedSpecGraph {
+                name: name.to_string(),
+                graph,
+                device_prefix: false,
+                draft_bindings: false,
+                state_rows_per_request: 1,
+                draft_cursor_lag: Some(0),
+            },
+            lengths: vec![Some(2)],
+            submitted: vec![0],
+            total_rows: 2,
+            width_reason: None,
+            probe: false,
+            ledger_decision: None,
+        };
+        let (mut lane, _) = crate::serve::tests::mtp_seam_lane(7, 64, 65, 900, 1_024);
+        lane.limits.lag_tokens = Some(0);
+        assert_eq!(lane.lane.generated, 1, "admission published step 0");
+        let lanes = [lane];
+        let slots = [3usize];
+        let (layout, _, table, pending) = pending_only_table(&plan, &lanes, &slots);
+        let offset = layout
+            .row_offset(0, slots[0])
+            .expect("the lane's row is in the table");
+        let word = |index: usize| {
+            i64::from_le_bytes(
+                table[offset + index * 8..offset + index * 8 + 8]
+                    .try_into()
+                    .expect("one i64 word"),
+            )
+        };
+        let expected = i64::from(super::super::sim_token(slots[0] as i64, 1));
+        assert_eq!(word(3), 2, "the completion advances generated to 2");
+        assert_eq!(word(4), expected, "the published token is scripted step 1");
+        assert_ne!(
+            word(4),
+            i64::from(super::super::sim_token(slots[0] as i64, 0)),
+            "the table must not repeat the admission token"
+        );
+        assert_eq!(pending, vec![expected]);
+    }
 }

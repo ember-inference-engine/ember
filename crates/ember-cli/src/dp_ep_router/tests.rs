@@ -2132,3 +2132,72 @@ fn narrow_live_prefill_backlog_steers_and_clears_on_zero() {
     assert_eq!(picked_cleared, 0);
     assert_router_invariants(&router);
 }
+
+#[test]
+fn multiplexed_content_match_avoids_live_prefill_backlog_in_wide_and_narrow() {
+    let key = Some(0xDEAD_BEEF_1234u64);
+    let mut shared = ContentPrefixes::EMPTY;
+    shared.push(0x8888_0001, 4_096);
+
+    // Build a multiplexed session (`key`) whose shared subagent preamble is
+    // warm on ranks 0 and 1 (`last_rank = 0`, `active_cold_pages == 0` on all
+    // ranks) while rank 0 carries a heavy live returning-turn prefill backlog
+    // (`live_prefill_pages = 160 >= HEAVY_COLD_PREFILL_PAGES`).
+    let setup = || {
+        let mut router = DpRankAssigner::new(4, 64, 100_000, 8, 4_096);
+        let r0 = router
+            .assign_with_slack_and_content(key, shared, 16, false)
+            .expect("seed home rank 0");
+        assert_eq!(r0, 0);
+        // Mark multiplexed on rank 1 (`warm_mask = {0, 1}`), then re-touch rank 0
+        // so `last_rank == 0` while both ranks have identical active lanes.
+        router.record_content_and_multiplex(key, &shared, 1);
+        router.record_content_and_multiplex(key, &shared, 0);
+        router.release_with_hash(0, key);
+        router.active_lanes = vec![2, 2, 2, 2];
+        router.update_prefill_backlog(0, 160);
+        router
+    };
+
+    // 1. Wide multiplexed content match avoids rank 0's live prefill backlog
+    //    and routes to warm backlog-free rank 1; once cleared, returns to rank 0.
+    let mut wide = setup();
+    let picked_wide_busy = wide
+        .assign_with_slack_and_content(key, shared, 16, false)
+        .expect("wide multiplexed match");
+    assert_eq!(
+        picked_wide_busy, 1,
+        "wide multiplexed match must avoid rank 0 with live prefill backlog"
+    );
+    assert_eq!(wide.stats().affinity_hits, 1);
+    assert_router_invariants(&wide);
+
+    let mut wide_clear = setup();
+    wide_clear.update_prefill_backlog(0, 0);
+    let picked_wide_clear = wide_clear
+        .assign_with_slack_and_content(key, shared, 16, false)
+        .expect("wide multiplexed match after backlog clears");
+    assert_eq!(picked_wide_clear, 0);
+    assert_router_invariants(&wide_clear);
+
+    // 2. Narrow multiplexed content match avoids rank 0's live prefill backlog
+    //    and routes to warm backlog-free rank 1; once cleared, returns to rank 0.
+    let mut narrow = setup();
+    let picked_narrow_busy = narrow
+        .assign_narrow_balanced_with_content(key, shared, 16)
+        .expect("narrow multiplexed match");
+    assert_eq!(
+        picked_narrow_busy, 1,
+        "narrow multiplexed match must avoid rank 0 with live prefill backlog"
+    );
+    assert_eq!(narrow.stats().affinity_hits, 1);
+    assert_router_invariants(&narrow);
+
+    let mut narrow_clear = setup();
+    narrow_clear.update_prefill_backlog(0, 0);
+    let picked_narrow_clear = narrow_clear
+        .assign_narrow_balanced_with_content(key, shared, 16)
+        .expect("narrow multiplexed match after backlog clears");
+    assert_eq!(picked_narrow_clear, 0);
+    assert_router_invariants(&narrow_clear);
+}

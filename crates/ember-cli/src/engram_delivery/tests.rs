@@ -371,6 +371,7 @@ fn setup_frames(
 #[derive(Default)]
 struct RecordingTransfer {
     calls: std::cell::RefCell<Vec<&'static str>>,
+    fail_staging: bool,
 }
 
 impl FrameTransfer for RecordingTransfer {
@@ -381,6 +382,7 @@ impl FrameTransfer for RecordingTransfer {
 
     fn wait_staging(&self, _addr: u64, _generation: u32) -> Result<()> {
         self.calls.borrow_mut().push("staging");
+        anyhow::ensure!(!self.fail_staging, "staging wait failed");
         Ok(())
     }
 
@@ -400,6 +402,84 @@ impl FrameTransfer for RecordingTransfer {
         self.calls.borrow_mut().push("ready");
         Ok(())
     }
+}
+
+#[test]
+fn failed_staging_wait_never_dispatches_and_closed_worker_releases_wait() {
+    let job = || Job {
+        sequence: 11,
+        rows: 1,
+        generation: 7,
+        frame: 0,
+        cancel_generation: 0,
+        ids: None,
+        prefetch: None,
+        coalesce: CoalesceHint::Auto,
+    };
+    let flag = AtomicU32::new(0);
+    let (tx, rx) = job_channel(1);
+    let rejected = RecordingTransfer {
+        fail_staging: true,
+        ..Default::default()
+    };
+    assert!(dispatch_staging_job(&rejected, Some(9), 42, &flag, &tx, job()).is_err());
+    drop(tx);
+    assert!(
+        rx.recv().is_none(),
+        "a worker could write an unfenced frame"
+    );
+    assert_eq!(flag.load(Ordering::Acquire), 7);
+
+    let flag = AtomicU32::new(0);
+    let (tx, rx) = job_channel(1);
+    drop(rx);
+    let transfer = RecordingTransfer::default();
+    assert!(dispatch_staging_job(&transfer, Some(9), 42, &flag, &tx, job()).is_err());
+    assert_eq!(*transfer.calls.borrow(), ["consumer", "staging"]);
+    assert_eq!(flag.load(Ordering::Acquire), 7, "abort must not hang");
+}
+
+#[test]
+fn pageable_prefetch_copy_fences_write_combined_staging_before_htod() {
+    // Two heads, 4-byte weight/scale rows, 16/16/15-row weight/scale/ring
+    // capacities -> 15 compact rows in a 120-byte staging plane.
+    let geometry = MailboxGeometry::checked(2, 4, 4, 64, 64, 0, 0, 0, 16).unwrap();
+    let src: Vec<u8> = (0..geometry.staging_bytes)
+        .map(|i| (i as u8).wrapping_mul(7).wrapping_add(3))
+        .collect();
+    let mut dst = vec![0xA5u8; geometry.staging_bytes];
+
+    WC_FENCE_CALLS.with(|calls| calls.set(0));
+    // SAFETY: both buffers hold `geometry.staging_bytes`, and the source
+    // and destination row spans fit `geometry.row_capacity` (15 rows).
+    unsafe {
+        copy_prefetch_rows_to_staging(&geometry, src.as_ptr(), dst.as_mut_ptr(), 1, 4, 3);
+    }
+    assert_eq!(
+        WC_FENCE_CALLS.with(|calls| calls.get()),
+        1,
+        "copying into the write-combined staging plane must fence before HtoD"
+    );
+
+    let weight_src = geometry.weight_bytes(1);
+    let weight_dst = geometry.weight_bytes(4);
+    let weight_len = geometry.weight_bytes(3);
+    let scale_src = geometry.scale_offset + geometry.scale_bytes(1);
+    let scale_dst = geometry.scale_offset + geometry.scale_bytes(4);
+    let scale_len = geometry.scale_bytes(3);
+    assert_eq!(
+        &dst[weight_dst..weight_dst + weight_len],
+        &src[weight_src..weight_src + weight_len]
+    );
+    assert_eq!(
+        &dst[scale_dst..scale_dst + scale_len],
+        &src[scale_src..scale_src + scale_len]
+    );
+    assert!(dst[..weight_dst].iter().all(|&b| b == 0xA5));
+    assert!(dst[weight_dst + weight_len..scale_dst]
+        .iter()
+        .all(|&b| b == 0xA5));
+    assert!(dst[scale_dst + scale_len..].iter().all(|&b| b == 0xA5));
 }
 
 /// The race the two host frames did not close: a successor's HtoD must be

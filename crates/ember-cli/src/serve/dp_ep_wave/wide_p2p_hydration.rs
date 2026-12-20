@@ -44,16 +44,15 @@ use anyhow::{bail, Result};
 use super::*;
 use crate::dual_mode::checkpoint_index::EvictionRetireOutcome;
 use crate::dual_mode::digest_cache::SnapshotPublishDisposition;
-use crate::dual_mode::p2p_transfer::{
-    execute_pinned_wide_peer_hydration, PeerStateRowSource, PeerTransferSync,
-    WidePeerHydrationOutcome, WidePeerHydrationPolicy,
-};
+use crate::dual_mode::p2p_transfer::{PeerStateRowSource, WidePeerHydrationPolicy};
 use crate::dual_mode::runtime::WidePeerHydrationDeclineReason;
-use crate::dual_mode::transfer::{CudaPeerBackend, PeerMirrorResources};
+use crate::dual_mode::transfer::PeerMirrorResources;
 use crate::dual_mode::ExecutionMode;
 use crate::prefix_cache::{CacheSalt, StateArm};
-use crate::serve::snapshot_overflow::RowAt;
 use crate::session_cache::BlockDigest;
+
+mod async_hydration;
+pub(in crate::serve) use async_hydration::{AsyncWideHydrationSlot, WidePeerHydrationStep};
 
 /// Maximum alias-page span covered by a stack/dense [`RingBitset`] before
 /// falling back to a bounded `BTreeSet<u32>`. Covers up to 1,048,576 KV pages
@@ -472,11 +471,12 @@ impl Serving {
         let Ok(row) = usize::try_from(slot) else {
             return;
         };
-        let Some(dm) = self.rank_world_ref().and_then(|w| w.dual_mode()) else {
+        let Some(dm) = self.rank_world_ref().and_then(|w| w.dual_mode_arc()) else {
             return;
         };
+        let mut poller = self.peer_wide_event_poller(&dm);
         let mut spins = 0u32;
-        while dm.try_retire_parked_slot_for_eviction(self.rank, row)
+        while dm.try_retire_parked_slot_for_eviction_with_poller(self.rank, row, &mut poller)
             == EvictionRetireOutcome::PinnedByPeer
         {
             spins = spins.wrapping_add(1);
@@ -495,10 +495,11 @@ impl Serving {
     /// rank drain to zero. Called on clean `Serving::drop` before freeing
     /// `SnapshotOverflow` backing device/pinned-host memory.
     pub(in crate::serve) fn retire_all_parked_checkpoints_blocking(&self) {
-        let Some(dm) = self.rank_world_ref().and_then(|w| w.dual_mode()) else {
+        let Some(dm) = self.rank_world_ref().and_then(|w| w.dual_mode_arc()) else {
             return;
         };
-        dm.retire_all_parked_for_rank_blocking(self.rank);
+        let mut poller = self.peer_wide_event_poller(&dm);
+        dm.retire_all_parked_for_rank_blocking_with_poller(self.rank, &mut poller);
     }
 
     /// Non-blocking linearizable check-and-retire for a physical or virtual
@@ -511,10 +512,11 @@ impl Serving {
         let Ok(row) = usize::try_from(slot) else {
             return true;
         };
-        let Some(dm) = self.rank_world_ref().and_then(|w| w.dual_mode()) else {
+        let Some(dm) = self.rank_world_ref().and_then(|w| w.dual_mode_arc()) else {
             return true;
         };
-        dm.try_retire_parked_slot_for_eviction(self.rank, row)
+        let mut poller = self.peer_wide_event_poller(&dm);
+        dm.try_retire_parked_slot_for_eviction_with_poller(self.rank, row, &mut poller)
             != EvictionRetireOutcome::PinnedByPeer
     }
 
@@ -524,12 +526,19 @@ impl Serving {
         if entries.is_empty() {
             return;
         }
-        if self.rank_world_ref().and_then(|w| w.dual_mode()).is_none() {
+        let Some(dm) = self.rank_world_ref().and_then(|w| w.dual_mode_arc()) else {
+            return;
+        };
+        if entries.len() == 1 {
+            self.retire_parked_slot_for_eviction_blocking(entries[0].slot);
             return;
         }
-        for entry in entries {
-            self.retire_parked_slot_for_eviction_blocking(entry.slot);
-        }
+        let rows: Vec<usize> = entries
+            .iter()
+            .filter_map(|entry| usize::try_from(entry.slot).ok())
+            .collect();
+        let mut poller = self.peer_wide_event_poller(&dm);
+        dm.retire_parked_slots_for_eviction_blocking_with_poller(self.rank, &rows, &mut poller);
     }
 
     /// Attempt Wide cross-rank P2P prefix hydration for every candidate in a
@@ -556,9 +565,18 @@ impl Serving {
         {
             return Vec::new();
         }
+        let wave_cohort = candidates.len().max(1);
         let mut hydrated_mask = Vec::new();
         for (idx, cand) in candidates.iter().enumerate() {
-            if self.try_hydrate_wide_peer_prefix_for_input(&cand.input, &[]) {
+            let (hydrated, _) = self.try_hydrate_wide_peer_prefix_for_input_with_policy_and_chains(
+                &cand.input,
+                &[],
+                wave_cohort,
+                WidePeerHydrationPolicy::default(),
+                None,
+                None,
+            );
+            if hydrated {
                 if hydrated_mask.is_empty() {
                     hydrated_mask.resize(candidates.len(), false);
                 }
@@ -1136,6 +1154,7 @@ impl Serving {
     /// `--deterministic`, Narrow mode, multimodal prompts, already-deep local
     /// hits, insufficient KV headroom, full snapshot ring, dirty un-clearable
     /// pages, or any transfer error.
+    #[cfg(test)]
     pub(super) fn try_hydrate_wide_peer_prefix_for_input(
         &mut self,
         input: &ChatInput,
@@ -1144,6 +1163,7 @@ impl Serving {
         let (hydrated, _) = self.try_hydrate_wide_peer_prefix_for_input_with_policy_and_chains(
             input,
             lives,
+            lives.len().saturating_add(1),
             WidePeerHydrationPolicy::default(),
             None,
             None,
@@ -1156,6 +1176,7 @@ impl Serving {
     /// returns the resident [`CachedResidentLookup`] when hydration did not
     /// mutate `self.cached`, eliminating the duplicate `resident_prefix_lookup`
     /// and `PromptTokenCache` lock in `admit_prepared_dp_ep_join`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn try_hydrate_wide_peer_prefix_for_lane(
         &mut self,
         lane: &BatchLane,
@@ -1164,10 +1185,52 @@ impl Serving {
         self.try_hydrate_wide_peer_prefix_for_input_with_policy_and_chains(
             &lane.input,
             lives,
+            lives.len().saturating_add(1),
             WidePeerHydrationPolicy::default(),
             lane.precomputed_local_chain.as_ref(),
             lane.precomputed_dm_chain.as_ref(),
         )
+    }
+
+    /// Deferred-join variant of [`Self::try_hydrate_wide_peer_prefix_for_lane`]
+    /// that submits physical-row Wide P2P hydrations asynchronously on
+    /// `self.dual_mode_p2p_stream` (`PeerTransferSync::RecordEvent`) when
+    /// `allow_async` is true (active local or peer lanes), avoiding blocking
+    /// `cuStreamSynchronize` stalls before `world.dp_ep_agree_step`.
+    pub(super) fn try_hydrate_wide_peer_prefix_for_lane_async(
+        &mut self,
+        lane: &BatchLane,
+        lives: &[Live],
+        allow_async: bool,
+    ) -> WidePeerHydrationStep {
+        let input_key = (lane.input.ids.as_ptr() as usize, lane.input.ids.len());
+        if allow_async {
+            self.poll_async_wide_peer_hydration();
+            if self.pending_async_hydration_matches_input(input_key) {
+                return WidePeerHydrationStep::AsyncInFlight;
+            }
+        }
+        let recently_hydrated = self.take_completed_async_hydration_match(input_key);
+        let mut async_in_flight = false;
+        let (hydrated, cached_lookup) = self
+            .try_hydrate_wide_peer_prefix_for_input_with_policy_and_chains_impl(
+                &lane.input,
+                lives,
+                lives.len().saturating_add(1),
+                WidePeerHydrationPolicy::default(),
+                lane.precomputed_local_chain.as_ref(),
+                lane.precomputed_dm_chain.as_ref(),
+                allow_async,
+                &mut async_in_flight,
+            );
+        if async_in_flight {
+            WidePeerHydrationStep::AsyncInFlight
+        } else {
+            WidePeerHydrationStep::Ready {
+                hydrated: hydrated || recently_hydrated,
+                cached_lookup,
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1178,7 +1241,12 @@ impl Serving {
         policy: WidePeerHydrationPolicy,
     ) -> bool {
         let (hydrated, _) = self.try_hydrate_wide_peer_prefix_for_input_with_policy_and_chains(
-            input, lives, policy, None, None,
+            input,
+            lives,
+            lives.len().saturating_add(1),
+            policy,
+            None,
+            None,
         );
         hydrated
     }
@@ -1187,9 +1255,35 @@ impl Serving {
         &mut self,
         input: &ChatInput,
         lives: &[Live],
+        cohort: usize,
         policy: WidePeerHydrationPolicy,
         precomputed_local_chain: Option<&Arc<crate::session_cache::BlockChain>>,
         precomputed_dm_chain: Option<&Arc<crate::session_cache::BlockChain>>,
+    ) -> (bool, Option<crate::serve::CachedResidentLookup>) {
+        let mut async_in_flight = false;
+        self.try_hydrate_wide_peer_prefix_for_input_with_policy_and_chains_impl(
+            input,
+            lives,
+            cohort,
+            policy,
+            precomputed_local_chain,
+            precomputed_dm_chain,
+            false,
+            &mut async_in_flight,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_hydrate_wide_peer_prefix_for_input_with_policy_and_chains_impl(
+        &mut self,
+        input: &ChatInput,
+        lives: &[Live],
+        cohort: usize,
+        policy: WidePeerHydrationPolicy,
+        precomputed_local_chain: Option<&Arc<crate::session_cache::BlockChain>>,
+        precomputed_dm_chain: Option<&Arc<crate::session_cache::BlockChain>>,
+        allow_async: bool,
+        async_in_flight: &mut bool,
     ) -> (bool, Option<crate::serve::CachedResidentLookup>) {
         if !self.session_cache
             || self.deterministic
@@ -1243,10 +1337,21 @@ impl Serving {
         }
 
         // Check local resident prefix hit first so already-warm ranks pay zero
-        // dual-mode lookup or snapshot-row reservation overhead.
+        // dual-mode lookup or snapshot-row reservation overhead. Match
+        // `admit_prepared_inner`'s exact `requires_spec_checkpoint` flag (passed
+        // as `prefix_admit_inner_checked`'s `dense_reader` parameter, which
+        // rejects `StateArm::Dense` entries when true) and `budget.max(1)` so
+        // `CachedResidentLookup` actually reuses on MTP/speculative boots
+        // instead of mismatching `c.dense_reader != dense_reader` on 100% of
+        // requests.
         let render = prefix_render(input.reasoning_expected, &self.render);
         let state_arm = StateArm::staged(self.mtp);
-        let dense_reader = state_arm == StateArm::Dense;
+        let masked = self.masks_native_request(input.native.as_deref());
+        let dense_reader = self.requires_spec_checkpoint(
+            cohort.max(1),
+            self.prefills_dense(input.logprobs.is_some(), &input.sampling),
+            masked,
+        );
         let meta_key = boot.key_with_salt(Vec::new(), render, input.cache_salt);
         let local_domain = meta_key.domain_digest();
         let local_chain = precomputed_local_chain
@@ -1264,7 +1369,7 @@ impl Serving {
                     local_domain,
                 )
             });
-        let budget = u32::try_from(input.budget.max(0)).unwrap_or(u32::MAX);
+        let budget = u32::try_from(input.budget.max(1)).unwrap_or(u32::MAX);
         let lookup = self.resident_prefix_lookup(
             &meta_key,
             input.ids.as_slice(),
@@ -1402,6 +1507,34 @@ impl Serving {
         // idle VRAM pages (excluding `local_parent_slot` and its ancestors) so
         // a warm resident prefix cache does not starve peer hydration.
         let dst_free_pages = self.wide_vram_headroom_pages(&pool, local_parent_slot);
+        // When another async hydration is already in flight on `dual_mode_p2p_stream`,
+        // probe without incrementing `attempts`: cold/unmatched joins admit immediately,
+        // while a second matching join defers briefly until the async slot clears instead
+        // of falling back to a blocking `StreamSync`.
+        if allow_async && self.has_pending_async_wide_peer_hydration() {
+            let dst_cached_blocks = dst_cached_cell.get_or_init(build_dst_cached_blocks);
+            if let Ok(Some(probe_pin)) = dm.reacquire_wide_peer_hydration(
+                self.rank,
+                0,
+                prompt_blocks,
+                prompt_tokens,
+                Some(input.ids.as_slice()),
+                local_hit_tokens,
+                dst_cached_blocks,
+                dst_free_pages,
+                geometry,
+                policy,
+                allow_exact_resume,
+            ) {
+                let valid = validate_pinned(&probe_pin);
+                drop(probe_pin);
+                if valid {
+                    *async_in_flight = true;
+                    return (false, None);
+                }
+            }
+            return (false, Some(cached_lookup));
+        }
         let mut pinned = match dm.acquire_wide_peer_hydration_lazy(
             self.rank,
             0,
@@ -1662,7 +1795,7 @@ impl Serving {
         // `needed_pages == 0` (e.g. an exact-end chained child inside its
         // parent's final partial page), lease an empty 0-page VRAM `PageLease`
         // so `insert_checkpoint_releasing_with_victims_and_chain` accepts the link.
-        let mut delta_lease = {
+        let (delta_lease, had_dirty_pages) = {
             let mut lease = match pool.lease_in_tier(ember_core::PageTier::Vram, needed_pages) {
                 Ok(lease) => lease,
                 Err(_) => {
@@ -1674,7 +1807,8 @@ impl Serving {
                     return (false, None);
                 }
             };
-            if !lease.clear_list().is_empty() {
+            let had_dirty = !lease.clear_list().is_empty();
+            if had_dirty {
                 self.clear_lease_pages(&mut lease);
                 if !lease.clear_list().is_empty() {
                     drop(lease);
@@ -1686,7 +1820,7 @@ impl Serving {
                     return (false, None);
                 }
             }
-            Some(lease)
+            (Some(lease), had_dirty)
         };
 
         let leased_slice: &[u64] = delta_lease
@@ -1721,8 +1855,7 @@ impl Serving {
         } else {
             Vec::new()
         };
-        let mut resources = match WideHydrationResources::new(self.rank, local_blocks, leased_slice)
-        {
+        let resources = match WideHydrationResources::new(self.rank, local_blocks, leased_slice) {
             Ok(res) => res,
             Err(_) => {
                 drop(delta_lease);
@@ -1735,182 +1868,28 @@ impl Serving {
             }
         };
 
-        let src_rank = pinned.pin.owner_rank();
-        let src_checkpoint_id = pinned.pin.checkpoint_id();
-        let transfer_res: Result<WidePeerHydrationOutcome> = {
+        self.execute_or_submit_wide_peer_hydration(
+            &dm,
+            pinned,
+            &memory,
             #[cfg(test)]
-            {
-                if let Some(mock) = test_backend.as_ref() {
-                    execute_pinned_wide_peer_hydration(
-                        &dm,
-                        pinned,
-                        &memory,
-                        self.stream,
-                        PeerTransferSync::StreamSync,
-                        mock.as_ref(),
-                        &mut resources,
-                    )
-                } else {
-                    let backend = CudaPeerBackend::new(self.rank, &self.s.cuda);
-                    execute_pinned_wide_peer_hydration(
-                        &dm,
-                        pinned,
-                        &memory,
-                        self.stream,
-                        PeerTransferSync::StreamSync,
-                        &backend,
-                        &mut resources,
-                    )
-                }
-            }
-            #[cfg(not(test))]
-            {
-                let backend = CudaPeerBackend::new(self.rank, &self.s.cuda);
-                execute_pinned_wide_peer_hydration(
-                    &dm,
-                    pinned,
-                    &memory,
-                    self.stream,
-                    PeerTransferSync::StreamSync,
-                    &backend,
-                    &mut resources,
-                )
-            }
-        };
-
-        let receipt = match transfer_res {
-            Ok(WidePeerHydrationOutcome::Completed(receipt)) => receipt,
-            Ok(WidePeerHydrationOutcome::AsyncInFlight(guard)) => {
-                // Synchronous `StreamSync` never returns `AsyncInFlight`.
-                guard.abort();
-                drop(delta_lease);
-                self.reserved_snapshots.remove(&dst_slot_i64);
-                return (false, None);
-            }
-            Err(err) => {
-                serve_err!(
-                    "[  warn  ] Wide P2P hydration rank {} <- rank {} ({hit_tokens} tok) rolled back: {err:#}",
-                    self.rank,
-                    src_rank
-                );
-                drop(delta_lease);
-                self.reserved_snapshots.remove(&dst_slot_i64);
-                return (false, None);
-            }
-        };
-
-        // `execute_pinned_wide_peer_hydration(..., StreamSync)` just synchronized
-        // `self.stream`, proving every earlier async overflow write has landed.
-        if let Some(tier) = self.overflow.as_ref() {
-            tier.note_stream_synced();
-        }
-        // When hydrating through the carved physical transfer row into a virtual
-        // overflow destination, move the sealed state row off `transfer_row` on
-        // `self.stream` before inserting `virtual_slot` into `self.cached`.
-        if let WideHydrationDstTarget::VirtualViaTransfer {
-            virtual_slot,
-            transfer_row,
-        } = dst_target
-        {
-            if let Err(err) =
-                self.overflow_copy(RowAt::Overflow(virtual_slot), RowAt::Pool(transfer_row))
-            {
-                serve_err!(
-                    "[  warn  ] Wide P2P hydration rank {} <- rank {} ({hit_tokens} tok) \
-                     virtual overflow copy {transfer_row} -> {virtual_slot} failed: {err:#}",
-                    self.rank,
-                    src_rank
-                );
-                drop(delta_lease);
-                self.reserved_snapshots.remove(&dst_slot_i64);
-                return (false, None);
-            }
-        }
-
-        let composed_pages: Vec<i32> = receipt.dst_page_table.iter().map(|&p| p as i32).collect();
-        let Some(key) = store_key_with_salt(
-            &boot,
-            &input.ids[..hit_tokens],
-            input.reasoning_expected,
-            &self.render,
-            hit_tokens,
-            input.cache_salt,
-        ) else {
-            drop(delta_lease);
-            self.reserved_snapshots.remove(&dst_slot_i64);
-            return (false, None);
-        };
-        let store_chain = if local_chain.domain() == key.domain_digest() {
-            if hit_tokens == input.ids.len() {
-                Arc::clone(&local_chain)
-            } else {
-                local_chain
-                    .extend_from_prefix(key.prefix.tokens.as_slice(), hit_tokens)
-                    .map(Arc::new)
-                    .unwrap_or_else(|| {
-                        crate::prompt_token_cache::PromptTokenCache::chain_for_mutex(
-                            &self.prompt_tokens,
-                            key.prefix.tokens.as_slice(),
-                            page_tokens,
-                            key.domain_digest(),
-                        )
-                    })
-            }
-        } else {
-            crate::prompt_token_cache::PromptTokenCache::chain_for_mutex(
-                &self.prompt_tokens,
-                key.prefix.tokens.as_slice(),
-                page_tokens,
-                key.domain_digest(),
-            )
-        };
-        let page_base = composed_pages.first().copied().map_or(0, i64::from);
-        let mut released = Vec::new();
-        let mut victims = Vec::new();
-        let evictions_before = self.prefix_hook.metrics().evictions;
-        let now_ms = self.cache_now_ms();
-        let outcome = insert_checkpoint_releasing_with_victims_and_chain(
-            &mut self.cached,
-            self.page_tokens,
-            boot.capacity_pages,
-            now_ms,
-            key,
+            &test_backend,
+            resources,
+            dst_target,
             dst_slot_i64,
             parent_slot,
-            page_base,
-            composed_pages,
-            delta_lease.as_mut(),
-            0,
+            delta_lease,
+            had_dirty_pages,
+            hit_tokens,
             hit_blocks,
             state_arm,
-            CHECKPOINTS_PER_CONVERSATION,
-            &mut self.prefix_seq,
-            &mut self.prefix_hook,
-            &mut released,
-            &mut victims,
-            Some(store_chain),
-        );
-        let stored = matches!(outcome, StoreOutcome::Stored);
-        if stored {
-            if let Some(entry) = self.cached.front().filter(|e| e.slot == dst_slot_i64) {
-                self.wide_p2p_hydrated_sources
-                    .insert(entry.seq, src_checkpoint_id);
-            }
-            let alias = self.snapshot_alias(dst_slot_i64);
-            self.claim_cached_snapshot(dst_slot_i64, alias);
-        }
-        self.park_policy_victims(&mut victims);
-        self.clear_released_entries_caused(victims, "capacity");
-        self.clear_released_entries_caused(released, "wide_p2p_hydration");
-        if self.session_cache {
-            self.metrics.session_evictions +=
-                self.prefix_hook.metrics().evictions - evictions_before;
-        }
-        self.reserved_snapshots.remove(&dst_slot_i64);
-        if stored {
-            self.sync_wide_parked_checkpoints_if_dirty();
-        }
-        (stored, None)
+            page_tokens,
+            &boot,
+            input,
+            &local_chain,
+            allow_async,
+            async_in_flight,
+        )
     }
 }
 

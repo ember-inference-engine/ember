@@ -135,6 +135,47 @@ fn make_cached_entry(slot: i64, lease: ember_core::PageLease, seq: u64) -> Cache
     }
 }
 
+#[test]
+fn failed_commit_barrier_does_not_release_a_finished_owners_source() {
+    let world = make_two_rank_world();
+    let dm = Arc::new(DualModeWorldState::new(DualModePolicy::for_narrow_lanes(
+        2, 8,
+    )));
+    let mut epoch = DualModeEpochState::new(dm.clone(), NarrowGraphMenu::default());
+    let pool = PagePool::new(8);
+    let mut serving = make_serving(0, &world, pool.clone());
+    let lease = pool.lease(1).unwrap();
+    let pid = lease.pages()[0] as u32;
+    let snap = WideLaneSnapshot {
+        lane_id: dual_mode_lane_id(0, 9),
+        owner_rank: 0,
+        owner_slot: 0,
+        consumed_tokens: 16,
+        pending_token: Some(1),
+        penalties_active: false,
+        page_ids: vec![pid],
+        block_digests: vec![test_digest(9)],
+    };
+    let geom = TransferGeometry {
+        page_tokens: 16,
+        ..Default::default()
+    };
+    let empty = [BTreeSet::new(), BTreeSet::new()];
+    let plan = Arc::new(plan_wide_to_narrow(&[snap], 2, &empty, &[8, 8], 8, geom).unwrap());
+    let mirror = serving.begin_rank_phase1(&mut epoch, plan.clone()).unwrap();
+    serving.release_leased_pages(lease);
+    let held = pool.free_pages();
+    dm.abort("peer failed before Phase-2a synchronization".into());
+    assert!(serving
+        .commit_rank_phase2(&mut epoch, Some(mirror), &plan, &[], &[], &mut [])
+        .is_err());
+    serving.cleanup_dual_mode_epoch(&mut epoch);
+    assert!(serving.context_dead && serving.abandoned_launch);
+    assert!(pool.frozen());
+    assert_eq!(pool.free_pages(), held);
+    assert!(serving.phase1_source_hold.active_pages.contains(&pid));
+}
+
 fn test_digest(seed: u8) -> BlockDigest {
     let mut d = [0u8; 16];
     d[0] = seed;
@@ -308,7 +349,16 @@ fn phase1_source_hold_defers_lane_release_strict_clear_and_cache_eviction_until_
 
     // Once peers finish `p2p_stream` + world barrier, releasing the hold must
     // unpin slot 9, Strict-clear B+C+D, and return all 3 deferred pages to pool.
+    s0.resident_chain_index.ensure_synced(&s0.cached, 16);
+    let structure = s0.cached.structural_epoch();
     s0.release_phase1_source_hold();
+    assert_eq!(s0.cached.structural_epoch(), structure);
+    assert_eq!(
+        s0.resident_chain_index
+            .try_find_slot_deque_index(&s0.cached, 9),
+        Some(Some(0)),
+        "clean release must leave the next indexed lookup hot"
+    );
     assert!(!s0.phase1_source_hold.is_active());
     assert!(
         !s0.cached[0].in_use,
@@ -536,6 +586,7 @@ fn plan_wide_to_narrow_exhaustion_cancels_unstarted_mirror_without_fake_starts_o
         mirror_kv_exhausted: false,
         sharded_kv_host_vmm_blocked: false,
         sharded_kv_exhausted_lanes: Vec::new(),
+        sharded_logical_pages: Default::default(),
         exact_resume_enabled: false,
         pending_host_returns: 0,
         owned_prefill_work: Vec::new(),
@@ -973,6 +1024,9 @@ fn release_phase1_source_hold_retires_poisoned_entry_and_descendant_chain() {
     assert_eq!(pool.free_pages(), 13);
 
     // Releasing the Phase-1 hold unpins both and retires the entire poisoned chain.
+    serving
+        .resident_chain_index
+        .ensure_synced(&serving.cached, 16);
     serving.release_phase1_source_hold();
     assert!(
         serving.cached.is_empty(),

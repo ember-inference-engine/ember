@@ -602,8 +602,11 @@ pub(crate) fn map_declared_planes(
             host_vmm_ctx.allow_default_auto,
         )?;
         let auto_requested = raw_host_vmm_cfg.auto_budget;
-        let host_vmm_cfg =
-            raw_host_vmm_cfg.resolved_for_boot(degree, host_vmm_ctx.planned_engram_host_bytes);
+        let host_vmm_cfg = raw_host_vmm_cfg.resolved_for_boot(
+            degree,
+            host_vmm_ctx.planned_engram_host_bytes,
+            host_vmm_ctx.planned_overflow_host_bytes,
+        );
         let mut two_tier_mapped = false;
         if auto_requested && !host_vmm_cfg.enabled() {
             serve_out!(

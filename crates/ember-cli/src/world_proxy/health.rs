@@ -227,6 +227,26 @@ pub(super) fn merge_body(
     Some(serde_json::Value::Object(body).to_string().into_bytes())
 }
 
+/// The CORS headers a rank `/health` response carried, in wire order. The
+/// world front preserves them when it frames its own 503 around the body.
+fn response_cors_block(first: &super::wire::Response) -> String {
+    let Ok(head) = std::str::from_utf8(first.head()) else {
+        return String::new();
+    };
+    let mut block = String::new();
+    for line in head.split("\r\n").skip(1) {
+        let Some((name, _)) = line.split_once(':') else {
+            continue;
+        };
+        let lower = name.trim().to_ascii_lowercase();
+        if lower == "vary" || lower.starts_with("access-control-") {
+            block.push_str(line);
+            block.push_str("\r\n");
+        }
+    }
+    block
+}
+
 /// The world front's `/health` reply, or `None` to publish rank 0's raw bytes
 /// verbatim.
 ///
@@ -250,6 +270,11 @@ pub(super) fn world_reply(
         "HEAD" => true,
         _ => return None,
     };
+    // Keep the rank's CORS grant when this front synthesizes a 503 around its
+    // body; rebuilding the response with an empty grant would turn a draining
+    // or boot-self-test probe into a browser network error for configured
+    // origins.
+    let cors = response_cors_block(first);
     let merged = || {
         let body =
             merge_body(first.body(), bodies, self_test).unwrap_or_else(|| first.body().to_vec());
@@ -257,7 +282,7 @@ pub(super) fn world_reply(
     };
     if first.status == 200 && drain.draining() {
         let answer = drain.health(false, merged);
-        let mut raw = crate::serve::drain::http_response(&answer, "").into_bytes();
+        let mut raw = crate::serve::drain::http_response(&answer, &cors).into_bytes();
         if head {
             raw.truncate(super::find_header_end(&raw)? + 4);
         }
@@ -270,7 +295,7 @@ pub(super) fn world_reply(
     // the volatile `self_test` field, which the comparator removes.
     if !drain.draining() {
         if let Some(answer) = crate::serve::self_test::health_answer(self_test) {
-            let mut raw = crate::serve::drain::http_response(&answer, "").into_bytes();
+            let mut raw = crate::serve::drain::http_response(&answer, &cors).into_bytes();
             if head {
                 raw.truncate(super::find_header_end(&raw)? + 4);
             }
@@ -612,6 +637,56 @@ mod tests {
 
         world.abort(0, "test done");
         let _ = front.join();
+    }
+
+    /// The rank's `/health` CORS grant must survive the world front's
+    /// synthesized 503s (boot self-test and drain), just as it survives the
+    /// merged 200's head rewrite.
+    #[test]
+    fn world_synthesized_health_503s_keep_the_rank_cors_grant() {
+        static PENDING_IDLE: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        static IDLE: crate::serve::drain::Drain = crate::serve::drain::Drain::new(&PENDING_IDLE);
+        static PENDING_DRAIN: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        static DRAIN: crate::serve::drain::Drain = crate::serve::drain::Drain::new(&PENDING_DRAIN);
+        DRAIN.configure(Duration::from_secs(3600));
+        DRAIN.begin();
+
+        let body = concat!(
+            "{\"status\":\"ok\",\"engram_warm\":{},\"graphs_ready\":true,",
+            "\"graphs_seeded\":0,\"graphs_lazy\":0,\"graphs_lazy_reason\":\"none\"}"
+        );
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Access-Control-Allow-Origin: http://ui.example\r\nVary: Origin\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let first = super::super::wire::parse_response(raw.into_bytes()).expect("rank response");
+        let state = crate::serve::self_test::SelfTest::new();
+        state.test_hold_running();
+
+        let cases = [
+            (
+                "boot self-test",
+                super::world_reply("GET", &first, &[first.body()], &IDLE, Some(&state)),
+            ),
+            (
+                "draining",
+                super::world_reply("GET", &first, &[first.body()], &DRAIN, None),
+            ),
+        ];
+        for (name, answer) in cases {
+            let raw = answer.unwrap_or_else(|| panic!("{name}: no synthesized answer"));
+            let text = String::from_utf8(raw).expect("UTF-8 answer");
+            assert!(text.starts_with("HTTP/1.1 503"), "{name}: {text}");
+            assert!(
+                text.contains("Access-Control-Allow-Origin: http://ui.example\r\n"),
+                "{name}: CORS grant dropped: {text}"
+            );
+            assert!(text.contains("Vary: Origin\r\n"), "{name}: {text}");
+        }
     }
 
     /// Only a `GET` answer is the health document the world front extends.

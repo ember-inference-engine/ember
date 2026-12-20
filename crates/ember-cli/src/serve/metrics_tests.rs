@@ -782,6 +782,70 @@ fn prometheus_prefix_row_evictions_emit_single_help_and_type_headers() {
 }
 
 #[test]
+fn prometheus_reply_skip_reason_samples_stay_with_their_metric_family() {
+    let mut m = Metrics {
+        reply_rows_skipped: 6,
+        ..Metrics::default()
+    };
+    m.reply_skips_by_reason.insert("no_scratch", 4);
+    m.reply_skips_by_reason.insert("too_short", 2);
+    let mut counters = PrefixMetrics::default();
+    counters.reply_evictions.insert("capacity", 3);
+    let view = PrefixMetricsView {
+        counters,
+        entries: 0,
+        pages_live: 0,
+        pages_capacity: None,
+        cache_bytes: 0,
+        cache_bytes_capacity: None,
+        tickets_live: 0,
+        tickets_tracked: 0,
+        snapshot_rows_reserved: 0,
+        snapshot_backing_pages: 0,
+        pinned_pages: 0,
+        session_cache: false,
+        resident_tokens: 0,
+        sessions: Vec::new(),
+        overflow: None,
+    };
+    let body = metrics_body_full(&m, None, Some(&view));
+    let skipped_type = body
+        .find("# TYPE ember_reply_rows_skipped_by_reason_total counter\n")
+        .expect("skipped-by-reason TYPE");
+    let no_scratch = body
+        .find("ember_reply_rows_skipped_by_reason_total{reason=\"no_scratch\"} 4\n")
+        .expect("no_scratch sample");
+    let too_short = body
+        .find("ember_reply_rows_skipped_by_reason_total{reason=\"too_short\"} 2\n")
+        .expect("too_short sample");
+    let continued_help = body
+        .find("# HELP ember_reply_rows_continued_total ")
+        .expect("continued HELP");
+    let evicted_type = body
+        .find("# TYPE ember_reply_rows_evicted_total counter\n")
+        .expect("evicted TYPE");
+    let evicted_capacity = body
+        .find("ember_reply_rows_evicted_total{reason=\"capacity\"} 3\n")
+        .expect("capacity eviction sample");
+    assert!(
+        skipped_type < no_scratch && skipped_type < too_short,
+        "samples must follow their TYPE line"
+    );
+    assert!(
+        no_scratch < continued_help && too_short < continued_help,
+        "samples must stay inside their family before the next HELP"
+    );
+    assert!(
+        no_scratch < evicted_type && too_short < evicted_type,
+        "samples must not split the next metric family"
+    );
+    assert!(
+        evicted_type < evicted_capacity,
+        "evicted samples must follow their own TYPE line"
+    );
+}
+
+#[test]
 fn record_answer_warm_lookup_updates_existing_token_without_cloning_arc() {
     let mut m = Metrics::default();
     let tok: std::sync::Arc<str> = std::sync::Arc::from("bench-key");
@@ -794,6 +858,74 @@ fn record_answer_warm_lookup_updates_existing_token_without_cloning_arc() {
     assert_eq!(usage.prompt_tokens, 300);
     assert_eq!(usage.completion_tokens, 60);
     assert_eq!(usage.cached_tokens, 150);
+}
+
+#[test]
+fn metrics_json_includes_overflow_tier_series() {
+    let (m, readings, pool_stats, prefix, hygiene, front, resident, _, _) =
+        populated_metrics_fixture(false);
+    let expected = [
+        ("ember_snapshot_overflow_rows{kind=\"exact\"}", 12i64),
+        ("ember_snapshot_overflow_rows{kind=\"reply\"}", 4),
+        ("ember_snapshot_overflow_rows_capacity", 64),
+        ("ember_snapshot_overflow_declared_rows", 96),
+        ("ember_snapshot_overflow_host_rows_capacity", 32),
+        ("ember_snapshot_overflow_host_rows", 6),
+        (
+            "ember_snapshot_overflow_no_scratch_total{direction=\"store\"}",
+            1,
+        ),
+        ("ember_snapshot_overflow_demotions_total", 20),
+        ("ember_snapshot_overflow_host_demotions_total", 8),
+        ("ember_snapshot_overflow_restores_total{kind=\"exact\"}", 15),
+        ("ember_snapshot_overflow_restores_total{kind=\"reply\"}", 3),
+        ("ember_snapshot_overflow_host_restores_total", 5),
+        ("ember_snapshot_overflow_evicted_total{kind=\"exact\"}", 2),
+        ("ember_snapshot_overflow_scratch_admissions_total", 1),
+    ];
+
+    let prom = metrics_body_full(&m, None, Some(&prefix));
+    for (series, value) in expected {
+        let sample = format!("{series} {value}\n");
+        assert!(prom.contains(&sample), "Prometheus lacks {sample:?}");
+    }
+
+    let mut direct = String::new();
+    direct.push('{');
+    let has = write_metrics_json_fields_with_readings(
+        &mut direct,
+        &m,
+        &readings,
+        Some(pool_stats),
+        Some(&prefix),
+        hygiene,
+        front,
+        resident,
+    );
+    assert!(has, "the populated fixture writes JSON fields");
+    direct.push('}');
+    let direct: serde_json::Value = serde_json::from_str(&direct).expect("direct JSON parses");
+    let dom = render_metrics_json_with_readings(
+        &m,
+        &readings,
+        Some(pool_stats),
+        Some(&prefix),
+        hygiene,
+        front,
+        resident,
+    );
+    for (series, value) in expected {
+        assert_eq!(
+            direct.get(series).and_then(serde_json::Value::as_i64),
+            Some(value),
+            "direct JSON lacks overflow series {series}"
+        );
+        assert_eq!(
+            dom.get(series).and_then(serde_json::Value::as_i64),
+            Some(value),
+            "DOM JSON lacks overflow series {series}"
+        );
+    }
 }
 
 #[test]

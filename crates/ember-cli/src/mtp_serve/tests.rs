@@ -2264,6 +2264,24 @@ fn accepted_rejected_partial_and_budget_rounds_publish_once() {
 }
 
 #[test]
+fn suppressed_eos_does_not_shift_the_confidence_clock() {
+    let (mut host, mut device) = lane(7, 53, 900, 8, 512).unwrap();
+    host.limits.eos.ignore_eos = true;
+    let graph = SpecGraph::from_name("speculative1x3").unwrap();
+    let mut expected = host.forecast.clone();
+    for (draft, before, published) in [(EOS, 1, 1), (41, 3, 2)] {
+        let record = device.round(&graph, &host.limits, &[draft, 44], 1, 42);
+        let outcome = host.commit(&graph, 3, &record, record.sampled).unwrap();
+        assert_eq!(outcome.round_tokens, published);
+        assert_eq!(outcome.publish.device_emitted, 2);
+        let at = outcome.generated_before(host.lane.generated);
+        host.observe_confidence(&[0.75, 0.5], 3, at);
+        expected.observe_confidence(&[0.75, 0.5], 3, before);
+        assert_eq!(host.forecast.snapshot(), expected.snapshot());
+    }
+}
+
+#[test]
 fn eos_clips_publication_and_leaves_the_terminal_pending() {
     let (mut host, mut device) = lane(7, 53, 900, 8, 512).unwrap();
     let graph = SpecGraph::from_name("speculative1x3").unwrap();

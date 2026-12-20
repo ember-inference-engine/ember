@@ -1005,6 +1005,68 @@ fn make_test_cached_prefix(
 }
 
 #[test]
+fn digest_delta_resolves_live_indices_without_staging_the_resident_ring() {
+    use crate::dual_mode::digest_cache::DualModeDigestCache;
+    use std::collections::VecDeque;
+
+    let entry = |slot: i64, token| {
+        let mut e = make_test_cached_prefix(slot, vec![token; 16], vec![slot as i32], 16);
+        e.seq = slot as u64;
+        e
+    };
+    for filtered in [false, true] {
+        let mut cached = VecDeque::from([entry(1, 10), entry(2, 20)]);
+        let mut dc = DualModeDigestCache::default();
+        let _ = dc.refresh_cached(&cached, 16);
+        if filtered {
+            let mut poisoned = entry(3, 30);
+            poisoned.poisoned = true;
+            cached.push_front(poisoned);
+        }
+        cached.push_back(entry(4, 20));
+        if filtered {
+            let mut busy = entry(5, 50);
+            busy.row_reuse_inflight = true;
+            cached.push_back(busy);
+        }
+        cached.push_back(entry(6, 10));
+
+        // Prepare the delta outside the probe. Duplicate blocks need no
+        // growth in either index and must not replace the earlier owners.
+        assert!(dc.refresh_entries(&cached, 16));
+        let (cost, blocks) =
+            super::alloc_probe::count_allocations(|| dc.refresh_cached(&cached, 16));
+        assert_eq!(cost.allocations, 0);
+        assert_eq!(blocks.len(), 2);
+        let digest =
+            |token| crate::session_cache::BlockChain::new(16, [0; 32], &[token; 16]).hashes()[0];
+        assert_eq!(
+            dc.lookup_cached_block_page_and_slot(digest(20)),
+            Some((2, 2))
+        );
+        assert_eq!(
+            dc.lookup_cached_block_page_and_slot(digest(10)),
+            Some((1, 1))
+        );
+
+        // Two nonconsecutive insertions exercise gaps in live coordinates.
+        cached.insert(0, entry(7, 20));
+        cached.insert(3, entry(8, 80));
+        let updated = dc.refresh_cached(&cached, 16);
+        assert_eq!(updated.len(), 3);
+        assert_eq!(
+            dc.lookup_cached_block_page_and_slot(digest(20)),
+            Some((7, 7))
+        );
+        assert_eq!(
+            dc.lookup_cached_block_page_and_slot(digest(80)),
+            Some((8, 8))
+        );
+        assert_eq!(dc.incremental_index_updates(), 2);
+    }
+}
+
+#[test]
 fn dual_mode_burst_and_return_cross_rank_checkpoint_hydration_updates_health_and_vram() {
     let _serial = fuzz_gate_serial();
     // Build the exact rendered prompt tokens the returning request will produce so we can

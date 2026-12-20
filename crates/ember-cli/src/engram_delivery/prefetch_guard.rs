@@ -144,6 +144,40 @@ fn next_prefetch_request_completes(
     }
 }
 
+#[test]
+fn completion_rejects_a_foreign_pool_with_identical_layer_and_slot_numbers() {
+    let (mut delivery, local, _local_buffers) = two_table_completion();
+    let (_other, foreign, _foreign_buffers) = two_table_completion();
+    let pending = prefetch_pending(&foreign, 1, &[]);
+    let error = delivery
+        .complete_prefetch_with("prefill", 1, pending, |_, _, _, _, _| {
+            panic!("foreign buffers must never reach upload")
+        })
+        .expect_err("layer and index alone do not identify the gathered plane");
+    assert!(error.to_string().contains("another delivery"));
+    assert!(foreign.iter().all(|slot| !slot.is_armed()));
+    next_prefetch_request_completes(&mut delivery, &local, 2);
+}
+
+#[test]
+fn sliced_completion_checks_table_count_before_reading_rows() {
+    let (mut delivery, _, _buffers) = two_table_completion();
+    let mut pending = PendingPrefetch::for_window_test(2, 2, &[10, 11], 0, 2);
+    let error = delivery
+        .complete_prefetch_prefix_slice_with("prefill", 1, 1, &mut pending, 1, |_, _, _, _, _| {
+            panic!("a missing table cannot supply a prefix")
+        })
+        .expect_err("prefix table mismatch");
+    assert!(error.to_string().contains("0 table(s) for 2 table(s)"));
+    pending.consumed_tokens = 1;
+    let error = delivery
+        .complete_prefetch_tail_with("prefill", 2, 1, pending, |_, _, _, _, _| {
+            panic!("a missing table cannot supply a tail")
+        })
+        .expect_err("tail table mismatch");
+    assert!(error.to_string().contains("0 table(s) for 2 table(s)"));
+}
+
 /// The first table's gather failure used to empty the pending guard before
 /// the wait, so the second table stayed armed and the next generation could
 /// not claim it (tp4's two-table witness).

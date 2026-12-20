@@ -620,7 +620,7 @@ struct PreparkWatch {
     seq: u64,
     last_round: u64,
     synced_rounds: u8,
-    vmm_migration_epoch: u64,
+    pages_sig: u64,
 }
 
 /// One in-progress multi-slice shadow D2H pre-park of an idle resident
@@ -3420,12 +3420,19 @@ impl Serving {
     /// This is only called from proven policy-eviction paths. Same-slot
     /// invalidations never reach it: their row has already been overwritten.
     pub(crate) fn park_policy_victims(&mut self, victims: &mut [CachedPrefix]) {
-        if victims.is_empty() || !self.host_tier_ready() {
+        self.park_policy_victims_with(victims, true);
+    }
+
+    pub(super) fn park_policy_victims_with(
+        &mut self,
+        victims: &mut [CachedPrefix],
+        allow_sync_gather: bool,
+    ) {
+        if victims.is_empty() {
             return;
         }
-        // Abort any in-progress shadow pre-park or quiesce watch targeting a
-        // victim in this eviction burst (recycling its payload buffer so a
-        // synchronous park can immediately reuse it as a warm spare).
+        // Always abort any in-progress shadow pre-park or quiesce watch
+        // targeting a victim in this eviction burst before leases are dropped.
         if let Some(active) = self.host_tier.active_prepark.as_ref() {
             let (slot, seq) = (active.slot, active.seq);
             if victims.iter().any(|v| v.slot == slot || v.seq == seq) {
@@ -3440,6 +3447,15 @@ impl Serving {
                 self.host_tier.prepark_watch = None;
             }
         }
+        if !allow_sync_gather && self.host_tier.preparked.is_empty() {
+            return;
+        }
+        if !self.host_tier_ready() {
+            return;
+        }
+        if allow_sync_gather {
+            self.fence_compute_stream_if_entries_hold_host_vmm(victims);
+        }
         // A pending restore shares the one pinned window with this park. The
         // interleaving is safe: every bounded slice waits its H2D copies
         // before returning, so this gather cannot overlap an upload DMA. It
@@ -3453,9 +3469,12 @@ impl Serving {
         let excluded_slots: Vec<i64> = victims.iter().map(|v| v.slot).collect();
         let mut burst_fence = ParkBurstFence::Pending;
         for idx in order {
-            if let Err(error) =
-                self.park_one_victim(&victims[idx], &excluded_slots, &mut burst_fence)
-            {
+            if let Err(error) = self.park_one_victim(
+                &victims[idx],
+                &excluded_slots,
+                &mut burst_fence,
+                allow_sync_gather,
+            ) {
                 burst_fence = ParkBurstFence::Pending;
                 serve_err!("[  warn  ] Host tier. could not park a checkpoint: {error:#}");
             }
@@ -3467,6 +3486,7 @@ impl Serving {
         entry: &CachedPrefix,
         excluded_slots: &[i64],
         burst_fence: &mut ParkBurstFence,
+        allow_sync_gather: bool,
     ) -> Result<()> {
         let park_started = self.cache_events.enabled().then(std::time::Instant::now);
         let park_at_us = park_started.map(|_| crate::serve::cache_events::now_us());
@@ -3536,6 +3556,9 @@ impl Serving {
         // registering a cross-rank in-flight claim so an impossible park never
         // causes sibling ranks to deduplicate against a doomed claim.
         if prepark_kind.is_none() {
+            if !allow_sync_gather {
+                return Ok(());
+            }
             let pages = Self::checkpoint_pages(entry)?;
             let gather_pages = &pages[pages_kind.base_pages()..];
             let meta = stripped_meta(entry, origin);
@@ -3597,6 +3620,9 @@ impl Serving {
             if let Some(claim) = publish_claim.as_mut() {
                 claim.mark_published();
             }
+            return Ok(());
+        }
+        if !allow_sync_gather {
             return Ok(());
         }
         // If a leftover shadow pre-park was rejected above and its `pages_kind`
@@ -4781,16 +4807,6 @@ impl Serving {
 
     /// Whether the paged KV pool has dropped to or below the pre-park pressure
     /// threshold (`free_pages / capacity <= 1/5`, i.e., `>= 80%` full).
-    fn kv_pool_under_prepark_pressure(&self) -> bool {
-        let Some(pool) = self.kv_pool.as_ref() else {
-            return false;
-        };
-        let cap = pool.capacity();
-        cap > 0
-            && pool.free_pages().saturating_mul(PREPARK_KV_FREE_DEN)
-                <= cap.saturating_mul(PREPARK_KV_FREE_NUM)
-    }
-
     /// Cancel every pending restore on this rank (wave abort / teardown).
     pub(crate) fn host_restore_abort_all(&mut self) {
         self.host_tier.failed_lanes.clear();

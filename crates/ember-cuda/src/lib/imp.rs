@@ -8,6 +8,10 @@ pub use context::Cuda;
     use super::*;
     use cudarc::driver::sys;
 
+    /// CUDA driver ABI flags for `cuMemHostRegister_v2` (`CU_MEMHOSTREGISTER_*`).
+    const CU_MEMHOSTREGISTER_PORTABLE: u32 = 0x01;
+    const CU_MEMHOSTREGISTER_DEVICEMAP: u32 = 0x02;
+
     fn err(op: &str, rc: sys::CUresult) -> anyhow::Error {
         let mut s: *const std::os::raw::c_char = std::ptr::null();
         // SAFETY: `rc` is a `CUresult` the caller just received; `&mut s` is a
@@ -729,6 +733,79 @@ pub use context::Cuda;
         }
     }
 
+    /// Only publish a fixed mapping after both registration and alias
+    /// validation succeed. Until then the owner releases the anonymous VMA,
+    /// unless the driver may still hold its registration.
+    #[cfg(target_os = "linux")]
+    fn finish_fixed_mapping<M>(
+        mapping: M,
+        va: u64,
+        registration: anyhow::Result<()>,
+        query: impl FnOnce() -> anyhow::Result<u64>,
+        unregister: impl FnOnce() -> sys::CUresult,
+    ) -> anyhow::Result<()> {
+        registration?;
+        let result = query().and_then(|alias| {
+            anyhow::ensure!(
+                alias == va,
+                "host mapping at {va:#x} has device alias {alias:#x}; Ember's graphs address \
+                 the host VA directly"
+            );
+            Ok(())
+        });
+        if result.is_ok() || unregister() != sys::CUresult::CUDA_SUCCESS {
+            std::mem::forget(mapping);
+        }
+        result
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    #[test]
+    fn failed_fixed_mapping_releases_only_unregistered_memory() {
+        use std::cell::Cell;
+
+        struct Mapping<'a>(&'a Cell<bool>);
+        impl Drop for Mapping<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        for (registered, alias, released, expect_drop) in [
+            (false, None, false, true),
+            (true, None, true, true),
+            (true, Some(0x2000), true, true),
+            (true, Some(0x2000), false, false),
+            (true, Some(0x1000), false, false),
+        ] {
+            let dropped = Cell::new(false);
+            let mut unregister_calls = 0;
+            let result = finish_fixed_mapping(
+                Mapping(&dropped),
+                0x1000,
+                registered
+                    .then_some(())
+                    .ok_or_else(|| anyhow::anyhow!("register")),
+                || {
+                    assert!(registered);
+                    alias.ok_or_else(|| anyhow::anyhow!("query"))
+                },
+                || {
+                    unregister_calls += 1;
+                    if released {
+                        sys::CUresult::CUDA_SUCCESS
+                    } else {
+                        sys::CUresult::CUDA_ERROR_INVALID_VALUE
+                    }
+                },
+            );
+            let committed = alias == Some(0x1000);
+            assert_eq!(result.is_ok(), committed);
+            assert_eq!(unregister_calls, usize::from(registered && !committed));
+            assert_eq!(dropped.get(), expect_drop);
+        }
+    }
+
     impl Cuda {
         pub fn info(&self) -> anyhow::Result<DeviceInfo> {
             // SAFETY: `name` is a 256-byte initialized buffer and the driver is
@@ -1447,53 +1524,53 @@ pub use context::Cuda;
                 );
             }
             // PORTABLE | DEVICEMAP: the device must be able to address it.
-            const CU_MEMHOSTREGISTER_PORTABLE: u32 = 2;
-            const CU_MEMHOSTREGISTER_DEVICEMAP: u32 = 1;
             // SAFETY: the range [va, va+size) is the live anonymous mapping
             // just created above (the address equality check is what proves it
             // is at `va`), is page aligned, and stays mapped for the life of
-            // the process. `cuMemHostRegister_v2` locks and pins it; it copies
-            // no bytes and retains the address, which the process keeps.
-            unsafe {
-                check(
-                    "cuMemHostRegister",
-                    sys::cuMemHostRegister_v2(
-                        va as *mut std::ffi::c_void,
-                        size as usize,
-                        CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP,
-                    ),
-                )?;
+            // the process on success. On failure, roll back the mapping too.
+            #[cfg(target_os = "linux")]
+            {
+                let mapping = PreparedHostSlab {
+                    ptr: va as *mut u8,
+                    len: size as usize,
+                    map_len: size as usize,
+                };
+                let ptr = va as *mut std::ffi::c_void;
+                // SAFETY: the checked, page-aligned mmap above is uniquely
+                // owned by `mapping` until registration is committed.
+                let registration = unsafe {
+                    check(
+                        "cuMemHostRegister",
+                        sys::cuMemHostRegister_v2(
+                            ptr,
+                            size as usize,
+                            CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP,
+                        ),
+                    )
+                };
+                finish_fixed_mapping(
+                    mapping,
+                    va,
+                    registration,
+                    || {
+                        // Captured graphs use the host VA directly. A different
+                        // device alias cannot be substituted into their arguments.
+                        let mut alias: sys::CUdeviceptr = 0;
+                        // SAFETY: registration succeeded and `alias` is a live
+                        // local the driver writes one CUdeviceptr into.
+                        unsafe {
+                            check(
+                                "cuMemHostGetDevicePointer",
+                                sys::cuMemHostGetDevicePointer_v2(&mut alias, ptr, 0),
+                            )?;
+                        }
+                        Ok(alias as u64)
+                    },
+                    // SAFETY: called only for a successful registration of
+                    // this exact base, before releasing the mapping.
+                    || unsafe { sys::cuMemHostUnregister(ptr) },
+                )
             }
-            // The graphs address this host VA directly (`0xc0000080000` is in
-            // the reference package's captured arguments), so a driver that
-            // placed the device alias elsewhere would silently give the host
-            // and the kernels different memory. The official runtime queries
-            // this alias and carries it (`helios/src/cuda.rs:386`); Ember's
-            // fixed-VA model needs it to equal the host address, and a signed
-            // but wrong package is refused rather than guessed at.
-            let mut alias: sys::CUdeviceptr = 0;
-            // SAFETY: `va` is the registered range above; `alias` is a live
-            // local the driver writes one `CUdeviceptr` into.
-            unsafe {
-                check(
-                    "cuMemHostGetDevicePointer",
-                    sys::cuMemHostGetDevicePointer_v2(&mut alias, va as *mut std::ffi::c_void, 0),
-                )?;
-            }
-            if alias as u64 != va {
-                // SAFETY: `va` is the range registered a few lines above and
-                // has not been unregistered since; `cuMemHostUnregister` takes
-                // exactly that base pointer.
-                unsafe {
-                    let _ = sys::cuMemHostUnregister(va as *mut std::ffi::c_void);
-                }
-                anyhow::bail!(
-                    "host mapping at {va:#x} has device alias {:#x}; Ember's graphs address \
-                     the host VA directly",
-                    alias as u64
-                );
-            }
-            Ok(())
         }
 
         /// Fill device memory with a byte value (`cuMemsetD8`). Used to test
@@ -1992,18 +2069,14 @@ pub use context::Cuda;
         pub fn stream_sync(&self, stream: u64) -> anyhow::Result<()> {
             // SAFETY: `stream` is a handle from `stream_create`; the call waits
             // on it and reads no Rust memory.
-            let result = unsafe {
+            unsafe {
                 check(
                     "cuStreamSynchronize",
                     sys::cuStreamSynchronize(stream as sys::CUstream),
-                )
-            };
-            if result.is_ok() {
-                if let Some(capture) = &self.capture {
-                    capture.after_sync(self, stream);
-                }
+                )?;
             }
-            result
+            self.after_stream_sync(stream);
+            Ok(())
         }
 
         /// Whether everything queued on `stream` has completed.
@@ -2277,3 +2350,20 @@ pub use context::Cuda;
     #[path = "imp/buffers.rs"]
     mod buffers;
     pub use buffers::{DeviceBuffer, Pinned, UploadPipeline};
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn host_register_flag_bits_match_cuda_driver_abi() {
+            assert_eq!(
+                CU_MEMHOSTREGISTER_PORTABLE,
+                sys::CU_MEMHOSTREGISTER_PORTABLE
+            );
+            assert_eq!(
+                CU_MEMHOSTREGISTER_DEVICEMAP,
+                sys::CU_MEMHOSTREGISTER_DEVICEMAP
+            );
+        }
+    }

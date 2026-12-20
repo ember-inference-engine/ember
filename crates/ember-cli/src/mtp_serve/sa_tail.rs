@@ -607,6 +607,22 @@ impl SaTailRuntime {
         buffers.is_some_and(|b| b.ext_depth >= sa_ext_depth && b.ext_depth > 0 && b.prop_depth > 0)
     }
 
+    /// Effective SA tail positions after both the runtime override and the
+    /// hybrid ceiling (`MAX_HYBRID_TOTAL_DRAFTS - prop_depth`). Shared by the
+    /// Narrow and Wide planners so a signed extension depth above the hybrid
+    /// ceiling (e.g. `D=5, E=11`) never stages more drafts than the hybrid
+    /// contract admits.
+    #[inline]
+    fn effective_tail_ext_depth(&self, prop_depth: usize, pkg_sa_ext: usize) -> usize {
+        HybridSpecConfig {
+            dspark_drafts: prop_depth,
+            sa_tail_max_ext: self.config.effective_ext_depth(pkg_sa_ext),
+            min_match_len: self.config.min_match_len,
+            ..HybridSpecConfig::default()
+        }
+        .effective_tail_ext()
+    }
+
     /// Lazily seed or catch up `(slot, generation)`'s `PromptSelfSuffixAutomaton`
     /// from its committed prompt (`prompt_ids`) and committed output (`out_ids`).
     ///
@@ -832,14 +848,14 @@ impl SaTailRuntime {
             } else {
                 None
             };
-            let base_ceiling = view.base_ceiling.max(1);
             let legal_ceil = view.legal_phase2_ceiling.min(verify_width);
+            let base_ceiling = view.base_ceiling.max(1).min(legal_ceil).max(1);
             let sa_allowed =
                 sa_rem_bytes.is_some() && base_ceiling == prop_width && legal_ceil > prop_width;
             let phase2_ceil = if sa_allowed {
                 legal_ceil.min(prop_width + effective_ext)
             } else {
-                base_ceiling.min(legal_ceil).max(1)
+                base_ceiling
             };
             let conf_row = conf_matrix.and_then(|m| m.row(sub_row));
             let h_d = Self::geometric_dspark_hazard(conf_row, prop_depth);
@@ -1013,12 +1029,40 @@ impl SaTailRuntime {
             || sa_ext_d > max_graph_sa
             || buffers.ext_depth != sa_ext_d
         {
+            self.zero_dirty_sa_lengths_with(buffers, upload)?;
             self.clear_pending_round();
             return Ok(None);
         }
 
         let prev_dirty = self.dirty_sa_rows;
         if staged.total_sa_tokens == 0 {
+            let limits_changed = staged.updated_prefix_limits.len() >= submitted_len
+                && staged.updated_prefix_limits[..submitted_len]
+                    .iter()
+                    .enumerate()
+                    .any(|(row, &lim)| {
+                        let staged_lim = verify_plan
+                            .submitted
+                            .get(row)
+                            .and_then(|&lane_idx| verify_plan.lengths.get(lane_idx))
+                            .copied()
+                            .flatten()
+                            .or_else(|| preview.base_ceilings.get(row).copied())
+                            .unwrap_or(1)
+                            .max(1);
+                        usize::try_from(lim).unwrap_or(1).max(1) != staged_lim
+                    });
+            if limits_changed {
+                return self.upload_trimmed_prefix_limits_with(
+                    buffers,
+                    chosen_verify,
+                    preview,
+                    &staged.plan.sa_extension_lengths,
+                    &staged.updated_prefix_limits,
+                    verify_plan,
+                    upload,
+                );
+            }
             let h2d_bytes = self.zero_dirty_sa_lengths_with(buffers, upload)?;
             self.record_pending_round_from_lens(
                 chosen_verify.graph.drafts,
@@ -1126,7 +1170,7 @@ impl SaTailRuntime {
         Ok(bytes as u64)
     }
 
-    fn clear_pending_round(&mut self) {
+    pub(crate) fn clear_pending_round(&mut self) {
         self.pending_round.clear();
         self.narrow_owned_match_lens.clear();
         self.pending_triggered_lanes = 0;
@@ -1329,7 +1373,7 @@ impl SaTailRuntime {
         classify_token: impl Fn(u32) -> SaTokenClass,
     ) -> Vec<NarrowSaOwnedRow> {
         self.narrow_owned_match_lens.clear();
-        let effective_ext = self.config.effective_ext_depth(sa_ext_depth);
+        let effective_ext = self.effective_tail_ext_depth(prop_depth, sa_ext_depth);
         if owned_views.is_empty() || effective_ext == 0 || prop_depth == 0 {
             return Vec::new();
         }
@@ -1625,7 +1669,7 @@ impl SaTailRuntime {
         preview.clear();
         let row_count = base_ceilings.len();
         let prop_depth = merged.prop_depth;
-        let effective_ext = self.config.effective_ext_depth(merged.sa_ext_depth);
+        let effective_ext = self.effective_tail_ext_depth(prop_depth, merged.sa_ext_depth);
         if row_count == 0 || prop_depth == 0 || effective_ext == 0 {
             return;
         }
@@ -1694,10 +1738,11 @@ impl SaTailRuntime {
     /// strictly-causal unified two-regime waterfill as Wide `build_phase2_plan`
     /// and `SplitDepthController` (unlocking SA tails even on `P <= 6*L` rungs
     /// like `4x16-tokens16/24`, `8x16-tokens32/48`, `16x16-tokens64/96`),
-    /// returning `(sa_lens, prefix_limits)` (`prefix_limits` non-empty iff
-    /// unified waterfill scheduled >= 1 SA token and trimmed at least one lane's
-    /// DSpark tail or packed budget bound). When `conf_matrix` is `None`,
-    /// allocates SA strictly from `rem_cap = max(0, P_t - sum(base_lim))`.
+    /// returning `(sa_lens, prefix_limits)` (`prefix_limits` non-empty whenever
+    /// unified waterfill published causal prefix limits, including a zero-SA
+    /// round that trims DSpark tails to fit `packed_cap`). When `conf_matrix`
+    /// is `None`, allocates SA strictly from
+    /// `rem_cap = max(0, P_t - sum(base_lim))`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn allocate_narrow_sa_plan(
         &self,
@@ -1711,11 +1756,11 @@ impl SaTailRuntime {
     ) -> (Vec<u8>, Vec<u8>) {
         let row_count = base_ceilings.len();
         let mut lens = vec![0u8; row_count];
-        let effective_ext = self.config.effective_ext_depth(sa_ext_d);
-        if row_count == 0 || effective_ext == 0 || sa_ext_d == 0 {
+        let prop_depth = chosen_verify.graph.drafts;
+        let effective_ext = self.effective_tail_ext_depth(prop_depth, sa_ext_d);
+        if row_count == 0 || effective_ext == 0 || sa_ext_d == 0 || prop_depth == 0 {
             return (lens, Vec::new());
         }
-        let prop_depth = chosen_verify.graph.drafts;
         let prop_width = prop_depth + 1;
         let verify_width = chosen_verify.graph.width;
         let packed_cap = chosen_verify.graph.packed;
@@ -1724,10 +1769,6 @@ impl SaTailRuntime {
         if conf_matrix.is_none() && spare == 0 {
             return (lens, Vec::new());
         }
-        if conf_matrix.is_some() && packed_cap < row_count.saturating_add(prop_width) {
-            return (lens, Vec::new());
-        }
-
         // O(B) non-binding fast path: compute feasible SA lengths once and
         // return directly without hazard math, allocation, or sorting whenever
         // `spare` covers every candidate (e.g. C1..C8 with W=16).
@@ -1749,7 +1790,13 @@ impl SaTailRuntime {
             lens[row_idx] = max_extra as u8;
             total_feasible = total_feasible.saturating_add(max_extra);
         }
-        if total_feasible == 0 || total_feasible <= spare {
+        // With confidence we must still run unified waterfill whenever the
+        // base ceilings themselves exceed `packed_cap`, even if no SA token is
+        // feasible: the waterfill trims those DSpark prefixes to fit the
+        // chosen verifier's packed capacity. The no-confidence fallback only
+        // allocates from spare capacity and returns directly when it covers
+        // every feasible SA token.
+        if total_feasible <= spare && (conf_matrix.is_none() || base_total <= packed_cap) {
             return (lens, Vec::new());
         }
 
@@ -1766,7 +1813,7 @@ impl SaTailRuntime {
             } else {
                 &mut heap_alloc
             };
-            let (_, total_sa) = unified_causal_waterfill(
+            let _ = unified_causal_waterfill(
                 row_count,
                 prop_depth,
                 packed_cap,
@@ -1792,10 +1839,9 @@ impl SaTailRuntime {
                 calibration,
                 alloc_lens,
             );
-            if total_sa == 0 {
-                lens.fill(0);
-                return (lens, Vec::new());
-            }
+            // Even when waterfill selects zero SA tokens it may still trim
+            // DSpark tail prefixes to fit `packed_cap`; always publish its
+            // causal prefix limits so the Narrow packer can upload them.
             let mut prefix_limits = Vec::with_capacity(row_count);
             for row in 0..row_count {
                 let len = alloc_lens[row].max(1).min(verify_width);
@@ -2049,7 +2095,7 @@ impl SaTailRuntime {
             }
         }
 
-        if total_sa_tokens > 0 && agreed_prefix_limits.len() == row_count {
+        if agreed_prefix_limits.len() == row_count {
             total_rows = 0;
             for row_idx in 0..row_count {
                 if sa_lengths[row_idx] == 0 {
@@ -2063,6 +2109,49 @@ impl SaTailRuntime {
 
         let prev_dirty = self.dirty_sa_rows;
         if total_sa_tokens == 0 {
+            // A zero-SA unified-waterfill round can still trim DSpark prefix
+            // limits to stay within the chosen verifier's packed capacity.
+            // Upload those trimmed limits (and clear any dirty lengths) when
+            // they differ from the Phase-1 base ceilings.
+            let limits_changed = updated_prefix_limits[..row_count]
+                .iter()
+                .enumerate()
+                .any(|(row, &lim)| lim != base_ceilings[row].max(1));
+            if limits_changed {
+                let dirty = prev_dirty.min(buffers.max_batch);
+                let lengths_bytes = dirty * 4;
+                let limits_bytes = row_count * 4;
+                let total_bytes = lengths_bytes + limits_bytes;
+                self.h2d_pack_scratch.clear();
+                self.h2d_pack_scratch.resize(total_bytes, 0);
+                for (slot, &lim) in self.h2d_pack_scratch[lengths_bytes..]
+                    .chunks_exact_mut(4)
+                    .zip(&updated_prefix_limits[..row_count])
+                {
+                    slot.copy_from_slice(&(lim as i32).to_le_bytes());
+                }
+                let mut copies = [
+                    (buffers.lengths_va, 0usize, lengths_bytes),
+                    (buffers.prefix_limits_va, lengths_bytes, limits_bytes),
+                ];
+                let copies_slice: &mut [(u64, usize, usize)] = if lengths_bytes == 0 {
+                    &mut copies[1..]
+                } else {
+                    &mut copies[..]
+                };
+                copies_slice.sort_unstable_by_key(|&(va, _, _)| va);
+                upload(&self.h2d_pack_scratch, copies_slice)?;
+                self.dirty_sa_rows = 0;
+                self.record_narrow_pending_round(
+                    prop_depth,
+                    owned_slot_gens,
+                    sa_lengths,
+                    0,
+                    0,
+                    total_bytes as u64,
+                );
+                return Ok((total_rows, Some(limits_bytes)));
+            }
             let h2d_bytes = self.zero_dirty_sa_lengths_with(buffers, upload)?;
             self.record_narrow_pending_round(
                 prop_depth,
@@ -4083,7 +4172,8 @@ mod tests {
 
         // 4. Zero-SA-winner round: when SA lanes have very low DSpark confidence (`0.25`)
         //    and non-SA lanes have `0.98`, unified waterfill grants 0 SA tokens at P=256
-        //    and leaves `updated_prefix_limits` untouched at `base_ceilings` (zero H2D).
+        //    and publishes trimmed causal `updated_prefix_limits` summing to `<= 256`
+        //    so GPU `PreparedCausalPrefixAllocation` stays on its O(1) fast path.
         let inv_conf_rows: Vec<&[f32]> = (0..batch)
             .map(|row| {
                 if row >= 32 {
@@ -4111,7 +4201,23 @@ mod tests {
         let staged_zero = rt.build_phase2_plan(&inv_preview, &verify256, 10, None);
         assert_eq!(staged_zero.total_sa_tokens, 0);
         assert_eq!(staged_zero.triggered_lanes, 0);
-        assert!(staged_zero.updated_prefix_limits.iter().all(|&l| l == 6));
+        assert_eq!(staged_zero.updated_prefix_limits[..32], vec![6; 32]);
+        assert_eq!(staged_zero.updated_prefix_limits[32..], vec![2; 32]);
+        let (gpu_ql_zero, trunc_zero) = simulate_export1_gpu_sa_kernels(
+            &staged_zero.updated_prefix_limits,
+            &staged_zero.plan.sa_extension_lengths,
+            6,
+            256,
+        );
+        assert_eq!(trunc_zero, 0);
+        assert_eq!(
+            gpu_ql_zero,
+            staged_zero
+                .updated_prefix_limits
+                .iter()
+                .map(|&v| v as usize)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

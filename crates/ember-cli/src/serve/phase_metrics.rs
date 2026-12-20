@@ -123,6 +123,19 @@ pub(crate) struct PhaseCounters {
     live_tokens: super::live_tokens::LiveTokenCounters,
 }
 
+/// Fold an arbitrary group of live counter values into one running signature.
+/// Three values ride with the accumulator per `mix_sig` call so no two fields
+/// are XOR-folded together before hashing.
+#[inline]
+fn mix_scrape_words(mut acc: u64, words: &[u64]) -> u64 {
+    for chunk in words.chunks(3) {
+        let mut buf = [0u64; 3];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        acc = super::live_tokens::mix_sig([acc, buf[0], buf[1], buf[2]]);
+    }
+    acc
+}
+
 impl PhaseCounters {
     /// Lock-free live per-step prefill/decode token counters and rolling rates.
     #[inline]
@@ -130,54 +143,81 @@ impl PhaseCounters {
         &self.live_tokens
     }
 
-    /// Cache-invalidation signature covering live step-phase, SA-tail, and
-    /// token atomics so `/metrics` reflects mid-wave progress without waiting
-    /// for wave end.
+    /// Cache-invalidation signature covering every live step-phase, SA-tail,
+    /// shadow, and token field a deferred `/metrics` render reads, so a scrape
+    /// reflects mid-wave progress without waiting for wave end.
     pub(crate) fn live_scrape_sig(&self) -> u64 {
-        let step_sum = self.phase_steps[0]
-            .load(Ordering::Relaxed)
-            .wrapping_add(self.phase_steps[1].load(Ordering::Relaxed))
-            .wrapping_add(self.phase_steps[2].load(Ordering::Relaxed));
-        let sa_sig = super::live_tokens::mix_sig([
-            u64::from(self.sa_tail_armed.load(Ordering::Relaxed)),
-            self.sa_tail_rounds.load(Ordering::Relaxed),
-            self.sa_tail_draft_tokens.load(Ordering::Relaxed),
-            self.sa_tail_accepted_tokens.load(Ordering::Relaxed),
-        ]);
-        let shadow_sig = if self.shadow_armed.load(Ordering::Relaxed) {
-            super::live_tokens::mix_sig([
-                self.shadow_mode.load(Ordering::Relaxed)
-                    ^ (self.shadow_populated_slots.load(Ordering::Relaxed) << 16)
-                    ^ (self.shadow_oracle_topk_bps.load(Ordering::Relaxed) << 32),
-                self.shadow_probe_nodes_patched.load(Ordering::Relaxed)
-                    ^ self.shadow_route_launches.load(Ordering::Relaxed)
-                    ^ self
-                        .shadow_refresh_epochs
-                        .load(Ordering::Relaxed)
-                        .rotate_left(17),
-                self.shadow_hit_tokens.load(Ordering::Relaxed)
-                    ^ self
-                        .shadow_swaps_applied
-                        .load(Ordering::Relaxed)
-                        .rotate_left(13),
-                self.shadow_eliminated_remote_sends.load(Ordering::Relaxed)
-                    ^ self.shadow_swap_p2p_bytes.load(Ordering::Relaxed)
-                    ^ self.shadow_oracle_uniform_bps[4]
-                        .load(Ordering::Relaxed)
-                        .rotate_left(7)
-                    ^ self.shadow_oracle_elastic_bps[1]
-                        .load(Ordering::Relaxed)
-                        .rotate_left(23),
-            ])
-        } else {
-            0
-        };
-        super::live_tokens::mix_sig([
+        let mut sig = super::live_tokens::mix_sig([
             self.live_tokens.scrape_sig(),
-            step_sum ^ sa_sig ^ shadow_sig,
             self.prefill_active_us.load(Ordering::Relaxed),
             self.decode_active_us.load(Ordering::Relaxed),
-        ])
+            self.hetero_overlap_us.load(Ordering::Relaxed),
+        ]);
+        sig = mix_scrape_words(
+            sig,
+            &[
+                self.phase_steps[0].load(Ordering::Relaxed),
+                self.phase_steps[1].load(Ordering::Relaxed),
+                self.phase_steps[2].load(Ordering::Relaxed),
+                self.mode_phase_steps[0][0].load(Ordering::Relaxed),
+                self.mode_phase_steps[0][1].load(Ordering::Relaxed),
+                self.mode_phase_steps[0][2].load(Ordering::Relaxed),
+                self.mode_phase_steps[1][0].load(Ordering::Relaxed),
+                self.mode_phase_steps[1][1].load(Ordering::Relaxed),
+                self.mode_phase_steps[1][2].load(Ordering::Relaxed),
+            ],
+        );
+        sig = mix_scrape_words(
+            sig,
+            &[
+                u64::from(self.sa_tail_armed.load(Ordering::Relaxed)),
+                self.sa_tail_rounds.load(Ordering::Relaxed),
+                self.sa_tail_triggered_lanes.load(Ordering::Relaxed),
+                self.sa_tail_draft_tokens.load(Ordering::Relaxed),
+                self.sa_tail_accepted_tokens.load(Ordering::Relaxed),
+                self.sa_tail_h2d_bytes.load(Ordering::Relaxed),
+            ],
+        );
+        if self.shadow_armed.load(Ordering::Acquire) {
+            let uniform: [u64; 5] =
+                std::array::from_fn(|i| self.shadow_oracle_uniform_bps[i].load(Ordering::Relaxed));
+            let elastic: [u64; 4] =
+                std::array::from_fn(|i| self.shadow_oracle_elastic_bps[i].load(Ordering::Relaxed));
+            sig = mix_scrape_words(
+                sig,
+                &[
+                    self.shadow_mode.load(Ordering::Relaxed),
+                    self.shadow_slots_per_rank.load(Ordering::Relaxed),
+                    self.shadow_vram_bytes_per_rank.load(Ordering::Relaxed),
+                    self.shadow_populated_slots.load(Ordering::Relaxed),
+                    self.shadow_total_slots.load(Ordering::Relaxed),
+                    self.shadow_oracle_topk_bps.load(Ordering::Relaxed),
+                    uniform[0],
+                    uniform[1],
+                    uniform[2],
+                    uniform[3],
+                    uniform[4],
+                    elastic[0],
+                    elastic[1],
+                    elastic[2],
+                    elastic[3],
+                    self.shadow_refresh_epochs.load(Ordering::Relaxed),
+                    self.shadow_swaps_applied.load(Ordering::Relaxed),
+                    self.shadow_swap_p2p_bytes.load(Ordering::Relaxed),
+                    self.shadow_probe_graphs_patched.load(Ordering::Relaxed),
+                    self.shadow_probe_nodes_patched.load(Ordering::Relaxed),
+                    self.shadow_route_launches.load(Ordering::Relaxed),
+                    self.shadow_routed_tokens.load(Ordering::Relaxed),
+                    self.shadow_native_local_tokens.load(Ordering::Relaxed),
+                    self.shadow_remote_routed_tokens.load(Ordering::Relaxed),
+                    self.shadow_hit_tokens.load(Ordering::Relaxed),
+                    self.shadow_baseline_remote_sends.load(Ordering::Relaxed),
+                    self.shadow_actual_remote_sends.load(Ordering::Relaxed),
+                    self.shadow_eliminated_remote_sends.load(Ordering::Relaxed),
+                ],
+            );
+        }
+        sig
     }
     /// Record one completed execution step's mode, phase, and duration in µs.
     #[inline]
@@ -2115,6 +2155,170 @@ mod tests {
         assert_eq!(
             direct_parsed["ember_shadow_swap_p2p_bytes_total"],
             1_698_693_120
+        );
+    }
+
+    #[test]
+    fn live_scrape_sig_covers_every_rendered_sa_and_shadow_field() {
+        let sa = Metrics::default();
+        sa.phase.arm_sa_tail();
+        let mut sig = sa.phase.live_scrape_sig();
+        sa.phase
+            .record_sa_tail(crate::mtp_serve::sa_tail::SaCommitStats {
+                rounds: 0,
+                triggered_lanes: 2,
+                draft_tokens: 0,
+                accepted_tokens: 0,
+                h2d_bytes: 64,
+            });
+        let next = sa.phase.live_scrape_sig();
+        assert_ne!(
+            next, sig,
+            "triggered lanes and H2D bytes alone must invalidate the cached scrape"
+        );
+        sig = next;
+        sa.phase
+            .record_sa_tail(crate::mtp_serve::sa_tail::SaCommitStats {
+                rounds: 0,
+                triggered_lanes: 0,
+                draft_tokens: 0,
+                accepted_tokens: 0,
+                h2d_bytes: 128,
+            });
+        assert_ne!(
+            sa.phase.live_scrape_sig(),
+            sig,
+            "an H2D-only delta must invalidate the cached scrape"
+        );
+
+        let m = Metrics::default();
+        m.phase.arm_shadow_metrics(
+            crate::dual_mode::shadow_eplb::EpShadowMode::Probe,
+            2,
+            100,
+            10,
+            20,
+        );
+        let mut sig = m.phase.live_scrape_sig();
+        let base_uniform = [1000u32; 5];
+        let base_elastic = [2000u32; 4];
+        m.phase.update_shadow_world_gauges(
+            100,
+            10,
+            20,
+            1000,
+            crate::dual_mode::shadow_oracle::ShadowOracleCurve {
+                uniform_bps: [
+                    1001,
+                    base_uniform[1],
+                    base_uniform[2],
+                    base_uniform[3],
+                    base_uniform[4],
+                ],
+                elastic_bps: base_elastic,
+            },
+            0,
+            0,
+            0,
+        );
+        let next = m.phase.live_scrape_sig();
+        assert_ne!(next, sig, "uniform K=1 change must invalidate");
+        sig = next;
+        m.phase.update_shadow_world_gauges(
+            100,
+            10,
+            20,
+            1000,
+            crate::dual_mode::shadow_oracle::ShadowOracleCurve {
+                uniform_bps: [
+                    1001,
+                    base_uniform[1],
+                    base_uniform[2],
+                    base_uniform[3],
+                    base_uniform[4],
+                ],
+                elastic_bps: [2001, base_elastic[1], base_elastic[2], base_elastic[3]],
+            },
+            0,
+            0,
+            0,
+        );
+        let next = m.phase.live_scrape_sig();
+        assert_ne!(next, sig, "elastic K=1 change must invalidate");
+        sig = next;
+        m.phase.update_shadow_world_gauges(
+            100,
+            10,
+            21,
+            1000,
+            crate::dual_mode::shadow_oracle::ShadowOracleCurve {
+                uniform_bps: [
+                    1001,
+                    base_uniform[1],
+                    base_uniform[2],
+                    base_uniform[3],
+                    base_uniform[4],
+                ],
+                elastic_bps: [2001, base_elastic[1], base_elastic[2], base_elastic[3]],
+            },
+            0,
+            0,
+            0,
+        );
+        let next = m.phase.live_scrape_sig();
+        assert_ne!(next, sig, "total slot count change must invalidate");
+        sig = next;
+        m.phase.update_shadow_world_gauges(
+            101,
+            10,
+            21,
+            1000,
+            crate::dual_mode::shadow_oracle::ShadowOracleCurve {
+                uniform_bps: [
+                    1001,
+                    base_uniform[1],
+                    base_uniform[2],
+                    base_uniform[3],
+                    base_uniform[4],
+                ],
+                elastic_bps: [2001, base_elastic[1], base_elastic[2], base_elastic[3]],
+            },
+            0,
+            0,
+            0,
+        );
+        let next = m.phase.live_scrape_sig();
+        assert_ne!(next, sig, "per-rank VRAM change must invalidate");
+        sig = next;
+        m.phase.set_shadow_probe_patched(1, 5);
+        let next = m.phase.live_scrape_sig();
+        assert_ne!(next, sig, "setting patched probe counts must invalidate");
+        sig = next;
+        m.phase.set_shadow_probe_patched(2, 5);
+        let next = m.phase.live_scrape_sig();
+        assert_ne!(
+            next, sig,
+            "a patched-graph count change with fixed nodes must invalidate"
+        );
+        sig = next;
+        m.phase.record_shadow_probe_drain(
+            &crate::dual_mode::shadow_probe::ShadowProbeDrain {
+                route_launches: 0,
+                total_routed_tokens: 7,
+                native_local_tokens: 3,
+                remote_routed_tokens: 4,
+                shadow_hit_tokens: 0,
+                baseline_remote_sends: 9,
+                actual_remote_sends: 2,
+                eliminated_remote_sends: 0,
+                layer_hist_deltas: Vec::new(),
+            },
+            None,
+        );
+        assert_ne!(
+            m.phase.live_scrape_sig(),
+            sig,
+            "routed/native/remote/send counters without a launch delta must invalidate"
         );
     }
 }

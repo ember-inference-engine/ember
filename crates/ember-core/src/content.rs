@@ -118,11 +118,18 @@ fn next_field_span<'a>(buf: &'a [u8], pos: &mut usize) -> Result<Option<FieldSpa
     }
     let start = *pos;
     let key = read_varint(buf, pos)?;
-    let num = (key >> 3) as u32;
-    let wire = (key & 7) as u8;
-    if num == 0 {
+    let raw_num = key >> 3;
+    if raw_num == 0 {
         return Err(Error::Protobuf(format!("field 0 at byte {}", *pos)));
     }
+    if raw_num > crate::pb::MAX_FIELD_NUMBER {
+        return Err(Error::Protobuf(format!(
+            "field number {raw_num} exceeds {}",
+            crate::pb::MAX_FIELD_NUMBER
+        )));
+    }
+    let num = raw_num as u32;
+    let wire = (key & 7) as u8;
     let value = match wire {
         0 => Val::Varint(read_varint(buf, pos)?),
         1 => {
@@ -2044,6 +2051,16 @@ fn derive_v6(envelope: &crate::format6::Format6<'_>) -> Result<([u8; 32], u64)> 
 mod tests {
     use super::*;
     use crate::pb::{fields, put_bytes, put_str, put_u64};
+
+    #[test]
+    fn a_field_number_past_the_protobuf_limit_is_refused_not_truncated() {
+        let mut raw = Vec::new();
+        crate::pb::put_varint(&mut raw, (((1u64 << 32) + 1) << 3) | 2);
+        raw.push(0);
+        let mut pos = 0;
+        let error = next_field_span(&raw, &mut pos).unwrap_err();
+        assert!(error.to_string().contains("field number"), "{error}");
+    }
 
     #[test]
     fn capacity_items_are_named() {

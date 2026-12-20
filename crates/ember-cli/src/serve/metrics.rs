@@ -2541,8 +2541,17 @@ pub(crate) fn push_prefix_metrics(body: &mut String, p: &PrefixMetricsView, m: &
     push_u64_str(body, m.reply_rows_refused);
     body.push_str(
         "\n# HELP ember_reply_rows_skipped_by_reason_total Finished speculative lanes that stored no reply row, by the reason the `Reply.` warn line names (reasons seen since boot).\n\
-         # TYPE ember_reply_rows_skipped_by_reason_total counter\n\
-         # HELP ember_reply_rows_continued_total Continued reply leaves made the conversation's exact boundary: takeover of the parent's row at admission, or fold at finish.\n\
+         # TYPE ember_reply_rows_skipped_by_reason_total counter\n",
+    );
+    for (reason, count) in &m.reply_skips_by_reason {
+        body.push_str("ember_reply_rows_skipped_by_reason_total{reason=\"");
+        body.push_str(reason);
+        body.push_str("\"} ");
+        push_u64_str(body, *count);
+        body.push('\n');
+    }
+    body.push_str(
+        "# HELP ember_reply_rows_continued_total Continued reply leaves made the conversation's exact boundary: takeover of the parent's row at admission, or fold at finish.\n\
          # TYPE ember_reply_rows_continued_total counter\n\
          ember_reply_rows_continued_total{how=\"takeover\"} ",
     );
@@ -2559,13 +2568,6 @@ pub(crate) fn push_prefix_metrics(body: &mut String, p: &PrefixMetricsView, m: &
         "\n# HELP ember_reply_rows_evicted_total Reply leaves removed, by the path that took them (other: released by a path that names none).\n\
          # TYPE ember_reply_rows_evicted_total counter\n",
     );
-    for (reason, count) in &m.reply_skips_by_reason {
-        body.push_str("ember_reply_rows_skipped_by_reason_total{reason=\"");
-        body.push_str(reason);
-        body.push_str("\"} ");
-        push_u64_str(body, *count);
-        body.push('\n');
-    }
     for (reason, count) in reply_evictions(counters) {
         body.push_str("ember_reply_rows_evicted_total{reason=\"");
         body.push_str(reason);
@@ -2963,15 +2965,29 @@ pub(crate) fn push_session_store_suppressed_metrics(
     }
 }
 
+/// Split before decoding so escaped delimiters stay inside their component.
+/// The world front and the rank must agree on which request to reject.
+fn metrics_format(query: &str) -> Option<std::borrow::Cow<'_, str>> {
+    fn component(raw: &str) -> std::borrow::Cow<'_, str> {
+        if raw.contains('%') {
+            std::borrow::Cow::Owned(percent_decode(raw))
+        } else {
+            std::borrow::Cow::Borrowed(raw)
+        }
+    }
+
+    query.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (component(name) == "format").then(|| component(value))
+    })
+}
+
 /// Which `/metrics` document this request asked for. `format` is authoritative;
 /// `Accept` only chooses when no explicit format is present. An unknown explicit
 /// format is an error, not a fallback.
 pub(crate) fn metrics_wants_json(query: &str, headers: &str) -> std::result::Result<bool, String> {
-    let named = query
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("format="));
-    if let Some(format) = named {
-        return match format {
+    if let Some(format) = metrics_format(query) {
+        return match format.as_ref() {
             "json" => Ok(true),
             "prometheus" => Ok(false),
             other => Err(format!(
@@ -3645,6 +3661,36 @@ fn write_metrics_json_fields_with_readings(
                     push_u64_str(out, count);
                 }
             }
+        }
+        if let Some(tier) = prefix.overflow {
+            out.push_str(",\"ember_snapshot_overflow_rows{kind=\\\"exact\\\"}\":");
+            push_i64_str(out, tier.resident_exact);
+            out.push_str(",\"ember_snapshot_overflow_rows{kind=\\\"reply\\\"}\":");
+            push_i64_str(out, tier.resident_reply);
+            out.push_str(",\"ember_snapshot_overflow_rows_capacity\":");
+            push_i64_str(out, tier.rows);
+            out.push_str(",\"ember_snapshot_overflow_declared_rows\":");
+            push_i64_str(out, tier.declared);
+            out.push_str(",\"ember_snapshot_overflow_host_rows_capacity\":");
+            push_i64_str(out, tier.host_rows);
+            out.push_str(",\"ember_snapshot_overflow_host_rows\":");
+            push_i64_str(out, tier.resident_host);
+            out.push_str(",\"ember_snapshot_overflow_no_scratch_total{direction=\\\"store\\\"}\":");
+            push_u64_str(out, tier.no_scratch_stores);
+            out.push_str(",\"ember_snapshot_overflow_demotions_total\":");
+            push_u64_str(out, tier.demotions);
+            out.push_str(",\"ember_snapshot_overflow_host_demotions_total\":");
+            push_u64_str(out, tier.host_demotions);
+            out.push_str(",\"ember_snapshot_overflow_restores_total{kind=\\\"exact\\\"}\":");
+            push_u64_str(out, tier.restores_exact);
+            out.push_str(",\"ember_snapshot_overflow_restores_total{kind=\\\"reply\\\"}\":");
+            push_u64_str(out, tier.restores_reply);
+            out.push_str(",\"ember_snapshot_overflow_host_restores_total\":");
+            push_u64_str(out, tier.host_restores);
+            out.push_str(",\"ember_snapshot_overflow_evicted_total{kind=\\\"exact\\\"}\":");
+            push_u64_str(out, tier.evicted_exact);
+            out.push_str(",\"ember_snapshot_overflow_scratch_admissions_total\":");
+            push_u64_str(out, tier.scratch_admissions);
         }
     }
     true
@@ -4358,6 +4404,64 @@ fn render_metrics_json_with_readings(
                     );
                 }
             }
+        }
+        if let Some(tier) = prefix.overflow {
+            map.insert(
+                "ember_snapshot_overflow_rows{kind=\"exact\"}".to_owned(),
+                tier.resident_exact.into(),
+            );
+            map.insert(
+                "ember_snapshot_overflow_rows{kind=\"reply\"}".to_owned(),
+                tier.resident_reply.into(),
+            );
+            map.insert(
+                "ember_snapshot_overflow_rows_capacity".to_owned(),
+                tier.rows.into(),
+            );
+            map.insert(
+                "ember_snapshot_overflow_declared_rows".to_owned(),
+                tier.declared.into(),
+            );
+            map.insert(
+                "ember_snapshot_overflow_host_rows_capacity".to_owned(),
+                tier.host_rows.into(),
+            );
+            map.insert(
+                "ember_snapshot_overflow_host_rows".to_owned(),
+                tier.resident_host.into(),
+            );
+            map.insert(
+                "ember_snapshot_overflow_no_scratch_total{direction=\"store\"}".to_owned(),
+                tier.no_scratch_stores.into(),
+            );
+            map.insert(
+                "ember_snapshot_overflow_demotions_total".to_owned(),
+                tier.demotions.into(),
+            );
+            map.insert(
+                "ember_snapshot_overflow_host_demotions_total".to_owned(),
+                tier.host_demotions.into(),
+            );
+            map.insert(
+                "ember_snapshot_overflow_restores_total{kind=\"exact\"}".to_owned(),
+                tier.restores_exact.into(),
+            );
+            map.insert(
+                "ember_snapshot_overflow_restores_total{kind=\"reply\"}".to_owned(),
+                tier.restores_reply.into(),
+            );
+            map.insert(
+                "ember_snapshot_overflow_host_restores_total".to_owned(),
+                tier.host_restores.into(),
+            );
+            map.insert(
+                "ember_snapshot_overflow_evicted_total{kind=\"exact\"}".to_owned(),
+                tier.evicted_exact.into(),
+            );
+            map.insert(
+                "ember_snapshot_overflow_scratch_admissions_total".to_owned(),
+                tier.scratch_admissions.into(),
+            );
         }
     }
     body

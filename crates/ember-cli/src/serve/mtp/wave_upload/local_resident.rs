@@ -284,7 +284,7 @@ impl LocalStateBurstShadow {
             while take > 0 && pages[take - 1] == -1 {
                 take -= 1;
             }
-            let _ = evict_overlapping_overlays(&mut self.overlays, va, end);
+            let (union_lo, union_hi) = evict_overlapping_overlays(&mut self.overlays, va, end);
             insert_disjoint_overlay(
                 &mut self.overlays,
                 va,
@@ -293,6 +293,7 @@ impl LocalStateBurstShadow {
                     entries,
                 },
             );
+            self.record_evicted_holes(union_lo, union_hi, va, end);
         }
         diff
     }
@@ -428,14 +429,33 @@ impl LocalStateBurstShadow {
         if identical {
             return false;
         }
-        let _ = evict_overlapping_overlays(&mut self.overlays, va, end);
+        let (union_lo, union_hi) = evict_overlapping_overlays(&mut self.overlays, va, end);
         let entry = if is_live_state {
             LocalOverlayEntry::LiveState(ResidentValue::from_live_state_slice(bytes))
         } else {
             LocalOverlayEntry::RawBytes(ResidentValue::Bytes(bytes.to_vec()))
         };
         insert_disjoint_overlay(&mut self.overlays, va, entry);
+        self.record_evicted_holes(union_lo, union_hi, va, end);
         true
+    }
+
+    /// Record conservative `Cleared` overlays for any parts of a wider evicted
+    /// overlay that lie outside the new write `[va, end)`. Without these holes,
+    /// a later write touching one could fall back to stale `resident.committed`
+    /// bytes and elide or diff against the pre-burst value.
+    fn record_evicted_holes(&mut self, union_lo: u64, union_hi: u64, va: u64, end: u64) {
+        for (lo, hi) in [(union_lo, va), (end, union_hi)] {
+            if lo >= hi {
+                continue;
+            }
+            let Ok(len) = usize::try_from(hi - lo) else {
+                self.enabled = false;
+                self.overlays.clear();
+                return;
+            };
+            insert_disjoint_overlay(&mut self.overlays, lo, LocalOverlayEntry::Cleared(len));
+        }
     }
 }
 

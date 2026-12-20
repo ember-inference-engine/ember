@@ -912,7 +912,9 @@ mod tests {
         let mapped_path = dir.join("mapped.bin");
         let rows = BYTES.div_ceil(WEIGHT_ROW);
         let mapped = std::fs::File::create(&mapped_path).expect("mapped plane");
-        mapped.set_len(BYTES).expect("mapped plane length");
+        mapped
+            .set_len(rows * (WEIGHT_ROW + SCALE_ROW))
+            .expect("mapped plane length");
         drop(mapped);
         let source = RowSource::mapped(
             1,

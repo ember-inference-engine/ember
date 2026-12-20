@@ -16,6 +16,8 @@
 mod narrow_fault;
 #[path = "narrow_sa.rs"]
 mod narrow_sa;
+#[path = "narrow_split_helpers.rs"]
+mod narrow_split_helpers;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -120,7 +122,7 @@ fn collect_narrow_owned_rows(
 /// Drain any owned lane IDs cancelled post-barrier on a prior round (e.g.
 /// client TCP hang-up inside `publish_mtp_round`) into `outcomes` as
 /// `finished: true` so peer ranks release their `LiveMirror`s leak-free.
-fn append_deferred_retired_outcomes(
+pub(super) fn append_deferred_retired_outcomes(
     deferred: &mut Vec<u64>,
     outcomes: &mut Vec<NarrowStepOutcome>,
 ) {
@@ -392,14 +394,12 @@ pub(super) fn run_chained_narrow_split<O: NarrowSplitPhaseOps>(
 
     // Never hold two simultaneous Engram mailbox tickets across proposal and
     // verify when both consume Engram.
-    let prop_ticket = if prop_armed && verify_engram > 0 {
-        let sync_res = ops.sync_stream_and_finish_engram(true);
-        drop(prop_ticket);
-        sync_res?;
-        None
-    } else {
-        Some(prop_ticket)
-    };
+    let (prop_ticket, _) = narrow_split_helpers::settle_narrow_proposal_engram_ticket(
+        Some(prop_ticket),
+        prop_armed,
+        verify_engram,
+        || ops.sync_stream_and_finish_engram(true),
+    )?;
     let prop_still_armed = prop_ticket.as_ref().is_some_and(O::has_ticket);
 
     let verify_ticket = if prop_still_armed && verify_engram == 0 {
@@ -438,7 +438,7 @@ impl Serving {
     pub(super) fn sync_parked_checkpoints_if_dirty(&self, epoch: &mut DualModeEpochState) {
         let sig = self.cached_head_sig();
         if epoch.last_synced_cached_sig.as_ref() != Some(&sig) {
-            self.sync_parked_checkpoints_to_dual_mode(epoch);
+            self.sync_parked_checkpoints_published_only(epoch);
         }
     }
 
@@ -561,10 +561,7 @@ impl Serving {
         // Fast path: steady Narrow decode where every live lane is already
         // enrolled, no lane exited, and no stale map entries exist.
         if epoch.dual_mode.active_mode() == crate::dual_mode::ExecutionMode::Narrow
-            && epoch.pending_seed_by_lane.is_empty()
-            && epoch.enrolled_lanes.len() == epoch.narrow_slots_by_lane.len()
-            && epoch.mirrored_lanes.len() <= epoch.enrolled_lanes.len()
-            && epoch.narrow_mask_cache.len() <= epoch.enrolled_lanes.len()
+            && narrow_split_helpers::narrow_prune_fast_path_maps_clean(epoch)
         {
             let mut active_count = 0usize;
             let mut all_enrolled = true;
@@ -1144,7 +1141,7 @@ impl Serving {
         seq: i64,
         verify_engram_tokens: usize,
         verify_engram_live: usize,
-        mut prop_ticket: Option<crate::engram_delivery::EngramTicketGuard>,
+        prop_ticket: Option<crate::engram_delivery::EngramTicketGuard>,
         report_frame: usize,
         owned_completion_rows: Option<crate::session::CompletionRows>,
         want_survival: bool,
@@ -1152,6 +1149,8 @@ impl Serving {
         cohort_len: usize,
         trace_step: i64,
     ) -> std::result::Result<u64, (anyhow::Error, bool)> {
+        let mut prop_ticket =
+            self.settle_narrow_proposal_engram_before_verify(prop_ticket, verify_engram_tokens)?;
         let t_phase2 = Instant::now();
         let launch_events = self.arm_spec_launch_events();
         let verify_ticket = if prop_ticket.is_some() && verify_engram_tokens == 0 {
@@ -1345,7 +1344,7 @@ impl Serving {
         self.launch_gate_graph = None;
         self.launch_fingerprint = Some(fingerprint);
 
-        let midpoint_verifiers =
+        let mut midpoint_verifiers =
             self.narrow_split_midpoint_verifiers(proposal_graph, verify_graph, cohort.len());
 
         #[cfg(test)]
@@ -1376,7 +1375,7 @@ impl Serving {
         let t_round = Instant::now();
         host_trace::begin_round();
         let stage_graph = proposal_graph.unwrap_or(verify_graph);
-        let fallback_verify_named = self.narrow_verify_named(verify_graph, cohort.len())?;
+        let mut fallback_verify_named = self.narrow_verify_named(verify_graph, cohort.len())?;
         let execution_rows = self
             .narrow_catalog_for(verify_graph)
             .map(|c| c.execution_rows())
@@ -1470,6 +1469,20 @@ impl Serving {
                 return Err(err);
             }
         };
+
+        if let Some((_, ref verifiers)) = midpoint_verifiers {
+            if let Some(forced_packed) = narrow_split_helpers::narrow_pre_launch_forced_verify(
+                verifiers,
+                &stage_meta,
+                total_rows,
+                sa_ctx.is_some(),
+            ) {
+                if let Some(forced_ref) = verifiers.ref_by_packed(forced_packed) {
+                    fallback_verify_named = NarrowGraphHandle::Indexed(forced_ref);
+                    midpoint_verifiers = None;
+                }
+            }
+        }
 
         let builds_before = self.graph_builds;
         let mut sync_failed_unproven = false;
@@ -2442,19 +2455,22 @@ impl Serving {
                         chosen_verify_named.graph
                     };
                     let commit_res = if let Some(ref mut grammar) = lane.grammar {
-                        let mut step_fn = |tok: u32| -> Result<ember_core::grammar::GrammarStep> {
+                        let mut step_fn = |tok: u32| -> Result<bool> {
                             grammar
                                 .advance(&[tok])
                                 .map_err(|e| anyhow::anyhow!("{e}"))?;
                             if grammar.complete {
-                                Ok(ember_core::grammar::GrammarStep::Complete)
+                                Ok(true)
                             } else {
-                                Ok(ember_core::grammar::GrammarStep::Tokens(
-                                    grammar.launch_mask().to_vec(),
-                                ))
+                                if !grammar.launch_mask().iter().any(|&word| word != 0) {
+                                    anyhow::bail!(
+                                        "grammar returned an all-zero Tokens row instead of Complete"
+                                    );
+                                }
+                                Ok(false)
                             }
                         };
-                        sidecar.commit_with_grammar(
+                        sidecar.commit_with_grammar_flag(
                             &commit_graph,
                             meta.width,
                             &record,

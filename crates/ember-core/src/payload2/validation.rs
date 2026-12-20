@@ -1258,12 +1258,17 @@ fn validate_engram_catalog(
                         ))
                     })?;
                     payload.check_use_in(plane, &[1, 2], &payload.engram_descriptors)?;
-                    let expected = shard.rows
-                        * if label == "weights" {
-                            weight_row
-                        } else {
-                            scale_row
-                        };
+                    let row_bytes = if label == "weights" {
+                        weight_row
+                    } else {
+                        scale_row
+                    };
+                    let expected = shard.rows.checked_mul(row_bytes).ok_or_else(|| {
+                        Error::Manifest(format!(
+                            "Engram table {} partition {} {label} byte extent overflows u64",
+                            table.layer, shard.rank
+                        ))
+                    })?;
                     if plane.slice.nbytes != expected {
                         return Err(Error::Manifest(format!(
                             "Engram table {} partition {} {label} plane carries {} B; \
@@ -1308,7 +1313,12 @@ fn validate_engram_catalog(
                     Error::Manifest(format!("Engram table {} has no {label} plane", table.layer))
                 })?;
                 payload.check_use_in(plane, &[1, 2], &payload.engram_descriptors)?;
-                let expected = table.rows * row_bytes;
+                let expected = table.rows.checked_mul(row_bytes).ok_or_else(|| {
+                    Error::Manifest(format!(
+                        "Engram table {} {label} byte extent overflows u64",
+                        table.layer
+                    ))
+                })?;
                 if plane.slice.nbytes != expected {
                     return Err(Error::Manifest(format!(
                         "Engram table {} {label} plane carries {} B; {} row(s) require \
@@ -1323,9 +1333,21 @@ fn validate_engram_catalog(
                 )?;
             }
         }
+        let selected_weights = table.selected_rows.checked_mul(weight_row).ok_or_else(|| {
+            Error::Manifest(format!(
+                "Engram table {} selected weights byte extent overflows u64",
+                table.layer
+            ))
+        })?;
+        let selected_scales = table.selected_rows.checked_mul(scale_row).ok_or_else(|| {
+            Error::Manifest(format!(
+                "Engram table {} selected scales byte extent overflows u64",
+                table.layer
+            ))
+        })?;
         if table.selected_rows == 0
-            || table.selected_rows * weight_row != table.weights_bytes
-            || table.selected_rows * scale_row != table.scales_bytes
+            || selected_weights != table.weights_bytes
+            || selected_scales != table.scales_bytes
         {
             return Err(Error::Manifest(format!(
                 "Engram table {} selected plane geometry is incomplete: {} row(s), \
@@ -1473,10 +1495,16 @@ fn validate_engram_bindings(
                     table.encoding
                 ))
             })?;
+        let staged_rows = tokens.checked_mul(staged).ok_or_else(|| {
+            Error::Manifest(format!(
+                "{} token-by-staged-head row count overflows u64",
+                attribution.prefix(table.layer)
+            ))
+        })?;
         validate_engram_buffer(
             weight_buffer,
             "uint8",
-            &[tokens * staged, weight_row],
+            &[staged_rows, weight_row],
             1,
             table.layer,
             "weights",
@@ -1484,7 +1512,7 @@ fn validate_engram_bindings(
         validate_engram_buffer(
             scale_buffer,
             "uint8",
-            &[tokens * staged, scale_row],
+            &[staged_rows, scale_row],
             1,
             table.layer,
             "scales",
@@ -1525,10 +1553,16 @@ fn validate_engram_bindings(
                     &table.request_buffer,
                 ))
             })?;
+            let request_rows = staged_rows.checked_add(1).ok_or_else(|| {
+                Error::Manifest(format!(
+                    "{} request buffer row count overflows u64",
+                    attribution.prefix(table.layer)
+                ))
+            })?;
             validate_engram_buffer(
                 request,
                 "int64",
-                &[tokens * staged + 1],
+                &[request_rows],
                 8,
                 table.layer,
                 "requests",
@@ -1558,27 +1592,41 @@ fn validate_engram_bindings(
             // Row ids, then the count and sequence words: at least one id slot,
             // at most one per staged row.
             let slots = prefetch.shape.first().copied().unwrap_or(0);
+            let max_slots = staged_rows.checked_add(2).ok_or_else(|| {
+                Error::Manifest(format!(
+                    "{} prefetch buffer row bound overflows u64",
+                    attribution.prefix(table.layer)
+                ))
+            })?;
             if prefetch.dtype != "int64"
                 || prefetch.shape.len() != 1
                 || prefetch.strides != [1]
                 || prefetch.nbytes != slots.saturating_mul(8)
-                || !(3..=(tokens * staged).saturating_add(2)).contains(&slots)
+                || !(3..=max_slots).contains(&slots)
             {
                 return Err(Error::Manifest(format!(
                     "Engram table {} prefetch buffer {name} is {} {:?} ({} B); \
-                     expected int64 [3..={}]",
+                     expected int64 [3..={max_slots}]",
                     table.layer,
                     prefetch.dtype,
                     prefetch.shape,
-                    prefetch.nbytes,
-                    (tokens * staged).saturating_add(2)
+                    prefetch.nbytes
                 )));
             }
             validate_engram_mailbox(&alloc_by_name, prefetch, "prefetch", attribution)?;
         }
         if planned.token_map.is_empty() {
             for graph in &consumers {
-                let bytes = packed_tokens(graph) * staged * 8;
+                let bytes = packed_tokens(graph)
+                    .checked_mul(staged)
+                    .and_then(|rows| rows.checked_mul(8))
+                    .ok_or_else(|| {
+                        Error::Manifest(format!(
+                            "{} bytes required by {} overflow u64",
+                            attribution.prefix(table.layer),
+                            graph.name
+                        ))
+                    })?;
                 if !graph
                     .input_bindings
                     .iter()

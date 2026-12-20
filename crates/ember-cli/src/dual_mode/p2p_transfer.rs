@@ -379,6 +379,9 @@ pub(crate) fn plan_wide_peer_hydration_with_source(
 
     let whole_blocks = checkpoint.block_digests.len();
     let has_trailing_tail_page = checkpoint.page_ids.len() > whole_blocks;
+    let has_snapshot_tail = !checkpoint
+        .parked_tokens
+        .is_multiple_of(geometry.page_tokens);
     let total_pages = checkpoint.page_ids.len();
 
     let mut cached_binds = Vec::new();
@@ -405,7 +408,13 @@ pub(crate) fn plan_wide_peer_hydration_with_source(
         });
     }
 
-    let needed_pages = page_copies.len();
+    // A snapshot checkpoint's partial tail KV page is packed inside its
+    // snapshot row, so it is not copied by this point-to-point plan; `restore*`
+    // still unpacks it into one freshly leased page on `dst_rank`. Reserve that
+    // page in headroom accounting unless `page_ids` already has an explicit
+    // trailing tail page that is being copied above.
+    let tail_restore_pages = usize::from(has_snapshot_tail && !has_trailing_tail_page);
+    let needed_pages = page_copies.len().saturating_add(tail_restore_pages);
     if dst_free_pages < needed_pages.saturating_add(policy.min_free_pages_headroom) {
         return Ok(WidePeerHydrationDecision::Decline(
             WidePeerHydrationRejection::InsufficientHeadroom {
@@ -668,6 +677,28 @@ fn rollback_resources<R: PeerMirrorResources>(
     }
 }
 
+/// Drain any submitted DMA before releasing destination pages/pins on an error
+/// path. If `stream_sync` itself fails, DMA completion is unproven, so rollback
+/// is withheld (the caller's pages/pins stay leased) instead of freeing memory
+/// that an in-flight copy may still read or write.
+fn drain_and_rollback_resources<B: PeerCopyBackend, R: PeerMirrorResources>(
+    backend: &B,
+    dst_rank: usize,
+    dst_stream: u64,
+    submitted_any: bool,
+    resources: &mut R,
+    allocated_pages: &[(usize, Option<BlockDigest>, u32)],
+    pinned_blocks: &[(usize, BlockDigest, u32)],
+) -> Result<()> {
+    if submitted_any {
+        backend
+            .stream_sync(dst_rank, dst_stream)
+            .context("draining destination stream before rollback")?;
+    }
+    rollback_resources(resources, dst_rank, allocated_pages, pinned_blocks);
+    Ok(())
+}
+
 /// Execute a validated [`PointToPointTransferPlan`] from `plan.src_rank` to
 /// `plan.dst_rank` over `dst_stream`.
 ///
@@ -678,7 +709,8 @@ fn rollback_resources<R: PeerMirrorResources>(
 ///   [`coalesce_peer_page_copies`].
 /// - On any pin, allocation, VA, DMA, or sync/event error, drains `dst_stream`
 ///   if any copy was submitted and rolls back 100% of acquired pins and
-///   allocated pages with zero leaks.
+///   allocated pages with zero leaks. If that drain itself fails, rollback is
+///   withheld instead of freeing memory under possibly active DMA.
 pub(crate) fn execute_point_to_point_transfer<B, R>(
     plan: &PointToPointTransferPlan,
     memory: &PeerMemoryTable,
@@ -916,10 +948,20 @@ where
             op.src_ctx,
             op.bytes,
         ) {
-            if submitted_any {
-                let _ = backend.stream_sync(plan.dst_rank, dst_stream);
+            if let Err(drain_err) = drain_and_rollback_resources(
+                backend,
+                plan.dst_rank,
+                dst_stream,
+                submitted_any,
+                resources,
+                &allocated_pages,
+                &pinned_blocks,
+            ) {
+                return Err(drain_err.context(format!(
+                    "point-to-point transfer {} withheld rollback after: {err:#}",
+                    plan.transfer_id
+                )));
             }
-            rollback_resources(resources, plan.dst_rank, &allocated_pages, &pinned_blocks);
             return Err(err);
         }
         submitted_any = true;
@@ -968,10 +1010,20 @@ where
             ),
         };
         if let Err(err) = copy_res {
-            if submitted_any {
-                let _ = backend.stream_sync(plan.dst_rank, dst_stream);
+            if let Err(drain_err) = drain_and_rollback_resources(
+                backend,
+                plan.dst_rank,
+                dst_stream,
+                submitted_any,
+                resources,
+                &allocated_pages,
+                &pinned_blocks,
+            ) {
+                return Err(drain_err.context(format!(
+                    "point-to-point transfer {} withheld rollback after: {err:#}",
+                    plan.transfer_id
+                )));
             }
-            rollback_resources(resources, plan.dst_rank, &allocated_pages, &pinned_blocks);
             return Err(err);
         }
         submitted_any = true;
@@ -991,10 +1043,20 @@ where
             src_ctx,
             bytes,
         ) {
-            if submitted_any {
-                let _ = backend.stream_sync(plan.dst_rank, dst_stream);
+            if let Err(drain_err) = drain_and_rollback_resources(
+                backend,
+                plan.dst_rank,
+                dst_stream,
+                submitted_any,
+                resources,
+                &allocated_pages,
+                &pinned_blocks,
+            ) {
+                return Err(drain_err.context(format!(
+                    "point-to-point transfer {} withheld rollback after: {err:#}",
+                    plan.transfer_id
+                )));
             }
-            rollback_resources(resources, plan.dst_rank, &allocated_pages, &pinned_blocks);
             return Err(err);
         }
         submitted_any = true;
@@ -1010,10 +1072,20 @@ where
         }
     };
     if let Err(err) = sync_result {
-        if submitted_any {
-            let _ = backend.stream_sync(plan.dst_rank, dst_stream);
+        if let Err(drain_err) = drain_and_rollback_resources(
+            backend,
+            plan.dst_rank,
+            dst_stream,
+            submitted_any,
+            resources,
+            &allocated_pages,
+            &pinned_blocks,
+        ) {
+            return Err(drain_err.context(format!(
+                "point-to-point transfer {} withheld rollback after: {err:#}",
+                plan.transfer_id
+            )));
         }
-        rollback_resources(resources, plan.dst_rank, &allocated_pages, &pinned_blocks);
         return Err(err);
     }
 
@@ -1048,7 +1120,6 @@ where
 #[must_use]
 pub(crate) struct AsyncWidePeerHydrationInFlight {
     dm: std::sync::Arc<DualModeWorldState>,
-    #[cfg_attr(not(test), allow(dead_code))]
     receipt: Option<PointToPointTransferReceipt>,
     hit_tokens: usize,
     saved_tokens: usize,
@@ -1076,7 +1147,6 @@ impl AsyncWidePeerHydrationInFlight {
     /// Call once the recorded GPU completion event has signaled: commits hit
     /// and byte telemetry, releases the owner-rank reader pin, and returns the
     /// transfer receipt.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn complete(mut self) -> PointToPointTransferReceipt {
         self.settled = true;
         let receipt = self
@@ -1391,6 +1461,7 @@ mod tests {
         inner: MockVramPeerBackend,
         fail_copy_at: Option<usize>,
         fail_event_record: bool,
+        fail_stream_sync: bool,
         copy_calls: AtomicUsize,
         sync_calls: AtomicUsize,
         recorded_events: Mutex<Vec<(usize, u64, u64)>>,
@@ -1402,6 +1473,7 @@ mod tests {
                 inner: MockVramPeerBackend::from_memory(memory),
                 fail_copy_at: None,
                 fail_event_record: false,
+                fail_stream_sync: false,
                 copy_calls: AtomicUsize::new(0),
                 sync_calls: AtomicUsize::new(0),
                 recorded_events: Mutex::new(Vec::new()),
@@ -1459,6 +1531,9 @@ mod tests {
 
         fn stream_sync(&self, rank: usize, stream: u64) -> Result<()> {
             self.sync_calls.fetch_add(1, Ordering::Relaxed);
+            if self.fail_stream_sync {
+                bail!("injected stream_sync failure");
+            }
             self.inner.stream_sync(rank, stream)
         }
 
@@ -1589,6 +1664,69 @@ mod tests {
                 .read_bytes(dst_state_ctx, dst_state_va, state_bytes),
             state_payload
         );
+    }
+
+    #[test]
+    fn wide_peer_hydration_headroom_counts_snapshot_tail_restore_page() {
+        let geom = TransferGeometry {
+            page_tokens: 128,
+            ..TransferGeometry::default()
+        };
+        let blocks: Vec<BlockDigest> = (0..6).map(digest).collect();
+        let cp = ParkedCheckpoint {
+            checkpoint_id: 11,
+            owner_rank: 0,
+            parked_tokens: 6 * 128 + 37,
+            block_digests: blocks,
+            tail_tokens: (0..37).map(|i| 1_000 + i).collect(),
+            page_ids: (0..6).collect(),
+            has_snapshot_row: true,
+        };
+        let empty = BTreeSet::new();
+        let policy = WidePeerHydrationPolicy {
+            min_free_pages_headroom: 0,
+            ..WidePeerHydrationPolicy::default()
+        };
+
+        // Six whole pages are DMA-copied, and `restore*` needs one additional
+        // fresh page to unpack the 37-token snapshot tail. Six free pages must
+        // therefore decline as insufficient headroom rather than report only
+        // the six copied pages.
+        assert_eq!(
+            plan_wide_peer_hydration(&cp, Some(2), 1, 3, 4, 0, &empty, 6, geom, policy,).unwrap(),
+            WidePeerHydrationDecision::Decline(WidePeerHydrationRejection::InsufficientHeadroom {
+                needed_pages: 7,
+                free_pages: 6,
+                min_headroom: 0,
+            })
+        );
+
+        let WidePeerHydrationDecision::Hydrate { plan, .. } =
+            plan_wide_peer_hydration(&cp, Some(2), 1, 3, 4, 0, &empty, 7, geom, policy).unwrap()
+        else {
+            panic!("7 free pages must cover 6 whole-page copies plus the snapshot tail page");
+        };
+        assert_eq!(plan.copied_pages(), 6);
+        assert_eq!(plan.total_pages, 6);
+        assert_eq!(
+            plan.state_row,
+            PeerStateRowTransfer::SnapshotRow {
+                src_row: 2,
+                dst_row: 3,
+            }
+        );
+
+        // Page-aligned checkpoints have no snapshot tail page to unpack.
+        let aligned = ParkedCheckpoint {
+            parked_tokens: 6 * 128,
+            tail_tokens: Vec::new(),
+            ..cp.clone()
+        };
+        assert!(matches!(
+            plan_wide_peer_hydration(&aligned, Some(2), 1, 3, 4, 0, &empty, 6, geom, policy,)
+                .unwrap(),
+            WidePeerHydrationDecision::Hydrate { .. }
+        ));
     }
 
     #[test]
@@ -1965,6 +2103,27 @@ mod tests {
         .is_err());
         assert_eq!(res.pin_calls, 0);
         assert_eq!(res.alloc_calls, 0);
+
+        // Case 6: copy failure whose rollback stream drain also fails withholds
+        // all destination pages/pins instead of freeing under unproven DMA.
+        let mut drain_fail_backend = InstrumentedBackend::new(&memory);
+        drain_fail_backend.fail_copy_at = Some(3);
+        drain_fail_backend.fail_stream_sync = true;
+        let mut drain_res = MockResources::new(4, 10, 10);
+        drain_res.insert_cached(2, blocks[0], 0);
+        drain_res.insert_cached(2, blocks[1], 1);
+        assert!(execute_point_to_point_transfer(
+            &plan,
+            &memory,
+            1,
+            PeerTransferSync::RecordEvent(9),
+            &drain_fail_backend,
+            &mut drain_res,
+        )
+        .is_err());
+        assert_eq!(drain_fail_backend.sync_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(drain_res.active_pins(), 2);
+        assert_eq!(drain_res.active_allocs(), 2);
     }
 
     #[test]

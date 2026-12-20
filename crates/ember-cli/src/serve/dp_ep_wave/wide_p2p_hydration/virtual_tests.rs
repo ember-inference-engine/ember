@@ -1087,3 +1087,90 @@ fn wide_peer_hydration_fast_exits_lazily_and_dedups_resident_lookup_on_no_candid
         "matched peer candidate must construct dst_cached_blocks exactly once"
     );
 }
+
+#[test]
+fn wide_peer_hydration_reuses_cached_resident_lookup_on_speculative_only_mtp_boot() {
+    use crate::session_cache::BlockChain;
+
+    let (world, table, backend) = make_mock_world(4);
+    let dm = world.dual_mode_arc().expect("dual mode");
+    let mut r0 = make_wide_serving(0, &world, true);
+    let mut r1 = make_wide_serving(1, &world, true);
+    // Match DSV41 speculative-only MTP production boots where
+    // `requires_spec_checkpoint` returns `true` for every cohort.
+    r1.dense_decode = false;
+    r1.mtp_catalog = Some(
+        crate::serve::sim4::SimWideSpec::rehearsal()
+            .catalogue
+            .with_sampler(crate::mtp_serve::SpecSampler::GatheredLogits),
+    );
+    assert!(r1.speculative_only());
+    assert!(r1.requires_spec_checkpoint(1, false, false));
+
+    let short_peer: Vec<u32> = (0..(2 * PAGE_TOKENS) as u32).map(|i| 10_000 + i).collect();
+    let _ =
+        park_checkpoint_with_vram_pattern(&mut r0, &table, &backend, &short_peer, 8, None, 0x11);
+    assert_eq!(dm.max_wide_peer_snapshot_tokens(1), 2 * PAGE_TOKENS);
+
+    let local_prefix: Vec<u32> = (0..(4 * PAGE_TOKENS) as u32).map(|i| 20_000 + i).collect();
+    let _ =
+        park_checkpoint_with_vram_pattern(&mut r1, &table, &backend, &local_prefix, 8, None, 0x22);
+    let mut prompt_a = local_prefix.clone();
+    prompt_a.extend((0..(10 * PAGE_TOKENS) as u32).map(|i| 900_000 + i));
+    let mut input_a = make_text_input(prompt_a.clone(), None);
+    input_a.budget = 16;
+
+    let boot = r1.prefix_boot.as_ref().expect("boot").clone();
+    let render = prefix_render(input_a.reasoning_expected, &r1.render);
+    let local_domain = boot
+        .key_with_salt(Vec::new(), render, input_a.cache_salt)
+        .domain_digest();
+    let precomputed_local = Arc::new(BlockChain::new(PAGE_TOKENS, local_domain, &prompt_a));
+    let (conn, _client) = crate::serve::tests::pair();
+    let prepared = Box::new(crate::serve::admit::PreparedBatchJoin {
+        conn,
+        lane: crate::serve::BatchLane {
+            input: input_a,
+            session: None,
+            req: Arc::new(serde_json::json!({})),
+            reply: crate::serve::LaneReply::Chat,
+            stamp: crate::serve::RequestStamp { fixed: None },
+            precomputed_local_chain: Some(precomputed_local),
+            precomputed_dm_chain: None,
+        },
+        internal_self_test_lane: false,
+        enqueued_at: None,
+    });
+
+    let builds_before = r1.metrics.session_index_builds;
+    let (hydrated, cached_lookup) = r1.try_hydrate_wide_peer_prefix_for_lane(&prepared.lane, &[]);
+    assert!(!hydrated);
+    let cached_lookup = cached_lookup.expect("cached resident lookup");
+    assert!(
+        cached_lookup.dense_reader,
+        "CachedResidentLookup must capture requires_spec_checkpoint=true on speculative-only MTP boots"
+    );
+    assert_eq!(r1.metrics.session_index_builds, builds_before + 1);
+
+    let mut lives = Vec::new();
+    let admitted = r1
+        .admit_prepared_dp_ep_join_with_lookup(
+            prepared,
+            0,
+            &mut lives,
+            true,
+            false,
+            Some(cached_lookup),
+        )
+        .expect("admit with reused lookup");
+    let lane = match admitted {
+        crate::serve::admit::PreparedBatchAdmission::Lane(lane) => lane,
+        _ => panic!("expected admitted lane"),
+    };
+    assert_eq!(lane.resume.prefix_len, local_prefix.len());
+    assert_eq!(
+        r1.metrics.session_index_builds,
+        builds_before + 1,
+        "speculative-only MTP admission must reuse CachedResidentLookup with zero duplicate resident_prefix_lookup"
+    );
+}

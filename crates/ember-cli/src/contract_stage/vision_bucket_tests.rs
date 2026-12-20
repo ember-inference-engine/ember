@@ -160,6 +160,53 @@ fn the_v6_gemma4_layout_eleven_profile_is_read() {
     );
 }
 
+/// A package-controlled Gemma 4 geometry must fail closed before the processor
+/// multiplies `pool^2 * max_soft_tokens * patch^2` or stages a patch matrix.
+/// The legacy f2.f9 profile reaches `preprocess_image` directly; a v6
+/// `PatchMergeImageSettings` profile whose declared max_pixels implies an
+/// overflowing budget is refused by `Gemma4::from_patch_merge` itself.
+#[test]
+fn gemma4_profiles_with_overflowing_geometry_are_refused() {
+    let mut pkg = package(
+        &[261, 1026, 4104],
+        &["vision261", "vision1026", "vision4104"],
+    );
+    pkg.model.frontend.image_layout = Some(9);
+    pkg.frontend = ember_core::FrontendSettings {
+        image: Some(ember_core::ImageSettings {
+            gemma4: Some(ember_core::contract::Gemma4Image {
+                patch: 16,
+                pool: 3,
+                max_soft_tokens: u64::MAX / 2,
+                image_token_id: None,
+                boi_token_id: None,
+                eoi_token_id: None,
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let geometry = image_geometry(&pkg).unwrap().expect("Gemma 4 front end");
+    let err = preprocess_image(&pkg, &[0u8; 3], 1, 1, Some(geometry), (0, 0))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Gemma 4"), "{err}");
+
+    let huge = ember_core::Gemma4 {
+        patch: 16,
+        pool: 3,
+        max_soft_tokens: usize::MAX / 2,
+    };
+    assert!(
+        ember_core::preprocess_gemma4(&[0u8; 3], 1, 1, huge, 261).is_err(),
+        "direct preprocess_gemma4 rejects the overflowing profile"
+    );
+    assert!(
+        ember_core::Gemma4::from_patch_merge(16, u64::MAX, 9).is_none(),
+        "from_patch_merge rejects a budget that overflows the staging bound"
+    );
+}
+
 /// Layouts with no implemented preprocessor (2 Mimo, 3 DeepSeek V4,
 /// 4 Moonvit, 5 Step, 6 Radio) must name the layout instead of returning
 /// `None` — `None` is the Qwen processor, and preprocessing one of those
@@ -379,6 +426,30 @@ fn the_v6_siglip_layout_ten_uses_its_declared_geometry() {
     assert_eq!((v.num_patches, v.image_tokens), (1024, 64));
 }
 
+/// A declared side whose patch grid overflows `usize` (or exceeds the
+/// 64 Mi-pixel staging bound) must be refused while reading the profile, not
+/// panic or wrap in `(side / patch)^2` and then fail inside preprocessing.
+#[test]
+fn a_layout_ten_siglip_profile_with_an_overflowing_grid_fails_closed() {
+    let mut pkg = package(&[1024], &["vision1024"]);
+    pkg.model.frontend.image_layout = Some(10);
+    let huge_side = (usize::MAX as u64 / 14) * 14;
+    pkg.frontend = ember_core::FrontendSettings {
+        image: Some(ImageSettings {
+            siglip: Some(SiglipImage {
+                image_size: huge_side,
+                patch: 14,
+                image_token_id: Some(262_144),
+                image_seq_length: 64,
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let err = image_geometry(&pkg).unwrap_err().to_string();
+    assert!(err.contains("64 Mi-pixel"), "{err}");
+}
+
 /// The pinned upstream contract requires patch 14, non-zero min_pixels,
 /// finite means, finite positive stds and distinct tokens. Identity
 /// normalisation is not required; a CLIP profile is valid.
@@ -569,6 +640,29 @@ fn a_layout_ten_package_without_a_profile_fails_closed() {
         err.contains("is missing its f2.f10 profile"),
         "unexpected refusal: {err}"
     );
+}
+
+/// The f2.f10 SigLIP profile must carry its image token id (field 3); a
+/// profile that omits it must not fall back to the model or default image
+/// token after boot.
+#[test]
+fn a_layout_ten_profile_without_an_image_token_fails_closed() {
+    let mut pkg = package(&[1024], &["vision1024"]);
+    pkg.model.frontend.image_layout = Some(10);
+    pkg.frontend = ember_core::FrontendSettings {
+        image: Some(ImageSettings {
+            siglip: Some(SiglipImage {
+                image_size: 448,
+                patch: 14,
+                image_token_id: None,
+                image_seq_length: 64,
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let err = image_geometry(&pkg).unwrap_err().to_string();
+    assert!(err.contains("image_token_id"), "unexpected refusal: {err}");
 }
 
 /// A package that ships only the largest bucket still covers smaller

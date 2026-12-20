@@ -176,11 +176,23 @@ pub(crate) struct ReplySnapshotBurstArena {
     shared_zero: Option<(usize, usize)>,
     shared_ones: Option<(usize, usize)>,
     unsynced: bool,
+    /// Persistent completion event recorded on `Serving::stream` after an
+    /// asynchronous DP-EP decode-end reply snapshot burst; lazily created and
+    /// destroyed on clean `Serving::drop`.
+    reply_snapshot_event: Option<u64>,
+    /// In-flight asynchronous DP-EP decode-end reply snapshot burst executing
+    /// on `Serving::stream` across wave boundaries.
+    pending_async_reply: Option<Box<crate::serve::reply_continue::PendingAsyncReplyBurst>>,
+    #[cfg(test)]
+    async_reply_test: Option<std::sync::Arc<crate::serve::reply_continue::AsyncReplyTestControl>>,
 }
 
 impl Drop for ReplySnapshotBurstArena {
     fn drop(&mut self) {
         if self.unsynced {
+            if let Some(mut pending) = self.pending_async_reply.take() {
+                pending.leak_unproven_leases_for_stop();
+            }
             if let Some(upload) = self.upload.take() {
                 std::mem::forget(upload);
             }
@@ -207,6 +219,63 @@ impl ReplySnapshotBurstArena {
     #[inline]
     pub(crate) fn mark_synced(&mut self) {
         self.unsynced = false;
+    }
+
+    #[inline]
+    pub(crate) fn event(&self) -> Option<u64> {
+        self.reply_snapshot_event
+    }
+
+    #[inline]
+    pub(crate) fn set_event(&mut self, event: u64) {
+        self.reply_snapshot_event = Some(event);
+    }
+
+    #[inline]
+    pub(crate) fn take_event(&mut self) -> Option<u64> {
+        self.reply_snapshot_event.take()
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_async(&self) -> bool {
+        self.pending_async_reply.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn pending_async(
+        &self,
+    ) -> Option<&crate::serve::reply_continue::PendingAsyncReplyBurst> {
+        self.pending_async_reply.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn install_pending_async(
+        &mut self,
+        pending: Box<crate::serve::reply_continue::PendingAsyncReplyBurst>,
+    ) {
+        self.pending_async_reply = Some(pending);
+    }
+
+    #[inline]
+    pub(crate) fn take_pending_async(
+        &mut self,
+    ) -> Option<Box<crate::serve::reply_continue::PendingAsyncReplyBurst>> {
+        self.pending_async_reply.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_async_reply_test(
+        &mut self,
+        ctrl: std::sync::Arc<crate::serve::reply_continue::AsyncReplyTestControl>,
+    ) {
+        self.async_reply_test = Some(ctrl);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn async_reply_test(
+        &self,
+    ) -> Option<std::sync::Arc<crate::serve::reply_continue::AsyncReplyTestControl>> {
+        self.async_reply_test.clone()
     }
 
     #[cfg(test)]

@@ -1545,6 +1545,7 @@ impl DpRankAssigner {
                     (
                         self.is_kv_tight(r),
                         any_below_bucket_all && self.active_lanes[r] >= target_bucket,
+                        self.is_heavy_prefill_rank(r),
                         self.active_lanes[r],
                         r != last_rank,
                         self.recent_owned[r],
@@ -2088,7 +2089,7 @@ impl DpRankAssigner {
                     (
                         self.is_kv_tight(r),
                         any_below_bucket && self.active_lanes[r] >= target_bucket,
-                        self.active_cold_pages[r] >= HEAVY_COLD_PREFILL_PAGES,
+                        self.is_heavy_prefill_rank(r),
                         self.active_lanes[r],
                         r != last_rank,
                         self.recent_owned[r],

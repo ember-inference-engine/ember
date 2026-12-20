@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 
+use super::transfer_index::SnapshotPageAliasIndex as SnapshotAliasIndex;
 use super::{
     dual_mode_lane_id, lane_device_eos_count, lane_remaining_budget, next_prefill_report,
     DualModeEpochState, Live, ResolvedPageCopy, Serving,
@@ -100,122 +101,6 @@ impl NarrowJoinWaveDedup {
         }
         for digest in self.seeded_digests {
             serving.peer_block_cache.remove_if_unpinned(digest);
-        }
-    }
-}
-
-/// Compact precomputed lookup index over `Serving::snapshot_pages` for one
-/// `plan_narrow_join_page_copies` call, avoiding repeated `O(|snapshot_pages|)`
-/// linear scans per hydrated block.
-enum SnapshotAliasIndex {
-    Empty,
-    InlineBitset {
-        base: u32,
-        end: u32,
-        words: [u64; 64],
-    },
-    HeapBitset {
-        base: u32,
-        end: u32,
-        words: Vec<u64>,
-    },
-    SortedIntervals(Vec<(u32, u32)>),
-}
-
-impl SnapshotAliasIndex {
-    const INLINE_SPAN: u64 = 4096;
-    const HEAP_SPAN: u64 = 65_536;
-
-    fn from_ranges(ranges: &[std::ops::Range<u32>]) -> Self {
-        let mut min_start = u32::MAX;
-        let mut max_end = 0u32;
-        let mut non_empty = 0usize;
-        for r in ranges {
-            if r.start < r.end {
-                min_start = min_start.min(r.start);
-                max_end = max_end.max(r.end);
-                non_empty += 1;
-            }
-        }
-        if non_empty == 0 {
-            return Self::Empty;
-        }
-        let span = u64::from(max_end) - u64::from(min_start);
-        if span <= Self::INLINE_SPAN {
-            let mut words = [0u64; 64];
-            for r in ranges {
-                if r.start < r.end {
-                    for p in r.start..r.end {
-                        let off = (p - min_start) as usize;
-                        words[off >> 6] |= 1u64 << (off & 63);
-                    }
-                }
-            }
-            return Self::InlineBitset {
-                base: min_start,
-                end: max_end,
-                words,
-            };
-        }
-        if span <= Self::HEAP_SPAN {
-            let word_count = (span as usize).div_ceil(64);
-            let mut words = vec![0u64; word_count];
-            for r in ranges {
-                if r.start < r.end {
-                    for p in r.start..r.end {
-                        let off = (p - min_start) as usize;
-                        words[off >> 6] |= 1u64 << (off & 63);
-                    }
-                }
-            }
-            return Self::HeapBitset {
-                base: min_start,
-                end: max_end,
-                words,
-            };
-        }
-        let mut intervals: Vec<(u32, u32)> = Vec::with_capacity(non_empty);
-        for r in ranges {
-            if r.start < r.end {
-                intervals.push((r.start, r.end));
-            }
-        }
-        intervals.sort_unstable();
-        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(intervals.len());
-        for (start, end) in intervals {
-            if let Some(last) = merged.last_mut() {
-                if start <= last.1 {
-                    last.1 = last.1.max(end);
-                    continue;
-                }
-            }
-            merged.push((start, end));
-        }
-        Self::SortedIntervals(merged)
-    }
-
-    #[inline]
-    fn contains(&self, pid: u32) -> bool {
-        match self {
-            Self::Empty => false,
-            Self::InlineBitset { base, end, words } => {
-                if pid < *base || pid >= *end {
-                    return false;
-                }
-                let off = (pid - *base) as usize;
-                (words[off >> 6] & (1u64 << (off & 63))) != 0
-            }
-            Self::HeapBitset { base, end, words } => {
-                if pid < *base || pid >= *end {
-                    return false;
-                }
-                let off = (pid - *base) as usize;
-                (words[off >> 6] & (1u64 << (off & 63))) != 0
-            }
-            Self::SortedIntervals(intervals) => {
-                let pos = intervals.partition_point(|&(start, _)| start <= pid);
-                pos > 0 && pid < intervals[pos - 1].1
-            }
         }
     }
 }
@@ -952,6 +837,10 @@ impl Serving {
                 }
             }
             self.sweep_done_lanes(lives, first_error);
+            super::narrow_split::append_deferred_retired_outcomes(
+                &mut epoch.deferred_retired_lanes,
+                &mut my_outcomes,
+            );
             let batch = epoch.dual_mode.exchange_outcomes(
                 self.rank,
                 DualModeOutcomeReport {
@@ -1207,6 +1096,10 @@ impl Serving {
             my_masks.push((item.lane_id, mask));
         }
         self.sweep_done_lanes(lives, first_error);
+        super::narrow_split::append_deferred_retired_outcomes(
+            &mut epoch.deferred_retired_lanes,
+            &mut my_outcomes,
+        );
 
         let batch = epoch.dual_mode.exchange_outcomes(
             self.rank,

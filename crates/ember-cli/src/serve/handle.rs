@@ -539,6 +539,12 @@ impl Serving {
                 if serving.context_dead && !shutdown::requested() {
                     record_error(conn, &mut serving.metrics);
                 }
+                // The poll front answers a one-shot probe with this gate; the
+                // dispatch path (a pipelined probe, or a direct handle) must
+                // publish the same 503 until the boot self-test is ok, while
+                // keeping shutdown, a dead context and a drain as the earlier
+                // answers they already are.
+                let starting = super::self_test::health_answer(serving.self_test.as_deref());
                 if crate::rank_group::installed().is_none() {
                     // The public contract (`serve/drain.rs`): the same answer
                     // the front writes for a one-shot probe.
@@ -548,6 +554,11 @@ impl Serving {
                             serving.self_test.as_deref(),
                         )
                     });
+                    let answer = if answer.status == "200 OK" {
+                        starting.unwrap_or(answer)
+                    } else {
+                        answer
+                    };
                     if answer.retry_after.is_some() {
                         conn.write_error_retry(answer.status, &answer.body, answer.retry_after);
                     } else {
@@ -564,6 +575,12 @@ impl Serving {
                         "503 Service Unavailable",
                         &health_unavailable_body().to_string(),
                     );
+                } else if let Some(answer) = starting {
+                    if answer.retry_after.is_some() {
+                        conn.write_error_retry(answer.status, &answer.body, answer.retry_after);
+                    } else {
+                        conn.reply(answer.status, &answer.body);
+                    }
                 } else {
                     conn.reply(
                         "200 OK",

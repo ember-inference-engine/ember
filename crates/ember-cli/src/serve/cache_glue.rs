@@ -744,12 +744,30 @@ impl Serving {
             && !has_media
             && cache_boundary > prefix_len
             && self.snapshot_row_storable(snapshot_slot);
-        // A hit restored from a reply leaf (`--reply-continue`): once this
-        // turn's exact end is its child, the leaf folds into it.
-        let continued_reply = self
-            .cached
-            .iter()
-            .any(|entry| entry.slot == prefix_slot && entry.is_reply());
+        // One O(1) slot lookup serves all three per-hit source predicates
+        // below; the single-pass linear fallback preserves exact `.any`/`.find`
+        // semantics for an unsynced index or a ring with duplicate slots.
+        let (continued_reply, source_chained, source_seq) = match self
+            .resident_chain_index
+            .try_find_slot_deque_index(&self.cached, prefix_slot)
+        {
+            Some(Some(index)) => match self.cached.get(index) {
+                Some(entry) => (entry.is_reply(), entry.in_chain(), Some(entry.seq)),
+                None => (false, false, None),
+            },
+            Some(None) => (false, false, None),
+            None => {
+                let mut reply = false;
+                let mut chained = false;
+                let mut seq = None;
+                for entry in self.cached.iter().filter(|e| e.slot == prefix_slot) {
+                    reply |= entry.is_reply();
+                    chained |= entry.in_chain();
+                    seq.get_or_insert(entry.seq);
+                }
+                (reply, chained, seq)
+            }
+        };
         let mut extended = false;
         if attempted {
             let store_span = session_store_span_at(
@@ -769,10 +787,6 @@ impl Serving {
                         let alias = self.snapshot_alias(snapshot_slot).unwrap_or(0..0);
                         let mut released = Vec::new();
                         let mut victims = Vec::new();
-                        let source_chained = self
-                            .cached
-                            .iter()
-                            .any(|entry| entry.slot == prefix_slot && entry.in_chain());
                         let outcome = if !source_chained || prefix_slot == snapshot_slot {
                             // A non-chain source (the legacy store, or a test
                             // fixture) grows in place exactly as before, and so
@@ -780,11 +794,6 @@ impl Serving {
                             // and the old checkpoint cannot stay advertised. A
                             // chain hit always takes a fresh row and adds a
                             // child below.
-                            let in_place_seq = self
-                                .cached
-                                .iter()
-                                .find(|e| e.slot == prefix_slot)
-                                .map(|e| e.seq);
                             self.retire_parked_slot_for_eviction_blocking(prefix_slot);
                             let key = boot.key_with_salt(ids[..span].to_vec(), render, cache_salt);
                             let out = extend_prefix_in_place_with_dense(
@@ -805,7 +814,7 @@ impl Serving {
                                 &mut released,
                             );
                             if out.extended {
-                                if let Some(seq) = in_place_seq {
+                                if let Some(seq) = source_seq {
                                     self.wide_p2p_hydrated_sources.remove(&seq);
                                 }
                             }
@@ -1067,10 +1076,20 @@ impl Serving {
         // invalidation, whether it came from the finalizer, an abort, a
         // refused snapshot or a refused restore: the counter must not claim
         // only the extension-refusal arm.
-        let reused = self
-            .cached
-            .iter()
-            .any(|entry| entry.slot == slot && entry.row_reuse_inflight && !entry.poisoned);
+        let reused = match self
+            .resident_chain_index
+            .try_find_slot_deque_index(&self.cached, slot)
+        {
+            Some(index) => index.is_some_and(|index| {
+                self.cached
+                    .get(index)
+                    .is_some_and(|entry| entry.row_reuse_inflight && !entry.poisoned)
+            }),
+            None => self
+                .cached
+                .iter()
+                .any(|entry| entry.slot == slot && entry.row_reuse_inflight && !entry.poisoned),
+        };
         if reused {
             self.metrics.session_row_reuse_invalidations = self
                 .metrics

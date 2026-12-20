@@ -56,37 +56,64 @@ pub(crate) enum SnapshotPublishDisposition {
 #[derive(Default)]
 struct BlockDigestHasher(u64);
 
+impl BlockDigestHasher {
+    const K1: u64 = 0x517c_c1b7_2722_0a95;
+    const K2: u64 = 0x9e37_79b9_7f4a_7c15;
+
+    #[inline]
+    fn mix64(mut x: u64) -> u64 {
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+}
+
 impl Hasher for BlockDigestHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        if let (Some(lo_b), Some(hi_b)) = (bytes.get(0..8), bytes.get(8..16)) {
-            if bytes.len() == 16 {
-                let lo = u64::from_ne_bytes([
-                    lo_b[0], lo_b[1], lo_b[2], lo_b[3], lo_b[4], lo_b[5], lo_b[6], lo_b[7],
-                ]);
-                let hi = u64::from_ne_bytes([
-                    hi_b[0], hi_b[1], hi_b[2], hi_b[3], hi_b[4], hi_b[5], hi_b[6], hi_b[7],
-                ]);
-                let mixed = (self.0 ^ lo ^ hi.rotate_left(31)).wrapping_mul(0x517c_c1b7_2722_0a95);
-                self.0 = mixed ^ (mixed >> 32);
-                return;
-            }
+        if bytes.len() == 16 {
+            let lo = u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            let hi = u64::from_le_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]);
+            let h = (self.0 ^ lo).wrapping_mul(Self::K1);
+            let h = (h ^ (h >> 30)).wrapping_mul(Self::K2);
+            self.0 = (h ^ hi).wrapping_mul(Self::K1);
+            return;
         }
         let mut h = self.0;
-        for &b in bytes {
-            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            h = (h ^ word).wrapping_mul(Self::K1);
+            h = (h ^ (h >> 30)).wrapping_mul(Self::K2);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            let tagged = u64::from_le_bytes(tail) ^ (rem.len() as u64).wrapping_mul(Self::K2);
+            h = (h ^ tagged).wrapping_mul(Self::K1);
+            h = (h ^ (h >> 30)).wrapping_mul(Self::K2);
         }
         self.0 = h;
     }
 
     #[inline]
     fn write_usize(&mut self, i: usize) {
-        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        self.0 = (self.0 ^ (i as u64)).wrapping_mul(Self::K1);
     }
 
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        Self::mix64(self.0)
     }
 }
 
@@ -159,7 +186,15 @@ type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxFastHasher>>;
 /// Domain used by dual-mode block digests across all ranks and tests.
 const DUAL_MODE_DIGEST_DOMAIN: [u8; 32] = [0u8; 32];
 
-/// Compact inline fingerprint of one non-poisoned [`CachedPrefix`] entry.
+/// Token-only digests cannot distinguish image features behind identical
+/// placeholder tokens. Apply the same filter before assigning or consuming
+/// compact entry indices, including the Wide-only lookup fallback.
+#[inline]
+fn digest_eligible(entry: &CachedPrefix) -> bool {
+    !entry.poisoned && !entry.row_reuse_inflight && entry.key.prefix.images.is_empty()
+}
+
+/// Compact inline fingerprint of one digest-eligible [`CachedPrefix`] entry.
 ///
 /// Load-bearing invariant for the prefix-scan and zero-allocation exact-match
 /// fast paths in [`DualModeDigestCache::refresh_entries`]: once published into
@@ -226,6 +261,9 @@ impl CachedEntrySig {
 /// Wide-mode memory strictly O(1) across hundreds of cache mutations).
 const MAX_PENDING_INDEX_DELTAS: usize = 1;
 
+/// Bound coalesced Wide appends to 32 KiB of entry indices on 64-bit hosts.
+const MAX_COALESCED_TAIL_ENTRIES: usize = 4_096;
+
 /// Maximum per-rank `cached_blocks` transition deltas buffered between
 /// `refresh_cached_with_peer` calls before falling back to a single full merge.
 const MAX_COMBINED_CACHED_DELTAS: usize = 4_096;
@@ -240,7 +278,7 @@ fn find_parent_chain_in_entries<'a, 'b>(
     let mut np_idx = 0usize;
     let mut found = None;
     for entry in cached {
-        if entry.poisoned || entry.row_reuse_inflight {
+        if !digest_eligible(entry) {
             continue;
         }
         if entry.slot == parent_slot {
@@ -293,7 +331,7 @@ impl<'a> LazyParentSlotLookup<'a> {
                 FastMap::with_capacity_and_hasher(cached.len(), BuildHasherDefault::default());
             let mut np_idx = 0usize;
             for entry in cached {
-                if entry.poisoned || entry.row_reuse_inflight {
+                if !digest_eligible(entry) {
                     continue;
                 }
                 map.entry(entry.slot).or_insert((np_idx, entry));
@@ -358,7 +396,7 @@ fn find_parent_chain<'a>(
     let mut np_idx = 0usize;
     let mut found = None;
     for entry in cached {
-        if entry.poisoned || entry.row_reuse_inflight {
+        if !digest_eligible(entry) {
             continue;
         }
         if entry.slot == parent_slot {
@@ -403,6 +441,38 @@ fn find_parent_chain<'a>(
     Some((parent_entry.key.prefix.tokens.as_slice(), chain))
 }
 
+/// Only whole prompt blocks can be reused. Stop pulling candidates as soon
+/// as the last one is proved, even when the prompt has a partial tail.
+fn extend_best_seed<'a>(
+    page_tokens: usize,
+    domain: [u8; 32],
+    tokens: &[u32],
+    candidates: impl Iterator<Item = (&'a [u32], &'a BlockChain)>,
+) -> Option<BlockChain> {
+    let covered = tokens.len() / page_tokens * page_tokens;
+    if covered == 0 {
+        return None;
+    }
+    let mut best = None;
+    let mut floor = 0;
+    for (source, chain) in candidates {
+        if chain.block_tokens() != page_tokens
+            || chain.covered_tokens() <= floor
+            || chain.domain() != domain
+        {
+            continue;
+        }
+        if let Some(res) = chain.longest_matching_resumable_prefix(tokens, source, covered, floor) {
+            best = Some(chain);
+            floor = res;
+            if res == covered {
+                break;
+            }
+        }
+    }
+    best?.extend_from_prefix(tokens, floor)
+}
+
 /// Build a [`BlockChain`] over `tokens` under `domain` (`[0u8; 32]` when
 /// unsalted, or [`CacheSalt::dual_mode_domain`] when salted), reusing the
 /// longest exact-token-verified prefix checkpoint from either the entry's
@@ -415,51 +485,11 @@ fn build_chain_reusing_prefix(
     parent_candidate: Option<(&[u32], &BlockChain)>,
     lanes: &FastMap<u64, LiveLaneDigestState>,
 ) -> BlockChain {
-    if tokens.len() < page_tokens {
-        return BlockChain::new(page_tokens, domain, tokens);
-    }
-    let mut best_res = 0usize;
-    let mut best_chain: Option<&BlockChain> = None;
-
-    if let Some((parent_tokens, parent_chain)) = parent_candidate {
-        if parent_chain.domain() == domain {
-            if let Some(res) = parent_chain.longest_matching_resumable_prefix(
-                tokens,
-                parent_tokens,
-                tokens.len(),
-                best_res,
-            ) {
-                best_res = res;
-                best_chain = Some(parent_chain);
-            }
-        }
-    }
-
-    for lane in lanes.values() {
-        if lane.page_tokens != page_tokens
-            || lane.chain.blocks() == 0
-            || lane.chain.domain() != domain
-        {
-            continue;
-        }
-        let ids_bound = lane.ids_len.min(lane.ids.len());
-        if let Some(res) = lane.chain.longest_matching_resumable_prefix(
-            tokens,
-            &lane.ids[..ids_bound],
-            tokens.len(),
-            best_res,
-        ) {
-            best_res = res;
-            best_chain = Some(&lane.chain);
-        }
-    }
-
-    if let Some(chain) = best_chain {
-        if let Some(extended) = chain.extend_from_prefix(tokens, best_res) {
-            return extended;
-        }
-    }
-    BlockChain::new(page_tokens, domain, tokens)
+    let candidates = parent_candidate
+        .into_iter()
+        .chain(lanes.values().map(LiveLaneDigestState::prompt_seed));
+    extend_best_seed(page_tokens, domain, tokens, candidates)
+        .unwrap_or_else(|| BlockChain::new(page_tokens, domain, tokens))
 }
 
 /// Resolve `(pos, digest)` in `entry` to the exact `digest_to_page` value
@@ -495,6 +525,34 @@ fn resolve_vram_indexed_page(
         (Some((pid, _slot)), Some(limit)) if pid >= limit => None,
         _ => Some(val),
     }
+}
+
+/// Compact per-block eligibility mask for the VRAM-only index under
+/// `vram_page_limit`. Bit `pos` is set iff `resolve_vram_indexed_page` would
+/// keep that block (`Some(Some(_))` VRAM page or `Some(None)` negative/sentinel
+/// page, excluding Host-VMM `pid >= limit` and out-of-bounds positions).
+fn vram_indexed_mask(
+    entry: &CachedPrefix,
+    blocks: usize,
+    vram_page_limit: Option<u32>,
+) -> Option<Box<[u64]>> {
+    let limit = vram_page_limit?;
+    let mut words = vec![0u64; blocks.div_ceil(64)].into_boxed_slice();
+    for pos in 0..blocks {
+        if resolve_vram_indexed_page(entry, pos, Some(limit)).is_some() {
+            words[pos / 64] |= 1u64 << (pos % 64);
+        }
+    }
+    Some(words)
+}
+
+#[inline]
+fn vram_mask_includes(mask: &Option<Box<[u64]>>, pos: usize) -> bool {
+    mask.as_ref().is_none_or(|words| {
+        words
+            .get(pos / 64)
+            .is_some_and(|word| (word >> (pos % 64)) & 1 != 0)
+    })
 }
 
 /// Sentinel `DigestPageEntry::pos` representing `page == None` (the
@@ -563,13 +621,33 @@ impl DigestPageEntry {
 struct CachedEntryState {
     sig: CachedEntrySig,
     chain: BlockChain,
+    /// Per-block VRAM-index eligibility at the last index sync (`None` on
+    /// pure-VRAM boots where every block is indexed).
+    vram_indexed: Option<Box<[u64]>>,
+}
+
+impl CachedEntryState {
+    fn new(
+        entry: &CachedPrefix,
+        sig: CachedEntrySig,
+        chain: BlockChain,
+        vram_page_limit: Option<u32>,
+    ) -> Self {
+        let vram_indexed = vram_indexed_mask(entry, chain.hashes().len(), vram_page_limit);
+        Self {
+            sig,
+            chain,
+            vram_indexed,
+        }
+    }
 }
 
 struct PendingIndexDelta {
-    /// Evicted/replaced `(seq, chain)` pairs moved directly from `cached_entries`
-    /// without copying digest vectors, letting incremental index updates skip
-    /// stale rescans whenever an evicted entry was not a digest's owner.
-    removed_chains: Vec<(u64, BlockChain)>,
+    /// Evicted/replaced `(seq, chain, vram_indexed)` triples moved directly from
+    /// `cached_entries` without copying digest vectors, letting incremental
+    /// index updates skip stale rescans whenever an evicted entry was not a
+    /// digest's owner and skip host-filtered blocks that were never counted.
+    removed_chains: Vec<(u64, BlockChain, Option<Box<[u64]>>)>,
     added_or_moved_entries: Vec<usize>,
     pure_tail_append: bool,
 }
@@ -587,6 +665,12 @@ struct LiveLaneDigestState {
     cached_slice: Arc<[BlockDigest]>,
 }
 
+impl LiveLaneDigestState {
+    fn prompt_seed(&self) -> (&[u32], &BlockChain) {
+        (&self.ids[..self.ids_len.min(self.ids.len())], &self.chain)
+    }
+}
+
 /// Per-rank incremental block-digest cache owned by `DualModeEpochState` during
 /// an active epoch and persisted on `Serving` across idle-to-active epochs.
 pub(crate) struct DualModeDigestCache {
@@ -594,7 +678,7 @@ pub(crate) struct DualModeDigestCache {
     cached_entries: VecDeque<CachedEntryState>,
     cached_blocks: Arc<BTreeSet<BlockDigest>>,
     empty_blocks: Arc<BTreeSet<BlockDigest>>,
-    /// Exact multiplicity of each block digest across all live non-poisoned
+    /// Exact multiplicity of each block digest across all eligible text
     /// entries currently indexed in `cached_blocks`, enabling O(changed_blocks)
     /// updates on cache insert/evict/extend instead of rebuilding the entire
     /// BTreeSet.
@@ -778,6 +862,64 @@ impl DualModeDigestCache {
         }
     }
 
+    /// Incrementally retire `synced_ids` for `slots` after a pure cold VMM
+    /// demotion wave (where snapshot checkpoints were already retired via
+    /// `by_rank_slot` and demoted entries are ineligible for VRAM-only BAR1
+    /// P2P), returning any removed non-snapshot `checkpoint_id`s so the caller
+    /// can prune them from `ParkedCheckpointStore` in `O(k)` without setting
+    /// `force_prune_parked` or rebuilding the entire `~3k`-entry rank cache.
+    pub(crate) fn retire_synced_demoted_slots(
+        &mut self,
+        sorted_slots: &[i64],
+        vram_page_limit: Option<u32>,
+        epoch_before: u64,
+        epoch_after: u64,
+    ) -> Vec<u64> {
+        debug_assert!(
+            sorted_slots.windows(2).all(|w| w[0] <= w[1]),
+            "retire_synced_demoted_slots requires sorted_slots"
+        );
+        let mut removed_non_snapshot_ids = Vec::new();
+        if !sorted_slots.is_empty() && !self.synced_ids.is_empty() {
+            let matches_slot = |slot: i64| -> bool {
+                if sorted_slots.len() <= 8 {
+                    sorted_slots.contains(&slot)
+                } else {
+                    sorted_slots.binary_search(&slot).is_ok()
+                }
+            };
+            self.synced_ids.retain(|(sig, source), &mut cid| {
+                if matches_slot(sig.slot) {
+                    if source.is_none() {
+                        removed_non_snapshot_ids.push(cid);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if self.vram_page_limit == vram_page_limit && self.vmm_migration_epoch == epoch_before {
+            self.vmm_migration_epoch = epoch_after;
+        }
+        // Uphold the `sync_vmm_tier_state` invariant (`#2385 rev 9373 NOTE 2`):
+        // never retain displaced VRAM page IDs in `digest_to_page` /
+        // `cached_blocks` or stale `CachedEntrySig`s behind `cached_ring_key`.
+        // On `wide_parked_sync` these index maps are empty, so clearing is O(1)
+        // while `cached_entries` chains and untouched `synced_ids` stay hot.
+        self.pending_deltas.clear();
+        self.digest_counts.clear();
+        self.digest_to_page.clear();
+        self.cached_blocks = Arc::clone(&self.empty_blocks);
+        self.combined_blocks = Arc::clone(&self.empty_blocks);
+        self.cached_ring_key = None;
+        self.index_epoch = 0;
+        self.index_needs_full_rebuild = true;
+        self.combined_delta_valid = false;
+        self.combined_epochs = None;
+        removed_non_snapshot_ids
+    }
+
     /// Current synchronized Two-Tier VMM `(vram_page_limit, vmm_migration_epoch)` pair.
     #[inline]
     #[must_use]
@@ -843,6 +985,7 @@ impl DualModeDigestCache {
             && !self.index_needs_full_rebuild
             && self.index_epoch > 0
             && self.pending_deltas.len() < MAX_PENDING_INDEX_DELTAS;
+        let vram_page_limit = self.vram_page_limit;
 
         let mut prefix_len = 0usize;
         let mut first_mismatch: Option<&CachedPrefix> = None;
@@ -851,7 +994,7 @@ impl DualModeDigestCache {
 
         if !page_tokens_changed {
             for entry in iter.by_ref() {
-                if entry.poisoned || entry.row_reuse_inflight {
+                if !digest_eligible(entry) {
                     continue;
                 }
                 if let Some(prev) = self.cached_entries.get_mut(prefix_len) {
@@ -900,8 +1043,8 @@ impl DualModeDigestCache {
                 if prefix_len == old_len {
                     let mut added_or_moved_entries = Vec::new();
                     let mut parent_lookup = LazyParentSlotLookup::new();
-                    for entry in std::iter::once(first_new)
-                        .chain(iter.filter(|e| !e.poisoned && !e.row_reuse_inflight))
+                    for entry in
+                        std::iter::once(first_new).chain(iter.filter(|e| digest_eligible(e)))
                     {
                         let new_idx = self.cached_entries.len();
                         let sig = CachedEntrySig::of(entry);
@@ -918,8 +1061,12 @@ impl DualModeDigestCache {
                             parent_cand,
                             &self.lanes,
                         );
-                        self.cached_entries
-                            .push_back(CachedEntryState { sig, chain });
+                        self.cached_entries.push_back(CachedEntryState::new(
+                            entry,
+                            sig,
+                            chain,
+                            vram_page_limit,
+                        ));
                         if track_delta {
                             added_or_moved_entries.push(new_idx);
                         }
@@ -930,6 +1077,20 @@ impl DualModeDigestCache {
                             added_or_moved_entries,
                             pure_tail_append: true,
                         });
+                    } else if let Some(delta) = self.pending_deltas.last_mut().filter(|delta| {
+                        !self.index_needs_full_rebuild
+                            && !in_place_sig_updated
+                            && delta.pure_tail_append
+                            && delta.removed_chains.is_empty()
+                            && delta.added_or_moved_entries.len()
+                                + (self.cached_entries.len() - old_len)
+                                <= MAX_COALESCED_TAIL_ENTRIES
+                    }) {
+                        // Every prior live index still names the same entry. Fold
+                        // consecutive Wide appends into one ordered Narrow delta.
+                        delta
+                            .added_or_moved_entries
+                            .extend(old_len..self.cached_entries.len());
                     } else {
                         self.pending_deltas.clear();
                         self.index_needs_full_rebuild = true;
@@ -949,7 +1110,7 @@ impl DualModeDigestCache {
                 while self.cached_entries.len() > prefix_len {
                     if let Some(prev) = self.cached_entries.pop_back() {
                         if track_delta {
-                            removed_chains.push((prev.sig.seq, prev.chain));
+                            removed_chains.push((prev.sig.seq, prev.chain, prev.vram_indexed));
                         }
                     }
                 }
@@ -981,9 +1142,7 @@ impl DualModeDigestCache {
                         let mut matched_idx = 2usize;
                         let mut shifted_match = true;
                         while matched_idx < old_len {
-                            let Some(next_live) =
-                                probe.find(|e| !e.poisoned && !e.row_reuse_inflight)
-                            else {
+                            let Some(next_live) = probe.find(|e| digest_eligible(e)) else {
                                 shifted_match = false;
                                 break;
                             };
@@ -998,11 +1157,15 @@ impl DualModeDigestCache {
                             let evicted = self.cached_entries.pop_front().expect("old_len >= 2");
                             let mut removed_chains = Vec::new();
                             if track_delta {
-                                removed_chains.push((evicted.sig.seq, evicted.chain));
+                                removed_chains.push((
+                                    evicted.sig.seq,
+                                    evicted.chain,
+                                    evicted.vram_indexed,
+                                ));
                             }
                             let mut added_or_moved_entries = Vec::new();
                             let mut parent_lookup = LazyParentSlotLookup::new();
-                            for entry in probe.filter(|e| !e.poisoned && !e.row_reuse_inflight) {
+                            for entry in probe.filter(|e| digest_eligible(e)) {
                                 let new_idx = self.cached_entries.len();
                                 let sig = CachedEntrySig::of(entry);
                                 let domain = crate::prefix_cache::CacheSalt::dual_mode_domain(
@@ -1019,8 +1182,12 @@ impl DualModeDigestCache {
                                     parent_cand,
                                     &self.lanes,
                                 );
-                                self.cached_entries
-                                    .push_back(CachedEntryState { sig, chain });
+                                self.cached_entries.push_back(CachedEntryState::new(
+                                    entry,
+                                    sig,
+                                    chain,
+                                    vram_page_limit,
+                                ));
                                 if track_delta {
                                     added_or_moved_entries.push(new_idx);
                                 }
@@ -1064,9 +1231,7 @@ impl DualModeDigestCache {
                         let mut probe = iter.clone();
                         let mut matched = true;
                         for idx in (0..promoted_k).chain((promoted_k + 1)..old_len) {
-                            let Some(next_live) =
-                                probe.find(|e| !e.poisoned && !e.row_reuse_inflight)
-                            else {
+                            let Some(next_live) = probe.find(|e| digest_eligible(e)) else {
                                 matched = false;
                                 break;
                             };
@@ -1075,7 +1240,7 @@ impl DualModeDigestCache {
                                 break;
                             }
                         }
-                        if matched && probe.any(|e| !e.poisoned && !e.row_reuse_inflight) {
+                        if matched && probe.any(digest_eligible) {
                             matched = false;
                         }
                         if matched {
@@ -1153,7 +1318,7 @@ impl DualModeDigestCache {
             }
         }
 
-        let mut removed_chains: Vec<(u64, BlockChain)> = Vec::new();
+        let mut removed_chains: Vec<(u64, BlockChain, Option<Box<[u64]>>)> = Vec::new();
         let mut added_or_moved_entries: Vec<usize> = Vec::new();
         let mut surviving_in_order = !duplicate_nonzero_seq;
         let mut last_surviving_old_idx: Option<usize> = prefix_len.checked_sub(1);
@@ -1167,16 +1332,18 @@ impl DualModeDigestCache {
         };
 
         for entry in remaining {
-            if entry.poisoned || entry.row_reuse_inflight {
+            if !digest_eligible(entry) {
                 continue;
             }
             let new_idx = next_entries.len();
             let sig = CachedEntrySig::of(entry);
             let domain = crate::prefix_cache::CacheSalt::dual_mode_domain(sig.cache_salt);
             let tokens = &entry.key.prefix.tokens;
-            let (chain, unchanged_old_idx) = if sig.seq != 0 {
+            let (chain, unchanged_old_idx, vram_indexed) = if sig.seq != 0 {
                 match prev_by_seq.remove(&sig.seq) {
-                    Some((old_idx, prev)) if prev.sig == sig => (prev.chain, Some(old_idx)),
+                    Some((old_idx, prev)) if prev.sig == sig => {
+                        (prev.chain, Some(old_idx), prev.vram_indexed)
+                    }
                     Some((_, prev)) => {
                         let same_tokens = prev.sig.cache_salt == sig.cache_salt
                             && tokens.len() == prev.sig.tokens_len
@@ -1188,7 +1355,12 @@ impl DualModeDigestCache {
                             // Token identity is unchanged (only physical page IDs
                             // moved during VMM tier migration): move `prev.chain`
                             // directly in O(1) with zero SHA-256 re-hashing.
-                            (prev.chain, None)
+                            let mask = vram_indexed_mask(
+                                entry,
+                                prev.chain.hashes().len(),
+                                vram_page_limit,
+                            );
+                            (prev.chain, None, mask)
                         } else {
                             let chain = if same_tokens {
                                 prev.chain.clone()
@@ -1205,9 +1377,11 @@ impl DualModeDigestCache {
                                 BlockChain::new(page_tokens, domain, tokens)
                             };
                             if track_delta {
-                                removed_chains.push((prev.sig.seq, prev.chain));
+                                removed_chains.push((prev.sig.seq, prev.chain, prev.vram_indexed));
                             }
-                            (chain, None)
+                            let mask =
+                                vram_indexed_mask(entry, chain.hashes().len(), vram_page_limit);
+                            (chain, None, mask)
                         }
                     }
                     None => {
@@ -1220,21 +1394,20 @@ impl DualModeDigestCache {
                                 &next_entries,
                             )
                         });
-                        (
-                            build_chain_reusing_prefix(
-                                page_tokens,
-                                domain,
-                                tokens,
-                                parent_cand,
-                                &self.lanes,
-                            ),
-                            None,
-                        )
+                        let chain = build_chain_reusing_prefix(
+                            page_tokens,
+                            domain,
+                            tokens,
+                            parent_cand,
+                            &self.lanes,
+                        );
+                        let mask = vram_indexed_mask(entry, chain.hashes().len(), vram_page_limit);
+                        (chain, None, mask)
                     }
                 }
             } else if let Some(pos) = prev_zero_seq.iter().position(|(_, p)| p.sig == sig) {
                 let (old_idx, prev) = prev_zero_seq.swap_remove(pos);
-                (prev.chain, Some(old_idx))
+                (prev.chain, Some(old_idx), prev.vram_indexed)
             } else {
                 let parent_cand = entry.parent_slot().and_then(|parent_slot| {
                     find_parent_chain(
@@ -1245,16 +1418,15 @@ impl DualModeDigestCache {
                         &next_entries,
                     )
                 });
-                (
-                    build_chain_reusing_prefix(
-                        page_tokens,
-                        domain,
-                        tokens,
-                        parent_cand,
-                        &self.lanes,
-                    ),
-                    None,
-                )
+                let chain = build_chain_reusing_prefix(
+                    page_tokens,
+                    domain,
+                    tokens,
+                    parent_cand,
+                    &self.lanes,
+                );
+                let mask = vram_indexed_mask(entry, chain.hashes().len(), vram_page_limit);
+                (chain, None, mask)
             };
 
             if track_delta {
@@ -1274,15 +1446,19 @@ impl DualModeDigestCache {
                 }
             }
 
-            next_entries.push_back(CachedEntryState { sig, chain });
+            next_entries.push_back(CachedEntryState {
+                sig,
+                chain,
+                vram_indexed,
+            });
         }
 
         if track_delta && surviving_in_order {
             for (_, prev) in prev_by_seq.into_values() {
-                removed_chains.push((prev.sig.seq, prev.chain));
+                removed_chains.push((prev.sig.seq, prev.chain, prev.vram_indexed));
             }
             for (_, prev) in prev_zero_seq {
-                removed_chains.push((prev.sig.seq, prev.chain));
+                removed_chains.push((prev.sig.seq, prev.chain, prev.vram_indexed));
             }
             let pure_tail_append = !saw_added_before_surviving;
             self.pending_deltas.push(PendingIndexDelta {
@@ -1306,7 +1482,7 @@ impl DualModeDigestCache {
     }
 
     /// Return the current set of resident whole-block digests across all
-    /// non-poisoned entries in `cached`, reusing cached chains and `Arc` when
+    /// eligible text entries in `cached`, reusing cached chains and `Arc` when
     /// `cached` has not changed since the previous round, and applying
     /// O(changed_blocks) incremental updates on cache mutations.
     pub(crate) fn refresh_cached(
@@ -1350,9 +1526,6 @@ impl DualModeDigestCache {
         if !self.index_needs_full_rebuild
             && self.index_page_tokens == page_tokens
             && self.pending_deltas.len() == 1
-            && (self.vram_page_limit.is_none()
-                || (self.pending_deltas[0].removed_chains.is_empty()
-                    && self.pending_deltas[0].pure_tail_append))
         {
             let delta = self.pending_deltas.pop().expect("len == 1");
             self.apply_incremental_index_delta(cached, delta);
@@ -1378,8 +1551,11 @@ impl DualModeDigestCache {
         let blocks = Arc::make_mut(&mut self.cached_blocks);
         let mut stale_digests: DigestSet = DigestSet::default();
 
-        for (rem_seq, rem_chain) in delta.removed_chains {
-            for &digest in rem_chain.hashes() {
+        for (rem_seq, rem_chain, rem_vram_indexed) in delta.removed_chains {
+            for (pos, &digest) in rem_chain.hashes().iter().enumerate() {
+                if !vram_mask_includes(&rem_vram_indexed, pos) {
+                    continue;
+                }
                 if let Some(count) = self.digest_counts.get_mut(&digest) {
                     *count = count.saturating_sub(1);
                     if *count == 0 {
@@ -1409,16 +1585,20 @@ impl DualModeDigestCache {
         }
 
         if !delta.added_or_moved_entries.is_empty() {
-            let mut non_poisoned: Vec<&CachedPrefix> =
-                Vec::with_capacity(self.cached_entries.len());
-            for entry in cached {
-                if !entry.poisoned && !entry.row_reuse_inflight {
-                    non_poisoned.push(entry);
-                }
-            }
-            debug_assert_eq!(non_poisoned.len(), self.cached_entries.len());
+            // Most rings have no filtered rows: resolve only the changed
+            // indices. Refresh emits strictly increasing live positions, so
+            // filtered rings need only one forward pass and no pointer array.
+            let direct = cached.len() == self.cached_entries.len();
+            let mut live = cached.iter().filter(|e| digest_eligible(e));
+            let mut next_live = 0;
             for entry_idx in delta.added_or_moved_entries {
-                let entry = non_poisoned[entry_idx];
+                let entry = if direct {
+                    &cached[entry_idx]
+                } else {
+                    let skip = entry_idx - next_live;
+                    next_live = entry_idx + 1;
+                    live.nth(skip).expect("delta index in live cached entries")
+                };
                 let owner_seq = entry.seq;
                 let hashes = self.cached_entries[entry_idx].chain.hashes();
                 for (pos, &digest) in hashes.iter().enumerate() {
@@ -1477,7 +1657,7 @@ impl DualModeDigestCache {
             // Terminates immediately as soon as every stale digest is resolved.
             let mut idx = 0usize;
             for entry in cached {
-                if entry.poisoned || entry.row_reuse_inflight {
+                if !digest_eligible(entry) {
                     continue;
                 }
                 let owner_seq = entry.seq;
@@ -1519,10 +1699,13 @@ impl DualModeDigestCache {
 
         let mut idx = 0usize;
         for entry in cached {
-            if entry.poisoned || entry.row_reuse_inflight {
+            if !digest_eligible(entry) {
                 continue;
             }
             let owner_seq = entry.seq;
+            let block_count = self.cached_entries[idx].chain.hashes().len();
+            self.cached_entries[idx].vram_indexed =
+                vram_indexed_mask(entry, block_count, vram_page_limit);
             let hashes = self.cached_entries[idx].chain.hashes();
             idx += 1;
             for (pos, &digest) in hashes.iter().enumerate() {
@@ -1727,7 +1910,7 @@ impl DualModeDigestCache {
         }
         let mut idx = 0usize;
         for entry in cached {
-            if entry.poisoned || entry.row_reuse_inflight {
+            if !digest_eligible(entry) {
                 continue;
             }
             let Some(state) = self.cached_entries.get(idx) else {
@@ -1909,15 +2092,12 @@ impl DualModeDigestCache {
         let mut newly_registered = 0usize;
         let mut idx = 0usize;
         for entry in cached {
-            if entry.poisoned || entry.row_reuse_inflight {
+            if !digest_eligible(entry) {
                 continue;
             }
             let state = &self.cached_entries[idx];
             idx += 1;
             let sig = state.sig;
-            if !entry.key.prefix.images.is_empty() {
-                continue;
-            }
             let (snapshot_row, snapshot_source) = match resolve_snapshot_source(entry.slot) {
                 SnapshotPublishDisposition::Skip => continue,
                 SnapshotPublishDisposition::NonSnapshot => (None, None),
@@ -1955,6 +2135,31 @@ impl DualModeDigestCache {
                 next_synced.insert(sync_key, checkpoint_id);
                 continue;
             }
+            // Validate page-ID bounds and `vram_page_limit` BEFORE allocating
+            // `tail_tokens` / `page_ids` so `HostVmm`-resident L2 entries
+            // (~2,000+ entries at warm Host-VMM) skip in zero allocations.
+            let pages_valid = if !entry.pages.is_empty() {
+                entry.pages.len() >= hashes.len()
+                    && entry.pages[..hashes.len()].iter().all(|&p| {
+                        u32::try_from(p)
+                            .ok()
+                            .is_some_and(|pid| self.vram_page_limit.is_none_or(|lim| pid < lim))
+                    })
+            } else if hashes.is_empty() {
+                true
+            } else {
+                entry.page_base >= 0
+                    && entry
+                        .page_base
+                        .checked_add((hashes.len() - 1) as i64)
+                        .and_then(|last| u32::try_from(last).ok())
+                        .is_some_and(|last_pid| {
+                            self.vram_page_limit.is_none_or(|lim| last_pid < lim)
+                        })
+            };
+            if !pages_valid {
+                continue;
+            }
             let tail_tokens: Vec<u32> = if tail_len > 0 {
                 let tail_start = whole_blocks.saturating_mul(page_tokens);
                 let Some(slice) = entry.key.prefix.tokens.get(tail_start..span) else {
@@ -1965,26 +2170,15 @@ impl DualModeDigestCache {
                 Vec::new()
             };
             let page_ids: Vec<u32> = if !entry.pages.is_empty() {
-                entry
-                    .pages
+                entry.pages[..hashes.len()]
                     .iter()
-                    .take(hashes.len())
-                    .filter_map(|&p| u32::try_from(p).ok())
+                    .map(|&p| p as u32)
                     .collect()
             } else {
                 (0..hashes.len())
-                    .filter_map(|i| u32::try_from(entry.page_base + i as i64).ok())
+                    .map(|i| (entry.page_base + i as i64) as u32)
                     .collect()
             };
-            if page_ids.len() != hashes.len() {
-                continue;
-            }
-            if self
-                .vram_page_limit
-                .is_some_and(|limit| page_ids.iter().any(|&p| p >= limit))
-            {
-                continue;
-            }
             let checkpoint_id = dm.register_parked_checkpoint_with_source(
                 rank,
                 span,
@@ -2217,7 +2411,7 @@ impl DualModeDigestCache {
         let mut np_idx = 0usize;
         let mut found = None;
         for entry in cached {
-            if entry.poisoned || entry.row_reuse_inflight {
+            if !digest_eligible(entry) {
                 continue;
             }
             if entry.slot == prefix_slot {
@@ -2252,31 +2446,12 @@ impl DualModeDigestCache {
         domain: [u8; 32],
     ) -> Option<BlockChain> {
         let ids_cap = ids.len().min(target_real.saturating_mul(page_tokens));
-        if ids_cap < page_tokens {
-            return None;
-        }
-        let mut best_res = 0usize;
-        let mut best_chain: Option<&BlockChain> = None;
-        for (&other_id, lane) in &self.lanes {
-            if other_id == lane_id
-                || lane.page_tokens != page_tokens
-                || lane.chain.blocks() == 0
-                || lane.chain.domain() != domain
-            {
-                continue;
-            }
-            let bound = lane.ids_len.min(lane.ids.len());
-            if let Some(res) = lane.chain.longest_matching_resumable_prefix(
-                ids,
-                &lane.ids[..bound],
-                ids_cap,
-                best_res,
-            ) {
-                best_res = res;
-                best_chain = Some(&lane.chain);
-            }
-        }
-        best_chain.and_then(|chain| chain.extend_from_prefix(&ids[..ids_cap], best_res))
+        let peers = self
+            .lanes
+            .iter()
+            .filter(|&(&id, _)| id != lane_id)
+            .map(|(_, lane)| lane.prompt_seed());
+        extend_best_seed(page_tokens, domain, &ids[..ids_cap], peers)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2449,7 +2624,7 @@ mod tests {
         })
     }
 
-    fn make_cached(
+    pub(super) fn make_cached(
         slot: i64,
         seq: u64,
         tokens: Vec<u32>,
@@ -2482,7 +2657,7 @@ mod tests {
         }
     }
 
-    fn oracle_digests(tokens: &[u32], page_tokens: usize) -> Vec<BlockDigest> {
+    pub(super) fn oracle_digests(tokens: &[u32], page_tokens: usize) -> Vec<BlockDigest> {
         if page_tokens == 0 || tokens.len() < page_tokens {
             return Vec::new();
         }
@@ -2721,7 +2896,7 @@ mod tests {
         let mut blocks = BTreeSet::new();
         let mut pages = HashMap::new();
         for entry in cached {
-            if entry.poisoned || entry.row_reuse_inflight {
+            if entry.poisoned || entry.row_reuse_inflight || !entry.key.prefix.images.is_empty() {
                 continue;
             }
             let hashes = oracle_digests(&entry.key.prefix.tokens, page_tokens);
@@ -3010,7 +3185,7 @@ mod tests {
         let oracle_union = |c: &VecDeque<CachedPrefix>, p: &DualModePeerBlockCache| {
             let mut s = BTreeSet::new();
             for e in c {
-                if !e.poisoned && !e.row_reuse_inflight {
+                if !e.poisoned && !e.row_reuse_inflight && e.key.prefix.images.is_empty() {
                     s.extend(oracle_digests(&e.key.prefix.tokens, page_tokens));
                 }
             }
@@ -3685,6 +3860,7 @@ mod tests {
         entries.push_back(CachedEntryState {
             sig: CachedEntrySig::of(&dummy),
             chain: BlockChain::new(page_tokens, [0u8; 32], &[]),
+            vram_indexed: None,
         });
         for i in 0..8i64 {
             let slot = 100 + i * 7;
@@ -3695,6 +3871,7 @@ mod tests {
             entries.push_back(CachedEntryState {
                 sig: CachedEntrySig::of(&entry),
                 chain: BlockChain::new(page_tokens, [0u8; 32], &toks),
+                vram_indexed: None,
             });
             cached.push_back(entry);
         }
@@ -3775,6 +3952,7 @@ mod tests {
             aligned_entries.push_back(CachedEntryState {
                 sig: CachedEntrySig::of(&entry),
                 chain: BlockChain::new(page_tokens, [0u8; 32], &toks),
+                vram_indexed: None,
             });
             aligned_cached.push_back(entry);
         }
@@ -3821,7 +3999,7 @@ mod tests {
             let mut digest_to_page: HashMap<BlockDigest, Option<(u32, i64)>> = HashMap::new();
             let mut idx = 0usize;
             for entry in cached {
-                if entry.poisoned || entry.row_reuse_inflight {
+                if !digest_eligible(entry) {
                     continue;
                 }
                 let hashes = self.cached_entries[idx].chain.hashes();
@@ -3873,7 +4051,7 @@ mod tests {
             let mut next_entries = Vec::with_capacity(cached.len());
 
             for entry in cached {
-                if entry.poisoned || entry.row_reuse_inflight {
+                if !digest_eligible(entry) {
                     continue;
                 }
                 let new_idx = next_entries.len();
@@ -3903,7 +4081,11 @@ mod tests {
                         added_entries.push(new_idx);
                     }
                 }
-                next_entries.push(CachedEntryState { sig, chain });
+                next_entries.push(CachedEntryState {
+                    sig,
+                    chain,
+                    vram_indexed: None,
+                });
             }
             self.cached_entries = next_entries;
             if track_delta && surviving_in_order {
@@ -3927,10 +4109,8 @@ mod tests {
                     }
                 }
                 if !added_entries.is_empty() {
-                    let non_poisoned: Vec<&CachedPrefix> = cached
-                        .iter()
-                        .filter(|e| !e.poisoned && !e.row_reuse_inflight)
-                        .collect();
+                    let non_poisoned: Vec<&CachedPrefix> =
+                        cached.iter().filter(|e| digest_eligible(e)).collect();
                     for entry_idx in added_entries {
                         let entry = non_poisoned[entry_idx];
                         for (pos, &digest) in self.cached_entries[entry_idx]
@@ -3964,7 +4144,7 @@ mod tests {
                 if !stale.is_empty() {
                     let mut idx = 0usize;
                     for entry in cached {
-                        if entry.poisoned || entry.row_reuse_inflight {
+                        if !digest_eligible(entry) {
                             continue;
                         }
                         let hashes = self.cached_entries[idx].chain.hashes();
@@ -4690,190 +4870,8 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn clear_lanes_drops_per_lane_state_while_preserving_cached_indices() {
-        let page_tokens = 16usize;
-        let mut cached = VecDeque::new();
-        cached.push_back(make_cached(
-            10,
-            1,
-            (0..32u32).collect(),
-            vec![1, 2],
-            0,
-            2,
-            false,
-        ));
-        let mut cache = DualModeDigestCache::default();
-        let blocks_before = cache.refresh_cached_versioned(&cached, (42, 5), page_tokens);
-        let ids = Arc::new((0..32u32).map(|i| 500 + i).collect::<Vec<_>>());
-        let _ = cache.lane_block_digests(99, &ids, &[], 2, page_tokens);
-        assert!(cache.has_lanes());
-
-        cache.clear_lanes();
-        assert!(!cache.has_lanes());
-
-        let rebuilds_before = cache.cached_rebuilds();
-        let full_before = cache.full_index_rebuilds();
-        let blocks_after = cache.refresh_cached_versioned(&cached, (42, 5), page_tokens);
-        assert_eq!(blocks_before, blocks_after);
-        assert_eq!(cache.cached_rebuilds(), rebuilds_before);
-        assert_eq!(cache.full_index_rebuilds(), full_before);
-    }
-
-    #[test]
-    fn sync_vmm_tier_state_epoch_bump_preserves_untouched_chains_and_synced_ids() {
-        let page_tokens = 16usize;
-        let mut cached = VecDeque::new();
-        for i in 0..8usize {
-            let base_tok = (i as u32 + 1) * 1000;
-            let tokens: Vec<u32> = (base_tok..base_tok + 48).collect();
-            let pages = vec![(i * 4 + 1) as i32, (i * 4 + 2) as i32, (i * 4 + 3) as i32];
-            cached.push_back(make_cached(
-                10 + i as i64,
-                1 + i as u64,
-                tokens,
-                pages,
-                0,
-                3,
-                false,
-            ));
-        }
-
-        let dm = DualModeWorldState::new(crate::dual_mode::DualModePolicy::for_narrow_lanes(2, 1));
-        let mut cache = DualModeDigestCache::default();
-        cache.sync_vmm_tier_state(Some(500), 1);
-        cache.sync_parked_checkpoints_filtered_versioned(
-            0,
-            &cached,
-            (1, 1),
-            page_tokens,
-            &dm,
-            false,
-            |_| false,
-        );
-        assert_eq!(cache.parked_sync_calls(), 8);
-        assert_eq!(cache.cached_rebuilds(), 1);
-
-        // Simulate one VMM migration mutating an interior page of slot 12 (index 2)
-        // and retiring-then-aborting slot 15 (index 5) without changing vram_page_limit.
-        cached[2].pages[1] = 42;
-        cache.invalidate_synced_slots(&[12, 15]);
-        cache.sync_vmm_tier_state(Some(500), 2);
-        cache.sync_parked_checkpoints_filtered_versioned(
-            0,
-            &cached,
-            (1, 1),
-            page_tokens,
-            &dm,
-            false,
-            |_| false,
-        );
-        // Only slots 12 and 15 re-register; the other 6 untouched entries hit synced_ids
-        // in O(1) with zero BlockChain re-hashing!
-        assert_eq!(cache.parked_sync_calls(), 10);
-    }
-
-    #[test]
-    fn in_place_vmm_page_swap_updates_sig_without_rehashing_and_settled_promotion_skips_force_prune(
-    ) {
-        let page_tokens = 16usize;
-        let mut cached = VecDeque::new();
-        for i in 0..16usize {
-            let base_tok = (i as u32 + 1) * 1000;
-            let tokens: Vec<u32> = (base_tok..base_tok + 32).collect();
-            // Slots 10..21 reside in VRAM (< 100); slots 22..25 reside in Host-VMM (>= 100).
-            let pages = if i < 12 {
-                vec![(i * 2 + 1) as i32, (i * 2 + 2) as i32]
-            } else {
-                vec![(100 + i * 2) as i32, (101 + i * 2) as i32]
-            };
-            cached.push_back(make_cached(
-                10 + i as i64,
-                1 + i as u64,
-                tokens,
-                pages,
-                0,
-                2,
-                false,
-            ));
-        }
-
-        let dm = DualModeWorldState::new(crate::dual_mode::DualModePolicy::for_narrow_lanes(2, 1));
-        let mut cache = DualModeDigestCache::default();
-        cache.sync_vmm_tier_state(Some(100), 1);
-        cache.sync_parked_checkpoints_filtered_versioned(
-            0,
-            &cached,
-            (1, 1),
-            page_tokens,
-            &dm,
-            false,
-            |_| false,
-        );
-        assert_eq!(cache.parked_sync_calls(), 12);
-        assert!(!cache.force_prune_parked);
-
-        // 1. In-place VMM page-ID swap on entry 0 (promoting/demoting page 0 + page 1)
-        //    updates `prev.sig` in place via Fast path 0 (preserving `BlockChain` buffer pointer
-        //    with zero re-hashing and zero `FastMap`/`VecDeque` allocation).
-        let chain_ptr_before = cache.cached_entries[0].chain.hashes().as_ptr();
-        cached[0].pages = vec![50, 51];
-        cached[0].page_base = 50;
-        let mut sorted_slots: Vec<i64> = (10..20).collect(); // > 8 sorted slots exercises binary_search path
-        cache.invalidate_synced_slots(&sorted_slots);
-        assert!(cache.force_prune_parked);
-        cache.sync_vmm_tier_state(Some(100), 2);
-        cache.sync_parked_checkpoints_filtered_versioned(
-            0,
-            &cached,
-            (1, 2),
-            page_tokens,
-            &dm,
-            false,
-            |_| false,
-        );
-        assert_eq!(
-            cache.cached_entries[0].chain.hashes().as_ptr(),
-            chain_ptr_before,
-            "in-place VMM page-ID update must preserve BlockChain allocation with zero re-hashing"
-        );
-        assert_eq!(cache.cached_entries[0].sig.first_page, 50);
-        assert_eq!(cache.cached_entries[0].sig.last_page, 51);
-        assert_eq!(cache.cached_entries[0].sig.page_base, 50);
-        assert!(!cache.force_prune_parked);
-
-        // 2. Invalidating non-synced (Host-VMM) slots via unsorted >8 slice does NOT set
-        //    `force_prune_parked`, and a settled-promotion epoch bump also keeps
-        //    `force_prune_parked == false` while publishing the newly settled VRAM slot!
-        sorted_slots.reverse();
-        let unsynced_slots: Vec<i64> = vec![25, 24, 23, 22, 99, 98, 97, 96, 95];
-        cache.invalidate_synced_slots(&unsynced_slots);
-        assert!(
-            !cache.force_prune_parked,
-            "invalidating slots absent from synced_ids must not force a global parked prune"
-        );
-        cached[12].pages = vec![60, 61];
-        cached[12].page_base = 60;
-        cache.sync_vmm_tier_state(Some(100), 3);
-        assert!(
-            !cache.force_prune_parked,
-            "epoch-only sync_vmm_tier_state must not force a global parked prune"
-        );
-        let calls_before = cache.parked_sync_calls();
-        cache.sync_parked_checkpoints_filtered_versioned(
-            0,
-            &cached,
-            (1, 3),
-            page_tokens,
-            &dm,
-            false,
-            |_| false,
-        );
-        assert_eq!(
-            cache.parked_sync_calls(),
-            calls_before + 1,
-            "newly settled promoted VRAM slot must publish incrementally"
-        );
-    }
 }
+
+#[cfg(test)]
+#[path = "digest_cache_tests.rs"]
+mod extra_tests;

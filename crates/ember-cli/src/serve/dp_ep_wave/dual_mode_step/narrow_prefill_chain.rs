@@ -1024,8 +1024,13 @@ impl Serving {
                 next_after_chain,
                 fingerprint,
             )?;
+            self.sweep_done_lanes(lives, first_error);
         }
 
+        super::narrow_split::append_deferred_retired_outcomes(
+            &mut epoch.deferred_retired_lanes,
+            &mut my_outcomes,
+        );
         let batch = epoch.dual_mode.exchange_outcomes(
             self.rank,
             DualModeOutcomeReport {

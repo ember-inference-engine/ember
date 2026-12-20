@@ -37,9 +37,12 @@ impl DenseFallbackPolicy {
             return;
         }
         if (1..=MAX_COHORT_LANES).contains(&lanes) && micros > 0 {
-            if lanes == 1 && self.dense_seeded {
-                self.dense.clear_at(1);
-                self.dense_seeded = false;
+            if lanes == 1 {
+                if self.dense_seeded {
+                    self.dense.clear_at(1);
+                    self.dense_seeded = false;
+                }
+                self.dense_skips = 0;
             }
             self.dense
                 .push_at(lanes, CohortSample::new(lanes, lanes, micros));
@@ -82,5 +85,51 @@ impl DenseFallbackPolicy {
         }
         let (tokens, micros, samples) = self.dense[lanes].totals();
         (micros > 0 && samples > 0).then_some((tokens, micros, samples))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_one_lane_dense_step_resets_dense_skips_and_avoids_redundant_probe() {
+        let mut policy = DenseFallbackPolicy::default();
+        assert!(policy.seed_dense_prior(9, 60_000));
+        assert_eq!(policy.dense_skips, DENSE_PROBE_SKIP_LIMIT);
+
+        // A capture/build round is not live steady dense evidence and must keep
+        // both the carried prior and its unconfirmed skip ceiling intact.
+        policy.observe_dense(1, 6_500, RoundKind::Build);
+        assert!(policy.dense_seeded);
+        assert_eq!(policy.dense_skips, DENSE_PROBE_SKIP_LIMIT);
+
+        // A real steady one-lane dense step replaces the carried prior and
+        // re-arms the skip budget so the next scheduled interval does not force
+        // a redundant whole-request dense fallback when speculation leads.
+        policy.observe_dense(1, 6_500, RoundKind::Steady);
+        assert!(!policy.dense_seeded);
+        assert_eq!(policy.dense_skips, 0);
+
+        policy.probe_interval = 1;
+        policy.require_arm_window = true;
+        policy.observe_spec(1, 3, 6_000, RoundKind::Steady);
+        policy.measured_spec_rate = Some(500.0);
+        for skipped in 1..=DENSE_PROBE_SKIP_LIMIT {
+            assert_eq!(
+                policy.take_probe(1, SpecArm::Speculative),
+                None,
+                "skip {skipped} must be honored after real dense measurement"
+            );
+            assert_eq!(policy.dense_skips, skipped);
+        }
+
+        // A multi-lane dense step does not refresh lane-1 dense timing, whereas
+        // another real steady one-lane dense step re-arms the skip budget.
+        policy.observe_dense(2, 6_500, RoundKind::Steady);
+        assert_eq!(policy.dense_skips, DENSE_PROBE_SKIP_LIMIT);
+        policy.observe_dense(1, 6_500, RoundKind::Steady);
+        assert_eq!(policy.dense_skips, 0);
+        assert_eq!(policy.take_probe(1, SpecArm::Speculative), None);
     }
 }

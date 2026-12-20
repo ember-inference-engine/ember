@@ -147,11 +147,12 @@ impl OneTable {
             prefetch_pool,
             prefetch_max_slots,
         });
-        let sync: std::rc::Rc<dyn Fn(u64)> = {
+        let sync: std::rc::Rc<dyn Fn(u64) -> bool> = {
             let state = std::rc::Rc::clone(&delivery.state);
             let flags = Arc::clone(&flags);
             std::rc::Rc::new(move |_stream| {
                 wait_armed_frames(&state.borrow(), &flags);
+                true
             })
         };
         let words = || {
@@ -523,6 +524,44 @@ fn ef885_first_deferred_job_after_normal_abort() {
         table.slot.wait(pending.generation).unwrap().failure,
         None,
         "a new request inherited the previous wave's cancellation"
+    );
+}
+
+#[cfg(not(feature = "cuda"))]
+#[test]
+fn failed_abort_sync_quarantines_frames_and_prefetch_slots() {
+    let mut table = OneTable::new();
+    let pending = table.defer_gather(7);
+    let delivery = &mut table.delivery;
+    let syncs = std::rc::Rc::new(std::cell::Cell::new(0));
+    let calls = std::rc::Rc::clone(&syncs);
+    delivery.abort = abort_action(
+        std::rc::Rc::clone(&delivery.state),
+        std::rc::Rc::new(move |_| {
+            calls.set(calls.get() + 1);
+            false
+        }),
+        [(
+            0,
+            Arc::clone(&table.cancel_generation),
+            Arc::clone(&table.slot.cancel),
+        )],
+        std::rc::Rc::clone(&delivery.unproven),
+        true,
+    );
+    drop(delivery.arm_for_test("prefill"));
+    assert!(delivery.staging_unproven());
+    assert!(delivery.pending_graph_for_test().is_none());
+    assert!(delivery
+        .prefetch_prefill_rows_deferred(1, 1, &[8], 0, 1)
+        .is_err());
+    let error = table.complete(pending).unwrap_err();
+    assert!(error.to_string().contains("transfer completion unproven"));
+    table.delivery.abort();
+    assert_eq!(
+        syncs.get(),
+        1,
+        "an unproven stream must not be waited twice"
     );
 }
 

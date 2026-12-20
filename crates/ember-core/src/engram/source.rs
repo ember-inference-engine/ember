@@ -27,12 +27,11 @@
 
 use super::PlaneRef;
 use crate::{Error, Result};
-use std::cell::UnsafeCell;
+use std::collections::VecDeque;
 use std::fs::File;
-use std::mem::MaybeUninit;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 #[rustfmt::skip]
 mod backing;
 mod cached_stage;
@@ -72,7 +71,7 @@ pub const STAGE_CHUNK_BYTES: u64 = 4 << 20;
 /// strictly below this cutoff and run sequentially with zero helper wake cost.
 /// From 2,048 rows up (`prefill512`=3,072, `prefill1024`=6,144,
 /// `prefill2048`=12,288, `prefill4096`=24,576 rows), the lock-free persistent
-/// [`DirectGatherPool`] overlaps random DRAM/TLB misses across workers without
+/// [`GlobalGatherPool`] overlaps random DRAM/TLB misses across workers without
 /// mutating mutexes on back-to-back chunks.
 const PARALLEL_MIN_ROWS: usize = 2_048;
 
@@ -710,15 +709,16 @@ pub enum CgroupHeadroom {
 }
 
 /// Memory this process's cgroup v2 hierarchy can still give it: the smallest
-/// `memory.max − memory.current + active_file + inactive_file` over its
-/// cgroup and every visible ancestor with a limit.
+/// `memory.max − memory.current + active_file + inactive_file + slab_reclaimable`
+/// over its cgroup and every visible ancestor with a limit.
 ///
 /// A container's limit is invisible in the host's `/proc/meminfo`: the
 /// builder runs four ranks in a 384 GiB cgroup on a host whose
 /// `MemAvailable` is larger. Locked pages cannot be reclaimed, so the lock's
-/// admission must see the smaller of the two; page cache is reclaimable and
-/// counts as headroom. A hierarchy this cannot read is
-/// [`CgroupHeadroom::Unknown`], never "no limit".
+/// admission must see the smaller of the two; clean page cache and reclaimable
+/// kernel slabs (dentry/inode caches, matching `/proc/meminfo`'s
+/// `MemAvailable`) are reclaimable and count as headroom. A hierarchy this
+/// cannot read is [`CgroupHeadroom::Unknown`], never "no limit".
 #[cfg(target_os = "linux")]
 pub(super) fn cgroup_headroom() -> CgroupHeadroom {
     let Ok(own) = std::fs::read_to_string("/proc/self/cgroup") else {
@@ -797,8 +797,10 @@ fn cgroup_v2_path(own: &str) -> Option<&str> {
 
 /// One cgroup level's headroom from its `memory.max`, `memory.current` and
 /// `memory.stat` text: unlimited for `max`, unknown when a limited level's
-/// other files are missing or unparsable. An over-limit level keeps only the
-/// page cache it can still reclaim past the overrun.
+/// other files are missing or unparsable. Counts reclaimable page cache
+/// (`active_file` + `inactive_file`) and reclaimable kernel slab
+/// (`slab_reclaimable`) as headroom, matching `/proc/meminfo`'s `MemAvailable`.
+/// An over-limit level keeps only the reclaimable memory left past the overrun.
 fn cgroup_level_headroom(max: &str, current: Option<&str>, stat: Option<&str>) -> CgroupHeadroom {
     let max = max.trim();
     if max == "max" {
@@ -811,16 +813,20 @@ fn cgroup_level_headroom(max: &str, current: Option<&str>, stat: Option<&str>) -
     ) else {
         return CgroupHeadroom::Unknown;
     };
-    let file: u64 = stat
+    let reclaimable: u64 = stat
         .lines()
         .filter_map(|line| {
             let (key, value) = line.split_once(' ')?;
-            matches!(key, "active_file" | "inactive_file")
+            matches!(key, "active_file" | "inactive_file" | "slab_reclaimable")
                 .then(|| value.trim().parse::<u64>().ok())
                 .flatten()
         })
         .sum();
-    CgroupHeadroom::Limited(max.saturating_add(file).saturating_sub(current).min(max))
+    CgroupHeadroom::Limited(
+        max.saturating_add(reclaimable)
+            .saturating_sub(current)
+            .min(max),
+    )
 }
 
 /// Bytes this process already holds locked (`VmLck` in `/proc/self/status`):
@@ -1140,10 +1146,6 @@ pub struct RowSource {
     /// when the plane is read positionally or is resident in RAM). A mapping
     /// is not a read, so `stats.bytes_read` stays zero at boot for it.
     pub mapped_weight_bytes: u64,
-    /// Lazily spawned persistent helper threads for [`Self::stage_ids_parallel_into`]
-    /// over populated slice-backed planes, avoiding per-chunk `fork_readers`
-    /// and OS thread spawn/join overhead.
-    gather_pool: Option<DirectGatherPool>,
     /// Reusable scratch buffers for cached/disk staging (`0 B` on populated
     /// mapped sources).
     stage_scratch: StageScratch,
@@ -1174,7 +1176,6 @@ impl RowSource {
             pacing: None,
             stats: Default::default(),
             mapped_weight_bytes: 0,
-            gather_pool: None,
             stage_scratch: StageScratch::default(),
             backing_id: (next_backing_id(), next_backing_id()),
         };
@@ -1213,7 +1214,6 @@ impl RowSource {
             pacing: None,
             stats: Default::default(),
             mapped_weight_bytes: 0,
-            gather_pool: None,
             stage_scratch: StageScratch::default(),
             backing_id: (next_backing_id(), next_backing_id()),
         };
@@ -1248,7 +1248,6 @@ impl RowSource {
             cache: std::sync::Arc::new(SharedRowCache::default()),
             pacing: None,
             stats: Default::default(),
-            gather_pool: None,
             stage_scratch: StageScratch::default(),
             backing_id: (next_backing_id(), next_backing_id()),
         };
@@ -1343,7 +1342,6 @@ impl RowSource {
             pacing: Some(p2.pacing()),
             stats,
             mapped_weight_bytes,
-            gather_pool: None,
             stage_scratch: StageScratch::default(),
             backing_id: (weight_id, scale_id),
         };
@@ -1453,7 +1451,6 @@ impl RowSource {
             pacing: self.pacing.clone(),
             stats: SourceStats::default(),
             mapped_weight_bytes: self.mapped_weight_bytes,
-            gather_pool: None,
             stage_scratch: StageScratch::default(),
             backing_id: self.backing_id,
         })
@@ -1764,9 +1761,10 @@ impl RowSource {
     /// order.
     ///
     /// When both planes expose read-only slices (the production mapped-weights
-    /// and resident-scales shape), dispatches across a persistent helper pool
-    /// owned by this source with the caller executing slice 0 — eliminating
-    /// per-chunk `fork_readers` and OS thread spawn/join overhead.
+    /// and resident-scales shape), dispatches across the bounded process-wide
+    /// shared [`GlobalGatherPool`] with the caller executing slice 0 and
+    /// stealing any unclaimed slices — eliminating per-chunk `fork_readers`,
+    /// per-source thread proliferation, and OS thread spawn/join overhead.
     pub fn stage_ids_parallel_into(
         &mut self,
         ids: &[i64],
@@ -1821,11 +1819,7 @@ impl RowSource {
                 } else {
                     COLD_STOP_CHUNK_ROWS
                 };
-                let pool = self
-                    .gather_pool
-                    .get_or_insert_with(|| DirectGatherPool::new(workers - 1));
-                pool.ensure_helpers(workers - 1);
-                let (completed, major_faults, outcome) = pool.execute(
+                let (completed, major_faults, outcome) = GlobalGatherPool::global().execute(
                     ids,
                     w_plane,
                     s_plane,
@@ -3142,7 +3136,7 @@ fn gather_direct_slices(
 }
 
 /// Borrowed slice descriptor dispatched across persistent helper threads for the
-/// duration of one [`DirectGatherPool::execute`] call.
+/// duration of one [`GlobalGatherPool::execute`] call.
 #[derive(Clone, Copy)]
 struct GatherBatch {
     ids_ptr: *const i64,
@@ -3163,127 +3157,258 @@ struct GatherBatch {
     stop_ptr: *const (dyn Fn() -> bool + Sync + 'static),
 }
 
-// SAFETY: `GatherBatch` is stored inside `GatherPoolShared` strictly while
-// `BatchFinishGuard` is alive on the calling stack of `DirectGatherPool::execute`.
-// `BatchFinishGuard::drop` unconditionally waits until every helper thread has
-// decremented `remaining` to 0 and exited `run_gather_slice` before returning
-// or unwinding. All source slices (`ids`, `w_src`, `s_src`) are read-only,
-// `stop_ptr` points to a `Sync` closure, and each worker `0..workers` writes
-// strictly to its own disjoint `[start..end)` subslice of `w_dst`/`s_dst`.
+// SAFETY: `GatherBatch` lives inside a per-call `Arc<BatchState>` whose
+// `claim_state` gates every helper entry with `BATCH_CLOSED_BIT` and tracks
+// every active helper in `in_flight`. `BatchFinishGuard::drop` sets
+// `BATCH_CLOSED_BIT` (`SeqCst`) and unconditionally waits until `in_flight == 0`
+// before `GlobalGatherPool::execute` returns or unwinds. All source slices
+// (`ids`, `w_src`, `s_src`) are read-only, `stop_ptr` points to a `Sync`
+// closure, and each slice `0..workers` writes strictly to its own disjoint
+// `[start..end)` subslice of `w_dst`/`s_dst`.
 unsafe impl Send for GatherBatch {}
 // SAFETY: same disjointness and `BatchFinishGuard` lifetime invariant as `Send`.
 unsafe impl Sync for GatherBatch {}
 
 /// Bounded helper spin before parking via `std::thread::park`, catching
-/// consecutive multi-table and decode gathers on busy TP/DP-EP ranks with zero
-/// mutexes and zero futex syscalls while letting idle servers park at 0% CPU.
-const HELPER_SPIN_ITERS: u32 = 16_384;
+/// back-to-back multi-table gathers without starving rank threads on runqueues.
+const HELPER_SPIN_ITERS: u32 = 1_024;
 /// Bounded caller spin in `BatchFinishGuard::drop` before parking on `done_cv`.
 const CALLER_SPIN_ITERS: u32 = 2_048;
 /// Cache-line-isolated per-helper park-flag slots; helpers at or above this
 /// index still wake safely via unconditional `Thread::unpark`.
 const HELPER_PARK_SLOTS: usize = 32;
+/// Upper bound on test/isolated pool helpers so `BatchState::claim_state`
+/// bitfields (`next_slice`, `in_flight`) can never overflow.
+const MAX_POOL_HELPERS: usize = 0xFFFF;
 
-/// Low 16 bits of [`GatherPoolShared::dispatch_word`] hold `active_helpers`;
-/// upper 48 bits hold the monotonic batch generation. Publishing both in a
-/// single atomic word guarantees a helper decides whether it participates in
-/// generation `g` from the exact same atomic load that observed `g`.
-const DISPATCH_ACTIVE_BITS: u32 = 16;
-const DISPATCH_ACTIVE_MASK: u64 = (1u64 << DISPATCH_ACTIVE_BITS) - 1;
-const DISPATCH_GEN_MASK: u64 = (1u64 << (64 - DISPATCH_ACTIVE_BITS)) - 1;
-const MAX_POOL_HELPERS: usize = DISPATCH_ACTIVE_MASK as usize;
+/// Bit 63 of [`BatchState::claim_state`]: once set by `BatchFinishGuard::drop`,
+/// no helper may claim a new slice or dereference `batch`.
+const BATCH_CLOSED_BIT: u64 = 1u64 << 63;
+/// Bits 32..63 of [`BatchState::claim_state`]: active helpers borrowing `batch`.
+const BATCH_IN_FLIGHT_SHIFT: u32 = 32;
+const BATCH_IN_FLIGHT_MASK: u64 = 0x7FFF_FFFF;
+/// Bits 0..32 of [`BatchState::claim_state`]: next unclaimed slice index.
+const BATCH_NEXT_SLICE_MASK: u64 = 0xFFFF_FFFF;
 
-#[inline]
-fn pack_dispatch(generation: u64, active_helpers: usize) -> u64 {
-    debug_assert!(active_helpers <= MAX_POOL_HELPERS);
-    ((generation & DISPATCH_GEN_MASK) << DISPATCH_ACTIVE_BITS)
-        | (active_helpers as u64 & DISPATCH_ACTIVE_MASK)
-}
-
-#[inline]
-fn unpack_dispatch(word: u64) -> (u64, usize) {
-    (
-        word >> DISPATCH_ACTIVE_BITS,
-        (word & DISPATCH_ACTIVE_MASK) as usize,
-    )
+fn global_gather_pool_cap() -> usize {
+    (std::thread::available_parallelism().map_or(4, usize::from) / 2).clamp(2, 12)
 }
 
 #[repr(align(64))]
 struct CachePadded<T>(T);
 
-struct GatherPoolShared {
-    /// Packed `(generation << 16) | active_helpers`, stored with `SeqCst`
-    /// after publishing `batch_slot` and `remaining`. Helpers read both fields
-    /// from one atomic load so an inactive helper in generation `g` can never
-    /// pair `g` with a later generation's larger `active_helpers`.
-    dispatch_word: CachePadded<AtomicU64>,
-    /// Set with `SeqCst` when `DirectGatherPool` drops.
-    shutdown: AtomicBool,
-    /// Active helpers not yet finished with the current batch.
-    remaining: CachePadded<AtomicUsize>,
-    /// Per-helper parked indicators on independent cache lines (Dekker `SeqCst`
-    /// guarded against `dispatch_word`) so `execute` unparks ONLY parked active
-    /// helpers directly in parallel without a shared `wake_mu` condvar convoy.
-    helper_parked: [CachePadded<AtomicBool>; HELPER_PARK_SLOTS],
-    /// Set while caller is parked (or entering wait) on `done_cv`; last helper
-    /// skips `done_mu` + `done_cv.notify_one()` when false (Dekker `SeqCst`).
+/// Per-call concurrent batch state shared between the caller and any helpers
+/// from [`GlobalGatherPool`] that claim slices of this gather.
+struct BatchState {
+    batch: GatherBatch,
+    total_slices: usize,
+    /// Single-word atomic `(closed << 63) | (in_flight << 32) | next_slice`.
+    /// Slice 0 is reserved directly for the caller, so this starts at `1`.
+    claim_state: CachePadded<AtomicU64>,
     caller_sleeping: AtomicBool,
-    /// Fast flag avoiding `error.lock()` on steady error-free gathers.
     has_error: AtomicBool,
     completed: AtomicU64,
     major_faults: AtomicU64,
     panicked: AtomicBool,
-    /// Exclusively written by `&mut DirectGatherPool::execute` while
-    /// `remaining == 0` (before `dispatch_word` advances), read-only by
-    /// helpers `0..active_helpers` that observed `(gen, active_helpers)` from
-    /// a single load of `dispatch_word` and before they decrement `remaining`.
-    batch_slot: UnsafeCell<MaybeUninit<GatherBatch>>,
     done_mu: Mutex<()>,
     done_cv: Condvar,
     error: Mutex<Option<(usize, Error)>>,
 }
 
-// SAFETY: `batch_slot` is written strictly by `&mut DirectGatherPool::execute`
-// while `remaining == 0` (no helper is active), then published together with
-// `(generation, active_helpers)` via a single `SeqCst` store to
-// `dispatch_word`. A helper reads `batch_slot` only when a single
-// `Acquire`/`SeqCst` load of `dispatch_word` yields `gen != seen_gen` AND
-// `helper_id < active_helpers`; because `remaining` was initialized to
-// `active_helpers > helper_id`, `BatchFinishGuard::drop` cannot finish `gen`
-// or overwrite `batch_slot` until every such helper finishes and decrements
-// `remaining` with `SeqCst`. Inactive helpers (`helper_id >= active_helpers`)
-// never read `batch_slot` or decrement `remaining`. Every other field is
-// atomic or mutex-protected.
-unsafe impl Sync for GatherPoolShared {}
+impl BatchState {
+    fn new(batch: GatherBatch, total_slices: usize) -> Self {
+        Self {
+            batch,
+            total_slices,
+            claim_state: CachePadded(AtomicU64::new(1)),
+            caller_sleeping: AtomicBool::new(false),
+            has_error: AtomicBool::new(false),
+            completed: AtomicU64::new(0),
+            major_faults: AtomicU64::new(0),
+            panicked: AtomicBool::new(false),
+            done_mu: Mutex::new(()),
+            done_cv: Condvar::new(),
+            error: Mutex::new(None),
+        }
+    }
+
+    #[inline]
+    fn has_unclaimed_slices(&self) -> bool {
+        let cur = self.claim_state.0.load(Ordering::Acquire);
+        (cur & BATCH_CLOSED_BIT) == 0
+            && ((cur & BATCH_NEXT_SLICE_MASK) as usize) < self.total_slices
+    }
+
+    #[inline]
+    fn in_flight(&self, ordering: Ordering) -> u64 {
+        (self.claim_state.0.load(ordering) >> BATCH_IN_FLIGHT_SHIFT) & BATCH_IN_FLIGHT_MASK
+    }
+
+    /// Atomically claim the next slice for a helper and increment `in_flight`
+    /// in one CAS, refusing once `BATCH_CLOSED_BIT` is set.
+    fn try_claim_helper(&self) -> Option<usize> {
+        let mut cur = self.claim_state.0.load(Ordering::Acquire);
+        loop {
+            if (cur & BATCH_CLOSED_BIT) != 0 {
+                return None;
+            }
+            let next = (cur & BATCH_NEXT_SLICE_MASK) as usize;
+            if next >= self.total_slices {
+                return None;
+            }
+            let updated = (cur + 1) + (1u64 << BATCH_IN_FLIGHT_SHIFT);
+            match self.claim_state.0.compare_exchange_weak(
+                cur,
+                updated,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(next),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Atomically claim an unclaimed slice on the calling thread itself, so
+    /// heavy multi-caller contention never stalls behind busy helpers.
+    fn try_claim_caller(&self) -> Option<usize> {
+        let mut cur = self.claim_state.0.load(Ordering::Acquire);
+        loop {
+            if (cur & BATCH_CLOSED_BIT) != 0 {
+                return None;
+            }
+            let next = (cur & BATCH_NEXT_SLICE_MASK) as usize;
+            if next >= self.total_slices {
+                return None;
+            }
+            let updated = cur + 1;
+            match self.claim_state.0.compare_exchange_weak(
+                cur,
+                updated,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(next),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Release one helper's `in_flight` borrow and wake a parked caller if this
+    /// was the last active helper on the batch.
+    fn finish_helper(&self) {
+        let prev = self
+            .claim_state
+            .0
+            .fetch_sub(1u64 << BATCH_IN_FLIGHT_SHIFT, Ordering::SeqCst);
+        let remaining = ((prev >> BATCH_IN_FLIGHT_SHIFT) & BATCH_IN_FLIGHT_MASK) - 1;
+        if remaining == 0 && self.caller_sleeping.load(Ordering::SeqCst) {
+            let _done = self
+                .done_mu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.done_cv.notify_one();
+        }
+    }
+}
+
+struct GlobalPoolShared {
+    /// Set with `SeqCst` when an owned `GlobalGatherPool` drops.
+    shutdown: AtomicBool,
+    /// Dekker-synchronized non-empty indicator maintained under `queue.lock()`.
+    queue_nonempty: CachePadded<AtomicBool>,
+    /// Per-helper parked indicators on independent cache lines (Dekker `SeqCst`
+    /// guarded against `queue_nonempty`) so callers unpark ONLY parked helpers.
+    helper_parked: [CachePadded<AtomicBool>; HELPER_PARK_SLOTS],
+    /// FIFO queue of active caller batches with unclaimed slices.
+    queue: Mutex<VecDeque<Arc<BatchState>>>,
+}
+
+impl GlobalPoolShared {
+    fn push_work(&self, state: Arc<BatchState>) {
+        let mut q = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while q.front().is_some_and(|b| !b.has_unclaimed_slices()) {
+            q.pop_front();
+        }
+        if q.len() >= 8 {
+            q.retain(|b| b.has_unclaimed_slices());
+        }
+        q.push_back(state);
+        self.queue_nonempty.0.store(true, Ordering::SeqCst);
+    }
+
+    fn pop_work(&self) -> Option<(Arc<BatchState>, usize)> {
+        let mut q = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Some(front) = q.front() {
+            if let Some(slice_idx) = front.try_claim_helper() {
+                let state = if front.has_unclaimed_slices() {
+                    Arc::clone(front)
+                } else {
+                    q.pop_front().expect("front batch was just inspected")
+                };
+                if q.is_empty() {
+                    self.queue_nonempty.0.store(false, Ordering::SeqCst);
+                }
+                return Some((state, slice_idx));
+            }
+            q.pop_front();
+        }
+        self.queue_nonempty.0.store(false, Ordering::SeqCst);
+        None
+    }
+}
 
 struct BatchFinishGuard<'a> {
-    shared: &'a GatherPoolShared,
+    pool: &'a GlobalGatherPool,
+    state: &'a BatchState,
+    demand: usize,
 }
 
 impl Drop for BatchFinishGuard<'_> {
     fn drop(&mut self) {
-        for _ in 0..CALLER_SPIN_ITERS {
-            if self.shared.remaining.0.load(Ordering::Acquire) == 0 {
-                return;
+        // Close the batch first (`SeqCst`) so no helper can claim a new slice
+        // or dereference `batch` after this point.
+        let prev = self
+            .state
+            .claim_state
+            .0
+            .fetch_or(BATCH_CLOSED_BIT, Ordering::SeqCst);
+        let in_flight = (prev >> BATCH_IN_FLIGHT_SHIFT) & BATCH_IN_FLIGHT_MASK;
+        if in_flight != 0 {
+            let mut done = false;
+            for _ in 0..CALLER_SPIN_ITERS {
+                if self.state.in_flight(Ordering::Acquire) == 0 {
+                    done = true;
+                    break;
+                }
+                std::hint::spin_loop();
             }
-            std::hint::spin_loop();
-        }
-        if self.shared.remaining.0.load(Ordering::Acquire) != 0 {
-            let mut guard = self
-                .shared
-                .done_mu
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.shared.caller_sleeping.store(true, Ordering::SeqCst);
-            while self.shared.remaining.0.load(Ordering::SeqCst) != 0 {
-                guard = self
-                    .shared
-                    .done_cv
-                    .wait(guard)
+            if !done && self.state.in_flight(Ordering::Acquire) != 0 {
+                let mut guard = self
+                    .state
+                    .done_mu
+                    .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.state.caller_sleeping.store(true, Ordering::SeqCst);
+                while self.state.in_flight(Ordering::SeqCst) != 0 {
+                    guard = self
+                        .state
+                        .done_cv
+                        .wait(guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                self.state.caller_sleeping.store(false, Ordering::Relaxed);
             }
-            self.shared.caller_sleeping.store(false, Ordering::Relaxed);
         }
+        self.pool
+            .active_demand
+            .fetch_sub(self.demand, Ordering::Relaxed);
     }
 }
 
@@ -3296,8 +3421,9 @@ fn run_gather_slice(batch: &GatherBatch, worker_index: usize) -> (u64, u64, Resu
     }
     let slice_rows = end - start;
     // SAFETY: `BatchFinishGuard` keeps the caller's slices and `stop` reference
-    // live until this helper returns and decrements `remaining`. `start..end` is
-    // strictly inside `0..batch.ids_len` and pairwise disjoint across
+    // live until every helper that claimed a slice exits `run_gather_slice` and
+    // decrements `in_flight` to 0. `start..end` is strictly inside
+    // `0..batch.ids_len` and pairwise disjoint across
     // `worker_index in 0..batch.workers`, so no two workers alias `w_dst` or
     // `s_dst`. `w_src`/`s_src` are immutable and live for the full call.
     let (ids, w_src, s_src, w_dst, s_dst, stop) = unsafe {
@@ -3342,22 +3468,14 @@ fn run_gather_slice(batch: &GatherBatch, worker_index: usize) -> (u64, u64, Resu
     (completed, faults, outcome)
 }
 
-fn gather_helper_loop(helper_id: usize, initial_gen: u64, shared: Arc<GatherPoolShared>) {
-    let mut seen_gen = initial_gen;
+fn global_gather_helper_loop(helper_id: usize, shared: Arc<GlobalPoolShared>) {
     loop {
         let mut spins = 0u32;
-        let new_gen = loop {
-            let (g, active) = unpack_dispatch(shared.dispatch_word.0.load(Ordering::Acquire));
-            if g != seen_gen {
-                if helper_id < active {
-                    break g;
+        let (state, slice_idx) = loop {
+            if shared.queue_nonempty.0.load(Ordering::Acquire) {
+                if let Some(work) = shared.pop_work() {
+                    break work;
                 }
-                // Observed a newer generation where this helper is inactive:
-                // advance `seen_gen` without reading `batch_slot` or touching
-                // `remaining`.
-                seen_gen = g;
-                spins = 0;
-                continue;
             }
             if shared.shutdown.load(Ordering::Acquire) {
                 return;
@@ -3367,144 +3485,188 @@ fn gather_helper_loop(helper_id: usize, initial_gen: u64, shared: Arc<GatherPool
                 std::hint::spin_loop();
                 continue;
             }
-            if helper_id < HELPER_PARK_SLOTS {
-                shared.helper_parked[helper_id]
-                    .0
-                    .store(true, Ordering::SeqCst);
-            }
-            let parked_gen = loop {
-                let (g2, active2) = unpack_dispatch(shared.dispatch_word.0.load(Ordering::SeqCst));
-                if g2 != seen_gen {
-                    if helper_id < active2 {
-                        break Some(g2);
+            loop {
+                if helper_id < HELPER_PARK_SLOTS {
+                    shared.helper_parked[helper_id]
+                        .0
+                        .store(true, Ordering::SeqCst);
+                }
+                if shared.queue_nonempty.0.load(Ordering::SeqCst) {
+                    if helper_id < HELPER_PARK_SLOTS {
+                        shared.helper_parked[helper_id]
+                            .0
+                            .store(false, Ordering::Relaxed);
                     }
-                    // Stay parked across generations where this helper is inactive.
-                    seen_gen = g2;
-                    continue;
+                    break;
                 }
                 if shared.shutdown.load(Ordering::SeqCst) {
-                    break None;
+                    return;
                 }
                 std::thread::park();
-            };
-            if helper_id < HELPER_PARK_SLOTS {
-                shared.helper_parked[helper_id]
-                    .0
-                    .store(false, Ordering::Relaxed);
             }
-            match parked_gen {
-                Some(g2) => break g2,
-                None => return,
-            }
+            spins = 0;
         };
-        seen_gen = new_gen;
-        // SAFETY: `helper_id < active` was observed from the same
-        // `Acquire`/`SeqCst` load of `dispatch_word` that observed
-        // `new_gen != seen_gen`. Because the caller initialized
-        // `remaining = active > helper_id` before publishing `dispatch_word`,
-        // `batch_slot` stays initialized and immutable until this helper
-        // decrements `remaining`.
-        let batch = unsafe { (*shared.batch_slot.get()).assume_init_read() };
-        let worker_index = helper_id + 1;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_gather_slice(&batch, worker_index)
+            run_gather_slice(&state.batch, slice_idx)
         }));
         match result {
             Ok((completed, faults, outcome)) => {
-                shared.completed.fetch_add(completed, Ordering::Relaxed);
+                state.completed.fetch_add(completed, Ordering::Relaxed);
                 if faults != 0 {
-                    shared.major_faults.fetch_add(faults, Ordering::Relaxed);
+                    state.major_faults.fetch_add(faults, Ordering::Relaxed);
                 }
                 if let Err(err) = outcome {
-                    let mut slot = shared
+                    let mut slot = state
                         .error
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if slot
                         .as_ref()
-                        .is_none_or(|(prev_idx, _)| worker_index < *prev_idx)
+                        .is_none_or(|(prev_idx, _)| slice_idx < *prev_idx)
                     {
-                        *slot = Some((worker_index, err));
+                        *slot = Some((slice_idx, err));
                     }
-                    shared.has_error.store(true, Ordering::Release);
+                    state.has_error.store(true, Ordering::Release);
                 }
             }
             Err(_) => {
-                shared.panicked.store(true, Ordering::Release);
+                state.panicked.store(true, Ordering::Release);
             }
         }
-        if shared.remaining.0.fetch_sub(1, Ordering::SeqCst) == 1
-            && shared.caller_sleeping.load(Ordering::SeqCst)
-        {
-            let _done = shared
-                .done_mu
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            shared.done_cv.notify_one();
-        }
+        state.finish_helper();
     }
 }
 
-struct DirectGatherPool {
-    shared: Arc<GatherPoolShared>,
-    threads: Vec<std::thread::JoinHandle<()>>,
-    generation: u64,
+/// Bounded, process-wide shared Engram gather thread pool.
+///
+/// Replaces per-`RowSource` persistent helper pools (which spawned 48+ spinning
+/// threads across 4 ranks × 2 tables × 2 workers) with a single shared pool
+/// capped at `(available_parallelism / 2).clamp(2, 12)` `engram-gather-N`
+/// threads. Concurrent `RowSource` callers submit independent per-call
+/// [`BatchState`]s, execute slice 0 inline, and steal any remaining unclaimed
+/// slices themselves so contention can never deadlock or stall behind busy
+/// helpers.
+struct GlobalGatherPool {
+    shared: Arc<GlobalPoolShared>,
+    threads: RwLock<Vec<std::thread::JoinHandle<()>>>,
+    spawned_helpers: AtomicUsize,
+    active_demand: AtomicUsize,
+    wake_cursor: AtomicUsize,
+    max_helpers: usize,
 }
 
-impl std::fmt::Debug for DirectGatherPool {
+impl std::fmt::Debug for GlobalGatherPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DirectGatherPool")
-            .field("helpers", &self.threads.len())
+        f.debug_struct("GlobalGatherPool")
+            .field(
+                "spawned_helpers",
+                &self.spawned_helpers.load(Ordering::Relaxed),
+            )
+            .field("max_helpers", &self.max_helpers)
             .finish()
     }
 }
 
-impl DirectGatherPool {
-    fn new(helpers: usize) -> Self {
-        let shared = Arc::new(GatherPoolShared {
-            dispatch_word: CachePadded(AtomicU64::new(0)),
-            shutdown: AtomicBool::new(false),
-            remaining: CachePadded(AtomicUsize::new(0)),
-            helper_parked: std::array::from_fn(|_| CachePadded(AtomicBool::new(false))),
-            caller_sleeping: AtomicBool::new(false),
-            has_error: AtomicBool::new(false),
-            completed: AtomicU64::new(0),
-            major_faults: AtomicU64::new(0),
-            panicked: AtomicBool::new(false),
-            batch_slot: UnsafeCell::new(MaybeUninit::uninit()),
-            done_mu: Mutex::new(()),
-            done_cv: Condvar::new(),
-            error: Mutex::new(None),
-        });
-        let mut pool = Self {
-            shared,
-            threads: Vec::with_capacity(helpers.min(MAX_POOL_HELPERS)),
-            generation: 0,
-        };
-        pool.ensure_helpers(helpers);
-        pool
+impl GlobalGatherPool {
+    fn global() -> &'static Self {
+        static GLOBAL: OnceLock<GlobalGatherPool> = OnceLock::new();
+        GLOBAL.get_or_init(|| Self::with_cap(global_gather_pool_cap()))
     }
 
-    fn ensure_helpers(&mut self, needed: usize) {
-        let needed = needed.min(MAX_POOL_HELPERS);
-        if self.threads.len() >= needed {
+    fn with_cap(max_helpers: usize) -> Self {
+        let max_helpers = max_helpers.min(MAX_POOL_HELPERS);
+        let shared = Arc::new(GlobalPoolShared {
+            shutdown: AtomicBool::new(false),
+            queue_nonempty: CachePadded(AtomicBool::new(false)),
+            helper_parked: std::array::from_fn(|_| CachePadded(AtomicBool::new(false))),
+            queue: Mutex::new(VecDeque::new()),
+        });
+        Self {
+            shared,
+            threads: RwLock::new(Vec::with_capacity(max_helpers)),
+            spawned_helpers: AtomicUsize::new(0),
+            active_demand: AtomicUsize::new(0),
+            wake_cursor: AtomicUsize::new(0),
+            max_helpers,
+        }
+    }
+
+    #[cfg(test)]
+    fn spawned_helpers(&self) -> usize {
+        self.spawned_helpers.load(Ordering::Acquire)
+    }
+
+    fn ensure_helpers(&self, needed: usize) {
+        let target = needed.min(self.max_helpers);
+        if self.spawned_helpers.load(Ordering::Acquire) >= target {
             return;
         }
-        let initial_gen = self.generation;
-        while self.threads.len() < needed {
-            let helper_id = self.threads.len();
+        let mut threads = self
+            .threads
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while threads.len() < target {
+            let helper_id = threads.len();
             let shared = Arc::clone(&self.shared);
             let handle = std::thread::Builder::new()
                 .name(format!("engram-gather-{helper_id}"))
-                .spawn(move || gather_helper_loop(helper_id, initial_gen, shared))
+                .spawn(move || global_gather_helper_loop(helper_id, shared))
                 .expect("spawning persistent Engram gather helper");
-            self.threads.push(handle);
+            threads.push(handle);
+            self.spawned_helpers.store(threads.len(), Ordering::Release);
+        }
+    }
+
+    fn wake_parked_helpers(&self, needed: usize) {
+        let spawned = self.spawned_helpers.load(Ordering::Acquire);
+        if spawned == 0 || needed == 0 {
+            return;
+        }
+        let start = self.wake_cursor.fetch_add(1, Ordering::Relaxed) % spawned;
+        let mut wake_ids = [0usize; HELPER_PARK_SLOTS];
+        let mut wake_id_len = 0usize;
+        let mut woken = 0usize;
+        let mut wake_overflow = false;
+        for offset in 0..spawned {
+            if woken >= needed {
+                break;
+            }
+            let hid = (start + offset) % spawned;
+            if hid >= HELPER_PARK_SLOTS {
+                wake_overflow = true;
+                woken += 1;
+            } else if self.shared.helper_parked[hid]
+                .0
+                .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                wake_ids[wake_id_len] = hid;
+                wake_id_len += 1;
+                woken += 1;
+            }
+        }
+        if wake_id_len == 0 && !wake_overflow {
+            return;
+        }
+        let threads = self
+            .threads
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &hid in &wake_ids[..wake_id_len] {
+            if let Some(handle) = threads.get(hid) {
+                handle.thread().unpark();
+            }
+        }
+        if wake_overflow {
+            for handle in threads.iter().skip(HELPER_PARK_SLOTS) {
+                handle.thread().unpark();
+            }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn execute(
-        &mut self,
+        &self,
         ids: &[i64],
         w_plane: &[u8],
         s_plane: &[u8],
@@ -3519,8 +3681,8 @@ impl DirectGatherPool {
         track_faults: bool,
         stop: &(dyn Fn() -> bool + Sync),
     ) -> (u64, u64, Result<()>) {
-        let active_helpers = workers.saturating_sub(1).min(self.threads.len());
-        let total_workers = active_helpers + 1;
+        let needed_helpers = workers.saturating_sub(1).min(self.max_helpers);
+        let total_workers = needed_helpers + 1;
         // SAFETY: erasing only the lifetime of `stop` to `'static` for storage
         // in `GatherBatch`; `BatchFinishGuard` guarantees every helper exits
         // `run_gather_slice` before `execute` returns or unwinds.
@@ -3548,82 +3710,139 @@ impl DirectGatherPool {
             track_faults,
             stop_ptr,
         };
-        if active_helpers == 0 {
+        if needed_helpers == 0 {
             return run_gather_slice(&batch, 0);
         }
-        self.shared.completed.store(0, Ordering::Relaxed);
-        self.shared.major_faults.store(0, Ordering::Relaxed);
-        self.shared.panicked.store(false, Ordering::Relaxed);
-        if self.shared.has_error.swap(false, Ordering::Acquire) {
-            *self
-                .shared
-                .error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        }
-        // SAFETY: `&mut self` guarantees exclusive access on the caller side
-        // and the previous call's `BatchFinishGuard` proved `remaining == 0`,
-        // so no helper can read `batch_slot` until `dispatch_word` advances
-        // below with `(next_gen, active_helpers)` packed atomically.
-        unsafe {
-            (*self.shared.batch_slot.get()).write(batch);
-        }
-        self.shared
-            .remaining
-            .0
-            .store(active_helpers, Ordering::Release);
-        self.generation = self.generation.wrapping_add(1) & DISPATCH_GEN_MASK;
-        self.shared.dispatch_word.0.store(
-            pack_dispatch(self.generation, active_helpers),
-            Ordering::SeqCst,
-        );
-        for (helper_id, handle) in self.threads.iter().take(active_helpers).enumerate() {
-            if helper_id >= HELPER_PARK_SLOTS
-                || self.shared.helper_parked[helper_id]
-                    .0
-                    .load(Ordering::SeqCst)
-            {
-                handle.thread().unpark();
-            }
-        }
+        let demand_now = self
+            .active_demand
+            .fetch_add(needed_helpers, Ordering::Relaxed)
+            + needed_helpers;
+        let state = Arc::new(BatchState::new(batch, total_workers));
         let guard = BatchFinishGuard {
-            shared: &self.shared,
+            pool: self,
+            state: &state,
+            demand: needed_helpers,
         };
-        let (local_completed, local_faults, local_outcome) = run_gather_slice(&batch, 0);
+        self.ensure_helpers(demand_now);
+        self.shared.push_work(Arc::clone(&state));
+        self.wake_parked_helpers(needed_helpers);
+
+        let mut local_completed = 0u64;
+        let mut local_faults = 0u64;
+        let mut local_err: Option<(usize, Error)> = None;
+        let mut record_local = |slice_idx: usize, c: u64, f: u64, outcome: Result<()>| {
+            local_completed += c;
+            local_faults += f;
+            if let Err(err) = outcome {
+                if local_err
+                    .as_ref()
+                    .is_none_or(|(prev_idx, _)| slice_idx < *prev_idx)
+                {
+                    local_err = Some((slice_idx, err));
+                }
+            }
+        };
+
+        let (c0, f0, r0) = run_gather_slice(&state.batch, 0);
+        record_local(0, c0, f0, r0);
+        while let Some(slice_idx) = state.try_claim_caller() {
+            let (c, f, r) = run_gather_slice(&state.batch, slice_idx);
+            record_local(slice_idx, c, f, r);
+        }
         drop(guard);
-        if self.shared.panicked.load(Ordering::Acquire) {
+
+        if state.panicked.load(Ordering::Acquire) {
             panic!("Engram gather worker panicked");
         }
-        let total_completed = local_completed + self.shared.completed.load(Ordering::Acquire);
-        let total_faults = local_faults + self.shared.major_faults.load(Ordering::Acquire);
-        let helper_err = if self.shared.has_error.load(Ordering::Acquire) {
-            self.shared
+        let total_completed = local_completed + state.completed.load(Ordering::Acquire);
+        let total_faults = local_faults + state.major_faults.load(Ordering::Acquire);
+        let helper_err = if state.has_error.load(Ordering::Acquire) {
+            state
                 .error
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take()
-                .map(|(_, e)| e)
         } else {
             None
         };
-        let outcome = match (local_outcome, helper_err) {
-            (Err(e), _) => Err(e),
-            (Ok(()), Some(e)) => Err(e),
-            (Ok(()), None) => Ok(()),
+        let outcome = match (local_err, helper_err) {
+            (Some((li, le)), Some((hi, he))) => Err(if li <= hi { le } else { he }),
+            (Some((_, e)), None) | (None, Some((_, e))) => Err(e),
+            (None, None) => Ok(()),
         };
         (total_completed, total_faults, outcome)
     }
 }
 
-impl Drop for DirectGatherPool {
+impl Drop for GlobalGatherPool {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
-        for handle in &self.threads {
+        let mut threads = self
+            .threads
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for handle in threads.iter() {
             handle.thread().unpark();
         }
-        for handle in self.threads.drain(..) {
+        for handle in threads.drain(..) {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+struct DirectGatherPool {
+    pool: GlobalGatherPool,
+}
+
+#[cfg(test)]
+impl DirectGatherPool {
+    fn new(helpers: usize) -> Self {
+        let pool = GlobalGatherPool::with_cap(helpers);
+        pool.ensure_helpers(helpers);
+        Self { pool }
+    }
+
+    fn ensure_helpers(&mut self, needed: usize) {
+        let needed = needed.min(MAX_POOL_HELPERS);
+        if needed > self.pool.max_helpers {
+            self.pool.max_helpers = needed;
+        }
+        self.pool.ensure_helpers(needed);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute(
+        &mut self,
+        ids: &[i64],
+        w_plane: &[u8],
+        s_plane: &[u8],
+        w_out: &mut [u8],
+        s_out: &mut [u8],
+        weight_row: usize,
+        scale_row: usize,
+        rows: u64,
+        layer: u32,
+        chunk_rows: usize,
+        workers: usize,
+        track_faults: bool,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> (u64, u64, Result<()>) {
+        self.pool.execute(
+            ids,
+            w_plane,
+            s_plane,
+            w_out,
+            s_out,
+            weight_row,
+            scale_row,
+            rows,
+            layer,
+            chunk_rows,
+            workers,
+            track_faults,
+            stop,
+        )
     }
 }
 

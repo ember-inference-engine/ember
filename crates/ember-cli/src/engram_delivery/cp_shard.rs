@@ -420,6 +420,7 @@ impl MailboxDelivery {
                  position(s) exist"
             );
         }
+        self.ensure_staging_available()?;
         if self
             .tables
             .iter()

@@ -248,8 +248,31 @@ fn can_owner_warm_hydrate_cp_lane_with_vmm(
     Some(prefix_pages)
 }
 
+/// Temporary transfer snapshot row held across warm-prefix Wide CP BAR1 P2P
+/// hydration, distinguishing a regular hot-ring reservation (released from
+/// `reserved_snapshots`) from a borrowed carved overflow `transfer_row`
+/// (returned via `overflow_release_scratch` without disturbing its permanent
+/// boot-time reservation in `reserved_snapshots`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WarmCpTxRow {
+    row: usize,
+    borrowed_overflow_scratch: Option<i64>,
+}
+
+impl WarmCpTxRow {
+    pub(super) fn release(self, serving: &mut Serving) {
+        if self.borrowed_overflow_scratch.is_some() {
+            serving.release_wide_rebalance_transfer_rows(&[], self.borrowed_overflow_scratch);
+        } else {
+            serving.release_wide_rebalance_transfer_rows(&[self.row], None);
+        }
+    }
+}
+
 /// Owner-side preparation for warm-prefix Wide CP hydration:
-/// 1. Reserves one conflict-free temporary transfer snapshot row on `serving`.
+/// 1. Reserves one conflict-free temporary transfer snapshot row on `serving`
+///    (falling back to borrowing the idle carved overflow `transfer_row` when
+///    all hot snapshot ring rows are pinned under high concurrency).
 /// 2. Seals `lives[lane_idx]`'s live continuation state (SWA, Engram history,
 ///    and any partial tail page) via fail-closed `execute_rank_local_snapshot`
 ///    (`sync_stream_watched` also establishes cross-rank GPU ordering behind
@@ -257,10 +280,9 @@ fn can_owner_warm_hydrate_cp_lane_with_vmm(
 /// 3. Computes whole-block `BlockDigest`s for `[0..prompt_start)` so helpers
 ///    can deduplicate locally resident prefix pages via GDDR7 D2D.
 ///
-/// On `Ok((hydration, src_tx_snap_row))`, the caller MUST hold `src_tx_snap_row`
-/// reserved across `vote_group_ready` (so all helper BAR1 P2P reads finish
-/// before reuse) and release it unconditionally on every exit path via
-/// `serving.release_dual_mode_transfer_snapshot_rows(&[src_tx_snap_row])`.
+/// On `Ok((hydration, tx_row))`, the caller MUST hold `tx_row` reserved across
+/// `vote_group_ready` (so all helper BAR1 P2P reads finish before reuse) and
+/// release it unconditionally on every clean exit path via `tx_row.release(serving)`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn seal_owner_warm_cp_prefix(
     serving: &mut Serving,
@@ -270,7 +292,7 @@ pub(super) fn seal_owner_warm_cp_prefix(
     eos_count: usize,
     memory: &PeerMemoryTable,
     dm_epoch: &mut dual_mode_step::DualModeEpochState,
-) -> Result<(CpWarmPrefixHydration, usize)> {
+) -> Result<(CpWarmPrefixHydration, WarmCpTxRow)> {
     let page_tokens = serving.page_tokens.max(1);
     let prefix_pages = prompt_start.div_ceil(page_tokens);
     let (
@@ -330,9 +352,23 @@ pub(super) fn seal_owner_warm_cp_prefix(
             Arc::clone(&lane.ids),
         )
     };
+    let src_slot =
+        usize::try_from(slot).map_err(|_| anyhow::anyhow!("warm CP owner negative slot {slot}"))?;
     let state_pool_rows = memory.rank_memory(serving.rank).map(|m| m.state_pool.rows);
-    let src_tx_snap_row =
-        serving.alloc_dual_mode_transfer_snapshot_row(lives, dm_epoch, &[], state_pool_rows)?;
+    let mut reserved_tx_rows = Vec::with_capacity(1);
+    let mut borrowed_overflow_scratch = None;
+    let src_tx_snap_row = serving.alloc_wide_rebalance_transfer_snapshot_row(
+        lives,
+        dm_epoch,
+        &[],
+        state_pool_rows,
+        &mut reserved_tx_rows,
+        &mut borrowed_overflow_scratch,
+    )?;
+    let tx_row = WarmCpTxRow {
+        row: src_tx_snap_row,
+        borrowed_overflow_scratch,
+    };
 
     if let Err(err) = serving.execute_rank_local_snapshot(
         slot,
@@ -346,7 +382,7 @@ pub(super) fn seal_owner_warm_cp_prefix(
         budget,
         eos_count,
     ) {
-        serving.release_dual_mode_transfer_snapshot_rows(&[src_tx_snap_row]);
+        tx_row.release(serving);
         return Err(err);
     }
 
@@ -361,8 +397,6 @@ pub(super) fn seal_owner_warm_cp_prefix(
         Vec::new()
     };
 
-    let src_slot =
-        usize::try_from(slot).map_err(|_| anyhow::anyhow!("warm CP owner negative slot {slot}"))?;
     Ok((
         CpWarmPrefixHydration {
             src_rank: serving.rank,
@@ -371,7 +405,7 @@ pub(super) fn seal_owner_warm_cp_prefix(
             src_pages: src_pages_u32,
             block_digests,
         },
-        src_tx_snap_row,
+        tx_row,
     ))
 }
 
@@ -426,6 +460,7 @@ fn resolve_helper_local_vram_dedup_pages(
 /// normal recoverable rollback (`dma_unsynced == false`) from a failed async
 /// DMA stream drain where destination buffers (`dst_tx_snap_row`, KV pages)
 /// and owner `src_tx_snap_row` MUST stay withheld fail-closed (`dma_unsynced == true`).
+#[derive(Debug)]
 pub(super) struct WarmCpHydrationError {
     pub(super) err: anyhow::Error,
     pub(super) dma_unsynced: bool,
@@ -522,9 +557,22 @@ fn hydrate_helper_warm_cp_prefix_with_backend<B: PeerCopyBackend>(
     }
     let dst_prefix_u32 = &dst_all_u32[..prefix_pages];
     let state_pool_rows = memory.rank_memory(serving.rank).map(|m| m.state_pool.rows);
+    let mut reserved_tx_rows = Vec::with_capacity(1);
+    let mut borrowed_overflow_scratch = None;
     let dst_tx_snap_row = serving
-        .alloc_dual_mode_transfer_snapshot_row(lives, dm_epoch, &dst_all_u32, state_pool_rows)
+        .alloc_wide_rebalance_transfer_snapshot_row(
+            lives,
+            dm_epoch,
+            &dst_all_u32,
+            state_pool_rows,
+            &mut reserved_tx_rows,
+            &mut borrowed_overflow_scratch,
+        )
         .map_err(recoverable)?;
+    let dst_tx = WarmCpTxRow {
+        row: dst_tx_snap_row,
+        borrowed_overflow_scratch,
+    };
 
     // Track whether async `cuMemcpyPeerAsync` / `cuMemcpyDtoDAsync` copies have
     // been enqueued onto `serving.stream` without a subsequent `stream_sync`.
@@ -593,7 +641,7 @@ fn hydrate_helper_warm_cp_prefix_with_backend<B: PeerCopyBackend>(
 
     match res {
         Ok(report) => {
-            serving.release_dual_mode_transfer_snapshot_rows(&[dst_tx_snap_row]);
+            dst_tx.release(serving);
             Ok(report)
         }
         Err(err) => {
@@ -631,7 +679,7 @@ fn hydrate_helper_warm_cp_prefix_with_backend<B: PeerCopyBackend>(
                     });
                 }
             }
-            serving.release_dual_mode_transfer_snapshot_rows(&[dst_tx_snap_row]);
+            dst_tx.release(serving);
             Err(recoverable(err))
         }
     }
@@ -2297,6 +2345,237 @@ mod tests {
         assert!(
             serving.context_dead && serving.abandoned_launch,
             "failed stream_sync drain must mark context_dead and abandoned_launch"
+        );
+    }
+
+    #[test]
+    fn warm_cp_borrows_carved_overflow_transfer_row_when_hot_ring_pinned_and_gates_when_unavailable(
+    ) {
+        use crate::prefix_cache::{PackageIdentity, PrefixIdentity, RenderIdentity, StateArm};
+        use crate::serve::snapshot_overflow::SnapshotOverflow;
+        use crate::serve::CachedPrefix;
+
+        // Reproduce DSV4.1 Flash's 7 hot snapshot ring rows `[257..=263]` +
+        // 1 carved overflow transfer row `264` (`state_pool_rows == 265`).
+        let (world, memory, mock_vram) = make_warm_cp_world_and_vram(4, 256, 265);
+        let dm = world.dual_mode_arc().expect("dual mode");
+
+        let setup_pinned_7_row_ring = |rank: usize, with_overflow: bool| {
+            let mut serving = sim_serving(
+                &SimConfig {
+                    page_tokens: 128,
+                    ..Default::default()
+                },
+                rank,
+                &world,
+            );
+            seed_warm_cp_graphs(&mut serving);
+            serving.max_batch = 256;
+            serving.page_tokens = 128;
+            serving.slot_lo = 257;
+            serving.slot_hi = 263;
+            serving.kv_pool = Some(ember_core::PagePool::with_tiers(
+                256,
+                512,
+                ember_core::KvHygiene::default(),
+                ember_core::PageAllocPolicy::default(),
+            ));
+            let transfer_row = 264i64;
+            if with_overflow {
+                serving.reserved_snapshots.insert(transfer_row);
+                serving.overflow = Some(
+                    SnapshotOverflow::new(16, 16, 264, &[transfer_row], 256)
+                        .expect("overflow tier"),
+                );
+            }
+            for (idx, slot) in (257i64..=263i64).enumerate() {
+                serving.cached.push_back(CachedPrefix {
+                    key: PackageIdentity::new(PrefixIdentity {
+                        tokens: vec![(8000 + idx) as u32; 128],
+                        render: RenderIdentity {
+                            style: 0,
+                            thinking: false,
+                        },
+                        images: Vec::new(),
+                        page_tokens: 128,
+                    }),
+                    slot,
+                    page_base: idx as i64,
+                    pages: vec![idx as i32],
+                    lease: None,
+                    stored_pages: 1,
+                    page_count: 1,
+                    snapshot_pages: 0..0,
+                    in_use: true,
+                    shared_readers: 1,
+                    row_reuse_inflight: false,
+                    poisoned: false,
+                    host_origin: None,
+                    writer: None,
+                    seq: (idx + 1) as u64,
+                    last_used: (idx + 1) as u64,
+                    last_active_ms: 0,
+                    arm: StateArm::Speculative,
+                    chain: None,
+                    link: None,
+                });
+            }
+            serving
+        };
+
+        let mut owner = setup_pinned_7_row_ring(0, true);
+        let mut helper = setup_pinned_7_row_ring(1, true);
+        owner.begin_wave(1);
+        helper.begin_wave(1);
+        let mut owner_epoch = dual_mode_step::DualModeEpochState::new(
+            Arc::clone(&dm),
+            crate::dual_mode::live::NarrowGraphMenu::default(),
+        );
+        let mut helper_epoch = dual_mode_step::DualModeEpochState::new(
+            Arc::clone(&dm),
+            crate::dual_mode::live::NarrowGraphMenu::default(),
+        );
+
+        let (_peer, conn) = pair();
+        let prefix_tokens = 10_240usize; // 80 pages
+        let lane = make_warm_lane(conn, 7001, 0, prefix_tokens, 6, (0..80).collect());
+        let lives = vec![lane];
+
+        // 1. With all 7 hot ring rows pinned and carved overflow transfer_row 264 idle:
+        //    - Owner advertises warm CP4 candidates; helper advertises warm helper VRAM > 0.
+        let helpers_pool = WideCpHelperPool::default();
+        let refused_upcast = BTreeSet::new();
+        let warm_refused = BTreeSet::new();
+        let first_seen = std::collections::HashMap::new();
+        let mut owner_rep = DpEpRankStepReport::default();
+        owner.prepare_wide_cp_prefill_report(
+            &world,
+            Some(&owner_epoch),
+            &lives,
+            &refused_upcast,
+            &warm_refused,
+            &helpers_pool,
+            &first_seen,
+            1,
+            0,
+            &mut owner_rep,
+        );
+        assert!(
+            !owner_rep.cp4_prefill_candidates.is_empty(),
+            "owner with idle carved overflow transfer_row must still advertise warm CP4"
+        );
+        let mut helper_rep = DpEpRankStepReport::default();
+        helper.prepare_wide_cp_prefill_report(
+            &world,
+            Some(&helper_epoch),
+            &[],
+            &refused_upcast,
+            &warm_refused,
+            &helpers_pool,
+            &first_seen,
+            1,
+            0,
+            &mut helper_rep,
+        );
+        assert!(
+            helper_rep.cp_warm_helper_vram_pages > 0,
+            "helper with idle carved overflow transfer_row must advertise warm VRAM"
+        );
+
+        // 2. Owner seals and helper hydrates using borrowed transfer_row 264, then
+        //    both restore overflow scratch availability AND preserve permanent boot reservation.
+        let (hydration, owner_tx) = seal_owner_warm_cp_prefix(
+            &mut owner,
+            &lives,
+            0,
+            prefix_tokens,
+            1,
+            &memory,
+            &mut owner_epoch,
+        )
+        .expect("owner seal must borrow carved overflow transfer_row 264");
+        assert_eq!(hydration.src_tx_snap_row, 264);
+        assert_eq!(owner_tx.borrowed_overflow_scratch, Some(264));
+        assert!(!owner.overflow.as_ref().unwrap().scratch_available());
+
+        let chunk = CpOwnerChunk {
+            lane_uid: 7001,
+            ids: Arc::clone(&lives[0].ids),
+            prompt_start: prefix_tokens,
+            prompt_end: prefix_tokens + 4096,
+            owner_generation: 7,
+            sampling: ember_core::stage::Sampling::default(),
+            budget: 64,
+            eos_count: 1,
+            execution_rows: 1,
+            cohort_seq: 1,
+            next_cp_lookahead: None,
+            warm_hydration: Some(hydration.clone()),
+        };
+        let staging_pages: Vec<i32> = (0..112).collect();
+        hydrate_helper_warm_cp_prefix_with_backend(
+            &mut helper,
+            &[],
+            &memory,
+            &mut helper_epoch,
+            1,
+            2,
+            10,
+            &staging_pages,
+            &chunk,
+            &hydration,
+            Some(mock_vram.as_ref()),
+        )
+        .expect("helper hydrate must borrow carved overflow transfer_row 264");
+        assert!(
+            helper.overflow.as_ref().unwrap().scratch_available(),
+            "helper must release borrowed overflow scratch after hydrate"
+        );
+        assert!(
+            helper.reserved_snapshots.contains(&264),
+            "helper release must preserve permanent boot-time transfer_row reservation"
+        );
+        owner_tx.release(&mut owner);
+        assert!(owner.overflow.as_ref().unwrap().scratch_available());
+        assert!(owner.reserved_snapshots.contains(&264));
+
+        // 3. Without overflow scratch (overflow-less boot with all 7 hot rows pinned):
+        //    both owner and helper gate warm CP OFF before world election (0 wasted waves).
+        let owner_no_ov = setup_pinned_7_row_ring(0, false);
+        let helper_no_ov = setup_pinned_7_row_ring(1, false);
+        let mut owner_no_ov_rep = DpEpRankStepReport::default();
+        owner_no_ov.prepare_wide_cp_prefill_report(
+            &world,
+            Some(&owner_epoch),
+            &lives,
+            &refused_upcast,
+            &warm_refused,
+            &helpers_pool,
+            &first_seen,
+            1,
+            0,
+            &mut owner_no_ov_rep,
+        );
+        assert!(
+            owner_no_ov_rep.cp4_prefill_candidates.is_empty(),
+            "owner with 0 available tx rows must suppress warm CP before election"
+        );
+        let mut helper_no_ov_rep = DpEpRankStepReport::default();
+        helper_no_ov.prepare_wide_cp_prefill_report(
+            &world,
+            Some(&helper_epoch),
+            &[],
+            &refused_upcast,
+            &warm_refused,
+            &helpers_pool,
+            &first_seen,
+            1,
+            0,
+            &mut helper_no_ov_rep,
+        );
+        assert_eq!(
+            helper_no_ov_rep.cp_warm_helper_vram_pages, 0,
+            "helper with 0 available tx rows must advertise 0 warm VRAM pages"
         );
     }
 }

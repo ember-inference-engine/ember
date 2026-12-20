@@ -677,17 +677,22 @@ impl Serving {
         let aborted = || world.abort_reason().is_some();
 
         // Phase 0: exchange 64-byte scalar load summaries across all `W` ranks
-        // with zero digest hashing, zero `BTreeSet` cloning, and zero mutex
-        // acquisitions. On balanced steady-state Wide waves (>99% of checks),
-        // returns immediately here.
+        // with zero digest hashing, zero `BTreeSet` cloning, and (until the first
+        // lane migration is recorded) zero mutex acquisitions. On balanced
+        // steady-state Wide waves (>99% of checks), returns immediately here.
         let state_pool_rows = memory.rank_memory(self.rank).map(|r| r.state_pool.rows);
-        let summary = self.build_wide_rebalance_summary_with_state_pool_rows(
-            lives,
-            deferred_join_count,
-            page_tokens,
-            state_pool_rows,
-            &policy,
-        );
+        let summary = rb.with_lane_last_migrated_map(|last_map| {
+            self.build_wide_rebalance_summary_with_state_pool_rows(
+                lives,
+                deferred_join_count,
+                page_tokens,
+                state_pool_rows,
+                last_map,
+                self.generation,
+                wide_step,
+                &policy,
+            )
+        });
         let phase0 = rb.exchange_summary_and_check(
             self.rank,
             summary,
@@ -755,16 +760,23 @@ impl Serving {
             deferred_join_count,
             page_tokens,
             None,
+            None,
+            self.generation,
+            0,
             policy,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_wide_rebalance_summary_with_state_pool_rows(
         &self,
         lives: &[Live],
         _deferred_join_count: usize,
         page_tokens: usize,
         state_pool_rows: Option<usize>,
+        lane_last_migrated: Option<&BTreeMap<u64, (u64, u64)>>,
+        epoch_gen: u64,
+        wide_step: u64,
         policy: &WideRebalancePolicy,
     ) -> WideRankLoadSummary {
         let (free_kv_pages, total_kv_pages) = match self.kv_pool.as_ref() {
@@ -807,6 +819,15 @@ impl Serving {
             if lane.done || lane.gone || lane.failure.is_some() {
                 continue;
             }
+            // A lane waiting on a deferred host-tier return is suspended in
+            // the host tier and neither decodes nor drains prefill demand, so
+            // it must not inflate bucket_before or masquerade as an eligible
+            // source (matching `DpEpReady::classify` and candidate
+            // eligibility). Its physical slot remains occupied via the bitset
+            // above until the restore finishes.
+            if lane.host_return_pending() {
+                continue;
+            }
             if lane.prefill.is_some() || lane.mtp_prefill.is_some() {
                 queued_prefill_tokens =
                     queued_prefill_tokens.saturating_add(lane_remaining_prefill_tokens(lane));
@@ -817,11 +838,44 @@ impl Serving {
                 .lane_candidate_admissible(lane, page_tokens, policy)
                 .is_some()
             {
-                eligible_decode_lanes += 1;
+                // Match `candidate_eligible` exactly, including per-lane
+                // cooldown, so Phase 0 never picks a source rank whose only
+                // candidates are cooling and therefore never strips the next
+                // eligible fallback rank from selective Phase-1 snapshots.
+                let on_cooldown = lane_last_migrated
+                    .and_then(|map| map.get(&lane.lane_uid).copied())
+                    .filter(|&(ep, st)| ep == epoch_gen && st <= wide_step)
+                    .is_some_and(|(_, st)| {
+                        wide_step.saturating_sub(st) < policy.per_lane_cooldown_rounds
+                    });
+                if !on_cooldown {
+                    eligible_decode_lanes += 1;
+                }
             }
         }
-        if !use_stack_slots {
-            occupied_slots = occupied_request_slots(lives, self.max_batch).len();
+        if use_stack_slots {
+            for pending in self.pending_async_reply_lanes() {
+                if let Ok(slot) = usize::try_from(pending.slot) {
+                    if slot < self.max_batch {
+                        let word = &mut slot_bits[slot >> 6];
+                        let mask = 1u64 << (slot & 63);
+                        if (*word & mask) == 0 {
+                            *word |= mask;
+                            occupied_slots += 1;
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut occupied = occupied_request_slots(lives, self.max_batch);
+            for pending in self.pending_async_reply_lanes() {
+                if let Ok(slot) = usize::try_from(pending.slot) {
+                    if slot < self.max_batch {
+                        occupied.insert(slot);
+                    }
+                }
+            }
+            occupied_slots = occupied.len();
         }
         let free_request_slots = self.max_batch.saturating_sub(occupied_slots);
         let available_tx_rows = self.count_wide_rebalance_available_tx_rows(lives, state_pool_rows);
@@ -879,7 +933,7 @@ impl Serving {
     /// on this rank for Stage 1a/1b of live Wide lane rebalancing (unpinned and
     /// unreserved rows in `[ring_lo..=ring_hi]` plus the idle carved overflow
     /// `transfer_row`, if any). Zero heap allocations for rings `<= 1,024` rows.
-    pub(super) fn count_wide_rebalance_available_tx_rows(
+    pub(in crate::serve::dp_ep_wave) fn count_wide_rebalance_available_tx_rows(
         &self,
         lives: &[Live],
         state_pool_rows: Option<usize>,
@@ -948,7 +1002,7 @@ impl Serving {
     /// `transfer_row` via `take_scratch()` without disturbing its permanent
     /// boot-time reservation in `self.reserved_snapshots`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn alloc_wide_rebalance_transfer_snapshot_row(
+    pub(in crate::serve::dp_ep_wave) fn alloc_wide_rebalance_transfer_snapshot_row(
         &mut self,
         lives: &[Live],
         epoch: &mut DualModeEpochState,
@@ -1000,7 +1054,7 @@ impl Serving {
     /// regular hot-ring reservations to `self.reserved_snapshots` and returning
     /// any borrowed carved overflow `transfer_row` via `overflow_release_scratch`
     /// while preserving its permanent boot-time `reserved_snapshots` entry.
-    pub(super) fn release_wide_rebalance_transfer_rows(
+    pub(in crate::serve::dp_ep_wave) fn release_wide_rebalance_transfer_rows(
         &mut self,
         reserved_tx_rows: &[usize],
         borrowed_overflow_scratch: Option<i64>,
@@ -1198,10 +1252,22 @@ impl Serving {
             || lane.chat_group.is_some()
             || (lane.early_prefix_slot.is_some() && lane.prefix_ticket.is_some())
             || lane.host_return_pending()
+            // Sharded-KV decode lanes hold only `1/W` page-striped KV pages
+            // and cannot be transferred by `MigratedLive::from_live`; they
+            // must reassemble first (`sharded_kv_active == false`).
+            || lane.sharded_kv_active
         {
             return false;
         }
         if self.kv_pool.is_some() && lane.pool_lease.is_none() {
+            return false;
+        }
+        // An active dual-checkpoint plan owns rank-local snapshot reservations
+        // and publishes its deferred secondary checkpoint when the lane ends.
+        // Stage 3 `abandon_lane_prefix` would release and discard that plan on
+        // migration, losing the secondary store, so leave such lanes on their
+        // source rank until publication settles.
+        if lane.dual_checkpoint.is_some() {
             return false;
         }
         if lane.slot < 0 || lane.state_slot <= 0 {
@@ -1223,6 +1289,7 @@ impl Serving {
         memory: &PeerMemoryTable,
         plan: &WideRebalancePlan,
     ) -> Result<usize> {
+        self.drain_pending_async_reply_if_needed();
         let rb = world.wide_rebalance();
         let my_rank = self.rank;
         let page_tokens = self.page_tokens.max(1);
@@ -3139,6 +3206,41 @@ mod tests {
     }
 
     #[test]
+    fn wide_rebalance_excludes_active_dual_checkpoint_lanes() {
+        let serving = crate::serve::tests::replay_serving(false, &[], false);
+        let policy = WideRebalancePolicy::default();
+        let (s, _c) = loopback_pair();
+        let mut lane = test_live(crate::serve::NetConn::new(s));
+        lane.lane_uid = 202;
+        lane.slot = 0;
+        lane.state_slot = 1;
+        lane.ids = Arc::new(vec![9u32; 64]);
+        lane.generated = 1;
+        lane.budget = 64;
+        lane.pending = 42;
+        assert!(serving.lane_eligible_for_wide_rebalance(&lane, &policy));
+
+        lane.dual_checkpoint = Some(crate::contract_stage::dual_checkpoint::DualCheckpointSpec {
+            prefix_len: 0,
+            primary_boundary: 32,
+            primary_slot: 4,
+            secondary_boundary: 64,
+            secondary_slot: 5,
+        });
+        assert!(
+            !serving.lane_eligible_for_wide_rebalance(&lane, &policy),
+            "a lane with an active dual-checkpoint plan must stay on its source rank so \
+             Stage 3 does not discard its deferred secondary checkpoint publication"
+        );
+        let summary = serving.build_wide_rebalance_summary(&[lane], 0, 128, &policy);
+        assert_eq!(summary.active_decode_lanes, 1);
+        assert_eq!(
+            summary.eligible_decode_lanes, 0,
+            "Phase-0 eligibility must not count a dual-checkpoint lane that Phase 1 cannot select"
+        );
+    }
+
+    #[test]
     fn policy_geometry_matches_single_sealed_state_row_when_state_block_rows_exceeds_one() {
         let mut ranks = Vec::with_capacity(2);
         for r in 0..2usize {
@@ -3450,6 +3552,50 @@ mod tests {
         assert!(
             !serving.lane_eligible_for_wide_rebalance(&stale_pending_lane, &policy),
             "MTP lane with sidecar.lane.pending == None must not fall back to stale lane.pending"
+        );
+    }
+
+    #[test]
+    fn wide_rebalance_excludes_sharded_kv_active_lane_from_candidates_and_summary() {
+        let world = RankWorld::new(vec![0, 1, 2, 3]).expect("world");
+        let rb = world.wide_rebalance();
+        let mut serving = crate::serve::tests::replay_serving(false, &[], false);
+        serving.max_batch = 16;
+        serving.page_tokens = 128;
+        let pool = ember_core::PagePool::new(256);
+        serving.kv_pool = Some(pool.clone());
+        let policy = WideRebalancePolicy::default();
+
+        let mut lane = make_eligible_decode_lane(0, 501, 256, &pool);
+        assert!(
+            serving.lane_eligible_for_wide_rebalance(&lane, &policy),
+            "canonical full-page decode lane is migratable"
+        );
+        lane.sharded_kv_active = true;
+        assert!(
+            !serving.lane_eligible_for_wide_rebalance(&lane, &policy),
+            "sharded-KV lane must be excluded: MigratedLive::from_live rejects it at Stage 3"
+        );
+
+        let lives = [lane];
+        let summary = serving.build_wide_rebalance_summary(&lives, 0, 128, &policy);
+        assert_eq!(summary.active_decode_lanes, 1);
+        assert_eq!(
+            summary.eligible_decode_lanes, 0,
+            "Phase 0 must not count a sharded-KV lane as an eligible migration source"
+        );
+
+        let mut epoch = DualModeEpochState::new(
+            Arc::new(crate::dual_mode::runtime::DualModeWorldState::new(
+                crate::dual_mode::DualModePolicy::for_narrow_lanes(4, 16),
+            )),
+            crate::serve::dp_ep_wave::dual_mode_step::NarrowGraphMenu::default(),
+        );
+        let snap =
+            serving.build_wide_rebalance_snapshot(rb, &mut epoch, &lives, 8, 0, 128, &policy);
+        assert!(
+            snap.candidates.is_empty(),
+            "Phase 1 must not emit a candidate for a sharded-KV lane"
         );
     }
 
@@ -3787,7 +3933,7 @@ mod tests {
             128,
             &policy,
         );
-        assert_eq!(summary, full_snap.summary());
+        assert_eq!(summary, full_snap.summary(0, &policy));
         assert_eq!(summary.active_decode_lanes, 3);
         assert_eq!(summary.eligible_decode_lanes, 1);
         assert_eq!(summary.queued_prefill_tokens, 1536);
@@ -3919,7 +4065,25 @@ mod tests {
                         crate::serve::dp_ep_wave::dual_mode_step::NarrowGraphMenu::default(),
                     );
                     let aborted = || world.abort_reason().is_some();
-                    let summary = serving.build_wide_rebalance_summary(&lives, 0, 128, &policy);
+                    let summary = rb.with_lane_last_migrated_map(|last_map| {
+                        serving.build_wide_rebalance_summary_with_state_pool_rows(
+                            &lives,
+                            0,
+                            128,
+                            None,
+                            last_map,
+                            serving.generation,
+                            104,
+                            &policy,
+                        )
+                    });
+                    // Lane 101 is in cooldown, so Phase 0 must count only the
+                    // remaining 16 eligible lanes on rank 0 (and 10 elsewhere).
+                    assert_eq!(
+                        summary.eligible_decode_lanes,
+                        if rank == 0 { 16 } else { 10 },
+                        "Phase-0 eligible_decode_lanes must exclude per-lane cooldown"
+                    );
                     let phase0 = rb
                         .exchange_summary_and_check(
                             rank, summary, &buckets, 1, 104, &policy, &aborted,
@@ -4482,6 +4646,34 @@ mod tests {
         let sum6 =
             serving.build_wide_rebalance_summary(std::slice::from_ref(&lane), 0, 128, &policy);
         assert_eq!(sum6.queued_prefill_tokens, 0);
+    }
+
+    #[test]
+    fn wide_rebalance_summary_excludes_host_return_pending_lanes_from_demand() {
+        let mut serving = crate::serve::tests::replay_serving(false, &[], false);
+        serving.max_batch = 16;
+        serving.page_tokens = 128;
+        let pool = ember_core::PagePool::new(256);
+        serving.kv_pool = Some(pool.clone());
+        let policy = WideRebalancePolicy::default();
+
+        let decode_lane = make_eligible_decode_lane(0, 301, 256, &pool);
+        let mut pending_decode = make_eligible_decode_lane(1, 302, 256, &pool);
+        pending_decode.resume.prefix_slot = crate::serve::lanes::HOST_RETURN_PENDING_SLOT;
+        pending_decode.resume.snapshot_slot = crate::serve::lanes::HOST_RETURN_PENDING_SLOT;
+        let mut pending_prefill = make_eligible_decode_lane(2, 303, 2048, &pool);
+        pending_prefill.resume.prefix_slot = crate::serve::lanes::HOST_RETURN_PENDING_SLOT;
+        pending_prefill.resume.snapshot_slot = crate::serve::lanes::HOST_RETURN_PENDING_SLOT;
+        pending_prefill.prefill =
+            Some(Box::new(Serving::scripted_prefill_ladder(&pending_prefill)));
+
+        let lives = [decode_lane, pending_decode, pending_prefill];
+        let summary = serving.build_wide_rebalance_summary(&lives, 0, 128, &policy);
+        assert_eq!(summary.active_decode_lanes, 1);
+        assert_eq!(summary.eligible_decode_lanes, 1);
+        assert_eq!(summary.queued_prefill_tokens, 0);
+        // Pending host-return lanes still occupy their physical request slots.
+        assert_eq!(summary.free_request_slots, 13);
     }
 
     #[test]

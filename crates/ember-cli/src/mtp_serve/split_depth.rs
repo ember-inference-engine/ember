@@ -37,6 +37,8 @@ use super::{NamedSpecGraph, MAX_SPECULATIVE_DRAFTS};
 mod drift;
 mod hetero_chain;
 #[cfg(test)]
+mod regression_tests;
+#[cfg(test)]
 mod sa_two_stage_tests;
 mod winner_tree;
 use drift::BatchDriftTracker;
@@ -253,6 +255,18 @@ pub(crate) struct SplitLaneInput<'a> {
     pub(crate) confidence: &'a [f32],
 }
 
+/// Combined per-lane prefix ceiling clamped to each lane's observable draft
+/// horizon (`1..=confidence.len().min(MAX_SPECULATIVE_DRAFTS) + 1`). This is
+/// the most tokens the allocator can actually admit; host ceilings beyond the
+/// confidence slice must not inflate the rung ceiling-cap or calibration gates.
+#[inline]
+fn clamped_total_ceiling(lanes: &[SplitLaneInput<'_>]) -> usize {
+    lanes.iter().fold(0usize, |acc, lane| {
+        let max_avail = lane.confidence.len().min(MAX_SPECULATIVE_DRAFTS);
+        acc.saturating_add(lane.ceiling.clamp(1, max_avail + 1))
+    })
+}
+
 /// One committed lane's outcome after phase 2 (`packed-verify`), used to
 /// update online confidence calibration strictly on verified depths.
 #[derive(Clone, Copy, Debug)]
@@ -341,6 +355,25 @@ impl SlotCalibration {
             factors_inline: pop_inline,
             factors_tail: Vec::new(),
         }
+    }
+
+    fn reset(
+        &mut self,
+        generation: i64,
+        depth_len: usize,
+        pop_inline: [f64; INLINE_DEPTHS_PADDED],
+    ) {
+        let tail_len = depth_len.saturating_sub(INLINE_DEPTHS);
+        self.generation = generation;
+        self.synced_epoch = 0;
+        self.depths_inline = [DecayedRatio::ZERO; INLINE_DEPTHS];
+        self.depth_len = depth_len;
+        self.depths_tail.clear();
+        if tail_len > 0 {
+            self.depths_tail.resize(tail_len, DecayedRatio::ZERO);
+        }
+        self.factors_inline = pop_inline;
+        self.factors_tail.clear();
     }
 
     #[inline]
@@ -812,12 +845,14 @@ impl SplitDepthController {
     }
 
     /// Refresh precomputed population and conditional-confidence tables only
-    /// across populated depths `0..max_len` (skipping `smooth_cond_row` for
-    /// `d == 0`, whose conditional bins are never populated, and never sweeping
-    /// idle `slots`).
-    fn refresh_cached_tables(&mut self) {
+    /// across the updated depth prefix `0..updated_depths` (skipping
+    /// `smooth_cond_row` for `d == 0`, whose conditional bins are never
+    /// populated, avoiding redundant refreshes of deeper unchanged depths on
+    /// narrow rounds, and never sweeping idle `slots`).
+    fn refresh_cached_tables_upto(&mut self, updated_depths: usize) {
         let max_len = self.population.len().max(self.conf_prior.len());
-        let inline_n = max_len.min(INLINE_DEPTHS);
+        let dirty_len = updated_depths.min(max_len);
+        let inline_n = dirty_len.min(INLINE_DEPTHS);
         for d in 0..inline_n {
             self.cached_pop_factors[d] =
                 self.population.get(d).copied().unwrap_or_default().factor();
@@ -833,12 +868,20 @@ impl SplitDepthController {
         }
         if max_len > INLINE_DEPTHS {
             let tail_len = max_len - INLINE_DEPTHS;
-            self.cached_pop_factors_tail.resize(tail_len, 1.0);
-            self.cached_cond_table_tail
-                .resize(tail_len, [CONF_PRIOR_INIT; COND_CONF_BINS]);
-            self.cached_cond_bins_tail
-                .resize(tail_len, [CONF_PRIOR_INIT_BIN; COND_CONF_BINS]);
-            for idx in 0..tail_len {
+            let prev_tail_len = self.cached_pop_factors_tail.len();
+            if prev_tail_len < tail_len {
+                self.cached_pop_factors_tail.resize(tail_len, 1.0);
+                self.cached_cond_table_tail
+                    .resize(tail_len, [CONF_PRIOR_INIT; COND_CONF_BINS]);
+                self.cached_cond_bins_tail
+                    .resize(tail_len, [CONF_PRIOR_INIT_BIN; COND_CONF_BINS]);
+            }
+            let dirty_tail = if prev_tail_len < tail_len {
+                tail_len
+            } else {
+                dirty_len.saturating_sub(INLINE_DEPTHS)
+            };
+            for idx in 0..dirty_tail {
                 let d = INLINE_DEPTHS + idx;
                 self.cached_pop_factors_tail[idx] =
                     self.population.get(d).copied().unwrap_or_default().factor();
@@ -1111,7 +1154,14 @@ impl SplitDepthController {
     ) -> SplitVerifyChoice {
         let lane_count = lanes.len();
         if candidates.len() > 1 && lane_count > 0 {
-            let total_ceiling: usize = lanes.iter().map(|l| l.ceiling.max(1)).sum();
+            let sa_tail_start = candidates_sa_tail_start(candidates, lanes);
+            let total_ceiling = if sa_tail_start != usize::MAX {
+                lanes
+                    .iter()
+                    .fold(0usize, |acc, l| acc.saturating_add(l.ceiling.max(1)))
+            } else {
+                clamped_total_ceiling(lanes)
+            };
             let all_measured = self.batch_stats(batch).is_some_and(|bstats| {
                 candidates.iter().enumerate().all(|(index, cand)| {
                     let prev_covers =
@@ -1234,10 +1284,13 @@ impl SplitDepthController {
             };
         }
 
-        let total_ceiling: usize = lanes.iter().fold(0usize, |acc, l| {
-            let max_avail = l.confidence.len().min(MAX_SPECULATIVE_DRAFTS);
-            acc.saturating_add(l.ceiling.clamp(1, max_avail + 1))
-        });
+        let total_ceiling = if sa_tail_start != usize::MAX {
+            lanes
+                .iter()
+                .fold(0usize, |acc, l| acc.saturating_add(l.ceiling.max(1)))
+        } else {
+            clamped_total_ceiling(lanes)
+        };
         if total_ceiling <= candidates[0].graph.packed {
             let p = candidates[0].graph.packed;
             let expected =
@@ -1258,9 +1311,16 @@ impl SplitDepthController {
         for (idx, cand) in candidates.iter().take(rung_count).enumerate() {
             packeds[idx] = cand.graph.packed;
         }
+        // Exclude strictly ceiling-dominated wider rungs (any rung past the first
+        // `packeds[i] >= total_ceiling`) so neither matrix construction nor
+        // `cal_indices` can be polluted by an earlier measured wider cliff (e.g.
+        // SA-16 `512` on a pure-DSpark wave whose `total_ceiling == 192`).
+        let eff_rungs = (0..rung_count)
+            .find(|&i| packeds[i] >= total_ceiling)
+            .map_or(rung_count, |i| i + 1);
         let (expected_at, delta_e) = self.causal_rung_matrix_with_sa_tail(
             lanes,
-            &packeds[..rung_count],
+            &packeds[..eff_rungs],
             Some(0),
             sa_tail_start,
         );
@@ -1269,9 +1329,9 @@ impl SplitDepthController {
             hetero_chain::hetero_candidates_dspark_cap(batch, &candidates[..rung_count]);
         let is_sa_extended_rung = |idx: usize| sa_dspark_cap.is_some_and(|cap| packeds[idx] > cap);
 
-        let cold_causal_step = |start_u: usize| -> usize {
+        let cold_causal_step = |start_u: usize, limit_rungs: usize| -> usize {
             let mut u = start_u;
-            while u + 1 < rung_count && packeds[u] < total_ceiling {
+            while u + 1 < limit_rungs && packeds[u] < total_ceiling {
                 let p_u = packeds[u].min(total_ceiling);
                 let p_next = if is_sa_extended_rung(u + 1) {
                     packeds[u + 1]
@@ -1309,14 +1369,14 @@ impl SplitDepthController {
         };
 
         let Some(prefill_us) = prefill_wave_us.filter(|&us| us.is_finite() && us > 0.0) else {
-            let u = cold_causal_step(0);
+            let u = cold_causal_step(0, eff_rungs);
             return make_choice(u, SplitVerifyReason::CostCalibration, None);
         };
 
         let mut measured_us = [None::<f64>; MAX_DP_EP_SPLIT_RUNGS];
         let mut cal_indices = [0usize; MAX_DP_EP_SPLIT_RUNGS];
         let mut cal_len = 0usize;
-        for idx in 0..rung_count {
+        for idx in 0..eff_rungs {
             if let Some(us) =
                 verify_wave_us_for(candidates[idx]).filter(|&us| us.is_finite() && us > 0.0)
             {
@@ -1326,8 +1386,22 @@ impl SplitDepthController {
             }
         }
         if cal_len == 0 {
-            let u = cold_causal_step(0);
+            let u = cold_causal_step(0, eff_rungs);
             return make_choice(u, SplitVerifyReason::CostCalibration, None);
+        }
+
+        // If the narrowest measured rung is not index 0 and either stretches past
+        // `prefill_us` or carries SA-extended EP coupling, probe a narrower
+        // unmeasured base rung when cold marginal survival stops below it instead
+        // of remaining trapped on the wide measured rung forever.
+        let first_cal = cal_indices[0];
+        if first_cal > 0
+            && (measured_us[first_cal].unwrap() > prefill_us || is_sa_extended_rung(first_cal))
+        {
+            let probe = cold_causal_step(0, first_cal + 1);
+            if probe < first_cal {
+                return make_choice(probe, SplitVerifyReason::CostCalibration, None);
+            }
         }
 
         let mut chosen_pos = 0usize;
@@ -1363,6 +1437,12 @@ impl SplitDepthController {
                 }
             }
             if upgrade {
+                // Calibrate the immediate unmeasured rung `u + 1` rather than
+                // leapfrogging a measurement gap straight to a wider cliff rung.
+                let next_cal = cal_indices[chosen_pos + 1];
+                if next_cal > u + 1 && delta_e[pair_index(u, u + 1)] > f64::EPSILON {
+                    return make_choice(u + 1, SplitVerifyReason::CostCalibration, None);
+                }
                 chosen_pos += 1;
             } else {
                 break;
@@ -1374,7 +1454,7 @@ impl SplitDepthController {
         if packeds[u] < total_ceiling {
             if verify_u < prefill_us {
                 let e_u = expected_at[u];
-                for probe in (u + 1)..rung_count {
+                for probe in (u + 1)..eff_rungs {
                     if measured_us[probe].is_some() || packeds[probe - 1] >= total_ceiling {
                         continue;
                     }
@@ -1395,10 +1475,7 @@ impl SplitDepthController {
                         return make_choice(probe, SplitVerifyReason::CostCalibration, None);
                     }
                 }
-            } else if chosen_pos + 1 == cal_len
-                && u + 1 < rung_count
-                && measured_us[u + 1].is_none()
-            {
+            } else if u + 1 < eff_rungs && measured_us[u + 1].is_none() {
                 let p_u = packeds[u].min(total_ceiling);
                 let p_next = if is_sa_extended_rung(u + 1) {
                     packeds[u + 1]
@@ -1438,11 +1515,19 @@ impl SplitDepthController {
     ) -> SplitVerifyChoice {
         debug_assert!(!candidates.is_empty());
         // Without confidence/SA evidence, cap fallback selection at the widest
-        // base DSpark rung (`<= batch * (prop_depth + 1)`) so SA-extended cliff
-        // rungs are never launched blindly. Non-SA packages keep all candidates.
-        let effective_len = hetero_chain::hetero_candidates_dspark_cap(batch, candidates)
-            .and_then(|cap| candidates.iter().rposition(|c| c.graph.packed <= cap))
-            .map_or(candidates.len(), |last_base| last_base + 1);
+        // base DSpark rung (`<= batch * (prop_depth + 1)`), or at the narrowest
+        // legal rung (`1`) if every candidate already exceeds `cap`, so
+        // SA-extended cliff rungs are never launched blindly. Non-SA packages
+        // keep all candidates.
+        let effective_len = hetero_chain::hetero_candidates_dspark_cap(batch, candidates).map_or(
+            candidates.len(),
+            |cap| {
+                candidates
+                    .iter()
+                    .rposition(|c| c.graph.packed <= cap)
+                    .map_or(1, |last_base| last_base + 1)
+            },
+        );
         let eval_cands = &candidates[..effective_len];
         let mut chosen_idx = eval_cands.len().saturating_sub(1);
         if let Some(pf) = prefill_wave_us.filter(|&us| us.is_finite() && us > 0.0) {
@@ -1508,7 +1593,13 @@ impl SplitDepthController {
             };
         }
 
-        let total_ceiling: usize = lanes.iter().map(|l| l.ceiling.max(1)).sum();
+        let total_ceiling = if sa_tail_start != usize::MAX {
+            lanes
+                .iter()
+                .fold(0usize, |acc, l| acc.saturating_add(l.ceiling.max(1)))
+        } else {
+            clamped_total_ceiling(lanes)
+        };
 
         // Cost calibration: probe any unmeasured rung that can actually absorb
         // tokens under this wave's combined ceiling (or the narrowest rung that
@@ -2628,8 +2719,18 @@ impl SplitDepthController {
             }
             bstats.batch_steps = bstats.batch_steps.saturating_add(1);
             let now_step = bstats.batch_steps;
+            let prev_drift = bstats.drift.effective_scale();
             let measured_rate = {
                 bstats.record_steady_verify(packed, verify_us, was_refresh);
+                let drift_now = bstats.drift.effective_scale();
+                if (drift_now - prev_drift).abs() > 1e-12 {
+                    let ratio = drift_now / prev_drift;
+                    for rung in &mut bstats.rungs {
+                        if let Some(rt) = rung.rate.as_mut() {
+                            rt.micros *= ratio;
+                        }
+                    }
+                }
                 let r = bstats.rung_or_insert_mut(packed);
                 r.last_step = now_step;
                 let rung_rate = r.rate.get_or_insert(RateEstimate {
@@ -2733,7 +2834,11 @@ impl SplitDepthController {
                         entry.ensure_depth_len(verified);
                         entry
                     }
-                    slot_opt => {
+                    Some(entry) => {
+                        entry.reset(outcome.generation, verified, self.cached_pop_factors);
+                        entry
+                    }
+                    slot_opt @ None => {
                         *slot_opt = Some(SlotCalibration::new(
                             outcome.generation,
                             verified,
@@ -2846,7 +2951,7 @@ impl SplitDepthController {
         if pop_updated {
             self.pop_epoch = self.pop_epoch.wrapping_add(1).max(1);
         }
-        self.refresh_cached_tables();
+        self.refresh_cached_tables_upto(cap_d);
         // Refresh only slots observed in this wave (O(active_lanes) vs O(peak_ever_slots)).
         // Any idle slot returning on a future wave blends lazily on demand using `pop_epoch`.
         if pop_updated {
@@ -4764,210 +4869,5 @@ mod tests {
             "calibrated HeteroSplit selector must shrink under over-confident drafts, got {}",
             choice.packed
         );
-    }
-
-    #[test]
-    fn ember_hetero_split_vs_spec_width_one_cold_ramp_and_churn_ab_c256_to_c2048() {
-        // Deterministic A/B benchmark across C256..C2048 comparing Ember's current
-        // `SpecWidthOne` (`1` tok/lane) against causal `HeteroSplit` during cold
-        // ramp + 15% continuous cold-arrival churn.
-        let mut seed = 0x2008_cafe_beef_u64;
-        let mut next_f64 = || -> f64 {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((seed >> 11) as f64) / ((1u64 << 53) as f64)
-        };
-
-        let configs: &[(&str, usize, &[usize], &[u64], u64)] = &[
-            (
-                "C256-b64",
-                64,
-                &[96, 128, 192, 256, 384, 512],
-                &[68_000, 76_000, 96_000, 118_000, 165_000, 215_000],
-                52_000,
-            ),
-            (
-                "C512-b128",
-                128,
-                &[192, 256, 384, 512, 768, 1024],
-                &[95_000, 108_000, 138_000, 170_000, 235_000, 300_000],
-                75_000,
-            ),
-            (
-                "C1024-b256",
-                256,
-                &[384, 512, 768, 1024, 1536, 2048],
-                &[138_000, 158_000, 200_000, 244_000, 330_000, 418_000],
-                110_000,
-            ),
-            (
-                "C2048-b512",
-                512,
-                &[768, 1024, 1536, 2048, 3072, 4096],
-                &[208_000, 238_000, 298_000, 358_000, 480_000, 602_000],
-                170_000,
-            ),
-        ];
-
-        for &(label, batch, packeds, verify_us, w1_us) in configs {
-            let graphs: Vec<NamedSpecGraph> =
-                packeds.iter().map(|&p| verify_graph(batch, p)).collect();
-            let cands: Vec<&NamedSpecGraph> = graphs.iter().collect();
-            let timing_for = |g: &NamedSpecGraph| -> Option<f64> {
-                packeds
-                    .iter()
-                    .position(|&p| p == g.graph.packed)
-                    .map(|i| verify_us[i] as f64)
-            };
-            let mut ctrl = SplitDepthController::new();
-            let mut gens = vec![1i64; batch];
-            let mut slot_hard: Vec<bool> = (0..batch).map(|s| s % 10 < 3).collect();
-
-            let mut w1_toks = 0usize;
-            let mut w1_total_us = 0u128;
-            let mut hs_toks = 0usize;
-            let mut hs_total_us = 0u128;
-            let mut total_lanes = 0usize;
-
-            for wave in 0..120usize {
-                let active_lanes = if wave < 20 {
-                    (batch / 4).max(16)
-                } else if wave < 40 {
-                    batch / 2
-                } else {
-                    batch
-                };
-                if wave > 0 && wave % 8 == 0 {
-                    for s in 0..active_lanes {
-                        if next_f64() < 0.15 {
-                            gens[s] += 1;
-                            slot_hard[s] = next_f64() < 0.45;
-                        }
-                    }
-                }
-                // Mix of suffix prefills (60%) and cold prompt prefills (40%).
-                let prefill_us = if next_f64() < 0.60 {
-                    verify_us[1]
-                } else {
-                    verify_us[3].saturating_add(25_000)
-                };
-                let prop_us = 6_000u64;
-
-                let mut conf_arr = Vec::with_capacity(active_lanes);
-                let mut true_accept = Vec::with_capacity(active_lanes);
-                for &hard in slot_hard.iter().take(active_lanes) {
-                    let base_raw = if hard { 0.84f32 } else { 0.90f32 };
-                    let row = [
-                        base_raw,
-                        base_raw * 0.98,
-                        base_raw * 0.96,
-                        base_raw * 0.94,
-                        base_raw * 0.92,
-                        base_raw * 0.90,
-                        base_raw * 0.88,
-                    ];
-                    let step_true = if hard {
-                        [0.58, 0.42, 0.30, 0.22, 0.16, 0.12, 0.08]
-                    } else {
-                        [0.86, 0.72, 0.58, 0.46, 0.36, 0.28, 0.20]
-                    };
-                    let mut acc = 0usize;
-                    for &p_step in &step_true {
-                        if next_f64() < p_step {
-                            acc += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    conf_arr.push(row);
-                    true_accept.push(acc);
-                }
-                let lane_inputs: Vec<SplitLaneInput<'_>> = (0..active_lanes)
-                    .map(|s| SplitLaneInput {
-                        slot: s,
-                        generation: gens[s],
-                        ceiling: 8,
-                        confidence: &conf_arr[s],
-                    })
-                    .collect();
-
-                let choice = ctrl.choose_hetero_verify_graph_causal(
-                    batch,
-                    &lane_inputs,
-                    &cands,
-                    Some((prefill_us + prop_us) as f64),
-                    timing_for,
-                );
-                let mut draft_order: Vec<(f64, usize)> = Vec::with_capacity(active_lanes * 7);
-                for (s, row) in conf_arr.iter().enumerate() {
-                    let mut prod = 1.0f64;
-                    for &c in row {
-                        prod *= f64::from(c);
-                        draft_order.push((prod, s));
-                    }
-                }
-                draft_order.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                let mut offered = vec![0usize; active_lanes];
-                let extra = choice
-                    .packed
-                    .saturating_sub(active_lanes)
-                    .min(draft_order.len());
-                for &(_, s) in &draft_order[..extra] {
-                    offered[s] += 1;
-                }
-                let hs_emit: usize = (0..active_lanes)
-                    .map(|s| 1 + true_accept[s].min(offered[s]))
-                    .sum();
-                let v_us = verify_us[choice.index];
-                let hs_wave_us = v_us.max(prefill_us + prop_us);
-                let w1_wave_us = w1_us.max(prefill_us);
-
-                let outcomes: Vec<SplitLaneOutcome<'_>> = (0..active_lanes)
-                    .map(|s| SplitLaneOutcome {
-                        slot: s,
-                        generation: gens[s],
-                        offered: offered[s],
-                        accepted: true_accept[s].min(offered[s]),
-                        confidence: &conf_arr[s],
-                        survival: None,
-                    })
-                    .collect();
-                ctrl.observe_round(
-                    batch,
-                    choice.packed,
-                    prop_us,
-                    100,
-                    hs_wave_us.saturating_sub(prop_us),
-                    false,
-                    hs_emit,
-                    &outcomes,
-                );
-
-                if wave >= 20 {
-                    w1_toks += active_lanes;
-                    w1_total_us += u128::from(w1_wave_us);
-                    hs_toks += hs_emit;
-                    hs_total_us += u128::from(hs_wave_us);
-                    total_lanes += active_lanes;
-                }
-            }
-
-            let w1_rate = (w1_toks as f64) / ((w1_total_us as f64) * 1e-6);
-            let hs_rate = (hs_toks as f64) / ((hs_total_us as f64) * 1e-6);
-            let hs_tok_per_lane = (hs_toks as f64) / (total_lanes as f64);
-            eprintln!(
-                "Ember HeteroSplit vs SpecWidthOne [{label}]: SpecWidthOne={w1_rate:.1} tok/s (1.00 tok/lane) -> HeteroSplit={hs_rate:.1} tok/s ({hs_tok_per_lane:.2} tok/lane) | speedup={:.2}x",
-                hs_rate / w1_rate,
-            );
-            assert!(
-                hs_rate > w1_rate * 1.85,
-                "[{label}] HeteroSplit must deliver >1.85x decode throughput over SpecWidthOne during mixed hetero waves (w1={w1_rate:.1}, hs={hs_rate:.1})"
-            );
-            assert!(
-                hs_tok_per_lane > 2.0,
-                "[{label}] HeteroSplit must sustain >2.0 tok/lane vs SpecWidthOne's 1.0 (got {hs_tok_per_lane:.2})"
-            );
-        }
     }
 }

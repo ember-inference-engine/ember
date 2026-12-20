@@ -13,6 +13,54 @@ use crate::serve::lanes::Live;
 use crate::serve::{ingest_job, Job, Serving};
 use std::sync::mpsc::Receiver;
 
+/// When deferred streaming publications must be settled relative to
+/// [`Serving::apply_dual_mode_step_decision`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OwedPublicationTiming {
+    /// Handed off inside `run_narrow_spec_step`'s Phase-1 GPU launch shadow
+    /// after cohort staging (`collect_narrow_cohort_stage_data`).
+    DeferToSpecShadow,
+    /// Settle before applying the decision so decoding clients never wait
+    /// behind prefills/joins/idles and direct writes (`NarrowDecode`,
+    /// `RetireShardedKvOom`, `RunWideStep`) stay strictly ordered.
+    BeforeDecision,
+    /// Lockstep state transitions that write nothing to client sockets and
+    /// expect every world-agreed lane from `build_dual_mode_report` to remain
+    /// live in `lives`. Settling *after* `apply_dual_mode_step_decision`
+    /// prevents a post-`agree_step` client `BrokenPipe` (`cancel_gone_lane` ->
+    /// `lane.done = true`) from aborting the world before the transition commits.
+    AfterDecision,
+}
+
+/// Exhaustive classification of every [`DualModeStepDecision`] variant so new
+/// decisions cannot accidentally settle owed publications between `agree_step`
+/// and a lockstep state-transition handler.
+#[inline]
+pub(super) fn owed_publication_timing(decision: &DualModeStepDecision) -> OwedPublicationTiming {
+    match decision {
+        DualModeStepDecision::NarrowSpeculative { .. } => OwedPublicationTiming::DeferToSpecShadow,
+        DualModeStepDecision::EnterShardedKvDecode { .. }
+        | DualModeStepDecision::ReassembleShardedKv { .. }
+        | DualModeStepDecision::CommitWideToNarrow { .. }
+        | DualModeStepDecision::NarrowMirrorSingleLane { .. } => {
+            OwedPublicationTiming::AfterDecision
+        }
+        DualModeStepDecision::Done { .. }
+        | DualModeStepDecision::WaitJoin { .. }
+        | DualModeStepDecision::RunWideStep { .. }
+        | DualModeStepDecision::BeginPhase1Mirror { .. }
+        | DualModeStepDecision::AbortPhase1Mirror { .. }
+        | DualModeStepDecision::WidenImmediate { .. }
+        | DualModeStepDecision::NarrowJoin { .. }
+        | DualModeStepDecision::NarrowResume { .. }
+        | DualModeStepDecision::NarrowPackedPrefill { .. }
+        | DualModeStepDecision::NarrowPrefill { .. }
+        | DualModeStepDecision::NarrowWidePrefill { .. }
+        | DualModeStepDecision::NarrowDecode { .. }
+        | DualModeStepDecision::RetireShardedKvOom { .. } => OwedPublicationTiming::BeforeDecision,
+    }
+}
+
 impl Serving {
     /// Apply one world-agreed [`DualModeStepDecision`] after `agree_step` and
     /// owed-publication settlement.

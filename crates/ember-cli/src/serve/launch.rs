@@ -373,7 +373,7 @@ impl Serving {
                     }
                 }
             }
-            if ts.host_vmm_free > 0 {
+            if ts.host_vmm_free > 0 || ts.host_vmm_in_use > 0 {
                 self.reclaim_vram_to_host_vmm(want_free);
             }
             if self
@@ -458,6 +458,79 @@ impl Serving {
             }
         }
         evicted
+    }
+
+    /// Evict the coldest idle `HostVmm`-resident prefix chains until their
+    /// dropped leases free at least `need_host_vmm_pages` Host-NUMA VMM pages
+    /// (or no eligible idle `HostVmm` chain remains), strictly protecting
+    /// pure-VRAM chains, active/shared/rewriting entries, and `excluded_slots`.
+    /// Returns the exact evicted `CachedPrefix::slot` IDs so callers can
+    /// incrementally retire them from `wide_parked_sync` in `O(k)` without an
+    /// `O(N)` full rebuild.
+    ///
+    /// Calls `fence_before_drop(self, &evicted_slots)` before parking or
+    /// dropping any evicted lease so `compute_stream` is ordered behind any
+    /// unsettled `copy_stream` demotion write targeting the evicted slots
+    /// (while settled cold L2 victims emit zero `cuStreamWaitEvent` calls).
+    pub(crate) fn evict_idle_host_vmm_pages_with_fence_slots<F>(
+        &mut self,
+        need_host_vmm_pages: usize,
+        excluded_slots: &[i64],
+        mut fence_before_drop: F,
+    ) -> Vec<i64>
+    where
+        F: FnMut(&mut Self, &[i64]),
+    {
+        if need_host_vmm_pages == 0 || self.cached.is_empty() {
+            return Vec::new();
+        }
+        let Some((vram_boundary, total_capacity)) = self
+            .kv_pool
+            .as_ref()
+            .filter(|p| p.has_host_vmm_tier())
+            .map(|p| {
+                let ts = p.tier_stats();
+                (
+                    ts.vram_capacity as u64,
+                    ts.vram_capacity.saturating_add(ts.host_vmm_capacity) as u64,
+                )
+            })
+        else {
+            return Vec::new();
+        };
+        let now_ms = self.cache_now_ms();
+        let (preparked_buf, preparked_len) = self.host_tier.preparked_seqs();
+        let evict_ctx = EvictionContext::new(
+            &preparked_buf[..preparked_len],
+            Some(&self.host_tier.prefix_hits),
+        );
+        let Some(mut removed) = take_idle_host_vmm_victims_for_pages_with(
+            &mut self.cached,
+            need_host_vmm_pages,
+            vram_boundary,
+            total_capacity,
+            excluded_slots,
+            now_ms,
+            &evict_ctx,
+        ) else {
+            return Vec::new();
+        };
+        if removed.is_empty() {
+            return Vec::new();
+        }
+        let evicted_slots: Vec<i64> = removed.iter().map(|e| e.slot).collect();
+        fence_before_drop(self, &evicted_slots);
+        for _ in 0..evicted_slots.len() {
+            self.prefix_hook.evicted();
+        }
+        self.note_reply_releases(&removed, "idle");
+        // Promote any already shadow-preparked L2 victims in O(1) without ever
+        // running synchronous double-PCIe D2H gathers (`HostVmm -> GPU -> Host`)
+        // on the critical serving thread during VMM maintenance / hit promotion.
+        self.promote_preparked_policy_victims(&mut removed);
+        self.host_tier.prune_prefix_hits(&removed);
+        self.clear_released_entries_sequential_caused(removed, "idle");
+        evicted_slots
     }
 }
 impl Serving {

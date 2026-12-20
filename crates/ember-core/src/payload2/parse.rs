@@ -12,6 +12,13 @@ use crate::wire::{push_packed_varints, visit_packed_varints, Message};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 
+/// Narrow one unsigned wire integer to `u32`, naming the declaring field when
+/// the value cannot fit instead of silently aliasing its low bits.
+pub(super) fn checked_u32(value: u64, what: &str) -> Result<u32> {
+    u32::try_from(value)
+        .map_err(|_| Error::Manifest(format!("{what} {value} is wider than u32")))
+}
+
 // ------------------------------------------------------------ fast cold-boot maps & formatters
 
 /// Per-instance randomly seeded 64-bit word-wide hasher for internal
@@ -562,8 +569,8 @@ pub(super) fn parse_locations(buf: &[u8]) -> Result<Vec<Location>> {
         }
         Ok(())
     })?;
-    let version = version.unwrap_or(0) as u32;
-    if version != FORMAT_VERSION {
+    let version = version.unwrap_or(0);
+    if version != u64::from(FORMAT_VERSION) {
         return Err(Error::Unsupported {
             feature: "locations-format",
             detail: format!(
@@ -1158,8 +1165,11 @@ pub(crate) fn parse_engram(raw: &[u8]) -> Result<EngramWire> {
     }
     Ok(EngramWire {
         token_map,
-        pad_token_id: pad_token_id.unwrap_or(0) as u32,
-        compressed_vocabulary: compressed_vocabulary.unwrap_or(0) as u32,
+        pad_token_id: checked_u32(pad_token_id.unwrap_or(0), "Engram pad token id")?,
+        compressed_vocabulary: checked_u32(
+            compressed_vocabulary.unwrap_or(0),
+            "Engram compressed vocabulary",
+        )?,
         tables,
     })
 }
@@ -1202,7 +1212,7 @@ fn parse_engram_shard_raw(raw: &[u8]) -> Result<EngramShardWire> {
         Ok(())
     })?;
     Ok(EngramShardWire {
-        rank: rank.unwrap_or(0) as u32,
+        rank: checked_u32(rank.unwrap_or(0), "Engram shard rank")?,
         first_row: first_row.unwrap_or(0),
         rows: rows.unwrap_or(0),
         weights: weights_raw.map(parse_use_raw).transpose()?,
@@ -1345,10 +1355,13 @@ fn parse_engram_table_raw(raw: &[u8]) -> Result<EngramTableWire> {
         shards.push(parse_engram_shard_raw(raw_shard)?);
     }
     Ok(EngramTableWire {
-        layer: layer.unwrap_or(0) as u32,
+        layer: checked_u32(layer.unwrap_or(0), "Engram table layer")?,
         rows: rows.unwrap_or(0),
-        embedding_width: embedding_width.unwrap_or(0) as u32,
-        scale_block: scale_block.unwrap_or(0) as u32,
+        embedding_width: checked_u32(
+            embedding_width.unwrap_or(0),
+            "Engram table embedding_width",
+        )?,
+        scale_block: checked_u32(scale_block.unwrap_or(0), "Engram table scale_block")?,
         weights: weights_raw.map(parse_use_raw).transpose()?,
         scales: scales_raw.map(parse_use_raw).transpose()?,
         method: method.unwrap_or(0),
@@ -1573,7 +1586,7 @@ pub(super) fn parse_derivations(raw: &[u8]) -> Result<DerivationSet> {
         });
     }
     Ok(DerivationSet {
-        version: version.unwrap_or(0) as u32,
+        version: checked_u32(version.unwrap_or(0), "derivation set version")?,
         derivations,
     })
 }
@@ -1623,7 +1636,7 @@ fn parse_prepared_weights_raw(raw: &[u8]) -> Result<PreparedWeightCatalog> {
         Ok(())
     })?;
     Ok(PreparedWeightCatalog {
-        version: version.unwrap_or(0) as u32,
+        version: checked_u32(version.unwrap_or(0), "prepared weight catalog version")?,
         views,
         unavailable,
     })
@@ -1880,7 +1893,7 @@ fn parse_prepared_weight_view_raw(raw: &[u8]) -> Result<PreparedWeightView> {
         name,
         group: lossy_string(group_bytes),
         dtype: lossy_string(dtype_bytes),
-        element_bytes: element_bytes.unwrap_or(0) as u32,
+        element_bytes: checked_u32(element_bytes.unwrap_or(0), "prepared weight element_bytes")?,
         shape,
         stride,
         layout_type: lossy_string(layout_type_bytes),
@@ -2117,7 +2130,7 @@ fn parse_resource_raw(raw: &[u8]) -> Result<Resource> {
         kind,
         stored,
         decoded_nbytes: decoded_nbytes.unwrap_or(0),
-        chunk_nbytes: chunk_nbytes.unwrap_or(0) as u32,
+        chunk_nbytes: checked_u32(chunk_nbytes.unwrap_or(0), "resource chunk_nbytes")?,
         chunk_sha256,
     })
 }
@@ -2245,7 +2258,10 @@ fn parse_function_raw(raw: &[u8]) -> Result<Function> {
                         Ok(())
                     })?;
                     // `FunctionAttribute.value` is `int32`: a sign-extended varint.
-                    attributes.push((id.unwrap_or(0) as u32, val.unwrap_or(0) as i32));
+                    attributes.push((
+                        checked_u32(id.unwrap_or(0), "function attribute id")?,
+                        val.unwrap_or(0) as i32,
+                    ));
                 }
             }
             _ => {}
@@ -2539,7 +2555,7 @@ pub(super) fn parse_rank_with_descriptors(raw: &[u8]) -> Result<ParsedRank> {
         (None, None) => None,
     };
     let rank = Rank {
-        rank: rank_num.unwrap_or(0) as u32,
+        rank: checked_u32(rank_num.unwrap_or(0), "rank body rank")?,
         deployment_id: lossy_string(deployment_id),
         context,
         reservations,
@@ -2659,7 +2675,7 @@ fn parse_execution_raw(raw: &[u8]) -> Result<Execution> {
         Some(v) => v,
     };
     Ok(Execution {
-        abi_version: abi_version.unwrap_or(0) as u32,
+        abi_version: checked_u32(abi_version.unwrap_or(0), "execution abi_version")?,
         max_active: max_active.unwrap_or(0),
         input_frame_bytes: input_frame_bytes.unwrap_or(0),
         buffers,
@@ -3117,7 +3133,7 @@ pub(super) fn parse_semantic_contract(raw: &[u8]) -> Result<SemanticContract> {
         Ok(())
     })?;
     let mut contract = SemanticContract {
-        version: version.unwrap_or(0) as u32,
+        version: checked_u32(version.unwrap_or(0), "model contract version")?,
         vocab: vocab.unwrap_or(0),
         ..Default::default()
     };
@@ -3308,6 +3324,64 @@ mod engram_span_tests {
     fn pb_u64(out: &mut Vec<u8>, field_num: u32, v: u64) {
         pb_varint(out, u64::from(field_num << 3));
         pb_varint(out, v);
+    }
+
+    #[test]
+    fn package_fields_wider_than_u32_are_refused_not_truncated() {
+        let wide = (1u64 << 32) + 1;
+
+        let mut rank = Vec::new();
+        pb_u64(&mut rank, 1, wide);
+        pb_bytes(&mut rank, 2, b"dep-0");
+        let err = parse_rank_with_descriptors(&rank)
+            .err()
+            .expect("rank 2^32+1 must not alias rank 1")
+            .to_string();
+        assert!(
+            err.contains("rank body rank") && err.contains("wider than u32"),
+            "{err}"
+        );
+
+        let mut locations = Vec::new();
+        pb_u64(
+            &mut locations,
+            1,
+            (1u64 << 32) + u64::from(crate::payload2::FORMAT_VERSION),
+        );
+        let err = parse_locations(&locations)
+            .expect_err("location version 2^32+2 must not alias format version 2")
+            .to_string();
+        assert!(err.contains("unsupported location set version"), "{err}");
+
+        let mut engram = Vec::new();
+        pb_u64(&mut engram, 2, wide);
+        let err = parse_engram(&engram)
+            .expect_err("Engram pad token 2^32+1 must not alias token 1")
+            .to_string();
+        assert!(
+            err.contains("Engram pad token id") && err.contains("wider than u32"),
+            "{err}"
+        );
+
+        let mut vocabulary = Vec::new();
+        pb_u64(&mut vocabulary, 3, wide);
+        let err = parse_engram(&vocabulary)
+            .expect_err("Engram vocabulary 2^32+1 must not alias token 1")
+            .to_string();
+        assert!(
+            err.contains("Engram compressed vocabulary") && err.contains("wider than u32"),
+            "{err}"
+        );
+
+        let mut view = Vec::new();
+        pb_u64(&mut view, 4, (1u64 << 32) + 4);
+        let err = parse_prepared_weight_view_raw(&view)
+            .expect_err("element_bytes 2^32+4 must not alias width 4")
+            .to_string();
+        assert!(
+            err.contains("prepared weight element_bytes") && err.contains("wider than u32"),
+            "{err}"
+        );
     }
 
     #[test]

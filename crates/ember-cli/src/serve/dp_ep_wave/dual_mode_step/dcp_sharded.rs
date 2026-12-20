@@ -52,6 +52,66 @@ pub(in crate::serve) struct ShardedKvLaneState {
     pub(in crate::serve) saved_owner_shared_prefix: Vec<i32>,
 }
 
+/// Locate an owned lane named by a world-agreed [`DualModeStepDecision`],
+/// preferring a live (`!l.done`) entry and falling back to an un-swept
+/// client-cancelled (`l.done && l.gone`) entry whose KV pages and leases remain
+/// resident until the next sweep.
+#[inline]
+pub(super) fn find_owned_lane_for_agreed_step(
+    rank: usize,
+    lives: &[Live],
+    lane_id: u64,
+) -> Option<&Live> {
+    let mut gone_fallback = None;
+    for lane in lives {
+        if dual_mode_lane_id(rank, lane.lane_uid) == lane_id {
+            if !lane.done {
+                return Some(lane);
+            }
+            if lane.gone && gone_fallback.is_none() {
+                gone_fallback = Some(lane);
+            }
+        }
+    }
+    gone_fallback
+}
+
+/// Mutable twin of [`find_owned_lane_for_agreed_step`].
+#[inline]
+pub(super) fn find_owned_lane_mut_for_agreed_step(
+    rank: usize,
+    lives: &mut [Live],
+    lane_id: u64,
+) -> Option<&mut Live> {
+    let idx = lives
+        .iter()
+        .position(|l| !l.done && dual_mode_lane_id(rank, l.lane_uid) == lane_id)
+        .or_else(|| {
+            lives
+                .iter()
+                .position(|l| l.done && l.gone && dual_mode_lane_id(rank, l.lane_uid) == lane_id)
+        })?;
+    Some(&mut lives[idx])
+}
+
+/// Build a `lane_id -> lives index` map for a world-agreed decision, preferring
+/// live (`!l.done`) entries and falling back to un-swept client-cancelled
+/// (`l.done && l.gone`) entries.
+pub(super) fn build_agreed_live_index(rank: usize, lives: &[Live]) -> super::FastU64Map<usize> {
+    let mut map = super::fast_u64_map(lives.len());
+    for (idx, lane) in lives.iter().enumerate() {
+        if !lane.done || lane.gone {
+            let lid = dual_mode_lane_id(rank, lane.lane_uid);
+            if !lane.done {
+                map.insert(lid, idx);
+            } else {
+                map.entry(lid).or_insert(idx);
+            }
+        }
+    }
+    map
+}
+
 impl Serving {
     /// Resolve the speculative catalog governing `graph` (`cp_decode_mtp_catalog`
     /// for `cp{2,4}_*` graphs, `narrow_mtp_catalog` for `narrow-*` graphs).
@@ -304,10 +364,7 @@ impl Serving {
                 continue;
             }
             let canonical_logical = target_logical.max(group_size);
-            if let Some(lane) = lives
-                .iter_mut()
-                .find(|l| !l.done && dual_mode_lane_id(self.rank, l.lane_uid) == lane_id)
-            {
+            if let Some(lane) = find_owned_lane_mut_for_agreed_step(self.rank, lives, lane_id) {
                 let cur_pages = lane.pages.len();
                 ensure!(
                     cur_pages >= canonical_logical,
@@ -480,13 +537,12 @@ impl Serving {
         let mut alias_index = None;
         let mut swept_owned = false;
         for &lane_id in lane_ids {
-            if let Some(lane) = lives
-                .iter_mut()
-                .find(|l| !l.done && dual_mode_lane_id(self.rank, l.lane_uid) == lane_id)
-            {
-                lane.done = true;
-                lane.stopped = false;
-                lane.finish_detail = Some("kv_pool_pages_exhausted");
+            if let Some(lane) = find_owned_lane_mut_for_agreed_step(self.rank, lives, lane_id) {
+                if !lane.done {
+                    lane.done = true;
+                    lane.stopped = false;
+                    lane.finish_detail = Some("kv_pool_pages_exhausted");
+                }
                 swept_owned = true;
             }
             if let Some(mirror) = epoch.mirrors.remove(&lane_id) {
@@ -692,9 +748,7 @@ impl Serving {
         for &lane_id in lane_ids {
             if let Some(st) = epoch.sharded_kv_lanes.get(&lane_id) {
                 let pages_slice: &[i32] = if st.owner_rank == self.rank {
-                    lives
-                        .iter()
-                        .find(|l| !l.done && dual_mode_lane_id(self.rank, l.lane_uid) == lane_id)
+                    find_owned_lane_for_agreed_step(self.rank, lives, lane_id)
                         .map_or(&[][..], |l| l.pages.as_slice())
                 } else {
                     epoch
@@ -736,6 +790,7 @@ impl Serving {
             Vec::new();
         let mut pending_mirror_commits: Vec<(u64, Vec<i32>, Vec<Option<ember_core::PageLease>>)> =
             Vec::new();
+        let mut reassembly_p2p_stream: Option<u64> = None;
 
         let reassemble_res: Result<()> = (|| -> Result<()> {
             let mut resolved_copies: Vec<ResolvedPageCopy> = Vec::new();
@@ -757,9 +812,7 @@ impl Serving {
                 };
 
                 if st.owner_rank == self.rank {
-                    let lane = lives
-                        .iter()
-                        .find(|l| !l.done && dual_mode_lane_id(self.rank, l.lane_uid) == lane_id)
+                    let lane = find_owned_lane_for_agreed_step(self.rank, lives, lane_id)
                         .with_context(|| {
                             format!(
                                 "rank {} missing owned sharded lane {lane_id:#x} for reassembly",
@@ -815,24 +868,24 @@ impl Serving {
                                 });
                             }
                         }
-                        if let (Some(owner_lease), Some(extra)) =
-                            (lane.pool_lease.as_ref(), fresh_lease.as_ref())
-                        {
-                            let expected_tail = logical_pages.saturating_sub(shared_prefix);
+                        if let Some(owner_lease) = lane.pool_lease.as_ref() {
+                            let prefix_used = shared_prefix.min(logical_pages);
+                            let expected_tail = logical_pages.saturating_sub(prefix_used);
                             let owned_in_tail =
                                 sharded_local_page_count(logical_pages, group_size, self.rank)
                                     .saturating_sub(sharded_local_page_count(
-                                        shared_prefix,
+                                        prefix_used,
                                         group_size,
                                         self.rank,
                                     ));
+                            let extra_len =
+                                fresh_lease.as_ref().map_or(0, ember_core::PageLease::len);
                             ensure!(
                                 owner_lease.len() >= owned_in_tail
-                                    && owned_in_tail.saturating_add(extra.len()) == expected_tail,
-                                "rank {} owned sharded lane {lane_id:#x} lease count {} (owned_in_tail {owned_in_tail}) + {} != tail {expected_tail}",
+                                    && owned_in_tail.saturating_add(extra_len) == expected_tail,
+                                "rank {} owned sharded lane {lane_id:#x} lease count {} (owned_in_tail {owned_in_tail}) + {extra_len} != tail {expected_tail}",
                                 self.rank,
                                 owner_lease.len(),
-                                extra.len()
                             );
                         }
                         Ok(())
@@ -907,6 +960,11 @@ impl Serving {
                 if let Some(table) = epoch.dual_mode.peer_memory_table() {
                     let (p2p_stream, _) = self.ensure_p2p_stream_and_event(epoch)?;
                     let ops = coalesce_peer_page_copies(&resolved_copies, &table)?;
+                    // Once any peer copy is attempted, the p2p stream may hold
+                    // an in-flight DMA writing into the freshly allocated
+                    // destination leases, so every later error path must drain
+                    // it before releasing those leases.
+                    reassembly_p2p_stream = Some(p2p_stream);
                     for op in &ops {
                         run_peer_copy_op(
                             self,
@@ -920,9 +978,7 @@ impl Serving {
                         )?;
                         total_p2p_bytes = total_p2p_bytes.saturating_add(op.bytes as u64);
                     }
-                    if self.s.session.is_some() {
-                        self.s.cuda.stream_sync(p2p_stream)?;
-                    }
+                    self.sync_reassembly_p2p_stream(&epoch.dual_mode, p2p_stream)?;
                 } else {
                     let bytes_per_page: u64 = if self.kv_planes.is_empty() {
                         crate::dual_mode::DEFAULT_PAGE_BYTES as u64
@@ -956,6 +1012,21 @@ impl Serving {
             Ok(())
         })();
 
+        let mut reassembly_drain_failed = false;
+        if reassemble_res.is_err() {
+            if let Some(p2p_stream) = reassembly_p2p_stream {
+                if self
+                    .sync_reassembly_p2p_stream(&epoch.dual_mode, p2p_stream)
+                    .is_err()
+                {
+                    reassembly_drain_failed = true;
+                    if let Some(pool) = &self.kv_pool {
+                        pool.freeze();
+                    }
+                    self.abandoned_launch = true;
+                }
+            }
+        }
         if let Err(ref e) = reassemble_res {
             rank_err = Some(format!("{e:#}"));
         }
@@ -976,12 +1047,20 @@ impl Serving {
             Err(err) => {
                 for (_, _, _, fresh_lease) in pending_owner_commits {
                     if let Some(l) = fresh_lease {
-                        self.release_leased_pages(l);
+                        if reassembly_drain_failed {
+                            std::mem::forget(l);
+                        } else {
+                            self.release_leased_pages(l);
+                        }
                     }
                 }
                 for (_, _, new_leases_by_g) in pending_mirror_commits {
                     for l in new_leases_by_g.into_iter().flatten() {
-                        self.release_leased_pages(l);
+                        if reassembly_drain_failed {
+                            std::mem::forget(l);
+                        } else {
+                            self.release_leased_pages(l);
+                        }
                     }
                 }
                 return Err(err);
@@ -990,12 +1069,20 @@ impl Serving {
         if !done_batch.all_ok || reassemble_res.is_err() {
             for (_, _, _, fresh_lease) in pending_owner_commits {
                 if let Some(l) = fresh_lease {
-                    self.release_leased_pages(l);
+                    if reassembly_drain_failed {
+                        std::mem::forget(l);
+                    } else {
+                        self.release_leased_pages(l);
+                    }
                 }
             }
             for (_, _, new_leases_by_g) in pending_mirror_commits {
                 for l in new_leases_by_g.into_iter().flatten() {
-                    self.release_leased_pages(l);
+                    if reassembly_drain_failed {
+                        std::mem::forget(l);
+                    } else {
+                        self.release_leased_pages(l);
+                    }
                 }
             }
             if !done_batch.all_ok {
@@ -1015,28 +1102,28 @@ impl Serving {
                 .sharded_kv_lanes
                 .get(&lane_id)
                 .map_or(world_size.max(1), |st| st.group_size);
-            if let Some(lane) = lives
-                .iter_mut()
-                .find(|l| !l.done && dual_mode_lane_id(self.rank, l.lane_uid) == lane_id)
-            {
+            if let Some(lane) = find_owned_lane_mut_for_agreed_step(self.rank, lives, lane_id) {
+                let prefix_used = shared_prefix.min(full_pages.len());
+                if let Some(owner_lease) = lane.pool_lease.as_mut() {
+                    let owned_in_tail =
+                        sharded_local_page_count(full_pages.len(), group_size, self.rank)
+                            .saturating_sub(sharded_local_page_count(
+                                prefix_used,
+                                group_size,
+                                self.rank,
+                            ));
+                    if owner_lease.len() > owned_in_tail {
+                        let excess = owner_lease
+                            .partition_by_index(|idx, _| idx < owned_in_tail)
+                            .context("trimming excess lookahead tail before reassembly")?;
+                        if !excess.is_empty() {
+                            self.release_leased_pages(excess);
+                        }
+                    }
+                }
                 if let Some(mut extra) = fresh_lease {
                     if let Some(owner_lease) = lane.pool_lease.as_mut() {
-                        let owned_in_tail =
-                            sharded_local_page_count(full_pages.len(), group_size, self.rank)
-                                .saturating_sub(sharded_local_page_count(
-                                    shared_prefix,
-                                    group_size,
-                                    self.rank,
-                                ));
-                        if owner_lease.len() > owned_in_tail {
-                            let excess = owner_lease
-                                .partition_by_index(|idx, _| idx < owned_in_tail)
-                                .context("trimming excess lookahead tail before reassembly")?;
-                            if !excess.is_empty() {
-                                self.release_leased_pages(excess);
-                            }
-                        }
-                        let canonical_tail: Vec<u64> = full_pages[shared_prefix..]
+                        let canonical_tail: Vec<u64> = full_pages[prefix_used..]
                             .iter()
                             .map(|&p| u64::try_from(p).unwrap_or(0))
                             .collect();
@@ -1046,6 +1133,12 @@ impl Serving {
                     } else {
                         lane.pool_lease = Some(extra);
                     }
+                } else if lane
+                    .pool_lease
+                    .as_ref()
+                    .is_some_and(ember_core::PageLease::is_empty)
+                {
+                    lane.pool_lease = None;
                 }
                 lane.pages = full_pages;
                 lane.sharded_kv_active = false;
@@ -1128,6 +1221,26 @@ impl Serving {
             epoch.dual_mode.record_p2p_bytes(total_p2p_bytes);
         }
         let _ = world_size;
+        Ok(())
+    }
+
+    /// Synchronize the BAR1 reassembly P2P stream on both the success and
+    /// rollback paths. CPU tests install a mock backend, so route through it
+    /// there to observe the drain; production always has a CUDA session.
+    fn sync_reassembly_p2p_stream(
+        &self,
+        dm: &crate::dual_mode::runtime::DualModeWorldState,
+        stream: u64,
+    ) -> Result<()> {
+        #[cfg(test)]
+        if let Some(mock) = dm.test_backend() {
+            use crate::dual_mode::transfer::PeerCopyBackend;
+            return mock.stream_sync(self.rank, stream);
+        }
+        let _ = dm;
+        if self.s.session.is_some() {
+            self.s.cuda.stream_sync(stream)?;
+        }
         Ok(())
     }
 
@@ -1337,3 +1450,258 @@ impl Serving {
 #[cfg(test)]
 #[path = "dcp_sharded_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod owner_trim_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::dual_mode::live::NarrowGraphMenu;
+    use crate::dual_mode::runtime::DualModeWorldState;
+    use crate::dual_mode::transfer::test_vram::MockVramPeerBackend;
+    use crate::dual_mode::transfer::{PeerRankMemory, PeerRowPool};
+    use crate::dual_mode::DualModePolicy;
+    use crate::session::KvPlane;
+
+    fn make_world_and_dm(
+        world_size: usize,
+    ) -> (Arc<crate::rank_group::RankWorld>, Arc<DualModeWorldState>) {
+        let ranks: Vec<i32> = (0..world_size as i32).collect();
+        let world = crate::rank_group::RankWorld::new(ranks).expect("world");
+        let cp = ember_core::CpPrefillContract::new(16_384, &[2, 4], true).expect("cp");
+        let sharded =
+            ember_core::CpShardedKvDecodeContract::new(world_size, &[1, 2, 4]).expect("sharded");
+        let contract = ember_core::ParallelismContract::dp_ep(
+            world_size,
+            ember_core::EpCodec::Mxfp8,
+            ember_core::EpCodec::Mxfp8,
+            ember_core::EpExpertLayout::Interleaved,
+            false,
+        )
+        .expect("dp_ep")
+        .with_cp_prefill(Some(cp))
+        .expect("cp_prefill")
+        .with_dp_ep_narrow_lanes(32)
+        .expect("narrow")
+        .with_cp_sharded_kv_decode(Some(sharded))
+        .expect("cp_sharded");
+        world.install_parallelism(contract).expect("install");
+
+        let dm = Arc::new(DualModeWorldState::new(DualModePolicy::for_narrow_lanes(
+            world_size, 32,
+        )));
+        for r in 0..world_size {
+            let base = ((r as u64) + 1) << 36;
+            dm.register_peer_memory(PeerRankMemory {
+                rank: r,
+                context: 0xE000 + r as u64,
+                kv_planes: vec![KvPlane {
+                    va: base + 0x0100_0000,
+                    page_bytes: 32,
+                    pages: 256,
+                    ..Default::default()
+                }],
+                state_pool: PeerRowPool {
+                    base_va: base + 0x2000_0000,
+                    row_stride: 128,
+                    rows: 32,
+                },
+                state_block_rows: 1,
+                histogram_pool: None,
+            })
+            .expect("register peer memory");
+        }
+        let table = dm.peer_memory_table().expect("peer table");
+        let vram = Arc::new(MockVramPeerBackend::from_memory(&table));
+        dm.install_test_backend(vram);
+        (world, dm)
+    }
+
+    fn run_asymmetric_owner_trim_scenario(
+        owner_extra_pages: usize,
+        peer_reported_logical: usize,
+        expected_contiguous: usize,
+        expected_kept_owner_tail: usize,
+    ) {
+        const W: usize = 4;
+        const OWNER_RANK: usize = 0;
+        const SHARED_PREFIX: usize = 8;
+        const PAGE_TOKENS: usize = 128;
+        const LANE_UID: u64 = 99;
+
+        let (world, dm) = make_world_and_dm(W);
+        let lane_id = dual_mode_lane_id(OWNER_RANK, LANE_UID);
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for rank in 0..W {
+                let world = Arc::clone(&world);
+                let dm = Arc::clone(&dm);
+                handles.push(scope.spawn(move || {
+                    let mut serving = crate::serve::sim4::sim::sim_serving(
+                        &crate::serve::sim4::sim::SimConfig {
+                            page_tokens: PAGE_TOKENS,
+                            ..Default::default()
+                        },
+                        rank,
+                        &world,
+                    );
+                    serving.page_tokens = PAGE_TOKENS;
+                    let pool =
+                        ember_core::PagePool::with_hygiene(256, ember_core::KvHygiene::ReuseAsync);
+                    serving.kv_pool = Some(pool.clone());
+
+                    let mut epoch = DualModeEpochState::new(Arc::clone(&dm), NarrowGraphMenu::default());
+                    let mut lives: Vec<Live> = Vec::new();
+                    let mut _held_prefix_lease = None;
+                    let mut saved_prefix_ids = Vec::new();
+
+                    if rank == OWNER_RANK {
+                        // Simulate a 100% cached-prefix lane: `shared_prefix` pages are backed
+                        // by `SessionCache` (held outside `lane.pool_lease`), so `pool_lease`
+                        // starts as `None`.
+                        let prefix_lease = pool.lease(SHARED_PREFIX).expect("prefix lease");
+                        saved_prefix_ids =
+                            prefix_lease.pages().iter().map(|&p| p as i32).collect();
+                        _held_prefix_lease = Some(prefix_lease);
+                        let (conn, _client) = crate::serve::tests::deferred_pair();
+                        let mut live = crate::serve::tests::test_live(conn);
+                        live.slot = 0;
+                        live.state_slot = serving.live_state_slot(0);
+                        live.lane_uid = LANE_UID;
+                        live.ids = Arc::new(vec![7u32; SHARED_PREFIX * PAGE_TOKENS]);
+                        live.budget = 256;
+                        live.resume.generation = 1;
+                        live.pages = saved_prefix_ids.clone();
+                        live.pool_lease = None;
+                        lives.push(live);
+                    } else {
+                        let mut pages = Vec::with_capacity(SHARED_PREFIX);
+                        let mut leases = Vec::with_capacity(SHARED_PREFIX);
+                        for _ in 0..SHARED_PREFIX {
+                            let l = pool.lease(1).expect("follower lease");
+                            pages.push(l.pages()[0] as i32);
+                            leases.push(Some(l));
+                        }
+                        epoch.mirrors.insert(
+                            lane_id,
+                            LiveMirror {
+                                state_slot: 0,
+                                generation: 1,
+                                ids: Arc::new(vec![7u32; SHARED_PREFIX * PAGE_TOKENS]),
+                                sampling: ember_core::stage::Sampling::default(),
+                                budget: 256,
+                                eos_count: 1,
+                                consumed_tokens: SHARED_PREFIX * PAGE_TOKENS,
+                                pending_token: 42,
+                                pages,
+                                page_leases: leases,
+                                pinned_blocks: Vec::new(),
+                                prompt_blocks: Arc::from([]),
+                                block_digests: Vec::new(),
+                                grammar_mask: None,
+                            },
+                        );
+                    }
+
+                    serving
+                        .apply_enter_sharded_kv_decode(
+                            &mut epoch,
+                            &mut lives,
+                            W,
+                            &[(lane_id, SHARED_PREFIX)],
+                        )
+                        .expect("initial EnterShardedKvDecode");
+
+                    if rank == OWNER_RANK {
+                        // Owner grows `owner_extra_pages` owner-shard lookahead pages
+                        // (`g = 8, 12, ...`), while rank 1 fails to allocate `g = 9`.
+                        let mut fallback = 900u32;
+                        assert!(serving.grow_sharded_owner_pages(
+                            &mut lives[0],
+                            owner_extra_pages,
+                            &mut fallback,
+                        ));
+                        let st = epoch.sharded_kv_lanes.get_mut(&lane_id).unwrap();
+                        st.logical_pages = SHARED_PREFIX + (owner_extra_pages - 1) * W + 1;
+                        assert_eq!(
+                            lives[0].pool_lease.as_ref().unwrap().len(),
+                            owner_extra_pages
+                        );
+                    } else {
+                        let st = epoch.sharded_kv_lanes.get_mut(&lane_id).unwrap();
+                        st.logical_pages = peer_reported_logical;
+                    }
+
+                    let kept_owner_page = if rank == OWNER_RANK && expected_kept_owner_tail == 1 {
+                        Some(lives[0].pool_lease.as_ref().unwrap().pages()[0])
+                    } else {
+                        None
+                    };
+
+                    // Reassemble into unsharded Narrow (`widen_only = false`): contiguous
+                    // prefix has zero non-owner tail pages, so `fresh_lease` is `None`.
+                    serving
+                        .apply_reassemble_sharded_kv(&mut epoch, &mut lives, &[lane_id], false)
+                        .expect("ReassembleShardedKv must trim excess owner lookahead pages");
+
+                    if rank == OWNER_RANK {
+                        assert_eq!(lives[0].pages.len(), expected_contiguous);
+                        assert_eq!(&lives[0].pages[..SHARED_PREFIX], saved_prefix_ids.as_slice());
+                        assert!(!lives[0].sharded_kv_active);
+                        if expected_kept_owner_tail == 0 {
+                            assert!(
+                                lives[0].pool_lease.is_none(),
+                                "excess owner lookahead lease must be trimmed and cleared when logical_pages == shared_prefix"
+                            );
+                        } else {
+                            let lease = lives[0]
+                                .pool_lease
+                                .as_ref()
+                                .expect("kept owner tail page lease");
+                            assert_eq!(lease.len(), expected_kept_owner_tail);
+                            assert_eq!(lease.pages()[0], kept_owner_page.unwrap());
+                            assert_eq!(
+                                lives[0].pages[SHARED_PREFIX],
+                                kept_owner_page.unwrap() as i32
+                            );
+                        }
+                        assert_eq!(
+                            pool.in_use(),
+                            SHARED_PREFIX + expected_kept_owner_tail,
+                            "trimmed excess owner lookahead pages must return to PagePool"
+                        );
+                    }
+
+                    // Re-entering sharded-KV decode proves `lane.pages` and `lane.pool_lease`
+                    // remain strictly 1:1 aligned (would fail `ensure!` before this fix).
+                    serving
+                        .apply_enter_sharded_kv_decode(
+                            &mut epoch,
+                            &mut lives,
+                            W,
+                            &[(lane_id, expected_contiguous)],
+                        )
+                        .expect("subsequent EnterShardedKvDecode must succeed with aligned lease");
+                }));
+            }
+            for h in handles {
+                h.join().expect("rank thread");
+            }
+        });
+    }
+
+    #[test]
+    fn reassemble_trims_excess_owner_lookahead_lease_when_contiguous_equals_shared_prefix() {
+        // Owner grew `g = 8` (`pool_lease = [P8]`), peers report `logical_pages = 8`
+        // -> `contiguous = 8 == shared_prefix`, `fresh_lease = None`, `owned_in_tail = 0`.
+        run_asymmetric_owner_trim_scenario(1, 8, 8, 0);
+    }
+
+    #[test]
+    fn reassemble_trims_excess_owner_lookahead_lease_when_tail_is_owner_only() {
+        // Owner grew `g = 8, 12` (`pool_lease = [P8, P12]`), peers report `logical_pages = 9`
+        // (rank 1 missing `g = 9`) -> `contiguous = 9`, `fresh_lease = None`, `owned_in_tail = 1`.
+        run_asymmetric_owner_trim_scenario(2, 9, 9, 1);
+    }
+}

@@ -344,6 +344,7 @@ impl MailboxDelivery {
                  packed position(s) exist"
             );
         }
+        self.ensure_staging_available()?;
         if self
             .tables
             .iter()
@@ -475,10 +476,9 @@ impl MailboxDelivery {
         gathers: impl ExactSizeIterator<Item = Option<&'a PendingPrefetch>>,
         mut lane_key: impl FnMut(usize) -> PackedLookaheadLaneKey,
     ) -> (Option<PendingPrefetch>, bool) {
-        let mut cohort = self
-            .packed_lookahead
-            .take()
-            .filter(|arm| arm.key.lanes.len() == gathers.len());
+        let mut cohort = self.packed_lookahead.take().filter(|arm| {
+            arm.key.lanes.len() == gathers.len() && arm.pending.matches_cp_shard(None)
+        });
         let mut stitch = gathers.len() != 0;
         for (pos, gather) in gathers.enumerate() {
             stitch = stitch && gather.is_some();
@@ -490,7 +490,10 @@ impl MailboxDelivery {
                 cohort = None;
             }
             stitch = stitch
-                && gather.is_some_and(|p| p.matches_window(key.start, key.end, key.prompt_hash));
+                && gather.is_some_and(|p| {
+                    p.matches_cp_shard(None)
+                        && p.matches_window(key.start, key.end, key.prompt_hash)
+                });
         }
         match cohort {
             Some(arm) => (Some(arm.pending), false),
@@ -582,33 +585,16 @@ impl MailboxDelivery {
         let mut live_tokens = 0usize;
         let mut total_rows = vec![0usize; self.tables.len()];
         for pending in &pendings {
-            if pending.tables.len() != self.tables.len() {
-                bail!(
-                    "Engram concatenated prefetch names {} table(s) for {} table(s)",
-                    pending.tables.len(),
-                    self.tables.len()
-                );
+            if !pending.matches_cp_shard(None) {
+                bail!("Engram concatenated prefetch does not support CP-sharded buffers");
             }
+            pending.validate_tables(&self.tables)?;
             live_tokens = live_tokens
                 .checked_add(pending.live_tokens)
                 .ok_or_else(|| anyhow::anyhow!("Engram concatenated prefetch token overflow"))?;
-            for (table_idx, table) in self.tables.iter().enumerate() {
-                let (layer, slot_index, _) = &pending.tables[table_idx];
-                if *layer != table.layer {
-                    bail!(
-                        "Engram concatenated prefetch table {table_idx} is layer {layer}, not {}",
-                        table.layer
-                    );
-                }
-                if *slot_index >= table.prefetch_pool.len() {
-                    bail!(
-                        "Engram layer {} prefetch slot {slot_index} is out of range ({})",
-                        table.layer,
-                        table.prefetch_pool.len()
-                    );
-                }
-                total_rows[table_idx] = total_rows[table_idx]
-                    .checked_add(pending.rows[table_idx])
+            for (total, rows) in total_rows.iter_mut().zip(&pending.rows) {
+                *total = total
+                    .checked_add(*rows)
                     .ok_or_else(|| anyhow::anyhow!("Engram concatenated prefetch row overflow"))?;
             }
         }
@@ -667,18 +653,7 @@ impl MailboxDelivery {
                 completed[table_idx].push(done);
             }
         }
-        let (generation, frame, consumer) = {
-            let mut state = self.state.borrow_mut();
-            state.generation = state.generation.wrapping_add(1);
-            if state.generation == 0 {
-                state.generation = 1;
-            }
-            let generation = state.generation;
-            let frame = state.next_frame;
-            state.next_frame = (state.next_frame + 1) % STAGING_FRAMES;
-            let consumer = state.last_consumer.map(|frame| self.consumer[frame]);
-            (generation, frame, consumer)
-        };
+        let (generation, frame, consumer) = self.next_staging_frame()?;
         let mut hold_lane = vec![false; pendings.len()];
         let mut segments = Vec::with_capacity(pendings.len());
         for (table_idx, table) in self.tables.iter_mut().enumerate() {
@@ -1533,6 +1508,49 @@ pub(super) mod tests {
                 gather_reference(&scale_planes[t_idx], SCALE_ROW, &want_ids)
             );
         }
+    }
+
+    #[test]
+    fn select_packed_prefetch_refuses_cp_sharded_gathers_for_packed_stitching() {
+        let prompt: Vec<u32> = (0..16).collect();
+        let (start, end) = (0usize, 16usize);
+        let key = PackedLookaheadLaneKey {
+            slot: 0,
+            generation: 1,
+            start,
+            end,
+            prompt_hash: engram_window_fingerprint(&prompt, start, end),
+        };
+        let cp_ctx = crate::engram_delivery::CpEngramContext {
+            rank: 0,
+            world_size: 4,
+            contract: ember_core::CpPrefillContract::new(4096, &[4], true).unwrap(),
+        };
+        let cp_plan = crate::engram_delivery::CpShardPlan::resolve(
+            cp_ctx,
+            "cp4_prefill4096",
+            4096,
+            end - start,
+        )
+        .expect("CP shard plan");
+        let cp_pending = PendingPrefetch::for_window_test(4096, end - start, &prompt, start, end)
+            .with_cp_shard_for_test(Some(cp_plan));
+        let mut delivery = MailboxDelivery::empty_for_test();
+
+        let (arm, stitch) =
+            delivery.select_packed_prefetch([Some(&cp_pending)].into_iter(), |_| key.clone());
+        assert!(arm.is_none());
+        assert!(
+            !stitch,
+            "a CP-sharded pending gather must not be stitched into a packed-prefill launch"
+        );
+
+        // A non-CP pending with the exact same window still stitches normally.
+        let full_pending = PendingPrefetch::for_window_test(4096, end - start, &prompt, start, end);
+        let (arm, stitch) =
+            delivery.select_packed_prefetch([Some(&full_pending)].into_iter(), |_| key.clone());
+        assert!(arm.is_none());
+        assert!(stitch);
     }
 
     #[test]

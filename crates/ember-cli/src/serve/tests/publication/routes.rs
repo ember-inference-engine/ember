@@ -1186,3 +1186,40 @@ fn production_handle_request_reports_length_for_a_pending_page_budget() {
     assert_eq!(body["choices"][0]["finish_reason"], "length");
     assert_eq!(body["usage"]["completion_tokens"], 9);
 }
+
+#[test]
+fn dispatch_health_reports_the_self_test_starting_and_failed_refusals() {
+    let (_tokenizer, ids) = replay_tokenizer();
+    let mut serving = replay_serving(false, &ids.values().copied().collect::<Vec<_>>(), true);
+    let state = crate::serve::self_test::SelfTest::test_running();
+    serving.self_test = Some(std::sync::Arc::clone(&state));
+
+    let starting = run_handle_request_raw(&mut serving, "GET", "/health", Vec::new(), "");
+    assert!(
+        starting.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+        "{starting}"
+    );
+    assert!(
+        starting.to_ascii_lowercase().contains("retry-after: 1\r\n"),
+        "{starting}"
+    );
+    let body = response_body(&starting);
+    assert_eq!(body["status"], "starting", "{body}");
+    assert_eq!(body["self_test"]["state"], "running", "{body}");
+    assert_eq!(body["error"]["code"], "self_test_running", "{body}");
+
+    state.test_fail("short", "injected failure");
+    let failed = run_handle_request_raw(&mut serving, "GET", "/health", Vec::new(), "");
+    assert!(
+        failed.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+        "{failed}"
+    );
+    assert!(
+        !failed.to_ascii_lowercase().contains("retry-after:"),
+        "{failed}"
+    );
+    let body = response_body(&failed);
+    assert_eq!(body["status"], "failed", "{body}");
+    assert_eq!(body["self_test"]["state"], "failed", "{body}");
+    assert_eq!(body["error"]["code"], "self_test_failed", "{body}");
+}

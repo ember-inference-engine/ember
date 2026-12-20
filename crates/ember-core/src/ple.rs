@@ -330,20 +330,42 @@ impl PleTable {
             Ok(out)
         };
 
-        let orders: Vec<u32> = packed(&table, 2)?.into_iter().map(|v| v as u32).collect();
+        let orders: Vec<u32> = packed(&table, 2)?
+            .into_iter()
+            .enumerate()
+            .map(|(head, value)| {
+                u32::try_from(value).map_err(|_| {
+                    Error::Manifest(format!(
+                        "Engram hash order at head {head} is {value}, wider than u32"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let multipliers = packed(&table, 3)?;
         let primes = packed(&table, 4)?;
         let offsets = packed(&table, 5)?;
         check_hash_geometry(&orders, &multipliers, &primes, &offsets)?;
+        let rows = plan.u64_or(2, 0)?;
+        for (head, (&prime, &offset)) in primes.iter().zip(&offsets).enumerate() {
+            if offset.checked_add(prime).is_none_or(|end| end > rows) {
+                return Err(Error::Manifest(format!(
+                    "Engram table head {head} maps rows {offset}..+{prime} outside the {rows} \
+                     declared row(s)"
+                )));
+            }
+        }
 
         let vocab = engram.u64_or(3, 0)?;
         let pad_token = engram.u64_or(2, 0)?;
         // The two planes are the leading bytes of the payload: weights first,
         // then scales, each declared as a message whose field 2 is its size.
         let plane_bytes = |num: u32| -> Result<u64> {
-            let mut total = 0;
+            let mut total = 0u64;
             for p in plan.msgs(num)? {
-                total += p.u64_or(2, 0)?;
+                let size = p.u64_or(2, 0)?;
+                total = total.checked_add(size).ok_or_else(|| {
+                    Error::Manifest("Engram plane byte total overflows u64".into())
+                })?;
             }
             Ok(total)
         };
@@ -358,7 +380,7 @@ impl PleTable {
             primes,
             offsets,
             multipliers,
-            rows: plan.u64_or(2, 0)?,
+            rows,
             embedding_width,
             scale_block,
             vocab,
@@ -1205,5 +1227,91 @@ mod tests {
         // Overflowing row index returns a typed Container error rather than panicking.
         assert!(table.fetch_rows_slice(&mut pkg, &[u64::MAX]).is_err());
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    fn synthetic_table(
+        orders: &[u64],
+        multipliers: &[u64],
+        primes: &[u64],
+        offsets: &[u64],
+    ) -> Vec<u8> {
+        let packed = |values: &[u64]| {
+            let mut bytes = Vec::new();
+            for &value in values {
+                crate::pb::put_varint(&mut bytes, value);
+            }
+            bytes
+        };
+        let mut table = Vec::new();
+        crate::pb::put_bytes(&mut table, 2, &packed(orders));
+        crate::pb::put_bytes(&mut table, 3, &packed(multipliers));
+        crate::pb::put_bytes(&mut table, 4, &packed(primes));
+        crate::pb::put_bytes(&mut table, 5, &packed(offsets));
+        table
+    }
+
+    fn synthetic_manifest(rows: u64, planes: &[(u32, u64)], table: &[u8]) -> Vec<u8> {
+        let mut plan = Vec::new();
+        crate::pb::put_u64(&mut plan, 2, rows);
+        crate::pb::put_u64(&mut plan, 3, 160);
+        crate::pb::put_u64(&mut plan, 4, 16);
+        for &(field, size) in planes {
+            let mut plane = Vec::new();
+            crate::pb::put_u64(&mut plane, 2, size);
+            crate::pb::put_msg(&mut plan, field, &plane);
+        }
+        crate::pb::put_msg(&mut plan, 7, table);
+
+        let mut engram = Vec::new();
+        crate::pb::put_u64(&mut engram, 2, 2);
+        crate::pb::put_u64(&mut engram, 3, 32);
+        crate::pb::put_msg(&mut engram, 4, &plan);
+
+        let mut info = Vec::new();
+        crate::pb::put_msg(&mut info, 6, &engram);
+
+        let mut facts = Vec::new();
+        crate::pb::put_msg(&mut facts, 1, &info);
+
+        let mut manifest = Vec::new();
+        crate::pb::put_u64(&mut manifest, 1, 4);
+        crate::pb::put_bytes(&mut manifest, 2, &[0x11; 32]);
+        crate::pb::put_bytes(&mut manifest, 3, &[0x22; 32]);
+        for id in 1u64..=4 {
+            let payload = if id == 1 { facts.as_slice() } else { &[] };
+            let mut section = Vec::new();
+            crate::pb::put_u64(&mut section, 1, id);
+            crate::pb::put_bytes(&mut section, 2, payload);
+            crate::pb::put_msg(&mut manifest, 4, &section);
+        }
+        manifest
+    }
+
+    #[test]
+    fn manifest_hash_geometry_and_plane_sums_are_bounded() {
+        let wide = synthetic_table(&[(1u64 << 32) + 2], &[1, 3], &[101], &[0]);
+        let raw = synthetic_manifest(1000, &[(5, 80), (6, 10)], &wide);
+        let manifest = crate::manifest::Manifest::parse(&raw).unwrap();
+        let error = PleTable::from_manifest(&manifest)
+            .expect_err("an order wider than u32 must be refused, not truncated to 2");
+        assert!(error.to_string().contains("wider than u32"), "{error}");
+
+        let valid = synthetic_table(&[2], &[1, 3], &[101], &[0]);
+        let raw = synthetic_manifest(1000, &[(5, u64::MAX), (5, u64::MAX), (6, 10)], &valid);
+        let manifest = crate::manifest::Manifest::parse(&raw).unwrap();
+        let error = PleTable::from_manifest(&manifest)
+            .expect_err("plane sizes whose sum overflows u64 must be refused");
+        assert!(error.to_string().contains("overflows u64"), "{error}");
+
+        let out_of_range = synthetic_table(&[2], &[1, 3], &[101], &[50]);
+        let raw = synthetic_manifest(100, &[(5, 80), (6, 10)], &out_of_range);
+        let manifest = crate::manifest::Manifest::parse(&raw).unwrap();
+        let error = PleTable::from_manifest(&manifest)
+            .expect_err("a head range ending past the declared rows must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("outside the 100 declared row(s)"),
+            "{message}"
+        );
     }
 }

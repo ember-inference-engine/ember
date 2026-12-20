@@ -22,6 +22,32 @@
 
 use super::*;
 
+/// With replies present, prefer unhit private exact leaves, then replies,
+/// then hit exact leaves. Otherwise compare all private leaves by LRU,
+/// keeping the first deque index on ties.
+pub(super) fn preferred_overflow_victim(
+    saw_reply: bool,
+    unhit: Option<(usize, (u64, u64, i64))>,
+    reply: Option<(usize, (u64, u64, i64))>,
+    hit: Option<(usize, (bool, u64, u64, i64))>,
+) -> Option<usize> {
+    if saw_reply {
+        return unhit
+            .or(reply)
+            .map(|(idx, _)| idx)
+            .or_else(|| hit.map(|(idx, _)| idx));
+    }
+    match (unhit, hit) {
+        (Some((ai, ak)), Some((bi, (false, used, seq, slot))))
+            if ((used, seq, slot), bi) < (ak, ai) =>
+        {
+            Some(bi)
+        }
+        (Some((ai, _)), _) => Some(ai),
+        (None, other) => other.map(|(idx, _)| idx),
+    }
+}
+
 /// Deferred launch-time overflow transfer plan for one staged prefill ladder.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct VirtualTransferPlan {
@@ -248,16 +274,10 @@ impl Serving {
             if !synced {
                 tier.sync_cache
                     .prepare_rebuild(ovf_words, hot_words, cached.len());
-            } else {
-                OverflowScratch::clear_and_resize(
-                    &mut tier.scan_scratch.mergeable_exact,
-                    ovf_words,
-                );
             }
 
-            let mut has_duplicate_ovf = false;
+            let mut has_duplicate_ovf = synced && tier.sync_cache.has_duplicate_ovf;
             let mut saw_reply = false;
-            let mut need_rescan = false;
             let mut best_unhit_exact: Option<(usize, (u64, u64, i64))> = None;
             let mut best_reply: Option<(usize, (u64, u64, i64))> = None;
             let mut best_hit_exact: Option<(usize, (bool, u64, u64, i64))> = None;
@@ -269,7 +289,6 @@ impl Serving {
                 let ex_par_words = tier.scan_scratch.exact_parents.as_mut_slice();
                 let merge_words = tier.scan_scratch.mergeable_exact.as_mut_slice();
                 let unhit_merge_words = tier.scan_scratch.unhit_mergeable_exact.as_mut_slice();
-                let mut seen_bits = synced.then(|| OverflowBitset::new(rows));
 
                 let mut visit = |index: usize, entry: &CachedPrefix| {
                     let (parent, is_reply) = match entry.link {
@@ -292,13 +311,6 @@ impl Serving {
                             if !is_reply {
                                 bit_set(ex_par_words, pi);
                             }
-                            let already_seen = match seen_bits.as_ref() {
-                                Some(bits) => bit_contains(bits.words(), pi),
-                                None => bit_contains(&tier.sync_cache.ovf_occupied, pi),
-                            };
-                            if already_seen {
-                                need_rescan = true;
-                            }
                         } else if !synced {
                             let ph = parent.wrapping_sub(hot_lo) as u64;
                             if ph < hot_span_u64 {
@@ -313,17 +325,15 @@ impl Serving {
                     let orel = entry.slot.wrapping_sub(first) as u64;
                     if orel < rows_u64 {
                         let oi = orel as usize;
-                        if let Some(bits) = seen_bits.as_mut() {
-                            if bit_test_and_set(bits.words_mut(), oi) {
+                        if !synced {
+                            if bit_test_and_set(&mut tier.sync_cache.ovf_occupied, oi) {
                                 has_duplicate_ovf = true;
-                            }
-                        } else if bit_test_and_set(&mut tier.sync_cache.ovf_occupied, oi) {
-                            has_duplicate_ovf = true;
-                            tier.sync_cache.has_duplicate_ovf = true;
-                        } else {
-                            tier.sync_cache.ovf_resident_total += 1;
-                            if orel >= device_rows_u64 {
-                                tier.sync_cache.ovf_resident_host += 1;
+                                tier.sync_cache.has_duplicate_ovf = true;
+                            } else {
+                                tier.sync_cache.ovf_resident_total += 1;
+                                if orel >= device_rows_u64 {
+                                    tier.sync_cache.ovf_resident_host += 1;
+                                }
                             }
                         }
                         if is_reply {
@@ -436,26 +446,6 @@ impl Serving {
             );
             let victim = if free_idx.is_some() {
                 None
-            } else if !need_rescan {
-                if saw_reply {
-                    best_unhit_exact
-                        .map(|(idx, _)| idx)
-                        .or_else(|| best_reply.map(|(idx, _)| idx))
-                        .or_else(|| best_hit_exact.map(|(idx, _)| idx))
-                } else {
-                    match (best_unhit_exact, best_hit_exact) {
-                        (Some((ai, ak)), Some((bi, (b_shared, b_lu, b_seq, b_slot)))) => {
-                            if !b_shared && ((b_lu, b_seq, b_slot), bi) < (ak, ai) {
-                                Some(bi)
-                            } else {
-                                Some(ai)
-                            }
-                        }
-                        (Some((ai, _)), None) => Some(ai),
-                        (None, Some((bi, _))) => Some(bi),
-                        (None, None) => None,
-                    }
-                }
             } else {
                 Self::find_overflow_victim_in(
                     cached,
@@ -464,6 +454,12 @@ impl Serving {
                     first,
                     true,
                     saw_reply,
+                    preferred_overflow_victim(
+                        saw_reply,
+                        best_unhit_exact,
+                        best_reply,
+                        best_hit_exact,
+                    ),
                 )
             };
             (

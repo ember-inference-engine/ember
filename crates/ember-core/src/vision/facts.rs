@@ -58,6 +58,25 @@ pub fn smart_resize(sw: usize, sh: usize, min_pixels: u64, max_pixels: u64) -> (
         let beta = (w0 * h0 / max_pixels as f64).sqrt();
         w = ((w0 / beta / unit).floor() * unit).max(unit);
         h = ((h0 / beta / unit).floor() * unit).max(unit);
+        // `beta` scales the *original* area. When rounding up to the 32-pixel
+        // grid pushed that area over `max_pixels` while the original area was
+        // inside it, `beta < 1` upscales the thin side instead of shrinking:
+        // a 1_000_000x1 image became 4_096_000x32 (8x the cap). Fit the
+        // rounded grid to the cap, allowing for a side clamped to `unit`.
+        if w * h > max_pixels as f64 {
+            let beta = (w * h / max_pixels as f64).sqrt();
+            let mut nw = ((w / beta / unit).floor() * unit).max(unit);
+            let mut nh = ((h / beta / unit).floor() * unit).max(unit);
+            if nw * nh > max_pixels as f64 {
+                if nw >= nh {
+                    nw = nw.min(((max_pixels as f64 / nh / unit).floor() * unit).max(unit));
+                } else {
+                    nh = nh.min(((max_pixels as f64 / nw / unit).floor() * unit).max(unit));
+                }
+            }
+            w = nw;
+            h = nh;
+        }
     } else if w * h < min_pixels as f64 {
         let beta = (min_pixels as f64 / (w0 * h0)).sqrt();
         w = ((w0 * beta / unit).ceil() * unit).max(unit);
@@ -74,14 +93,31 @@ pub fn preprocess(
     min_pixels: u64,
     max_pixels: u64,
 ) -> Result<VisionInputs> {
-    if rgb.len() != sw * sh * 3 {
+    let expected = super::bounds::rgb_extent(sw, sh)?;
+    if rgb.len() != expected {
         return Err(Error::Container(format!(
-            "expected {} bytes of RGB, got {}",
-            sw * sh * 3,
+            "expected {expected} bytes of RGB, got {}",
             rgb.len()
         )));
     }
+    const MAX_STAGING_PIXELS: u64 = 64 * 1024 * 1024;
+    if min_pixels == 0 || max_pixels < min_pixels || max_pixels > MAX_STAGING_PIXELS {
+        return Err(Error::Container(format!(
+            "invalid Qwen image pixel bounds: min_pixels {min_pixels}, max_pixels {max_pixels}"
+        )));
+    }
     let (dw, dh) = smart_resize(sw, sh, min_pixels, max_pixels);
+    // `smart_resize` works in f64 and casts back to usize. A huge declared
+    // floor can therefore target a grid whose product overflows usize, or one
+    // far past the 64 Mi-pixel staging bound, before any pixel buffer is
+    // allocated.
+    dw.checked_mul(dh)
+        .filter(|pixels| *pixels <= MAX_STAGING_PIXELS as usize)
+        .ok_or_else(|| {
+            Error::Container(format!(
+                "resized image is {dw}x{dh}, outside the 64 Mi-pixel staging bound"
+            ))
+        })?;
 
     // The staged values are (p - 127.5) / 127.5 with p quantised to 0..=255:
     // denormalising a captured buffer returns exact integers.

@@ -700,7 +700,25 @@ impl DenseFallbackPolicy {
         } else {
             depth.min(estimate.offered as usize)
         };
-        let per_lane = 1.0 + estimate.survival(depth).iter().sum::<f32>();
+        let draft_sum = if estimate.prior {
+            let mut sum = 0.0f32;
+            for position in 0..depth {
+                sum += 0.5f32.powi(position as i32 + 1);
+            }
+            sum
+        } else {
+            let offered = estimate.offered as f32;
+            let accepted = estimate.accepted as f32;
+            let hazard = ((accepted + 1.0) / (offered + 1.0)).powf(1.0 / offered);
+            let mut curve = 1.0f32;
+            let mut sum = 0.0f32;
+            for _ in 0..depth {
+                curve *= hazard;
+                sum += curve;
+            }
+            sum
+        };
+        let per_lane = 1.0 + draft_sum;
         Some(per_lane * cohort as f32)
     }
 }
@@ -937,5 +955,46 @@ impl RoundPlan {
     #[must_use]
     pub fn width_reason_name(&self) -> Option<&'static str> {
         self.width_reason.map(crate::mtp_width::WidthReason::as_str)
+    }
+}
+
+#[cfg(test)]
+mod expected_emitted_tests {
+    use super::*;
+
+    #[test]
+    fn expected_emitted_for_matches_survival_sum_bit_exact() {
+        let estimates = [
+            AcceptanceEstimate::default(),
+            AcceptanceEstimate::official_prior(),
+            AcceptanceEstimate::multi_lane_agent_text(),
+            AcceptanceEstimate::observed(7, 0),
+            AcceptanceEstimate::observed(7, 4),
+            AcceptanceEstimate::observed(7, 7),
+            AcceptanceEstimate::observed(15, 11),
+        ];
+        for cohort in [0usize, 1, 4, 32] {
+            for depth in [0usize, 1, 5, 7, 15, 32] {
+                for est in estimates {
+                    let got = DenseFallbackPolicy::expected_emitted_for(cohort, depth, est);
+                    let expected = if depth == 0 || cohort == 0 || (est.offered == 0 && !est.prior)
+                    {
+                        None
+                    } else {
+                        let d = if est.prior {
+                            depth
+                        } else {
+                            depth.min(est.offered as usize)
+                        };
+                        Some((1.0 + est.survival(d).iter().sum::<f32>()) * cohort as f32)
+                    };
+                    assert_eq!(
+                        got.map(f32::to_bits),
+                        expected.map(f32::to_bits),
+                        "cohort={cohort} depth={depth} est={est:?}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -1947,7 +1947,12 @@ impl Directory {
                                         Message::visit(ab, &ATTRIBUTE, |af| {
                                             match af.num {
                                                 1 if id.is_none() => {
-                                                    id = Some(af.as_u64().unwrap_or(0) as u32);
+                                                    let raw = af.as_u64().unwrap_or(0);
+                                                    id = Some(u32::try_from(raw).map_err(|_| {
+                                                        Error::Manifest(format!(
+                                                            "catalog function attribute id {raw} is wider than u32"
+                                                        ))
+                                                    })?);
                                                 }
                                                 2 if value.is_none() => {
                                                     value = Some(af.as_u64().unwrap_or(0) as i32);

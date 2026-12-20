@@ -234,6 +234,193 @@ impl CpShardedKvGraphMenu {
     }
 }
 
+#[cfg(test)]
+mod sharded_drain_tests {
+    use super::*;
+
+    fn sharded_lane(
+        lane_id: u64,
+        narrow_slot: usize,
+        consumed_tokens: usize,
+        is_spec: bool,
+        masked: bool,
+    ) -> DualModeLaneReport {
+        DualModeLaneReport {
+            lane_id,
+            owner_rank: 0,
+            slot: narrow_slot,
+            narrow_slot: Some(narrow_slot),
+            generation: 1,
+            consumed_tokens,
+            pending_token: Some(42),
+            penalties_active: false,
+            sampling: None,
+            budget: 1024,
+            eos_count: 1,
+            grammar_mask: masked.then(|| Arc::from(vec![0xFFFF_FFFFu32].into_boxed_slice())),
+            is_prefill: false,
+            next_narrow_prefill: None,
+            next_narrow_resume: None,
+            next_wide_prefill_graph: None,
+            mirrored_on_peers: true,
+            is_spec_ready: is_spec,
+            is_dense_ready: !is_spec,
+            spec_ceiling: 6,
+            width_one: false,
+            mask: None,
+            block_digests: Arc::from([]),
+            page_ids: Vec::new(),
+        }
+    }
+
+    fn split_entry(batch: usize) -> NarrowSplitMenuEntry {
+        NarrowSplitMenuEntry {
+            batch,
+            proposal_width: 6,
+            width: 16,
+            drafts: 5,
+            packed: batch * 16,
+            proposal_graph: format!("cp4_packed-proposal{batch}x6-drafts5"),
+            verify_graph: format!("cp4_packed-verify{batch}x16-drafts5-tokens{}", batch * 16),
+        }
+    }
+
+    #[test]
+    fn infeasible_reassembly_drains_widest_covering_spec_subcohort_instead_of_falling_through() {
+        let coord = CpShardedKvCoordinator::new(4, Duration::from_secs(5), None);
+        coord.install_menu(CpShardedKvGraphMenu {
+            enabled: true,
+            group_size: 4,
+            capacities: vec![1, 2, 4],
+            min_context_tokens: 49_152,
+            single_rank_page_table_width: 512,
+            split_pairs: vec![split_entry(1), split_entry(2)],
+            width1_graphs: Vec::new(),
+            dense_graphs: vec![(4, "cp4_decode4".to_string())],
+        });
+
+        // 3 already-sharded 128k lanes (> 512 single-rank pages -> reassembly infeasible),
+        // while split_pairs only covers up to batch 2 (menu.max_batch() == 4 from dense).
+        let lanes: Vec<DualModeLaneReport> = (0..5)
+            .map(|i| sharded_lane(10 + i as u64, i, 128_000, true, false))
+            .collect();
+        coord.mark_entered(&[10, 11, 12, 13, 14]);
+
+        let three: Vec<&DualModeLaneReport> = lanes[..3].iter().collect();
+        let action3 =
+            coord.plan_decode_step(&[], 4, 128, &three, 3, 0, 18, false, false, false, false);
+        match action3 {
+            Some(CpShardedDecodeAction::RunSpec {
+                verify_graph,
+                cohort,
+                ..
+            }) => {
+                assert_eq!(verify_graph, "cp4_packed-verify2x16-drafts5-tokens32");
+                let ids: Vec<u64> = cohort.iter().map(|c| c.lane_id).collect();
+                assert_eq!(ids, vec![10, 11]);
+            }
+            other => panic!("expected RunSpec sub-cohort of 2 sharded lanes, got {other:?}"),
+        }
+
+        // 5 already-sharded 128k lanes (> menu.max_batch() == 4) also drain a valid
+        // covering sub-cohort instead of returning None into unsharded Narrow.
+        let five: Vec<&DualModeLaneReport> = lanes.iter().collect();
+        let action5 =
+            coord.plan_decode_step(&[], 4, 128, &five, 5, 0, 30, false, false, false, false);
+        match action5 {
+            Some(CpShardedDecodeAction::RunSpec {
+                verify_graph,
+                cohort,
+                ..
+            }) => {
+                assert_eq!(verify_graph, "cp4_packed-verify2x16-drafts5-tokens32");
+                let ids: Vec<u64> = cohort.iter().map(|c| c.lane_id).collect();
+                assert_eq!(ids, vec![10, 11]);
+            }
+            other => panic!("expected RunSpec sub-cohort for 5 sharded lanes, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn infeasible_reassembly_drains_widest_covering_dense_subcohort_when_dense_max_lt_active() {
+        let coord = CpShardedKvCoordinator::new(4, Duration::from_secs(5), None);
+        coord.install_menu(CpShardedKvGraphMenu {
+            enabled: true,
+            group_size: 4,
+            capacities: vec![1, 2, 4],
+            min_context_tokens: 49_152,
+            single_rank_page_table_width: 512,
+            split_pairs: vec![split_entry(4)],
+            width1_graphs: Vec::new(),
+            dense_graphs: vec![(2, "cp4_decode2".to_string())],
+        });
+
+        let lanes: Vec<DualModeLaneReport> = (0..3)
+            .map(|i| sharded_lane(20 + i as u64, i, 128_000, false, false))
+            .collect();
+        coord.mark_entered(&[20, 21, 22]);
+        let refs: Vec<&DualModeLaneReport> = lanes.iter().collect();
+
+        let action = coord.plan_decode_step(&[], 4, 128, &refs, 0, 3, 0, true, false, false, false);
+        match action {
+            Some(CpShardedDecodeAction::RunDecode { graph, cohort }) => {
+                assert_eq!(graph, "cp4_decode2");
+                let ids: Vec<u64> = cohort.iter().map(|c| c.lane_id).collect();
+                assert_eq!(ids, vec![20, 21]);
+            }
+            other => panic!("expected RunDecode sub-cohort of 2 sharded lanes, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn infeasible_reassembly_skips_leading_masked_lane_to_drain_unmasked_sharded_lanes_on_width1_menu(
+    ) {
+        let coord = CpShardedKvCoordinator::new(4, Duration::from_secs(5), None);
+        coord.install_menu(CpShardedKvGraphMenu {
+            enabled: true,
+            group_size: 4,
+            capacities: vec![1, 2],
+            min_context_tokens: 49_152,
+            single_rank_page_table_width: 512,
+            split_pairs: Vec::new(),
+            width1_graphs: vec![(2, "cp4_speculative2x1".to_string())],
+            dense_graphs: Vec::new(),
+        });
+
+        let masked = sharded_lane(30, 0, 128_000, true, true);
+        let unmasked = sharded_lane(31, 1, 128_000, true, false);
+        coord.mark_entered(&[30, 31]);
+
+        let action = coord.plan_decode_step(
+            &[],
+            4,
+            128,
+            &[&masked, &unmasked],
+            2,
+            0,
+            12,
+            false,
+            true,
+            false,
+            false,
+        );
+        match action {
+            Some(CpShardedDecodeAction::RunSpec {
+                proposal_graph,
+                verify_graph,
+                cohort,
+                ..
+            }) => {
+                assert_eq!(proposal_graph, None);
+                assert_eq!(verify_graph, "cp4_speculative2x1");
+                let ids: Vec<u64> = cohort.iter().map(|c| c.lane_id).collect();
+                assert_eq!(ids, vec![31]);
+            }
+            other => panic!("expected unmasked sharded lane to drain on width1, got {other:?}"),
+        }
+    }
+}
+
 /// Action selected by [`CpShardedKvCoordinator::plan_decode_step`] for a
 /// decode-ready Narrow cohort.
 #[derive(Clone, Debug)]
@@ -767,7 +954,7 @@ impl CpShardedKvCoordinator {
                 if !guard.active_lanes.contains(&l.lane_id) {
                     continue;
                 }
-                let p = l.consumed_tokens.div_ceil(pt).max(group_size);
+                let p = reassembly_logical_pages(reports, l, pt, group_size);
                 if single_rank_limit > 0 && p > single_rank_limit {
                     return false;
                 }
@@ -1146,7 +1333,7 @@ impl CpShardedKvCoordinator {
                     if !active_lanes.contains(&l.lane_id) {
                         continue;
                     }
-                    let p = l.consumed_tokens.div_ceil(pt).max(menu.group_size);
+                    let p = reassembly_logical_pages(reports, l, pt, menu.group_size);
                     if single_rank_limit > 0 && p > single_rank_limit {
                         narrow_reassembly_ok = false;
                         break;
@@ -1176,22 +1363,69 @@ impl CpShardedKvCoordinator {
                         lane_ids: to_reassemble,
                     });
                 }
-                ready_lanes.retain(|l| active_lanes.contains(&l.lane_id));
-                if ready_lanes.is_empty() || ready_lanes.len() > menu.max_batch() {
+                ready_lanes.retain(|l| active_lanes.contains(&l.lane_id) && l.mirrored_on_peers);
+                if ready_lanes.is_empty() {
                     return None;
                 }
-                let sharded_desired: usize =
-                    ready_lanes.iter().map(|l| l.spec_ceiling.max(1)).sum();
-                let sharded_w1 = ready_lanes.iter().all(|l| l.width_one);
-                let sharded_masked = ready_lanes
-                    .iter()
-                    .any(|l| l.grammar_mask.is_some() || l.mask.is_some());
-                (covering_spec, covering_dense) = select_covering(
-                    ready_lanes.len(),
-                    sharded_desired,
-                    sharded_w1,
-                    sharded_masked,
-                );
+                let pick_sharded_slice = |lanes: &[&DualModeLaneReport]| {
+                    let sharded_desired: usize = lanes
+                        .iter()
+                        .map(|l| {
+                            if l.width_one {
+                                1
+                            } else {
+                                l.spec_ceiling.max(1)
+                            }
+                        })
+                        .sum();
+                    let sharded_w1 = lanes.iter().all(|l| l.width_one);
+                    let sharded_masked = lanes
+                        .iter()
+                        .any(|l| l.grammar_mask.is_some() || l.mask.is_some());
+                    select_covering(lanes.len(), sharded_desired, sharded_w1, sharded_masked)
+                };
+                let max_take = ready_lanes.len().min(menu.max_batch());
+                let mut selected_len = 0usize;
+                for take in (1..=max_take).rev() {
+                    let (spec_cov, dense_cov) = pick_sharded_slice(&ready_lanes[..take]);
+                    let has_cov = if is_spec_cohort {
+                        spec_cov.is_some()
+                    } else {
+                        dense_cov.is_some()
+                    };
+                    if has_cov {
+                        covering_spec = spec_cov;
+                        covering_dense = dense_cov;
+                        selected_len = take;
+                        break;
+                    }
+                }
+                if selected_len > 0 {
+                    ready_lanes.truncate(selected_len);
+                } else if is_spec_cohort {
+                    // When a leading masked sharded lane has no covering split
+                    // graph (e.g. a width-1-only menu), drain unmasked sharded
+                    // lanes on `cp{G}_*` instead of returning `None` into
+                    // unsharded Narrow on `1 / W` page tables.
+                    ready_lanes.retain(|l| l.grammar_mask.is_none() && l.mask.is_none());
+                    let unmasked_max = ready_lanes.len().min(menu.max_batch());
+                    for take in (1..=unmasked_max).rev() {
+                        let (spec_cov, dense_cov) = pick_sharded_slice(&ready_lanes[..take]);
+                        if spec_cov.is_some() {
+                            covering_spec = spec_cov;
+                            covering_dense = dense_cov;
+                            selected_len = take;
+                            break;
+                        }
+                    }
+                    if selected_len > 0 {
+                        ready_lanes.truncate(selected_len);
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
             } else {
                 return None;
             }
@@ -1297,6 +1531,23 @@ impl CpShardedKvCoordinator {
             reassembly_p2p_bytes: self.reassembly_p2p_bytes.load(Ordering::Relaxed),
         })
     }
+}
+
+/// Actual page count to reassemble for `lane`: production reports carry the
+/// grown sharded `state.logical_pages` (consumed + decode/MTP lookahead), while
+/// synthetic reports without an active sharded state fall back to consumed pages.
+fn reassembly_logical_pages(
+    reports: &[DualModeRankReport],
+    lane: &DualModeLaneReport,
+    page_tokens: usize,
+    group_size: usize,
+) -> usize {
+    reports
+        .iter()
+        .filter_map(|r| r.sharded_logical_pages.get(&lane.lane_id).copied())
+        .max()
+        .unwrap_or_else(|| lane.consumed_tokens.div_ceil(page_tokens.max(1)))
+        .max(group_size)
 }
 
 #[cfg(test)]
@@ -1446,6 +1697,108 @@ mod default_threshold_tests {
                 "{ctx}-token lane must automatically enter CP4 sharded-KV decode"
             );
         }
+    }
+
+    #[test]
+    fn reassembly_feasibility_prices_sharded_logical_pages_with_lookahead() {
+        const PT: usize = 128;
+        let coord = CpShardedKvCoordinator::new(4, Duration::from_secs(5), None);
+        let mut menu = make_cp4_menu(true);
+        menu.single_rank_page_table_width = 128;
+        coord.install_menu(menu.clone());
+
+        let make_reports = |lane: &DualModeLaneReport,
+                            free: usize,
+                            logical: Option<usize>|
+         -> Vec<DualModeRankReport> {
+            (0..4)
+                .map(|rank| {
+                    let mut report = DualModeRankReport {
+                        rank,
+                        free_pages: free,
+                        ..Default::default()
+                    };
+                    if rank == 0 {
+                        report.lanes.push(lane.clone());
+                    }
+                    if let Some(pages) = logical {
+                        report.sharded_logical_pages.insert(lane.lane_id, pages);
+                    }
+                    report
+                })
+                .collect()
+        };
+
+        // Real `grow_sharded_kv_pages` advances logical_pages from 128 to 129
+        // for 6 tokens of MTP lookahead; reassembly must price 129 > width 128.
+        let lane = make_lane_report(128 * PT);
+        coord.mark_entered(&[lane.lane_id]);
+        let with_lookahead = make_reports(&lane, 1024, Some(129));
+        let consumed_only = make_reports(&lane, 1024, None);
+        assert!(
+            !coord.reassembly_is_feasible(&with_lookahead, 4, PT, true),
+            "lookahead logical_pages=129 must hold widen against page_table_width=128"
+        );
+        assert!(
+            coord.reassembly_is_feasible(&consumed_only, 4, PT, true),
+            "control: consumed-only 128 pages would wrongly allow the widen"
+        );
+        let lanes = [&lane];
+        assert!(
+            matches!(
+                coord.plan_decode_step(
+                    &with_lookahead,
+                    4,
+                    PT,
+                    &lanes,
+                    1,
+                    0,
+                    6,
+                    false,
+                    false,
+                    false,
+                    true
+                ),
+                Some(CpShardedDecodeAction::RunSpec { .. })
+            ),
+            "full-Narrow reassembly feasibility must also price logical_pages=129"
+        );
+        assert!(
+            matches!(
+                coord.plan_decode_step(
+                    &consumed_only,
+                    4,
+                    PT,
+                    &lanes,
+                    1,
+                    0,
+                    6,
+                    false,
+                    false,
+                    false,
+                    true
+                ),
+                Some(CpShardedDecodeAction::ReassembleForNarrow { .. })
+            ),
+            "control: consumed-only 128 pages would wrongly force full reassembly"
+        );
+
+        // Headroom: consumed 129 pages needs 96 peer pages on rank 0, while the
+        // grown logical 130 page (owned by rank 1) needs 97 > 96 free.
+        menu.single_rank_page_table_width = 0;
+        coord.install_menu(menu);
+        let mut lane129 = make_lane_report(129 * PT);
+        lane129.lane_id = lane.lane_id;
+        let headroom_with_lookahead = make_reports(&lane129, 96, Some(130));
+        let headroom_consumed_only = make_reports(&lane129, 96, None);
+        assert!(
+            !coord.reassembly_is_feasible(&headroom_with_lookahead, 4, PT, true),
+            "lookahead logical_pages=130 must fail 96-page headroom"
+        );
+        assert!(
+            coord.reassembly_is_feasible(&headroom_consumed_only, 4, PT, true),
+            "control: consumed-only 129 pages fits 96-page headroom"
+        );
     }
 
     #[test]

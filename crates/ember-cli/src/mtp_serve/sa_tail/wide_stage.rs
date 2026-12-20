@@ -193,7 +193,7 @@ impl SaTailRuntime {
             } else {
                 &mut heap_alloc
             };
-            let (_, unified_sa) = unified_causal_waterfill_with_scratch(
+            let (_, _) = unified_causal_waterfill_with_scratch(
                 row_count,
                 prop_depth,
                 packed_cap,
@@ -215,13 +215,15 @@ impl SaTailRuntime {
                 waterfill_scratch,
                 alloc_lens,
             );
-            if unified_sa > 0 {
-                unified_applied = true;
-                for row in 0..row_count {
-                    let len = alloc_lens[row].max(1);
-                    updated_limits_out[row] = len as i32;
-                    sa_lens_out[row] = len.saturating_sub(prop_width) as i32;
-                }
+            // Even when waterfill selects zero SA tokens, it may still trim
+            // DSpark tail prefixes to fit `packed_cap`; always publish its
+            // causal prefix limits instead of leaving base ceilings that can
+            // sum above the chosen verify graph's packed capacity.
+            unified_applied = true;
+            for row in 0..row_count {
+                let len = alloc_lens[row].max(1);
+                updated_limits_out[row] = len as i32;
+                sa_lens_out[row] = len.saturating_sub(prop_width) as i32;
             }
         } else {
             let mut stack_heap = [WideSaFrontier::EMPTY; INLINE_HYBRID_LANES];
@@ -335,6 +337,71 @@ impl SaTailRuntime {
         (triggered_lanes, total_sa_tokens, base_total)
     }
 
+    /// Upload trimmed `speculative_prefix_limits` (and zero any previously
+    /// dirty `sa_extension_lengths` rows) for a no-SA unified-waterfill round
+    /// whose DSpark prefixes were shrunk to fit the chosen packed rung.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn upload_trimmed_prefix_limits_with(
+        &mut self,
+        buffers: SaExtensionBuffers,
+        chosen_verify: &NamedSpecGraph,
+        preview: &SaMidpointPreview,
+        sa_lens: &[i32],
+        updated_prefix_limits: &[i32],
+        verify_plan: &mut RoundPlan,
+        upload: impl FnOnce(&[u8], &mut [(u64, usize, usize)]) -> Result<()>,
+    ) -> Result<Option<usize>> {
+        let submitted_len = verify_plan.submitted.len();
+        let limits_bytes = submitted_len * 4;
+        let dirty = self.dirty_sa_rows.min(buffers.max_batch);
+        let lengths_bytes = dirty * 4;
+        let total_bytes = lengths_bytes + limits_bytes;
+
+        self.h2d_pack_scratch.clear();
+        self.h2d_pack_scratch.resize(total_bytes, 0);
+        for (slot, &lim) in self.h2d_pack_scratch[lengths_bytes..]
+            .chunks_exact_mut(4)
+            .zip(&updated_prefix_limits[..submitted_len])
+        {
+            slot.copy_from_slice(&lim.to_le_bytes());
+        }
+
+        let mut copies = [
+            (buffers.lengths_va, 0usize, lengths_bytes),
+            (buffers.prefix_limits_va, lengths_bytes, limits_bytes),
+        ];
+        let copies_slice: &mut [(u64, usize, usize)] = if lengths_bytes == 0 {
+            &mut copies[1..]
+        } else {
+            &mut copies[..]
+        };
+        copies_slice.sort_unstable_by_key(|&(va, _, _)| va);
+        upload(&self.h2d_pack_scratch, copies_slice)?;
+        self.dirty_sa_rows = 0;
+
+        let mut new_total = 0usize;
+        for (sub_row, &lane_idx) in verify_plan.submitted.iter().enumerate() {
+            let new_len = usize::try_from(updated_prefix_limits[sub_row])
+                .unwrap_or(1)
+                .max(1);
+            if let Some(slot_len) = verify_plan.lengths.get_mut(lane_idx) {
+                *slot_len = Some(new_len);
+            }
+            new_total = new_total.saturating_add(new_len);
+        }
+        verify_plan.total_rows = new_total;
+
+        self.record_pending_round_from_lens(
+            chosen_verify.graph.drafts,
+            preview,
+            sa_lens,
+            0,
+            0,
+            total_bytes as u64,
+        );
+        Ok(Some(limits_bytes))
+    }
+
     /// Pack `(sa_extension_drafts, sa_extension_lengths, speculative_prefix_limits)`
     /// directly from `preview` + computed `(sa_lens, updated_prefix_limits)` into
     /// `self.h2d_pack_scratch`, invoke `upload` with ascending-VA descriptors,
@@ -365,12 +432,44 @@ impl SaTailRuntime {
             || sa_ext_d > max_graph_sa
             || buffers.ext_depth != sa_ext_d
         {
+            // A prior SA round may have left nonzero `sa_extension_lengths`
+            // on device. This round will not overwrite them (and may select a
+            // verifier with a smaller SA stride), so clear the dirty prefix
+            // before returning, matching the Narrow staging path.
+            self.zero_dirty_sa_lengths_with(buffers, upload)?;
             self.clear_pending_round();
             return Ok(None);
         }
 
         let prev_dirty = self.dirty_sa_rows;
         if total_sa_tokens == 0 {
+            let limits_changed = updated_prefix_limits.len() >= submitted_len
+                && updated_prefix_limits[..submitted_len]
+                    .iter()
+                    .enumerate()
+                    .any(|(row, &lim)| {
+                        let staged_lim = verify_plan
+                            .submitted
+                            .get(row)
+                            .and_then(|&lane_idx| verify_plan.lengths.get(lane_idx))
+                            .copied()
+                            .flatten()
+                            .or_else(|| preview.base_ceilings.get(row).copied())
+                            .unwrap_or(1)
+                            .max(1);
+                        usize::try_from(lim).unwrap_or(1).max(1) != staged_lim
+                    });
+            if limits_changed {
+                return self.upload_trimmed_prefix_limits_with(
+                    buffers,
+                    chosen_verify,
+                    preview,
+                    sa_lens,
+                    updated_prefix_limits,
+                    verify_plan,
+                    upload,
+                );
+            }
             let h2d_bytes = self.zero_dirty_sa_lengths_with(buffers, upload)?;
             self.record_pending_round_from_lens(
                 chosen_verify.graph.drafts,
@@ -619,5 +718,139 @@ impl SplitDepthController {
         };
         self.sa_tail.waterfill_scratch = wf_scratch;
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::mtp_serve::sa_tail::{SaMidpointPreview, SaTailConfig, SaTailRuntime};
+    use crate::mtp_serve::{NamedSpecGraph, RoundPlan};
+    use crate::session::sa_extension::SaExtensionBuffers;
+    use ember_core::mtp::SpecGraph;
+
+    fn verify_graph(
+        batch: usize,
+        prop_drafts: usize,
+        sa_ext: usize,
+        packed: usize,
+    ) -> NamedSpecGraph {
+        let width = prop_drafts + 1 + sa_ext;
+        NamedSpecGraph {
+            name: format!("packed-verify{batch}x{width}-drafts{prop_drafts}-tokens{packed}"),
+            graph: SpecGraph {
+                batch,
+                drafts: prop_drafts,
+                width,
+                packed,
+            },
+            device_prefix: true,
+            draft_bindings: false,
+            state_rows_per_request: 8,
+            draft_cursor_lag: Some(0),
+        }
+    }
+
+    fn sample_preview() -> SaMidpointPreview {
+        SaMidpointPreview {
+            prop_depth: 5,
+            sa_ext_depth: 10,
+            effective_ext: 10,
+            slots: vec![0],
+            generations: vec![1],
+            base_ceilings: vec![6],
+            dspark_drafts_u32: vec![0; 5],
+            phase2_ceilings: vec![16],
+            sa_eligible: vec![true],
+            preview_ceilings: vec![16],
+            sa_tokens_flat: vec![123],
+            sa_token_spans: vec![(0, 1)],
+            sa_agree_lens: vec![1],
+            any_sa_candidate: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn wide_phase2_invalid_staging_zeroes_stale_dirty_sa_lengths() {
+        let mut rt = SaTailRuntime::new(SaTailConfig::for_test(true));
+        let buffers = SaExtensionBuffers {
+            packed_drafts_va: 0x1000,
+            drafts_va: 0x2000,
+            lengths_va: 0x3000,
+            prefix_limits_va: 0x4000,
+            max_batch: 32,
+            prop_depth: 5,
+            ext_depth: 10,
+        };
+        let preview = sample_preview();
+
+        // Round 1 stages one SA token, dirtying `sa_extension_lengths` row 0.
+        let verify_wide = verify_graph(1, 5, 10, 16);
+        let mut plan1 = RoundPlan {
+            named: verify_wide.clone(),
+            lengths: vec![Some(6)],
+            submitted: vec![0],
+            total_rows: 6,
+            width_reason: None,
+            probe: false,
+            ledger_decision: None,
+        };
+        let dirty = rt
+            .pack_and_upload_wide_phase2_with(
+                buffers,
+                &verify_wide,
+                10,
+                &preview,
+                &[1],
+                &[7],
+                1,
+                1,
+                &mut plan1,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(dirty, Some(4));
+        assert_eq!(rt.dirty_sa_rows(), 1);
+        assert!(rt.is_pending());
+
+        // Round 2 selects a verifier whose SA extension capacity is 6 while the
+        // caller still requests `sa_ext_d = 10`: staging bails out early. The
+        // stale nonzero length from round 1 must be zeroed on device before the
+        // invalid round is launched.
+        let verify_narrow = verify_graph(1, 5, 6, 12);
+        let mut plan2 = RoundPlan {
+            named: verify_narrow.clone(),
+            lengths: vec![Some(6)],
+            submitted: vec![0],
+            total_rows: 6,
+            width_reason: None,
+            probe: false,
+            ledger_decision: None,
+        };
+        let mut zeroed = Vec::new();
+        let dirty = rt
+            .pack_and_upload_wide_phase2_with(
+                buffers,
+                &verify_narrow,
+                10,
+                &preview,
+                &[1],
+                &[7],
+                1,
+                1,
+                &mut plan2,
+                |src, copies| {
+                    zeroed.push((src.to_vec(), copies.to_vec()));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(dirty, None);
+        assert_eq!(
+            zeroed,
+            vec![(vec![0u8; 4], vec![(buffers.lengths_va, 0, 4)])]
+        );
+        assert_eq!(rt.dirty_sa_rows(), 0);
+        assert!(!rt.is_pending());
     }
 }

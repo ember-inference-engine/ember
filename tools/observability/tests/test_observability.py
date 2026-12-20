@@ -110,7 +110,7 @@ ember_vmm_tier_host_capacity_pages 630000
 ember_vmm_tier_host_used_pages 157500
 ember_snapshot_overflow_rows{kind="exact"} 12
 ember_snapshot_overflow_rows{kind="reply"} 4
-ember_snapshot_overflow_host_rows 30
+ember_snapshot_overflow_host_rows 6
 ember_snapshot_overflow_host_rows_capacity 256
 ember_engram_resident_fraction 0.995
 ember_engram_resident_locked_bytes 217969590272
@@ -179,6 +179,148 @@ ember_time_to_first_token_seconds_bucket{le="+Inf"} 120
 
 
 class TestObservability(unittest.TestCase):
+    def test_find_window_ref_scans_from_newest_sample(self) -> None:
+        class CountingSamples:
+            def __init__(self, samples: list[ember_live.SamplePoint]) -> None:
+                self._samples = samples
+                self.visits = 0
+
+            def __len__(self) -> int:
+                return len(self._samples)
+
+            def __getitem__(self, index: int) -> ember_live.SamplePoint:
+                return self._samples[index]
+
+            def __iter__(self):
+                for sample in self._samples:
+                    self.visits += 1
+                    yield sample
+
+            def __reversed__(self):
+                for sample in reversed(self._samples):
+                    self.visits += 1
+                    yield sample
+
+        c = ember_live.MetricsCollector("http://127.0.0.1:0")
+        samples = [
+            ember_live.SamplePoint(ts=float(i), parsed={}, histograms={}, point={})
+            for i in range(1, 1801)
+        ]
+        counting = CountingSamples(samples)
+        c._samples = counting  # type: ignore[assignment]
+        ref = c._find_window_ref(1800.0, 60.0)
+        self.assertEqual(ref.ts, 1740.0)
+        self.assertLessEqual(counting.visits, 70)
+        fallback = c._find_window_ref(10.0, 60.0)
+        self.assertEqual(fallback.ts, 1.0)
+
+    def test_prometheus_parser_drops_non_finite_values(self) -> None:
+        text = """\
+metric_pos_inf +Inf
+metric_neg_inf -Inf
+metric_inf Inf
+metric_nan NaN
+metric_finite 1.5
+"""
+        parsed = ember_live.parse_prometheus_text(text)
+        self.assertNotIn("metric_pos_inf", parsed)
+        self.assertNotIn("metric_neg_inf", parsed)
+        self.assertNotIn("metric_inf", parsed)
+        self.assertNotIn("metric_nan", parsed)
+        self.assertEqual(parsed["metric_finite"][0][1], 1.5)
+
+    def test_planner_launch_ratios_exclude_dense_launches(self) -> None:
+        mixed = """\
+ember_planner_launch_shapes_total{lanes="4",shape="dense"} 10
+ember_planner_launch_tokens_total{lanes="4",shape="dense"} 100
+ember_planner_launch_shapes_total{lanes="4",shape="b4w8p32"} 20
+ember_planner_launch_tokens_total{lanes="4",shape="b4w8p32"} 60
+ember_planner_launch_packed_rows_total{lanes="4",shape="b4w8p32"} 640
+ember_planner_tokens_per_spec_launch{lanes="4"} 99.0
+ember_planner_tokens_per_packed_row{lanes="4"} 99.0
+"""
+        c = ember_live.MetricsCollector("http://127.0.0.1:0", interval_s=1.0)
+        p = c.ingest(1000.0, mixed)
+        # 60 speculative tokens / 20 speculative launches, not 160 / 30 across all shapes.
+        self.assertAlmostEqual(p["tok_per_spec"], 3.0, places=2)
+        # 60 speculative tokens / 640 signed packed rows, not 160 / 640 including dense.
+        self.assertAlmostEqual(p["tok_per_row"], 0.094, places=3)
+
+        dense_only = """\
+ember_planner_launch_shapes_total{lanes="4",shape="dense"} 10
+ember_planner_launch_tokens_total{lanes="4",shape="dense"} 100
+"""
+        p_dense = c.ingest(1001.0, dense_only)
+        self.assertEqual(p_dense["tok_per_spec"], 0.0)
+        self.assertEqual(p_dense["tok_per_row"], 0.0)
+
+    def test_poll_once_keeps_health_json_on_503(self) -> None:
+        class DrainingMockEmber(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/metrics":
+                    body = SAMPLE_METRICS_T0.encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; version=0.0.4")
+                elif self.path == "/health":
+                    body = json.dumps(
+                        {
+                            "status": "draining",
+                            "state": "draining",
+                            "retry_after_s": 5,
+                            "active_requests": 1,
+                        }
+                    ).encode()
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Retry-After", "5")
+                else:
+                    body = b"not found"
+                    self.send_response(404)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        mock_srv = socketserver.TCPServer(("127.0.0.1", 0), DrainingMockEmber)
+        mock_port = mock_srv.server_address[1]
+        mock_thread = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+        mock_thread.start()
+        collector = ember_live.MetricsCollector(f"http://127.0.0.1:{mock_port}", interval_s=0.5)
+        try:
+            self.assertTrue(collector.poll_once())
+            snap = collector.snapshot()
+            self.assertTrue(snap["connected"])
+            self.assertEqual(
+                snap["health"],
+                {
+                    "status": "draining",
+                    "state": "draining",
+                    "retry_after_s": 5,
+                    "active_requests": 1,
+                },
+            )
+        finally:
+            mock_srv.shutdown()
+            mock_srv.server_close()
+
+    def test_prometheus_label_boundaries_and_filtered_totals(self) -> None:
+        token = "one\u2028ember_requests_total 99\u2029two\rthree\u0085four"
+        parsed = ember_live.parse_prometheus_text(
+            f'ember_token_requests_total{{token="{token}"}} 3\r\n'
+            'ember_token_requests_total{ token = "a,}b",\tzone = "west", } 4\n'
+            'ember_token_requests_total{token="wrong",zone} 8\n'
+            'ember_token_requests_total{token="wrong",token="alias"} 16\n'
+            'ember_token_requests_total{token="unterminated} 32\n'
+            'ember_requests_total 7\n'
+        )
+        self.assertEqual(ember_live.sum_metric(parsed, "ember_requests_total"), 7.0)
+        name = "ember_token_requests_total"
+        self.assertEqual(ember_live.sum_metric(parsed, name, {"token": token}), 3.0)
+        self.assertEqual(ember_live.sum_metric(parsed, name, {"token": "a,}b", "zone": "west"}), 4.0)
+        self.assertEqual(ember_live.sum_metric(parsed, name), 7.0)
+
     def test_prometheus_parser_and_quantiles(self) -> None:
         parsed = ember_live.parse_prometheus_text(SAMPLE_METRICS_T0)
         self.assertEqual(ember_live.sum_metric(parsed, "ember_active_requests"), 16.0)
@@ -196,14 +338,14 @@ class TestObservability(unittest.TestCase):
     def test_collector_rolling_rates_and_counter_reset(self) -> None:
         c = ember_live.MetricsCollector("http://127.0.0.1:0", interval_s=1.0, quantile_window_s=60.0)
         p0 = c.ingest(1000.0, SAMPLE_METRICS_T0, {"status": "serving"}, scrape_ms=1.2)
-        self.assertFalse(p0["narrow_active"])
+        self.assertIs(p0["narrow_active"], False)
+        # Phase counters also exist on boots without DualModeWorldState.
+        plain = ember_live.MetricsCollector("http://127.0.0.1:0")
+        plain.ingest(1000.0, 'ember_phase_steps_total{phase="decode"} 2\n', None, scrape_ms=1.0)
+        self.assertIsNone(plain.snapshot()["latest"]["narrow_active"])
         self.assertEqual(p0["shadow_mode"], "auto")
         # Multi-lane planner ratio gauges must average (not sum): (4.20 + 2.70)/2 = 3.45
         self.assertAlmostEqual(p0["tok_per_spec"], 3.45, places=2)
-        # Fallback per-lane ratio from gauge: (4.20/1 + 2.70/4)/2 = 2.44
-        self.assertAlmostEqual(p0["tok_per_lane_step"], 2.44, places=2)
-        # Per-lane decode throughput: 4200.5 / 16 = 262.5 tok/s/lane
-        self.assertAlmostEqual(p0["decode_tps_per_lane"], 262.5, places=1)
         self.assertAlmostEqual(p0["tok_per_row"], 0.82, places=3)
         self.assertEqual(p0["shadow_epochs"], 6)
         self.assertEqual(p0["shadow_swaps"], 192)
@@ -219,28 +361,52 @@ class TestObservability(unittest.TestCase):
         self.assertAlmostEqual(p0["shadow_oracle_e8_pct"], 73.5, places=2)
         self.assertAlmostEqual(p0["sa_accept_pct"], 45.0, places=2)
         self.assertAlmostEqual(p0["kv_used_pct"], 25.0, places=2)
-        self.assertEqual(p0["overflow_vram_rows"], 16)
+        self.assertEqual(p0["overflow_vram_rows"], 10)
+        self.assertEqual(p0["overflow_host_rows"], 6)
+        # Moving resident rows between tiers does not change the total.
+        tiers = ember_live.MetricsCollector("http://127.0.0.1:0")
+        for ts, host in enumerate((0, 6, 16, 0)):
+            with self.subTest(host=host):
+                text = (
+                    'ember_snapshot_overflow_rows{kind="exact"} 12\n'
+                    'ember_snapshot_overflow_rows{kind="reply"} 4\n'
+                    f"ember_snapshot_overflow_host_rows {host}\n"
+                )
+                point = tiers.ingest(float(ts), text, None, scrape_ms=1.0)
+                self.assertEqual(point["overflow_host_rows"], host)
+                self.assertEqual(point["overflow_vram_rows"], 16 - host)
+        partial = tiers.ingest(10.0, "ember_snapshot_overflow_host_rows 6\n", None, scrape_ms=1.0)
+        self.assertEqual(partial["overflow_vram_rows"], 0)
+        self.assertEqual(partial["overflow_host_rows"], 6)
         self.assertEqual(p0["prefix_refused_restores"], 2)
         self.assertEqual(p0["prefix_refused_snapshots"], 8)
         self.assertEqual(p0["vmm_demoted_pages"], 400)
         self.assertEqual(p0["vmm_async_migrations"], 15)
         self.assertEqual(p0["vmm_displaced_retired"], 14)
+        self.assertEqual(p0["engram_res_pct"], 99.5)
+        self.assertEqual(p0["engram_locked_gb"], 203.0)
+        self.assertEqual(p0["engram_major_faults"], 0)
+
+        # A warm pass can measure zero even without gather delivery.
+        warm = ember_live.MetricsCollector("http://127.0.0.1:0").ingest(
+            1000.0,
+            "ember_engram_resident_fraction 0\nember_engram_resident_locked_bytes 0\n",
+            None,
+            scrape_ms=1.0,
+        )
+        self.assertEqual(warm["engram_res_pct"], 0.0)
+        self.assertEqual(warm["engram_locked_gb"], 0.0)
+        self.assertIsNone(warm["engram_major_faults"])
+
         self.assertEqual(p0["vmm_vram_cap_pages"], 261764)
         self.assertEqual(p0["vmm_vram_used_pages"], 130882)
-        self.assertEqual(p0["vmm_vram_free_pages"], 130882)
         self.assertAlmostEqual(p0["vmm_vram_used_pct"], 50.0, places=2)
         self.assertEqual(p0["vmm_host_cap_pages"], 630000)
         self.assertEqual(p0["vmm_host_used_pages"], 157500)
-        self.assertEqual(p0["vmm_host_free_pages"], 472500)
         self.assertAlmostEqual(p0["vmm_host_used_pct"], 25.0, places=2)
-        self.assertTrue(p0["vmm_active"])
-        self.assertEqual(p0["kv_vram_cap_pages"], 261764)
-        self.assertEqual(p0["kv_vram_used_pages"], 130882)
-        self.assertEqual(p0["kv_total_cap_pages"], 891764)
-        self.assertEqual(p0["kv_total_used_pages"], 288382)
 
         p1 = c.ingest(1005.0, SAMPLE_METRICS_T1, {"status": "serving"}, scrape_ms=1.1)
-        self.assertTrue(p1["narrow_active"])
+        self.assertIs(p1["narrow_active"], True)
         self.assertEqual(p1["shadow_mode"], "probe")
         # Verify all 4 shadow mode codes (0=off, 1=auto, 2=probe, 3=static)
         for code, expected in ((0, "off"), (1, "auto"), (2, "probe"), (3, "static")):
@@ -256,38 +422,41 @@ class TestObservability(unittest.TestCase):
         # Optional hindsight oracle curves and VMM tier gauges stay None when omitted from scrape
         self.assertIsNone(p1["shadow_oracle_u1_pct"])
         self.assertIsNone(p1["shadow_oracle_e8_pct"])
+        self.assertIsNone(p1["engram_res_pct"])
+        self.assertIsNone(p1["engram_locked_gb"])
+        self.assertIsNone(p1["engram_major_faults"])
         self.assertIsNone(p1["vmm_vram_cap_pages"])
         self.assertIsNone(p1["vmm_host_cap_pages"])
         self.assertIsNone(p1["vmm_host_used_pct"])
-        self.assertFalse(p1["vmm_active"])
-        self.assertEqual(p1["kv_vram_cap_pages"], 10000)
-        self.assertEqual(p1["kv_vram_used_pages"], 3000)
-        self.assertEqual(p1["kv_vram_free_pages"], 7000)
-        self.assertEqual(p1["kv_total_cap_pages"], 10000)
+        self.assertEqual(p1["overflow_vram_rows"], 0)
+        self.assertEqual(p1["overflow_host_rows"], 0)
         self.assertEqual(p1["prefix_refused_restores"], 0)
         self.assertEqual(p1["prefix_refused_snapshots"], 0)
         # Narrow step rate over 5s: +50 / 5 = 10.0 steps/s
         self.assertAlmostEqual(p1["narrow_steps_s"], 10.0, places=2)
 
-        # Counter reset (e.g. Ember binary swap): delta must stay non-negative
-        reset_text = "ember_decode_tokens_total 200\nember_live_decode_tokens_per_second 0\n"
-        p2 = c.ingest(1010.0, reset_text, None, scrape_ms=0.9)
-        self.assertGreaterEqual(p2["decode_tps"], 0.0)
-        self.assertIsNone(p2["decode_tps_per_lane"])
-
-        # Weighted planner launch counters: 32 lanes * 10 launches = 320 lane-steps,
-        # 832 tokens -> 83.2 tok/launch (batch) and 2.60 tok/lane/step (per lane).
-        c2 = ember_live.MetricsCollector("http://127.0.0.1:0", interval_s=1.0)
-        planner_text = (
-            'ember_live_decode_tokens_per_second 3200.0\n'
-            'ember_active_decode_lanes 64\n'
-            'ember_planner_launch_shapes_total{lanes="32",shape="b32w6p192"} 10\n'
-            'ember_planner_launch_tokens_total{lanes="32",shape="b32w6p192"} 832\n'
+        # A binary swap starts a new measurement window but keeps the chart.
+        p2 = c.ingest(
+            1010.0,
+            "ember_requests_total 2\nember_decode_tokens_total 200\n"
+            "ember_sa_tail_draft_tokens_total 200\nember_sa_tail_accepted_tokens_total 50\n",
         )
-        p_plan = c2.ingest(2000.0, planner_text, {"status": "serving"}, scrape_ms=1.0)
-        self.assertAlmostEqual(p_plan["tok_per_spec"], 83.2, places=2)
-        self.assertAlmostEqual(p_plan["tok_per_lane_step"], 2.60, places=2)
-        self.assertAlmostEqual(p_plan["decode_tps_per_lane"], 50.0, places=1)
+        self.assertEqual(p2["decode_tps"], 0.0)
+        self.assertEqual(p2["req_rate"], 0.0)
+        self.assertEqual(p2["sa_accept_pct"], 25.0)
+
+        # The new totals catch up to the old baseline inside the 60 s window.
+        p3 = c.ingest(
+            1015.0,
+            "ember_requests_total 502\nember_decode_tokens_total 700\n"
+            "ember_sa_tail_draft_tokens_total 1200\nember_sa_tail_accepted_tokens_total 450\n",
+        )
+        self.assertEqual(p3["req_rate"], 100.0)
+        self.assertEqual(p3["decode_tps"], 100.0)
+        self.assertEqual(p3["sa_accept_pct"], 40.0)
+        self.assertEqual(p3["sa_accept_cum_pct"], 37.5)
+        self.assertEqual(c.raw_metrics()["metrics"]["ember_requests_total"], 502)
+        self.assertEqual(c.snapshot(window_s=float("inf"))["series"], [p0, p1, p2, p3])
 
     def test_live_http_proxy_end_to_end(self) -> None:
         class MockEmber(http.server.BaseHTTPRequestHandler):
@@ -315,12 +484,7 @@ class TestObservability(unittest.TestCase):
         mock_thread = threading.Thread(target=mock_srv.serve_forever, daemon=True)
         mock_thread.start()
 
-        collector = ember_live.MetricsCollector(
-            f"http://127.0.0.1:{mock_port}",
-            interval_s=0.5,
-            page_tokens=128,
-            page_bytes=122880,
-        )
+        collector = ember_live.MetricsCollector(f"http://127.0.0.1:{mock_port}", interval_s=0.5)
         self.assertTrue(collector.poll_once())
 
         ui_srv = ember_live.ThreadedHTTPServer(("127.0.0.1", 0), ember_live.make_handler(collector))
@@ -333,16 +497,11 @@ class TestObservability(unittest.TestCase):
                 self.assertEqual(r.status, 200)
                 html = r.read().decode()
                 self.assertIn("Ember Mission Control", html)
-                self.assertIn("kKvSub", html)
-                self.assertIn("kKvHostSub", html)
-                self.assertIn("kKvHostBar", html)
 
             with opener.open(f"http://127.0.0.1:{ui_port}/api/snapshot?window=300", timeout=5) as r:
                 self.assertEqual(r.status, 200)
                 snap = json.loads(r.read().decode())
                 self.assertTrue(snap["connected"])
-                self.assertEqual(snap["kv_page_tokens"], 128)
-                self.assertEqual(snap["kv_page_bytes"], 122880)
                 self.assertEqual(snap["latest"]["shadow_epochs"], 6)
                 self.assertEqual(snap["latest"]["p2p_hydr_hits"], 87)
                 self.assertEqual(snap["latest"]["prefix_refused_restores"], 2)
@@ -364,6 +523,29 @@ class TestObservability(unittest.TestCase):
             ui_srv.server_close()
             mock_srv.shutdown()
             mock_srv.server_close()
+
+    def test_prefix_hit_pct_uses_the_rolling_window(self) -> None:
+        c = ember_live.MetricsCollector(
+            "http://127.0.0.1:0", interval_s=1.0, quantile_window_s=60.0
+        )
+        p0 = c.ingest(
+            1000.0,
+            "ember_prefix_hits_total 400\nember_prefix_misses_total 100\n",
+        )
+        self.assertAlmostEqual(p0["prefix_hit_pct"], 80.0, places=2)
+        p1 = c.ingest(
+            1005.0,
+            "ember_prefix_hits_total 450\nember_prefix_misses_total 120\n",
+        )
+        # Window deltas: +50 hits / (+50 + +20) misses = 71.43%, not the
+        # cumulative 450 / 570 = 78.95%.
+        self.assertAlmostEqual(p1["prefix_hit_pct"], 71.43, places=2)
+        # A counter reset inside the window falls back to the new cumulative values.
+        p2 = c.ingest(
+            1010.0,
+            "ember_prefix_hits_total 10\nember_prefix_misses_total 5\n",
+        )
+        self.assertAlmostEqual(p2["prefix_hit_pct"], 66.67, places=2)
 
     def test_grafana_dashboard_and_configs_valid(self) -> None:
         dash_path = OBS_DIR / "grafana" / "dashboards" / "ember-swarm.json"

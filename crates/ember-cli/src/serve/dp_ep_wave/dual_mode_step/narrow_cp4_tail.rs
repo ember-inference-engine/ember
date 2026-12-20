@@ -272,6 +272,7 @@ pub(super) fn plan_narrow_cp4_coalesce_span<'a>(
     let mut best: Option<NarrowCp4Span<'a>> = None;
     for (offset, rep) in reports[start_idx..].iter().enumerate() {
         if rep.sample
+            || rep.pending_input
             || rep.boundary.is_some()
             || graph_index.is_state_transfer(&rep.graph)
             || graph_index.requires_complete_non_sampling_prefill(&rep.graph, rep.sample)
@@ -845,6 +846,50 @@ mod tests {
                 "{graph}({live}) must skip every padded tail token across all 4 ranks"
             );
         }
+    }
+
+    #[test]
+    fn exact_fit_cp4_coalesce_stops_before_interior_pending_input_report() {
+        let world = cp4_test_world(true);
+        let serving = cp4_test_serving(&world, 0);
+        let graph_index = serving.dp_ep_graph_index();
+        let mk_rep =
+            |start: usize, end: usize, pending_input: bool| crate::contract_stage::Report {
+                graph: "prefill4096".to_string(),
+                bytes: 0,
+                skipped: Vec::new(),
+                sample: false,
+                pending_input,
+                prompt_start: start,
+                prompt_end: end,
+                frame: 0,
+                sequence: 1,
+                boundary: None,
+            };
+        let reports = vec![
+            mk_rep(0, 4_096, false),
+            mk_rep(4_096, 8_192, true),
+            mk_rep(8_192, 12_288, false),
+            mk_rep(12_288, 16_384, false),
+        ];
+        let span = plan_narrow_cp4_coalesce_span(
+            &world.parallelism(),
+            &graph_index,
+            &reports,
+            0,
+            16_384,
+            true,
+            false,
+            false,
+            None,
+        )
+        .expect("exact-fit CP4 span before the pending-input report");
+        assert_eq!(span.graph, "cp4_prefill4096");
+        assert_eq!(
+            (span.prompt_start, span.prompt_end, span.consumed_reports),
+            (0, 4_096, 1),
+            "coalescing must stop before a report consuming a pending token"
+        );
     }
 
     #[test]

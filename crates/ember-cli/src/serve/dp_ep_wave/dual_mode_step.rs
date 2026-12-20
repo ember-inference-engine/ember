@@ -471,21 +471,44 @@ impl Serving {
         &self,
         epoch: &mut DualModeEpochState,
     ) {
+        self.sync_parked_checkpoints_inner(epoch, true);
+    }
+
+    /// Publish this rank's parked checkpoints into `DualModeWorldState`'s
+    /// authoritative per-rank cache and prune retired Narrow published heads
+    /// without duplicating `epoch.digests.refresh_entries_versioned`.
+    ///
+    /// Every live reader of `epoch.digests`'s cached block index
+    /// (`build_dual_mode_report`, Phase-1/Phase-2b mirroring,
+    /// `apply_narrow_joins`, `try_wide_rebalance_step`, and `cp_warm_hydrate`)
+    /// refreshes `epoch.digests` on demand via `refresh_cached_with_peer*`.
+    /// Skipping the eager rebuild here avoids scanning and rebuilding
+    /// `epoch.digests` on every `wide_cached_changed` Wide step while keeping
+    /// `epoch.digests.vmm_tier_state()` synchronized in O(1).
+    pub(in crate::serve) fn sync_parked_checkpoints_published_only(
+        &self,
+        epoch: &mut DualModeEpochState,
+    ) {
+        self.sync_parked_checkpoints_inner(epoch, false);
+    }
+
+    fn sync_parked_checkpoints_inner(
+        &self,
+        epoch: &mut DualModeEpochState,
+        refresh_epoch_digests: bool,
+    ) {
         let page_tokens = self.page_tokens.max(1);
         let sig = self.cached_head_sig();
         let vmm_limit = self.vmm_vram_page_limit();
         let vmm_page_epoch = self.vmm_page_swap_epoch();
         let vmm_parked_epoch = self.vmm_migration_epoch();
-        // Keep the epoch-local digest cache current for `pin_cached_block` and
-        // lane digest lookups (tracking only real physical page swaps so
-        // settled-promotion resyncs never discard `digest_to_page`) while
-        // delegating all `ParkedCheckpointStore` publication/pruning to
-        // `DualModeWorldState`'s single authoritative per-rank cache.
         let ring_key = (self.cached.ring_id(), self.cached.epoch());
         epoch.digests.sync_vmm_tier_state(vmm_limit, vmm_page_epoch);
-        let _ = epoch
-            .digests
-            .refresh_entries_versioned(&self.cached, ring_key, page_tokens);
+        if refresh_epoch_digests {
+            let _ = epoch
+                .digests
+                .refresh_entries_versioned(&self.cached, ring_key, page_tokens);
+        }
         let overflow_epoch = self.poll_wide_parked_overflow_epoch();
         epoch
             .dual_mode
@@ -668,6 +691,7 @@ impl Serving {
     /// Release all cached reader pins and epoch-local CUDA handles owned by a
     /// `DualModeEpochState`, preserving `Serving`'s boot-allocated P2P handles.
     pub(super) fn cleanup_dual_mode_epoch(&mut self, epoch: &mut DualModeEpochState) {
+        self.drain_async_wide_peer_hydration_blocking();
         epoch.dual_mode.clear_rank_narrow_pioneers(self.rank);
         if let Some(p1) = epoch.phase1.take() {
             let _ = self.abort_rank_phase1_local(epoch, p1);
@@ -2158,6 +2182,11 @@ impl Serving {
         } else {
             false
         };
+        let sharded_logical_pages = epoch
+            .sharded_kv_lanes
+            .iter()
+            .map(|(&lane_id, st)| (lane_id, st.logical_pages))
+            .collect();
         Ok(DualModeRankReport {
             generation: self.generation,
             world_step: 0,
@@ -2183,6 +2212,7 @@ impl Serving {
             mirror_kv_exhausted,
             sharded_kv_host_vmm_blocked,
             sharded_kv_exhausted_lanes: Vec::new(),
+            sharded_logical_pages,
             exact_resume_enabled: self.full_hit_allowed(),
             pending_host_returns,
             owned_prefill_work,
@@ -2209,6 +2239,9 @@ impl Serving {
             epoch.mirror_prearmed.remove(&lid);
             if let Some(mirror) = epoch.mirrors.remove(&lid) {
                 self.harvest_retired_mirror_auto(epoch, lid, mirror, &mut alias_index);
+            }
+            if epoch.sharded_kv_lanes.remove(&lid).is_some() {
+                epoch.dual_mode.cp_sharded_kv().remove_lane(lid);
             }
             epoch.pending_seed_by_lane.remove(&lid);
         }
@@ -2239,7 +2272,7 @@ impl Serving {
             != (self.vmm_vram_page_limit(), self.vmm_page_swap_epoch())
             || epoch.last_synced_vmm_parked_epoch != self.vmm_migration_epoch()
         {
-            self.sync_parked_checkpoints_to_dual_mode(epoch);
+            self.sync_parked_checkpoints_published_only(epoch);
         } else {
             self.sync_parked_checkpoints_if_dirty(epoch);
         }
@@ -2292,12 +2325,12 @@ impl Serving {
 
         // Any deferred narrow streaming publication is handed off inside the
         // next `NarrowSpeculative` launch shadow. Settle owed and in-flight
-        // batches immediately before any other step kind so clients never wait
-        // behind prefills/joins/idles and direct writes stay strictly ordered.
-        if !matches!(
-            decision.as_ref(),
-            DualModeStepDecision::NarrowSpeculative { .. }
-        ) {
+        // batches before decisions that write/block, and *after* lockstep
+        // state transitions (`EnterShardedKvDecode`, `ReassembleShardedKv`,
+        // `CommitWideToNarrow`, `NarrowMirrorSingleLane`) so a post-`agree_step`
+        // `BrokenPipe` (`lane.done = true`) cannot abort the world mid-transition.
+        let pub_timing = dispatch::owed_publication_timing(decision.as_ref());
+        if pub_timing == dispatch::OwedPublicationTiming::BeforeDecision {
             self.settle_narrow_owed_publications(epoch, lives)
                 .inspect_err(|e| {
                     world.abort_in_wave(
@@ -2332,7 +2365,25 @@ impl Serving {
             work,
             queue,
         );
-        if res.is_ok() {
+        if let Ok(control) = &res {
+            if pub_timing == dispatch::OwedPublicationTiming::AfterDecision {
+                let settle_res = if matches!(control, DualModeLoopControl::RunWideStep) {
+                    let r = self.settle_owed_publications(lives);
+                    if r.is_ok() {
+                        self.sweep_done_lanes(lives, first_error);
+                    }
+                    r
+                } else {
+                    self.settle_narrow_owed_publications(epoch, lives)
+                };
+                settle_res.inspect_err(|e| {
+                    world.abort_in_wave(
+                        self.rank,
+                        self.generation,
+                        format!("narrow publication settle: {e:#}"),
+                    );
+                })?;
+            }
             if let (Some(phase), Some(began)) = (narrow_phase, step_began) {
                 let elapsed_us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
                 self.metrics.phase.record_step(
@@ -2350,6 +2401,7 @@ impl Serving {
         &mut self,
         epoch: &mut DualModeEpochState,
     ) -> Result<(u64, u64)> {
+        self.drain_async_wide_peer_hydration_blocking();
         if self.s.session.is_none() {
             return Ok((0, 0));
         }
@@ -2382,6 +2434,7 @@ impl Serving {
         epoch: &mut DualModeEpochState,
         plan: Arc<WideToNarrowPlan>,
     ) -> Result<RankPhase1Mirror> {
+        self.drain_pending_async_reply_if_needed();
         let (p2p_stream, phase1_event) = self.ensure_p2p_stream_and_event(epoch)?;
         let my_rank = self.rank;
         let memory = epoch.dual_mode.peer_memory_table();
@@ -2504,6 +2557,8 @@ impl Serving {
         sampler_meta: &[NarrowSamplerMeta],
         lives: &mut [Live],
     ) -> Result<()> {
+        self.drain_async_wide_peer_hydration_blocking();
+        self.drain_pending_async_reply_if_needed();
         let my_rank = self.rank;
         let page_tokens = self.page_tokens.max(1);
         let memory = epoch.dual_mode.peer_memory_table();
@@ -2517,42 +2572,17 @@ impl Serving {
             crate::contract_stage::restore_graph_name(&self.contracts.model).is_some();
         let has_snapshot = self.rank_local_snapshot_graph_name().is_some();
         let use_snapshot_sealed = has_snapshot && has_restore && self.has_snapshot_ring();
-        if self.s.session.is_some() && has_restore && !use_snapshot_sealed {
-            bail!(
-                "dual-mode live Wide -> Narrow migration requires a declared snapshot* graph and \
-                 active snapshot ring [{}..={}] because restore* refuses raw live-row copies",
-                self.slot_lo,
-                self.slot_hi
-            );
-        }
-
-        // Order this rank's compute stream behind Phase-1 P2P completion on the
-        // GPU without stalling the host CPU before Phase-2a preparation; the
-        // pre-Barrier-1 `stream_sync(self.stream)` (and Phase-2a `snapshot*`)
-        // fences both streams before retired Phase-1 leases are released or any
-        // peer P2P reads begin.
-        let mut phase1_wait_armed = false;
-        if self.s.session.is_some() {
-            if let Some(ev) = epoch.phase1_event {
-                if p1.as_ref().is_some_and(|h| h.event_recorded) {
-                    self.s.cuda.stream_wait_event(self.stream, ev)?;
-                    phase1_wait_armed = true;
-                }
-            }
-        }
-
+        // Until the event wait succeeds, only a direct P2P drain protects
+        // the mirror destinations on a setup error.
+        let recorded = p1.as_ref().is_some_and(|h| h.event_recorded);
+        let mut pending_stream = epoch
+            .p2p_stream
+            .filter(|_| recorded && self.s.session.is_some());
         let mut live_by_id: FastU64Map<&LiveCommitLane> = fast_u64_map(live_lanes.len());
         for lane in live_lanes {
             live_by_id.insert(lane.lane_id, lane);
         }
-        let mut live_idx_by_lane_id: FastU64Map<usize> = fast_u64_map(lives.len());
-        for (idx, lane) in lives.iter().enumerate() {
-            if !lane.done {
-                live_idx_by_lane_id
-                    .entry(dual_mode_lane_id(my_rank, lane.lane_uid))
-                    .or_insert(idx);
-            }
-        }
+        let live_idx_by_lane_id = dcp_sharded::build_agreed_live_index(my_rank, lives);
 
         // Partition Phase-1 leases/pins into surviving vs retired lanes. Hold
         // retired leases until `self.stream` has synced after `phase1_event` so
@@ -2586,8 +2616,24 @@ impl Serving {
         }
 
         let mut reserved_tx_rows: Vec<usize> = Vec::new();
-        let mut phase1_stream_synced = !phase1_wait_armed;
         let phase2_res = (|| -> Result<()> {
+            // Keep setup failures inside the same cleanup boundary as
+            // Phase 2a so no pin or lease escapes the stream fence.
+            if self.s.session.is_some() {
+                if has_restore && !use_snapshot_sealed {
+                    bail!(
+                        "dual-mode live Wide -> Narrow migration requires a declared snapshot* graph and \
+                         active snapshot ring [{}..={}] because restore* refuses raw live-row copies",
+                        self.slot_lo,
+                        self.slot_hi
+                    );
+                }
+                if recorded {
+                    let event = epoch.phase1_event.context("missing Phase-1 mirror event")?;
+                    self.s.cuda.stream_wait_event(self.stream, event)?;
+                }
+                pending_stream = Some(self.stream);
+            }
             let mut my_published_snap_rows: Vec<(u64, usize)> = Vec::new();
             let mut local_restore_snap_rows: FastU64Map<usize> = fast_u64_map(live_by_id.len());
 
@@ -2783,7 +2829,7 @@ impl Serving {
             if self.s.session.is_some() {
                 self.s.cuda.stream_sync(self.stream)?;
             }
-            phase1_stream_synced = true;
+            pending_stream = None;
             retired_phase1_leases.clear();
             self.release_pinned_blocks(&retired_phase1_pins);
             retired_phase1_pins.clear();
@@ -3369,10 +3415,20 @@ impl Serving {
 
             Ok(())
         })();
-        if !phase1_stream_synced && self.s.session.is_some() {
-            let _ = self.s.cuda.stream_sync(self.stream);
+        if let Err(err) = &phase2_res {
+            dm.abort(format!("Phase-2 commit failed: {err:#}"));
+            let drain = pending_stream.map_or(Ok(()), |st| self.s.cuda.stream_sync(st));
+            // A local drain cannot replace Barrier 1. If it never completed,
+            // outgoing pages may still be read even after our stream stops.
+            if drain.is_err() || self.phase1_source_hold.is_active() {
+                if let Some(pool) = &self.kv_pool {
+                    pool.freeze();
+                }
+                self.abandoned_launch = true;
+                self.context_dead = true;
+            }
+            drain.with_context(|| format!("draining failed Phase-2 setup ({err:#})"))?;
         }
-        self.release_phase1_source_hold();
         drop(retired_phase1_leases);
         if !retired_phase1_pins.is_empty() {
             self.release_pinned_blocks(&retired_phase1_pins);
@@ -3403,6 +3459,7 @@ impl Serving {
         assignments: &[NarrowJoinAssignment],
         lives: &mut [Live],
     ) -> Result<()> {
+        self.drain_pending_async_reply_if_needed();
         let my_rank = self.rank;
         let page_tokens = self.page_tokens.max(1);
         let lookahead = narrow_lookahead_tokens(self.mtp_policy.draft_tokens, &epoch.narrow_menu);
@@ -4294,6 +4351,10 @@ impl Serving {
             }
             ready.extend(waiting);
             *lives = ready;
+            narrow_split::append_deferred_retired_outcomes(
+                &mut epoch.deferred_retired_lanes,
+                &mut my_outcomes,
+            );
             let batch = epoch.dual_mode.exchange_outcomes(
                 self.rank,
                 DualModeOutcomeReport {
@@ -4310,6 +4371,7 @@ impl Serving {
                     lives.push(held);
                 }
             }
+            self.sweep_done_lanes(lives, first_error);
             return Ok(());
         }
 
@@ -4355,24 +4417,17 @@ impl Serving {
             .map(|b| b.mask_words)
             .filter(|&w| w > 0)
         {
-            let live_idx: Option<FastU64Map<usize>> =
-                (lives.len() > 8 && cohort.len() > 4).then(|| {
-                    let mut m = fast_u64_map(lives.len());
-                    for (idx, lane) in lives.iter().enumerate() {
-                        if !lane.done {
-                            m.entry(dual_mode_lane_id(self.rank, lane.lane_uid))
-                                .or_insert(idx);
-                        }
-                    }
-                    m
-                });
+            let live_idx: Option<FastU64Map<usize>> = (lives.len() > 8 && cohort.len() > 4)
+                .then(|| dcp_sharded::build_agreed_live_index(self.rank, lives));
             for item in cohort {
                 let maybe_mask: Option<&[u32]> = if item.owner_rank == self.rank {
                     let lane = match live_idx.as_ref() {
                         Some(m) => m.get(&item.lane_id).map(|&idx| &lives[idx]),
-                        None => lives.iter().find(|l| {
-                            !l.done && dual_mode_lane_id(self.rank, l.lane_uid) == item.lane_id
-                        }),
+                        None => dcp_sharded::find_owned_lane_for_agreed_step(
+                            self.rank,
+                            lives,
+                            item.lane_id,
+                        ),
                     };
                     lane.and_then(|l| l.grammar.as_ref())
                         .map(|g| g.launch_mask())
@@ -4496,6 +4551,10 @@ impl Serving {
         ready.extend(waiting);
         *lives = ready;
         let _ = trace_step;
+        narrow_split::append_deferred_retired_outcomes(
+            &mut epoch.deferred_retired_lanes,
+            &mut my_outcomes,
+        );
 
         let batch = epoch.dual_mode.exchange_outcomes(
             self.rank,
@@ -4517,6 +4576,7 @@ impl Serving {
                 lives.push(held);
             }
         }
+        self.sweep_done_lanes(lives, first_error);
         Ok(())
     }
 
@@ -4529,24 +4589,15 @@ impl Serving {
         let mut rows = Vec::with_capacity(cohort.len());
         let mut sampling_ref = ember_core::stage::Sampling::default();
         let mut max_budget = 1u32;
-        let live_idx: Option<FastU64Map<usize>> =
-            (lives.len() > 8 && cohort.len() > 4).then(|| {
-                let mut m = fast_u64_map(lives.len());
-                for (idx, lane) in lives.iter().enumerate() {
-                    if !lane.done {
-                        m.entry(dual_mode_lane_id(self.rank, lane.lane_uid))
-                            .or_insert(idx);
-                    }
-                }
-                m
-            });
+        let live_idx: Option<FastU64Map<usize>> = (lives.len() > 8 && cohort.len() > 4)
+            .then(|| dcp_sharded::build_agreed_live_index(self.rank, lives));
         for (idx, item) in cohort.iter().enumerate() {
             if item.owner_rank == self.rank {
                 let lane = match live_idx.as_ref() {
                     Some(m) => m.get(&item.lane_id).map(|&i| &lives[i]),
-                    None => lives.iter().find(|l| {
-                        !l.done && dual_mode_lane_id(self.rank, l.lane_uid) == item.lane_id
-                    }),
+                    None => {
+                        dcp_sharded::find_owned_lane_for_agreed_step(self.rank, lives, item.lane_id)
+                    }
                 }
                 .with_context(|| {
                     format!(

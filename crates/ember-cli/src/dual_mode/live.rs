@@ -461,28 +461,30 @@ impl NarrowGraphMenu {
             .or_else(|| fallback.map(|(_, e)| e))
     }
 
-    /// Pick the narrowest covering width-1 speculative graph (`narrow-speculative{B}x1`).
+    /// Pick the narrowest covering width-1 speculative graph (`narrow-speculative{B}x1`),
+    /// returning `(batch_capacity, graph_name)`; falls back to the largest graph.
     #[must_use]
-    pub(crate) fn select_width1(&self, lanes: usize) -> Option<&str> {
+    pub(crate) fn select_width1(&self, lanes: usize) -> Option<(usize, &str)> {
         let wanted = lanes.max(1);
         self.width1_graphs
             .iter()
             .filter(|(b, _)| *b >= wanted)
             .min_by_key(|(b, name)| (*b, name.as_str()))
             .or_else(|| self.width1_graphs.iter().max_by_key(|(b, _)| *b))
-            .map(|(_, name)| name.as_str())
+            .map(|(b, name)| (*b, name.as_str()))
     }
 
-    /// Pick the narrowest covering dense decode graph (`narrow-decode{B}`).
+    /// Pick the narrowest covering dense decode graph (`narrow-decode{B}`),
+    /// returning `(batch_capacity, graph_name)`; falls back to the largest graph.
     #[must_use]
-    pub(crate) fn select_dense(&self, lanes: usize) -> Option<&str> {
+    pub(crate) fn select_dense(&self, lanes: usize) -> Option<(usize, &str)> {
         let wanted = lanes.max(1);
         self.dense_graphs
             .iter()
             .filter(|(b, _)| *b >= wanted)
             .min_by_key(|(b, name)| (*b, name.as_str()))
             .or_else(|| self.dense_graphs.iter().max_by_key(|(b, _)| *b))
-            .map(|(_, name)| name.as_str())
+            .map(|(b, name)| (*b, name.as_str()))
     }
 
     /// Pick the narrowest covering exact-resume graph (`narrow-resume{B}`),
@@ -546,6 +548,9 @@ pub(crate) struct DualModeRankReport {
     /// rank (`kv_pool` exhausted) so all `W` ranks retire them cleanly with
     /// `finish_reason = "length"` instead of triggering an OOM-widen wave abort.
     pub(crate) sharded_kv_exhausted_lanes: Vec<u64>,
+    /// Actual grown `logical_pages` per active sharded-KV lane on each rank
+    /// (includes decode/MTP lookahead pages), consumed by reassembly feasibility.
+    pub(crate) sharded_logical_pages: BTreeMap<u64, usize>,
     /// True when `--exact-resume` is permitted on this boot so cross-rank
     /// parked full-prompt checkpoints may hydrate into `narrow-resume*`.
     pub(crate) exact_resume_enabled: bool,
@@ -822,6 +827,15 @@ impl DualModeLiveCoordinatorState {
     ) {
         self.parked_checkpoints
             .retain_rank_ids(owner_rank, live_ids);
+    }
+
+    pub(crate) fn remove_rank_parked_checkpoint_ids(
+        &mut self,
+        owner_rank: usize,
+        ids: &[u64],
+    ) -> usize {
+        self.parked_checkpoints
+            .remove_checkpoint_ids_for_rank(owner_rank, ids)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1820,6 +1834,32 @@ fn decide_dual_mode_step(reports: &[DualModeRankReport]) -> DualModeStepDecision
     } else {
         decision
     }
+}
+
+fn collect_unit_narrow_cohort(
+    all_lanes: &[&DualModeLaneReport],
+    limit: usize,
+    ready: impl Fn(&DualModeLaneReport) -> bool,
+) -> Vec<NarrowCohortSlot> {
+    let mut cohort = Vec::with_capacity(limit);
+    for &l in all_lanes {
+        if ready(l) {
+            if let Some(ns) = l.narrow_slot {
+                cohort.push(NarrowCohortSlot {
+                    lane_id: l.lane_id,
+                    owner_rank: l.owner_rank,
+                    narrow_slot: ns,
+                    desired_tokens: 1,
+                    width_one: true,
+                    mask: None,
+                });
+                if cohort.len() == limit {
+                    break;
+                }
+            }
+        }
+    }
+    cohort
 }
 
 fn decide_dual_mode_step_inner(reports: &[DualModeRankReport]) -> DualModeStepDecision {
@@ -2900,22 +2940,10 @@ fn decide_dual_mode_step_inner(reports: &[DualModeRankReport]) -> DualModeStepDe
             if spec_ready_count > 0 {
                 let all_width_one = !any_masked && all_width_one_raw;
                 if all_width_one {
-                    if let Some(w1) = menu.select_width1(spec_ready_count) {
-                        let mut cohort = Vec::with_capacity(spec_ready_count);
-                        for &l in all_lanes {
-                            if l.is_spec_ready {
-                                if let Some(ns) = l.narrow_slot {
-                                    cohort.push(NarrowCohortSlot {
-                                        lane_id: l.lane_id,
-                                        owner_rank: l.owner_rank,
-                                        narrow_slot: ns,
-                                        desired_tokens: 1,
-                                        width_one: true,
-                                        mask: None,
-                                    });
-                                }
-                            }
-                        }
+                    if let Some((batch_cap, w1)) = menu.select_width1(spec_ready_count) {
+                        let limit = batch_cap.min(spec_ready_count).max(1);
+                        let cohort =
+                            collect_unit_narrow_cohort(all_lanes, limit, |l| l.is_spec_ready);
                         let total_rows = cohort.len();
                         let fp = narrow_step_fingerprint_from_slots(
                             3,
@@ -2994,22 +3022,11 @@ fn decide_dual_mode_step_inner(reports: &[DualModeRankReport]) -> DualModeStepDe
                         fingerprint: fp,
                     };
                 }
-                if let Some(w1) = menu.select_width1(spec_ready_count).filter(|_| !any_masked) {
-                    let mut cohort = Vec::with_capacity(spec_ready_count);
-                    for &l in all_lanes {
-                        if l.is_spec_ready {
-                            if let Some(ns) = l.narrow_slot {
-                                cohort.push(NarrowCohortSlot {
-                                    lane_id: l.lane_id,
-                                    owner_rank: l.owner_rank,
-                                    narrow_slot: ns,
-                                    desired_tokens: 1,
-                                    width_one: true,
-                                    mask: None,
-                                });
-                            }
-                        }
-                    }
+                if let Some((batch_cap, w1)) =
+                    menu.select_width1(spec_ready_count).filter(|_| !any_masked)
+                {
+                    let limit = batch_cap.min(spec_ready_count).max(1);
+                    let cohort = collect_unit_narrow_cohort(all_lanes, limit, |l| l.is_spec_ready);
                     let total_rows = cohort.len();
                     let fp = narrow_step_fingerprint_from_slots(
                         3,
@@ -3033,22 +3050,9 @@ fn decide_dual_mode_step_inner(reports: &[DualModeRankReport]) -> DualModeStepDe
             }
 
             if dense_ready_count > 0 {
-                if let Some(dg) = menu.select_dense(dense_ready_count) {
-                    let mut cohort = Vec::with_capacity(dense_ready_count);
-                    for &l in all_lanes {
-                        if l.is_dense_ready {
-                            if let Some(ns) = l.narrow_slot {
-                                cohort.push(NarrowCohortSlot {
-                                    lane_id: l.lane_id,
-                                    owner_rank: l.owner_rank,
-                                    narrow_slot: ns,
-                                    desired_tokens: 1,
-                                    width_one: true,
-                                    mask: None,
-                                });
-                            }
-                        }
-                    }
+                if let Some((batch_cap, dg)) = menu.select_dense(dense_ready_count) {
+                    let limit = batch_cap.min(dense_ready_count).max(1);
+                    let cohort = collect_unit_narrow_cohort(all_lanes, limit, |l| l.is_dense_ready);
                     let fp = narrow_step_fingerprint_from_slots(
                         4,
                         world_step,
@@ -3507,6 +3511,7 @@ mod wide_turnover_tests {
                 mask_requires_wide: false,
                 mirror_kv_exhausted: false,
                 sharded_kv_exhausted_lanes: Vec::new(),
+                sharded_logical_pages: BTreeMap::new(),
                 sharded_kv_host_vmm_blocked: false,
                 exact_resume_enabled: false,
                 pending_host_returns: 0,
@@ -3760,6 +3765,7 @@ mod wide_turnover_tests {
                         mask_requires_wide: false,
                         mirror_kv_exhausted: false,
                         sharded_kv_exhausted_lanes: Vec::new(),
+                        sharded_logical_pages: BTreeMap::new(),
                         sharded_kv_host_vmm_blocked: false,
                         exact_resume_enabled: true,
                         pending_host_returns: 0,
@@ -4967,3 +4973,7 @@ mod wide_turnover_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "live_fallback_cohort_tests.rs"]
+mod live_fallback_cohort_tests;

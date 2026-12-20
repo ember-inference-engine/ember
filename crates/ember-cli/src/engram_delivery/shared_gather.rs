@@ -478,7 +478,7 @@ impl SharedTableHandle {
                 if already_gathering {
                     self.table.wake_helpers(&group);
                 }
-                let (reads, faults) = self.participate(
+                let (reads, faults) = self.participate_or_remove(
                     &group,
                     slot_idx,
                     joined_from,
@@ -656,8 +656,9 @@ impl SharedTableHandle {
                     }
                     self.counters.groups_created.fetch_add(1, Ordering::Relaxed);
                     self.table.wake_helpers(&group);
-                    let (part_reads, part_faults) =
-                        self.participate(&group, 0, 0, &planes, weight_dst, scale_dst, cancelled)?;
+                    let (part_reads, part_faults) = self.participate_or_remove(
+                        &group, 0, 0, &planes, weight_dst, scale_dst, cancelled,
+                    )?;
                     self.table.remove_group(&group);
                     leave.disarm();
                     source.record_direct_gather_stats(
@@ -684,8 +685,9 @@ impl SharedTableHandle {
 
                 self.counters.groups_created.fetch_add(1, Ordering::Relaxed);
                 self.table.wake_helpers(&group);
-                let (reads, faults) =
-                    self.participate(&group, 0, 0, &planes, weight_dst, scale_dst, cancelled)?;
+                let (reads, faults) = self.participate_or_remove(
+                    &group, 0, 0, &planes, weight_dst, scale_dst, cancelled,
+                )?;
                 self.table.remove_group(&group);
                 leave.disarm();
                 source.record_direct_gather_stats(reads, faults);
@@ -809,7 +811,7 @@ impl SharedTableHandle {
                             barrier.wait();
                         }
                         self.table.wake_helpers(&group);
-                        let (reads, faults) = self.participate(
+                        let (reads, faults) = self.participate_or_remove(
                             &group,
                             slot_idx,
                             joined_from,
@@ -928,8 +930,9 @@ impl SharedTableHandle {
                     }
                     self.counters.groups_created.fetch_add(1, Ordering::Relaxed);
                     self.table.wake_helpers(&group);
-                    let (part_reads, part_faults) =
-                        self.participate(&group, 0, 0, &planes, weight_dst, scale_dst, cancelled)?;
+                    let (part_reads, part_faults) = self.participate_or_remove(
+                        &group, 0, 0, &planes, weight_dst, scale_dst, cancelled,
+                    )?;
                     self.table.remove_group(&group);
                     leave.disarm();
                     source.record_direct_gather_stats(
@@ -940,8 +943,9 @@ impl SharedTableHandle {
                 }
                 self.counters.groups_created.fetch_add(1, Ordering::Relaxed);
                 self.table.wake_helpers(&group);
-                let (reads, faults) =
-                    self.participate(&group, 0, 0, &planes, weight_dst, scale_dst, cancelled)?;
+                let (reads, faults) = self.participate_or_remove(
+                    &group, 0, 0, &planes, weight_dst, scale_dst, cancelled,
+                )?;
                 self.table.remove_group(&group);
                 leave.disarm();
                 source.record_direct_gather_stats(reads, faults);
@@ -1047,6 +1051,36 @@ impl SharedTableHandle {
         };
         local_reads += helper_reads;
         Ok((local_reads, local_faults + helper_faults))
+    }
+
+    /// Run this rank's share of `group`, removing it from the active table when
+    /// participation fails or is cancelled after publication. Otherwise a
+    /// cancelled gathering group would stay in `active` for later matching
+    /// ranks to join even though no participant will ever remove it.
+    #[allow(clippy::too_many_arguments)]
+    fn participate_or_remove(
+        &self,
+        group: &CoopGroup,
+        slot_idx: usize,
+        joined_from: usize,
+        planes: &PlaneSnapshot,
+        weight_dst: &mut [u8],
+        scale_dst: &mut [u8],
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> std::result::Result<(u64, u64), Failure> {
+        let result = self.participate(
+            group,
+            slot_idx,
+            joined_from,
+            planes,
+            weight_dst,
+            scale_dst,
+            cancelled,
+        );
+        if result.is_err() {
+            self.table.remove_group(group);
+        }
+        result
     }
 }
 
@@ -1330,7 +1364,10 @@ impl TableCoalescer {
         drop(pool);
         v.clear();
         if v.capacity() < rows {
-            v.reserve(rows - v.capacity());
+            // `reserve` is relative to `len`, which `clear()` just set to 0:
+            // passing `rows` (not `rows - capacity`) guarantees capacity >= rows
+            // in one allocation so `extend_from_slice` cannot reallocate again.
+            v.reserve(rows);
         }
         v
     }
@@ -4829,4 +4866,6 @@ mod tests {
         );
         drop(r_ids);
     }
+
+    mod tests_extra;
 }

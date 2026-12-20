@@ -1,4 +1,4 @@
-//! O(1)-mutation and descending-length indexed parked-checkpoint registry for
+//! Indexed parked-checkpoint registry for
 //! dual-mode cross-rank burst-and-return hydration (`david/ember#998`).
 //!
 //! [`ParkedCheckpointStore`] replaces the linear `Vec<ParkedCheckpointRecord>`
@@ -6,11 +6,13 @@
 //!
 //! * `register_parked_checkpoint` deduplicates identical
 //!   `(owner_rank, parked_tokens, block_digests, tail_tokens)` entries and
-//!   evicts the oldest surviving FIFO entry at `max_capacity` in O(1) without
+//!   evicts the oldest surviving FIFO entry at `max_capacity` without
 //!   scanning up to 8,192 records or shifting the backing `Vec`.
 //! * `retain_rank_parked_checkpoint_ids` inspects only entries owned by
-//!   `owner_rank` and swap-removes retired slots from every secondary index in
-//!   O(1).
+//!   `owner_rank` and swap-removes retired slots from the arena indices.
+//! * Backed snapshots also maintain a per-rank length histogram in O(log D)
+//!   for D distinct lengths, avoiding a world-wide record scan each time
+//!   the coordinator republishes peer snapshot maxima.
 //! * `lookup_hydration` indexes both snapshot (`has_snapshot_row && !block_digests.is_empty()`)
 //!   and non-snapshot (`!has_snapshot_row && !block_digests.is_empty()`)
 //!   checkpoints in a path-compressed arena Radix Trie (`<= 2 * live_count + 1`
@@ -973,7 +975,7 @@ pub(crate) enum EvictionRetireOutcome {
     PinnedByPeer,
 }
 
-/// Bounded FIFO parked-checkpoint registry with O(1) dedup/eviction/prune and
+/// Bounded FIFO parked-checkpoint registry with indexed dedup/eviction/prune and
 /// path-compressed Radix Trie hydration lookup.
 pub(crate) struct ParkedCheckpointStore {
     max_capacity: usize,
@@ -987,6 +989,9 @@ pub(crate) struct ParkedCheckpointStore {
     next_checkpoint_id: u64,
     dedup_buckets: FastMap<DedupKey, Vec<usize>>,
     by_rank: FastMap<usize, Vec<usize>>,
+    /// Counts only live, backed snapshot rows. Equal lengths can have
+    /// different prompts, so retiring one must not hide another.
+    snapshot_lengths: FastMap<usize, std::collections::BTreeMap<usize, usize>>,
     /// O(1) secondary index from `(owner_rank, snapshot_row)` to live arena
     /// `slot_idx`s so owner-side cache eviction can atomically check pins and
     /// retire matching checkpoints before freeing physical VRAM pages.
@@ -1034,6 +1039,7 @@ impl ParkedCheckpointStore {
             next_checkpoint_id: 0,
             dedup_buckets: FastMap::default(),
             by_rank: FastMap::default(),
+            snapshot_lengths: FastMap::default(),
             by_rank_slot: FastMap::default(),
             by_checkpoint_id: FastMap::default(),
             active_pins: FastMap::default(),
@@ -1180,7 +1186,9 @@ impl ParkedCheckpointStore {
         {
             return EvictionRetireOutcome::PinnedByPeer;
         }
-        let Some(slot_indices) = self.by_rank_slot.get(&(owner_rank, snapshot_row)).cloned() else {
+        // Detach the whole bucket after the pin check. remove_slot still
+        // repairs every other index, without swap-removing from this one.
+        let Some(slot_indices) = self.by_rank_slot.remove(&(owner_rank, snapshot_row)) else {
             return EvictionRetireOutcome::NotRegistered;
         };
         let mut removed = 0usize;
@@ -1202,7 +1210,7 @@ impl ParkedCheckpointStore {
     /// until all in-flight peer pins on `owner_rank` have drained.
     pub(crate) fn try_retire_all_for_rank(&mut self, owner_rank: usize) -> EvictionRetireOutcome {
         let mut removed = 0usize;
-        if let Some(slot_indices) = self.by_rank.get(&owner_rank).cloned() {
+        if let Some(slot_indices) = self.by_rank.remove(&owner_rank) {
             for slot_idx in slot_indices {
                 if self.slots.get(slot_idx).and_then(Option::as_ref).is_some() {
                     self.remove_slot(slot_idx);
@@ -1210,11 +1218,21 @@ impl ParkedCheckpointStore {
                 }
             }
         }
-        if self
+        let has_in_flight_pins = self
             .pinned_slot_refcount
             .keys()
             .any(|&(r, _)| r == owner_rank)
-        {
+            || self
+                .pinned_retired
+                .values()
+                .any(|(record, pins)| *pins > 0 && record.checkpoint.owner_rank == owner_rank)
+            || self.active_pins.keys().any(|checkpoint_id| {
+                self.by_checkpoint_id
+                    .get(checkpoint_id)
+                    .and_then(|&slot_idx| self.slots.get(slot_idx).and_then(Option::as_ref))
+                    .is_some_and(|entry| entry.record.checkpoint.owner_rank == owner_rank)
+            });
+        if has_in_flight_pins {
             return EvictionRetireOutcome::PinnedByPeer;
         }
         if removed > 0 {
@@ -1384,6 +1402,19 @@ impl ParkedCheckpointStore {
             }
         }
         if let Some(row) = entry.record.snapshot_row {
+            let lengths = self
+                .snapshot_lengths
+                .get_mut(&owner_rank)
+                .expect("live snapshot rank");
+            let tokens = entry.record.checkpoint.parked_tokens;
+            let count = lengths.get_mut(&tokens).expect("live snapshot length");
+            *count -= 1;
+            if *count == 0 {
+                lengths.remove(&tokens);
+                if lengths.is_empty() {
+                    self.snapshot_lengths.remove(&owner_rank);
+                }
+            }
             let key = (owner_rank, row);
             if let Some(slot_vec) = self.by_rank_slot.get_mut(&key) {
                 swap_remove_slot_ref(&mut self.slots, slot_vec, entry.rank_slot_pos, |e, p| {
@@ -1437,6 +1468,30 @@ impl ParkedCheckpointStore {
                     .insert(checkpoint_id, (entry.record, pins));
             }
         }
+    }
+
+    /// O(k) removal of specific `checkpoint_id`s owned by `owner_rank` from all
+    /// live lookup indices without allocating a `live_ids` set or scanning
+    /// `by_rank` (used on pure cold VMM demotions for non-snapshot checkpoints).
+    pub(crate) fn remove_checkpoint_ids_for_rank(
+        &mut self,
+        owner_rank: usize,
+        ids: &[u64],
+    ) -> usize {
+        let mut removed = 0usize;
+        for &cid in ids {
+            let Some(&slot_idx) = self.by_checkpoint_id.get(&cid) else {
+                continue;
+            };
+            let matches_rank = self.slots[slot_idx]
+                .as_ref()
+                .is_some_and(|e| e.record.checkpoint.owner_rank == owner_rank);
+            if matches_rank {
+                self.remove_slot(slot_idx);
+                removed += 1;
+            }
+        }
+        removed
     }
 
     fn evict_oldest_fifo(&mut self) {
@@ -1627,6 +1682,13 @@ impl ParkedCheckpointStore {
         let rank_pos = rank_vec.len();
         rank_vec.push(slot_idx);
         let rank_slot_pos = if let Some(row) = record.snapshot_row {
+            // register_with_source normalizes unbacked rows to None above.
+            *self
+                .snapshot_lengths
+                .entry(owner_rank)
+                .or_default()
+                .entry(parked_tokens)
+                .or_default() += 1;
             let slot_vec = self.by_rank_slot.entry((owner_rank, row)).or_default();
             let pos = slot_vec.len();
             slot_vec.push(slot_idx);
@@ -2065,22 +2127,10 @@ impl ParkedCheckpointStore {
     /// `owner_rank` (`0` when `owner_rank` holds no eligible snapshot row).
     #[must_use]
     pub(crate) fn max_snapshot_tokens_for_rank(&self, owner_rank: usize) -> usize {
-        let Some(slot_indices) = self.by_rank.get(&owner_rank) else {
-            return 0;
-        };
-        let mut max_tokens = 0usize;
-        for &slot_idx in slot_indices {
-            if let Some(entry) = self.slots.get(slot_idx).and_then(Option::as_ref) {
-                let rec = &entry.record;
-                if rec.snapshot_row.is_some()
-                    && rec.snapshot_source.is_some()
-                    && rec.checkpoint.has_snapshot_row
-                {
-                    max_tokens = max_tokens.max(rec.checkpoint.parked_tokens);
-                }
-            }
-        }
-        max_tokens
+        self.snapshot_lengths
+            .get(&owner_rank)
+            .and_then(|lengths| lengths.last_key_value())
+            .map_or(0, |(&tokens, _)| tokens)
     }
 
     /// Maximum `parked_tokens` among live snapshot checkpoints owned by any
@@ -2088,24 +2138,12 @@ impl ParkedCheckpointStore {
     /// `0..world_size`).
     #[must_use]
     pub(crate) fn max_snapshot_tokens_for_ranks_at_least(&self, min_rank: usize) -> usize {
-        let mut max_tokens = 0usize;
-        for (&rank, slot_indices) in &self.by_rank {
-            if rank < min_rank {
-                continue;
-            }
-            for &slot_idx in slot_indices {
-                if let Some(entry) = self.slots.get(slot_idx).and_then(Option::as_ref) {
-                    let rec = &entry.record;
-                    if rec.snapshot_row.is_some()
-                        && rec.snapshot_source.is_some()
-                        && rec.checkpoint.has_snapshot_row
-                    {
-                        max_tokens = max_tokens.max(rec.checkpoint.parked_tokens);
-                    }
-                }
-            }
-        }
-        max_tokens
+        self.snapshot_lengths
+            .iter()
+            .filter(|&(&rank, _)| rank >= min_rank)
+            .filter_map(|(_, lengths)| lengths.last_key_value().map(|(&tokens, _)| tokens))
+            .max()
+            .unwrap_or(0)
     }
 
     /// Find the highest-value parked peer snapshot checkpoint owned by a rank
@@ -2932,6 +2970,20 @@ mod tests {
                 .map(|r| r.checkpoint.checkpoint_id)
                 .collect();
             assert_eq!(snap_fast, snap_ref, "step {step} FIFO order diverged");
+            let mut maxima = vec![0; world_size + 1];
+            for rec in &oracle.records {
+                if rec.snapshot_source.is_some() {
+                    let max = &mut maxima[rec.checkpoint.owner_rank];
+                    *max = (*max).max(rec.checkpoint.parked_tokens);
+                }
+            }
+            for (rank, &expected) in maxima.iter().enumerate() {
+                assert_eq!(store.max_snapshot_tokens_for_rank(rank), expected);
+                assert_eq!(
+                    store.max_snapshot_tokens_for_ranks_at_least(rank),
+                    *maxima[rank..].iter().max().unwrap()
+                );
+            }
 
             // Run 3 diverse hydration queries after each mutation.
             for _ in 0..3 {
@@ -3387,6 +3439,49 @@ mod tests {
                 fold(snap.map_or(u64::MAX, |s| s as u64));
             }
         }
+    }
+
+    #[test]
+    #[ignore = "CPU A/B for publishing four ranks of snapshot bounds"]
+    fn bench_parked_snapshot_maxima_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut store = ParkedCheckpointStore::new(8192);
+        for i in 0..7376 {
+            let blocks = 1 + (i / 4) % 32;
+            store.register(
+                i % 4,
+                blocks * 16,
+                vec![bench_digest(i as u64); blocks],
+                vec![],
+                vec![1; blocks],
+                Some(i),
+            );
+        }
+        let scan = |rank: usize| {
+            store.by_rank[&rank]
+                .iter()
+                .filter_map(|&idx| store.slots[idx].as_ref())
+                .filter(|e| e.record.snapshot_source.is_some())
+                .map(|e| e.record.checkpoint.parked_tokens)
+                .max()
+                .unwrap_or(0)
+        };
+        let measure = |lookup: &dyn Fn(usize) -> usize| {
+            let start = Instant::now();
+            let mut checksum = 0;
+            for _ in 0..1000 {
+                for rank in 0..4 {
+                    checksum += black_box(lookup(black_box(rank)));
+                }
+            }
+            (checksum, start.elapsed())
+        };
+        let (before, linear) = measure(&scan);
+        let (after, indexed) = measure(&|rank| store.max_snapshot_tokens_for_rank(rank));
+        assert_eq!(before, after);
+        eprintln!("7376 records, 1000 publications: scan={linear:?} indexed={indexed:?}");
     }
 
     #[test]
@@ -3888,6 +3983,48 @@ mod tests {
     }
 
     #[test]
+    fn retire_shared_rows_and_refill_rank_without_losing_other_owners() {
+        use EvictionRetireOutcome::{NotRegistered, PinnedByPeer, Retired};
+
+        let mut store = ParkedCheckpointStore::new(32);
+        let peer = store.register(1, 128, vec![[1; 16]], vec![], vec![20], Some(7));
+        assert!(store.pin_checkpoint(peer).is_some());
+        for _ in 0..8 {
+            let mut ids = Vec::new();
+            for k in 0..16u8 {
+                ids.push(store.register(
+                    0,
+                    128,
+                    vec![[k; 16]],
+                    vec![],
+                    vec![u32::from(k)],
+                    Some(7 + usize::from(k % 2)),
+                ));
+            }
+            assert!(store.pin_checkpoint(ids[4]).is_some());
+            assert_eq!(store.try_retire_for_eviction(0, 7), PinnedByPeer);
+            assert!(store.unpin_checkpoint(ids[4]));
+            assert_eq!(store.try_retire_for_eviction(0, 7), Retired(8));
+            assert_eq!(store.try_retire_for_eviction(0, 7), NotRegistered);
+            for (k, id) in ids.into_iter().enumerate() {
+                if k % 2 == 0 {
+                    assert!(store.pin_checkpoint(id).is_none());
+                } else {
+                    assert!(store.pin_checkpoint(id).is_some());
+                    assert!(store.unpin_checkpoint(id));
+                }
+            }
+            assert_eq!(store.try_retire_all_for_rank(0), Retired(8));
+            assert_eq!(store.try_retire_for_eviction(0, 8), NotRegistered);
+            assert_eq!(store.try_retire_for_eviction(1, 7), PinnedByPeer);
+            assert_eq!(store.len(), 1);
+            store.assert_trie_invariants();
+        }
+        assert!(store.unpin_checkpoint(peer));
+        assert_eq!(store.try_retire_all_for_rank(1), Retired(1));
+    }
+
+    #[test]
     fn peer_pin_protects_checkpoint_against_fifo_eviction_and_tracks_retired_readers() {
         let mut store = ParkedCheckpointStore::new(2);
         let mk_digest = |v: u8| [v; 16];
@@ -3951,6 +4088,54 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_maxima_follow_duplicate_lengths_pins_and_unbacked_replacement() {
+        let mut store = ParkedCheckpointStore::new(16);
+        let register = |s: &mut ParkedCheckpointStore, rank, tag, blocks, row| {
+            s.register(
+                rank,
+                blocks * 16,
+                vec![synth_digest(tag); blocks],
+                vec![],
+                vec![1; blocks],
+                Some(row),
+            )
+        };
+        register(&mut store, 0, 1, 2, 10);
+        register(&mut store, 0, 2, 4, 11);
+        let pinned = register(&mut store, 0, 3, 4, 12);
+        register(&mut store, 7, 4, 3, 13);
+        assert_eq!(store.max_snapshot_tokens_for_ranks_at_least(1), 48);
+        assert!(store.pin_checkpoint(pinned).is_some());
+        assert_eq!(
+            store.try_retire_for_eviction(0, 11),
+            EvictionRetireOutcome::Retired(1)
+        );
+        assert_eq!(
+            store.try_retire_for_eviction(0, 12),
+            EvictionRetireOutcome::PinnedByPeer
+        );
+        assert_eq!(store.max_snapshot_tokens_for_rank(0), 64);
+
+        // Dedup moves the pinned record to retired storage; its replacement
+        // has no source, so neither may count toward peer lookup bounds.
+        store.register_with_source(
+            0,
+            64,
+            vec![synth_digest(3); 4],
+            vec![],
+            vec![1; 4],
+            Some(12),
+            None,
+        );
+        assert_eq!(store.max_snapshot_tokens_for_rank(0), 32);
+        assert!(store.unpin_checkpoint(pinned));
+        assert_eq!(store.max_snapshot_tokens_for_ranks_at_least(0), 48);
+        store.retain_rank_ids(7, &HashSet::new());
+        assert_eq!(store.max_snapshot_tokens_for_ranks_at_least(1), 0);
+        assert_eq!(store.max_snapshot_tokens_for_ranks_at_least(0), 32);
+    }
+
+    #[test]
     fn try_retire_for_eviction_blocks_while_pinned_including_across_retired_readers() {
         let mut store = ParkedCheckpointStore::new(16);
         let mk_digest = |v: u8| [v; 16];
@@ -4010,6 +4195,44 @@ mod tests {
         );
         assert_eq!(store.len(), 0);
         let _ = id_other;
+        store.assert_trie_invariants();
+    }
+
+    #[test]
+    fn try_retire_all_for_rank_blocks_on_pinned_snapshotless_readers_until_unpin() {
+        let mut store = ParkedCheckpointStore::new(16);
+        let mk_digest = |v: u8| [v; 16];
+
+        // A KV-only parked checkpoint has no snapshot row, but its checkpoint id
+        // can still be pinned by an in-flight peer hydration reader. Rank-wide
+        // retirement must stay blocked until that reader unpins.
+        let id = store.register(0, 128, vec![mk_digest(9)], Vec::new(), vec![10], None);
+        assert!(id > 0);
+        let _rec = store
+            .pin_checkpoint(id)
+            .expect("snapshotless checkpoint pin");
+        assert!(store.is_checkpoint_pinned(id));
+        assert!(!store.is_rank_slot_pinned(0, 0));
+
+        assert_eq!(
+            store.try_retire_all_for_rank(0),
+            EvictionRetireOutcome::PinnedByPeer,
+            "in-flight pin on a retired snapshotless checkpoint must block rank retirement"
+        );
+        assert_eq!(store.len(), 0);
+        assert!(store.is_checkpoint_pinned(id));
+
+        // Repeating retirement while the reader is still live must remain blocked.
+        assert_eq!(
+            store.try_retire_all_for_rank(0),
+            EvictionRetireOutcome::PinnedByPeer
+        );
+        assert!(store.unpin_checkpoint(id));
+        assert!(!store.is_checkpoint_pinned(id));
+        assert_eq!(
+            store.try_retire_all_for_rank(0),
+            EvictionRetireOutcome::NotRegistered
+        );
         store.assert_trie_invariants();
     }
 

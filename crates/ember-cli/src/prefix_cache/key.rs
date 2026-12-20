@@ -363,8 +363,23 @@ impl CacheNamespace {
     /// or `None` for an unsalted namespace.
     #[must_use]
     pub fn cache_salt(&self) -> Option<CacheSalt> {
-        let (_, hex) = self.0.rsplit_once(CACHE_SALT_NAMESPACE_PREFIX)?;
-        CacheSalt::from_hex(hex)
+        // A valid encoding is exactly the constant prefix followed by the
+        // 64-lowercase-hex-digit salt at the very end of the namespace. Check
+        // that fixed offset directly instead of scanning the whole base
+        // namespace with `rsplit_once`: `CachedEntrySig::of` calls this for
+        // every resident entry on the digest-cache refresh hot path.
+        let bytes = self.0.as_bytes();
+        let prefix = CACHE_SALT_NAMESPACE_PREFIX.as_bytes();
+        let hex_len = 64;
+        let min_len = prefix.len() + hex_len;
+        if bytes.len() < min_len {
+            return None;
+        }
+        let prefix_start = bytes.len() - min_len;
+        if &bytes[prefix_start..prefix_start + prefix.len()] != prefix {
+            return None;
+        }
+        CacheSalt::from_hex(&self.0[prefix_start + prefix.len()..])
     }
 
     /// Whether this namespace equals `base` or is a valid `#salt:<64hex>` child
@@ -909,5 +924,55 @@ fn compare_adapter(cached: &AdapterIdentity, live: &AdapterIdentity) -> Option<K
         }
         (cached, live) if cached != live => Some(KeyCheck::Miss(KeyField::Adapter)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_salt_extracts_only_the_encoded_tail_suffix() {
+        let salt = CacheSalt::from_raw("tenant-a").expect("non-empty salt");
+        let hex = salt.to_hex();
+
+        let encoded = CacheNamespace::new(CacheNamespace::with_cache_salt("base", Some(salt)));
+        assert_eq!(encoded.cache_salt(), Some(salt));
+
+        // An earlier literal prefix in the base namespace is not the encoding;
+        // only the fixed-width tail suffix counts.
+        let embedded = CacheNamespace::new(format!("base#salt:{hex}tail"));
+        assert_eq!(embedded.cache_salt(), None);
+        let embedded_and_tail = CacheNamespace::new(CacheNamespace::with_cache_salt(
+            &format!("base#salt:{hex}"),
+            Some(salt),
+        ));
+        assert_eq!(embedded_and_tail.cache_salt(), Some(salt));
+
+        // A prefix without exactly 64 valid lowercase hex digits is unsalted.
+        assert_eq!(CacheNamespace::new("base").cache_salt(), None);
+        assert_eq!(
+            CacheNamespace::new(format!("base{CACHE_SALT_NAMESPACE_PREFIX}{hex}x")).cache_salt(),
+            None
+        );
+        assert_eq!(
+            CacheNamespace::new(format!("base{CACHE_SALT_NAMESPACE_PREFIX}{}", &hex[..63]))
+                .cache_salt(),
+            None
+        );
+        assert_eq!(
+            CacheNamespace::new(format!(
+                "base{CACHE_SALT_NAMESPACE_PREFIX}{}",
+                hex.to_uppercase()
+            ))
+            .cache_salt(),
+            None
+        );
+
+        // Non-ASCII bases keep the same suffix-only behavior.
+        let unicode = CacheNamespace::new(format!("模型{CACHE_SALT_NAMESPACE_PREFIX}{hex}"));
+        assert_eq!(unicode.cache_salt(), Some(salt));
+        let unicode_short = CacheNamespace::new("模型");
+        assert_eq!(unicode_short.cache_salt(), None);
     }
 }

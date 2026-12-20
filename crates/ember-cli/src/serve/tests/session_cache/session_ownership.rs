@@ -1171,3 +1171,60 @@ fn ownership_invalidations_are_published_and_are_not_evictions() {
     assert_eq!(json["ember_prefix_invalidations_total"], 2);
     assert_eq!(json["ember_prefix_evictions_total"], 1);
 }
+
+/// `invalidate_prefix_entry` resolves the `row_reuse_inflight` source flag
+/// through the synced `ResidentChainIndex` slot lookup and falls back to the
+/// linear ring scan when that index is unsynced, counting the same row-reuse
+/// invalidation on both paths.
+#[test]
+fn row_reuse_invalidation_counts_through_indexed_lookup_and_unsynced_fallback() {
+    const PAGE: usize = 16;
+    for synced in [true, false] {
+        let mut serving = pooled_hit_serving(PAGE, 8);
+        let _lease = store_pooled_entry(
+            &mut serving,
+            (0..48u32).collect(),
+            1,
+            48,
+            4,
+            StateArm::Dense,
+        );
+        if synced {
+            serving
+                .resident_chain_index
+                .ensure_synced(&serving.cached, PAGE);
+            serving.cached.mutate_metadata_by_slot(
+                1,
+                &mut serving.resident_chain_index,
+                |entry| entry.row_reuse_inflight = true,
+            );
+            assert!(matches!(
+                serving
+                    .resident_chain_index
+                    .try_find_slot_deque_index(&serving.cached, 1),
+                Some(Some(_))
+            ));
+        } else {
+            serving
+                .cached
+                .iter_mut()
+                .find(|entry| entry.slot == 1)
+                .expect("stored source")
+                .row_reuse_inflight = true;
+            assert!(serving
+                .resident_chain_index
+                .try_find_slot_deque_index(&serving.cached, 1)
+                .is_none());
+        }
+        assert_eq!(serving.metrics.session_row_reuse_invalidations, 0);
+        serving.invalidate_prefix_entry(1, "test_row_reuse");
+        assert_eq!(
+            serving.metrics.session_row_reuse_invalidations, 1,
+            "row-reuse invalidation must count under synced={synced}"
+        );
+        assert!(
+            serving.cached.is_empty(),
+            "unpinned invalidated source leaves the ring under synced={synced}"
+        );
+    }
+}

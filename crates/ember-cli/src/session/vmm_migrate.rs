@@ -33,7 +33,7 @@
 // strictly under `test` and ready for live cache/scheduler wiring.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::hash_map::RandomState;
 use std::collections::{BinaryHeap, HashMap};
@@ -142,9 +142,10 @@ pub(crate) const fn page_tier_from_bounds(
     }
 }
 
-/// Dense generation-stamped page-ID validation limit (`262,144` pages covers
-/// >250 GiB of DSV4.1 KV across GDDR7 + Host-NUMA VMM with zero heap allocation).
-const VMM_DENSE_PAGE_LIMIT: usize = 262_144;
+/// One generation and one pair of bits per page in each 32-page word.
+/// The full million-page tier therefore needs 384 KiB of validation scratch.
+const VMM_WORD_PAGES: usize = 32;
+const VMM_DENSE_PAGE_LIMIT: usize = 1 << 20;
 const VMM_DENSE_RETAIN_LEN: usize = 8_192;
 const VMM_DENSE_SHRINK_STREAK: u32 = 32;
 const VMM_AUX_RETAIN_CAP: usize = 2_048;
@@ -161,7 +162,7 @@ struct VmmMigrateScratch {
     page_gen_cur: u32,
     page_small_streak: u32,
     page_gen: Vec<u32>,
-    page_flags: Vec<u8>,
+    page_flags: Vec<u64>,
     used_gen_cur: u32,
     used_small_streak: u32,
     used_gen: Vec<u32>,
@@ -209,24 +210,33 @@ impl VmmMigrateScratch {
     }
 
     #[inline]
-    fn ensure_page_slot(&mut self, idx: usize) {
-        if idx >= self.page_gen.len() {
-            let new_len = (idx + 1)
-                .next_power_of_two()
-                .clamp(256, VMM_DENSE_PAGE_LIMIT);
+    fn mark_page(&mut self, idx: usize, g: u32, flag: u8) -> u8 {
+        let word = idx / VMM_WORD_PAGES;
+        if word >= self.page_gen.len() {
+            let new_len = (word + 1).next_power_of_two().max(8);
             self.page_gen.resize(new_len, 0);
             self.page_flags.resize(new_len, 0);
         }
+        if self.page_gen[word] != g {
+            self.page_gen[word] = g;
+            self.page_flags[word] = 0;
+        }
+        let shift = 2 * (idx % VMM_WORD_PAGES);
+        let bits = &mut self.page_flags[word];
+        let previous = (*bits >> shift) as u8 & (FLAG_SRC | FLAG_DST);
+        *bits |= u64::from(flag) << shift;
+        previous
     }
 
     #[inline]
     fn trim_page_table(&mut self, max_idx: usize) {
-        if self.page_gen.len() > VMM_DENSE_RETAIN_LEN && max_idx < VMM_DENSE_RETAIN_LEN {
+        const RETAIN_WORDS: usize = VMM_DENSE_RETAIN_LEN / VMM_WORD_PAGES;
+        if self.page_gen.len() > RETAIN_WORDS && max_idx < VMM_DENSE_RETAIN_LEN {
             self.page_small_streak = self.page_small_streak.saturating_add(1);
             if self.page_small_streak >= VMM_DENSE_SHRINK_STREAK {
-                self.page_gen.truncate(VMM_DENSE_RETAIN_LEN);
+                self.page_gen.truncate(RETAIN_WORDS);
                 self.page_gen.shrink_to_fit();
-                self.page_flags.truncate(VMM_DENSE_RETAIN_LEN);
+                self.page_flags.truncate(RETAIN_WORDS);
                 self.page_flags.shrink_to_fit();
                 self.page_small_streak = 0;
             }
@@ -318,7 +328,7 @@ fn coalesce_page_runs_into(pairs: &[(u64, u64)], out: &mut Vec<(u64, u64, u64)>)
     let mut cur_dst = pairs[0].1;
     let mut cur_len = 1u64;
     for &(src, dst) in &pairs[1..] {
-        if src == cur_src.saturating_add(cur_len) && dst == cur_dst.saturating_add(cur_len) {
+        if cur_src.checked_add(cur_len) == Some(src) && cur_dst.checked_add(cur_len) == Some(dst) {
             cur_len += 1;
         } else {
             out.push((cur_src, cur_dst, cur_len));
@@ -330,31 +340,39 @@ fn coalesce_page_runs_into(pairs: &[(u64, u64)], out: &mut Vec<(u64, u64, u64)>)
     out.push((cur_src, cur_dst, cur_len));
 }
 
-/// Default high-water VRAM utilization (`85%`) triggering proactive cold-prefix
-/// demotion to Host-NUMA VMM. Leaves a 15-point hysteresis deadband above
+/// Default high-water VRAM utilization (`90%`) triggering proactive cold-prefix
+/// demotion to Host-NUMA VMM. Leaves a 20-point hysteresis deadband above
 /// [`DEFAULT_PROMOTE_MIN_VRAM_FREE_BPS`] (`<= 70%` VRAM used) so steady-state
-/// traffic never ping-pongs pages back and forth across PCIe.
-pub(crate) const DEFAULT_DEMOTE_HIGH_WATER_BPS: u32 = 8_500;
-/// Default urgent-pressure VRAM utilization (`92%`) where per-step background
-/// demotion lifts from [`DEFAULT_STEADY_DEMOTE_BYTES_PER_STEP`] (`16 MiB`) up
-/// to the full [`DEFAULT_MAX_DEMOTE_BYTES_PER_STEP`] (`32 MiB`) ceiling so
-/// sudden multi-rank prompt bursts demote cold prefixes before active lanes spill.
-pub(crate) const DEFAULT_DEMOTE_URGENT_WATER_BPS: u32 = 9_200;
-/// Default low-water VRAM utilization target (`75%`) for proactive demotion
-/// (stays inside the `[70%, 85%)` deadband rather than overshooting into
+/// traffic never ping-pongs pages across PCIe and hot multi-turn agent sessions
+/// stay resident in GDDR7 across short tool-call pauses.
+pub(crate) const DEFAULT_DEMOTE_HIGH_WATER_BPS: u32 = 9_000;
+/// Default urgent-pressure VRAM utilization (`97.5%`) where per-step background
+/// demotion lifts from [`DEFAULT_STEADY_DEMOTE_BYTES_PER_STEP`] (`64 MiB`) up
+/// to the full [`DEFAULT_MAX_DEMOTE_BYTES_PER_STEP`] (`256 MiB`) ceiling so
+/// sudden multi-rank prompt bursts demote cold prefixes before active lanes spill,
+/// while providing a `7.5%` (`90% -> 97.5%`, `~797 MiB` / `~895k` DSV41 tokens
+/// per rank) zero-sync hit-promotion burst cushion, unlocking `+2.34 GiB` of
+/// active GDDR7 working-set headroom above the prior `92%` wall, and preserving
+/// a `2.5%` (`~265 MiB`/rank) live decode-growth reserve.
+pub(crate) const DEFAULT_DEMOTE_URGENT_WATER_BPS: u32 = 9_750;
+/// Default low-water VRAM utilization target (`82%`) for proactive demotion
+/// (stays well inside the `[70%, 90%)` deadband rather than overshooting into
 /// background promotion).
-pub(crate) const DEFAULT_DEMOTE_LOW_WATER_BPS: u32 = 7_500;
+pub(crate) const DEFAULT_DEMOTE_LOW_WATER_BPS: u32 = 8_200;
 /// Default minimum free VRAM fraction (`30%`, i.e. `<= 70%` VRAM used) required
 /// before background maintenance promotes idle Host-VMM pages back into GDDR7
-/// VRAM. Strictly separated from [`DEFAULT_DEMOTE_HIGH_WATER_BPS`] (`85%`) by
-/// a 15-point deadband.
+/// VRAM. Strictly separated from [`DEFAULT_DEMOTE_HIGH_WATER_BPS`] (`90%`) by
+/// a 20-point deadband.
 pub(crate) const DEFAULT_PROMOTE_MIN_VRAM_FREE_BPS: u32 = 3_000;
 /// Default steady-state per-step PCIe DMA pacing for background demotion
-/// (`16 MiB` ≈ `0.57 ms` at `28.0 GB/s` PCIe Gen4, `0.32 ms` on Gen5).
-pub(crate) const DEFAULT_STEADY_DEMOTE_BYTES_PER_STEP: u64 = 16 * 1024 * 1024;
+/// (`64 MiB` ≈ `2.29 ms` at `28.0 GB/s` PCIe Gen4, `1.28 ms` on Gen5, overlapped
+/// asynchronously behind GPU compute waves via lazy demotion fencing so VRAM
+/// drains back to `90%` between returning-hit bursts instead of pinning against
+/// the urgent watermark).
+pub(crate) const DEFAULT_STEADY_DEMOTE_BYTES_PER_STEP: u64 = 64 * 1024 * 1024;
 /// Default maximum per-step PCIe DMA ceiling for urgent background demotion
-/// (`32 MiB` ≈ `1.14 ms` at `28.0 GB/s` PCIe Gen4, `0.64 ms` on Gen5).
-pub(crate) const DEFAULT_MAX_DEMOTE_BYTES_PER_STEP: u64 = 32 * 1024 * 1024;
+/// (`256 MiB` ≈ `9.14 ms` at `28.0 GB/s` PCIe Gen4, `5.12 ms` on Gen5).
+pub(crate) const DEFAULT_MAX_DEMOTE_BYTES_PER_STEP: u64 = 256 * 1024 * 1024;
 /// Default per-step PCIe DMA ceiling for active-lane promotion (`8 MiB` ≈
 /// `0.28 ms` at `28.0 GB/s`).
 pub(crate) const DEFAULT_MAX_PROMOTE_BYTES_PER_STEP: u64 = 8 * 1024 * 1024;
@@ -404,6 +422,46 @@ pub(crate) trait VmmCopyBackend {
     fn stream_wait_event(&mut self, stream: u64, event: u64) -> Result<()>;
 
     fn stream_sync(&mut self, stream: u64) -> Result<()>;
+}
+
+impl<B: VmmCopyBackend + ?Sized> VmmCopyBackend for &mut B {
+    fn copy_dtod_async(
+        &mut self,
+        stream: u64,
+        dst_va: u64,
+        src_va: u64,
+        bytes: usize,
+    ) -> Result<()> {
+        (**self).copy_dtod_async(stream, dst_va, src_va, bytes)
+    }
+
+    fn event_create_disable_timing(&mut self) -> Result<u64> {
+        (**self).event_create_disable_timing()
+    }
+
+    fn event_record(&mut self, event: u64, stream: u64) -> Result<()> {
+        (**self).event_record(event, stream)
+    }
+
+    fn event_query(&mut self, event: u64) -> Result<bool> {
+        (**self).event_query(event)
+    }
+
+    fn event_sync(&mut self, event: u64) -> Result<()> {
+        (**self).event_sync(event)
+    }
+
+    fn event_destroy(&mut self, event: u64) -> Result<()> {
+        (**self).event_destroy(event)
+    }
+
+    fn stream_wait_event(&mut self, stream: u64, event: u64) -> Result<()> {
+        (**self).stream_wait_event(stream, event)
+    }
+
+    fn stream_sync(&mut self, stream: u64) -> Result<()> {
+        (**self).stream_sync(stream)
+    }
 }
 
 /// Production [`VmmCopyBackend`] backed by safe [`ember_cuda::Cuda`] wrappers.
@@ -578,24 +636,8 @@ fn emit_segment_split_copy_ops(
 /// `(src_start, dst_start, run_pages)` runs.
 #[must_use]
 pub(crate) fn coalesce_page_runs(pairs: &[(u64, u64)]) -> Vec<(u64, u64, u64)> {
-    if pairs.is_empty() {
-        return Vec::new();
-    }
     let mut runs = Vec::with_capacity(pairs.len());
-    let mut cur_src = pairs[0].0;
-    let mut cur_dst = pairs[0].1;
-    let mut cur_len = 1u64;
-    for &(src, dst) in &pairs[1..] {
-        if src == cur_src.saturating_add(cur_len) && dst == cur_dst.saturating_add(cur_len) {
-            cur_len += 1;
-        } else {
-            runs.push((cur_src, cur_dst, cur_len));
-            cur_src = src;
-            cur_dst = dst;
-            cur_len = 1;
-        }
-    }
-    runs.push((cur_src, cur_dst, cur_len));
+    coalesce_page_runs_into(pairs, &mut runs);
     runs
 }
 
@@ -605,11 +647,26 @@ pub(crate) fn build_vmm_migration_ops(
     planes: &[VmmPlaneDescriptor],
     page_pairs: &[(u64, u64)],
 ) -> Result<VmmMigrationCopyPlan> {
+    build_vmm_migration_ops_with(planes, page_pairs.len(), page_pairs.iter().copied())
+}
+
+/// Iterator-based copy-plan builder: validates and coalesces `page_count`
+/// `(src_page, dst_page)` pairs in one pass without materializing an
+/// intermediate pair vector, so split `src`/`dst` slices can be planned
+/// directly.
+fn build_vmm_migration_ops_with<I>(
+    planes: &[VmmPlaneDescriptor],
+    page_count: usize,
+    page_pairs: I,
+) -> Result<VmmMigrationCopyPlan>
+where
+    I: Iterator<Item = (u64, u64)>,
+{
     ensure!(
         !planes.is_empty(),
         "VMM migration requires at least one KV plane"
     );
-    if page_pairs.is_empty() {
+    if page_count == 0 {
         return Ok(VmmMigrationCopyPlan {
             ops: Vec::new(),
             page_count: 0,
@@ -624,8 +681,12 @@ pub(crate) fn build_vmm_migration_ops(
         let mut overflow: Option<SeededU64Map<u8>> = None;
         let mut max_dense = 0usize;
         let mut min_alias = u64::MAX;
+        scratch.runs.clear();
+        let mut current_run: Option<(u64, u64, u64)> = None;
+        let mut seen_pairs = 0usize;
 
-        for &(src, dst) in page_pairs {
+        for (src, dst) in page_pairs {
+            seen_pairs += 1;
             ensure!(
                 src < min_pages && dst < min_pages,
                 "VMM migration page pair ({src}, {dst}) exceeds mapped plane capacity {min_pages}"
@@ -634,26 +695,14 @@ pub(crate) fn build_vmm_migration_ops(
                 src != dst,
                 "VMM migration source and destination page must differ (got {src})"
             );
-            let src_flags = if (src as usize) < VMM_DENSE_PAGE_LIMIT {
-                let idx = src as usize;
-                scratch.ensure_page_slot(idx);
-                if idx > max_dense {
-                    max_dense = idx;
-                }
-                if scratch.page_gen[idx] != g {
-                    scratch.page_gen[idx] = g;
-                    scratch.page_flags[idx] = FLAG_SRC;
-                    FLAG_SRC
-                } else {
-                    let prev = scratch.page_flags[idx];
-                    ensure!(
-                        (prev & FLAG_SRC) == 0,
-                        "VMM migration contains duplicate source page {src}"
-                    );
-                    let next = prev | FLAG_SRC;
-                    scratch.page_flags[idx] = next;
-                    next
-                }
+            let src_flags = if src < VMM_DENSE_PAGE_LIMIT as u64 {
+                max_dense = max_dense.max(src as usize);
+                let prev = scratch.mark_page(src as usize, g, FLAG_SRC);
+                ensure!(
+                    (prev & FLAG_SRC) == 0,
+                    "VMM migration contains duplicate source page {src}"
+                );
+                prev | FLAG_SRC
             } else {
                 let map = overflow.get_or_insert_with(SeededU64Map::default);
                 let entry = map.entry(src).or_insert(0);
@@ -668,26 +717,14 @@ pub(crate) fn build_vmm_migration_ops(
                 min_alias = src;
             }
 
-            let dst_flags = if (dst as usize) < VMM_DENSE_PAGE_LIMIT {
-                let idx = dst as usize;
-                scratch.ensure_page_slot(idx);
-                if idx > max_dense {
-                    max_dense = idx;
-                }
-                if scratch.page_gen[idx] != g {
-                    scratch.page_gen[idx] = g;
-                    scratch.page_flags[idx] = FLAG_DST;
-                    FLAG_DST
-                } else {
-                    let prev = scratch.page_flags[idx];
-                    ensure!(
-                        (prev & FLAG_DST) == 0,
-                        "VMM migration contains duplicate destination page {dst}"
-                    );
-                    let next = prev | FLAG_DST;
-                    scratch.page_flags[idx] = next;
-                    next
-                }
+            let dst_flags = if dst < VMM_DENSE_PAGE_LIMIT as u64 {
+                max_dense = max_dense.max(dst as usize);
+                let prev = scratch.mark_page(dst as usize, g, FLAG_DST);
+                ensure!(
+                    (prev & FLAG_DST) == 0,
+                    "VMM migration contains duplicate destination page {dst}"
+                );
+                prev | FLAG_DST
             } else {
                 let map = overflow.get_or_insert_with(SeededU64Map::default);
                 let entry = map.entry(dst).or_insert(0);
@@ -701,6 +738,22 @@ pub(crate) fn build_vmm_migration_ops(
             if dst_flags == (FLAG_SRC | FLAG_DST) && dst < min_alias {
                 min_alias = dst;
             }
+            if let Some((cur_src, cur_dst, cur_len)) = current_run {
+                if cur_src.checked_add(cur_len) == Some(src)
+                    && cur_dst.checked_add(cur_len) == Some(dst)
+                {
+                    current_run = Some((cur_src, cur_dst, cur_len + 1));
+                } else {
+                    scratch.runs.push((cur_src, cur_dst, cur_len));
+                    current_run = Some((src, dst, 1));
+                }
+            } else {
+                current_run = Some((src, dst, 1));
+            }
+        }
+        debug_assert_eq!(seen_pairs, page_count);
+        if let Some(run) = current_run {
+            scratch.runs.push(run);
         }
         scratch.trim_page_table(max_dense);
 
@@ -710,7 +763,6 @@ pub(crate) fn build_vmm_migration_ops(
             bail!("VMM migration destination page {min_alias} aliases an active source page");
         }
 
-        coalesce_page_runs_into(page_pairs, &mut scratch.runs);
         let run_count = scratch.runs.len();
         let mut ops = Vec::with_capacity(planes.len() * run_count);
         let mut pcie_bytes = 0u64;
@@ -758,7 +810,7 @@ pub(crate) fn build_vmm_migration_ops(
 
         Ok(VmmMigrationCopyPlan {
             ops,
-            page_count: page_pairs.len(),
+            page_count: seen_pairs,
             coalesced_runs: run_count,
             pcie_bytes,
             gddr7_d2d_bytes,
@@ -811,6 +863,12 @@ pub(crate) fn execute_vmm_lease_migration<B: VmmCopyBackend>(
             },
         });
     }
+    // swap_migrated_pages consumes (and on error drops) the destination.
+    // Reject a foreign source before a deferred copy can outlive that lease.
+    ensure!(
+        lease.belongs_to(pool),
+        ember_core::PagePoolError::ForeignLease
+    );
     let lease_pages = lease.pages();
     let tier_stats = pool.tier_stats();
     let vram_boundary = tier_stats.vram_capacity as u64;
@@ -856,11 +914,8 @@ pub(crate) fn execute_vmm_lease_migration<B: VmmCopyBackend>(
             let mut max_dense = 0usize;
             for &prev_p in &positions[..start_idx] {
                 if prev_p < VMM_DENSE_PAGE_LIMIT {
-                    scratch.ensure_page_slot(prev_p);
-                    if prev_p > max_dense {
-                        max_dense = prev_p;
-                    }
-                    scratch.page_gen[prev_p] = g;
+                    max_dense = max_dense.max(prev_p);
+                    scratch.mark_page(prev_p, g, FLAG_SRC);
                 } else {
                     overflow
                         .get_or_insert_with(SeededU64Map::default)
@@ -874,16 +929,8 @@ pub(crate) fn execute_vmm_lease_migration<B: VmmCopyBackend>(
                     lease_pages.len()
                 );
                 let fresh = if pos < VMM_DENSE_PAGE_LIMIT {
-                    scratch.ensure_page_slot(pos);
-                    if pos > max_dense {
-                        max_dense = pos;
-                    }
-                    if scratch.page_gen[pos] == g {
-                        false
-                    } else {
-                        scratch.page_gen[pos] = g;
-                        true
-                    }
+                    max_dense = max_dense.max(pos);
+                    scratch.mark_page(pos, g, FLAG_SRC) == 0
                 } else {
                     overflow
                         .get_or_insert_with(SeededU64Map::default)
@@ -916,17 +963,18 @@ pub(crate) fn execute_vmm_lease_migration<B: VmmCopyBackend>(
 
     // Validate the full copy plan BEFORE queuing any async clear or copy so
     // geometry/overflow errors roll back immediately with zero DMA queued.
-    let pairs: Vec<(u64, u64)> = src_pages
-        .iter()
-        .copied()
-        .zip(dst_lease.pages().iter().copied())
-        .collect();
-    let copy_plan = build_vmm_migration_ops(planes, &pairs)?;
+    let dst_pages = dst_lease.pages();
+    let pair_count = src_pages.len().min(dst_pages.len());
+    let copy_plan = build_vmm_migration_ops_with(
+        planes,
+        pair_count,
+        src_pages.iter().copied().zip(dst_pages.iter().copied()),
+    )?;
 
     // Track whether any async DMA has been submitted to `stream` targeting
     // `dst_lease` so rollback fences the stream before releasing `dst_lease`.
     let mut queued_dma = false;
-    // `copy_plan.ops` (`build_vmm_migration_ops(planes, &pairs)`) overwrites
+    // `copy_plan.ops` overwrites
     // 100% of every plane of every page in `dst_lease` via `copy_dtod_async`,
     // so issuing per-page `cuMemsetD8Async` beforehand is both redundant and
     // rejected by the CUDA driver on recycled `CU_MEM_LOCATION_TYPE_HOST_NUMA`
@@ -1082,6 +1130,16 @@ pub(crate) fn vmm_rebalance_page_budget(
     latent_bytes_per_page: u64,
     policy: VmmTierRebalancePolicy,
 ) -> Option<(PageTier, usize)> {
+    // Live maintenance applies its own credit across peer eviction.
+    budget_with_pending_returns(stats, latent_bytes_per_page, policy, || 0)
+}
+
+fn budget_with_pending_returns(
+    stats: PagePoolTierStats,
+    latent_bytes_per_page: u64,
+    policy: VmmTierRebalancePolicy,
+    pending_vram: impl FnOnce() -> usize,
+) -> Option<(PageTier, usize)> {
     if stats.vram_capacity == 0 || stats.host_vmm_capacity == 0 || latent_bytes_per_page == 0 {
         return None;
     }
@@ -1099,7 +1157,13 @@ pub(crate) fn vmm_rebalance_page_budget(
         let target_in_use = ((u128::from(usable_vram as u64)
             * u128::from(policy.demote_low_water_bps))
             / 10_000) as usize;
-        let need_pages = stats.vram_in_use.saturating_sub(target_in_use);
+        // Pending D2H sources are still charged to the pool. Discount them
+        // from the excess, not from the next wave's transfer budget. They are
+        // not allocatable yet, so never add them to promotion headroom.
+        let need_pages = stats
+            .vram_in_use
+            .saturating_sub(target_in_use)
+            .saturating_sub(pending_vram());
         let budget_pages = (policy.effective_max_demote_bytes_per_step(vram_used_bps)
             / latent_bytes_per_page) as usize;
         let remaining = need_pages.min(budget_pages).min(stats.host_vmm_free);
@@ -1107,18 +1171,56 @@ pub(crate) fn vmm_rebalance_page_budget(
     }
 
     if vram_free_bps >= policy.promote_min_vram_free_bps && stats.host_vmm_in_use > 0 {
-        let reserve_free = ((u128::from(usable_vram as u64)
+        // Round the floor UP: `vram_free_bps` itself truncates the ratio, so a
+        // floored page reserve can promote one extra page and leave the pool
+        // just below `promote_min_vram_free_bps` (e.g. 30/101 pages = 2970 bps
+        // against a 3000 bps floor).
+        let reserve_free = (u128::from(usable_vram as u64)
             * u128::from(policy.promote_min_vram_free_bps))
-            / 10_000) as usize;
+        .div_ceil(10_000) as usize;
         // Strictly preserve at least `reserve_free` VRAM pages free so promotion
-        // never drains VRAM below `promote_min_vram_free_bps`.
+        // never drains VRAM below `promote_min_vram_free_bps`, and never plan
+        // more promotions than the Host-VMM pages actually in use (symmetric
+        // with the demotion branch's `host_vmm_free` cap).
         let headroom = stats.vram_free.saturating_sub(reserve_free);
         let budget_pages = (policy.max_promote_bytes_per_step / latent_bytes_per_page) as usize;
-        let remaining = headroom.min(budget_pages);
+        let remaining = headroom.min(budget_pages).min(stats.host_vmm_in_use);
         return (remaining > 0).then_some((PageTier::Vram, remaining));
     }
 
     None
+}
+
+/// Reverse planned actions into deterministic rank order and truncate them to
+/// the exact page budget, attributing PCIe bytes only to the pages taken.
+fn finalize_rebalance_actions(
+    mut actions: Vec<RebalanceAction>,
+    mut remaining: usize,
+    latent_bytes_per_page: u64,
+) -> VmmRebalanceDecision {
+    actions.reverse();
+    let mut total_pages = 0usize;
+    let mut total_bytes = 0u64;
+    let mut keep = 0usize;
+    for action in &mut actions {
+        if remaining == 0 {
+            break;
+        }
+        let take = action.pages.min(remaining);
+        let bytes = (take as u64).saturating_mul(latent_bytes_per_page);
+        action.pages = take;
+        action.estimated_pcie_bytes = bytes;
+        total_pages += take;
+        total_bytes = total_bytes.saturating_add(bytes);
+        remaining -= take;
+        keep += 1;
+    }
+    actions.truncate(keep);
+    VmmRebalanceDecision {
+        actions,
+        total_pages,
+        estimated_pcie_bytes: total_bytes,
+    }
 }
 
 /// Plan one bounded, deterministic step of proactive cold-prefix demotion
@@ -1134,9 +1236,10 @@ pub(crate) fn plan_vmm_tier_rebalance(
     latent_bytes_per_page: u64,
     candidates: &[RebalanceCandidate],
     policy: VmmTierRebalancePolicy,
+    pending_vram: impl FnOnce() -> usize,
 ) -> VmmRebalanceDecision {
-    let Some((target_tier, mut remaining)) =
-        vmm_rebalance_page_budget(stats, latent_bytes_per_page, policy)
+    let Some((target_tier, remaining)) =
+        budget_with_pending_returns(stats, latent_bytes_per_page, policy, pending_vram)
     else {
         return VmmRebalanceDecision {
             actions: Vec::new(),
@@ -1197,29 +1300,7 @@ pub(crate) fn plan_vmm_tier_rebalance(
             if heap.capacity() > VMM_AUX_RETAIN_CAP {
                 heap.shrink_to(VMM_AUX_RETAIN_CAP);
             }
-            actions.reverse();
-            let mut total_pages = 0usize;
-            let mut total_bytes = 0u64;
-            let mut keep = 0usize;
-            for action in &mut actions {
-                if remaining == 0 {
-                    break;
-                }
-                let take = action.pages.min(remaining);
-                let bytes = (take as u64).saturating_mul(latent_bytes_per_page);
-                action.pages = take;
-                action.estimated_pcie_bytes = bytes;
-                total_pages += take;
-                total_bytes = total_bytes.saturating_add(bytes);
-                remaining -= take;
-                keep += 1;
-            }
-            actions.truncate(keep);
-            VmmRebalanceDecision {
-                actions,
-                total_pages,
-                estimated_pcie_bytes: total_bytes,
-            }
+            finalize_rebalance_actions(actions, remaining, latent_bytes_per_page)
         }
         PageTier::Vram => {
             let heap = &mut scratch.promote_heap;
@@ -1271,29 +1352,7 @@ pub(crate) fn plan_vmm_tier_rebalance(
             if heap.capacity() > VMM_AUX_RETAIN_CAP {
                 heap.shrink_to(VMM_AUX_RETAIN_CAP);
             }
-            actions.reverse();
-            let mut total_pages = 0usize;
-            let mut total_bytes = 0u64;
-            let mut keep = 0usize;
-            for action in &mut actions {
-                if remaining == 0 {
-                    break;
-                }
-                let take = action.pages.min(remaining);
-                let bytes = (take as u64).saturating_mul(latent_bytes_per_page);
-                action.pages = take;
-                action.estimated_pcie_bytes = bytes;
-                total_pages += take;
-                total_bytes = total_bytes.saturating_add(bytes);
-                remaining -= take;
-                keep += 1;
-            }
-            actions.truncate(keep);
-            VmmRebalanceDecision {
-                actions,
-                total_pages,
-                estimated_pcie_bytes: total_bytes,
-            }
+            finalize_rebalance_actions(actions, remaining, latent_bytes_per_page)
         }
     })
 }
@@ -1385,7 +1444,33 @@ pub(crate) struct DsaSparsePrefetchPlan {
     hit_touches: Vec<HitSlotTouch>,
     staged_commits: Vec<StagedSlotCommit>,
     next_alloc_cursor: usize,
+    /// Set by [`DsaStagingRing::execute_sparse_prefetch`] when a post-error
+    /// rollback `stream_sync` failed and the targeted victim slots must be
+    /// withheld fail-closed instead of returned to the free pool.
+    drain_failed: Cell<bool>,
 }
+
+/// Failure marker for a DSA sparse prefetch whose post-error rollback
+/// `stream_sync` also failed, so the targeted victim staging slots may
+/// still be under active DMA and must be withheld from the free pool.
+#[derive(Debug)]
+pub(crate) struct DsaPrefetchDrainFailure {
+    copy_error: String,
+    drain_error: String,
+}
+
+impl std::fmt::Display for DsaPrefetchDrainFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "DSA sparse prefetch copy failed ({}); rollback stream_sync failed ({}); \
+             staged slots withheld",
+            self.copy_error, self.drain_error
+        )
+    }
+}
+
+impl std::error::Error for DsaPrefetchDrainFailure {}
 
 #[derive(Debug, Clone, Copy)]
 struct StagingSlotEntry {
@@ -1441,18 +1526,9 @@ impl DsaStagingRing {
                     pid < vram_boundary,
                     "staging page {pid} must reside in VRAM (< {vram_boundary})"
                 );
-                let fresh = if (pid as usize) < VMM_DENSE_PAGE_LIMIT {
-                    let idx = pid as usize;
-                    scratch.ensure_page_slot(idx);
-                    if idx > max_dense {
-                        max_dense = idx;
-                    }
-                    if scratch.page_gen[idx] == g {
-                        false
-                    } else {
-                        scratch.page_gen[idx] = g;
-                        true
-                    }
+                let fresh = if pid < VMM_DENSE_PAGE_LIMIT as u64 {
+                    max_dense = max_dense.max(pid as usize);
+                    scratch.mark_page(pid as usize, g, FLAG_SRC) == 0
                 } else {
                     overflow
                         .get_or_insert_with(SeededU64Map::default)
@@ -1999,6 +2075,7 @@ impl DsaStagingRing {
                 hit_touches,
                 staged_commits,
                 next_alloc_cursor: alloc_cursor,
+                drain_failed: Cell::new(false),
             })
         })
     }
@@ -2042,7 +2119,14 @@ impl DsaStagingRing {
     /// Invalidate any victim staging slots targeted by a failed
     /// [`Self::execute_sparse_prefetch`] so neither partially overwritten old
     /// residents nor incomplete new residents can ever be served as ring hits.
+    /// When the rollback `stream_sync` itself failed, withhold the slots from
+    /// both the LRU heap and free pool instead of freeing them under possibly
+    /// active DMA.
     pub(crate) fn rollback_failed_prefetch(&mut self, plan: &DsaSparsePrefetchPlan) {
+        if plan.drain_failed.get() {
+            self.withhold_failed_prefetch(plan);
+            return;
+        }
         for commit in &plan.staged_commits {
             if let Some(slot) = self.slots.get_mut(commit.slot_index) {
                 let had_resident = if let Some(evicted) = slot.resident_host_page.take() {
@@ -2061,9 +2145,33 @@ impl DsaStagingRing {
         }
     }
 
+    /// Remove victim slots from both the LRU heap and free pool so in-flight
+    /// DMA from an undrained rollback can never alias a later allocation.
+    fn withhold_failed_prefetch(&mut self, plan: &DsaSparsePrefetchPlan) {
+        for commit in &plan.staged_commits {
+            if let Some(slot) = self.slots.get_mut(commit.slot_index) {
+                let had_resident = if let Some(evicted) = slot.resident_host_page.take() {
+                    self.host_to_slot.remove(&evicted);
+                    true
+                } else {
+                    false
+                };
+                slot.last_touch_step = 0;
+                slot.hit_streak = 0;
+                if had_resident {
+                    self.heap_remove(commit.slot_index);
+                }
+                self.clear_free(commit.slot_index);
+            }
+        }
+    }
+
     /// Execute the latent-plane-only copies emitted by [`Self::plan_sparse_prefetch`]
     /// on `copy_stream`. If a copy fails after at least one async copy was
     /// queued, drains `stream_sync(copy_stream)` before returning the error.
+    /// A failed drain is surfaced as [`DsaPrefetchDrainFailure`] and recorded on
+    /// the plan so [`Self::rollback_failed_prefetch`] withholds the victim slots
+    /// fail-closed instead of freeing them under potentially active DMA.
     pub(crate) fn execute_sparse_prefetch<B: VmmCopyBackend>(
         plan: &DsaSparsePrefetchPlan,
         copy_stream: u64,
@@ -2090,7 +2198,13 @@ impl DsaStagingRing {
         })();
         if let Err(err) = run_res {
             if queued {
-                let _ = backend.stream_sync(copy_stream);
+                if let Err(drain_err) = backend.stream_sync(copy_stream) {
+                    plan.drain_failed.set(true);
+                    return Err(anyhow::Error::new(DsaPrefetchDrainFailure {
+                        copy_error: format!("{err:#}"),
+                        drain_error: format!("{drain_err:#}"),
+                    }));
+                }
             }
             return Err(err);
         }
@@ -2446,6 +2560,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn foreign_lease_is_rejected_before_vmm_allocation_or_dma() {
+        let planes = dsv41_mock_planes(8);
+        let mut backend = MockVmmBackend::new(&planes);
+        let make_pool = || PagePool::with_tiers(4, 4, KvHygiene::Off, PageAllocPolicy::FirstFit);
+        let owner = make_pool();
+        let foreign = make_pool();
+        let mut lease = owner.lease(2).unwrap();
+        let before = lease.pages().to_vec();
+        let stats = foreign.stats();
+        for sync in [
+            VmmCopySync::DeferredWave,
+            VmmCopySync::RecordEvent(7),
+            VmmCopySync::StreamSync,
+        ] {
+            let err = execute_vmm_lease_migration(
+                &foreign,
+                &mut lease,
+                &[0],
+                PageTier::HostVmm,
+                &planes,
+                1,
+                sync,
+                &mut backend,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                err.downcast_ref::<ember_core::PagePoolError>(),
+                Some(ember_core::PagePoolError::ForeignLease)
+            ));
+            assert_eq!(lease.pages(), before.as_slice());
+            assert_eq!(foreign.stats(), stats);
+            assert_eq!(backend.copy_calls, 0);
+            assert!(backend.recorded_events.is_empty());
+            assert!(backend.synced_streams.is_empty());
+        }
+        let _ = execute_vmm_lease_migration(
+            &owner.clone(),
+            &mut lease,
+            &[0],
+            PageTier::HostVmm,
+            &planes,
+            1,
+            VmmCopySync::StreamSync,
+            &mut backend,
+        )
+        .unwrap();
+        assert_eq!(lease.tier_counts(), (1, 1));
+        assert_eq!(backend.synced_streams, [1]);
+    }
+
+    #[test]
     fn failed_copy_syncs_stream_before_rollback_and_withholds_on_drain_failure() {
         let planes = dsv41_mock_planes(32);
         let mut backend = MockVmmBackend::new(&planes);
@@ -2503,12 +2668,12 @@ pub(crate) mod tests {
         let policy = VmmTierRebalancePolicy::default();
         let latent_b = 90_624u64;
 
-        // 85% VRAM used -> triggers demotion down toward 65%, strictly skipping
-        // live decode lanes and reader-pinned prefixes.
+        // 92% VRAM used (>= 90% high-water) -> triggers demotion down toward
+        // 82%, strictly skipping live decode lanes and reader-pinned prefixes.
         let high_stats = PagePoolTierStats {
             vram_capacity: 1_000,
-            vram_in_use: 850,
-            vram_free: 150,
+            vram_in_use: 920,
+            vram_free: 80,
             vram_reserved: 0,
             host_vmm_capacity: 4_000,
             host_vmm_in_use: 500,
@@ -2553,7 +2718,7 @@ pub(crate) mod tests {
                 host_vmm_pages: 0,
             },
         ];
-        let dec = plan_vmm_tier_rebalance(high_stats, latent_b, &candidates, policy);
+        let dec = plan_vmm_tier_rebalance(high_stats, latent_b, &candidates, policy, || 0);
         assert!(dec.estimated_pcie_bytes <= policy.max_demote_bytes_per_step);
         assert_eq!(
             dec.actions[0].id, 4,
@@ -2573,7 +2738,7 @@ pub(crate) mod tests {
             host_vmm_free: 3_200,
             host_vmm_reserved: 0,
         };
-        let pdec = plan_vmm_tier_rebalance(low_stats, latent_b, &candidates, policy);
+        let pdec = plan_vmm_tier_rebalance(low_stats, latent_b, &candidates, policy, || 0);
         assert_eq!(pdec.actions.len(), 1);
         assert_eq!(pdec.actions[0].id, 2);
         assert_eq!(pdec.actions[0].target_tier, PageTier::Vram);
@@ -2703,7 +2868,7 @@ pub(crate) mod tests {
             host_vmm_free: 3_800,
             host_vmm_reserved: 0,
         };
-        let dec_floor = plan_vmm_tier_rebalance(at_floor, latent_b, &candidates, policy);
+        let dec_floor = plan_vmm_tier_rebalance(at_floor, latent_b, &candidates, policy, || 0);
         assert_eq!(dec_floor.total_pages, 0);
 
         // 31.5% free (315 free of 1000) -> promotes at most 15 pages so free
@@ -2713,9 +2878,81 @@ pub(crate) mod tests {
             vram_free: 315,
             ..at_floor
         };
-        let dec_above = plan_vmm_tier_rebalance(just_above, latent_b, &candidates, policy);
+        let dec_above = plan_vmm_tier_rebalance(just_above, latent_b, &candidates, policy, || 0);
         assert_eq!(dec_above.total_pages, 15);
         assert_eq!(dec_above.actions[0].target_tier, PageTier::Vram);
+    }
+
+    #[test]
+    fn promotion_floor_rounds_up_so_free_bps_never_drops_below_min() {
+        let policy = VmmTierRebalancePolicy {
+            promote_min_vram_free_bps: 3_000,
+            ..VmmTierRebalancePolicy::default()
+        };
+        let candidates = vec![RebalanceCandidate {
+            id: 1,
+            active_readers: 0,
+            is_live_decode: true,
+            hit_count: 1,
+            last_access_step: 1,
+            vram_pages: 0,
+            host_vmm_pages: 10,
+        }];
+        let stats = PagePoolTierStats {
+            vram_capacity: 101,
+            vram_in_use: 70,
+            vram_free: 31,
+            vram_reserved: 0,
+            host_vmm_capacity: 101,
+            host_vmm_in_use: 10,
+            host_vmm_free: 91,
+            host_vmm_reserved: 0,
+        };
+        // 31/101 pages is 3069 bps, just above the 3000 bps floor, but promoting
+        // even one page leaves 30/101 = 2970 bps below the floor.
+        assert_eq!(vmm_rebalance_page_budget(stats, 1, policy), None);
+        let decision = plan_vmm_tier_rebalance(stats, 1, &candidates, policy, || 0);
+        assert_eq!(decision.total_pages, 0);
+
+        // 32/101 pages gives exactly one page of headroom above the rounded-up
+        // 31-page floor (leaving 31/101 = 3069 bps >= 3000 bps).
+        let one_headroom = PagePoolTierStats {
+            vram_in_use: 69,
+            vram_free: 32,
+            ..stats
+        };
+        let decision = plan_vmm_tier_rebalance(one_headroom, 1, &candidates, policy, || 0);
+        assert_eq!(decision.total_pages, 1);
+        assert_eq!(decision.actions[0].target_tier, PageTier::Vram);
+    }
+
+    #[test]
+    fn promotion_page_budget_capped_by_host_vmm_in_use() {
+        let policy = VmmTierRebalancePolicy::default();
+        let stats = PagePoolTierStats {
+            vram_capacity: 1_000,
+            vram_in_use: 100,
+            vram_free: 900,
+            vram_reserved: 0,
+            host_vmm_capacity: 1_000,
+            host_vmm_in_use: 7,
+            host_vmm_free: 993,
+            host_vmm_reserved: 0,
+        };
+        assert_eq!(
+            vmm_rebalance_page_budget(stats, 1024, policy),
+            Some((PageTier::Vram, 7))
+        );
+    }
+
+    #[test]
+    fn coalesce_page_runs_does_not_merge_across_u64_overflow() {
+        let pairs: [(u64, u64); 2] = [(u64::MAX, 0), (u64::MAX, 1)];
+        let expected = vec![(u64::MAX, 0u64, 1u64), (u64::MAX, 1u64, 1u64)];
+        assert_eq!(coalesce_page_runs(&pairs), expected);
+        let mut runs = Vec::new();
+        coalesce_page_runs_into(&pairs, &mut runs);
+        assert_eq!(runs, expected);
     }
 
     #[test]
@@ -2830,6 +3067,75 @@ pub(crate) mod tests {
         assert_eq!(retry.staging_ring_hits, 0);
         assert_eq!(retry.staged_pages, 1);
         assert_eq!(ring.resident_count(), 1);
+    }
+
+    #[test]
+    fn dsa_failed_prefetch_drain_failure_withholds_victim_slots() {
+        let planes = dsv41_mock_planes(256);
+        let mut mock = MockVmmBackend::new(&planes);
+        let mut ring = DsaStagingRing::new(64, &[32]).unwrap();
+        let cfg = DsaPrefetchConfig::default();
+        ring.prefetch_and_execute(
+            &[100],
+            128,
+            &planes,
+            1,
+            cfg,
+            4,
+            VmmCopySync::StreamSync,
+            &mut mock,
+        )
+        .unwrap();
+        assert_eq!(ring.resident_count(), 1);
+        assert_eq!(ring.free_count, 0);
+
+        mock.copy_calls = 0;
+        mock.fail_after_copies = Some(1);
+        mock.fail_stream_sync = true;
+        let err = ring
+            .prefetch_and_execute(
+                &[101],
+                128,
+                &planes,
+                2,
+                cfg,
+                4,
+                VmmCopySync::RecordEvent(9),
+                &mut mock,
+            )
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("injected VMM copy failure"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            msg.contains("rollback stream_sync failed"),
+            "drain failure must surface: {msg}"
+        );
+        assert!(err.downcast_ref::<DsaPrefetchDrainFailure>().is_some());
+        assert_eq!(ring.resident_count(), 0);
+        assert_eq!(
+            ring.free_count, 0,
+            "victim slot must be withheld, not returned to the free pool"
+        );
+
+        mock.fail_after_copies = None;
+        mock.fail_stream_sync = false;
+        let retry = ring
+            .prefetch_and_execute(
+                &[101],
+                128,
+                &planes,
+                3,
+                cfg,
+                4,
+                VmmCopySync::StreamSync,
+                &mut mock,
+            )
+            .unwrap();
+        assert_eq!(retry.skipped_over_budget_pages, 1);
+        assert_eq!(ring.resident_count(), 0);
     }
 
     #[test]
@@ -3224,7 +3530,7 @@ pub(crate) mod tests {
                 let mut ck = 0u64;
                 let t0 = std::time::Instant::now();
                 for _ in 0..500 {
-                    let dec = plan_vmm_tier_rebalance(stats, 90_624, &cands, policy);
+                    let dec = plan_vmm_tier_rebalance(stats, 90_624, &cands, policy, || 0);
                     ck = mix(ck, dec.total_pages as u64);
                     ck = mix(ck, dec.estimated_pcie_bytes);
                     for a in &dec.actions {
@@ -3461,6 +3767,7 @@ pub(crate) mod tests {
                     hit_touches,
                     staged_commits,
                     next_alloc_cursor: hand,
+                    drain_failed: Cell::new(false),
                 }
             }
             fn commit(&mut self, plan: &DsaSparsePrefetchPlan) {
@@ -3579,8 +3886,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn packed_migration_words_reset_on_generation_wrap_and_regrowth() {
+        let mut scratch = VmmMigrateScratch::new();
+        let last = VMM_DENSE_PAGE_LIMIT - 1;
+        let g = scratch.next_page_gen();
+        assert_eq!(scratch.mark_page(last, g, FLAG_DST), 0);
+        assert_eq!(scratch.mark_page(last - 1, g, FLAG_SRC), 0);
+        assert_eq!(scratch.mark_page(last, g, FLAG_SRC), FLAG_DST);
+        scratch.page_gen_cur = u32::MAX;
+        let wrapped = scratch.next_page_gen();
+        assert_eq!(scratch.mark_page(last - 1, wrapped, FLAG_SRC), 0);
+        assert_eq!(scratch.mark_page(last, wrapped, FLAG_DST), 0);
+        for _ in 0..VMM_DENSE_SHRINK_STREAK {
+            scratch.trim_page_table(0);
+        }
+        assert_eq!(
+            scratch.page_flags.len() * VMM_WORD_PAGES,
+            VMM_DENSE_RETAIN_LEN
+        );
+        let next = scratch.next_page_gen();
+        assert_eq!(scratch.mark_page(last, next, FLAG_DST), 0);
+        assert_eq!(scratch.mark_page(last, next, FLAG_SRC), FLAG_DST);
+    }
+
+    #[test]
     fn build_vmm_migration_ops_edge_cases_and_overflow_path() {
-        let planes = dsv41_mock_planes(400_000);
+        let planes = dsv41_mock_planes(VMM_DENSE_PAGE_LIMIT as u64 + 2_000);
 
         // Multiple aliases in unsorted order: must report the exact MINIMUM
         // aliased page ID identically to `BTreeSet::intersection().next()`.
@@ -3606,7 +3937,27 @@ pub(crate) mod tests {
             .to_string()
             .contains("duplicate destination page 30"));
 
-        // High page IDs >= VMM_DENSE_PAGE_LIMIT (262,144) exercise overflow map path
+        // A distinct pair on either side of a word boundary must not
+        // collide. Reusing either side in the same plan must still fail.
+        for edge in [32, 262_144, 747_008, VMM_DENSE_PAGE_LIMIT as u64] {
+            let pairs = [(edge - 1, edge + 1), (edge, edge + 2)];
+            assert_eq!(
+                build_vmm_migration_ops(&planes, &pairs)
+                    .unwrap()
+                    .coalesced_runs,
+                1
+            );
+            let err = build_vmm_migration_ops(&planes, &[pairs[0], (edge, edge + 1)]).unwrap_err();
+            assert!(err.to_string().contains("duplicate destination"));
+            let err = build_vmm_migration_ops(&planes, &[(edge, edge - 1), (edge - 1, edge)])
+                .unwrap_err();
+            assert!(err
+                .to_string()
+                .contains(&format!("page {} aliases", edge - 1)));
+            assert!(DsaStagingRing::new(edge + 1, &[edge, edge - 1, edge]).is_err());
+        }
+
+        // High page IDs >= VMM_DENSE_PAGE_LIMIT exercise overflow map path
         // and slice-order run coalescing: `(+2)` is 1 run and `(+0, +1)` coalesces into 1 run.
         let high_base = (VMM_DENSE_PAGE_LIMIT as u64) + 1_000;
         let pairs = vec![
@@ -3633,6 +3984,31 @@ pub(crate) mod tests {
                 .contains(&format!("page {}", high_base + 1)),
             "expected minimum aliased overflow page, got: {ov_err:#}"
         );
+    }
+
+    #[test]
+    fn split_pair_builder_matches_slice_builder_without_intermediate_pairs() {
+        let planes = dsv41_mock_planes(128);
+        let src_pages: Vec<u64> = [3u64, 4, 5, 10, 11].into_iter().chain(28u64..40).collect();
+        let dst_pages: Vec<u64> = [20u64, 21, 22, 50, 51]
+            .into_iter()
+            .chain(60u64..72)
+            .collect();
+        let pairs: Vec<(u64, u64)> = src_pages
+            .iter()
+            .copied()
+            .zip(dst_pages.iter().copied())
+            .collect();
+        let want = build_vmm_migration_ops(&planes, &pairs).unwrap();
+        let got = build_vmm_migration_ops_with(
+            &planes,
+            pairs.len(),
+            src_pages.iter().copied().zip(dst_pages.iter().copied()),
+        )
+        .unwrap();
+        assert_eq!(got, want);
+        assert_eq!(got.page_count, pairs.len());
+        assert_eq!(got.coalesced_runs, 3);
     }
 
     #[test]
@@ -3804,12 +4180,12 @@ pub(crate) mod tests {
                 ..Default::default()
             };
             assert_eq!(
-                plan_vmm_tier_rebalance(demote_stats, 65_536, &cands, pol),
+                plan_vmm_tier_rebalance(demote_stats, 65_536, &cands, pol, || 0),
                 ref_plan(demote_stats, 65_536, &cands, pol),
                 "demote mismatch for budget_pages={budget_pages}"
             );
             assert_eq!(
-                plan_vmm_tier_rebalance(promote_stats, 65_536, &cands, pol),
+                plan_vmm_tier_rebalance(promote_stats, 65_536, &cands, pol, || 0),
                 ref_plan(promote_stats, 65_536, &cands, pol),
                 "promote mismatch for budget_pages={budget_pages}"
             );
@@ -3817,37 +4193,54 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn urgent_vram_pressure_scales_demote_budget_2x_above_90_percent() {
+    fn urgent_vram_pressure_scales_demote_budget_above_urgent_watermark() {
         let policy = VmmTierRebalancePolicy::default();
         let latent_b = 92_160u64;
-        // 85% used (< 90% urgent threshold) -> base 16 MiB/step budget.
+        // 90% and 97% used (< 97.5% urgent threshold) -> steady 64 MiB/step pacing.
         let normal_stats = PagePoolTierStats {
             vram_capacity: 10_000,
-            vram_in_use: 8_500,
-            vram_free: 1_500,
+            vram_in_use: 9_000,
+            vram_free: 1_000,
             vram_reserved: 0,
             host_vmm_capacity: 20_000,
             host_vmm_in_use: 0,
             host_vmm_free: 20_000,
             host_vmm_reserved: 0,
         };
-        // 85% used (< 90% urgent threshold) -> steady 16 MiB/step pacing.
         let (tier_norm, pages_norm) =
-            vmm_rebalance_page_budget(normal_stats, latent_b, policy).expect("demote at 85%");
+            vmm_rebalance_page_budget(normal_stats, latent_b, policy).expect("demote at 90%");
         assert_eq!(tier_norm, PageTier::HostVmm);
         assert_eq!(
             pages_norm,
             (DEFAULT_STEADY_DEMOTE_BYTES_PER_STEP / latent_b) as usize
         );
-
-        // 92% used (>= 90% urgent threshold) -> full 32 MiB/step urgent ceiling.
-        let urgent_stats = PagePoolTierStats {
-            vram_in_use: 9_200,
-            vram_free: 800,
+        let pre_urgent_stats = PagePoolTierStats {
+            vram_in_use: 9_700,
+            vram_free: 300,
             ..normal_stats
         };
+        assert_eq!(
+            vmm_rebalance_page_budget(pre_urgent_stats, latent_b, policy),
+            Some((
+                PageTier::HostVmm,
+                (DEFAULT_STEADY_DEMOTE_BYTES_PER_STEP / latent_b) as usize
+            ))
+        );
+
+        // 97.5% used (>= 97.5% urgent threshold) -> full 256 MiB/step urgent ceiling
+        // (need_pages = 48_750 - 41_000 = 7_750 > 256 MiB / 92_160 = 2_912).
+        let big_urgent_stats = PagePoolTierStats {
+            vram_capacity: 50_000,
+            vram_in_use: 48_750,
+            vram_free: 1_250,
+            vram_reserved: 0,
+            host_vmm_capacity: 50_000,
+            host_vmm_in_use: 0,
+            host_vmm_free: 50_000,
+            host_vmm_reserved: 0,
+        };
         let (tier_urg, pages_urg) =
-            vmm_rebalance_page_budget(urgent_stats, latent_b, policy).expect("demote at 92%");
+            vmm_rebalance_page_budget(big_urgent_stats, latent_b, policy).expect("demote at 97.5%");
         assert_eq!(tier_urg, PageTier::HostVmm);
         assert_eq!(
             pages_urg,
@@ -3864,21 +4257,23 @@ pub(crate) mod tests {
             Some((PageTier::HostVmm, 4))
         );
         assert_eq!(
-            vmm_rebalance_page_budget(urgent_stats, latent_b, capped),
+            vmm_rebalance_page_budget(big_urgent_stats, latent_b, capped),
             Some((PageTier::HostVmm, 4))
         );
     }
 
     #[test]
-    fn default_vmm_policy_has_15_point_deadband_and_copy_failure_preserves_dirty_dst_pages() {
+    fn default_vmm_policy_has_20_point_deadband_and_copy_failure_preserves_dirty_dst_pages() {
         let policy = VmmTierRebalancePolicy::default();
-        assert_eq!(policy.demote_high_water_bps, 8_500);
-        assert_eq!(policy.demote_urgent_water_bps, 9_200);
-        assert_eq!(policy.demote_low_water_bps, 7_500);
+        assert_eq!(policy.demote_high_water_bps, 9_000);
+        assert_eq!(policy.demote_urgent_water_bps, 9_750);
+        assert_eq!(policy.demote_low_water_bps, 8_200);
         assert_eq!(policy.promote_min_vram_free_bps, 3_000);
+        assert_eq!(policy.steady_demote_bytes_per_step, 64 * 1024 * 1024);
+        assert_eq!(policy.max_demote_bytes_per_step, 256 * 1024 * 1024);
         let latent_b = 113_920u64;
-        // Across the [71%, 84%] deadband, background maintenance must neither demote nor promote.
-        for used_pct in [71usize, 75, 80, 84] {
+        // Across the [71%, 89%] deadband, background maintenance must neither demote nor promote.
+        for used_pct in [71usize, 75, 80, 85, 89] {
             let stats = PagePoolTierStats {
                 vram_capacity: 10_000,
                 vram_in_use: used_pct * 100,

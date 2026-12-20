@@ -2670,7 +2670,7 @@ struct ActiveWork<'a> {
     outcome: Option<Result<Option<(usize, u64, RowUpload)>>>,
 }
 
-const MASK_HELPER_SPIN_ITERS: u32 = 4_096;
+const MASK_HELPER_SPIN_ITERS: u32 = 1_024;
 const MASK_CALLER_SPIN_ITERS: u32 = 2_048;
 const MASK_DISPATCH_ACTIVE_BITS: u32 = 16;
 const MASK_DISPATCH_ACTIVE_MASK: u64 = (1u64 << MASK_DISPATCH_ACTIVE_BITS) - 1;

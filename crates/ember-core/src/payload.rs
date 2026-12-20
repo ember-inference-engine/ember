@@ -138,6 +138,15 @@ impl Archive {
                 "archive layout has no payload file (\"\")".into(),
             ));
         }
+        for parts in raw.files.values() {
+            for (_, blob_name) in parts {
+                if !safe_companion_blob_name(blob_name) {
+                    return Err(Error::Container(format!(
+                        "archive layout companion name {blob_name:?} escapes the package directory"
+                    )));
+                }
+            }
+        }
         let mut index = HashMap::with_capacity(raw.files.len());
         for (name, parts) in &raw.files {
             let mut total = Some(0u64);
@@ -175,6 +184,25 @@ impl Archive {
     pub fn names(&self) -> impl Iterator<Item = &String> {
         self.files.keys()
     }
+}
+
+/// A `flare.layout` companion name is a single file in the primary package's
+/// directory, or the empty string for a zero-filled span. Refuse absolute
+/// paths, parent/current-directory components and separators so a layout
+/// cannot make `CompanionHandles`/`blob_cached` open a file outside the
+/// package directory.
+fn safe_companion_blob_name(name: &str) -> bool {
+    if name.is_empty() {
+        return true;
+    }
+    if name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
 }
 
 /// The metadata a Flare package carries, in whichever envelope it uses.

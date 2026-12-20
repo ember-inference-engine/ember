@@ -626,6 +626,9 @@ pub(crate) struct SpecGraphRows {
     shape_table: std::sync::Arc<[(u64, u32)]>,
     /// Zero when this family has no ABI-6 graph (including an empty family).
     abi6_rows: u64,
+    /// Maximum `batch` and `drafts` across `rows` (`0` when empty).
+    max_batch: usize,
+    max_drafts: usize,
     /// DP owner demand uses the last widest row and, when it cannot draft,
     /// the first draft-capable row. Both indices belong to these immutable rows.
     widest: usize,
@@ -790,6 +793,8 @@ impl SpecGraphRows {
 impl From<Vec<NamedSpecGraph>> for SpecGraphRows {
     fn from(rows: Vec<NamedSpecGraph>) -> Self {
         let mut abi6_rows = 0;
+        let mut max_batch = 0;
+        let mut max_drafts = 0;
         let mut widest = 0;
         let mut widest_key = (0, 0, 0);
         let mut first_draft = None;
@@ -806,6 +811,8 @@ impl From<Vec<NamedSpecGraph>> for SpecGraphRows {
                 abi6_rows = abi6_rows.max(row.state_rows_per_request.max(1));
             }
             let g = &row.graph;
+            max_batch = max_batch.max(g.batch);
+            max_drafts = max_drafts.max(g.drafts);
             let key = (g.width, g.packed, g.batch);
             if key >= widest_key {
                 widest = i;
@@ -879,6 +886,8 @@ impl From<Vec<NamedSpecGraph>> for SpecGraphRows {
             shape_groups: shape_groups.into(),
             shape_table: shape_table.into(),
             abi6_rows,
+            max_batch,
+            max_drafts,
             widest,
             alternate,
         }
@@ -981,6 +990,106 @@ fn max_width_matches_all_graphs_across_family_replacements() {
             }
         }
     }
+}
+
+#[test]
+fn max_batch_and_max_drafts_match_all_graphs_across_family_replacements_and_sa() {
+    let mk_row =
+        |name: String, batch: usize, width: usize, drafts: usize, packed: usize| NamedSpecGraph {
+            name,
+            graph: SpecGraph {
+                batch,
+                width,
+                drafts,
+                packed,
+            },
+            device_prefix: true,
+            draft_bindings: false,
+            state_rows_per_request: width as u64,
+            draft_cursor_lag: None,
+        };
+    let family = |specs: &[(usize, usize, usize)]| -> SpecGraphRows {
+        specs
+            .iter()
+            .map(|&(batch, width, drafts)| {
+                mk_row(
+                    format!("speculative{batch}x{width}"),
+                    batch,
+                    width,
+                    drafts,
+                    batch.saturating_mul(width),
+                )
+            })
+            .collect()
+    };
+    let families = [
+        family(&[]),
+        family(&[(0, 1, 0)]),
+        family(&[(8, 1, 0), (1, 8, 7)]),
+        family(&[(32, 6, 5), (64, 1, 0)]),
+    ];
+    let mut catalog = SpeculativeCatalog {
+        graphs: SpecGraphRows::default(),
+        split: SplitSpecFamily::default(),
+        host_staged_engram: false,
+        sampler: SpecSampler::default(),
+    };
+    for fused in &families {
+        catalog.graphs = fused.clone();
+        for proposal in &families {
+            catalog.split.proposals = proposal.clone();
+            for verifier in &families {
+                catalog.split.verifiers = verifier.clone();
+                assert_eq!(
+                    catalog.max_batch(),
+                    catalog
+                        .all_graphs()
+                        .map(|g| g.graph.batch)
+                        .max()
+                        .unwrap_or(1)
+                );
+                assert_eq!(
+                    catalog.max_drafts(),
+                    catalog
+                        .all_graphs()
+                        .map(|g| {
+                            g.graph
+                                .with_sa_extension_depth(catalog.verifier_sa_extension_depth(g))
+                                .drafts
+                        })
+                        .max()
+                        .unwrap_or(0)
+                );
+            }
+        }
+    }
+
+    // Hybrid SA + non-SA split catalog (`sa_extension_depth == 10` on B1,
+    // non-SA B64 verifiers): cached `max_batch()` and group-scanned
+    // `max_drafts()` match brute-force `all_graphs()`.
+    let sa_catalog = SpeculativeCatalog {
+        graphs: vec![mk_row("speculative64x1".into(), 64, 1, 0, 64)].into(),
+        split: SplitSpecFamily {
+            proposals: vec![
+                mk_row("packed-proposal1x6-drafts5".into(), 1, 6, 5, 1),
+                mk_row("packed-proposal64x6-drafts5".into(), 64, 6, 5, 64),
+            ]
+            .into(),
+            verifiers: vec![
+                mk_row("packed-verify1x16-drafts5-tokens6".into(), 1, 16, 5, 6),
+                mk_row("packed-verify1x16-drafts5-tokens16".into(), 1, 16, 5, 16),
+                mk_row("packed-verify64x6-drafts5-tokens128".into(), 64, 6, 5, 128),
+                mk_row("packed-verify64x6-drafts5-tokens256".into(), 64, 6, 5, 256),
+            ]
+            .into(),
+            split_only_planning: std::sync::Arc::from([]),
+            sa_extension_depth: 10,
+        },
+        host_staged_engram: false,
+        sampler: SpecSampler::default(),
+    };
+    assert_eq!(sa_catalog.max_batch(), 64);
+    assert_eq!(sa_catalog.max_drafts(), 15);
 }
 
 /// Two-phase split speculative graphs (`packed-proposal{B}x{W}-drafts{D}` +
@@ -1998,7 +2107,12 @@ impl SpeculativeCatalog {
     }
 
     pub fn max_batch(&self) -> usize {
-        self.all_graphs().map(|g| g.graph.batch).max().unwrap_or(1)
+        [&self.graphs, &self.split.proposals, &self.split.verifiers]
+            .into_iter()
+            .filter(|family| !family.is_empty())
+            .map(|family| family.max_batch)
+            .max()
+            .unwrap_or(1)
     }
 
     pub fn max_width(&self) -> usize {
@@ -2023,26 +2137,39 @@ impl SpeculativeCatalog {
     /// package has no eligible draft shape, so the caller keeps the four-lane
     /// default. The cap counts the whole live wave; a planner may still split
     /// it into several launches of the same captured batch.
+    #[cfg(test)]
     pub fn wide_cohort_cap(&self, policy: &VerificationPolicy) -> usize {
         if self.host_staged_engram || policy.draft_tokens == 0 {
             return 0;
         }
-        let max_width = policy
+        let max_fused_width = policy
             .draft_tokens
             .saturating_add(1)
             .min(MAX_SPECULATIVE_WIDTH);
-        self.graphs
-            .iter()
-            .chain(self.split.verifiers.iter())
-            .filter(|named| {
-                let graph = named.graph;
-                graph.width > 1
-                    && graph.width <= max_width
-                    && graph.drafts > 0
-                    && graph.packed > graph.batch
-                    && (policy.max_verification_tokens == 0
-                        || graph.packed <= policy.max_verification_tokens)
-            })
+        let max_verify_width = max_fused_width
+            .saturating_add(self.sa_extension_depth())
+            .min(MAX_SPECULATIVE_WIDTH);
+        let fused = self.graphs.iter().filter(|named| {
+            let graph = named.graph;
+            graph.width > 1
+                && graph.width <= max_fused_width
+                && graph.drafts > 0
+                && graph.packed > graph.batch
+                && (policy.max_verification_tokens == 0
+                    || graph.packed <= policy.max_verification_tokens)
+        });
+        let split_verifiers = self.split.verifiers.iter().filter(|named| {
+            let graph = named.graph;
+            graph.width > 1
+                && graph.width <= max_verify_width
+                && graph.drafts > 0
+                && graph.drafts <= policy.draft_tokens
+                && graph.packed > graph.batch
+                && (policy.max_verification_tokens == 0
+                    || graph.packed <= policy.max_verification_tokens)
+        });
+        fused
+            .chain(split_verifiers)
             .map(|named| named.graph.batch)
             .max()
             .unwrap_or(0)
@@ -2142,14 +2269,24 @@ impl SpeculativeCatalog {
     /// A requested depth above this is a ceiling, never a graph invented at
     /// runtime.
     pub fn max_drafts(&self) -> usize {
-        self.all_graphs()
-            .map(|g| {
-                g.graph
-                    .with_sa_extension_depth(self.verifier_sa_extension_depth(g))
+        let base = self.graphs.max_drafts.max(self.split.proposals.max_drafts);
+        if self.split.sa_extension_depth == 0 {
+            return base.max(self.split.verifiers.max_drafts);
+        }
+        let verify_max = self
+            .split
+            .verifiers
+            .shape_groups
+            .iter()
+            .map(|group| {
+                let rep = &self.split.verifiers[group.first_row_idx];
+                rep.graph
+                    .with_sa_extension_depth(self.verifier_sa_extension_depth(rep))
                     .drafts
             })
             .max()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        base.max(verify_max)
     }
 
     /// The batch a serving wave should group under `policy` so a draft-bearing
@@ -2186,24 +2323,37 @@ impl SpeculativeCatalog {
                 .unwrap_or_else(|| self.max_batch())
                 .max(1);
         }
-        let max_width = if policy.draft_tokens == 0 {
-            1
-        } else {
-            policy
-                .draft_tokens
-                .saturating_add(1)
-                .min(MAX_SPECULATIVE_WIDTH)
-        };
-        self.graphs
-            .iter()
-            .chain(self.split.verifiers.iter())
-            .filter(|named| named.graph.width > 1 && named.graph.drafts > 0)
-            .filter(|named| named.graph.width <= max_width)
-            .filter(|named| named.graph.packed > named.graph.batch)
-            .filter(|named| {
-                policy.max_verification_tokens == 0
-                    || named.graph.packed <= policy.max_verification_tokens
-            })
+        if policy.draft_tokens == 0 {
+            return self.max_batch().max(1);
+        }
+        let max_fused_width = policy
+            .draft_tokens
+            .saturating_add(1)
+            .min(MAX_SPECULATIVE_WIDTH);
+        let max_verify_width = max_fused_width
+            .saturating_add(self.sa_extension_depth())
+            .min(MAX_SPECULATIVE_WIDTH);
+        let fused = self.graphs.iter().filter(|named| {
+            let graph = named.graph;
+            graph.width > 1
+                && graph.drafts > 0
+                && graph.width <= max_fused_width
+                && graph.packed > graph.batch
+                && (policy.max_verification_tokens == 0
+                    || graph.packed <= policy.max_verification_tokens)
+        });
+        let split_verifiers = self.split.verifiers.iter().filter(|named| {
+            let graph = named.graph;
+            graph.width > 1
+                && graph.drafts > 0
+                && graph.drafts <= policy.draft_tokens
+                && graph.width <= max_verify_width
+                && graph.packed > graph.batch
+                && (policy.max_verification_tokens == 0
+                    || graph.packed <= policy.max_verification_tokens)
+        });
+        fused
+            .chain(split_verifiers)
             .map(|named| named.graph.batch)
             .max()
             .unwrap_or_else(|| self.max_batch())
@@ -2218,7 +2368,8 @@ impl SpeculativeCatalog {
     pub fn is_packed(&self) -> bool {
         self.has_split()
             || self.graphs.iter().any(|graph| {
-                graph.name.starts_with("packed-speculative")
+                ember_core::strip_logical_decode_graph_prefix(&graph.name)
+                    .starts_with("packed-speculative")
                     || graph.graph.packed < graph.graph.rows()
             })
     }
@@ -2347,9 +2498,13 @@ impl SpeculativeCatalog {
             sa_extension_depth: self.sa_extension_depth(),
         };
         if crate::planner_ledger::enabled() && !crate::planner_ledger::select::trace_suppressed() {
-            let width_one = lanes.iter().any(ServingLane::width_one);
-            let route =
-                crate::planner_ledger::select::PlanRouteFacts::measured(lanes.len(), width_one);
+            let mut live = 0;
+            let mut width_one = false;
+            for lane in lanes.iter().filter(|lane| !lane.lane.is_finished()) {
+                live += 1;
+                width_one |= lane.width_one();
+            }
+            let route = crate::planner_ledger::select::PlanRouteFacts::measured(live, width_one);
             return crate::planner_ledger::select::plan_traced(
                 &catalog, lanes, policy, costs, None, now, &route,
             );
@@ -3582,6 +3737,103 @@ mod validate_load_plan_index_tests {
     }
 
     #[test]
+    fn is_packed_recognizes_prefixed_narrow_and_cp_decode_packed_speculative_graphs() {
+        let mut abi6_inputs: Vec<ContractInput> = REQUIRED_INPUTS
+            .iter()
+            .filter(|r| {
+                !matches!(
+                    r.buffer,
+                    "query_lengths"
+                        | "draft_page_tables"
+                        | "copy_grammar_mask"
+                        | "copy_grammar_mask_count"
+                )
+            })
+            .map(|r| ContractInput {
+                name: r.buffer.to_string(),
+                source: r.source,
+                indexing: r.indexing,
+                value_offset: 0,
+                padding: r.padding,
+                tensor: None,
+            })
+            .collect();
+        abi6_inputs.push(ContractInput {
+            name: "speculative_prefix_limits".into(),
+            source: 40,
+            indexing: 2,
+            value_offset: 0,
+            padding: 0,
+            tensor: None,
+        });
+
+        let mk = |name: &str| GraphContract {
+            name: name.into(),
+            kind: SPECULATIVE_KIND,
+            state_rows_per_request: 8,
+            draft_cursor_lag: None,
+            pending_token: None,
+            inputs: abi6_inputs.clone(),
+        };
+        let mk_model = |graphs: Vec<GraphContract>| ModelContract {
+            version: 6,
+            vocabulary: 129_280,
+            vision: VisionCapacity::default(),
+            cache: CacheContract {
+                page_tokens: 128,
+                page_tables: vec![PageTableView {
+                    buffer: "page_tables".into(),
+                    page_offset: 0,
+                }],
+                regions: 1,
+            },
+            frontend: FrontendContract::default(),
+            audio: None,
+            graphs,
+        };
+
+        // Fused-only prefixed packed graphs where `P == B * W`: must report
+        // `is_packed() == true` so `VerificationPolicy::for_catalog` keeps
+        // adaptive verification enabled.
+        let packed_model = mk_model(vec![
+            mk("narrow-packed-speculative1x8-drafts7-tokens8"),
+            mk("cp4_packed-speculative8x6-drafts5-tokens48"),
+        ]);
+        let narrow_packed = match SpeculativeCatalog::classify_narrow(&packed_model) {
+            PackageEligibility::Eligible(c) => c,
+            other => panic!("expected eligible narrow catalog, got {other:?}"),
+        };
+        assert!(!narrow_packed.has_split());
+        assert!(narrow_packed.is_packed());
+        let narrow_policy = VerificationPolicy::for_catalog(&narrow_packed);
+        assert!(narrow_policy.adaptive);
+        assert_eq!(narrow_policy.max_verification_tokens, 8);
+
+        let cp4_packed = match SpeculativeCatalog::classify_cp_decode(&packed_model, 4) {
+            PackageEligibility::Eligible(c) => c,
+            other => panic!("expected eligible cp4 catalog, got {other:?}"),
+        };
+        assert!(!cp4_packed.has_split());
+        assert!(cp4_packed.is_packed());
+        let cp4_policy = VerificationPolicy::for_catalog(&cp4_packed);
+        assert!(cp4_policy.adaptive);
+        assert_eq!(cp4_policy.max_verification_tokens, 48);
+
+        // Unpacked prefixed legacy graphs with `P == B * W` remain non-packed.
+        let unpacked_model = mk_model(vec![mk("narrow-speculative1x8"), mk("cp4_speculative8x6")]);
+        let narrow_unpacked = match SpeculativeCatalog::classify_narrow(&unpacked_model) {
+            PackageEligibility::Eligible(c) => c,
+            other => panic!("expected eligible unpacked narrow catalog, got {other:?}"),
+        };
+        assert!(!narrow_unpacked.is_packed());
+        let cp4_unpacked = match SpeculativeCatalog::classify_cp_decode(&unpacked_model, 4) {
+            PackageEligibility::Eligible(c) => c,
+            other => panic!("expected eligible unpacked cp4 catalog, got {other:?}"),
+        };
+        assert!(!cp4_unpacked.is_packed());
+    }
+
+    #[test]
     fn boot_indexed_lookups_match_linear_scans_across_split_and_fused_families() {
         let mk_named = |name: &str,
                         batch: usize,
@@ -4116,6 +4368,95 @@ mod validate_load_plan_index_tests {
             alpha: 1.0,
         };
         assert_eq!(wide.wave_batch(&d5_wide_budget), 512);
+    }
+
+    #[test]
+    fn sa_extended_wave_batch_and_wide_cohort_cap_include_extension_depth() {
+        let inputs = make_abi6_split_inputs();
+        let mk = |name: &str, state_rows: u64| GraphContract {
+            pending_token: None,
+            name: name.into(),
+            kind: SPECULATIVE_KIND,
+            state_rows_per_request: state_rows,
+            draft_cursor_lag: Some(0),
+            inputs: inputs.clone(),
+        };
+        let model = ModelContract {
+            version: 6,
+            vocabulary: 129_280,
+            vision: VisionCapacity::default(),
+            cache: CacheContract {
+                page_tokens: 128,
+                page_tables: vec![PageTableView {
+                    buffer: "page_tables".into(),
+                    page_offset: 0,
+                }],
+                regions: 1,
+            },
+            frontend: FrontendContract::default(),
+            audio: None,
+            graphs: vec![
+                mk("speculative64x1", 1),
+                mk("packed-proposal32x6-drafts5", 6),
+                mk("packed-verify32x16-drafts5-tokens192", 16),
+                mk("packed-verify32x16-drafts5-tokens512", 16),
+            ],
+        };
+        let mut plan = make_abi6_plan_for_widths(256, 16, 16, 5, 256);
+        let push_i32 = |plan: &mut LoadPlan, name: &str, shape: &[u64]| {
+            let cap = shape.iter().product::<u64>() * 4;
+            plan.buffers.push(ember_core::plan::BufferBinding {
+                name: name.to_string(),
+                capacity: cap,
+                dtype: "int32".to_string(),
+                shape: shape.to_vec(),
+                device: None,
+                offset: None,
+                arena_selector: None,
+            });
+        };
+        push_i32(&mut plan, "sa_extension_drafts", &[256, 10]);
+        push_i32(&mut plan, "sa_extension_lengths", &[256]);
+        push_i32(&mut plan, "packed_grammar_drafts", &[256, 5]);
+        let facts = make_abi6_facts(vec![1, 6, 16], 16);
+        let catalog = match SpeculativeCatalog::validate_package(&model, &plan, &facts) {
+            Ok(PackageEligibility::Eligible(c)) => c,
+            other => panic!("expected SA-extended catalog eligible, got {other:?}"),
+        };
+        assert_eq!(catalog.sa_extension_depth(), 10);
+        let raw_d5 = VerificationPolicy {
+            draft_tokens: 5,
+            adaptive: true,
+            max_verification_tokens: 0,
+            alpha: 1.0,
+        };
+        assert_eq!(catalog.max_batch(), 64);
+        assert_eq!(
+            catalog.wave_batch(&raw_d5),
+            32,
+            "D=5 policy must use the D+1+E=16 SA verifier instead of falling back to max_batch"
+        );
+        assert_eq!(
+            catalog.wide_cohort_cap(&raw_d5),
+            32,
+            "wide cohort cap must count the SA-extended verifier width"
+        );
+        // A narrower draft policy (D=2) must NOT admit the D=5 verifier even
+        // though `2 + 1 + 10` is wide: SA extension depth never widens `drafts`.
+        let raw_d2 = VerificationPolicy {
+            draft_tokens: 2,
+            ..raw_d5
+        };
+        assert_eq!(
+            catalog.wide_cohort_cap(&raw_d2),
+            0,
+            "D=2 policy must not admit a drafts=5 SA verifier"
+        );
+        assert_eq!(
+            catalog.wave_batch(&raw_d2),
+            64,
+            "D=2 policy falls back to max_batch when only drafts=5 SA verifiers exist"
+        );
     }
 
     #[test]

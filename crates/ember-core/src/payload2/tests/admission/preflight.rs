@@ -422,6 +422,25 @@ fn a_deployment_without_a_compute_capability_is_refused() {
     assert!(err.to_string().contains("compute capability"), "{err}");
 }
 
+#[test]
+fn wide_deployment_architecture_entries_are_refused_not_aliased() {
+    for (unpacked, values) in [
+        (false, vec![12, 1u64 << 32]),
+        (true, vec![12, (1u64 << 32) + 12]),
+    ] {
+        let err = error(&Opts {
+            architecture: Some(values),
+            architecture_unpacked: unpacked,
+            ..Opts::good()
+        });
+        let message = err.to_string();
+        assert!(
+            message.contains("architecture entry") && message.contains("wider than i32"),
+            "{message}"
+        );
+    }
+}
+
 /// A new export carries its tensor-parallel width only in the preparation
 /// record; that width must still agree with the ranks the deployment signs.
 #[test]

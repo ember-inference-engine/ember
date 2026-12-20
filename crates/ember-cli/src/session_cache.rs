@@ -1373,17 +1373,24 @@ impl SessionIndex {
     /// Longest whole-block prefix of `live` that continues a resident entry.
     ///
     /// `min_suffix_tokens` is an extra exactness margin: the returned hit must
-    /// leave at least that many live tokens after it, on top of the one-token
-    /// rule in [`BlockChain::max_hit_blocks`]. Passing `0` keeps the base
-    /// rule; passing a full block is the DeepSeek L-134-style conservative
-    /// arm. A hit changes the entry's LRU clock.
+    /// leave at least `1 + min_suffix_tokens` live tokens after it (`1` from
+    /// the one-token rule in [`BlockChain::max_hit_blocks`]). Passing `0` keeps
+    /// the base rule; passing a full block is the DeepSeek L-134-style
+    /// conservative arm. Because hits are whole blocks, the maximum reusable
+    /// block count is `(live.tokens() - 1 - min_suffix_tokens) / block_tokens`
+    /// (saturating at zero and bounded by `live.max_hit_blocks()`). A hit
+    /// changes the entry's LRU clock.
     pub fn match_longest(&mut self, live: &BlockChain, min_suffix_tokens: usize) -> Option<Hit> {
         self.stats.misses += 1;
         if live.block_tokens() != self.block_tokens || live.blocks() == 0 {
             return None;
         }
-        let margin_blocks = min_suffix_tokens.div_ceil(self.block_tokens);
-        let cap = live.max_hit_blocks().saturating_sub(margin_blocks);
+        let cap = (live
+            .tokens()
+            .saturating_sub(1)
+            .saturating_sub(min_suffix_tokens)
+            / self.block_tokens)
+            .min(live.max_hit_blocks());
         if cap == 0 {
             return None;
         }
@@ -1763,6 +1770,42 @@ mod tests {
     }
 
     #[test]
+    fn a_non_block_aligned_suffix_margin_keeps_the_longest_legal_hit() {
+        // Exact multiple: 20 tokens = 5 blocks, base max hit leaves one block
+        // (4 tokens). Margins 1..=3 still fit in that suffix, so the hit stays
+        // at 4 blocks; margin 4 needs 5 tokens and drops one block.
+        let mut exact = index(None);
+        exact.insert(1, chain(&ids(0..20), 1), 5, false).unwrap();
+        let exact_live = BlockChain::new(BLOCK, domain(1), &ids(0..20));
+        for margin in 0..=3 {
+            assert_eq!(
+                exact.match_longest(&exact_live, margin).unwrap().blocks,
+                4,
+                "exact multiple margin {margin}"
+            );
+        }
+        assert_eq!(exact.match_longest(&exact_live, 4).unwrap().blocks, 3);
+
+        // Partial tail: 34 tokens = 8 whole blocks + 2 tail tokens. The base
+        // hit leaves those 2 tokens; a margin of 1 still fits, while margin 2
+        // needs at least 3 suffix tokens and drops to 7 blocks (6 tokens).
+        let mut partial = index(None);
+        partial.insert(1, chain(&ids(0..34), 1), 8, false).unwrap();
+        let partial_live = BlockChain::new(BLOCK, domain(1), &ids(0..34));
+        assert_eq!(partial.match_longest(&partial_live, 0).unwrap().blocks, 8);
+        assert_eq!(partial.match_longest(&partial_live, 1).unwrap().blocks, 8);
+        assert_eq!(partial.match_longest(&partial_live, 2).unwrap().blocks, 7);
+
+        // Truncated chain (`hashes.len() < tokens / block_tokens`) stays bounded
+        // by `live.max_hit_blocks()` and never panics out-of-bounds.
+        let mut truncated = BlockChain::new(BLOCK, domain(1), &[]);
+        truncated.append_whole_blocks_from_pair(&ids(0..20), &ids(20..34), 3);
+        assert_eq!(truncated.blocks(), 3);
+        assert_eq!(truncated.tokens(), 34);
+        assert_eq!(partial.match_longest(&truncated, 1).unwrap().blocks, 3);
+    }
+
+    #[test]
     fn a_different_domain_never_matches() {
         let mut index = index(None);
         index.insert(1, chain(&ids(0..8), 1), 2, false).unwrap();
@@ -2071,8 +2114,9 @@ mod tests {
                 toks.push(999_999);
             }
             let live = BlockChain::new(block, dom_a, &toks);
-            let margin = (q % 3) * block;
-            let cap = live.max_hit_blocks().saturating_sub(margin.div_ceil(block));
+            let margin = q % 9;
+            let cap = (live.tokens().saturating_sub(1).saturating_sub(margin) / block)
+                .min(live.max_hit_blocks());
 
             // Compute naive oracle using current index clocks/seqs before mutation.
             let mut oracle: Option<(u64, usize, u64, u64, u32, usize)> = None;
@@ -2578,8 +2622,9 @@ mod tests {
                 }
             } else if op < 65 {
                 let query = &pool[(next_u64() as usize) % pool.len()];
-                let margin = ((next_u64() % 4) as usize) * BLK;
-                let cap = query.max_hit_blocks().saturating_sub(margin.div_ceil(BLK));
+                let margin = (next_u64() as usize) % (4 * BLK);
+                let cap = (query.tokens().saturating_sub(1).saturating_sub(margin) / BLK)
+                    .min(query.max_hit_blocks());
                 let mut best: Option<(u64, usize, u64, u64, u32, usize)> = None;
                 if cap > 0 {
                     for (&cid, entry) in &oracle {

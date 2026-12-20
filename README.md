@@ -14,6 +14,30 @@ for interactive coding agents and high-concurrency agent swarms.
 
 ---
 
+## What's New in `v0.3.1`
+
+- **Host-RAM VMM & Prefix-Cache Stalls Eliminated (`+29.8%` Multi-Agent Fleet Decode):**
+  Eliminates Host-RAM VMM demote/restore step stalls under sustained multi-turn
+  agent concurrency (`3.50 ms` median host step stall, `0` stalls `> 250 ms`
+  during heavy burst; **`3,095 tok/s`** peak multi-agent fleet decode vs
+  `2,384 tok/s` in `v0.3.0`, and `0` VMM tier-migration failures across
+  **110.7 million** live page demotions and promotions over a 4-hour, 52,170-request
+  soak with `0` HTTP errors).
+- **Async Wide P2P Hydration & Async Reply Snapshots:**
+  Overlaps cross-rank KV hydration and Phase-3 reply snapshot bursts off the
+  host critical path with fail-closed `WaveResident` invalidation, owner-pin
+  retention, and DMA-safe rank-verified rollback.
+- **Bounded Engram Gather Pool (`48 → 2` threads/rank) & WaitPredictor Fix:**
+  Cuts host thread/scheduling overhead, eliminates WaitPredictor spin storms,
+  and hardens pinned-DMA lifetimes.
+- **MTP / SA-16 Headroom, Admission, Core Safety & Observability Hardening:**
+  Preserves full SA-16 extension ceilings across split-depth bidding and DP-EP
+  verification, locks down scalar-gate aborts (lock-free CAS), tightens package,
+  protobuf-wire, trust-root, vision, chat, and live Mission Control dashboard
+  guards.
+
+---
+
 ## What's New in `v0.3.0`
 
 - **Live Dual-Mode Switching (Narrow TP4 ↔ Wide DP4-EP4) & Live Lane Rebalancing:**
@@ -60,11 +84,11 @@ Requires only Linux x86-64 (`glibc >= 2.35`, Ubuntu 22.04+) and an NVIDIA GPU
 driver (`libcuda.so.1`). No CUDA toolkit, no Python, no Docker required.
 
 ```sh
-curl -fsSLO https://github.com/ember-inference-engine/ember/releases/download/v0.3.0/ember-v0.3.0-linux-x86_64.tar.gz
-curl -fsSLO https://github.com/ember-inference-engine/ember/releases/download/v0.3.0/SHA256SUMS
+curl -fsSLO https://github.com/ember-inference-engine/ember/releases/download/v0.3.1/ember-v0.3.1-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/ember-inference-engine/ember/releases/download/v0.3.1/SHA256SUMS
 sha256sum -c SHA256SUMS
-tar -xzf ember-v0.3.0-linux-x86_64.tar.gz
-cd ember-v0.3.0-linux-x86_64
+tar -xzf ember-v0.3.1-linux-x86_64.tar.gz
+cd ember-v0.3.1-linux-x86_64
 ```
 
 Serve a signed four-GPU DeepSeek-V4.1-Flash Dual-Catalog DP4-EP4 package from
@@ -86,7 +110,7 @@ Engram tables:
 docker run --rm --gpus all --ipc=host --ulimit memlock=-1 \
   -p 8000:8000 \
   -v /path/to/package-dir:/models:ro \
-  ghcr.io/ember-inference-engine/ember:v0.3.0 \
+  ghcr.io/ember-inference-engine/ember:v0.3.1 \
   serve /models/model.safetensors \
     --publisher /models/publisher.json \
     --max-batch 256 --contract --bind 0.0.0.0 --port 8000

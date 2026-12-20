@@ -594,6 +594,59 @@ pub(crate) fn run_local_state_burst_sweeps<O: LocalStateBurstOps>(
     Ok((bursts, rungs_advanced))
 }
 
+/// Horizontal sweep selection for [`Serving::advance_dp_ep_local_rungs_pipelined`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalRungSweepChoice {
+    /// Run only non-resume state-transfer candidates (`init*`/`restore*`/`snapshot*`)
+    /// in this sweep so restored exact-hit lanes coalesce into a wider batched
+    /// `resume{B}` (`B >= 2`) launch on the next sweep (or so an already-ready
+    /// `resume{B}` cohort keeps its batched LM-head launch separate).
+    StateTransfersOnly,
+    /// Run a ready wide batched `resume{B}` (`B >= 2`) cohort immediately.
+    WideBatchedResume,
+    /// Pipeline all eligible candidates (state transfers + ready `resume*`)
+    /// together behind one single `cuStreamSynchronize`.
+    CombinedBurst,
+}
+
+/// Decide whether a horizontal sweep of `candidates` (`>= 2`) should split
+/// `state_transfers` (`>= 2`) ahead of ready `resume*` lanes or coalesce all
+/// candidates behind one single `cuStreamSynchronize`.
+///
+/// Splitting `state_transfers` ahead of `resume*` only pays off when either:
+/// - at least one state-transfer lane feeds a wide batched `resume{B}` (`B >= 2`)
+///   cohort on the next sweep (`can_batch_wide_resume && transfers_feeding_batched_resume > 0
+///   && resume_count + transfers_feeding_batched_resume >= 2`), or
+/// - an already-ready wide batched `resume{B}` cohort exists (`has_ready_wide_batched_resume`).
+///
+/// Otherwise (e.g. `[init1, init1, resume1]`, `[snapshot1, snapshot1, resume1]`,
+/// or batch-ineligible masked `resume1` lanes), splitting adds a pure wasted
+/// inter-step `cuStreamSynchronize`; returning `CombinedBurst` executes every
+/// candidate in one stream sync.
+#[inline]
+fn select_local_rung_sweep_choice(
+    state_transfer_count: usize,
+    resume_count: usize,
+    transfers_feeding_batched_resume: usize,
+    can_batch_wide_resume: bool,
+    has_ready_wide_batched_resume: bool,
+) -> LocalRungSweepChoice {
+    if state_transfer_count >= 2 {
+        let unlocks_wider_resume = can_batch_wide_resume
+            && transfers_feeding_batched_resume > 0
+            && resume_count.saturating_add(transfers_feeding_batched_resume) >= 2;
+        if resume_count == 0 || unlocks_wider_resume || has_ready_wide_batched_resume {
+            return LocalRungSweepChoice::StateTransfersOnly;
+        }
+        return LocalRungSweepChoice::CombinedBurst;
+    }
+    if has_ready_wide_batched_resume {
+        LocalRungSweepChoice::WideBatchedResume
+    } else {
+        LocalRungSweepChoice::CombinedBurst
+    }
+}
+
 struct PreparedBurstLane {
     lane_idx: usize,
     is_mtp: bool,
@@ -884,6 +937,50 @@ impl Serving {
         Ok(())
     }
 
+    /// Whether executing state-transfer rung `k` (`init*`/`restore*`/`snapshot*`)
+    /// on `live` immediately exposes a wide batched `resume{B}`-eligible rung at
+    /// `k + 1` on the very next sweep.
+    fn state_transfer_feeds_wide_batched_resume(
+        &self,
+        live: &Live,
+        is_mtp: bool,
+        k: usize,
+    ) -> bool {
+        if !is_mtp
+            || live.done
+            || live.restore_refused()
+            || live.host_return_pending()
+            || self.grammar.is_some()
+            || live.grammar.is_some()
+            || live.logprobs.is_some()
+            || live
+                .native
+                .as_ref()
+                .and_then(|native| native.mask.as_deref())
+                .is_some()
+        {
+            return false;
+        }
+        let Some(state) = live.mtp_prefill.as_ref() else {
+            return false;
+        };
+        let next_k = k.saturating_add(1);
+        if state.media || next_k != state.last_prefill {
+            return false;
+        }
+        let Some(next_report) = state.reports.get(next_k) else {
+            return false;
+        };
+        let graph_index = self.dp_ep_graph_index();
+        let is_local_resume = !graph_index.is_collective(&next_report.graph)
+            && !graph_index.is_state_transfer(&next_report.graph)
+            && graph_index.is_local_resume(&next_report.graph);
+        drop(graph_index);
+        is_local_resume
+            && state.engram_rows.get(next_k).copied().unwrap_or(0) == 0
+            && !self.engram_consumes(&next_report.graph)
+    }
+
     /// Advance leading purely rank-local state-transfer and exact-resume rungs
     /// (`init*`, `restore*`, `snapshot*`, wide MTP `resume*`) across all active
     /// local lanes, stream-pipelining `M >= 2` state-transfer lanes behind one
@@ -922,29 +1019,56 @@ impl Serving {
                 .copied()
                 .filter(|&(_, _, _, is_resume)| !is_resume)
                 .collect();
-            // Advance state transfers (`init*`/`restore*`/`snapshot*`) first
-            // whenever `>= 2` exist so restored exact-hit lanes coalesce into
-            // one wider `resume{B}` cohort on the very next sweep.
-            if state_transfers.len() >= 2 {
-                if !self.run_one_local_state_burst(lives, &state_transfers)? {
-                    break;
-                }
-                continue;
-            }
             let resume_indices: Vec<usize> = candidates
                 .iter()
                 .filter_map(|&(lane_idx, _, _, is_resume)| is_resume.then_some(lane_idx))
                 .collect();
-            if resume_indices.len() >= 2 && !self.prefill_upload.is_unsynced() {
-                if let Some((graph, cohort)) =
-                    self.select_wide_batched_resume_cohort(lives, &resume_indices)
-                {
+            let can_batch_wide_resume = !self.prefill_upload.is_unsynced()
+                && self
+                    .dp_ep_graph_index()
+                    .select_wide_batched_resume(2)
+                    .is_some();
+            let wide_resume_cohort = (resume_indices.len() >= 2 && can_batch_wide_resume)
+                .then(|| self.select_wide_batched_resume_cohort(lives, &resume_indices))
+                .flatten();
+            let transfers_feeding_batched_resume = if state_transfers.len() >= 2
+                && !resume_indices.is_empty()
+                && can_batch_wide_resume
+                && wide_resume_cohort.is_none()
+            {
+                state_transfers
+                    .iter()
+                    .filter(|&&(lane_idx, is_mtp, k, _)| {
+                        self.state_transfer_feeds_wide_batched_resume(&lives[lane_idx], is_mtp, k)
+                    })
+                    .count()
+            } else {
+                0
+            };
+            match select_local_rung_sweep_choice(
+                state_transfers.len(),
+                resume_indices.len(),
+                transfers_feeding_batched_resume,
+                can_batch_wide_resume,
+                wide_resume_cohort.is_some(),
+            ) {
+                LocalRungSweepChoice::StateTransfersOnly => {
+                    if !self.run_one_local_state_burst(lives, &state_transfers)? {
+                        break;
+                    }
+                    continue;
+                }
+                LocalRungSweepChoice::WideBatchedResume => {
+                    let (graph, cohort) =
+                        wide_resume_cohort.expect("WideBatchedResume requires selected cohort");
                     self.run_wide_batched_resume_cohort(lives, &graph, &cohort)?;
                     continue;
                 }
-            }
-            if !self.run_one_local_state_burst(lives, &candidates)? {
-                break;
+                LocalRungSweepChoice::CombinedBurst => {
+                    if !self.run_one_local_state_burst(lives, &candidates)? {
+                        break;
+                    }
+                }
             }
         }
         // Drain any remaining single-lane (`M == 1`), deterministic, replay, or
@@ -3094,5 +3218,151 @@ mod tests {
                 .collect()
         };
         assert_eq!(replay(&arena_sym), replay(&arena_mat));
+    }
+
+    #[test]
+    fn local_rung_sweep_choice_coalesces_mixed_transfers_and_unbatchable_resumes_into_one_sync() {
+        // Mixed `[init1, init1, resume1]` or `[snapshot1, snapshot1, resume1]`
+        // where zero transfers feed a batched `resume{B}`: must coalesce into
+        // ONE `CombinedBurst` (1 `cuStreamSynchronize` instead of 2).
+        assert_eq!(
+            select_local_rung_sweep_choice(2, 1, 0, true, false),
+            LocalRungSweepChoice::CombinedBurst
+        );
+        // Mixed `[init1, init1, resume1_A, resume1_B]` where ready resumes are
+        // ineligible for wide `resume{B}` (e.g. masked or incompatible sampling):
+        // must coalesce into ONE `CombinedBurst`.
+        assert_eq!(
+            select_local_rung_sweep_choice(2, 2, 0, true, false),
+            LocalRungSweepChoice::CombinedBurst
+        );
+        // Same when the package has no `resume{B}` (`B >= 2`) or upload unsynced.
+        assert_eq!(
+            select_local_rung_sweep_choice(2, 2, 2, false, false),
+            LocalRungSweepChoice::CombinedBurst
+        );
+
+        // When a `restore1` lane feeds a wide batched `resume{B}` on the next
+        // sweep (e.g. `[init1, restore1->resume1, resume1]`), keep `StateTransfersOnly`
+        // so both exact-hit lanes coalesce into `resume2` next sweep.
+        assert_eq!(
+            select_local_rung_sweep_choice(2, 1, 1, true, false),
+            LocalRungSweepChoice::StateTransfersOnly
+        );
+        // When `>= 2` ready compatible `resume` lanes already form a `resume{B}`
+        // cohort, keep `StateTransfersOnly` first so `resume{B}` batches its LM head.
+        assert_eq!(
+            select_local_rung_sweep_choice(2, 2, 0, true, true),
+            LocalRungSweepChoice::StateTransfersOnly
+        );
+        // Pure state transfers (`resume_count == 0`): unchanged single sweep.
+        assert_eq!(
+            select_local_rung_sweep_choice(3, 0, 0, true, false),
+            LocalRungSweepChoice::StateTransfersOnly
+        );
+        // Single transfer + ready `resume{B}` cohort: preserves `WideBatchedResume`.
+        assert_eq!(
+            select_local_rung_sweep_choice(1, 2, 0, true, true),
+            LocalRungSweepChoice::WideBatchedResume
+        );
+        // Single transfer + single resume: combined single-sync burst.
+        assert_eq!(
+            select_local_rung_sweep_choice(1, 1, 1, true, false),
+            LocalRungSweepChoice::CombinedBurst
+        );
+    }
+
+    #[test]
+    fn state_transfer_feeds_wide_batched_resume_distinguishes_restore_resume_from_cold_init() {
+        let mut serving = crate::serve::tests::replay_serving(false, &[], false);
+        let mk_contract = |name: &str, kind: u64| ember_core::GraphContract {
+            pending_token: None,
+            name: name.to_string(),
+            kind,
+            state_rows_per_request: 1,
+            draft_cursor_lag: None,
+            inputs: Vec::new(),
+        };
+        serving.contracts.model.graphs = vec![
+            mk_contract("init1", crate::contract_stage::kind::INIT),
+            mk_contract("restore1", crate::contract_stage::kind::RESTORE),
+            mk_contract("snapshot1", crate::contract_stage::kind::SNAPSHOT),
+            mk_contract("resume1", crate::contract_stage::kind::RESUME),
+            mk_contract("prefill128", crate::contract_stage::kind::PREFILL),
+        ];
+        let mk_report = |graph: &str, sample: bool| crate::contract_stage::Report {
+            graph: graph.to_string(),
+            bytes: 0,
+            skipped: Vec::new(),
+            sample,
+            pending_input: false,
+            prompt_start: 0,
+            prompt_end: 0,
+            frame: 0,
+            sequence: 1,
+            boundary: None,
+        };
+        let mk_lane = |graphs: &[(&str, bool)], last_prefill: usize| {
+            let (conn, _client) = crate::serve::tests::pair();
+            let mut lane = crate::serve::tests::test_live(conn);
+            let resume = lane.resume;
+            lane.mtp_prefill = Some(Box::new(MtpPrefillState {
+                frame: ember_core::Frame::default(),
+                local_launches: Default::default(),
+                reports: graphs.iter().map(|&(g, s)| mk_report(g, s)).collect(),
+                next: 0,
+                last_prefill,
+                resume,
+                slot: 0,
+                state_slot: 0,
+                execution_rows: 1,
+                prompt_len: 128,
+                budget: 16,
+                eos: EosPolicy::default(),
+                host_stop: false,
+                cache_boundary: 0,
+                admission: None,
+                first_token: -1,
+                engram_rows: vec![0; graphs.len()],
+                prearmed: None,
+                whole_ladder: false,
+                cohort: 1,
+                hit_refused: false,
+                refusal: None,
+                media: false,
+                published: None,
+                page_table_window_len: 4,
+                virtual_transfers: Default::default(),
+            }));
+            lane
+        };
+
+        // Cold `init1 -> prefill128` does NOT feed a batched `resume{B}`.
+        let cold = mk_lane(&[("init1", false), ("prefill128", true)], 1);
+        assert!(!serving.state_transfer_feeds_wide_batched_resume(&cold, true, 0));
+
+        // Post-prefill `snapshot1` (no `k + 1`) does NOT feed a batched `resume{B}`.
+        let snap = mk_lane(&[("snapshot1", false)], 0);
+        assert!(!serving.state_transfer_feeds_wide_batched_resume(&snap, true, 0));
+
+        // Exact-hit `restore1 -> resume1` DOES feed a batched `resume{B}` even
+        // while `page_table_window_len > 0` (cleared when `restore1` executes).
+        let mut hit = mk_lane(&[("restore1", false), ("resume1", true)], 1);
+        assert!(serving.state_transfer_feeds_wide_batched_resume(&hit, true, 0));
+
+        // Dense lane, logprobs, and media lanes cannot join wide batched `resume{B}`.
+        assert!(!serving.state_transfer_feeds_wide_batched_resume(&hit, false, 0));
+        hit.logprobs = Some(ChatLogprobRequest {
+            plan: ember_core::LogprobPlan {
+                top: 1,
+                selection: false,
+            },
+            tokens_as_token_ids: false,
+            logprob_token_ids: Vec::new(),
+        });
+        assert!(!serving.state_transfer_feeds_wide_batched_resume(&hit, true, 0));
+        hit.logprobs = None;
+        hit.mtp_prefill.as_mut().unwrap().media = true;
+        assert!(!serving.state_transfer_feeds_wide_batched_resume(&hit, true, 0));
     }
 }

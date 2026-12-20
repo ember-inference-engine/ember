@@ -186,14 +186,38 @@ pub(crate) const CACHE_ACTIVE_WINDOW_MS: u64 = 60_000;
 /// demote back to tier 0 past this window and reclaim in ordinary LRU order.
 pub(crate) const CACHE_PROTECTED_WINDOW_MS: u64 = 240_000;
 
+/// Whether a checkpoint with `last_active_ms` is inside the active window at
+/// `now_ms`.
+#[inline]
+fn cache_entry_active_at(last_active_ms: u64, now_ms: u64) -> bool {
+    last_active_ms != 0 && now_ms.saturating_sub(last_active_ms) < CACHE_ACTIVE_WINDOW_MS
+}
+
 /// Whether `entry` was touched inside the active window at `now_ms`.
 ///
 /// `last_active_ms == 0` is a fixture or a pre-clock entry; it ranks as old so
 /// the deterministic LRU tests keep their order.
 #[inline]
 pub(crate) fn cache_entry_active(entry: &CachedPrefix, now_ms: u64) -> bool {
-    entry.last_active_ms != 0
-        && now_ms.saturating_sub(entry.last_active_ms) < CACHE_ACTIVE_WINDOW_MS
+    cache_entry_active_at(entry.last_active_ms, now_ms)
+}
+
+/// Eviction-protection tier of `entry` evaluated at `last_active_ms` relative
+/// to `now_ms`.
+#[inline]
+fn cache_entry_protection_tier_at(entry: &CachedPrefix, last_active_ms: u64, now_ms: u64) -> u8 {
+    if last_active_ms == 0 || now_ms.saturating_sub(last_active_ms) >= CACHE_PROTECTED_WINDOW_MS {
+        return 0;
+    }
+    if entry.is_shared_or_forked() {
+        3
+    } else if entry.is_reused() {
+        2
+    } else if entry.parent_slot().is_some() {
+        1
+    } else {
+        0
+    }
 }
 
 /// Eviction-protection tier of `entry` at `now_ms`:
@@ -214,22 +238,40 @@ pub(crate) fn cache_entry_active(entry: &CachedPrefix, now_ms: u64) -> bool {
 /// it intentionally demotes to tier `0` so retired system prompts from past
 /// workloads reclaim cleanly in ordinary LRU order instead of pinning VRAM
 /// indefinitely.
+#[cfg(test)]
 #[inline]
 pub(crate) fn cache_entry_protection_tier(entry: &CachedPrefix, now_ms: u64) -> u8 {
-    if entry.last_active_ms == 0
-        || now_ms.saturating_sub(entry.last_active_ms) >= CACHE_PROTECTED_WINDOW_MS
-    {
-        return 0;
-    }
-    if entry.is_shared_or_forked() {
-        3
-    } else if entry.is_reused() {
-        2
-    } else if entry.parent_slot().is_some() {
-        1
-    } else {
+    cache_entry_protection_tier_at(entry, entry.last_active_ms, now_ms)
+}
+
+/// Canonical eviction priority key for `entry` evaluated with an explicit
+/// `effective_last_active_ms` (e.g. `max(entry.last_active_ms, hottest_descendant_active_ms)`
+/// for VMM tiering of interior chain ancestors).
+#[inline]
+pub(crate) fn idle_victim_rank_with_effective_active(
+    entry: &CachedPrefix,
+    effective_last_active_ms: u64,
+    now_ms: u64,
+    ctx: &super::gdsf::EvictionContext<'_>,
+) -> (bool, u8, bool, u8, u64, u64, i64) {
+    let gdsf = if effective_last_active_ms == 0 {
         0
-    }
+    } else {
+        super::gdsf::gdsf_value_band_live(
+            entry,
+            now_ms.saturating_sub(effective_last_active_ms),
+            ctx,
+        )
+    };
+    (
+        !entry.is_reply(),
+        cache_entry_protection_tier_at(entry, effective_last_active_ms, now_ms),
+        cache_entry_active_at(effective_last_active_ms, now_ms),
+        gdsf,
+        entry.last_used,
+        entry.seq,
+        entry.slot,
+    )
 }
 
 /// Canonical eviction priority key for an idle leaf checkpoint with optional
@@ -249,15 +291,7 @@ pub(crate) fn idle_victim_rank_with(
     now_ms: u64,
     ctx: &super::gdsf::EvictionContext<'_>,
 ) -> (bool, u8, bool, u8, u64, u64, i64) {
-    (
-        !entry.is_reply(),
-        cache_entry_protection_tier(entry, now_ms),
-        cache_entry_active(entry, now_ms),
-        super::gdsf::gdsf_value_band(entry, now_ms, ctx),
-        entry.last_used,
-        entry.seq,
-        entry.slot,
-    )
+    idle_victim_rank_with_effective_active(entry, entry.last_active_ms, now_ms, ctx)
 }
 
 /// Canonical eviction priority key for an idle leaf checkpoint without
@@ -730,6 +764,216 @@ pub(crate) fn take_idle_victims_for_pages_with(
     // Compact survivors in-place through the existing `VecDeque` ring buffer:
     // each iteration pops before pushing, so `cached` never reallocates or
     // triggers `mmap`/`munmap` churn while preserving exact survivor order.
+    let mut slots: Vec<Option<CachedPrefix>> = (0..removed_count).map(|_| None).collect();
+    for &r in &rank {
+        let entry = cached.pop_front().expect("len entries present");
+        if r == NO_IDX {
+            cached.push_back(entry);
+        } else {
+            slots[r as usize] = Some(entry);
+        }
+    }
+    Some(
+        slots
+            .into_iter()
+            .map(|slot| slot.expect("every eviction rank was filled"))
+            .collect(),
+    )
+}
+
+#[inline]
+fn entry_own_host_vmm_pages(
+    entry: &CachedPrefix,
+    vram_boundary: u64,
+    total_capacity: u64,
+) -> usize {
+    entry.lease.as_ref().map_or(0, |lease| {
+        lease
+            .pages()
+            .iter()
+            .filter(|&&pid| pid >= vram_boundary && pid < total_capacity)
+            .count()
+    })
+}
+
+/// Remove idle leaf victims whose dropped leases free `HostVmm` pages
+/// (`vram_boundary <= pid < total_capacity`), preferring leaves that directly
+/// own `HostVmm` pages in [`idle_victim_index_with`] coldness order (and only
+/// peeling idle children off unblocked `HostVmm` parents when no direct
+/// `HostVmm` leaf remains), until at least `need_host_vmm_pages` Host-VMM
+/// pages are returned or no eligible leaf remains.
+///
+/// Pure-VRAM chains, active/shared/rewriting entries, `excluded_slots`, and
+/// any ancestor of a blocked entry are never selected.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn take_idle_host_vmm_victims_for_pages_with(
+    cached: &mut std::collections::VecDeque<CachedPrefix>,
+    need_host_vmm_pages: usize,
+    vram_boundary: u64,
+    total_capacity: u64,
+    excluded_slots: &[i64],
+    now_ms: u64,
+    ctx: &super::gdsf::EvictionContext<'_>,
+) -> Option<Vec<CachedPrefix>> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let len = cached.len();
+    if need_host_vmm_pages == 0 || len == 0 || vram_boundary >= total_capacity {
+        return Some(Vec::new());
+    }
+    if len >= u32::MAX as usize {
+        return None;
+    }
+
+    const NO_IDX: u32 = u32::MAX;
+
+    let mut own_host_vmm = vec![0usize; len];
+    let mut any_host_vmm = false;
+    let mut slot_to_idx: index::SlotMap<u32> =
+        index::SlotMap::with_capacity_and_hasher(len, index::SlotBuildHasher::default());
+    for (idx, entry) in cached.iter().enumerate() {
+        if slot_to_idx.insert(entry.slot, idx as u32).is_some() {
+            return None;
+        }
+        let own = entry_own_host_vmm_pages(entry, vram_boundary, total_capacity);
+        own_host_vmm[idx] = own;
+        if own > 0 {
+            any_host_vmm = true;
+        }
+    }
+    if !any_host_vmm {
+        return Some(Vec::new());
+    }
+
+    let mut child_count = vec![0u32; len];
+    let mut parent_idx = vec![NO_IDX; len];
+    let mut blocked = vec![false; len];
+    // The unique-slot map already covers every resident, so protecting a
+    // chain costs one probe per exclusion, not one chain walk per resident.
+    for slot in excluded_slots {
+        if let Some(&idx) = slot_to_idx.get(slot) {
+            blocked[idx as usize] = true;
+        }
+    }
+    for (idx, entry) in cached.iter().enumerate() {
+        if entry.in_use || entry.shared_readers > 0 || entry.row_reuse_inflight {
+            blocked[idx] = true;
+        }
+        if let Some(parent_slot) = entry.parent_slot() {
+            if let Some(&pidx) = slot_to_idx.get(&parent_slot) {
+                parent_idx[idx] = pidx;
+                child_count[pidx as usize] = child_count[pidx as usize].saturating_add(1);
+            }
+        }
+    }
+    // Propagate `blocked` upward so ancestors of pinned/excluded nodes cannot
+    // be unlocked or targeted by peeling their idle siblings.
+    for idx in 0..len {
+        if !blocked[idx] {
+            continue;
+        }
+        let mut cur = parent_idx[idx];
+        while cur != NO_IDX {
+            let p = cur as usize;
+            if blocked[p] {
+                break;
+            }
+            blocked[p] = true;
+            cur = parent_idx[p];
+        }
+    }
+
+    // Memoize whether evicting `idx` directly frees `HostVmm` pages or unlocks
+    // an unblocked ancestor that owns `HostVmm` pages.
+    // 0 = unvisited, 1 = false (or visiting cycle guard), 2 = true.
+    let mut unlock_state = vec![0u8; len];
+    let mut walk_stack: Vec<usize> = Vec::with_capacity(8);
+    for idx in 0..len {
+        if unlock_state[idx] != 0 {
+            continue;
+        }
+        walk_stack.clear();
+        let mut cur = idx;
+        let result = loop {
+            if blocked[cur] {
+                break 1u8;
+            }
+            if own_host_vmm[cur] > 0 {
+                break 2u8;
+            }
+            if unlock_state[cur] != 0 {
+                break unlock_state[cur];
+            }
+            // Mark as visiting (1) to guard against synthetic parent cycles.
+            unlock_state[cur] = 1;
+            walk_stack.push(cur);
+            let p = parent_idx[cur];
+            if p == NO_IDX {
+                break 1u8;
+            }
+            cur = p as usize;
+        };
+        for node in walk_stack.drain(..) {
+            unlock_state[node] = result;
+        }
+        if unlock_state[idx] == 0 {
+            unlock_state[idx] = result;
+        }
+    }
+
+    // Order direct `HostVmm` leaves (`own_host_vmm > 0`, key `false`) strictly
+    // ahead of indirect pure-VRAM children (`own_host_vmm == 0`, key `true`),
+    // preserving exact `IdleVictimKey` coldness priority within each group.
+    let mut leaves: Vec<Reverse<(bool, IdleVictimKey)>> = Vec::with_capacity(len);
+    for (idx, entry) in cached.iter().enumerate() {
+        if child_count[idx] == 0 && unlock_state[idx] == 2 {
+            leaves.push(Reverse((
+                own_host_vmm[idx] == 0,
+                IdleVictimKey::from_entry(entry, now_ms, ctx, idx),
+            )));
+        }
+    }
+    if leaves.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut heap = BinaryHeap::from(leaves);
+
+    let mut rank = vec![NO_IDX; len];
+    let mut removed_count = 0usize;
+    let mut sole_removed = usize::MAX;
+    let mut freed_host_vmm = 0usize;
+    while freed_host_vmm < need_host_vmm_pages {
+        let Some(Reverse((_, victim))) = heap.pop() else {
+            break;
+        };
+        let idx = victim.index as usize;
+        rank[idx] = removed_count as u32;
+        sole_removed = idx;
+        removed_count += 1;
+        freed_host_vmm = freed_host_vmm.saturating_add(own_host_vmm[idx]);
+        let pidx = parent_idx[idx];
+        if pidx != NO_IDX {
+            let pidx = pidx as usize;
+            child_count[pidx] -= 1;
+            if child_count[pidx] == 0 && unlock_state[pidx] == 2 {
+                heap.push(Reverse((
+                    own_host_vmm[pidx] == 0,
+                    IdleVictimKey::from_entry(&cached[pidx], now_ms, ctx, pidx),
+                )));
+            }
+        }
+    }
+
+    if removed_count == 0 {
+        return Some(Vec::new());
+    }
+    if removed_count == 1 {
+        return Some(vec![cached
+            .remove(sole_removed)
+            .expect("selected victim index is in bounds")]);
+    }
+
     let mut slots: Vec<Option<CachedPrefix>> = (0..removed_count).map(|_| None).collect();
     for &r in &rank {
         let entry = cached.pop_front().expect("len entries present");

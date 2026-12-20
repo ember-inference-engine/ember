@@ -376,3 +376,36 @@ fn archive_lru_companion_cache_and_binary_search_handle_eviction_straddling_and_
         let err = package.read_asset("tokenizer").unwrap_err().to_string();
         assert!(err.contains("holds 11 bytes"), "{err}");
     }
+
+    #[test]
+    fn archive_layout_refuses_companion_names_that_escape_the_package_directory() {
+        for name in [
+            "../outside.safetensors",
+            "/etc/passwd",
+            "sub/part.safetensors",
+            "..\\part.safetensors",
+            ".",
+            "..",
+        ] {
+            let layout = serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "files": {"": [[4u64, name]]},
+            }))
+            .unwrap();
+            let err = Archive::parse(&layout).expect_err(name);
+            let msg = err.to_string();
+            assert!(
+                msg.contains("escapes the package directory")
+                    && msg.contains(&format!("{name:?}")),
+                "{name:?}: {msg}"
+            );
+        }
+        for name in ["part.safetensors", ""] {
+            let layout = serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "files": {"": [[4u64, name]]},
+            }))
+            .unwrap();
+            Archive::parse(&layout).unwrap_or_else(|e| panic!("{name:?} must parse: {e}"));
+        }
+    }

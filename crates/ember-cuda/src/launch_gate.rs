@@ -938,6 +938,9 @@ impl LaunchGate {
     }
 
     pub fn note_copy_graph(&self, rank: usize, graph: &str, peer: bool) {
+        if rank >= self.degree {
+            return;
+        }
         let mut catalog = self.copy_catalog.lock().unwrap_or_else(|e| e.into_inner());
         let ranks = catalog
             .entry(graph.to_owned())
@@ -1689,7 +1692,7 @@ impl LaunchGate {
     pub fn failure_open(&self) -> bool {
         self.state
             .lock()
-            .map(|state| state.failed.is_some())
+            .map(|state| state.failed.is_some() && state.aborted.is_none())
             .unwrap_or(true)
     }
 
@@ -1890,6 +1893,18 @@ mod launch_gate_tests {
         gate.note_copy_graph(1, "peer", false);
         gate.note_copy_graph(0, "peer", false);
         assert!(gate.mailbox_needs_sm("peer"));
+    }
+
+    #[test]
+    fn note_copy_graph_ignores_out_of_range_rank() {
+        let gate = LaunchGate::new(2, GENEROUS);
+        let version = gate.copy_catalog_version();
+        gate.note_copy_graph(2, "ghost", true);
+        gate.note_copy_graph(usize::MAX, "ghost", false);
+        assert_eq!(gate.copy_catalog_version(), version);
+        gate.note_copy_graph(0, "ok", false);
+        gate.note_copy_graph(1, "ok", false);
+        assert!(!gate.mailbox_needs_sm("ok"));
     }
 
     #[test]
@@ -2236,6 +2251,20 @@ mod launch_gate_tests {
             typed(gate.wait(2, at(7, 3, "decode1"), one_lane).unwrap_err()),
             LaunchGateError::Aborted(_)
         ));
+    }
+
+    /// A terminal abort cannot leave a failed generation open for a rank to
+    /// take: no later wait can take it because the gate returns `Aborted` first.
+    #[test]
+    fn an_abort_closes_the_open_failed_generation() {
+        let (gate, _) = three_ranks_with_an_open_failure();
+        assert!(gate.failure_open());
+        gate.abort("rank 2 failed its launch");
+        assert!(gate.is_aborted());
+        assert!(
+            !gate.failure_open(),
+            "a terminal abort cannot still be waiting for a rank to take the failed entry"
+        );
     }
 
     /// Only a disagreement at one shared entry is wave-scoped.

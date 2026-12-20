@@ -1884,6 +1884,28 @@ fn health_reports_the_engram_warm_state() {
     assert_eq!(value["engram_warm"]["resident_bytes"], 512);
 }
 
+/// A `HEAD /health` probe carries the exact GET headers (status, content
+/// length, CORS) and no body.
+#[test]
+fn head_health_answers_with_get_headers_and_no_body() {
+    static PENDING: AtomicUsize = AtomicUsize::new(0);
+    static DRAIN: super::super::drain::Drain = super::super::drain::Drain::new(&PENDING);
+    let mut config = probe_config(
+        Arc::new(MetricsSnapshot::default()),
+        vec!["http://ui.example".to_string()],
+    );
+    config.drain = &DRAIN;
+    let headers = "Origin: http://ui.example\r\n";
+    let get = health_response_with("GET", "/health", headers, &config, None).expect("GET health");
+    let head =
+        health_response_with("HEAD", "/health", headers, &config, None).expect("HEAD health");
+    let (get_head, get_body) = get.split_once("\r\n\r\n").expect("GET head block");
+    let (head_head, head_body) = head.split_once("\r\n\r\n").expect("HEAD head block");
+    assert_eq!(head_head, get_head, "HEAD must carry GET's headers verbatim");
+    assert!(!get_body.is_empty(), "GET health has a JSON body");
+    assert!(head_body.is_empty(), "HEAD health must not write a body");
+}
+
 /// In a four-rank world every front answers `/health` itself, so the four
 /// polls sample the shared warm at different instants. The bodies differ
 /// in bytes and can straddle the finish; the world comparator must agree,
@@ -1945,7 +1967,7 @@ fn four_rank_health_warm_views_agree_through_the_world_compare() {
 fn a_broken_metrics_snapshot_answers_500() {
     let snapshot = Arc::new(MetricsSnapshot::default());
     snapshot.publish("a_series 1\n".to_string(), "{not json".to_string());
-    let config = probe_config(snapshot, Vec::new());
+    let config = probe_config(snapshot, vec!["http://ui.example".to_string()]);
     let running = crate::engram_resident::EngramResidentCounters {
         active: true,
         state: "running",
@@ -1955,11 +1977,25 @@ fn a_broken_metrics_snapshot_answers_500() {
         locked_bytes: 0,
         ..crate::engram_resident::EngramResidentCounters::default()
     };
-    let response = metrics_response_with("GET", "/metrics?format=json", "", &config, running)
-        .expect("the front answers the broken document");
+    let response = metrics_response_with(
+        "GET",
+        "/metrics?format=json",
+        "Origin: http://ui.example\r\n",
+        &config,
+        running,
+    )
+    .expect("the front answers the broken document");
     assert!(
         response.starts_with("HTTP/1.1 500 Internal Server Error\r\n"),
         "{response}"
+    );
+    assert!(
+        response.contains("Access-Control-Allow-Origin: http://ui.example\r\n"),
+        "the 500 keeps the origin grant: {response}"
+    );
+    assert!(
+        response.contains("Vary: Origin\r\n"),
+        "the 500 keeps Vary: Origin: {response}"
     );
     assert!(
         response.ends_with("metrics snapshot unavailable\n"),
@@ -2097,6 +2133,28 @@ fn four_rank_fronts_answer_metrics_while_a_wave_lane_holds_dispatch() {
         assert!(
             head.starts_with("HTTP/1.1 200 OK"),
             "rank {rank}: health was queued behind the wave: {head}"
+        );
+
+        let (head_head, head_body) =
+            probe_head(*addr, "HEAD /health HTTP/1.1\r\nHost: test\r\n\r\n");
+        assert!(
+            head_head.starts_with("HTTP/1.1 200 OK"),
+            "rank {rank}: HEAD health was queued behind the wave: {head_head}"
+        );
+        assert!(
+            head_head.contains("Content-Type: application/json"),
+            "rank {rank}: HEAD health lost its content type: {head_head}"
+        );
+        assert!(
+            header(&head_head, "Content-Length")
+                .and_then(|value| value.parse::<usize>().ok())
+                .is_some_and(|len| len > 0),
+            "rank {rank}: HEAD health lost GET's Content-Length: {head_head}"
+        );
+        assert!(head_body.is_empty(), "rank {rank}: HEAD health wrote a body");
+        assert!(
+            rx.try_recv().is_err(),
+            "rank {rank}: HEAD health took a dispatch slot"
         );
 
         // A republish is visible at once; the front renders nothing.
@@ -3139,4 +3197,25 @@ fn bench_front_simd_header_and_epoll_wakeup_ab() {
             poll_ns / epoll_ns.max(1e-6)
         );
     }
+}
+
+/// A broken pre-rendered JSON snapshot must answer 500 even when no live
+/// Engram/VMM append forces a parse; otherwise a scrape receives 200 with an
+/// unparseable JSON body.
+#[test]
+fn a_broken_metrics_snapshot_answers_500_without_live_appends() {
+    let snapshot = Arc::new(MetricsSnapshot::default());
+    snapshot.publish("a_series 1\n".to_string(), "{not json".to_string());
+    let config = probe_config(snapshot, Vec::new());
+    let inactive = crate::engram_resident::EngramResidentCounters::default();
+    let response = metrics_response_with("GET", "/metrics?format=json", "", &config, inactive)
+        .expect("the front answers the broken document");
+    assert!(
+        response.starts_with("HTTP/1.1 500 Internal Server Error\r\n"),
+        "{response}"
+    );
+    assert!(
+        response.ends_with("metrics snapshot unavailable\n"),
+        "{response}"
+    );
 }

@@ -83,6 +83,15 @@ struct ExchangeState<T> {
     completed: Option<Arc<Vec<T>>>,
 }
 
+/// Remove a rank's still-pending input when its wait is abandoned. Without
+/// this, a non-fatal caller retry hits `duplicate arrival` forever while the
+/// other ranks can complete the abandoned epoch using the withdrawn value.
+fn withdraw_pending_slot<T>(slots: &mut [Option<T>], arrived: &mut usize, rank: usize) {
+    if slots[rank].take().is_some() {
+        *arrived = arrived.saturating_sub(1);
+    }
+}
+
 impl<T> ShadowRankExchange<T> {
     fn new(world_size: usize, timeout: Duration) -> Self {
         let w = world_size.max(1);
@@ -135,10 +144,14 @@ impl<T> ShadowRankExchange<T> {
         let deadline = Instant::now() + self.timeout;
         while st.completed_epoch < my_epoch {
             if aborted() {
+                let state = &mut *st;
+                withdraw_pending_slot(&mut state.slots, &mut state.arrived, rank);
                 bail!("shadow_refresh exchange aborted on rank {rank} while waiting for peers");
             }
             let now = Instant::now();
             if now >= deadline {
+                let state = &mut *st;
+                withdraw_pending_slot(&mut state.slots, &mut state.arrived, rank);
                 bail!(
                     "shadow_refresh exchange timed out on rank {rank} after {:?} (epoch {my_epoch})",
                     self.timeout
@@ -234,10 +247,14 @@ impl<T, R> ShadowReduceExchange<T, R> {
         let deadline = Instant::now() + self.timeout;
         while st.completed_epoch < my_epoch {
             if aborted() {
+                let state = &mut *st;
+                withdraw_pending_slot(&mut state.slots, &mut state.arrived, rank);
                 bail!("shadow_refresh reduce aborted on rank {rank} while waiting for peers");
             }
             let now = Instant::now();
             if now >= deadline {
+                let state = &mut *st;
+                withdraw_pending_slot(&mut state.slots, &mut state.arrived, rank);
                 bail!(
                     "shadow_refresh reduce timed out on rank {rank} after {:?} (epoch {my_epoch})",
                     self.timeout
@@ -567,8 +584,10 @@ impl ShadowRefreshCoordinator {
                     patch.rank,
                     &patch.quiesced_table,
                 )?;
-                device.upload_table(stream, va, &bytes)?;
+                // Record before upload: a sync failure after the H2D copy lands
+                // still leaves this patch mutated on device and requiring rollback.
                 my_quiesced.push(patch);
+                device.upload_table(stream, va, &bytes)?;
             }
             Ok(())
         })()
@@ -650,8 +669,10 @@ impl ShadowRefreshCoordinator {
                     patch.rank,
                     &patch.shadow_local_expert_id,
                 )?;
-                device.upload_table(stream, va, &bytes)?;
+                // Record before upload: a sync failure after the H2D copy lands
+                // still leaves this patch mutated on device and requiring rollback.
                 my_uploaded.push((patch.layer, patch.rank));
+                device.upload_table(stream, va, &bytes)?;
             }
             Ok(())
         })()
@@ -791,6 +812,8 @@ mod tests {
         fail_phase1_rank: Option<usize>,
         fail_phase3_rank: Option<usize>,
         fail_phase0_rank: Option<usize>,
+        fail_phase3_post_copy_rank: Option<usize>,
+        fail_phase0_post_copy_rank: Option<usize>,
         p2p_ops: Mutex<usize>,
     }
 
@@ -838,6 +861,8 @@ mod tests {
                 fail_phase1_rank: None,
                 fail_phase3_rank: None,
                 fail_phase0_rank: None,
+                fail_phase3_post_copy_rank: None,
+                fail_phase0_post_copy_rank: None,
                 p2p_ops: Mutex::new(0),
             })
         }
@@ -931,6 +956,18 @@ mod tests {
                 .get_mut(&(self.ctx, table_va))
                 .expect("table allocation")
                 .copy_from_slice(bytes);
+            if all_neg_one && self.hbm.fail_phase0_post_copy_rank == Some(self.rank) {
+                bail!(
+                    "injected Phase-0b post-copy sync failure on rank {}",
+                    self.rank
+                );
+            }
+            if !all_neg_one && self.hbm.fail_phase3_post_copy_rank == Some(self.rank) {
+                bail!(
+                    "injected Phase-3 post-copy sync failure on rank {}",
+                    self.rank
+                );
+            }
             Ok(())
         }
     }
@@ -1255,6 +1292,93 @@ mod tests {
         assert_eq!(snap.total_swaps_applied, 0);
     }
 
+    fn phase3_traffic_drain(rank: usize) -> ShadowProbeDrain {
+        let mut counts = vec![5u64; 32];
+        for e in [28usize, 29, 30, 31] {
+            if e % 4 != rank {
+                counts[e] = 400;
+            }
+        }
+        ShadowProbeDrain {
+            route_launches: 32,
+            total_routed_tokens: 2000,
+            native_local_tokens: 500,
+            remote_routed_tokens: 1500,
+            layer_hist_deltas: vec![(0, counts)],
+            ..Default::default()
+        }
+    }
+
+    fn run_four_rank_probe_round(
+        dm: &Arc<DualModeWorldState>,
+        hbm: &Arc<MockFleetHbm>,
+    ) -> Vec<ShadowRefreshStepOutcome> {
+        let aborted = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for r in 0..4 {
+                let dm_c = Arc::clone(dm);
+                let hbm_c = Arc::clone(hbm);
+                let ab = &aborted;
+                let drain = phase3_traffic_drain(r);
+                handles.push(scope.spawn(move || {
+                    let dev = MockRankDevice {
+                        rank: r,
+                        ctx: (r as u64 + 1) << 40,
+                        hbm: hbm_c,
+                        table_uploads: Mutex::new(0),
+                    };
+                    dm_c.run_lockstep_shadow_refresh_step(r, Some(drain), false, &dev, &|| {
+                        ab.load(Ordering::Relaxed)
+                    })
+                    .unwrap()
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    }
+
+    #[test]
+    fn phase0b_post_copy_upload_failure_rolls_back_failing_patch_to_initial_tables() {
+        let (dm, mut hbm) = setup_world_and_hbm(EpShadowMode::Probe, 1, 8, 2);
+        let initial: Vec<Vec<i32>> = (0..4)
+            .map(|r| hbm.read_table_i32((r as u64 + 1) << 40, 0x2000_0000))
+            .collect();
+        Arc::get_mut(&mut hbm).unwrap().fail_phase0_post_copy_rank = Some(0);
+
+        let outcomes = run_four_rank_probe_round(&dm, &hbm);
+        for out in outcomes {
+            assert!(out.committed.is_none());
+            assert!(out.rolled_back);
+        }
+        for (r, expected) in initial.iter().enumerate() {
+            let tbl = hbm.read_table_i32((r as u64 + 1) << 40, 0x2000_0000);
+            assert_eq!(
+                &tbl, expected,
+                "rank {r} must restore its pre-quiesce table after a failing Phase-0b post-copy sync"
+            );
+        }
+    }
+
+    #[test]
+    fn phase3_post_copy_upload_failure_rolls_back_failing_patch_to_quiesced_tables() {
+        let (dm, mut hbm) = setup_world_and_hbm(EpShadowMode::Probe, 1, 8, 2);
+        Arc::get_mut(&mut hbm).unwrap().fail_phase3_post_copy_rank = Some(3);
+
+        let outcomes = run_four_rank_probe_round(&dm, &hbm);
+        for out in outcomes {
+            assert!(out.committed.is_none());
+            assert!(out.rolled_back);
+        }
+        for r in 0..4 {
+            let tbl = hbm.read_table_i32((r as u64 + 1) << 40, 0x2000_0000);
+            assert!(
+                tbl.iter().all(|&v| v == -1),
+                "rank {r} must roll its landed Phase-3 upload back to quiesced -1 after a post-copy sync failure"
+            );
+        }
+    }
+
     #[test]
     fn warming_or_idle_keeps_sample_gate_armed_static_skips_and_circuit_breaker_trips() {
         // 1. Sub-threshold warmup traffic (`< min_bank_remote_tokens = 512`) and
@@ -1522,5 +1646,60 @@ mod tests {
                 >= live_snap.routing.oracle_curve.uniform_bps[1]
         );
         assert_eq!(live_snap.elastic_active_k_layer_alloc.len(), layers);
+    }
+
+    #[test]
+    fn shadow_reduce_exchange_timeout_withdraws_slot_and_next_epoch_recovers() {
+        let exchange = ShadowReduceExchange::<u32, u32>::new(2, Duration::from_millis(80));
+        let err = exchange
+            .exchange_and_reduce(0, 1, &|| false, |values| values.into_iter().sum())
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("timed out"),
+            "expected timeout, got {err:#}"
+        );
+        {
+            let st = exchange.state.lock().unwrap();
+            assert!(st.slots.iter().all(Option::is_none));
+            assert_eq!(st.arrived, 0);
+            assert_eq!(st.completed_epoch, 0);
+        }
+
+        std::thread::scope(|scope| {
+            let peer = scope.spawn(|| {
+                exchange
+                    .exchange_and_reduce(1, 2, &|| false, |values| values.into_iter().sum())
+                    .unwrap()
+            });
+            let rank0 = exchange
+                .exchange_and_reduce(0, 3, &|| false, |values| values.into_iter().sum())
+                .unwrap();
+            let rank1 = peer.join().unwrap();
+            assert_eq!(*rank0, 5);
+            assert_eq!(*rank1, 5);
+        });
+    }
+
+    #[test]
+    fn shadow_rank_exchange_abort_withdraws_slot_so_retry_completes() {
+        let exchange = ShadowRankExchange::<u32>::new(2, Duration::from_millis(80));
+        let err = exchange.exchange(0, 7, &|| true).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("aborted"),
+            "expected abort, got {err:#}"
+        );
+        {
+            let st = exchange.state.lock().unwrap();
+            assert!(st.slots.iter().all(Option::is_none));
+            assert_eq!(st.arrived, 0);
+        }
+
+        std::thread::scope(|scope| {
+            let peer = scope.spawn(|| exchange.exchange(1, 8, &|| false).unwrap());
+            let rank0 = exchange.exchange(0, 9, &|| false).unwrap();
+            let rank1 = peer.join().unwrap();
+            assert_eq!(*rank0, vec![9, 8]);
+            assert_eq!(*rank1, vec![9, 8]);
+        });
     }
 }

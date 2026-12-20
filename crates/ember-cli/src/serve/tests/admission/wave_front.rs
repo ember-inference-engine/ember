@@ -352,6 +352,45 @@ fn an_overfull_wave_is_refused_instead_of_sliced() {
     assert_eq!(outcome, WaveWait::Overfull { present: 3 });
 }
 
+/// A full-count group that repeats a lane (for example lane 0 twice for a
+/// two-lane wave) is not the announced set either. It must not be taken as
+/// complete, and waiting on it must refuse it instead of returning `Ready`
+/// forever while the missing lane never appears.
+#[test]
+fn a_duplicate_lane_with_a_full_count_is_refused_instead_of_ready() {
+    let tag = WaveTag {
+        id: 11,
+        lane: 0,
+        lanes: 2,
+    };
+    let delivery = WaveDelivery::default();
+    let mut queue = crate::admission::Queue::new();
+    for _ in 0..2 {
+        let duplicate = WaveTag { lane: 0, ..tag };
+        queue.push(std::time::Instant::now(), fake_wave_job(duplicate));
+        delivery.observe(duplicate);
+    }
+    assert!(
+        matches!(
+            take_queued_wave(&mut queue),
+            Some(QueuedWave::Short { tag: short, present: 2, .. }) if short == tag
+        ),
+        "a duplicate lane must not be taken as a complete wave"
+    );
+    assert_eq!(queue.len(), 2, "the malformed group stays queued");
+    let (_tx, work) = std::sync::mpsc::sync_channel(1);
+    let mut metrics = Metrics::default();
+    let outcome = await_announced_wave(
+        &mut queue,
+        &work,
+        &mut metrics,
+        &delivery,
+        tag,
+        WAVE_LANE_DEADLINE,
+    );
+    assert_eq!(outcome, WaveWait::InvalidLanes { present: 2 });
+}
+
 /// A dispatch loop can take the completed wave the instant the last lane
 /// is sent. The handoff captures its wave entry before running the handoff
 /// closure, and `forget` removes the map entry; the observation that lands

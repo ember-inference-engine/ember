@@ -496,7 +496,7 @@ pub(crate) fn synthetic_trace(config: &SimConfig) -> Vec<Session> {
     let mut sessions = Vec::with_capacity(config.sessions);
     for id in 0..config.sessions {
         let start = (rng.range(0, config.window_secs / 3) as f64) + (id as f64) * 0.05;
-        let span = (config.window_secs - 5).max(1);
+        let span = config.window_secs.saturating_sub(5).max(1);
         // A fault replay is one cold turn plus one restore: the refused
         // restore poisons the checkpoint it read, so no later turn may use
         // that checkpoint or its cached count would differ by rank.
@@ -516,17 +516,17 @@ pub(crate) fn synthetic_trace(config: &SimConfig) -> Vec<Session> {
         };
         let mut turns = Vec::with_capacity(turns_wanted);
         let mut previous_prompt = first;
+        let mut at = start;
         for index in 0..turns_wanted {
             // The first turn is the full cold prompt; later ones grow by a
             // cached suffix so the prefix cache does real work.
-            let (at, prompt) = if index == 0 {
-                (start, first)
+            let prompt = if index == 0 {
+                first
             } else {
                 let gap = 6.0 + rng.range(0, 14) as f64;
-                let at = start + index as f64 * gap;
+                at += gap;
                 let growth = 800 + rng.range(0, 4_000) as usize;
-                let prompt = (previous_prompt + growth).min(config.final_prompt);
-                (at, prompt)
+                (previous_prompt + growth).min(config.final_prompt)
             };
             if at >= span as f64 {
                 break;
@@ -1226,9 +1226,24 @@ fn decode_delay(
     let _rank = rank;
     let speed = config.speed.max(1);
     Arc::new(move |width| {
-        let by_width = base + span.saturating_mul(width as u64) / max_width as u64;
+        // `decode_width_max` is the launch width at which the linear shape
+        // reaches `decode_ms_max`; wider launches must not overshoot it.
+        let width = width.min(max_width) as u64;
+        let by_width = base + span.saturating_mul(width) / max_width as u64;
         Duration::from_millis(by_width / speed)
     })
+}
+
+/// Whether session `index` of `total` hangs up without reading when exactly
+/// `hang_ups` sessions should. Spreads the hang-ups evenly and, unlike
+/// `index % (total / hang_ups) == 0`, selects exactly `hang_ups` (capped at
+/// `total`) even when `hang_ups` does not divide `total`.
+fn is_hang_up(index: usize, total: usize, hang_ups: usize) -> bool {
+    if total == 0 || index >= total || hang_ups == 0 {
+        return false;
+    }
+    let wanted = hang_ups.min(total);
+    (index * wanted) % total < wanted
 }
 
 enum RankProbe {
@@ -1798,7 +1813,9 @@ fn drive_session(
                     stale_join,
                 });
                 messages.push(("assistant".to_string(), content));
-                prompt_chars = prompt_chars.saturating_add(4);
+                prompt_chars = prompt_chars
+                    .saturating_add(answer_len)
+                    .saturating_add(4);
             }
             Ok(None) => {
                 exchanges.lock().expect("sim4 exchanges").push(Exchange {
@@ -2705,9 +2722,7 @@ pub(crate) fn run_replay(
                 let Some((index, session)) = next else {
                     break;
                 };
-                let hang = (config.hang_ups > 0
-                    && index % (total / config.hang_ups).max(1) == 0)
-                    .then_some(1usize);
+                let hang = is_hang_up(index, total, config.hang_ups).then_some(1usize);
                 drive_session(
                     &config,
                     &session,
@@ -2728,9 +2743,7 @@ pub(crate) fn run_replay(
             let session = session.clone();
             let launch_logs = live_launch_logs.clone();
             let drop_launch_lens = Arc::clone(&drop_launch_lens);
-            let hang = (config.hang_ups > 0
-                && index % (sessions.len() / config.hang_ups).max(1) == 0)
-                .then_some(1usize);
+            let hang = is_hang_up(index, sessions.len(), config.hang_ups).then_some(1usize);
             drivers.push(std::thread::spawn(move || {
                 drive_session(
                     &config,
@@ -2871,7 +2884,10 @@ pub(crate) fn assert_replay_allowing(outcome: &SimOutcome, allowed_failures: usi
     let mut failures = Vec::new();
     for exchange in &outcome.exchanges {
         match exchange.status {
-            None => {}
+            None => failures.push(format!(
+                "session {} turn {} -> unanswered",
+                exchange.session, exchange.turn
+            )),
             Some(200) => {}
             other => failures.push(format!(
                 "session {} turn {} -> {other:?}",
@@ -2917,4 +2933,76 @@ pub(crate) fn assert_replay_allowing(outcome: &SimOutcome, allowed_failures: usi
             .map(|e| (e.turn, e.prompt_tokens, e.cached_tokens))
             .collect::<Vec<_>>()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_delay_clamps_launches_above_decode_width_max_to_decode_ms_max() {
+        let config = SimConfig {
+            speed: 1,
+            decode_ms_min: 6,
+            decode_ms_max: 23,
+            decode_width_max: 8,
+            ..SimConfig::default()
+        };
+        let delay = decode_delay(&config, 0);
+        assert_eq!(delay(1), Duration::from_millis(8));
+        assert_eq!(delay(8), Duration::from_millis(23));
+        assert_eq!(delay(9), Duration::from_millis(23));
+        assert_eq!(delay(64), Duration::from_millis(23));
+    }
+
+    #[test]
+    fn synthetic_trace_survives_a_window_shorter_than_five_seconds() {
+        let config = SimConfig {
+            sessions: 2,
+            window_secs: 0,
+            turns: 2,
+            first_prompt: 128,
+            final_prompt: 256,
+            output_tokens: 4,
+            ..SimConfig::default()
+        };
+        let trace = synthetic_trace(&config);
+        assert_eq!(trace.len(), 2, "sessions at t=0 fit a zero-second window");
+        assert!(trace.iter().all(|session| session.turns.len() == 1));
+        for window_secs in 1..5 {
+            let config = SimConfig {
+                window_secs,
+                ..config.clone()
+            };
+            let span = window_secs.saturating_sub(5).max(1) as f64;
+            let trace = synthetic_trace(&config);
+            assert!(
+                trace
+                    .iter()
+                    .flat_map(|session| &session.turns)
+                    .all(|turn| turn.at < span),
+                "window {window_secs} scheduled a turn at or after its span {span}"
+            );
+        }
+    }
+
+    #[test]
+    fn hang_up_selection_picks_exactly_the_configured_number() {
+        for total in 0..=32 {
+            for hang_ups in 0..=total + 3 {
+                let selected = (0..total)
+                    .filter(|&index| is_hang_up(index, total, hang_ups))
+                    .count();
+                assert_eq!(
+                    selected,
+                    hang_ups.min(total),
+                    "total={total} hang_ups={hang_ups}"
+                );
+            }
+        }
+        let default_schedule: Vec<usize> = (0..21)
+            .filter(|&index| is_hang_up(index, 21, 4))
+            .collect();
+        assert_eq!(default_schedule, vec![0, 6, 11, 16]);
+    }
 }

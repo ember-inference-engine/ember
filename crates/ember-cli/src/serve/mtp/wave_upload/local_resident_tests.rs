@@ -1548,3 +1548,72 @@ fn bench_local_state_wave_resident_continuity_ab() {
         let _ = GRAMMAR_WORDS;
     }
 }
+
+#[test]
+fn burst_partial_overwrite_preserves_cleared_holes_against_stale_committed() {
+    const VA: u64 = 0x5000_0000;
+
+    // Both evicted sides hold 0x22 on device but have stale 0x11 `committed`
+    // entries starting exactly at the hole; each side must independently force
+    // an upload rather than eliding.
+    for &(hole_va, hole_len) in &[(VA, 16usize), (VA + 32, 32usize)] {
+        let mut resident = WaveResident::new(true);
+        resident
+            .committed
+            .insert(VA, ResidentValue::Bytes(vec![0x11; 16]));
+        resident
+            .committed
+            .insert(VA + 32, ResidentValue::Bytes(vec![0x11; 32]));
+        let mut shadow = resident.begin_local_state_burst();
+
+        // Device becomes 0x22 across [VA, VA + 64).
+        assert!(shadow.filter_frame_write(&resident, "page_tables", VA, Some(&[0x22; 64]), 64,));
+        // Narrow middle overwrite evicts the wider 64 B overlay.
+        assert!(shadow.filter_frame_write(
+            &resident,
+            "page_tables",
+            VA + 16,
+            Some(&[0x33; 16]),
+            16,
+        ));
+
+        let stale = vec![0x11u8; hole_len];
+        assert!(
+            shadow.filter_frame_write(&resident, "page_tables", hole_va, Some(&stale), hole_len,),
+            "evicted hole at {hole_va:#x} must not elide against stale committed bytes"
+        );
+    }
+}
+
+#[test]
+fn page_table_diff_evicting_wider_overlay_preserves_cleared_holes() {
+    const BASE: u64 = 0x6000_0000;
+    const ROW: u64 = BASE + 4;
+
+    // The evicted leading and trailing holes each have a stale `committed` entry
+    // at their own start, so either missing hole would independently elide.
+    for &(hole_va, hole_len) in &[(BASE, 4usize), (BASE + 12, 20usize)] {
+        let mut resident = WaveResident::new(true);
+        resident
+            .committed
+            .insert(BASE, ResidentValue::Bytes(vec![0x11; 4]));
+        resident
+            .committed
+            .insert(BASE + 12, ResidentValue::Bytes(vec![0x11; 20]));
+        let mut shadow = resident.begin_local_state_burst();
+
+        // A wider raw page_tables overlay starts before the page-table row.
+        assert!(shadow.filter_frame_write(&resident, "page_tables", BASE, Some(&[0x22; 32]), 32,));
+        // Diffing the 8 B row at ROW evicts the wider overlay.
+        assert_eq!(
+            shadow.diff_page_table_row(&resident, ROW, &[1, 2], 2),
+            PageTableDiff::Full
+        );
+
+        let stale = vec![0x11u8; hole_len];
+        assert!(
+            shadow.filter_frame_write(&resident, "page_tables", hole_va, Some(&stale), hole_len,),
+            "page-table diff must not expose stale committed bytes at {hole_va:#x}"
+        );
+    }
+}

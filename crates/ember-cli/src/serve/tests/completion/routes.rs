@@ -168,6 +168,22 @@ fn messages_stop_sequence_is_named_in_the_reply() {
 }
 
 #[test]
+fn metrics_format_decodes_query_components_once() {
+    assert_eq!(
+        metrics_wants_json("other=1&%66ormat=%6ason", "Accept: text/plain"),
+        Ok(true)
+    );
+    assert_eq!(
+        metrics_wants_json("format=promethe%75s", "Accept: application/json"),
+        Ok(false)
+    );
+    assert_eq!(metrics_wants_json("other=x%26format%3Djson", ""), Ok(false));
+    for query in ["%66ormat=xml", "format=%256ason", "format=json%26x=1"] {
+        assert!(metrics_wants_json(query, "").is_err(), "{query}");
+    }
+}
+
+#[test]
 fn metrics_negotiation_is_explicit_about_unknown_formats() {
     assert_eq!(metrics_wants_json("", ""), Ok(false));
     assert_eq!(metrics_wants_json("format=json", ""), Ok(true));

@@ -553,11 +553,19 @@ impl WideRankLoadSnapshot {
 
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn summary(&self) -> WideRankLoadSummary {
+    pub(crate) fn summary(
+        &self,
+        current_step: u64,
+        policy: &WideRebalancePolicy,
+    ) -> WideRankLoadSummary {
         WideRankLoadSummary {
             rank: self.rank,
             active_decode_lanes: self.active_decode_lanes,
-            eligible_decode_lanes: self.candidates.len(),
+            eligible_decode_lanes: self
+                .candidates
+                .iter()
+                .filter(|cand| candidate_eligible(cand, current_step, policy))
+                .count(),
             queued_prefill_tokens: self.queued_prefill_tokens,
             free_kv_pages: self.free_kv_pages,
             total_kv_pages: self.total_kv_pages,
@@ -1264,7 +1272,18 @@ fn plan_prefill_evacuation(
                 && s.active_decode_lanes > 0
                 && s.active_decode_lanes <= policy.max_lanes_per_step
                 && s.available_tx_rows >= s.active_decode_lanes
-                && s.candidates.len() >= s.active_decode_lanes
+                // A lane in cooldown or below `min_remaining_budget` cannot be
+                // evacuated, so require `active_decode_lanes` *eligible*
+                // candidates (not merely raw candidates). Selecting a blocked
+                // heaviest prefill rank here would return `None` from the
+                // all-or-nothing evacuation instead of falling through to a
+                // lighter prefill rank or `KvPressure`, and would diverge from
+                // Phase 0, which filters on `eligible_decode_lanes`.
+                && s.candidates
+                    .iter()
+                    .filter(|cand| candidate_eligible(cand, current_step, policy))
+                    .count()
+                    >= s.active_decode_lanes
         })
         .max_by(|a, b| {
             a.queued_prefill_tokens
@@ -1435,7 +1454,14 @@ fn plan_kv_pressure(
             s.free_kv_bps() < policy.kv_pressure_low_bps
                 && s.active_decode_lanes > 0
                 && s.available_tx_rows > 0
-                && !s.candidates.is_empty()
+                // Match Phase 0's `eligible_decode_lanes > 0`: a rank whose
+                // lanes are all in cooldown or below the remaining-budget floor
+                // has nothing migratable, so skip it rather than selecting it
+                // and returning `None` instead of relieving the next pressured
+                // rank with an eligible lane.
+                && s.candidates
+                    .iter()
+                    .any(|cand| candidate_eligible(cand, current_step, policy))
         })
         .min_by(|a, b| {
             a.free_kv_bps()
@@ -1974,7 +2000,7 @@ mod tests {
         ];
         let peer_summaries: Vec<WideRankLoadSummary> = snaps_peer_blocked
             .iter()
-            .map(WideRankLoadSnapshot::summary)
+            .map(|s| s.summary(100, &default_policy))
             .collect();
         let peer_phase0 =
             wide_rebalance_phase0(&peer_summaries, &buckets, 100, None, &default_policy);
@@ -1986,6 +2012,105 @@ mod tests {
             plan_wide_rebalance(&snaps_peer_blocked, &buckets, 100, None, &default_policy)
                 .is_none(),
             "must NOT emit BucketDropProgress when overloaded Rank 1 has 0 eligible lanes"
+        );
+    }
+
+    #[test]
+    fn prefill_evacuation_skips_heavy_rank_with_too_few_eligible_candidates() {
+        let buckets = [1usize, 2, 4, 8, 16, 32, 64];
+        let policy = WideRebalancePolicy::default();
+
+        // Rank 0 is the heaviest prefill rank and owns two candidates, but one
+        // is below `min_remaining_budget` (so only one lane is actually
+        // evacuable). Rank 1 is KV-pressured and has an eligible lane.
+        // The planner must not pick Rank 0, fail the all-or-nothing
+        // evacuation, and return `None`; it must skip Rank 0 and fall through
+        // to KvPressure on Rank 1, exactly matching Phase-0 selective snapshots.
+        let r0_cands = vec![
+            make_candidate(701, 0, 8, 4, 100, false),
+            make_candidate(702, 1, 8, 4, 4, false),
+        ];
+        let r1_cands = vec![make_candidate(710, 0, 8, 4, 64, false)];
+        let snaps = vec![
+            make_rank(0, 2, 4000, 8000, 16_384, 4, r0_cands),
+            make_rank(1, 4, 100, 8000, 0, 4, r1_cands),
+            make_rank(2, 4, 6000, 8000, 0, 4, vec![]),
+            make_rank(3, 3, 6000, 8000, 0, 4, vec![]),
+        ];
+
+        let plan = plan_wide_rebalance(&snaps, &buckets, 100, None, &policy)
+            .expect("ineligible heavy-prefill head must not suppress KvPressure relief");
+        assert_eq!(
+            plan.reason,
+            WideRebalanceReason::KvPressure { pressured_rank: 1 }
+        );
+        assert_eq!(plan.moves.len(), 1);
+        assert_eq!(plan.moves[0].src_rank, 1);
+        assert_eq!(plan.moves[0].dst_rank, 3);
+
+        let summaries: Vec<WideRankLoadSummary> =
+            snaps.iter().map(|s| s.summary(100, &policy)).collect();
+        let phase0 = wide_rebalance_phase0(&summaries, &buckets, 100, None, &policy);
+        assert!(phase0.triggered);
+        assert!(phase0.is_source(1));
+        assert_eq!(
+            plan_wide_rebalance(
+                &selective_snapshots_from_phase0(&snaps, phase0),
+                &buckets,
+                100,
+                None,
+                &policy,
+            ),
+            Some(plan),
+            "Phase-1 selective plan must match the full planner"
+        );
+    }
+
+    #[test]
+    fn kv_pressure_skips_rank_whose_candidates_are_all_ineligible() {
+        let buckets = [1usize, 2, 4, 8, 16, 32, 64];
+        let policy = WideRebalancePolicy::default();
+
+        // Rank 0 has the lowest free-KV ratio, but both of its lanes are
+        // ineligible (one in per-lane cooldown, one below budget). Rank 1 is
+        // also pressured and has an eligible lane; the planner must skip Rank 0
+        // and relieve Rank 1 instead of returning `None`.
+        let mut cooling = make_candidate(801, 0, 8, 4, 64, false);
+        cooling.last_migrated_step = Some(90);
+        let r0_cands = vec![cooling, make_candidate(802, 1, 8, 4, 4, false)];
+        let r1_cands = vec![make_candidate(810, 0, 8, 4, 64, false)];
+        let snaps = vec![
+            make_rank(0, 3, 100, 8000, 0, 4, r0_cands),
+            make_rank(1, 3, 150, 8000, 0, 4, r1_cands),
+            make_rank(2, 3, 6000, 8000, 0, 4, vec![]),
+            make_rank(3, 3, 6000, 8000, 0, 4, vec![]),
+        ];
+
+        let plan = plan_wide_rebalance(&snaps, &buckets, 100, None, &policy)
+            .expect("must relieve the next pressured rank with an eligible lane");
+        assert_eq!(
+            plan.reason,
+            WideRebalanceReason::KvPressure { pressured_rank: 1 }
+        );
+        assert_eq!(plan.moves.len(), 1);
+        assert_eq!(plan.moves[0].lane_id, 810);
+        assert_eq!(plan.moves[0].src_rank, 1);
+
+        let summaries: Vec<WideRankLoadSummary> =
+            snaps.iter().map(|s| s.summary(100, &policy)).collect();
+        let phase0 = wide_rebalance_phase0(&summaries, &buckets, 100, None, &policy);
+        assert!(phase0.triggered);
+        assert!(phase0.is_source(1));
+        assert_eq!(
+            plan_wide_rebalance(
+                &selective_snapshots_from_phase0(&snaps, phase0),
+                &buckets,
+                100,
+                None,
+                &policy,
+            ),
+            Some(plan),
+            "Phase-1 selective plan must match the full planner"
         );
     }
 
@@ -2473,7 +2598,7 @@ mod tests {
                     })
                     .collect();
                 let summaries: Vec<WideRankLoadSummary> =
-                    snaps.iter().map(WideRankLoadSnapshot::summary).collect();
+                    snaps.iter().map(|s| s.summary(step, &policy)).collect();
                 let phase0 = wide_rebalance_phase0(&summaries, &buckets, step, last_step, &policy);
                 assert!(
                     phase0.triggered,
@@ -2752,10 +2877,8 @@ mod tests {
             Some(WideRebalanceReason::PrefillEvacuation { prefill_rank: 1 })
         );
 
-        let summaries: Vec<WideRankLoadSummary> = full_snaps
-            .iter()
-            .map(WideRankLoadSnapshot::summary)
-            .collect();
+        let summaries: Vec<WideRankLoadSummary> =
+            full_snaps.iter().map(|s| s.summary(100, &policy)).collect();
         let phase0 = wide_rebalance_phase0(&summaries, &buckets, 100, None, &policy);
         assert!(phase0.triggered);
         assert!(
@@ -2840,10 +2963,8 @@ mod tests {
             Some(WideRebalanceReason::KvPressure { pressured_rank: 1 })
         );
 
-        let summaries: Vec<WideRankLoadSummary> = full_snaps
-            .iter()
-            .map(WideRankLoadSnapshot::summary)
-            .collect();
+        let summaries: Vec<WideRankLoadSummary> =
+            full_snaps.iter().map(|s| s.summary(100, &policy)).collect();
         let phase0 = wide_rebalance_phase0(&summaries, &buckets, 100, None, &policy);
         assert!(phase0.triggered, "BucketDrop must trigger Phase 0");
         assert!(
@@ -3066,7 +3187,7 @@ mod tests {
                 plan_wide_rebalance(&full_snaps, &buckets, current_step, last_step, &policy);
             let summaries: Vec<WideRankLoadSummary> = full_snaps
                 .iter()
-                .map(WideRankLoadSnapshot::summary)
+                .map(|s| s.summary(current_step, &policy))
                 .collect();
             let phase0 =
                 wide_rebalance_phase0(&summaries, &buckets, current_step, last_step, &policy);
@@ -3142,7 +3263,7 @@ mod tests {
             make_rank(3, 7, 5000, 8000, 0, 0, vec![]),
         ];
         let summaries: Vec<WideRankLoadSummary> =
-            snaps.iter().map(WideRankLoadSnapshot::summary).collect();
+            snaps.iter().map(|s| s.summary(100, &policy)).collect();
         let phase0 = wide_rebalance_phase0(&summaries, &buckets, 100, None, &policy);
         assert!(phase0.triggered);
         assert!(
@@ -3189,10 +3310,8 @@ mod tests {
             make_rank(2, 8, 5000, 8000, 0, 0, vec![]),
             make_rank(3, 8, 5000, 8000, 0, 0, vec![]),
         ];
-        let hold_summaries: Vec<WideRankLoadSummary> = snaps_hold
-            .iter()
-            .map(WideRankLoadSnapshot::summary)
-            .collect();
+        let hold_summaries: Vec<WideRankLoadSummary> =
+            snaps_hold.iter().map(|s| s.summary(100, &policy)).collect();
         assert!(
             !wide_rebalance_phase0(&hold_summaries, &buckets, 100, None, &policy).triggered,
             "Phase 0 must short-circuit when only an evacuated prefill rank has BucketDrop room"
@@ -3343,7 +3462,7 @@ mod tests {
             s.available_tx_rows = 1;
         }
         let summaries: Vec<WideRankLoadSummary> =
-            snaps.iter().map(WideRankLoadSnapshot::summary).collect();
+            snaps.iter().map(|s| s.summary(100, &policy)).collect();
         let p0 = wide_rebalance_phase0(&summaries, &buckets, 100, None, &policy);
         assert!(p0.triggered);
         let plan = plan_wide_rebalance(&snaps, &buckets, 100, None, &policy)
@@ -3374,7 +3493,7 @@ mod tests {
         //    and planner must return `None` (zero wasted Stage-1 aborts).
         snaps[0].available_tx_rows = 0;
         let zero_src_summaries: Vec<WideRankLoadSummary> =
-            snaps.iter().map(WideRankLoadSnapshot::summary).collect();
+            snaps.iter().map(|s| s.summary(100, &policy)).collect();
         assert!(
             !wide_rebalance_phase0(&zero_src_summaries, &buckets, 100, None, &policy).triggered,
             "Phase 0 must short-circuit when no overloaded source has an available tx row"
@@ -3388,7 +3507,7 @@ mod tests {
             s.available_tx_rows = 0;
         }
         let zero_dst_summaries: Vec<WideRankLoadSummary> =
-            snaps.iter().map(WideRankLoadSnapshot::summary).collect();
+            snaps.iter().map(|s| s.summary(100, &policy)).collect();
         assert!(
             !wide_rebalance_phase0(&zero_dst_summaries, &buckets, 100, None, &policy).triggered,
             "Phase 0 must short-circuit when no destination has an available tx row"

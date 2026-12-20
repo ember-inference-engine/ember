@@ -468,6 +468,28 @@
             cgroup_level_headroom("garbage", Some("1"), Some(&stat)),
             CgroupHeadroom::Unknown
         );
+        // Reclaimable kernel slab (dentry/inode caches from builds/logs) counts
+        // as reclaimable headroom; unreclaimable slab does not.
+        let slab_stat = format!(
+            "anon {}\nfile {}\nactive_file {}\ninactive_file {}\n\
+             slab_reclaimable {}\nslab_unreclaimable {}\n",
+            120 * gib,
+            190 * gib,
+            gib,
+            5 * gib,
+            12 * gib,
+            2 * gib,
+        );
+        assert_eq!(
+            limited(448 * gib, 392 * gib, &slab_stat),
+            CgroupHeadroom::Limited(74 * gib),
+            "slab_reclaimable must count as reclaimable headroom while slab_unreclaimable stays excluded"
+        );
+        assert_eq!(
+            limited(1024, 1024, "active_file 512\nslab_reclaimable 2048\n"),
+            CgroupHeadroom::Limited(1024),
+            "reclaimable slab headroom still clamps to memory.max"
+        );
     }
 
     /// A v1 (or hybrid) memory controller hides the container's limit from
@@ -507,6 +529,36 @@
             .expect_err("read past the plane extent");
         assert!(error.to_string().contains("exceeds its"), "{error}");
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn mapping_a_plane_past_eof_is_refused() {
+        let dir = std::env::temp_dir().join(format!("engram-mapped-eof-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("short.bin");
+        // A partial final page: mapping to the exact EOF is valid and must not
+        // fault, while one declared byte past EOF would SIGBUS on access.
+        let len = 4096 + 512 + 64usize;
+        std::fs::write(&path, vec![0x5au8; len]).expect("write short file");
+        let file = open_planes(&path);
+
+        let error = Backing::map_plane(&file, 0, len as u64 + 1)
+            .expect_err("a declared plane past EOF must be refused");
+        assert!(
+            error.to_string().contains("exceeds its")
+                && error.to_string().contains("SIGBUS"),
+            "{error}"
+        );
+        let error = Backing::map_plane(&file, 4096, (len - 4096) as u64 + 1)
+            .expect_err("an unaligned plane past EOF must be refused");
+        assert!(error.to_string().contains("exceeds its"), "{error}");
+
+        let exact = Backing::map_plane(&file, 4096 + 512, 64).expect("plane ending at EOF maps");
+        assert!(matches!(exact, Backing::Mapped { .. }));
+        let whole = Backing::map_plane(&file, 0, len as u64).expect("whole file maps");
+        assert!(matches!(whole, Backing::Mapped { .. }));
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir(&dir).ok();
     }
 
     #[test]
@@ -1339,6 +1391,235 @@
     }
 
     #[test]
+    fn concurrent_multi_row_source_gathers_share_bounded_global_pool_cleanly() {
+        const CALLERS: usize = 16;
+        const ROUNDS: usize = 6;
+        const N_ROWS: usize = 4_096;
+        const TABLE_ROWS: u64 = 1_024;
+        assert_eq!(HELPER_SPIN_ITERS, 1_024);
+        let cap = global_gather_pool_cap();
+        assert!((2..=12).contains(&cap), "unexpected global cap: {cap}");
+
+        let (path, weights_ref, scales_ref) =
+            write_wide_planes_file("global_pool_multi_src", TABLE_ROWS, 256, 8, 73);
+        let mut ref_src =
+            RowSource::mapped(1, TABLE_ROWS, 256, 8, weights_ref, scales_ref, open_planes(&path))
+                .expect("ref mapped source");
+        if let Some(m) = ref_src.mapped_weights() {
+            m.populate(0, m.len()).expect("populate");
+            m.mark_populated();
+        }
+
+        let mut sources = Vec::with_capacity(CALLERS);
+        for _ in 0..CALLERS {
+            let src = ref_src.fork_readers().expect("fork reader");
+            sources.push(src);
+        }
+
+        // Precompute per-caller distinct row-id vectors and sequential reference outputs.
+        let mut caller_work = Vec::with_capacity(CALLERS);
+        for cid in 0..CALLERS {
+            let ids: Vec<i64> = (0..N_ROWS)
+                .map(|i| {
+                    if (i + cid) % 53 == 0 {
+                        -1
+                    } else {
+                        ((i * 37 + cid * 19 + 7) as u64 % TABLE_ROWS) as i64
+                    }
+                })
+                .collect();
+            let mut want_w = vec![0u8; N_ROWS * 256];
+            let mut want_s = vec![0u8; N_ROWS * 8];
+            ref_src
+                .stage_ids_into(&ids, &mut want_w, &mut want_s, &|| false)
+                .expect("sequential oracle");
+            caller_work.push((ids, want_w, want_s));
+        }
+
+        let barrier = std::sync::Barrier::new(CALLERS);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(CALLERS);
+            for (cid, (mut src, (ids, want_w, want_s))) in
+                sources.into_iter().zip(caller_work.into_iter()).enumerate()
+            {
+                let barrier = &barrier;
+                handles.push(scope.spawn(move || {
+                    let mut got_w = vec![0xA5u8; N_ROWS * 256];
+                    let mut got_s = vec![0x5Au8; N_ROWS * 8];
+                    barrier.wait();
+                    for round in 0..ROUNDS {
+                        let workers = [2usize, 4, 6, 4][(cid + round) % 4];
+                        got_w.fill((round ^ cid) as u8);
+                        got_s.fill(((round + cid) * 3) as u8);
+                        src.stage_ids_parallel_into(&ids, &mut got_w, &mut got_s, workers, &|| {
+                            false
+                        })
+                        .expect("concurrent parallel gather");
+                        assert_eq!(got_w, want_w, "caller {cid} round {round} weights mismatch");
+                        assert_eq!(got_s, want_s, "caller {cid} round {round} scales mismatch");
+                    }
+                    assert_eq!(src.stats.row_reads, (N_ROWS * ROUNDS) as u64);
+                    assert_eq!(src.stats.bytes_read, (N_ROWS * ROUNDS * (256 + 8)) as u64);
+
+                    // Mix cancellation and OOB error into concurrent load without
+                    // perturbing sibling callers.
+                    if cid == 0 {
+                        let err = src
+                            .stage_ids_parallel_into(&ids, &mut got_w, &mut got_s, 4, &|| true)
+                            .expect_err("cancelled gather must fail");
+                        assert!(err.to_string().contains("gather stopped"), "{err}");
+                    } else if cid == 1 {
+                        let mut bad = ids.clone();
+                        bad[N_ROWS - 1] = TABLE_ROWS as i64;
+                        let err = src
+                            .stage_ids_parallel_into(&bad, &mut got_w, &mut got_s, 4, &|| false)
+                            .expect_err("oob row must fail");
+                        assert!(err.to_string().contains("outside its"), "{err}");
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("caller thread panicked");
+            }
+        });
+
+        let spawned = GlobalGatherPool::global().spawned_helpers();
+        assert!(
+            spawned >= 1 && spawned <= cap,
+            "global gather pool spawned {spawned} threads, expected 1..={cap}"
+        );
+
+        drop(ref_src);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn bounded_global_gather_pool_oversubscribed_concurrent_callers_never_deadlock_or_leak() {
+        const CAP: usize = 2;
+        const CALLERS: usize = 8;
+        const ROUNDS: usize = 40;
+        const W: usize = 64;
+        const S: usize = 8;
+        const TABLE_ROWS: u64 = 128;
+
+        let w_plane: Vec<u8> = (0..(TABLE_ROWS as usize) * W)
+            .map(|i| ((i.wrapping_mul(43).wrapping_add(11)) & 0xff) as u8)
+            .collect();
+        let s_plane: Vec<u8> = (0..(TABLE_ROWS as usize) * S)
+            .map(|i| ((i.wrapping_mul(23).wrapping_add(5)) & 0xff) as u8)
+            .collect();
+        let ids: Vec<i64> = (0..512)
+            .map(|i| {
+                if i % 37 == 0 {
+                    -1
+                } else {
+                    ((i * 19 + 3) % TABLE_ROWS as usize) as i64
+                }
+            })
+            .collect();
+        let mut w_ref = vec![0u8; ids.len() * W];
+        let mut s_ref = vec![0u8; ids.len() * S];
+        let (ref_done, ref_res) = gather_direct_slices(
+            &ids,
+            &w_plane,
+            &s_plane,
+            &mut w_ref,
+            &mut s_ref,
+            W,
+            S,
+            TABLE_ROWS,
+            1,
+            256,
+            &|| false,
+        );
+        assert!(ref_res.is_ok());
+
+        let pool = Arc::new(GlobalGatherPool::with_cap(CAP));
+        let barrier = std::sync::Barrier::new(CALLERS);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(CALLERS);
+            for cid in 0..CALLERS {
+                let pool = Arc::clone(&pool);
+                let barrier = &barrier;
+                let ids = &ids;
+                let w_plane = &w_plane;
+                let s_plane = &s_plane;
+                let w_ref = &w_ref;
+                let s_ref = &s_ref;
+                handles.push(scope.spawn(move || {
+                    let mut w_out = vec![0u8; ids.len() * W];
+                    let mut s_out = vec![0u8; ids.len() * S];
+                    barrier.wait();
+                    for round in 0..ROUNDS {
+                        if round == ROUNDS / 2 && cid == 0 {
+                            // Exercise idle park + wake under shared contention.
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        let workers = [1usize, 2, 4, 6][(cid + round) % 4];
+                        w_out.fill(0xEE);
+                        s_out.fill(0xDD);
+                        let (done, _, res) = pool.execute(
+                            ids,
+                            w_plane,
+                            s_plane,
+                            &mut w_out,
+                            &mut s_out,
+                            W,
+                            S,
+                            TABLE_ROWS,
+                            1,
+                            256,
+                            workers,
+                            false,
+                            &|| false,
+                        );
+                        assert!(res.is_ok(), "cid={cid} round={round}: {res:?}");
+                        assert_eq!(done, ref_done);
+                        assert_eq!(&w_out, w_ref);
+                        assert_eq!(&s_out, s_ref);
+                    }
+                    // Deterministic lowest-slice error even when caller steals slices.
+                    let mut bad_ids = ids.clone();
+                    bad_ids[200] = 300;
+                    bad_ids[400] = 400;
+                    let (_, _, err) = pool.execute(
+                        &bad_ids,
+                        w_plane,
+                        s_plane,
+                        &mut w_out,
+                        &mut s_out,
+                        W,
+                        S,
+                        TABLE_ROWS,
+                        1,
+                        256,
+                        4,
+                        false,
+                        &|| false,
+                    );
+                    let msg = err.unwrap_err().to_string();
+                    assert!(
+                        msg.contains("row 300"),
+                        "expected lowest slice error row 300, got: {msg}"
+                    );
+                }));
+            }
+            for h in handles {
+                h.join().expect("oversubscribed caller panicked");
+            }
+        });
+
+        assert!(
+            pool.spawned_helpers() <= CAP,
+            "isolated pool spawned {} helpers, cap is {CAP}",
+            pool.spawned_helpers()
+        );
+        // Unwrap and drop owned pool: joins every helper thread cleanly.
+        let owned = Arc::try_unwrap(pool).expect("no helper or guard may retain pool Arc");
+        drop(owned);
+    }
+
+    #[test]
     fn prologue_prefetch_small_and_medium_batches_match_reference_and_track_locked_flag() {
         let table_rows = 256u64;
         let (path, weights_ref, scales_ref) =
@@ -1501,7 +1782,6 @@
             pacing: None,
             stats: SourceStats::default(),
             mapped_weight_bytes: 0,
-            gather_pool: None,
             stage_scratch: StageScratch::default(),
             backing_id: (next_backing_id(), next_backing_id()),
         };

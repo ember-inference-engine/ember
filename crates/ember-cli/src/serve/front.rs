@@ -373,13 +373,15 @@ fn render_prerendered_scrape(
     resident: crate::engram_resident::EngramResidentCounters,
     vmm_snap: Option<crate::session::vmm_controller::VmmTierMetricsSnapshot>,
 ) -> std::result::Result<String, String> {
-    if !resident.active && vmm_snap.is_none() {
-        Ok(if json {
-            rendered.json.clone()
-        } else {
-            rendered.text.clone()
-        })
-    } else if json {
+    if json {
+        if !resident.active && vmm_snap.is_none() {
+            // Validate the pre-rendered JSON without allocating a Value tree
+            // when no live append rewrites it: a broken snapshot must still
+            // answer 500 instead of returning 200 with an unparseable body.
+            serde_json::from_str::<serde::de::IgnoredAny>(&rendered.json)
+                .map_err(|error| error.to_string())?;
+            return Ok(rendered.json.clone());
+        }
         let mut value: serde_json::Value =
             serde_json::from_str(&rendered.json).map_err(|error| error.to_string())?;
         if resident.active {
@@ -389,6 +391,8 @@ fn render_prerendered_scrape(
             super::cache_boot::vmm_tier_live::insert_vmm_metrics_json(&mut value, vmm);
         }
         Ok(value.to_string())
+    } else if !resident.active && vmm_snap.is_none() {
+        Ok(rendered.text.clone())
     } else {
         Ok(append_live_text_str(&rendered.text, resident, vmm_snap))
     }
@@ -1466,8 +1470,8 @@ pub(crate) struct FrontConfig {
     /// being written from one the front already refused or dropped.
     pub(super) wave_delivery: Arc<super::WaveDelivery>,
     /// This rank's `context_dead`, mirrored from the dispatch thread. The
-    /// front answers `GET /health` itself so a probe does not wait behind a
-    /// wave the dispatch loop is holding.
+    /// front answers `GET`/`HEAD /health` itself so a probe does not wait
+    /// behind a wave the dispatch loop is holding.
     pub(super) context_dead: Arc<AtomicBool>,
     /// `/health`'s catalogue-seed status: the counts and the reason as well as
     /// the ready bit. Shared rather than copied: the front answers the probe,
@@ -2409,7 +2413,7 @@ fn stream_has_pending(stream: &TcpStream) -> bool {
     matches!(stream.peek(&mut probe), Ok(n) if n > 0)
 }
 
-/// The front's own answer to a read-only probe: `GET /health` or `/metrics`.
+/// The front's own answer to a read-only probe: `GET`/`HEAD /health` or `/metrics`.
 ///
 /// Only a read-only probe is intercepted. The 200 body comes from the same
 /// builder the rank's route calls (`health_ok_body`), and both read the warm's
@@ -2924,6 +2928,7 @@ fn metrics_response_with(
     // without triggering a new wave on rank 0; read it live on scrape so a
     // drained server never reports a frozen non-zero queue depth.
     let live_pending = config.pending.load(Ordering::SeqCst);
+    let cors = config.cors_block(headers);
     let body = match config
         .metrics_snapshot
         .render_for_scrape(json, resident, live_pending)?
@@ -2936,7 +2941,7 @@ fn metrics_response_with(
             let body = "metrics snapshot unavailable\n";
             return Some(format!(
                 "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                 Content-Length: {}\r\nConnection: close\r\n{cors}\r\n{}",
                 body.len(),
                 if head { "" } else { body }
             ));
@@ -2947,7 +2952,6 @@ fn metrics_response_with(
     } else {
         "text/plain; version=0.0.4"
     };
-    let cors = config.cors_block(headers);
     Some(format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
          Connection: close\r\n{cors}\r\n{}",
@@ -2956,7 +2960,7 @@ fn metrics_response_with(
     ))
 }
 
-/// The front's own answer to `GET /health`.
+/// The front's own answer to `GET`/`HEAD /health`.
 fn health_response(
     method: &str,
     path: &str,
@@ -2978,13 +2982,26 @@ fn health_response_with(
     config: &FrontConfig,
     resident: Option<crate::engram_resident::EngramResidentCounters>,
 ) -> Option<String> {
-    if method != "GET" {
-        return None;
-    }
+    let head = match method {
+        "GET" => false,
+        "HEAD" => true,
+        _ => return None,
+    };
     if path.split('?').next().unwrap_or(path) != "/health" {
         return None;
     }
     let cors = config.cors_block(headers);
+    let without_body = |response: String| -> String {
+        if !head {
+            return response;
+        }
+        // Keep the exact headers (including the GET body's Content-Length)
+        // and drop only the body after the header terminator.
+        let end = response
+            .find("\r\n\r\n")
+            .map_or(response.len(), |at| at + 4);
+        response[..end].to_string()
+    };
     let context_dead = config.context_dead.load(Ordering::Acquire);
     let ok_body = || {
         let graphs = config.graphs_ready.report();
@@ -3003,11 +3020,11 @@ fn health_response_with(
     if config.is_public() {
         if let Some(answer) = starting.as_ref() {
             if !crate::serve::shutdown::requested() && !context_dead && !config.drain.draining() {
-                return Some(super::drain::http_response(answer, &cors));
+                return Some(without_body(super::drain::http_response(answer, &cors)));
             }
         }
         let answer = config.drain.health(context_dead, ok_body);
-        return Some(super::drain::http_response(&answer, &cors));
+        return Some(without_body(super::drain::http_response(&answer, &cors)));
     }
     let (status, body) = if crate::serve::shutdown::requested() {
         (
@@ -3026,8 +3043,9 @@ fn health_response_with(
     };
     Some(format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{cors}\r\n{body}",
-        body.len()
+         Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{cors}\r\n{}",
+        body.len(),
+        if head { "" } else { body.as_str() }
     ))
 }
 

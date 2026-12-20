@@ -44,6 +44,43 @@
     }
 
     #[test]
+    fn malformed_wire_varints_and_aliasing_field_numbers_are_refused() {
+        let overflow = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02];
+        assert!(varint(&overflow, 0).is_none());
+        assert_eq!(
+            varint(
+                &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01],
+                0
+            ),
+            Some((u64::MAX, 10))
+        );
+
+        let mut aliased = Vec::new();
+        // Field number 2^32 + 1 truncates to field 1 if cast to u32.
+        crate::pb::put_varint(&mut aliased, ((1u64 << 32) + 1) << 3);
+        crate::pb::put_varint(&mut aliased, 7);
+        let mut seen = Vec::new();
+        assert!(
+            visit_wire_fields(&aliased, |num, value| {
+                seen.push((num, value));
+                Some(())
+            })
+            .is_none()
+        );
+        assert!(seen.is_empty(), "aliased field must not reach the visitor");
+
+        let mut ordinary = Vec::new();
+        crate::pb::put_u64(&mut ordinary, 1, 7);
+        assert!(
+            visit_wire_fields(&ordinary, |num, value| {
+                assert_eq!((num, value), (1, Val::Varint(7)));
+                Some(())
+            })
+            .is_some()
+        );
+    }
+
+    #[test]
     fn the_graph_contract_keeps_its_pending_token_view() {
         let mut blob = Vec::new();
         blob.extend(graph_with_pending("decode1", 5, "request_pending_token"));
@@ -764,6 +801,46 @@
         assert_eq!(image_layout_name(10), "Siglip");
     }
 
+    /// Both Gemma 4 wire arms declare their image token inside the profile;
+    /// `FrontendSettings::parse_record` lifts it onto `ImageSettings.image_token_id`
+    /// the same way Qwen and SigLIP do, so `frontend_settings_json` and
+    /// outer-token consumers do not report null and fall back to 248_056.
+    #[test]
+    fn gemma4_frontend_settings_lift_the_arm_image_token() {
+        use crate::pb::{put_msg, put_u64};
+        for arm in [9, 11] {
+            let mut profile = Vec::new();
+            for (field, value) in [
+                (1, 16),
+                (2, 3),
+                (3, 280),
+                (4, 258_880),
+                (5, 255_999),
+                (6, 258_882),
+            ] {
+                put_u64(&mut profile, field, value);
+            }
+            let mut image = Vec::new();
+            put_msg(&mut image, arm, &profile);
+            let mut record = Vec::new();
+            put_msg(&mut record, 2, &image);
+            let got = FrontendSettings::parse_record(&record)
+                .expect("gemma4 frontend settings")
+                .image
+                .expect("image settings");
+            assert_eq!(
+                got.image_token_id,
+                Some(258_880),
+                "arm {arm} outer image token"
+            );
+            assert_eq!(
+                got.gemma4.and_then(|g| g.image_token_id),
+                Some(258_880),
+                "arm {arm} inner image token"
+            );
+        }
+    }
+
     /// The current schema's SigLIP arm is oneof field 10 with four varints:
     /// square side, patch side, image token and text tokens per image. The
     /// name mapping alone did not make `image_geometry` consume it.
@@ -1105,8 +1182,84 @@
         put_u64(&mut audio, 1, 9);
         put_u64(&mut audio, 2, 1);
         put_u64(&mut audio, 3, 750);
-        assert_eq!(audio_of(&audio).version, 9);
-        assert_eq!(audio_of(&audio).soft_tokens_per_request, 750);
+        let got = audio_of(&audio).expect("audio capacity");
+        assert_eq!(got.version, 9);
+        assert_eq!(got.soft_tokens_per_request, 750);
+    }
+
+    #[test]
+    fn wide_token_ids_in_contract_profiles_are_refused_not_aliased() {
+        use crate::pb::{put_bytes, put_msg, put_u64, put_varint};
+        let wide = |low: u64| (1u64 << 32) + low;
+
+        let mut g4 = Vec::new();
+        for (field, value) in [(1, 16), (2, 3), (3, 280), (5, 255_999), (6, 258_882)] {
+            put_u64(&mut g4, field, value);
+        }
+        put_u64(&mut g4, 4, wide(258_880));
+        assert!(gemma4_of(&g4).is_none(), "wide Gemma 4 image token");
+        let mut image = Vec::new();
+        put_msg(&mut image, 11, &g4);
+        assert!(image_settings_of(&image).is_none(), "field-11 Gemma 4 arm");
+        let mut image = Vec::new();
+        put_msg(&mut image, 9, &g4);
+        assert!(image_settings_of(&image).is_none(), "field-9 Gemma 4 arm");
+
+        let mut qwen = Vec::new();
+        put_u64(&mut qwen, 1, 65_536);
+        put_u64(&mut qwen, 2, 1_000_000);
+        put_u64(&mut qwen, 3, 48);
+        put_u64(&mut qwen, 4, wide(248_056));
+        put_u64(&mut qwen, 5, 248_057);
+        let mut image = Vec::new();
+        put_msg(&mut image, 1, &qwen);
+        assert!(image_settings_of(&image).is_none(), "wide Qwen image token");
+
+        let mut qwen = Vec::new();
+        put_u64(&mut qwen, 3, wide(48));
+        put_u64(&mut qwen, 4, 248_056);
+        put_u64(&mut qwen, 5, 248_057);
+        let mut image = Vec::new();
+        put_msg(&mut image, 1, &qwen);
+        assert!(
+            image_settings_of(&image).is_none(),
+            "wide Qwen position side"
+        );
+
+        let mut siglip = Vec::new();
+        put_u64(&mut siglip, 1, 448);
+        put_u64(&mut siglip, 2, 14);
+        put_u64(&mut siglip, 3, wide(262_144));
+        put_u64(&mut siglip, 4, 64);
+        let mut image = Vec::new();
+        put_msg(&mut image, 10, &siglip);
+        assert!(image_settings_of(&image).is_none(), "wide SigLIP token");
+
+        let mut audio = Vec::new();
+        put_u64(&mut audio, 1, 9);
+        put_u64(&mut audio, 9, wide(128));
+        assert!(audio_of(&audio).is_none(), "wide audio token");
+        let mut ok_audio = Vec::new();
+        put_u64(&mut ok_audio, 9, u64::from(u32::MAX));
+        assert_eq!(
+            audio_of(&ok_audio).expect("u32::MAX token").audio_token,
+            u32::MAX
+        );
+
+        let mut frontend = Vec::new();
+        put_u64(&mut frontend, 5, wide(129_264));
+        assert!(
+            frontend_of(&frontend).is_none(),
+            "wide unpacked rejected token"
+        );
+        let mut packed = Vec::new();
+        put_varint(&mut packed, wide(129_264));
+        let mut frontend = Vec::new();
+        put_bytes(&mut frontend, 5, &packed);
+        assert!(
+            frontend_of(&frontend).is_none(),
+            "wide packed rejected token"
+        );
     }
 
     #[test]

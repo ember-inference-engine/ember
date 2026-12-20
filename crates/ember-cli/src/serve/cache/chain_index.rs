@@ -303,8 +303,9 @@ impl CachedRing {
     }
 
     /// Mutate an existing entry's non-indexed metadata (e.g. `last_used`,
-    /// `last_active_ms`, `host_origin`, `writer`) by `deque_index` without
-    /// invalidating `index_state` or `OverflowSyncCache`.
+    /// `last_active_ms`, `host_origin`, `writer`, or VMM in-place `lease`/
+    /// `pages`/`page_base`) by `deque_index` without invalidating
+    /// `index_state` or `OverflowSyncCache`.
     #[inline]
     pub(crate) fn mutate_metadata_at(
         &mut self,
@@ -312,22 +313,34 @@ impl CachedRing {
         index_state: &mut ResidentChainIndex,
         mutate: impl FnOnce(&mut CachedPrefix),
     ) {
+        let _ = self.mutate_metadata_at_ret(index, index_state, mutate);
+    }
+
+    /// Like [`Self::mutate_metadata_at`], returning `Some(R)` when `index` was
+    /// in bounds and mutated in place without bumping `structural_epoch`.
+    #[inline]
+    pub(crate) fn mutate_metadata_at_ret<R>(
+        &mut self,
+        index: usize,
+        index_state: &mut ResidentChainIndex,
+        mutate: impl FnOnce(&mut CachedPrefix) -> R,
+    ) -> Option<R> {
         let was_synced = index_state.is_ring_synced(self);
-        if let Some(entry) = self.deque.get_mut(index) {
-            #[cfg(debug_assertions)]
-            let before = Self::overflow_indexed_fields(entry);
-            mutate(entry);
-            #[cfg(debug_assertions)]
-            debug_assert_eq!(
-                Self::overflow_indexed_fields(entry),
-                before,
-                "mutate_metadata_at closure must not mutate slot, parent, reply, or head state"
-            );
-            self.epoch = self.epoch.wrapping_add(1);
-            if was_synced {
-                index_state.sync_epoch_only(self);
-            }
+        let entry = self.deque.get_mut(index)?;
+        #[cfg(debug_assertions)]
+        let before = Self::overflow_indexed_fields(entry);
+        let out = mutate(entry);
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            Self::overflow_indexed_fields(entry),
+            before,
+            "mutate_metadata_at_ret closure must not mutate slot, parent, reply, or head state"
+        );
+        self.epoch = self.epoch.wrapping_add(1);
+        if was_synced {
+            index_state.sync_epoch_only(self);
         }
+        Some(out)
     }
 
     /// O(1) slot lookup + in-place metadata mutation (`host_origin`, `writer`,
@@ -451,10 +464,7 @@ impl CachedRing {
         prefix_slot: i64,
         index_state: &mut ResidentChainIndex,
     ) -> Option<usize> {
-        if !index_state.is_ring_synced(self)
-            || index_state.has_duplicate_slots
-            || index_state.poisoned_count != 0
-        {
+        if !index_state.proves_unpoisoned(self) || index_state.has_duplicate_slots {
             return None;
         }
         let Some(idx) = index_state.slot_deque_index(prefix_slot) else {
@@ -689,6 +699,13 @@ impl ResidentChainIndex {
         if !self.is_synced(ring, page) {
             self.rebuild(ring, page);
         }
+    }
+
+    /// A clean synchronized count lets a batch release skip the mutable
+    /// retirement pass. A stale count cannot rule out a newly poisoned row.
+    #[inline]
+    pub(crate) fn proves_unpoisoned(&self, ring: &CachedRing) -> bool {
+        self.is_ring_synced(ring) && self.poisoned_count == 0
     }
 
     /// Number of resident entries with `!entry.in_chain()` (always `0` on a
@@ -1040,8 +1057,9 @@ impl ResidentChainIndex {
         }
         let need_cap = len.saturating_add(len / 4);
         if self.by_endpoint.capacity() < need_cap {
-            self.by_endpoint
-                .reserve(need_cap - self.by_endpoint.capacity());
+            // `by_endpoint` was cleared above, so `reserve` is relative to a
+            // zero length, not the retained capacity: pass the full target.
+            self.by_endpoint.reserve(need_cap);
         }
 
         let first_key = &ring[0].key;
@@ -1723,6 +1741,47 @@ mod tests {
             );
         }
         out
+    }
+
+    #[test]
+    fn rebuild_reserves_full_endpoint_capacity_after_clear() {
+        let page = 16usize;
+        let boot = test_boot(0x31, page as u32);
+        let mut idx = ResidentChainIndex::new();
+        // Start with a smaller retained map capacity. `HashMap::reserve` is
+        // relative to `len` (zero after `clear`), so subtracting the old
+        // capacity from the target under-reserves to the retained capacity.
+        idx.by_endpoint = EndpointMap::with_capacity_and_hasher(32, Digest64BuildHasher::default());
+        let prior_cap = idx.by_endpoint.capacity();
+        assert!(prior_cap > 0);
+        let n = prior_cap;
+        let mut ring = CachedRing::new();
+        for i in 0..n {
+            let tokens: Vec<u32> = (0..page as u32)
+                .map(|j| (i as u32).wrapping_mul(1009).wrapping_add(j))
+                .collect();
+            let slot = i as i64 + 1;
+            let seq = i as u64 + 1;
+            ring.push_back(make_entry_with_pool(
+                &boot,
+                None,
+                tokens,
+                slot,
+                seq,
+                seq,
+                StateArm::Speculative,
+                true,
+                true,
+            ));
+        }
+        idx.rebuild(&ring, page);
+        let need_cap = n + n / 4;
+        assert_eq!(idx.by_endpoint.len(), n);
+        assert!(
+            idx.by_endpoint.capacity() >= need_cap,
+            "rebuild must reserve {need_cap} endpoint slots, got capacity {} for {n} entries",
+            idx.by_endpoint.capacity()
+        );
     }
 
     #[test]

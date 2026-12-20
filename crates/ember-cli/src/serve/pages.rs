@@ -219,6 +219,7 @@ impl Serving {
         if self.abandoned_launch {
             return;
         }
+        self.fence_compute_stream_if_lease_holds_host_vmm(&lease);
         if self.phase1_source_hold_overlaps_lease(&lease) {
             self.phase1_source_hold.held_leases.push(lease);
             return;
@@ -537,6 +538,9 @@ impl Serving {
     }
 
     pub(crate) fn clear_released_entries(&mut self, mut entries: Vec<CachedPrefix>) {
+        // Order `compute_stream` behind any in-flight `copy_stream` VMM
+        // demotion before clearing or returning `HostVmm` leases to `PagePool`.
+        self.fence_compute_stream_if_entries_hold_host_vmm(&entries);
         // Retire Wide P2P slot advertisement and credit reply-release
         // accounting BEFORE deferring KV page reclamation into
         // `phase1_source_hold`, so a newly allocated lane reusing `entry.slot`
@@ -634,6 +638,9 @@ impl Serving {
     }
 
     fn clear_released_entries_sequential(&mut self, mut entries: Vec<CachedPrefix>) {
+        // Order `compute_stream` behind any in-flight `copy_stream` VMM
+        // demotion before clearing or returning `HostVmm` leases to `PagePool`.
+        self.fence_compute_stream_if_entries_hold_host_vmm(&entries);
         // Retire Wide P2P slot advertisement and credit reply-release
         // accounting BEFORE deferring KV page reclamation into
         // `phase1_source_hold`.

@@ -316,29 +316,83 @@ struct PlannedReplyItem {
     scratch: Option<i64>,
 }
 
-struct PreparedReplySnapshot {
-    lane_idx: usize,
-    consumed: usize,
-    fed: usize,
-    text: Vec<u32>,
-    plan: ReplyPlan,
-    row: i64,
-    scratch: Option<i64>,
-    sequence: i64,
-    writes: Vec<ember_core::stage_contract::LocalStageWrite>,
-    frame_idx: usize,
-    slot: i64,
-    resume: crate::contract_stage::Resume,
-    kind: u64,
-    facts: StateTransferFacts,
-    pt_target: Option<(
+pub(super) struct PreparedReplySnapshot {
+    pub(super) lane_idx: usize,
+    pub(super) consumed: usize,
+    pub(super) fed: usize,
+    pub(super) text: Vec<u32>,
+    pub(super) plan: ReplyPlan,
+    pub(super) row: i64,
+    pub(super) scratch: Option<i64>,
+    pub(super) sequence: i64,
+    pub(super) writes: Vec<ember_core::stage_contract::LocalStageWrite>,
+    pub(super) frame_idx: usize,
+    pub(super) slot: i64,
+    pub(super) resume: crate::contract_stage::Resume,
+    pub(super) kind: u64,
+    pub(super) facts: StateTransferFacts,
+    pub(super) pt_target: Option<(
         u64,
         usize,
         super::mtp::wave_upload::local_resident::PageTableDiff,
     )>,
-    extra: Option<(u64, [u8; 4])>,
-    header_span: Option<(u64, usize)>,
-    writes_range: (usize, usize),
+    pub(super) extra: Option<(u64, [u8; 4])>,
+    pub(super) header_span: Option<(u64, usize)>,
+    pub(super) writes_range: (usize, usize),
+}
+
+enum FlushReplyTarget<'a> {
+    Sync(&'a mut [Live]),
+    Async(&'a mut Vec<Live>),
+}
+
+impl FlushReplyTarget<'_> {
+    #[inline]
+    fn is_async(&self) -> bool {
+        matches!(self, Self::Async(_))
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Live] {
+        match self {
+            Self::Sync(s) => s,
+            Self::Async(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [Live] {
+        match self {
+            Self::Sync(s) => s,
+            Self::Async(v) => v.as_mut_slice(),
+        }
+    }
+
+    fn extract_async_lanes(&mut self, prepared: &mut [PreparedReplySnapshot]) -> Vec<Live> {
+        let Self::Async(lanes_vec) = self else {
+            unreachable!("extract_async_lanes requires FlushReplyTarget::Async");
+        };
+        let mut in_async = vec![false; lanes_vec.len()];
+        for item in prepared.iter() {
+            in_async[item.lane_idx] = true;
+        }
+        let mut old_to_new = vec![0usize; lanes_vec.len()];
+        let mut async_lanes = Vec::with_capacity(prepared.len());
+        let mut remaining = Vec::with_capacity(lanes_vec.len().saturating_sub(prepared.len()));
+        for (old_idx, lane) in std::mem::take(*lanes_vec).into_iter().enumerate() {
+            if in_async[old_idx] {
+                old_to_new[old_idx] = async_lanes.len();
+                async_lanes.push(lane);
+            } else {
+                remaining.push(lane);
+            }
+        }
+        **lanes_vec = remaining;
+        for item in prepared.iter_mut() {
+            item.lane_idx = old_to_new[item.lane_idx];
+        }
+        async_lanes
+    }
 }
 
 /// Direct compiled staging output for a single reply `snapshot*` launch
@@ -506,6 +560,7 @@ impl Serving {
     /// deterministic world-agreed sub-bursts behind one `cuStreamSynchronize`
     /// per sub-burst.
     pub(crate) fn publish_lane_replies_batch(&mut self, lanes: &mut [Live]) {
+        self.drain_pending_async_reply_if_needed();
         if !self.reply_continue_allowed() || lanes.is_empty() {
             return;
         }
@@ -531,6 +586,62 @@ impl Serving {
             return;
         }
 
+        let (mut sub_burst, mut shared_scratch) =
+            self.plan_and_flush_intermediate_reply_sub_bursts(lanes);
+        if !sub_burst.is_empty() {
+            self.flush_reply_snapshot_sub_burst(
+                FlushReplyTarget::Sync(lanes),
+                &mut sub_burst,
+                &mut shared_scratch,
+            );
+        }
+        if let Some(scratch) = shared_scratch.take() {
+            self.overflow_release_scratch(scratch);
+        }
+        self.metrics.reply_snapshot_us = self
+            .metrics
+            .reply_snapshot_us
+            .saturating_add(started.elapsed().as_micros() as u64);
+    }
+
+    /// DP-EP asynchronous variant of [`Self::publish_lane_replies_batch`]:
+    /// supports both `M == 1` and `M >= 2` finished lanes, flushes any
+    /// intermediate conflict sub-bursts synchronously, and submits the final
+    /// conflict-free sub-burst onto `self.stream` fenced by a `CUevent` with
+    /// zero blocking `cuStreamSynchronize`. Participating lanes are moved out
+    /// of `lanes` into [`PendingAsyncReplyBurst`] until the event signals.
+    pub(crate) fn publish_lane_replies_batch_async(&mut self, lanes: &mut Vec<Live>) {
+        self.drain_pending_async_reply_if_needed();
+        if !self.reply_continue_allowed() || lanes.is_empty() {
+            return;
+        }
+        if !self.can_defer_dp_ep_reply_snapshot() {
+            self.publish_lane_replies_batch(lanes.as_mut_slice());
+            return;
+        }
+        let started = std::time::Instant::now();
+        let (mut sub_burst, mut shared_scratch) =
+            self.plan_and_flush_intermediate_reply_sub_bursts(lanes.as_mut_slice());
+        if !sub_burst.is_empty() {
+            self.flush_reply_snapshot_sub_burst(
+                FlushReplyTarget::Async(lanes),
+                &mut sub_burst,
+                &mut shared_scratch,
+            );
+        }
+        if let Some(scratch) = shared_scratch.take() {
+            self.overflow_release_scratch(scratch);
+        }
+        self.metrics.reply_snapshot_us = self
+            .metrics
+            .reply_snapshot_us
+            .saturating_add(started.elapsed().as_micros() as u64);
+    }
+
+    fn plan_and_flush_intermediate_reply_sub_bursts(
+        &mut self,
+        lanes: &mut [Live],
+    ) -> (Vec<PlannedReplyItem>, Option<i64>) {
         let mut sub_burst: Vec<PlannedReplyItem> = Vec::new();
         let mut conflicts: Option<SubBurstConflictTracker> = None;
         let mut resident_pages = CachedResidentPages::default();
@@ -623,7 +734,11 @@ impl Serving {
                     }
                 };
                 if conflicts_with_queued {
-                    self.flush_reply_snapshot_sub_burst(lanes, &mut sub_burst, &mut shared_scratch);
+                    self.flush_reply_snapshot_sub_burst(
+                        FlushReplyTarget::Sync(lanes),
+                        &mut sub_burst,
+                        &mut shared_scratch,
+                    );
                     if let Some(tracker) = conflicts.as_mut() {
                         tracker.clear();
                     }
@@ -638,7 +753,7 @@ impl Serving {
                 else {
                     if !sub_burst.is_empty() {
                         self.flush_reply_snapshot_sub_burst(
-                            lanes,
+                            FlushReplyTarget::Sync(lanes),
                             &mut sub_burst,
                             &mut shared_scratch,
                         );
@@ -701,21 +816,12 @@ impl Serving {
                 break;
             }
         }
-        if !sub_burst.is_empty() {
-            self.flush_reply_snapshot_sub_burst(lanes, &mut sub_burst, &mut shared_scratch);
-        }
-        if let Some(scratch) = shared_scratch.take() {
-            self.overflow_release_scratch(scratch);
-        }
-        self.metrics.reply_snapshot_us = self
-            .metrics
-            .reply_snapshot_us
-            .saturating_add(started.elapsed().as_micros() as u64);
+        (sub_burst, shared_scratch)
     }
 
     fn flush_reply_snapshot_sub_burst(
         &mut self,
-        lanes: &mut [Live],
+        mut target: FlushReplyTarget<'_>,
         sub_burst: &mut Vec<PlannedReplyItem>,
         shared_scratch: &mut Option<i64>,
     ) {
@@ -723,10 +829,85 @@ impl Serving {
         if items.is_empty() {
             return;
         }
-        if items.len() == 1 {
+        let defer_async = target.is_async();
+        #[cfg(test)]
+        if defer_async && self.s.session.is_none() {
+            if let Some(ctrl) = self.wave_ahead.reply_burst().async_reply_test() {
+                let mut prepared = Vec::with_capacity(items.len());
+                let mut synth_headers = Vec::with_capacity(items.len());
+                let forced_status = ctrl.forced_status();
+                for item in items {
+                    let lane = &target.as_slice()[item.lane_idx];
+                    let sidecar = lane.mtp.as_ref().expect("checked mtp.is_some()");
+                    let sequence = next_wave_sequence(self.submission, sidecar.lane.last_sequence);
+                    self.submission = sequence;
+                    let resume = crate::contract_stage::Resume {
+                        prefix_len: 0,
+                        prefix_slot: lane.resume.prefix_slot,
+                        snapshot_slot: item.scratch.unwrap_or(item.row),
+                        generation: sidecar.lane.generation,
+                        page_base: lane.resume.page_base,
+                    };
+                    let facts = StateTransferFacts {
+                        generation: resume.generation,
+                        sequence,
+                        consumed: item.consumed as i64,
+                        generated: sidecar.lane.generated as i64,
+                    };
+                    if let Some(scratch) = item.scratch {
+                        let _ = self.overflow_copy(RowAt::Overflow(item.row), RowAt::Pool(scratch));
+                    }
+                    synth_headers.push(Some(ember_core::completion::RecordHeader {
+                        generation: facts.generation,
+                        sequence: facts.sequence,
+                        consumed: facts.consumed,
+                        generated: facts.generated,
+                        sampled: -1,
+                        status: forced_status,
+                        error: if forced_status == 3 { 72 } else { 0 },
+                        reserved: 0,
+                    }));
+                    prepared.push(PreparedReplySnapshot {
+                        lane_idx: item.lane_idx,
+                        consumed: item.consumed,
+                        fed: item.fed,
+                        text: item.text,
+                        plan: item.plan,
+                        row: item.row,
+                        scratch: item.scratch,
+                        sequence,
+                        writes: Vec::new(),
+                        frame_idx: 0,
+                        slot: lane.slot,
+                        resume,
+                        kind: crate::contract_stage::kind::SNAPSHOT,
+                        facts,
+                        pt_target: None,
+                        extra: None,
+                        header_span: None,
+                        writes_range: (0, 0),
+                    });
+                }
+                self.wave_ahead.reply_burst_mut().mark_unsynced();
+                let ev = ctrl.record_event();
+                let aheads: Vec<Option<Ahead>> = (0..prepared.len()).map(|_| None).collect();
+                let async_lanes = target.extract_async_lanes(&mut prepared);
+                let held_scratch = shared_scratch.take();
+                self.install_pending_async_reply_burst(
+                    async_lanes,
+                    prepared,
+                    aheads,
+                    held_scratch,
+                    ev,
+                    synth_headers,
+                );
+                return;
+            }
+        }
+        if items.len() == 1 && !defer_async {
             let item = items.into_iter().next().expect("checked len == 1");
             let scratch = shared_scratch.take().or(item.scratch);
-            self.settle_single_planned_reply(lanes, item, scratch);
+            self.settle_single_planned_reply(target.as_mut_slice(), item, scratch);
             return;
         }
         if self.wave_ahead.reply_burst_unsynced()
@@ -735,7 +916,7 @@ impl Serving {
             || super::shutdown::requested()
         {
             let scratch = shared_scratch.take();
-            self.settle_planned_replies_serially(lanes, items, scratch);
+            self.settle_planned_replies_serially(target.as_mut_slice(), items, scratch);
             return;
         }
 
@@ -754,10 +935,10 @@ impl Serving {
                     serve_err!(
                         "[  warn  ] Reply.   lane {} row {} decode-end snapshot failed: \
                          the package declares no snapshot graph",
-                        lanes[item.lane_idx].slot,
+                        target.as_slice()[item.lane_idx].slot,
                         item.row
                     );
-                    self.reply_skip(lanes[item.lane_idx].slot, "launch");
+                    self.reply_skip(target.as_slice()[item.lane_idx].slot, "launch");
                 }
                 return;
             }
@@ -771,10 +952,10 @@ impl Serving {
                 serve_err!(
                     "[  warn  ] Reply.   lane {} row {} decode-end snapshot failed: \
                      {graph} consumes Engram rows",
-                    lanes[item.lane_idx].slot,
+                    target.as_slice()[item.lane_idx].slot,
                     item.row
                 );
-                self.reply_skip(lanes[item.lane_idx].slot, "launch");
+                self.reply_skip(target.as_slice()[item.lane_idx].slot, "launch");
             }
             return;
         }
@@ -788,10 +969,10 @@ impl Serving {
                     self.reserved_snapshots.remove(&item.row);
                     serve_err!(
                         "[  warn  ] Reply.   lane {} row {} decode-end snapshot failed: {error:#}",
-                        lanes[item.lane_idx].slot,
+                        target.as_slice()[item.lane_idx].slot,
                         item.row
                     );
-                    self.reply_skip(lanes[item.lane_idx].slot, "launch");
+                    self.reply_skip(target.as_slice()[item.lane_idx].slot, "launch");
                 }
                 return;
             }
@@ -811,7 +992,7 @@ impl Serving {
 
         for item in items {
             let stage_res = (|| -> Result<PreparedReplySnapshot> {
-                let lane = &lanes[item.lane_idx];
+                let lane = &target.as_slice()[item.lane_idx];
                 let sidecar = lane
                     .mtp
                     .as_ref()
@@ -926,7 +1107,9 @@ impl Serving {
                     staged.frame_idx,
                     lane.slot,
                 ) {
-                    Ok((src, len, false)) if len > 0 => Some((src, len)),
+                    Ok((src, len, mapped)) if len > 0 && (!mapped || defer_async) => {
+                        Some((src, len))
+                    }
                     _ => None,
                 };
                 non_uniform_bytes = non_uniform_bytes.saturating_add(lane_non_uniform);
@@ -959,10 +1142,10 @@ impl Serving {
                     self.reserved_snapshots.remove(&item.row);
                     serve_err!(
                         "[  warn  ] Reply.   lane {} row {} decode-end snapshot failed: {error:#}",
-                        lanes[item.lane_idx].slot,
+                        target.as_slice()[item.lane_idx].slot,
                         item.row
                     );
-                    self.reply_skip(lanes[item.lane_idx].slot, "launch");
+                    self.reply_skip(target.as_slice()[item.lane_idx].slot, "launch");
                 }
             }
         }
@@ -1013,7 +1196,7 @@ impl Serving {
                 let pt_slice = item.pt_target.and_then(|(va, entries_len, diff)| {
                     super::mtp::wave_upload::local_resident::PageTableUploadSlice::from_diff(
                         va,
-                        lanes[item.lane_idx].pages.as_slice(),
+                        target.as_slice()[item.lane_idx].pages.as_slice(),
                         entries_len,
                         diff,
                     )
@@ -1037,7 +1220,13 @@ impl Serving {
                 // Pinned upload/header locking unavailable: fall back cleanly
                 // to serial already-staged execution before submitting any GPU work.
                 let scratch = shared_scratch.take();
-                self.finish_prepared_replies_serially(lanes, prepared, &graph, exec, scratch);
+                self.finish_prepared_replies_serially(
+                    target.as_mut_slice(),
+                    prepared,
+                    &graph,
+                    exec,
+                    scratch,
+                );
                 return;
             }
             Err(error) => {
@@ -1137,8 +1326,41 @@ impl Serving {
             return;
         }
 
-        // Phase 3: One single `cuStreamSynchronize` drains all `M` `snapshot1`
-        // launches, all `M` overflow transfers, and all `M` header D2Hs.
+        // Phase 3: Under DP-EP async mode, record a completion event on
+        // `self.stream` and return immediately with zero blocking
+        // `cuStreamSynchronize` whenever every item captured an in-stream
+        // `CompletionHeader` read-ahead and no Engram ticket needs retirement.
+        if defer_async && tickets_armed == 0 && aheads.iter().all(Option::is_some) {
+            let recorded = self
+                .ensure_reply_snapshot_event()
+                .and_then(|ev| self.s.cuda.event_record(ev, self.stream).map(|()| ev));
+            if let Ok(ev) = recorded {
+                // Device memory now has the async burst's queued H2D/local
+                // writes while `WaveResident::committed` still holds pre-burst
+                // bytes. Drop the uncommitted shadow and let
+                // `install_pending_async_reply_burst` invalidate
+                // `self.wave_resident` before returning asynchronously so later
+                // slot reuse never diffs against stale committed bytes.
+                drop(local_shadow);
+                let async_lanes = target.extract_async_lanes(&mut prepared);
+                let held_scratch = shared_scratch.take();
+                #[cfg(test)]
+                let empty_synth = Vec::new();
+                self.install_pending_async_reply_burst(
+                    async_lanes,
+                    prepared,
+                    aheads,
+                    held_scratch,
+                    ev,
+                    #[cfg(test)]
+                    empty_synth,
+                );
+                return;
+            }
+        }
+
+        // Synchronous Phase 3: One single `cuStreamSynchronize` drains all `M`
+        // `snapshot1` launches, all `M` overflow transfers, and all `M` header D2Hs.
         let sync_res = self.sync_stream_watched(
             "reply snapshot burst",
             super::stall::RoundShape::prefill(first_record),
@@ -1254,7 +1476,7 @@ impl Serving {
                 state_transfer_refusal(item.kind, &item.resume, &row_header, item.facts)
                     .map(|refusal| refusal.to_string())
             };
-            self.commit_settled_reply_item(lanes, item, refusal);
+            self.commit_settled_reply_item(target.as_mut_slice(), item, refusal);
         }
     }
 

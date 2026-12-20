@@ -64,42 +64,23 @@ impl SelectionCatalog<'_> {
             bail!("a speculative wave needs at least one lane");
         }
         let mut width_one = force_width_one;
-        let mut live_inline = [0usize; 64];
-        let mut live_heap = Vec::new();
-        let live: &[usize] = if lanes.len() <= live_inline.len() {
-            let mut n = 0usize;
-            for (index, lane) in lanes.iter().enumerate() {
-                if !width_one && lane.width_one() {
-                    width_one = true;
-                }
-                if !lane.lane.is_finished() {
-                    if !lane.has_legal_transition() {
-                        bail!(
-                            "live lane {index} has no legal transition (budget, context or pending state)"
-                        );
-                    }
-                    live_inline[n] = index;
-                    n += 1;
-                }
+        let mut indices = crate::mtp_cohort::InlineBuf::<usize, 64>::filled(lanes.len(), 0);
+        let mut count = 0;
+        for (index, lane) in lanes.iter().enumerate() {
+            // Finished slots keep their grammar and retry state but never launch.
+            if lane.lane.is_finished() {
+                continue;
             }
-            &live_inline[..n]
-        } else {
-            live_heap.reserve(lanes.len());
-            for (index, lane) in lanes.iter().enumerate() {
-                if !width_one && lane.width_one() {
-                    width_one = true;
-                }
-                if !lane.lane.is_finished() {
-                    if !lane.has_legal_transition() {
-                        bail!(
-                            "live lane {index} has no legal transition (budget, context or pending state)"
-                        );
-                    }
-                    live_heap.push(index);
-                }
+            if !lane.has_legal_transition() {
+                bail!(
+                    "live lane {index} has no legal transition (budget, context or pending state)"
+                );
             }
-            &live_heap
-        };
+            width_one |= lane.width_one();
+            indices[count] = index;
+            count += 1;
+        }
+        let live = &indices[..count];
         if live.is_empty() {
             bail!("a speculative wave needs at least one live lane");
         }
@@ -307,7 +288,14 @@ impl SelectionCatalog<'_> {
             // candidate (`duration = None`, `rate = None`), so one cold or
             // noisy round never prices it.
             let prepared = if let (Some(costs), true) = (costs, measured_width_choice) {
-                let (lengths, value) = cost_width(named, &lanes[live[0]], policy)?;
+                let (single_lengths, value) = cost_width(named, &lanes[live[0]], policy)?;
+                let lengths = if lanes.len() == 1 {
+                    single_lengths
+                } else {
+                    let mut expanded = vec![None; lanes.len()];
+                    expanded[live[0]] = single_lengths.into_iter().next().flatten();
+                    expanded
+                };
                 let fresh = costs.fresh_window_with_median_at(now, &named.name);
                 let samples = fresh.map_or(0, |(window, _)| window.samples);
                 let measured = fresh.filter(|_| samples >= ROUND_COST_MIN_SAMPLES);
@@ -383,14 +371,17 @@ impl SelectionCatalog<'_> {
             }));
         };
         let total_rows = candidate.lengths.iter().flatten().copied().sum::<usize>();
+        let submitted = match indices {
+            crate::mtp_cohort::InlineBuf::Heap(mut vec) => {
+                vec.truncate(count);
+                vec
+            }
+            crate::mtp_cohort::InlineBuf::Inline { buf, .. } => buf[..count].to_vec(),
+        };
         let mut plan = RoundPlan {
             named: candidate.named.clone(),
             lengths: candidate.lengths,
-            submitted: if live_heap.is_empty() {
-                live.to_vec()
-            } else {
-                live_heap
-            },
+            submitted,
             total_rows,
             width_reason: None,
             probe: false,
@@ -1042,7 +1033,10 @@ pub(crate) fn legacy_choice(
     // not an exploration probe even when its cost window is cold.
     let mut width_one = width_one;
     width_one.probe = false;
-    if lanes.iter().any(ServingLane::width_one) {
+    if lanes
+        .iter()
+        .any(|lane| !lane.lane.is_finished() && lane.width_one())
+    {
         return LegacyChoice::WidthOne(width_one, 0.0, None);
     }
     let Ok((plan, expected, duration)) = catalog.select(lanes, policy, Some(costs), prior_pin, now)
@@ -1651,5 +1645,94 @@ mod width_one_select_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn measured_single_live_lane_expands_lengths_across_finished_peers() {
+        let catalog = packed_device_catalog(&[
+            "packed-speculative1x8-drafts7-tokens8",
+            "packed-speculative2x8-drafts7-tokens8",
+            "packed-speculative2x8-drafts7-tokens16",
+        ]);
+        let selection = SelectionCatalog {
+            graphs: &catalog.graphs,
+            host_staged_engram: false,
+            prior_packed: ROUND_COST_PRIOR_PACKED,
+            decision_id: None,
+            sa_extension_depth: 0,
+        };
+        let policy = VerificationPolicy {
+            draft_tokens: 7,
+            adaptive: true,
+            max_verification_tokens: 16,
+            alpha: 1.0,
+        };
+        let costs = RoundCosts::new();
+        let now = std::time::Instant::now();
+
+        let make_lane = |first: u32, max_tokens: usize| {
+            let admission = ember_core::mtp::Record {
+                generation: 1,
+                sequence: 1,
+                consumed: 32,
+                generated: 1,
+                sampled: i64::from(first),
+                status: 1,
+                error: 0,
+                emitted: 1,
+                offered: 0,
+                accepted: 0,
+                copy_mask: 0,
+                draft_cursor: -1,
+                width: 1,
+                tokens: vec![i64::from(first), -1, -1, -1, -1, -1, -1, -1],
+            };
+            ServingLane::from_admission_record(
+                &admission,
+                1,
+                32,
+                first,
+                max_tokens,
+                512,
+                vec![2],
+                EosPolicy::default(),
+                1000,
+                false,
+                false,
+            )
+            .unwrap()
+        };
+
+        // [finished, live]: live index 1 must map to `lengths[1]` with `lengths[0] == None`.
+        let finished_first = vec![make_lane(2, 1), make_lane(10, 16)];
+        assert!(finished_first[0].lane.is_finished());
+        assert!(!finished_first[1].lane.is_finished());
+        let (plan_second, _, _) = selection
+            .select(&finished_first, &policy, Some(&costs), None, now)
+            .unwrap();
+        assert_eq!(plan_second.submitted, vec![1]);
+        assert_eq!(plan_second.lengths.len(), 2);
+        assert_eq!(plan_second.lengths[0], None);
+        assert_eq!(plan_second.lengths[1], Some(plan_second.total_rows));
+        assert!(plan_second.total_rows >= 2);
+
+        // [live, finished]: live index 0 must map to `lengths[0]` with `lengths[1] == None`.
+        let live_first = vec![make_lane(10, 16), make_lane(2, 1)];
+        let (plan_first, _, _) = selection
+            .select(&live_first, &policy, Some(&costs), None, now)
+            .unwrap();
+        assert_eq!(plan_first.submitted, vec![0]);
+        assert_eq!(plan_first.lengths.len(), 2);
+        assert_eq!(plan_first.lengths[0], Some(plan_first.total_rows));
+        assert_eq!(plan_first.lengths[1], None);
+        assert!(plan_first.total_rows >= 2);
+
+        // Single-lane wave keeps exact 1-element lengths without padding.
+        let single = vec![make_lane(10, 16)];
+        let (plan_single, _, _) = selection
+            .select(&single, &policy, Some(&costs), None, now)
+            .unwrap();
+        assert_eq!(plan_single.submitted, vec![0]);
+        assert_eq!(plan_single.lengths, vec![Some(plan_single.total_rows)]);
     }
 }

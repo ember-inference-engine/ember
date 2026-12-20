@@ -974,6 +974,43 @@ pub(in crate::serve) struct CachedResidentLookup {
     pub(in crate::serve) lookup: PrefixLookup,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::serve) enum DeferredJoinHeadKey {
+    Prepared {
+        box_ptr: usize,
+        enqueued_at: Option<std::time::Instant>,
+    },
+    Raw {
+        body_ptr: usize,
+        enqueued_at: std::time::Instant,
+    },
+    PrepInFlight {
+        body_ptr: usize,
+        enqueued_at: std::time::Instant,
+    },
+}
+
+/// Rank-local snapshot captured when `admit_deferred_dp_ep_joins_with_fleet`
+/// defers the `Prepared` queue head with `AdmitWaitReason::VramTierBusy`.
+/// Subsequent calls within the same step or across decode steps skip redundant
+/// hydration/lookup/VMM-reclaim probes in O(1) while every unblocking resource
+/// remains unchanged and the same `Prepared` join remains at the front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::serve) struct VramBusyGate {
+    pub(in crate::serve) head_key: DeferredJoinHeadKey,
+    pub(in crate::serve) vram_free: usize,
+    pub(in crate::serve) host_vmm_free: usize,
+    pub(in crate::serve) live_lanes: usize,
+    pub(in crate::serve) cached_ring_key: (u64, u64),
+    pub(in crate::serve) in_flight_vram_pages: usize,
+    pub(in crate::serve) unsettled_promoted_slots: usize,
+    pub(in crate::serve) phase1_hold_active: bool,
+    pub(in crate::serve) p2p_pin_release_epoch: u64,
+    pub(in crate::serve) prepark_slot: Option<i64>,
+    pub(in crate::serve) peer_block_epoch: u64,
+    pub(in crate::serve) peer_block_reclaimable: usize,
+}
+
 /// This is the state a server keeps between requests: the CUDA context, the
 /// instantiated graphs, the protocol template and the PLE table. Everything
 /// request-specific (the prompt, its frame, its generation) is built per call.
@@ -1501,6 +1538,9 @@ pub(crate) struct Serving {
     /// Persistent completion event for Phase-1 dual-mode P2P copies on
     /// `dual_mode_p2p_stream`, created at boot and reused across epochs.
     dual_mode_phase1_event: Option<u64>,
+    /// In-flight asynchronous (`PeerTransferSync::RecordEvent`) Wide P2P prefix
+    /// hydration slot executing on `dual_mode_p2p_stream` across active waves.
+    wide_p2p_async: dp_ep_wave::AsyncWideHydrationSlot,
     /// Owner-rank lifetime hold protecting Phase-1 source KV pages against
     /// early lane retirement, strict clear, or cache eviction while peers'
     /// `p2p_stream`s are still reading them over PCIe BAR1.
@@ -1922,6 +1962,10 @@ pub(crate) struct Serving {
     /// Ephemeral single-use pre-computed resident `BlockChain` built off-rank
     /// by a DP-EP background prep worker for the lane currently being admitted.
     pending_local_chain: Option<std::sync::Arc<crate::session_cache::BlockChain>>,
+    /// Rank-local gate set on `AdmitWaitReason::VramTierBusy` so deferred joins
+    /// avoid redundant per-step Wide-hydration/lookup/VMM probes until VRAM,
+    /// Host-VMM, live lanes, `self.cached`, or the queue head actually changes.
+    vram_busy_gate: Option<VramBusyGate>,
     /// The committed-token witness of recently finished front-stamped lanes.
     /// A continuous `Join` has no point-in-time completion-table read, so the
     /// world front compares these per-lane records instead.
@@ -2141,6 +2185,7 @@ impl Drop for Serving {
                 masks.forget_cuda_for_stop();
             }
             self.contract_stage.forget_for_stop();
+            self.abort_async_reply_snapshots_for_stop();
             std::mem::forget(std::mem::take(&mut self.wave_ahead));
             std::mem::forget(std::mem::take(&mut self.wave_upload));
             std::mem::forget(std::mem::take(&mut self.prefill_upload));
@@ -2150,6 +2195,7 @@ impl Drop for Serving {
             if let Some(delivery) = self.engram_delivery.take() {
                 std::mem::forget(delivery);
             }
+            self.abort_async_wide_peer_hydration_for_stop();
             self.s.forget_for_stop();
             self.sa_upload.forget_for_stop();
             for record in retired {
@@ -2160,6 +2206,14 @@ impl Drop for Serving {
             }
             return;
         }
+        // Drain any in-flight async Wide P2P prefix hydration targeting a peer
+        // BEFORE waiting on peers' pins targeting this rank (`retire_all_parked`)
+        // and BEFORE dropping `self.s` (CUDA context) or `self.overflow`.
+        self.drain_async_wide_peer_hydration_blocking();
+        // Drain any in-flight async decode-end reply snapshot (and its queued
+        // `overflow_copy`) BEFORE destroying `overflow`'s write event or
+        // dropping `self.overflow` / `self.s`.
+        self.drain_async_reply_snapshots_for_drop();
         // Drain every cross-rank P2P / HtoD reader pin referencing this rank's
         // physical or virtual overflow snapshot rows before `self.overflow`
         // (and its pinned host slabs / device buffer) and `self.s` drop.

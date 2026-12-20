@@ -57,6 +57,16 @@ pub(crate) const MAX_AUTO_HOST_VMM_BYTES_PER_RANK: u64 = 32 << 30;
 /// Host RAM floor preserved for OS, runtime, and cold `HostTier` above Engram
 /// and `SnapshotOverflow` before carving auto Host-NUMA VMM budgets (`32 GiB`).
 pub(crate) const AUTO_HOST_VMM_OS_HEADROOM_BYTES: u64 = 32 << 30;
+/// Numerator/denominator (`3/4` = `75%`) of post-Engram, post-overflow,
+/// post-OS-headroom host RAM allocated to live GPU-direct Host-NUMA VMM.
+///
+/// With L2 Host-NUMA VMM serving as the active host KV cache (and L2 evictions
+/// no longer synchronously parking into cold `HostTier`), allocating `75%` of
+/// net headroom leaves the remaining `25%` plus `AUTO_HOST_VMM_OS_HEADROOM_BYTES`
+/// (`32 GiB`) free for OS page cache, runtime growth, and optional shadow
+/// pre-parks (which self-size to half of remaining headroom).
+pub(crate) const AUTO_HOST_VMM_HEADROOM_NUM: u64 = 3;
+pub(crate) const AUTO_HOST_VMM_HEADROOM_DEN: u64 = 4;
 /// Maximum byte size of one Host-NUMA VMM physical allocation segment (`2 GiB`).
 ///
 /// Splitting each plane's Host-NUMA tail into contiguous granularity-aligned
@@ -65,6 +75,39 @@ pub(crate) const AUTO_HOST_VMM_OS_HEADROOM_BYTES: u64 = 32 << 30;
 /// nodes and lets a single plane fill its local NUMA node before spilling
 /// remaining chunks onto peer NUMA nodes or `CU_MEM_LOCATION_TYPE_HOST`.
 pub(crate) const MAX_HOST_NUMA_SEGMENT_BYTES: u64 = 2 << 30;
+
+/// Live process-wide `SnapshotOverflow` host bytes already pre-pinned across
+/// booting rank threads (`prepin_virtual_ring_host_overflow`) before
+/// `finalize_boot_cache_state` adopts them. Subtracting this from the planned
+/// world overflow total inside `boot_auto_host_vmm_budget_bytes` keeps
+/// `usable - pending_overflow` invariant regardless of how many sibling ranks
+/// finished pre-pinning before the first rank maps KV planes.
+static PREPINNED_HOST_OVERFLOW_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// RAII accounting guard for bytes pre-pinned by one rank's
+/// `prepin_virtual_ring_host_overflow`.
+pub(crate) struct PrepinnedHostOverflowGuard(u64);
+
+impl PrepinnedHostOverflowGuard {
+    pub(crate) fn register(bytes: u64) -> Self {
+        PREPINNED_HOST_OVERFLOW_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::AcqRel);
+        Self(bytes)
+    }
+}
+
+impl Drop for PrepinnedHostOverflowGuard {
+    fn drop(&mut self) {
+        PREPINNED_HOST_OVERFLOW_BYTES.fetch_sub(self.0, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Process-wide host overflow bytes currently held by live
+/// [`PrepinnedHostOverflowGuard`] instances.
+#[must_use]
+pub(crate) fn prepinned_host_overflow_bytes() -> u64 {
+    PREPINNED_HOST_OVERFLOW_BYTES.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// Boot-time eligibility and host-RAM reservation context for automatic
 /// Host-NUMA VMM KV mapping.
@@ -81,6 +124,12 @@ pub(crate) struct HostVmmBootContext {
     /// publishes `total_bytes`), so auto budget sizing never over-commits host
     /// RAM on cold boots.
     pub(crate) planned_engram_host_bytes: u64,
+    /// Total planned `SnapshotOverflow` pinned host-RAM bytes across all ranks
+    /// (`Some(0)` when no host overflow will be pinned; `None` falls back to
+    /// reserving a quarter of post-Engram usable host RAM). Already pre-pinned
+    /// bytes tracked by [`PrepinnedHostOverflowGuard`] are deducted at
+    /// auto-sizing time so boot-seed slabs are never double-counted.
+    pub(crate) planned_overflow_host_bytes: Option<u64>,
 }
 
 /// Configuration governing optional two-tier VRAM + Host-NUMA VMM KV planes.
@@ -212,31 +261,40 @@ impl HostVmmTierConfig {
         mut self,
         degree: usize,
         planned_engram_host_bytes: u64,
+        planned_overflow_host_bytes: Option<u64>,
     ) -> Self {
         if self.auto_budget {
-            self.host_budget_bytes =
-                boot_auto_host_vmm_budget_bytes(degree, planned_engram_host_bytes);
+            self.host_budget_bytes = boot_auto_host_vmm_budget_bytes(
+                degree,
+                planned_engram_host_bytes,
+                planned_overflow_host_bytes,
+            );
             self.auto_budget = false;
         }
         self
     }
 }
 
-/// Unwarmed Engram host-RAM bytes that still must be reserved out of
-/// `usable_host_bytes` before sizing Host-NUMA VMM.
+/// Unwarmed (not-yet-locked) Engram host-RAM bytes that still must be reserved
+/// out of `usable_host_bytes` before sizing Host-NUMA VMM.
 ///
-/// `map_boot_cache_planes` runs before `engram_resident::start` on both eager
-/// and post-seed contract boots, so `published.total_bytes` is often `0` at
-/// KV-mapping time. Taking `published.total_bytes.max(planned_engram_host_bytes)`
-/// guarantees full Engram host reservation even on cold boots while staying
-/// invariant once Engram warming progresses or completes.
+/// Both `/proc/meminfo`'s `MemAvailable` and cgroup v2 headroom count unlocked
+/// page-cache pages (`active_file + inactive_file`) as reclaimable/free and
+/// exclude **only** `mlock`ed (`unevictable`) pages. Subtracting
+/// `published.locked_bytes` — rather than `resident_bytes` or `warmed_bytes` —
+/// keeps `usable - unwarmed` strictly invariant across every stage of boot:
+/// before `engram_resident::start`, during NUMA `rehome`, right after
+/// `warm.run()`'s initial `mincore` sample (which jumps `resident_bytes` to
+/// the already-cached file size while `locked_bytes` is still `0`), mid-walk,
+/// after `done`, and on unlocked (`mlock=off`/refused) boots where Engram still
+/// needs its full RAM reservation to avoid major faults.
 #[must_use]
 pub(crate) fn unwarmed_engram_host_bytes(
     published: crate::engram_resident::EngramResidentCounters,
     planned_engram_host_bytes: u64,
 ) -> u64 {
     let total = published.total_bytes.max(planned_engram_host_bytes);
-    total.saturating_sub(published.resident_bytes.max(published.warmed_bytes))
+    total.saturating_sub(published.locked_bytes)
 }
 
 /// Conservative planned Engram host-RAM footprint from package metadata before
@@ -289,27 +347,33 @@ pub(crate) fn planned_engram_host_bytes_for_metadata(
 
 /// Safe per-rank Host-NUMA VMM KV budget for `EMBER_KV_HOST_VMM_GIB=auto`.
 ///
-/// Subtracts unwarmed Engram mapped bytes, reserves a quarter of the remaining
-/// host memory for `SnapshotOverflow` (matching `host_overflow_rows`) plus
+/// Subtracts unwarmed (not-yet-locked) Engram bytes, reserves either the exact
+/// remaining unpinned `SnapshotOverflow` host-RAM bytes (`pending_overflow_host_bytes`)
+/// or a quarter of post-Engram host memory when unknown, plus
 /// [`AUTO_HOST_VMM_OS_HEADROOM_BYTES`] (`32 GiB`) for OS/runtime, then takes
-/// half of the remaining headroom split evenly across `degree` ranks (leaving
-/// the other half free for `HostTier` and OS page cache), rounded down to whole
-/// GiB and clamped to `[MIN_AUTO_HOST_VMM_BYTES_PER_RANK, MAX_AUTO_HOST_VMM_BYTES_PER_RANK]`.
+/// [`AUTO_HOST_VMM_HEADROOM_NUM`] / [`AUTO_HOST_VMM_HEADROOM_DEN`] (`3/4`) of
+/// the remaining headroom split evenly across `degree` ranks (leaving the other
+/// quarter plus the `32 GiB` floor for OS page cache and optional cold
+/// `HostTier`), rounded down to whole GiB and clamped to
+/// `[MIN_AUTO_HOST_VMM_BYTES_PER_RANK, MAX_AUTO_HOST_VMM_BYTES_PER_RANK]`.
 /// Returns `0` (fail closed to pure VRAM) when host memory is unknown or below
 /// the minimum per-rank threshold.
 #[must_use]
-pub(crate) fn resolve_auto_host_vmm_budget_bytes(
+pub(crate) fn resolve_auto_host_vmm_budget_bytes_with(
     usable_host_bytes: Option<u64>,
     engram_unwarmed_bytes: u64,
+    pending_overflow_host_bytes: Option<u64>,
     degree: usize,
 ) -> u64 {
     let Some(usable) = usable_host_bytes else {
         return 0;
     };
     let after_engram = usable.saturating_sub(engram_unwarmed_bytes);
-    let after_overflow = after_engram.saturating_sub(after_engram / 4);
+    let overflow_reserve = pending_overflow_host_bytes.unwrap_or(after_engram / 4);
+    let after_overflow = after_engram.saturating_sub(overflow_reserve);
     let net_headroom = after_overflow.saturating_sub(AUTO_HOST_VMM_OS_HEADROOM_BYTES);
-    let world_budget = net_headroom / 2;
+    let world_budget = ((u128::from(net_headroom) * u128::from(AUTO_HOST_VMM_HEADROOM_NUM))
+        / u128::from(AUTO_HOST_VMM_HEADROOM_DEN)) as u64;
     let per_rank = world_budget / degree.max(1) as u64;
     let per_rank_gib_aligned = (per_rank >> 30) << 30;
     if per_rank_gib_aligned < MIN_AUTO_HOST_VMM_BYTES_PER_RANK {
@@ -319,19 +383,37 @@ pub(crate) fn resolve_auto_host_vmm_budget_bytes(
     }
 }
 
-/// Process-wide [`resolve_auto_host_vmm_budget_bytes`] decided once by the
+/// Legacy wrapper over [`resolve_auto_host_vmm_budget_bytes_with`] using the
+/// conservative quarter-of-`after_engram` overflow reservation fallback.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn resolve_auto_host_vmm_budget_bytes(
+    usable_host_bytes: Option<u64>,
+    engram_unwarmed_bytes: u64,
+    degree: usize,
+) -> u64 {
+    resolve_auto_host_vmm_budget_bytes_with(usable_host_bytes, engram_unwarmed_bytes, None, degree)
+}
+
+/// Process-wide [`resolve_auto_host_vmm_budget_bytes_with`] decided once by the
 /// first rank thread to map KV planes so all ranks in a multi-GPU world agree
 /// before any rank calls `cuMemCreate(HOST_NUMA)`.
 pub(crate) fn boot_auto_host_vmm_budget_bytes(
     degree: usize,
     planned_engram_host_bytes: u64,
+    planned_overflow_host_bytes: Option<u64>,
 ) -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| {
-        let unwarmed = unwarmed_engram_host_bytes(
-            crate::engram_resident::published_counters(),
-            planned_engram_host_bytes,
-        );
+        // Read in-flight Engram locked bytes and pre-pinned overflow bytes
+        // *before* `HostMemory::read()` so any concurrent `mlock` or slab pin
+        // that lands between the reads errs strictly conservative (never
+        // double-counting the same bytes as both free and already paid).
+        let engram_pub = crate::engram_resident::published_counters();
+        let unwarmed = unwarmed_engram_host_bytes(engram_pub, planned_engram_host_bytes);
+        let already_prepinned = prepinned_host_overflow_bytes();
+        let pending_overflow =
+            planned_overflow_host_bytes.map(|planned| planned.saturating_sub(already_prepinned));
         let host = ember_core::engram::resident::HostMemory::read();
         let usable = match host.cgroup {
             ember_core::engram::resident::CgroupHeadroom::Unlimited => host.available,
@@ -340,7 +422,41 @@ pub(crate) fn boot_auto_host_vmm_budget_bytes(
             }
             ember_core::engram::resident::CgroupHeadroom::Unknown => None,
         };
-        resolve_auto_host_vmm_budget_bytes(usable, unwarmed, degree)
+        let per_rank =
+            resolve_auto_host_vmm_budget_bytes_with(usable, unwarmed, pending_overflow, degree);
+        const GIB: f64 = (1u64 << 30) as f64;
+        let avail_str = host.available.map_or_else(
+            || "unknown".to_string(),
+            |b| format!("{:.2} GiB", b as f64 / GIB),
+        );
+        let cgroup_str = match host.cgroup {
+            ember_core::engram::resident::CgroupHeadroom::Unlimited => "unlimited".to_string(),
+            ember_core::engram::resident::CgroupHeadroom::Limited(b) => {
+                format!("{:.2} GiB", b as f64 / GIB)
+            }
+            ember_core::engram::resident::CgroupHeadroom::Unknown => "unknown".to_string(),
+        };
+        let engram_total = engram_pub.total_bytes.max(planned_engram_host_bytes);
+        let overflow_str = match pending_overflow {
+            Some(bytes) => format!("{:.2} GiB [exact]", bytes as f64 / GIB),
+            None => {
+                let fallback = usable.map_or(0, |u| u.saturating_sub(unwarmed) / 4);
+                format!("{:.2} GiB [quarter]", fallback as f64 / GIB)
+            }
+        };
+        let ranks = degree.max(1);
+        serve_out!(
+            "[    NOTE  ] Cache.  Host-NUMA VMM auto sizer: {} GiB/rank × {ranks} = {} GiB \
+             (avail {avail_str}, cgroup {cgroup_str}, engram_unwarmed {:.2} GiB \
+             [locked {:.2}/{:.2} GiB], overflow_pending {overflow_str}, os_headroom {:.0} GiB)",
+            per_rank >> 30,
+            (per_rank >> 30) * ranks as u64,
+            unwarmed as f64 / GIB,
+            engram_pub.locked_bytes as f64 / GIB,
+            engram_total as f64 / GIB,
+            AUTO_HOST_VMM_OS_HEADROOM_BYTES as f64 / GIB,
+        );
+        per_rank
     })
 }
 
@@ -1417,33 +1533,65 @@ mod tests {
             HostVmmTierConfig::from_env_values_with_default_auto(None, None, None, false).unwrap();
         assert!(!default_off.enabled());
 
-        // Cold-boot Engram reservation: before `engram_resident::start` runs,
-        // `published.total_bytes == 0`, so `planned_engram_host_bytes` must still
-        // reserve the full 196.6 GiB Engram footprint; once warm progresses/completes,
-        // already-resident bytes are not double-subtracted.
+        // Cold-boot and mid-warm Engram reservation: `MemAvailable` and cgroup
+        // headroom only exclude `mlock`ed (`unevictable`) pages, while unlocked
+        // `resident_bytes` / `warmed_bytes` still count as reclaimable file
+        // cache. `unwarmed_engram_host_bytes` must therefore deduct only
+        // `locked_bytes` so `usable - unwarmed` stays invariant across cold
+        // boot, initial `mincore` sample (`resident > 0, locked == 0`),
+        // mid-walk locking, warm done, and unlocked (`mlock=off`) boots.
         let planned_engram = 196 * GIB;
         let cold_pub = crate::engram_resident::EngramResidentCounters::default();
         assert_eq!(
             unwarmed_engram_host_bytes(cold_pub, planned_engram),
             planned_engram
         );
-        let half_pub = crate::engram_resident::EngramResidentCounters {
+        let pre_lock_cached_pub = crate::engram_resident::EngramResidentCounters {
             total_bytes: planned_engram,
-            warmed_bytes: 100 * GIB,
-            resident_bytes: 96 * GIB,
+            warmed_bytes: 0,
+            resident_bytes: 169 * GIB,
+            locked_bytes: 0,
             ..Default::default()
         };
         assert_eq!(
-            unwarmed_engram_host_bytes(half_pub, planned_engram),
-            96 * GIB
+            unwarmed_engram_host_bytes(pre_lock_cached_pub, planned_engram),
+            planned_engram,
+            "unlocked resident page-cache bytes are still in MemAvailable/cgroup headroom and must not reduce unwarmed reservation"
         );
-        let warm_pub = crate::engram_resident::EngramResidentCounters {
+        let unlocked_done_pub = crate::engram_resident::EngramResidentCounters {
             total_bytes: planned_engram,
             warmed_bytes: planned_engram,
             resident_bytes: planned_engram,
+            locked_bytes: 0,
             ..Default::default()
         };
-        assert_eq!(unwarmed_engram_host_bytes(warm_pub, planned_engram), 0);
+        assert_eq!(
+            unwarmed_engram_host_bytes(unlocked_done_pub, planned_engram),
+            planned_engram,
+            "unlocked warm (mlock off/refused) must still reserve full Engram RAM"
+        );
+        let half_locked_pub = crate::engram_resident::EngramResidentCounters {
+            total_bytes: planned_engram,
+            warmed_bytes: 120 * GIB,
+            resident_bytes: 169 * GIB,
+            locked_bytes: 100 * GIB,
+            ..Default::default()
+        };
+        assert_eq!(
+            unwarmed_engram_host_bytes(half_locked_pub, planned_engram),
+            96 * GIB
+        );
+        let warm_locked_pub = crate::engram_resident::EngramResidentCounters {
+            total_bytes: planned_engram,
+            warmed_bytes: planned_engram,
+            resident_bytes: planned_engram,
+            locked_bytes: planned_engram,
+            ..Default::default()
+        };
+        assert_eq!(
+            unwarmed_engram_host_bytes(warm_locked_pub, planned_engram),
+            0
+        );
         // 256 GiB host with 196 GiB planned Engram fails closed to 0 GiB/rank
         // instead of over-committing Host-NUMA VMM before Engram warms.
         assert_eq!(
@@ -1455,17 +1603,79 @@ mod tests {
             0
         );
 
-        // 430 GiB 4-rank Super host with 188.8 GiB Engram: same budget at 0% vs 100% Engram warm.
+        // 430 GiB 4-rank host with 189 GiB Engram: identical budget across
+        // 0% locked, initial mincore sample (169 GiB resident, 0 locked),
+        // 50% locked, and 100% locked.
         let engram_bytes = 189 * GIB;
         let at_cold = resolve_auto_host_vmm_budget_bytes(Some(430 * GIB), engram_bytes, 4);
+        let at_sampled = resolve_auto_host_vmm_budget_bytes(
+            Some(430 * GIB),
+            unwarmed_engram_host_bytes(
+                crate::engram_resident::EngramResidentCounters {
+                    total_bytes: engram_bytes,
+                    resident_bytes: 169 * GIB,
+                    locked_bytes: 0,
+                    ..Default::default()
+                },
+                engram_bytes,
+            ),
+            4,
+        );
+        let at_mid = resolve_auto_host_vmm_budget_bytes(
+            Some(430 * GIB - 100 * GIB),
+            unwarmed_engram_host_bytes(
+                crate::engram_resident::EngramResidentCounters {
+                    total_bytes: engram_bytes,
+                    resident_bytes: 169 * GIB,
+                    warmed_bytes: 110 * GIB,
+                    locked_bytes: 100 * GIB,
+                    ..Default::default()
+                },
+                engram_bytes,
+            ),
+            4,
+        );
         let at_warm = resolve_auto_host_vmm_budget_bytes(Some(430 * GIB - engram_bytes), 0, 4);
+        assert_eq!(at_cold, at_sampled);
+        assert_eq!(at_cold, at_mid);
         assert_eq!(at_cold, at_warm);
-        assert_eq!(at_cold, 18 * GIB);
+        assert_eq!(at_cold, 27 * GIB);
 
-        // 512 GiB 4-rank host with 189 GiB Engram -> 26 GiB/rank; 1 TiB host caps at 32 GiB/rank.
+        // Exact pending SnapshotOverflow reservation avoids double-taxing
+        // already-pinned boot-seed slabs and stays invariant as ranks pre-pin.
+        // 448 GiB cgroup Super scenario: ~185 GiB post-Engram headroom, 46.4 GiB
+        // planned C1024 overflow with 6.7 GiB boot-seed already pinned -> 39.7 GiB pending.
+        let pending_c1024 = 40 * GIB;
+        let super_before_seed =
+            resolve_auto_host_vmm_budget_bytes_with(Some(192 * GIB), 0, Some(47 * GIB), 4);
+        let super_after_seed =
+            resolve_auto_host_vmm_budget_bytes_with(Some(185 * GIB), 0, Some(pending_c1024), 4);
+        assert_eq!(super_before_seed, super_after_seed);
+        assert_eq!(super_after_seed, 21 * GIB);
+        // Tighter 155 GiB post-Engram Super boot still yields 15 GiB/rank (60 GiB
+        // world, leaving >55 GiB free above Engram + Overflow + VMM).
+        assert_eq!(
+            resolve_auto_host_vmm_budget_bytes_with(Some(155 * GIB), 0, Some(pending_c1024), 4),
+            15 * GIB
+        );
+        // Dense / non-overflow boot (`Some(0)`) pays no 25% overflow tax.
+        assert_eq!(
+            resolve_auto_host_vmm_budget_bytes_with(Some(160 * GIB), 0, Some(0), 4),
+            24 * GIB
+        );
+        // PrepinnedHostOverflowGuard balances cleanly across acquire/drop.
+        let base_prepinned = prepinned_host_overflow_bytes();
+        {
+            let _g1 = PrepinnedHostOverflowGuard::register(2 * GIB);
+            let _g2 = PrepinnedHostOverflowGuard::register(3 * GIB);
+            assert_eq!(prepinned_host_overflow_bytes(), base_prepinned + 5 * GIB);
+        }
+        assert_eq!(prepinned_host_overflow_bytes(), base_prepinned);
+
+        // 512 GiB 4-rank host with 189 GiB Engram and 1 TiB host both cap at 32 GiB/rank.
         assert_eq!(
             resolve_auto_host_vmm_budget_bytes(Some(512 * GIB), engram_bytes, 4),
-            26 * GIB
+            MAX_AUTO_HOST_VMM_BYTES_PER_RANK
         );
         assert_eq!(
             resolve_auto_host_vmm_budget_bytes(Some(1024 * GIB), engram_bytes, 4),

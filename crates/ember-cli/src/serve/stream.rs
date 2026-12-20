@@ -123,12 +123,16 @@ impl ThreadQueue {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if inner.closed || inner.exited {
+                self.failed
+                    .store(true, std::sync::atomic::Ordering::Release);
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
                     "the stream queue is full or the writer left",
                 ));
             }
             if inner.frames.len() >= inner.capacity {
+                self.failed
+                    .store(true, std::sync::atomic::Ordering::Release);
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
                     "the stream queue is full or the writer left",

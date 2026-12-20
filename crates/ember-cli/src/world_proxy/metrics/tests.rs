@@ -168,7 +168,7 @@ fn metrics_rank(rank: usize) -> u16 {
             let method = parts.next().unwrap_or("");
             let path = parts.next().unwrap_or("");
             let headers: Vec<&str> = lines.collect();
-            if path == "/metrics?format=xml" {
+            if matches!(path, "/metrics?format=xml" | "/metrics?%66ormat=xml") {
                 errors.fetch_add(1, Ordering::Relaxed);
                 let body = "{\"error\":{\"code\":\"unsupported_format\",\"message\":\"xml\"}}";
                 let response = format!(
@@ -490,6 +490,12 @@ fn dp_ep_metrics_preserve_the_typed_unknown_format_error() {
     let merged = scrape(&world, &ports, "GET", "/metrics", false);
     let merged = String::from_utf8(response_body(&merged).to_vec()).unwrap();
     assert_eq!(prometheus_value(&merged, "ember_errors_total"), "11");
+
+    let response = scrape(&world, &ports, "GET", "/metrics?%66ormat=xml", false);
+    assert!(response.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
+    let merged = scrape(&world, &ports, "GET", "/metrics", false);
+    let merged = std::str::from_utf8(response_body(&merged)).unwrap();
+    assert_eq!(prometheus_value(merged, "ember_errors_total"), "12");
 }
 
 #[test]

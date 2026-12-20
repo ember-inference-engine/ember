@@ -198,56 +198,59 @@ fn build_unsorted_ranks<const LEAVES: usize>(
     }
 }
 
-/// Resolve per-lane calibration factor arrays with zero heap allocation on the
-/// synced fast path and lazy blending into `stale_storage` only for returning
-/// idle slots whose `synced_epoch != pop_epoch`.
+/// Inline stack capacity for returning idle slots whose `synced_epoch != pop_epoch`,
+/// avoiding heap allocation on waves with up to 8 stale returning slots.
+const INLINE_STALE_SLOTS: usize = 8;
+
+/// Single-pass per-lane calibration factor binding: binds every synced lane
+/// directly into `lane_factors` and collects returning stale slots into
+/// `stale_inline` (overflowing to `stale_overflow` only past 8 stale slots).
 #[inline(always)]
-fn resolve_stale_factors<const LEAVES: usize>(
-    ctrl: &SplitDepthController,
+fn bind_synced_and_collect_stale<'a, const LEAVES: usize>(
+    ctrl: &'a SplitDepthController,
     lanes: &[SplitLaneInput<'_>],
+    lane_factors: &mut [&'a [f64; INLINE_DEPTHS_PADDED]; LEAVES],
     stale_lanes: &mut [u16; LEAVES],
-    stale_storage: &mut Vec<[f64; INLINE_DEPTHS_PADDED]>,
+    stale_inline: &mut [[f64; INLINE_DEPTHS_PADDED]; INLINE_STALE_SLOTS],
+    stale_overflow: &mut Vec<[f64; INLINE_DEPTHS_PADDED]>,
 ) -> usize {
     if ctrl.slots_empty() {
         return 0;
     }
     let mut stale_count = 0usize;
     for (i, lane) in lanes.iter().enumerate() {
-        if ctrl
-            .lane_factors_if_synced(lane.slot, lane.generation)
-            .is_none()
-        {
-            if let Some(blended) = ctrl.compute_stale_slot_factors(lane.slot, lane.generation) {
-                stale_lanes[stale_count] = i as u16;
-                stale_storage.push(blended);
-                stale_count += 1;
+        if let Some(f) = ctrl.lane_factors_if_synced(lane.slot, lane.generation) {
+            lane_factors[i] = f;
+        } else if let Some(blended) = ctrl.compute_stale_slot_factors(lane.slot, lane.generation) {
+            stale_lanes[stale_count] = i as u16;
+            if stale_count < INLINE_STALE_SLOTS {
+                stale_inline[stale_count] = blended;
+            } else {
+                stale_overflow.push(blended);
             }
+            stale_count += 1;
         }
     }
     stale_count
 }
 
+/// Patch collected stale slot factor slices into `lane_factors` after the
+/// mutable borrow of `stale_inline`/`stale_overflow` ends.
 #[inline(always)]
-fn bind_lane_factors<'a, const LEAVES: usize>(
-    ctrl: &'a SplitDepthController,
-    lanes: &[SplitLaneInput<'_>],
+fn patch_stale_factors<'a, const LEAVES: usize>(
+    lane_factors: &mut [&'a [f64; INLINE_DEPTHS_PADDED]; LEAVES],
     stale_lanes: &[u16; LEAVES],
     stale_count: usize,
-    stale_storage: &'a [[f64; INLINE_DEPTHS_PADDED]],
-) -> [&'a [f64; INLINE_DEPTHS_PADDED]; LEAVES] {
-    let pop_factors = ctrl.cached_pop_factors_ref();
-    let mut lane_factors = [pop_factors; LEAVES];
-    if !ctrl.slots_empty() {
-        for (i, lane) in lanes.iter().enumerate() {
-            if let Some(f) = ctrl.lane_factors_if_synced(lane.slot, lane.generation) {
-                lane_factors[i] = f;
-            }
-        }
-        for k in 0..stale_count {
-            lane_factors[usize::from(stale_lanes[k])] = &stale_storage[k];
-        }
+    stale_inline: &'a [[f64; INLINE_DEPTHS_PADDED]; INLINE_STALE_SLOTS],
+    stale_overflow: &'a [[f64; INLINE_DEPTHS_PADDED]],
+) {
+    let inline_n = stale_count.min(INLINE_STALE_SLOTS);
+    for k in 0..inline_n {
+        lane_factors[usize::from(stale_lanes[k])] = &stale_inline[k];
     }
-    lane_factors
+    for k in inline_n..stale_count {
+        lane_factors[usize::from(stale_lanes[k])] = &stale_overflow[k - INLINE_STALE_SLOTS];
+    }
 }
 
 /// Monotonic upper-bound reachability check for Dinkelbach rung lookahead:
@@ -425,11 +428,26 @@ fn causal_rung_matrix_certified_u64<
     let local_floor = min_lookahead_override.unwrap_or(local_floor);
 
     let mut stale_lanes = [0u16; LEAVES];
-    let mut stale_storage = Vec::new();
-    let stale_count =
-        resolve_stale_factors::<LEAVES>(ctrl, lanes, &mut stale_lanes, &mut stale_storage);
-    let lane_factors =
-        bind_lane_factors::<LEAVES>(ctrl, lanes, &stale_lanes, stale_count, &stale_storage);
+    let mut stale_inline = [[0.0f64; INLINE_DEPTHS_PADDED]; INLINE_STALE_SLOTS];
+    let mut stale_overflow = Vec::new();
+    let mut lane_factors = [ctrl.cached_pop_factors_ref(); LEAVES];
+    let stale_count = bind_synced_and_collect_stale::<LEAVES>(
+        ctrl,
+        lanes,
+        &mut lane_factors,
+        &mut stale_lanes,
+        &mut stale_inline,
+        &mut stale_overflow,
+    );
+    if stale_count > 0 {
+        patch_stale_factors::<LEAVES>(
+            &mut lane_factors,
+            &stale_lanes,
+            stale_count,
+            &stale_inline,
+            &stale_overflow,
+        );
+    }
 
     let mut inv_rank = [0u16; LEAVES];
     let mut inv_rank_to_lane = [0u16; LEAVES];
@@ -775,11 +793,26 @@ fn causal_rung_matrix_exact<const LEAVES: usize, const TREE_LEN: usize>(
     let local_floor = min_lookahead_override.unwrap_or(local_floor);
 
     let mut stale_lanes = [0u16; LEAVES];
-    let mut stale_storage = Vec::new();
-    let stale_count =
-        resolve_stale_factors::<LEAVES>(ctrl, lanes, &mut stale_lanes, &mut stale_storage);
-    let lane_factors =
-        bind_lane_factors::<LEAVES>(ctrl, lanes, &stale_lanes, stale_count, &stale_storage);
+    let mut stale_inline = [[0.0f64; INLINE_DEPTHS_PADDED]; INLINE_STALE_SLOTS];
+    let mut stale_overflow = Vec::new();
+    let mut lane_factors = [ctrl.cached_pop_factors_ref(); LEAVES];
+    let stale_count = bind_synced_and_collect_stale::<LEAVES>(
+        ctrl,
+        lanes,
+        &mut lane_factors,
+        &mut stale_lanes,
+        &mut stale_inline,
+        &mut stale_overflow,
+    );
+    if stale_count > 0 {
+        patch_stale_factors::<LEAVES>(
+            &mut lane_factors,
+            &stale_lanes,
+            stale_count,
+            &stale_inline,
+            &stale_overflow,
+        );
+    }
 
     let cond_table = ctrl.cached_cond_table_ref();
     let cond_bins = ctrl.cached_cond_bins_ref();
@@ -1080,24 +1113,57 @@ fn walk_rungs_certified_u64<
     }
 
     let mut stale_lanes = [0u16; LEAVES];
-    let mut stale_storage = Vec::new();
-    let stale_count =
-        resolve_stale_factors::<LEAVES>(ctrl, lanes, &mut stale_lanes, &mut stale_storage);
-    let lane_factors =
-        bind_lane_factors::<LEAVES>(ctrl, lanes, &stale_lanes, stale_count, &stale_storage);
+    let mut stale_inline = [[0.0f64; INLINE_DEPTHS_PADDED]; INLINE_STALE_SLOTS];
+    let mut stale_overflow = Vec::new();
+    let mut lane_factors = [ctrl.cached_pop_factors_ref(); LEAVES];
+    let stale_count = bind_synced_and_collect_stale::<LEAVES>(
+        ctrl,
+        lanes,
+        &mut lane_factors,
+        &mut stale_lanes,
+        &mut stale_inline,
+        &mut stale_overflow,
+    );
+    if stale_count > 0 {
+        patch_stale_factors::<LEAVES>(
+            &mut lane_factors,
+            &stale_lanes,
+            stale_count,
+            &stale_inline,
+            &stale_overflow,
+        );
+    }
 
     // Upper bound on per-depth calibration factor across active lanes for the
-    // monotonic early exit (`any_rung_reachable`).
-    let mut max_factor = 1.0f64;
-    for (i, &md) in max_drafts.iter().enumerate().take(lane_count) {
-        let factors = lane_factors[i];
-        for &f in factors.iter().take(usize::from(md)) {
-            if f > max_factor {
-                max_factor = f;
+    // monotonic early exit (`any_rung_reachable`). Unused under `HAS_SA_TAIL`,
+    // where tree keys already store monotone calibrated survival directly.
+    let max_factor_safe = if HAS_SA_TAIL {
+        1.0f64
+    } else {
+        let mut max_factor = 1.0f64;
+        if ctrl.slots_empty() {
+            let max_md = max_drafts[..lane_count].iter().copied().max().unwrap_or(0);
+            for &f in ctrl
+                .cached_pop_factors_ref()
+                .iter()
+                .take(usize::from(max_md))
+            {
+                if f > max_factor {
+                    max_factor = f;
+                }
+            }
+        } else {
+            for (i, &md) in max_drafts.iter().enumerate().take(lane_count) {
+                let factors = lane_factors[i];
+                for &f in factors.iter().take(usize::from(md)) {
+                    if f > max_factor {
+                        max_factor = f;
+                    }
+                }
             }
         }
-    }
-    let max_factor_safe = max_factor * (1.0 + 1e-9);
+        max_factor * (1.0 + 1e-9)
+    };
 
     let mut inv_rank = [0u16; LEAVES];
     let mut inv_rank_to_lane = [0u16; LEAVES];
@@ -1469,21 +1535,54 @@ fn walk_rungs_exact<const LEAVES: usize, const TREE_LEN: usize>(
     }
 
     let mut stale_lanes = [0u16; LEAVES];
-    let mut stale_storage = Vec::new();
-    let stale_count =
-        resolve_stale_factors::<LEAVES>(ctrl, lanes, &mut stale_lanes, &mut stale_storage);
-    let lane_factors =
-        bind_lane_factors::<LEAVES>(ctrl, lanes, &stale_lanes, stale_count, &stale_storage);
+    let mut stale_inline = [[0.0f64; INLINE_DEPTHS_PADDED]; INLINE_STALE_SLOTS];
+    let mut stale_overflow = Vec::new();
+    let mut lane_factors = [ctrl.cached_pop_factors_ref(); LEAVES];
+    let stale_count = bind_synced_and_collect_stale::<LEAVES>(
+        ctrl,
+        lanes,
+        &mut lane_factors,
+        &mut stale_lanes,
+        &mut stale_inline,
+        &mut stale_overflow,
+    );
+    if stale_count > 0 {
+        patch_stale_factors::<LEAVES>(
+            &mut lane_factors,
+            &stale_lanes,
+            stale_count,
+            &stale_inline,
+            &stale_overflow,
+        );
+    }
 
-    let mut max_factor = 1.0f64;
-    for (i, &md) in max_drafts.iter().enumerate().take(lane_count) {
-        for &f in lane_factors[i].iter().take(usize::from(md)) {
-            if f > max_factor {
-                max_factor = f;
+    let has_sa = sa_tail_start < usize::MAX;
+    let max_factor_safe = if has_sa {
+        1.0f64
+    } else {
+        let mut max_factor = 1.0f64;
+        if ctrl.slots_empty() {
+            let max_md = max_drafts[..lane_count].iter().copied().max().unwrap_or(0);
+            for &f in ctrl
+                .cached_pop_factors_ref()
+                .iter()
+                .take(usize::from(max_md))
+            {
+                if f > max_factor {
+                    max_factor = f;
+                }
+            }
+        } else {
+            for (i, &md) in max_drafts.iter().enumerate().take(lane_count) {
+                for &f in lane_factors[i].iter().take(usize::from(md)) {
+                    if f > max_factor {
+                        max_factor = f;
+                    }
+                }
             }
         }
-    }
-    let max_factor_safe = max_factor * (1.0 + 1e-9);
+        max_factor * (1.0 + 1e-9)
+    };
 
     let cond_table = ctrl.cached_cond_table_ref();
     let cond_bins = ctrl.cached_cond_bins_ref();
@@ -1492,7 +1591,6 @@ fn walk_rungs_exact<const LEAVES: usize, const TREE_LEN: usize>(
     let mut real_raw = [0.0f64; LEAVES];
     let mut real_bins = [0u8; LEAVES];
     let mut prev_cal = [1.0f64; LEAVES];
-    let has_sa = sa_tail_start < usize::MAX;
     for (i, lane) in lanes.iter().enumerate() {
         if max_drafts[i] > 0 {
             let c0 = sanitized_conf(lane.confidence[0]);
@@ -2266,6 +2364,136 @@ mod tests {
                         ref_out[0].to_bits(),
                         "expected_emitted_fast mismatch n={n} sa={sa_start} budget={budget}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stale_slot_factor_binding_covers_empty_inline_and_overflow_counts_bit_exact() {
+        let cold_ctrl = SplitDepthController::new();
+        let mut warm_ctrl = SplitDepthController::new();
+        let confs: Vec<[f32; 7]> = (0..16)
+            .map(|i| {
+                std::array::from_fn(|d| {
+                    (0.93 - 0.07 * d as f32 - 0.02 * (i % 5) as f32).clamp(0.1, 0.99)
+                })
+            })
+            .collect();
+        let init_outcomes: Vec<SplitLaneOutcome<'_>> = (0..16)
+            .map(|s| SplitLaneOutcome {
+                slot: s,
+                generation: 1,
+                offered: 7,
+                accepted: (s % 7) + 1,
+                confidence: &confs[s],
+                survival: None,
+            })
+            .collect();
+        warm_ctrl.observe_round(16, 64, 1_000, 50, 12_000, true, 48, &init_outcomes);
+        // Advance `pop_epoch` on slot 0 only so slots `1..16` are stale.
+        for round in 0..8usize {
+            warm_ctrl.observe_round(
+                1,
+                8,
+                800,
+                40,
+                5_000,
+                true,
+                4,
+                &[SplitLaneOutcome {
+                    slot: 0,
+                    generation: 1,
+                    offered: 7,
+                    accepted: (round % 7) + 1,
+                    confidence: &confs[0],
+                    survival: None,
+                }],
+            );
+        }
+
+        // Exercise 0 stale (cold `slots_empty`), 1 stale, exact inline cap (8),
+        // and overflow past `INLINE_STALE_SLOTS` (12 stale slots).
+        let stale_cases: [(&SplitDepthController, usize); 4] = [
+            (&cold_ctrl, 0),
+            (&warm_ctrl, 1),
+            (&warm_ctrl, INLINE_STALE_SLOTS),
+            (&warm_ctrl, INLINE_STALE_SLOTS + 4),
+        ];
+        for (ctrl, stale_n) in stale_cases {
+            let n = (stale_n + 2).max(4);
+            let lanes: Vec<SplitLaneInput<'_>> = (0..n)
+                .map(|i| SplitLaneInput {
+                    slot: if i < stale_n { i + 1 } else { 0 },
+                    generation: 1,
+                    ceiling: 8,
+                    confidence: &confs[i % confs.len()],
+                })
+                .collect();
+            let total_ceiling: usize = lanes.iter().map(|l| l.ceiling).sum();
+            let graphs: Vec<NamedSpecGraph> = [n, n * 2, n * 4, total_ceiling]
+                .into_iter()
+                .map(|p| make_graph(n, p, 5, 8))
+                .collect();
+            let refs: Vec<&NamedSpecGraph> = graphs.iter().collect();
+            let packeds: Vec<usize> = refs.iter().map(|g| g.graph.packed).collect();
+            let cand_us = [10_000.0, 14_000.0, 21_000.0, 32_000.0];
+
+            for &sa_start in &[usize::MAX, 5usize] {
+                let (got_e, got_m) =
+                    causal_rung_matrix_fast(ctrl, &lanes, &packeds, Some(0), sa_start).unwrap();
+                let (exact_e, exact_m) =
+                    causal_rung_matrix_exact::<16, 32>(ctrl, &lanes, &packeds, Some(0), sa_start)
+                        .unwrap();
+                let (ref_e, ref_m) =
+                    ctrl.causal_rung_matrix_general(&lanes, &packeds, Some(0), sa_start);
+                for u in 0..packeds.len() {
+                    assert_eq!(got_e[u].to_bits(), ref_e[u].to_bits());
+                    assert_eq!(exact_e[u].to_bits(), ref_e[u].to_bits());
+                    for v in (u + 1)..packeds.len() {
+                        assert_eq!(
+                            got_m[pair_index(u, v)].to_bits(),
+                            ref_m[pair_index(u, v)].to_bits()
+                        );
+                        assert_eq!(
+                            exact_m[pair_index(u, v)].to_bits(),
+                            ref_m[pair_index(u, v)].to_bits()
+                        );
+                    }
+                }
+                for &lambda in &[0.000_2f64, 0.002, 0.02] {
+                    let fast = walk_rungs_fast(
+                        ctrl,
+                        &lanes,
+                        &refs,
+                        &cand_us,
+                        total_ceiling,
+                        lambda,
+                        sa_start,
+                    )
+                    .unwrap();
+                    let exact = walk_rungs_exact::<16, 32>(
+                        ctrl,
+                        &lanes,
+                        &refs,
+                        &cand_us,
+                        total_ceiling,
+                        lambda,
+                        sa_start,
+                    )
+                    .unwrap();
+                    let general = ctrl.walk_rungs_general(
+                        &lanes,
+                        &refs,
+                        &cand_us,
+                        total_ceiling,
+                        lambda,
+                        sa_start,
+                    );
+                    assert_eq!(fast.0, general.0);
+                    assert_eq!(fast.1.to_bits(), general.1.to_bits());
+                    assert_eq!(exact.0, general.0);
+                    assert_eq!(exact.1.to_bits(), general.1.to_bits());
                 }
             }
         }

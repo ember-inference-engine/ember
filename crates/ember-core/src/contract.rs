@@ -781,9 +781,17 @@ impl FrontendSettings {
                     })?);
                 }
                 (2, Val::Bytes(b)) => {
-                    out.image = Some(image_settings_of(b).ok_or_else(|| {
+                    let mut image = image_settings_of(b).ok_or_else(|| {
                         crate::Error::Manifest("malformed FrontendSettings.image profile".into())
-                    })?);
+                    })?;
+                    // Gemma 4 declares its image token inside the arm, while
+                    // Qwen and SigLIP already lift theirs here. Keep the outer
+                    // field populated for consumers that read it without the
+                    // model contract's frontend fallback.
+                    if image.image_token_id.is_none() {
+                        image.image_token_id = image.gemma4.and_then(|g| g.image_token_id);
+                    }
+                    out.image = Some(image);
                 }
                 _ => {}
             }
@@ -992,13 +1000,14 @@ pub fn parse_frontend_settings(bytes: &[u8]) -> Option<FrontendSettings> {
 fn gemma4_of(g4: &[u8]) -> Option<Gemma4Image> {
     let gf = fields(g4).ok()?;
     let get = |num: u32| gf.iter().find(|f| f.num == num).and_then(|f| f.as_u64());
+    let token = |num: u32| get(num).map(u32::try_from).transpose().ok();
     Some(Gemma4Image {
         patch: get(1)?,
         pool: get(2)?,
         max_soft_tokens: get(3)?,
-        image_token_id: get(4).map(|v| v as u32),
-        boi_token_id: get(5).map(|v| v as u32),
-        eoi_token_id: get(6).map(|v| v as u32),
+        image_token_id: token(4)?,
+        boi_token_id: token(5)?,
+        eoi_token_id: token(6)?,
     })
 }
 
@@ -1051,13 +1060,14 @@ fn image_settings_of(body: &[u8]) -> Option<ImageSettings> {
         let qf = fields(qwen).ok()?;
         let get = |num: u32| qf.iter().find(|f| f.num == num).and_then(|f| f.as_u64());
         // The arm's presence is this `if`; an encoded zero is still declared.
-        let image_token_id = get(4).unwrap_or(0) as u32;
-        let video_token_id = get(5).unwrap_or(0) as u32;
+        let image_token_id = get(4).map(u32::try_from).transpose().ok()?.unwrap_or(0);
+        let video_token_id = get(5).map(u32::try_from).transpose().ok()?.unwrap_or(0);
+        let position_side = get(3).map(u32::try_from).transpose().ok()?.unwrap_or(0);
         return Some(ImageSettings {
             qwen: Some(QwenImage {
                 min_pixels: get(1).unwrap_or(0),
                 max_pixels: get(2).unwrap_or(0),
-                position_side: get(3).unwrap_or(0) as u32,
+                position_side,
                 image_token_id,
                 video_token_id,
             }),
@@ -1075,7 +1085,7 @@ fn image_settings_of(body: &[u8]) -> Option<ImageSettings> {
     {
         let sf = fields(siglip).ok()?;
         let get = |num: u32| sf.iter().find(|f| f.num == num).and_then(|f| f.as_u64());
-        let image_token_id = get(3).map(|v| v as u32);
+        let image_token_id = get(3).map(u32::try_from).transpose().ok()?;
         return Some(ImageSettings {
             image_token_id,
             siglip: Some(SiglipImage {
@@ -1096,7 +1106,7 @@ fn image_settings_of(body: &[u8]) -> Option<ImageSettings> {
         .and_then(|f| f.as_bytes())
     {
         return Some(ImageSettings {
-            gemma4: gemma4_of(g4),
+            gemma4: Some(gemma4_of(g4)?),
             ..Default::default()
         });
     }
@@ -1115,7 +1125,7 @@ fn image_settings_of(body: &[u8]) -> Option<ImageSettings> {
     });
     if legacy {
         return Some(ImageSettings {
-            gemma4: gemma4_of(g4),
+            gemma4: Some(gemma4_of(g4)?),
             ..Default::default()
         });
     }
@@ -1237,7 +1247,11 @@ fn parse_exact_model_contract(bytes: &[u8]) -> Option<ModelContract> {
         // field 7 that does not parse is malformed, and that refuses the
         // contract rather than serving an empty frontend as if declared.
         frontend: frontend_of(&merged_body(&frontend_bodies))?,
-        audio: (!audio_bodies.is_empty()).then(|| audio_of(&merged_body(&audio_bodies))),
+        audio: if audio_bodies.is_empty() {
+            None
+        } else {
+            Some(audio_of(&merged_body(&audio_bodies))?)
+        },
         graphs: (!graphs.is_empty()).then_some(graphs)?,
     })
 }
@@ -1333,7 +1347,8 @@ fn envelope_wrapper_end(bytes: &[u8], start: usize) -> Option<usize> {
         let Ok(key) = crate::pb::read_varint(bytes, &mut key_end) else {
             continue;
         };
-        if key & 7 != 2 || key >> 3 == 0 {
+        let raw_num = key >> 3;
+        if key & 7 != 2 || raw_num == 0 || raw_num > crate::pb::MAX_FIELD_NUMBER {
             continue;
         }
         let mut body = key_end;
@@ -1504,10 +1519,11 @@ fn envelope_end(bytes: &[u8], run_end: usize) -> Option<usize> {
 /// One top-level protobuf field at `at`: `(number, value, offset after it)`.
 fn field_at(bytes: &[u8], at: usize) -> Option<(u32, Val<'_>, usize)> {
     let (key, mut p) = varint(bytes, at)?;
-    let num = u32::try_from(key >> 3).ok()?;
-    if num == 0 {
+    let raw_num = key >> 3;
+    if raw_num == 0 || raw_num > crate::pb::MAX_FIELD_NUMBER {
         return None;
     }
+    let num = raw_num as u32;
     let value = match key & 7 {
         0 => {
             let (v, next) = varint(bytes, p)?;
@@ -1587,7 +1603,7 @@ fn vision_of(body: &[u8]) -> VisionCapacity {
     out
 }
 
-fn audio_of(body: &[u8]) -> AudioCapacity {
+fn audio_of(body: &[u8]) -> Option<AudioCapacity> {
     let mut out = AudioCapacity::default();
     for f in fields(body).unwrap_or_default() {
         match f.num {
@@ -1606,13 +1622,19 @@ fn audio_of(body: &[u8]) -> AudioCapacity {
                     }
                 }
             }
-            9 => out.audio_token = f.as_u64().unwrap_or(0) as u32,
-            10 => out.boa_token = f.as_u64().unwrap_or(0) as u32,
-            11 => out.eoa_token = f.as_u64().unwrap_or(0) as u32,
+            9 => {
+                out.audio_token = u32::try_from(f.as_u64().unwrap_or(0)).ok()?;
+            }
+            10 => {
+                out.boa_token = u32::try_from(f.as_u64().unwrap_or(0)).ok()?;
+            }
+            11 => {
+                out.eoa_token = u32::try_from(f.as_u64().unwrap_or(0)).ok()?;
+            }
             _ => {}
         }
     }
-    out
+    Some(out)
 }
 fn cache_of(body: &[u8]) -> CacheContract {
     let mut out = CacheContract::default();
@@ -1694,13 +1716,13 @@ fn frontend_of(body: &[u8]) -> Option<FrontendContract> {
             (3, Val::Varint(v)) => out.image_preparation = Some(v),
             (4, Val::Varint(v)) => out.image_layout = Some(v),
             // Packed by default in proto3; the unpacked form is also legal.
-            (5, Val::Varint(v)) => out.rejected_tokens.push(v as u32),
+            (5, Val::Varint(v)) => out.rejected_tokens.push(u32::try_from(v).ok()?),
             (5, Val::Bytes(b)) => {
                 let mut tokens = Vec::new();
                 let mut at = 0;
                 while at < b.len() {
                     let v = crate::pb::read_varint(b, &mut at).ok()?;
-                    tokens.push(v as u32);
+                    tokens.push(u32::try_from(v).ok()?);
                 }
                 out.rejected_tokens.extend(tokens);
             }
@@ -1825,10 +1847,11 @@ fn visit_wire_fields<'a>(
     while i < body.len() {
         let (key, next) = varint(body, i)?;
         i = next;
-        let num = (key >> 3) as u32;
-        if num == 0 {
+        let raw_num = key >> 3;
+        if raw_num == 0 || raw_num > crate::pb::MAX_FIELD_NUMBER {
             return None;
         }
+        let num = raw_num as u32;
         let value = match (key & 7) as u8 {
             0 => {
                 let (v, next) = varint(body, i)?;
@@ -2078,14 +2101,14 @@ fn varint(bytes: &[u8], mut i: usize) -> Option<(u64, usize)> {
     loop {
         let byte = *bytes.get(i)?;
         i += 1;
+        if shift > 63 || (shift == 63 && byte > 1) {
+            return None;
+        }
         value |= u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             return Some((value, i));
         }
         shift += 7;
-        if shift > 63 {
-            return None;
-        }
     }
 }
 

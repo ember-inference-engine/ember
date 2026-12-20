@@ -43,7 +43,9 @@ use super::cp_warm_hydrate;
 use super::dual_mode_step;
 use super::graph_index::DpEpGraphIndex;
 use super::upcast_engram::{self, NextUpcastRung, UpcastRungSpec};
-use super::{is_ep_collective_graph, next_prefill_report, Live, PrefillSelectContext};
+use super::{
+    is_ep_collective_graph, lane_is_decode_ready, next_prefill_report, Live, PrefillSelectContext,
+};
 use crate::dp_ep_schedule::DP_EP_PREFILL_STARVE_STEPS;
 use crate::rank_group::cp_prefill::{
     CpHelperLeaseKey, CpHelperLeaseTable, CpOwnerChunk, CpOwnerPublish, CpWavePlan,
@@ -299,10 +301,7 @@ impl WideCpHelperPool {
         if self.slots.is_empty() {
             return;
         }
-        let active_decode_lanes = lives
-            .iter()
-            .filter(|l| !l.done && l.prefill.is_none() && l.mtp_prefill.is_none())
-            .count();
+        let active_decode_lanes = lives.iter().filter(|l| lane_is_decode_ready(l)).count();
         let decode_reserve = helper_decode_vram_reserve(active_decode_lanes);
         let decode_vram_tight = if decode_reserve > 0 {
             serving.kv_pool.as_ref().is_some_and(|pool| {
@@ -351,25 +350,19 @@ impl WideCpHelperPool {
         world.cp_relay.clear_rank_mirror(serving.rank, key);
     }
 
-    /// Minimum additional VRAM pages needed on this helper rank to mirror the
-    /// smallest eligible CP chunk of `min_chunk_tokens`: when an active mirror
-    /// already holds prefix pages, returns the minimum continuation delta rather
-    /// than a full cold-start `cp.max_tokens` allocation.
-    fn min_delta_pages_for_chunk(&self, min_chunk_tokens: usize, page_tokens: usize) -> usize {
-        let pt = page_tokens.max(1);
-        let cold_pages = min_chunk_tokens.div_ceil(pt);
-        if self.slots.is_empty() {
-            return cold_pages;
-        }
+    /// An unfilled last page can carry part of the next continuation without
+    /// another lease. A cold start releases the mirror, including that page.
+    fn mirror_tail_tokens(&self, page_tokens: usize) -> usize {
         self.slots
             .iter()
             .map(|(&key, slot)| {
-                let committed = self.table.committed_tokens(key);
-                let total_pages = committed.saturating_add(min_chunk_tokens).div_ceil(pt);
-                total_pages.saturating_sub(slot.pages.len())
+                slot.pages
+                    .len()
+                    .saturating_mul(page_tokens)
+                    .saturating_sub(self.table.committed_tokens(key))
             })
-            .min()
-            .unwrap_or(cold_pages)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Release all helper mirror leases held on this rank (invoked before
@@ -451,7 +444,16 @@ impl WideCpHelperPool {
             if self.slots.contains_key(&key) {
                 self.release_key(serving, world, key);
             }
-            let slot_usize = crate::serve::pages::free_slot_for_lanes(lives, serving.max_batch)
+            let slot_usize = serving
+                .free_slot_avoiding_async_reply(lives)
+                .or_else(|| {
+                    if serving.has_pending_async_reply_snapshots() {
+                        serving.drain_pending_async_reply_if_needed();
+                        serving.free_slot_avoiding_async_reply(lives)
+                    } else {
+                        None
+                    }
+                })
                 .ok_or_else(|| {
                     anyhow::anyhow!("no free scratch slot on CP helper rank {}", serving.rank)
                 })?;
@@ -517,7 +519,16 @@ impl WideCpHelperPool {
                         serving.rank
                     )
                 })?;
-            let slot_usize = crate::serve::pages::free_slot_for_lanes(lives, serving.max_batch)
+            let slot_usize = serving
+                .free_slot_avoiding_async_reply(lives)
+                .or_else(|| {
+                    if serving.has_pending_async_reply_snapshots() {
+                        serving.drain_pending_async_reply_if_needed();
+                        serving.free_slot_avoiding_async_reply(lives)
+                    } else {
+                        None
+                    }
+                })
                 .ok_or_else(|| {
                     anyhow::anyhow!(
                         "no free scratch slot on warm CP helper rank {}",
@@ -1174,6 +1185,7 @@ impl Serving {
         report: &mut DpEpRankStepReport,
     ) {
         report.cp_warm_helper_vram_pages = 0;
+        report.cp_helper_delta_tokens = None;
         report.cp4_warm_needed_pages.clear();
         report.cp2_warm_needed_pages.clear();
         let Some(cp) = world.parallelism().cp_prefill else {
@@ -1200,6 +1212,10 @@ impl Serving {
         }
 
         let warm_mem = cp_warm_hydrate::serving_warm_cp_memory(self, world, dual_epoch);
+        let warm_tx_row_avail = warm_mem.as_deref().is_some_and(|mem| {
+            let state_pool_rows = mem.rank_memory(self.rank).map(|m| m.state_pool.rows);
+            self.count_wide_rebalance_available_tx_rows(lives, state_pool_rows) > 0
+        });
         let page_tokens = self.page_tokens.max(1);
         let ctx = if report.continuous {
             PrefillSelectContext::continuous_with(prefill_first_seen, prefill_epoch_step)
@@ -1237,7 +1253,7 @@ impl Serving {
                     cp_group,
                     Some(last_wide_world_step),
                 );
-                let warm_prefix_ok = if already_mirrored {
+                let warm_prefix_ok = if already_mirrored || !warm_tx_row_avail {
                     false
                 } else {
                     warm_mem
@@ -1344,7 +1360,7 @@ impl Serving {
             || crate::serve::pages::free_slot_for_lanes(lives, self.max_batch).is_some();
         let active_decode_lanes = lives
             .iter()
-            .filter(|l| !l.done && l.prefill.is_none() && l.mtp_prefill.is_none())
+            .filter(|l| lane_is_decode_ready(l))
             .count()
             .max(report.decode_lanes.saturating_add(report.spec_lanes));
         let decode_reserve = helper_decode_vram_reserve(active_decode_lanes);
@@ -1366,17 +1382,31 @@ impl Serving {
                         refused_upcast,
                     )
                 };
-                let needed = helpers
-                    .min_delta_pages_for_chunk(chunk_tokens, page_tokens)
+                // Readiness for the smallest graph does not imply that the
+                // largest offered chunk fits. Bound the election by the actual
+                // delta budget, including partial-page continuation space.
+                let max_chunk = if decode_reserve > 0 {
+                    chunk_tokens
+                } else {
+                    cp.max_tokens
+                };
+                let target = max_chunk
+                    .div_ceil(page_tokens)
                     .saturating_add(decode_reserve);
-                helper_vram_headroom_pages(self, pool, needed) >= needed
+                let pages = helper_vram_headroom_pages(self, pool, target);
+                let delta_tokens = pages
+                    .saturating_sub(decode_reserve)
+                    .saturating_mul(page_tokens)
+                    .saturating_add(helpers.mirror_tail_tokens(page_tokens));
+                report.cp_helper_delta_tokens = Some(delta_tokens);
+                pages >= decode_reserve && delta_tokens >= chunk_tokens
             }
             None => true,
         };
         let helper_ready = has_slot && has_kv_headroom;
         report.cp_prefill_enabled = true;
         report.cp_helper_blocked = !helper_ready;
-        if helper_ready && warm_mem.is_some() {
+        if helper_ready && warm_mem.is_some() && warm_tx_row_avail {
             report.cp_warm_helper_vram_pages = match self.kv_pool.as_ref() {
                 Some(pool) => {
                     let max_warm_pages = cp_warm_hydrate::CP_WARM_MAX_PREFIX_TOKENS
@@ -1669,7 +1699,7 @@ impl Serving {
                 timeout,
             )?;
             if let Some(tx_row) = owner_tx_snap_row {
-                self.release_dual_mode_transfer_snapshot_rows(&[tx_row]);
+                tx_row.release(self);
             }
             if !committed {
                 world.note_dp_ep_upcast_refused();
@@ -1709,7 +1739,7 @@ impl Serving {
         if self.engram_full() && self.engram_consumes(graph) {
             if let Err(error) = self.engram_rows_for(graph) {
                 if let Some(tx_row) = owner_tx_snap_row {
-                    self.release_dual_mode_transfer_snapshot_rows(&[tx_row]);
+                    tx_row.release(self);
                 }
                 serve_err!(
                     "[  warn  ] DP-EP wide CP owner.  {graph} ({tokens} tokens) Engram rows check \
@@ -1758,7 +1788,7 @@ impl Serving {
             Ok(staged) => staged,
             Err(error) => {
                 if let Some(tx_row) = owner_tx_snap_row {
-                    self.release_dual_mode_transfer_snapshot_rows(&[tx_row]);
+                    tx_row.release(self);
                 }
                 serve_err!(
                     "[  warn  ] DP-EP wide CP owner.  {graph} ({tokens} tokens) refused staging \
@@ -1798,7 +1828,7 @@ impl Serving {
         // stream on error) before casting its `vote_group_ready` vote; on `Err`
         // (world abort / timeout), leave `tx_row` withheld fail-closed.
         if let Some(tx_row) = owner_tx_snap_row {
-            self.release_dual_mode_transfer_snapshot_rows(&[tx_row]);
+            tx_row.release(self);
         }
         if !group_ready {
             drop(frame);
@@ -2888,6 +2918,45 @@ mod tests {
             "helper with 32 free delta pages must remain helper-ready for 4096-token CP continuation"
         );
 
+        // Both topologies must elect the fitting continuation rather than
+        // agreeing to a 16K launch that will refuse during helper staging.
+        for (group, mask) in [
+            (4, ember_core::CP_GROUP_BIT_4),
+            (2, ember_core::CP_GROUP_BIT_2),
+        ] {
+            let mut reports = vec![report.clone(); 4];
+            for (rank, r) in reports.iter_mut().enumerate() {
+                r.cp_group_sizes_mask = mask;
+                r.cp_prefill_max_tokens = 16_384;
+                if rank != 1 {
+                    r.cp_helper_delta_tokens = None;
+                }
+            }
+            let owner = &mut reports[0];
+            let candidates = if group == 4 {
+                &mut owner.cp4_prefill_candidates
+            } else {
+                &mut owner.cp2_prefill_candidates
+            };
+            for tokens in [4096, 16_384] {
+                candidates.push(DpEpPrefillCandidate {
+                    graph: format!("cp{group}_prefill{tokens}"),
+                    capacity: tokens,
+                    tokens,
+                    native: true,
+                    complete: false,
+                });
+            }
+            let decision = crate::rank_group::cp_prefill::try_decide_cp_prefill(
+                &reports,
+                &[4096, 0, 0, 0],
+                1,
+                2,
+            )
+            .expect("smaller continuation fits");
+            assert_eq!(decision.graph, format!("cp{group}_prefill4096"));
+        }
+
         // Once pool drops below 32 delta pages, mark helper blocked up front.
         let _extra = pool.lease(1).expect("consume 1 page -> 31 free");
         assert_eq!(pool.free_pages(), 31);
@@ -3633,6 +3702,30 @@ mod tests {
         drop(extra);
         assert_eq!(helper_pool.free_pages(), 128);
 
+        // (d2) A lane waiting on a deferred host-tier restore is not active
+        // decode demand: it must not trip `decode_vram_tight` or prune the
+        // helper mirror while headroom is below the 64-page decode reserve.
+        seed_mirror(&mut helper_srv, &mut helpers, 40);
+        let extra_pending = helper_pool
+            .lease(1)
+            .expect("63 free < 64 active decode reserve");
+        let (_peer_p, conn_p) = pair();
+        let mut pending_lane = test_live(NetConn::new(conn_p));
+        pending_lane.slot = 7;
+        pending_lane.resume.prefix_slot = crate::serve::HOST_RETURN_PENDING_SLOT;
+        assert!(pending_lane.host_return_pending());
+        helpers.reconcile_and_prune(&mut helper_srv, &world, &[pending_lane], 41);
+        assert_eq!(
+            helpers.active_lease_pages(),
+            64,
+            "pending host-return lane must not consume the active-decode VRAM reserve"
+        );
+        assert!(helpers.has_prearmed(key));
+        drop(extra_pending);
+        helpers.release_all(&mut helper_srv, &world);
+        assert_eq!(helpers.active_lease_pages(), 0);
+        assert_eq!(helper_pool.free_pages(), 128);
+
         // (e) Idle TTL: retained at `+CP_HELPER_IDLE_TTL_STEPS`, reclaimed at `+CP_HELPER_IDLE_TTL_STEPS + 1`.
         seed_mirror(&mut helper_srv, &mut helpers, 100);
         helpers.reconcile_and_prune(&mut helper_srv, &world, &[], 100 + CP_HELPER_IDLE_TTL_STEPS);
@@ -3647,6 +3740,67 @@ mod tests {
         assert_eq!(helpers.active_lease_pages(), 0);
         assert!(!helpers.has_prearmed(key));
         assert_eq!(helper_pool.free_pages(), 128);
+
+        // (f) A fresh join can take scratch slot 0 during ingestion itself,
+        // before the post-settle retry has a chance to reclaim the mirror.
+        helper_srv.begin_wave(1);
+        seed_mirror(&mut helper_srv, &mut helpers, 200);
+        let (server, _client) = pair();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut queue = crate::admission::Queue::new();
+        let mut deferred = std::collections::VecDeque::new();
+        let mut lives = Vec::new();
+        let mut barriers = Vec::new();
+        let mut ingest = |serving: &mut Serving, helpers: &mut WideCpHelperPool| {
+            serving.ingest_dp_ep_joins_with_fleet(
+                &world,
+                &rx,
+                &mut queue,
+                &mut deferred,
+                &mut lives,
+                &mut barriers,
+                true,
+                helpers,
+            );
+        };
+        ingest(&mut helper_srv, &mut helpers);
+        assert_eq!(
+            helpers.active_lease_pages(),
+            64,
+            "idle pass keeps the mirror"
+        );
+        tx.send(crate::serve::Job {
+            stream: server.stream,
+            request: Some((
+                "POST".into(),
+                "/v1/chat/completions".into(),
+                serde_json::to_vec(&serde_json::json!({
+                    "messages": [{"role": "user", "content": "join"}],
+                    "max_tokens": 4,
+                    "temperature": 0.0,
+                    "top_p": 1.0,
+                    "top_k": 0,
+                    "min_p": 0.0,
+                }))
+                .unwrap(),
+                format!(
+                    "{}: {}\r\n",
+                    super::super::DP_EP_JOIN_HEADER,
+                    helper_srv.generation
+                ),
+            )),
+            wave: None,
+            wave_checked: true,
+            permit: None,
+            enqueued_at: std::time::Instant::now(),
+        })
+        .unwrap();
+        ingest(&mut helper_srv, &mut helpers);
+        assert_eq!(lives.len(), 1);
+        assert_eq!(lives[0].slot, 0);
+        assert_eq!(helpers.active_lease_pages(), 0);
+        assert!(!helpers.has_prearmed(key));
+        assert!(!world.cp_relay.is_rank_mirrored(1, key));
     }
 
     #[test]
@@ -4072,6 +4226,46 @@ mod tests {
                 h.join().expect("rank thread clean");
             }
         });
+    }
+
+    #[test]
+    fn pending_host_return_lane_does_not_block_cp_helper_headroom() {
+        let world = cp_world();
+        let cfg = SimConfig {
+            official_contract: true,
+            page_tokens: 128,
+            ..Default::default()
+        };
+        let mut srv = sim_serving(&cfg, 1, &world);
+        seed_wide_cp_graphs(&mut srv);
+        srv.kv_pool = Some(ember_core::PagePool::new(64));
+
+        let (_peer, conn) = pair();
+        let mut pending = test_live(NetConn::new(conn));
+        pending.slot = 0;
+        pending.resume.prefix_slot = crate::serve::HOST_RETURN_PENDING_SLOT;
+        assert!(pending.host_return_pending());
+
+        let helpers = WideCpHelperPool::default();
+        let mut report = DpEpRankStepReport::default();
+        report.generation = 1;
+        report.continuous = true;
+        srv.prepare_wide_cp_prefill_report(
+            &world,
+            None,
+            &[pending],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &helpers,
+            &HashMap::new(),
+            1,
+            0,
+            &mut report,
+        );
+        assert!(
+            report.cp_prefill_enabled && !report.cp_helper_blocked,
+            "pending host-return lane must not require a 64-page decode reserve"
+        );
     }
 
     #[test]

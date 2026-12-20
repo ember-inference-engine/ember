@@ -924,25 +924,49 @@ pub(crate) fn cp_prefill_kv_gather_us(
 ///   compact `<= 4,096` CP2 graph is offered.
 pub(crate) const WIDE_ACTIVE_DECODE_CP_MAX_LOCAL_TOKENS: usize = 2_048;
 
-fn best_cp_candidate<'a>(
-    cands: &'a [DpEpPrefillCandidate],
-    warm_needed_pages: &[usize],
-    cp_group: usize,
+fn helper_fits(helper: &DpEpRankStepReport, tokens: usize, warm_pages: usize) -> bool {
+    if warm_pages > 0 {
+        helper.cp_warm_helper_vram_pages >= warm_pages
+    } else {
+        helper
+            .cp_helper_delta_tokens
+            .is_none_or(|limit| tokens <= limit)
+    }
+}
+
+fn best_cp4_candidate(
+    reports: &[DpEpRankStepReport],
+    owner: usize,
     max_tokens: usize,
-    min_helper_warm_vram: usize,
-) -> Option<&'a DpEpPrefillCandidate> {
-    let align = 2 * cp_group;
-    cands
+) -> Option<&DpEpPrefillCandidate> {
+    let mut delta_limit = usize::MAX;
+    let mut warm_limit = usize::MAX;
+    for (rank, helper) in reports.iter().enumerate() {
+        if rank == owner {
+            continue;
+        }
+        if helper.cp_helper_blocked {
+            return None;
+        }
+        delta_limit = delta_limit.min(helper.cp_helper_delta_tokens.unwrap_or(usize::MAX));
+        warm_limit = warm_limit.min(helper.cp_warm_helper_vram_pages);
+    }
+    let warm_needed_pages = &reports[owner].cp4_warm_needed_pages;
+    reports[owner]
+        .cp4_prefill_candidates
         .iter()
         .enumerate()
         .filter(|&(idx, c)| {
             let warm_need = warm_needed_pages.get(idx).copied().unwrap_or(0);
-            crate::prefill_policy::cp_prefill_spec(&c.graph) == Some((cp_group, c.capacity))
+            crate::prefill_policy::cp_prefill_spec(&c.graph) == Some((4, c.capacity))
                 && c.capacity <= max_tokens
-                && c.capacity.is_multiple_of(align)
                 && c.tokens > 0
                 && c.tokens <= c.capacity
-                && (warm_need == 0 || min_helper_warm_vram >= warm_need)
+                && if warm_need == 0 {
+                    c.tokens <= delta_limit
+                } else {
+                    warm_need <= warm_limit
+                }
         })
         .map(|(_, c)| c)
         .max_by(|a, b| {
@@ -1026,55 +1050,39 @@ pub(crate) fn try_decide_cp_prefill(
     // `prefill4096`) when any rank holds parked decoders.
     if world == 4 && supports_cp4 && active_owners.len() == 1 {
         let owner = active_owners[0];
-        let helpers_unblocked = (0..world)
-            .filter(|&r| r != owner)
-            .all(|h| !reports[h].cp_helper_blocked);
-        if helpers_unblocked {
-            let min_helper_warm_vram = (0..world)
-                .filter(|&r| r != owner)
-                .map(|h| reports[h].cp_warm_helper_vram_pages)
-                .min()
-                .unwrap_or(0);
-            if let Some(cand) = best_cp_candidate(
-                &reports[owner].cp4_prefill_candidates,
-                &reports[owner].cp4_warm_needed_pages,
-                4,
-                cp4_max_tokens,
-                min_helper_warm_vram,
-            ) {
-                let chunk_tokens = cand.tokens.max(1);
-                let local_tokens = chunk_tokens.div_ceil(4).min(cand.capacity / 4).max(1);
-                let local_live_tokens = vec![local_tokens; 4];
-                let active_ranks = vec![true; 4];
-                let plan = CpWavePlan {
-                    topology: CpPrefillTopology::Cp4AllRanks,
-                    graph: cand.graph.clone(),
-                    cp_group_size: 4,
-                    capacity: cand.capacity,
-                    zigzag,
-                    per_rank_owner: vec![Some(owner); 4],
-                    per_rank_cp_rank: vec![0, 1, 2, 3],
-                    per_rank_chunk_tokens: vec![chunk_tokens; 4],
-                    per_rank_local_tokens: local_live_tokens.clone(),
-                };
-                let fingerprint =
-                    dp_ep_step_fingerprint(6, world_step, &cand.graph, &local_live_tokens);
-                return Some(DpEpStepDecision {
-                    kind: DpEpStepKind::Prefill,
-                    generation,
-                    world_step,
-                    graph: cand.graph.clone(),
-                    per_rank_actions: Vec::new(),
-                    local_live_tokens,
-                    active_ranks,
-                    fingerprint,
-                    split_midpoint_verify: None,
-                    hetero_parked_decode: parked_decode,
-                    fleet_live_lanes: 0,
-                    hetero_split: None,
-                    cp_prefill: Some(Box::new(plan)),
-                });
-            }
+        if let Some(cand) = best_cp4_candidate(reports, owner, cp4_max_tokens) {
+            let chunk_tokens = cand.tokens.max(1);
+            let local_tokens = chunk_tokens.div_ceil(4).min(cand.capacity / 4).max(1);
+            let local_live_tokens = vec![local_tokens; 4];
+            let active_ranks = vec![true; 4];
+            let plan = CpWavePlan {
+                topology: CpPrefillTopology::Cp4AllRanks,
+                graph: cand.graph.clone(),
+                cp_group_size: 4,
+                capacity: cand.capacity,
+                zigzag,
+                per_rank_owner: vec![Some(owner); 4],
+                per_rank_cp_rank: vec![0, 1, 2, 3],
+                per_rank_chunk_tokens: vec![chunk_tokens; 4],
+                per_rank_local_tokens: local_live_tokens.clone(),
+            };
+            let fingerprint =
+                dp_ep_step_fingerprint(6, world_step, &cand.graph, &local_live_tokens);
+            return Some(DpEpStepDecision {
+                kind: DpEpStepKind::Prefill,
+                generation,
+                world_step,
+                graph: cand.graph.clone(),
+                per_rank_actions: Vec::new(),
+                local_live_tokens,
+                active_ranks,
+                fingerprint,
+                split_midpoint_verify: None,
+                hetero_parked_decode: parked_decode,
+                fleet_live_lanes: 0,
+                hetero_split: None,
+                cp_prefill: Some(Box::new(plan)),
+            });
         }
     }
 
@@ -1118,7 +1126,7 @@ pub(crate) fn try_decide_cp_prefill(
             let pick_common_cp2 = |cap_limit: usize| -> Option<(usize, String)> {
                 let mut best: Option<(usize, String)> = None;
                 let first_owner = active_pair_list.first()?.1;
-                let first_helper_vram = reports[first_owner ^ 1].cp_warm_helper_vram_pages;
+                let first_helper = &reports[first_owner ^ 1];
                 for (cand_idx, cand) in reports[first_owner]
                     .cp2_prefill_candidates
                     .iter()
@@ -1134,14 +1142,14 @@ pub(crate) fn try_decide_cp_prefill(
                         || cand.capacity > cap_limit
                         || cand.tokens == 0
                         || cand.tokens > cand.capacity
-                        || (first_warm_need > 0 && first_helper_vram < first_warm_need)
+                        || !helper_fits(first_helper, cand.tokens, first_warm_need)
                     {
                         continue;
                     }
                     let mut total_tokens = cand.tokens;
                     let mut all_match = true;
                     for &(_, other_owner) in &active_pair_list[1..] {
-                        let other_helper_vram = reports[other_owner ^ 1].cp_warm_helper_vram_pages;
+                        let other_helper = &reports[other_owner ^ 1];
                         if let Some(other_cand) = reports[other_owner]
                             .cp2_prefill_candidates
                             .iter()
@@ -1155,8 +1163,8 @@ pub(crate) fn try_decide_cp_prefill(
                                 (c.graph == cand.graph
                                     && c.tokens > 0
                                     && c.tokens <= c.capacity
-                                    && (warm_need == 0 || other_helper_vram >= warm_need))
-                                    .then_some(c)
+                                    && helper_fits(other_helper, c.tokens, warm_need))
+                                .then_some(c)
                             })
                         {
                             total_tokens = total_tokens.saturating_add(other_cand.tokens);
@@ -1258,24 +1266,7 @@ pub(crate) fn try_decide_cp_prefill(
         let best_owner = active_owners
             .iter()
             .filter_map(|&owner| {
-                if !(0..world)
-                    .filter(|&r| r != owner)
-                    .all(|h| !reports[h].cp_helper_blocked)
-                {
-                    return None;
-                }
-                let min_helper_warm_vram = (0..world)
-                    .filter(|&r| r != owner)
-                    .map(|h| reports[h].cp_warm_helper_vram_pages)
-                    .min()
-                    .unwrap_or(0);
-                let cand = best_cp_candidate(
-                    &reports[owner].cp4_prefill_candidates,
-                    &reports[owner].cp4_warm_needed_pages,
-                    4,
-                    cp4_max_tokens,
-                    min_helper_warm_vram,
-                )?;
+                let cand = best_cp4_candidate(reports, owner, cp4_max_tokens)?;
                 if cand.tokens <= native_sum {
                     return None;
                 }

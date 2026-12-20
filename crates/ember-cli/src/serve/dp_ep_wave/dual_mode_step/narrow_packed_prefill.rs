@@ -71,6 +71,35 @@ fn narrow_packed_lane_key(
     }
 }
 
+/// Build the `sampling_grammar_mask` row for one lane in a multi-lane packed
+/// prefill cohort. Owner lanes stage their live grammar mask; follower ranks
+/// mirror the owner-published `grammar_mask`; unconstrained lanes stage
+/// `Disabled` (all-ones) so a previous request's row cannot leak.
+fn packed_prefill_grammar_row<'a>(
+    narrow_slot: usize,
+    lane_id: u64,
+    owner_idx: Option<usize>,
+    lives: &'a [Live],
+    mirrors: &'a std::collections::BTreeMap<u64, super::LiveMirror>,
+) -> (usize, ember_core::stage_contract::DirectGrammarRow<'a>) {
+    use ember_core::stage_contract::DirectGrammarRow;
+    let entry = if let Some(idx) = owner_idx {
+        match lives.get(idx).and_then(|lane| lane.grammar.as_ref()) {
+            Some(grammar) => DirectGrammarRow::Mask(grammar.launch_mask()),
+            None => DirectGrammarRow::Disabled,
+        }
+    } else {
+        match mirrors
+            .get(&lane_id)
+            .and_then(|mirror| mirror.grammar_mask.as_deref())
+        {
+            Some(mask) => DirectGrammarRow::Mask(mask),
+            None => DirectGrammarRow::Disabled,
+        }
+    };
+    (narrow_slot, entry)
+}
+
 impl Serving {
     /// Arm chunk-0 Deferred Engram prefetches for newly joined Narrow lanes.
     ///
@@ -516,7 +545,372 @@ impl Serving {
             }
         }
     }
+}
 
+/// Operations driving the launch -> post-launch lookahead arm -> stream drain ->
+/// Engram finish -> error-cleanup lifecycle of a Narrow packed prefill wave.
+trait NarrowPackedLaunchOps {
+    type Ticket;
+
+    fn launch(&mut self) -> Result<Option<Self::Ticket>>;
+    fn arm_next_engram(&mut self) -> Result<bool>;
+    fn stream_sync(&mut self) -> Result<()>;
+    fn finish_engram_after(&mut self, sync_res: Result<()>) -> Result<()>;
+    fn mark_stream_drained(&mut self);
+    fn clear_next_engram(&mut self);
+    fn settle_abandoned_upload(&mut self);
+}
+
+/// Execute wave `k`'s launch/sync/Engram-finish lifecycle and return whether
+/// wave `k + 1`'s Engram lookahead is armed upon `Ok`.
+///
+/// Guarantees:
+/// - Both pre-launched (`prelaunched_next == true`) and post-launched
+///   (`arm_next_engram() -> Ok(true)`) wave `k + 1` Engram arms are cleared on
+///   any launch, sync, Engram-finish, or lookahead-arm error.
+/// - As soon as `stream_sync()` returns `Ok(())`, `mark_stream_drained()` runs
+///   immediately so subsequent `finish_engram_after` or `arm_next_engram`
+///   failures never call `settle_abandoned_upload()` on an already-drained
+///   stream.
+/// - When `stream_sync()` fails or is never reached, `settle_abandoned_upload()`
+///   always runs to drain or conservatively detach in-flight pageable uploads.
+fn run_narrow_packed_launch_lifecycle<O: NarrowPackedLaunchOps>(
+    ops: &mut O,
+    prelaunched_next: bool,
+) -> Result<bool> {
+    let mut armed_next = prelaunched_next;
+    let mut stream_synced = false;
+
+    let res = (|| -> Result<()> {
+        let ticket = ops.launch()?;
+        let next_res = if !prelaunched_next && ticket.is_some() {
+            match ops.arm_next_engram() {
+                Ok(armed) => {
+                    armed_next |= armed;
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            Ok(())
+        };
+        let sync_res = ops.stream_sync();
+        if sync_res.is_ok() {
+            ops.mark_stream_drained();
+            stream_synced = true;
+        }
+        let final_res = if ticket.is_some() {
+            ops.finish_engram_after(sync_res)
+        } else {
+            sync_res
+        };
+        drop(ticket);
+        final_res?;
+        next_res
+    })();
+
+    if let Err(err) = res {
+        if armed_next {
+            ops.clear_next_engram();
+        }
+        if !stream_synced {
+            ops.settle_abandoned_upload();
+        }
+        return Err(err);
+    }
+
+    Ok(armed_next)
+}
+
+struct NarrowPackedLaunchCtx<'a> {
+    serving: &'a mut Serving,
+    epoch: &'a mut DualModeEpochState,
+    lives: &'a mut [Live],
+    exec: u64,
+    graph: &'a str,
+    cohort_seq: i64,
+    engram_tokens: usize,
+    engram_live: usize,
+    packed_prearmed: Option<crate::engram_delivery::PendingPrefetch>,
+    stitched_pendings: Option<Vec<crate::engram_delivery::PendingPrefetch>>,
+    next_engram: Option<&'a NextNarrowPackedEngram>,
+    staged: &'a mut crate::serve::mtp::wave_upload::PageableUploadOwner,
+    enqueued: bool,
+}
+
+impl NarrowPackedLaunchOps for NarrowPackedLaunchCtx<'_> {
+    type Ticket = crate::engram_delivery::EngramTicketGuard;
+
+    fn launch(&mut self) -> Result<Option<Self::Ticket>> {
+        if let Some(pending) = self.packed_prearmed.take() {
+            self.serving.launch_with_engram_packed_prearmed(
+                self.exec,
+                self.graph,
+                self.cohort_seq,
+                self.engram_tokens,
+                pending,
+            )
+        } else if let Some(pendings) = self.stitched_pendings.take() {
+            self.serving.launch_with_engram_prearmed_concat(
+                self.exec,
+                self.graph,
+                self.cohort_seq,
+                self.engram_tokens,
+                pendings,
+            )
+        } else {
+            self.serving.launch_with_engram(
+                self.exec,
+                self.graph,
+                self.cohort_seq,
+                self.engram_tokens,
+                self.engram_live,
+            )
+        }
+    }
+
+    fn arm_next_engram(&mut self) -> Result<bool> {
+        match self.next_engram {
+            Some(next) => self
+                .serving
+                .arm_narrow_packed_next_engram(self.epoch, self.lives, next),
+            None => Ok(false),
+        }
+    }
+
+    fn stream_sync(&mut self) -> Result<()> {
+        self.serving.s.cuda.stream_sync(self.serving.stream)
+    }
+
+    fn finish_engram_after(&mut self, sync_res: Result<()>) -> Result<()> {
+        self.serving.finish_engram_after(sync_res)
+    }
+
+    fn mark_stream_drained(&mut self) {
+        self.staged.mark_drained();
+        self.serving.prefill_upload_synced();
+    }
+
+    fn clear_next_engram(&mut self) {
+        if let Some(next) = self.next_engram {
+            self.serving
+                .clear_narrow_packed_next_engram(self.epoch, self.lives, next);
+        }
+    }
+
+    fn settle_abandoned_upload(&mut self) {
+        self.serving
+            .settle_abandoned_prefill_upload(self.staged, self.enqueued);
+    }
+}
+
+#[cfg(test)]
+mod launch_lifecycle_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use anyhow::anyhow;
+
+    use super::*;
+
+    struct MockTicket(Rc<RefCell<Vec<&'static str>>>);
+
+    impl Drop for MockTicket {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push("drop_ticket");
+        }
+    }
+
+    struct MockLaunchOps {
+        events: Rc<RefCell<Vec<&'static str>>>,
+        launch_outcome: Option<Result<bool>>,
+        arm_outcome: Option<Result<bool>>,
+        sync_outcome: Option<Result<()>>,
+        finish_engram_err: Option<anyhow::Error>,
+    }
+
+    impl MockLaunchOps {
+        fn new(
+            launch_outcome: Result<bool>,
+            arm_outcome: Result<bool>,
+            sync_outcome: Result<()>,
+            finish_engram_err: Option<anyhow::Error>,
+        ) -> Self {
+            Self {
+                events: Rc::new(RefCell::new(Vec::new())),
+                launch_outcome: Some(launch_outcome),
+                arm_outcome: Some(arm_outcome),
+                sync_outcome: Some(sync_outcome),
+                finish_engram_err,
+            }
+        }
+
+        fn events(&self) -> Vec<&'static str> {
+            self.events.borrow().clone()
+        }
+    }
+
+    impl NarrowPackedLaunchOps for MockLaunchOps {
+        type Ticket = MockTicket;
+
+        fn launch(&mut self) -> Result<Option<Self::Ticket>> {
+            self.events.borrow_mut().push("launch");
+            match self.launch_outcome.take().expect("single launch call") {
+                Ok(true) => Ok(Some(MockTicket(Rc::clone(&self.events)))),
+                Ok(false) => Ok(None),
+                Err(err) => Err(err),
+            }
+        }
+
+        fn arm_next_engram(&mut self) -> Result<bool> {
+            self.events.borrow_mut().push("arm_next");
+            self.arm_outcome.take().expect("single arm_next call")
+        }
+
+        fn stream_sync(&mut self) -> Result<()> {
+            self.events.borrow_mut().push("stream_sync");
+            self.sync_outcome.take().expect("single stream_sync call")
+        }
+
+        fn finish_engram_after(&mut self, sync_res: Result<()>) -> Result<()> {
+            match sync_res {
+                Ok(()) => {
+                    self.events.borrow_mut().push("finish_engram_after:ok");
+                    self.finish_engram_err.take().map_or(Ok(()), Err)
+                }
+                Err(err) => {
+                    self.events.borrow_mut().push("finish_engram_after:err");
+                    Err(err)
+                }
+            }
+        }
+
+        fn mark_stream_drained(&mut self) {
+            self.events.borrow_mut().push("mark_stream_drained");
+        }
+
+        fn clear_next_engram(&mut self) {
+            self.events.borrow_mut().push("clear_next_engram");
+        }
+
+        fn settle_abandoned_upload(&mut self) {
+            self.events.borrow_mut().push("settle_abandoned_upload");
+        }
+    }
+
+    #[test]
+    fn post_launch_arm_clears_next_engram_and_settles_upload_on_stream_sync_error() {
+        let mut ops = MockLaunchOps::new(
+            Ok(true),
+            Ok(true),
+            Err(anyhow!("cuda stream sync failed")),
+            None,
+        );
+        let err = run_narrow_packed_launch_lifecycle(&mut ops, false)
+            .expect_err("stream sync error must propagate");
+        assert!(err.to_string().contains("cuda stream sync failed"));
+        assert_eq!(
+            ops.events(),
+            vec![
+                "launch",
+                "arm_next",
+                "stream_sync",
+                "finish_engram_after:err",
+                "drop_ticket",
+                "clear_next_engram",
+                "settle_abandoned_upload",
+            ]
+        );
+    }
+
+    #[test]
+    fn post_launch_arm_clears_next_engram_and_skips_abandoned_settle_when_finish_engram_fails_after_sync(
+    ) {
+        let mut ops = MockLaunchOps::new(
+            Ok(true),
+            Ok(true),
+            Ok(()),
+            Some(anyhow!("engram worker failed")),
+        );
+        let err = run_narrow_packed_launch_lifecycle(&mut ops, false)
+            .expect_err("engram finish error must propagate");
+        assert!(err.to_string().contains("engram worker failed"));
+        assert_eq!(
+            ops.events(),
+            vec![
+                "launch",
+                "arm_next",
+                "stream_sync",
+                "mark_stream_drained",
+                "finish_engram_after:ok",
+                "drop_ticket",
+                "clear_next_engram",
+            ]
+        );
+    }
+
+    #[test]
+    fn post_launch_arm_error_after_successful_sync_marks_drained_without_abandoned_settle() {
+        let mut ops = MockLaunchOps::new(
+            Ok(true),
+            Err(anyhow!("prefetch pool exhausted")),
+            Ok(()),
+            None,
+        );
+        let err = run_narrow_packed_launch_lifecycle(&mut ops, false)
+            .expect_err("arm_next error must propagate after draining launch");
+        assert!(err.to_string().contains("prefetch pool exhausted"));
+        assert_eq!(
+            ops.events(),
+            vec![
+                "launch",
+                "arm_next",
+                "stream_sync",
+                "mark_stream_drained",
+                "finish_engram_after:ok",
+                "drop_ticket",
+            ]
+        );
+    }
+
+    #[test]
+    fn prelaunched_arm_and_happy_paths_preserve_cleanup_and_armed_return() {
+        let mut launch_fail =
+            MockLaunchOps::new(Err(anyhow!("graph launch failed")), Ok(false), Ok(()), None);
+        let err = run_narrow_packed_launch_lifecycle(&mut launch_fail, true)
+            .expect_err("launch error must propagate");
+        assert!(err.to_string().contains("graph launch failed"));
+        assert_eq!(
+            launch_fail.events(),
+            vec!["launch", "clear_next_engram", "settle_abandoned_upload"]
+        );
+
+        let mut happy_armed = MockLaunchOps::new(Ok(true), Ok(true), Ok(()), None);
+        assert!(run_narrow_packed_launch_lifecycle(&mut happy_armed, false)
+            .expect("happy post-launch arm should succeed"));
+        assert_eq!(
+            happy_armed.events(),
+            vec![
+                "launch",
+                "arm_next",
+                "stream_sync",
+                "mark_stream_drained",
+                "finish_engram_after:ok",
+                "drop_ticket",
+            ]
+        );
+
+        let mut no_ticket = MockLaunchOps::new(Ok(false), Ok(true), Ok(()), None);
+        assert!(!run_narrow_packed_launch_lifecycle(&mut no_ticket, false)
+            .expect("non-engram launch should succeed"));
+        assert_eq!(
+            no_ticket.events(),
+            vec!["launch", "stream_sync", "mark_stream_drained"]
+        );
+    }
+}
+
+impl Serving {
     /// Execute one lockstep multi-lane `narrow-packed_prefill*` /
     /// `narrow-terminal_packed_prefill*` launch across all `W` ranks and
     /// synchronize post-rung state via a single `exchange_outcomes` barrier.
@@ -602,6 +996,10 @@ impl Serving {
                 }
             }
             self.sweep_done_lanes(lives, first_error);
+            super::narrow_split::append_deferred_retired_outcomes(
+                &mut epoch.deferred_retired_lanes,
+                &mut my_outcomes,
+            );
             let batch = epoch.dual_mode.exchange_outcomes(
                 self.rank,
                 DualModeOutcomeReport {
@@ -818,9 +1216,12 @@ impl Serving {
                 };
             for (pos, (item, owner_idx)) in lanes.iter().zip(owner_indices.iter()).enumerate() {
                 if extra_grammar_words.is_some() {
-                    let entry = (
+                    let entry = packed_prefill_grammar_row(
                         item.narrow_slot,
-                        ember_core::stage_contract::DirectGrammarRow::Disabled,
+                        item.lane_id,
+                        *owner_idx,
+                        lives.as_slice(),
+                        &epoch.mirrors,
                     );
                     if lanes.len() <= INLINE_LANES {
                         stack_gram[pos] = entry;
@@ -935,57 +1336,25 @@ impl Serving {
         };
 
         let launched_at = Instant::now();
-        let launch_res = (|| -> Result<()> {
-            let ticket = if let Some(pending) = packed_prearmed {
-                self.launch_with_engram_packed_prearmed(
-                    exec,
-                    graph,
-                    cohort_seq,
-                    engram_tokens,
-                    pending,
-                )?
-            } else if let Some(pendings) = stitched_pendings {
-                self.launch_with_engram_prearmed_concat(
-                    exec,
-                    graph,
-                    cohort_seq,
-                    engram_tokens,
-                    pendings,
-                )?
-            } else {
-                self.launch_with_engram(exec, graph, cohort_seq, engram_tokens, engram_live)?
+        let armed_next = {
+            let mut launch_ctx = NarrowPackedLaunchCtx {
+                serving: self,
+                epoch,
+                lives: lives.as_mut_slice(),
+                exec,
+                graph,
+                cohort_seq,
+                engram_tokens,
+                engram_live,
+                packed_prearmed,
+                stitched_pendings,
+                next_engram,
+                staged: &mut staged,
+                enqueued,
             };
-            let next_res = if !prelaunched_next && ticket.is_some() {
-                match next_engram {
-                    Some(next) => self
-                        .arm_narrow_packed_next_engram(epoch, lives, next)
-                        .map(|_| ()),
-                    None => Ok(()),
-                }
-            } else {
-                Ok(())
-            };
-            let sync_res = self.s.cuda.stream_sync(self.stream);
-            let final_res = if ticket.is_some() {
-                self.finish_engram_after(sync_res)
-            } else {
-                sync_res
-            };
-            drop(ticket);
-            final_res?;
-            next_res
-        })();
-        if let Err(err) = launch_res {
-            if prelaunched_next {
-                if let Some(next) = next_engram {
-                    self.clear_narrow_packed_next_engram(epoch, lives, next);
-                }
-            }
-            self.settle_abandoned_prefill_upload(&mut staged, enqueued);
-            return Err(err);
-        }
-        staged.mark_drained();
-        self.prefill_upload_synced();
+            run_narrow_packed_launch_lifecycle(&mut launch_ctx, prelaunched_next)?
+        };
+        drop(staged);
         let wall_us = u64::try_from(launched_at.elapsed().as_micros()).unwrap_or(u64::MAX);
 
         let completion_frames = self.completion_frame_count();
@@ -994,7 +1363,7 @@ impl Serving {
                 continue;
             };
             self.note_gap_prefill(lives[idx].slot, wall_us);
-            self.finish_packed_lane_post_launch(
+            if let Err(err) = self.finish_packed_lane_post_launch(
                 &mut lives[idx],
                 graph,
                 sample,
@@ -1002,7 +1371,14 @@ impl Serving {
                 cohort_seq,
                 cohort_report.frame,
                 completion_frames,
-            )?;
+            ) {
+                if armed_next {
+                    if let Some(next) = next_engram {
+                        self.clear_narrow_packed_next_engram(epoch, lives, next);
+                    }
+                }
+                return Err(err);
+            }
             let lane = &lives[idx];
             let consumed_delta = item.prompt_end.saturating_sub(item.prompt_start);
             self.metrics
@@ -1030,8 +1406,12 @@ impl Serving {
             my_masks.push((item.lane_id, mask));
         }
         self.sweep_done_lanes(lives, first_error);
+        super::narrow_split::append_deferred_retired_outcomes(
+            &mut epoch.deferred_retired_lanes,
+            &mut my_outcomes,
+        );
 
-        let batch = epoch.dual_mode.exchange_outcomes(
+        let batch = match epoch.dual_mode.exchange_outcomes(
             self.rank,
             DualModeOutcomeReport {
                 rank: self.rank,
@@ -1039,7 +1419,17 @@ impl Serving {
                 grammar_masks: my_masks,
                 max_submission: self.submission,
             },
-        )?;
+        ) {
+            Ok(batch) => batch,
+            Err(err) => {
+                if armed_next {
+                    if let Some(next) = next_engram {
+                        self.clear_narrow_packed_next_engram(epoch, lives, next);
+                    }
+                }
+                return Err(err);
+            }
+        };
         self.submission = self.submission.max(batch.max_submission);
         self.apply_mirror_outcomes(epoch, &batch);
         Ok(())
@@ -1049,6 +1439,76 @@ impl Serving {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_packed_prefill_grammar_rows_use_per_lane_grammar_masks() {
+        use ember_core::stage_contract::DirectGrammarRow;
+
+        const TOKENIZER: &str = r#"{
+            "decoder": {"type": "ByteLevel"},
+            "model": {"vocab": {"{": 0, "}": 1, "a": 2}},
+            "added_tokens": [{"id": 3, "content": "<|end|>", "special": true}]
+        }"#;
+        let engine =
+            ember_core::grammar::GrammarEngine::from_tokenizer_json(TOKENIZER.as_bytes(), 3, 1)
+                .expect("fixture tokenizer");
+        let grammar =
+            crate::grammar_serve::GrammarLane::new(&engine, serde_json::json!({"type": "object"}))
+                .expect("object grammar lane");
+        let expected_owner_mask = grammar.launch_mask().to_vec();
+
+        let (conn, _client) = crate::serve::tests::deferred_pair();
+        let mut owner = crate::serve::tests::test_live(conn);
+        owner.grammar = Some(grammar);
+        let lives = vec![owner];
+        let empty_mirrors = std::collections::BTreeMap::new();
+        let (slot, row) = packed_prefill_grammar_row(5, 0x1234, Some(0), &lives, &empty_mirrors);
+        assert_eq!(slot, 5);
+        match row {
+            DirectGrammarRow::Mask(mask) => {
+                assert_eq!(mask, expected_owner_mask.as_slice());
+            }
+            DirectGrammarRow::Disabled => {
+                panic!("constrained owner packed prefill must stage its grammar mask")
+            }
+        }
+
+        let (conn2, _client2) = crate::serve::tests::deferred_pair();
+        let unconstrained = vec![crate::serve::tests::test_live(conn2)];
+        let (_, row) =
+            packed_prefill_grammar_row(6, 0x2345, Some(0), &unconstrained, &empty_mirrors);
+        assert!(matches!(row, DirectGrammarRow::Disabled));
+
+        let mirror_mask: Arc<[u32]> = Arc::from([0u32, 1, 0, 1].as_slice());
+        let mut mirrors = std::collections::BTreeMap::new();
+        mirrors.insert(
+            0x5678,
+            super::super::LiveMirror {
+                state_slot: 8,
+                generation: 1,
+                ids: Arc::new(Vec::new()),
+                sampling: ember_core::stage::Sampling::default(),
+                budget: 16,
+                eos_count: 1,
+                consumed_tokens: 0,
+                pending_token: -1,
+                pages: Vec::new(),
+                page_leases: Vec::new(),
+                pinned_blocks: Vec::new(),
+                prompt_blocks: Arc::from([]),
+                block_digests: Vec::new(),
+                grammar_mask: Some(Arc::clone(&mirror_mask)),
+            },
+        );
+        let (slot, row) = packed_prefill_grammar_row(9, 0x5678, None, &unconstrained, &mirrors);
+        assert_eq!(slot, 9);
+        match row {
+            DirectGrammarRow::Mask(mask) => assert_eq!(mask, mirror_mask.as_ref()),
+            DirectGrammarRow::Disabled => {
+                panic!("constrained follower packed prefill must stage the mirror grammar mask")
+            }
+        }
+    }
 
     #[test]
     fn narrow_packed_lane_key_matches_identically_across_owner_and_mirrors_and_rejects_drift() {

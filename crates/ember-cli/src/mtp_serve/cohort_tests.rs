@@ -79,6 +79,36 @@ fn a_measured_multi_lane_wave_submits_the_cohort_mask() {
 }
 
 #[test]
+fn finished_pins_do_not_disable_packed_cohorts() {
+    let catalog = packed_device_catalog(&["packed-speculative2x8-drafts7-tokens16"]);
+    let policy = VerificationPolicy::for_catalog(&catalog);
+    for slots in [3, 65] {
+        for grammar in [true, false] {
+            let mut wave = lanes(2, 3, 512);
+            let last = wave.pop().unwrap();
+            wave.extend(lanes(slots - 2, 1, 512));
+            wave[1].lane.grammar = grammar;
+            wave[1].force_width_one = !grammar;
+            wave.push(last);
+
+            let (plan, _, _) = catalog
+                .plan_with_costs_priced(&wave, &policy, &RoundCosts::new())
+                .unwrap();
+            assert_eq!(plan.submitted, [0, slots - 1]);
+            assert_eq!(plan.total_rows, 4);
+            assert_eq!(plan.lengths[1], None);
+
+            // The same pin on a live slot still requires a width-one graph.
+            wave[0].lane.grammar = grammar;
+            wave[0].force_width_one = !grammar;
+            assert!(catalog
+                .plan_with_costs_priced(&wave, &policy, &RoundCosts::new())
+                .is_err());
+        }
+    }
+}
+
+#[test]
 fn equal_price_shapes_keep_the_name_tie_break_and_original_lane_indices() {
     let catalog = packed_device_catalog(&[
         "packed-speculative2x8-drafts7-tokens8",

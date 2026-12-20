@@ -97,15 +97,20 @@ impl Candidate<'_> {
         adaptive: bool,
         width_one: bool,
     ) -> bool {
-        // A device-allocated graph with more physical rows can verify more of
-        // the same per-lane ceiling; a host-allocated graph with the same
-        // width prefers the smaller captured batch that fits the wave.
+        // A device-allocated graph dynamically allocates prefixes within `P`
+        // (preferring device-prefix over host-allocated on tie, then larger `P`
+        // among device-prefix graphs); a host-allocated graph with the same
+        // width prefers the smaller captured batch/packed footprint that fits
+        // the wave. Comparing `device_prefix` first keeps the comparator a
+        // strict total order instead of forming a 3-cycle across mixed graphs.
         let packed_order = |a: &Candidate<'_>, b: &Candidate<'_>| {
-            if a.device_prefix || b.device_prefix {
-                a.packed.cmp(&b.packed)
-            } else {
-                b.packed.cmp(&a.packed)
-            }
+            a.device_prefix.cmp(&b.device_prefix).then_with(|| {
+                if a.device_prefix {
+                    a.packed.cmp(&b.packed)
+                } else {
+                    b.packed.cmp(&a.packed)
+                }
+            })
         };
         if adaptive && !width_one {
             let left = self.value / f64::from(self.cost);
@@ -124,6 +129,109 @@ impl Candidate<'_> {
             .then_with(|| other.named.graph.batch.cmp(&self.named.graph.batch))
             .then_with(|| other.named.name.cmp(&self.named.name))
             .is_gt()
+    }
+}
+
+#[cfg(test)]
+mod candidate_order_tests {
+    use super::*;
+
+    fn named_graph(name: &str, packed: usize, device_prefix: bool) -> NamedSpecGraph {
+        NamedSpecGraph {
+            name: name.to_string(),
+            graph: SpecGraph {
+                batch: 1,
+                width: 8,
+                drafts: 7,
+                packed,
+            },
+            device_prefix,
+            draft_bindings: !device_prefix,
+            state_rows_per_request: if device_prefix { 8 } else { 1 },
+            draft_cursor_lag: None,
+        }
+    }
+
+    fn candidate(named: &NamedSpecGraph) -> Candidate<'_> {
+        Candidate {
+            named,
+            lengths: vec![Some(named.graph.packed)],
+            value: 4.0,
+            cost: 8.0,
+            width: named.graph.width,
+            packed: named.graph.packed,
+            device_prefix: named.device_prefix,
+            duration: None,
+            samples: 0,
+            rate: None,
+        }
+    }
+
+    #[test]
+    fn better_than_is_transitive_and_order_independent_across_mixed_prefix_candidates() {
+        let a_named = named_graph("host-p4", 4, false);
+        let b_named = named_graph("host-p8", 8, false);
+        let c_named = named_graph("dev-p6", 6, true);
+        let d_named = named_graph("dev-p8", 8, true);
+        let cands = [
+            candidate(&a_named),
+            candidate(&b_named),
+            candidate(&c_named),
+            candidate(&d_named),
+        ];
+
+        for adaptive in [false, true] {
+            for (i, x) in cands.iter().enumerate() {
+                for (j, y) in cands.iter().enumerate() {
+                    if i == j {
+                        assert!(!x.better_than(y, adaptive, false));
+                        continue;
+                    }
+                    assert!(
+                        !(x.better_than(y, adaptive, false) && y.better_than(x, adaptive, false)),
+                        "antisymmetry violated for ({}, {}) adaptive={adaptive}",
+                        x.named.name,
+                        y.named.name
+                    );
+                    for z in &cands {
+                        if x.better_than(y, adaptive, false) && y.better_than(z, adaptive, false) {
+                            assert!(
+                                x.better_than(z, adaptive, false),
+                                "transitivity violated for ({}, {}, {}) adaptive={adaptive}",
+                                x.named.name,
+                                y.named.name,
+                                z.named.name
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Former 3-cycle `[A(false,4), B(false,8), C(true,6)]` picks `C`
+            // identically under every catalog declaration permutation.
+            let triple = [&cands[0], &cands[1], &cands[2]];
+            for perm in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let mut best = triple[perm[0]];
+                for &idx in &perm[1..] {
+                    if triple[idx].better_than(best, adaptive, false) {
+                        best = triple[idx];
+                    }
+                }
+                assert_eq!(best.named.name, "dev-p6");
+            }
+
+            // Same-prefix preferences are preserved: wider `packed` wins among
+            // device-prefix shapes, narrower `packed` wins among host-allocated.
+            assert!(cands[3].better_than(&cands[2], adaptive, false));
+            assert!(cands[0].better_than(&cands[1], adaptive, false));
+        }
     }
 }
 
@@ -202,6 +310,7 @@ impl AcceptanceEstimate {
     /// root. Multiplying the hazard gives the cumulative survival, so depth
     /// `o` equals the observed block acceptance. Before any round the model
     /// uses the policy's cold half-per-depth curve `0.5^(depth+1)`.
+    #[cfg(test)]
     #[must_use]
     pub fn survival(&self, depth: usize) -> Vec<f32> {
         if depth == 0 {
@@ -650,7 +759,8 @@ fn str_eq_tail_first(a: &str, b: &str) -> bool {
 /// Only evaluated on insert or snapshot rebuild; lookups never parse names.
 fn cmp_shape_order(a: &str, b: &str) -> std::cmp::Ordering {
     let key = |name: &str| {
-        SpecGraph::from_name(name).map_or((usize::MAX, usize::MAX, usize::MAX), |g| {
+        let logical = ember_core::strip_logical_decode_graph_prefix(name);
+        SpecGraph::from_name(logical).map_or((usize::MAX, usize::MAX, usize::MAX), |g| {
             (g.batch, g.width, g.packed)
         })
     };
@@ -1254,7 +1364,8 @@ impl RoundCosts {
         offered: usize,
         accepted: usize,
     ) -> Option<usize> {
-        let shape = SpecGraph::from_name(graph)?;
+        let logical = ember_core::strip_logical_decode_graph_prefix(graph);
+        let shape = SpecGraph::from_name(logical)?;
         if shape.batch != 1 || shape.packed <= 1 {
             return None;
         }
@@ -1271,7 +1382,8 @@ impl RoundCosts {
     /// but only the leader's is a plan input (it is the world table each step
     /// installs), so a follower's stamp is inert.
     pub fn note_launched(&mut self, graph: &str) {
-        let Some(shape) = SpecGraph::from_name(graph) else {
+        let logical = ember_core::strip_logical_decode_graph_prefix(graph);
+        let Some(shape) = SpecGraph::from_name(logical) else {
             return;
         };
         if shape.batch == 1 && shape.packed > 1 {
@@ -1910,6 +2022,69 @@ mod cursor_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn logical_decode_prefixed_graphs_feed_width_controller_and_shape_order() {
+        let now = std::time::Instant::now();
+        let plain = "packed-speculative1x8-drafts7-tokens8";
+        let narrow = "narrow-packed-speculative1x8-drafts7-tokens8";
+        let cp4 = "cp4_packed-speculative1x8-drafts7-tokens8";
+
+        let empty_snap = RoundCosts::new().width_estimate().snapshot();
+        let mut c_plain = RoundCosts::new();
+        let mut c_narrow = RoundCosts::new();
+        let mut c_cp4 = RoundCosts::new();
+        c_plain.note_launched(plain);
+        c_narrow.note_launched(narrow);
+        c_cp4.note_launched(cp4);
+        assert_ne!(c_plain.width_estimate().snapshot(), empty_snap);
+        assert_eq!(
+            c_narrow.width_estimate().snapshot(),
+            c_plain.width_estimate().snapshot()
+        );
+        assert_eq!(
+            c_cp4.width_estimate().snapshot(),
+            c_plain.width_estimate().snapshot()
+        );
+
+        let rounds = WIDTH_COST_CALIBRATION_SAMPLES + ARM_SPEC_MIN_ROUNDS;
+        for _ in 0..rounds {
+            c_plain.observe_committed_at(now, plain, 5_000, 6, 7, 5, RoundKind::Steady, 1);
+            c_narrow.observe_committed_at(now, narrow, 5_000, 6, 7, 5, RoundKind::Steady, 1);
+            c_cp4.observe_committed_at(now, cp4, 5_000, 6, 7, 5, RoundKind::Steady, 1);
+        }
+        assert_eq!(c_narrow.width_estimate().rounds(), rounds as u64);
+        assert_eq!(c_cp4.width_estimate().rounds(), rounds as u64);
+        assert_eq!(
+            c_narrow.width_estimate().snapshot(),
+            c_plain.width_estimate().snapshot()
+        );
+        assert_eq!(
+            c_cp4.width_estimate().snapshot(),
+            c_plain.width_estimate().snapshot()
+        );
+        assert_eq!(
+            c_narrow.arm_spec_rate_at(now),
+            c_plain.arm_spec_rate_at(now)
+        );
+        assert_eq!(c_cp4.arm_spec_rate_at(now), c_plain.arm_spec_rate_at(now));
+        assert!(c_narrow.arm_spec_rate_at(now).is_some());
+
+        assert_eq!(
+            cmp_shape_order(
+                "narrow-packed-speculative16x8-drafts7-tokens91",
+                "narrow-packed-speculative16x8-drafts7-tokens108",
+            ),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            cmp_shape_order(
+                "cp4_packed-speculative4x8-drafts7-tokens8",
+                "cp4_packed-speculative4x8-drafts7-tokens16",
+            ),
+            std::cmp::Ordering::Less
+        );
     }
 
     #[test]

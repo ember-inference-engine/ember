@@ -93,7 +93,13 @@ impl AdmissionResident {
         }
         AdmissionBurstShadow {
             enabled: true,
-            spans: self.committed.clone(),
+            // A prior single-lane staging batch may still be in flight on the
+            // same FIFO stream; its provisional spans are the device state this
+            // burst starts from, not the older synced `committed` map.
+            spans: self
+                .pending
+                .clone()
+                .unwrap_or_else(|| self.committed.clone()),
         }
     }
 
@@ -937,5 +943,48 @@ mod tests {
         };
         assert!(shadow.filter_local_write("admission_grammar_mask", MASK_VA, &pref_mixed_mask));
         assert!(shadow.filter_local_write("admission_grammar_mask", MASK_VA, &pref_empty_ones));
+    }
+
+    #[test]
+    fn admission_burst_uses_pending_unsynced_shadow_as_its_base() {
+        let mut resident = WaveResident::new(true);
+
+        // A completed burst confirms neutral histogram bytes on the device.
+        let mut committed = resident.begin_admission_burst();
+        assert!(committed.filter_local_write(
+            "admission_histogram",
+            HIST_VA,
+            &LocalWritePayload::Uniform {
+                byte: 0x00,
+                len: HIST_LEN,
+            }
+        ));
+        resident.commit_admission_burst(committed);
+
+        // A second single-lane batch enqueues non-neutral bytes, but is not
+        // synced yet: `pending` (not `committed`) now describes the device.
+        let mut queued = resident.begin_admission_burst();
+        assert!(queued.filter_local_write(
+            "admission_histogram",
+            HIST_VA,
+            &LocalWritePayload::Uniform {
+                byte: 0xFF,
+                len: HIST_LEN,
+            }
+        ));
+        resident.set_pending_admission(queued);
+
+        // A third burst on the same FIFO stream wants the old neutral bytes back.
+        // They are no longer in device memory, so this write must be emitted
+        // rather than elided against stale `committed` bytes.
+        let mut next = resident.begin_admission_burst();
+        assert!(next.filter_local_write(
+            "admission_histogram",
+            HIST_VA,
+            &LocalWritePayload::Uniform {
+                byte: 0x00,
+                len: HIST_LEN,
+            }
+        ));
     }
 }

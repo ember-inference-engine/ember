@@ -12,6 +12,7 @@ use crate::launch_plan::ProgressClock;
 
 const SCALAR_GATE_PENDING: u8 = 0;
 const SCALAR_GATE_READY: u8 = 1;
+const SCALAR_GATE_ABORTED: u8 = 2;
 const SCALAR_GATE_WAIT_SLICE: Duration = Duration::from_millis(100);
 
 #[repr(align(64))]
@@ -91,6 +92,14 @@ impl DualModeScalarGate {
             *guard = Some(reason);
         }
         self.aborted.store(true, Ordering::SeqCst);
+        for bank in &self.banks {
+            let _ = bank.status.compare_exchange(
+                SCALAR_GATE_PENDING,
+                SCALAR_GATE_ABORTED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
         self.cv.notify_all();
     }
 
@@ -124,6 +133,9 @@ impl DualModeScalarGate {
         }
         let prev = bank.arrivals.fetch_add(1, Ordering::AcqRel);
         if prev + 1 == self.degree {
+            if self.aborted.load(Ordering::Acquire) {
+                return Err(self.abort_error());
+            }
             let leader = bank.leader_val.load(Ordering::Relaxed);
             let decided = if leader != 0 {
                 leader
@@ -135,7 +147,21 @@ impl DualModeScalarGate {
             // `READY`, so the opposite bank is quiescent here.
             self.banks[bank_idx ^ 1].reset_relaxed();
             bank.decided.store(decided, Ordering::Relaxed);
-            bank.status.store(SCALAR_GATE_READY, Ordering::SeqCst);
+            // Linearize READY against timeout/abort without taking `park_mu`
+            // on the fast path: if a peer already transitioned this bank to
+            // `SCALAR_GATE_ABORTED`, fail closed instead of publishing `READY`.
+            if bank
+                .status
+                .compare_exchange(
+                    SCALAR_GATE_PENDING,
+                    SCALAR_GATE_READY,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+            {
+                return Err(self.abort_error());
+            }
             if self.waiters.load(Ordering::SeqCst) != 0 {
                 let _guard = self
                     .park_mu
@@ -212,6 +238,18 @@ impl DualModeScalarGate {
             }
             let elapsed = last_progress.elapsed();
             if elapsed >= self.timeout {
+                // Claim the bank as `ABORTED` before declaring timeout: if the
+                // last arriver already won `PENDING -> READY`, agree on its
+                // decided value instead of splitting the cohort.
+                if bank.status.compare_exchange(
+                    SCALAR_GATE_PENDING,
+                    SCALAR_GATE_ABORTED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) == Err(SCALAR_GATE_READY)
+                {
+                    return Ok(bank.decided.load(Ordering::Relaxed));
+                }
                 let msg = format!(
                     "{} timed out on rank {rank} round {key} after {:?}",
                     self.label, self.timeout
@@ -220,6 +258,14 @@ impl DualModeScalarGate {
                     *guard = Some(msg.clone());
                 }
                 self.aborted.store(true, Ordering::SeqCst);
+                for other in &self.banks {
+                    let _ = other.status.compare_exchange(
+                        SCALAR_GATE_PENDING,
+                        SCALAR_GATE_ABORTED,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                }
                 self.cv.notify_all();
                 bail!("{msg}");
             }
@@ -236,8 +282,44 @@ impl DualModeScalarGate {
 #[cfg(test)]
 mod tests {
     use super::super::DualModeCohortSync;
+    use super::*;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn agree_u64_delayed_last_arrival_fails_closed_after_peer_timeout_or_abort() {
+        // Case 1: peer arrives, times out, and aborts the bank before the last
+        // arriver reaches the bank CAS; the delayed arriver must observe abort.
+        let gate = Arc::new(DualModeScalarGate::new(
+            "delayed-last-arrival barrier",
+            2,
+            Duration::from_millis(25),
+            None,
+        ));
+        let peer_err = gate.agree_u64(1, 1, 0).expect_err("peer must time out");
+        assert!(format!("{peer_err:#}").contains("timed out"));
+        let late_err = gate
+            .agree_u64(0, 1, 1)
+            .expect_err("delayed last arriver must fail closed after peer timeout");
+        assert!(format!("{late_err:#}").contains("world aborted"));
+
+        // Case 2: bank is already transitioned to ABORTED while last arriver
+        // races directly at the publication CAS (simulating entry before
+        // `aborted` flipped).
+        let gate2 = DualModeScalarGate::new("cas-race barrier", 2, Duration::from_secs(5), None);
+        gate2.banks[1].arrivals.store(1, Ordering::Relaxed);
+        gate2.abort("external abort".to_string());
+        // Even if the entry guard had already been passed, the bank status is
+        // ABORTED so the CAS refuses publication.
+        assert_eq!(
+            gate2.banks[1].status.load(Ordering::SeqCst),
+            SCALAR_GATE_ABORTED
+        );
+        let err = gate2
+            .agree_u64(0, 1, 99)
+            .expect_err("aborted gate must fail closed");
+        assert!(format!("{err:#}").contains("external abort"));
+    }
 
     #[test]
     fn dual_mode_scalar_gate_four_ranks_barrier_split_abort_and_timeout() {

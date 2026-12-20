@@ -59,7 +59,8 @@ pub(super) mod sim;
 #[cfg(test)]
 mod tests {
     use super::sim::{
-        assert_replay, csv_trace, run_replay, synthetic_trace, Session, SimConfig, Turn,
+        assert_replay, assert_replay_allowing, csv_trace, run_replay, synthetic_trace, Exchange,
+        Session, SimConfig, SimOutcome, Turn,
     };
 
     /// One small four-rank continuous replay: two sessions, two turns each, no
@@ -568,6 +569,44 @@ mod tests {
             );
         }
     }
+
+    /// Every measured request must be answered: a client exchange with no
+    /// status is a failure of the replay, not an implicit success. The
+    /// hang-up arm passes an explicit allowance; a clean arm allows none.
+    #[test]
+    #[should_panic(expected = "requests were not answered")]
+    fn sim4_rejects_a_replay_with_an_unanswered_exchange() {
+        let exchange = |session: usize, status: Option<u16>| Exchange {
+            session,
+            turn: 0,
+            status,
+            body_len: 0,
+            answer_len: 0,
+            prompt_tokens: 0,
+            cached_tokens: 0,
+            at: 0.0,
+            stale_join: false,
+        };
+        let outcome = SimOutcome {
+            launches: vec![vec![(1, 1, "vote".to_string())]; 4],
+            drop_launch_lens: None,
+            exchanges: vec![exchange(0, Some(200)), exchange(1, None)],
+            untagged: Vec::new(),
+            probes: Vec::new(),
+            abort_reason: None,
+            stuck: None,
+            load_answers: Vec::new(),
+            prefills: vec![Vec::new(); 4],
+            injected: false,
+            hits: 0,
+            misses: 0,
+            restores: 0,
+            extensions: 0,
+            wall: std::time::Duration::ZERO,
+            rank_failures: vec![None; 4],
+        };
+        assert_replay_allowing(&outcome, 0);
+    }
 }
 
 #[cfg(test)]
@@ -792,9 +831,9 @@ mod modes {
         };
         let trace = synthetic_trace(&config);
         let outcome = run_replay(&config, &trace).expect("the hang-up replay boots");
-        // Only the collector's acknowledgment of closing a formed lane
-        // counts as an injected hang-up, not a client read or fixture error.
-        assert_replay_allowing(&outcome, config.hang_ups + 1);
+        // The configured `None` hang-ups count as failures now, plus the one
+        // extra non-200 allowance the arm previously gave unexpected refusals.
+        assert_replay_allowing(&outcome, config.hang_ups * 2 + 1);
         assert_eq!(
             outcome
                 .exchanges
@@ -1026,11 +1065,17 @@ mod fuzz {
         if untyped_500 {
             return OutcomeClass::Error500;
         }
-        if statuses.contains(&503) {
+        // The failed wave's typed answer is a 503 on the lanes it failed, or
+        // the 500 `admission_boundary_stale` on an announced join cohort it
+        // could not promote (partially adopted). Both belong to the typed-503
+        // class; any other 500 was rejected as untyped above.
+        let typed_failed_wave = statuses.contains(&503)
+            || outcome
+                .exchanges
+                .iter()
+                .any(|exchange| exchange.status == Some(500) && exchange.stale_join);
+        if typed_failed_wave {
             return OutcomeClass::Typed503;
-        }
-        if statuses.contains(&500) {
-            return OutcomeClass::Error500;
         }
         if let Some(status) = statuses.iter().find(|status| **status != 200) {
             return OutcomeClass::OtherStatus(*status);
@@ -1060,6 +1105,63 @@ mod fuzz {
             }
         }
         OutcomeClass::Clean
+    }
+
+    fn outcome_with(exchanges: Vec<Exchange>, injected: bool) -> SimOutcome {
+        SimOutcome {
+            launches: vec![Vec::new(); 4],
+            drop_launch_lens: None,
+            exchanges,
+            untagged: Vec::new(),
+            probes: Vec::new(),
+            abort_reason: None,
+            stuck: None,
+            load_answers: Vec::new(),
+            prefills: vec![Vec::new(); 4],
+            injected,
+            hits: 0,
+            misses: 0,
+            restores: 0,
+            extensions: 0,
+            wall: std::time::Duration::ZERO,
+            rank_failures: vec![None; 4],
+        }
+    }
+
+    fn exchange(status: Option<u16>, stale_join: bool) -> Exchange {
+        Exchange {
+            session: 0,
+            turn: 0,
+            status,
+            body_len: 0,
+            answer_len: 0,
+            prompt_tokens: 0,
+            cached_tokens: 0,
+            at: 0.0,
+            stale_join,
+        }
+    }
+
+    /// A failed wave's refused join (`500 admission_boundary_stale`) is the
+    /// wave's typed answer, even when no lane of that outcome carries a 503.
+    /// An untyped 500 remains `error500`.
+    #[test]
+    fn a_stale_join_500_is_a_typed_failed_wave_answer() {
+        let stale = outcome_with(
+            vec![exchange(Some(200), false), exchange(Some(500), true)],
+            true,
+        );
+        assert_eq!(
+            classify(RankLocalInput::ClockDeadline, &stale, &[]),
+            OutcomeClass::Typed503,
+            "500 admission_boundary_stale join must count as the failed wave's typed answer"
+        );
+        let untyped = outcome_with(vec![exchange(Some(500), false)], true);
+        assert_eq!(
+            classify(RankLocalInput::ClockDeadline, &untyped, &[]),
+            OutcomeClass::Error500,
+            "a 500 that is not admission_boundary_stale stays an untyped error"
+        );
     }
 
     /// The fuzzer's schedule: a seed and an input name choose one rank and one
@@ -1536,6 +1638,28 @@ mod trace_tests {
         );
     }
 
+    /// The trace sends each session's turns at increasing simulated times.
+    /// Every redrawn gap must add to the previous turn's time, not multiply
+    /// by the turn index.
+    #[test]
+    fn the_synthetic_trace_schedules_turns_in_order() {
+        for config in [SimConfig::ci(), SimConfig::default()] {
+            let trace = synthetic_trace(&config);
+            assert!(!trace.is_empty(), "the synthetic trace is empty");
+            for session in &trace {
+                for pair in session.turns.windows(2) {
+                    assert!(
+                        pair[0].at < pair[1].at,
+                        "session {} scheduled turn at {} s then {} s",
+                        session.id,
+                        pair[0].at,
+                        pair[1].at
+                    );
+                }
+            }
+        }
+    }
+
     /// The fleet export reader picks the busiest window, groups sessions, and
     /// maps `prompt = input + cache_read`; cell and session names are internal
     /// keys only.
@@ -1640,6 +1764,67 @@ mod trace_tests {
         assert!(
             format!("{error:#}").contains("no measured turn"),
             "{error:#}"
+        );
+    }
+
+    /// A continuation turn's content budget must subtract the assistant reply
+    /// appended after the previous turn, not only a fixed marker overhang.
+    /// The replay tokenizer counts one id per character, so an uncounted
+    /// 256-character answer overfills the next turn by 256 prompt tokens.
+    #[test]
+    fn sim4_continuation_prompt_counts_the_assistant_reply() {
+        use super::sim::{assert_replay, Session, Turn};
+
+        let config = SimConfig {
+            sessions: 1,
+            window_secs: 60,
+            turns: 2,
+            output_tokens: 256,
+            output_cap: 256,
+            first_prompt: 256,
+            final_prompt: 512,
+            speed: 60,
+            hang_ups: 0,
+            refusals: 0,
+            read_timeout_secs: 15,
+            replay_timeout_secs: 60,
+            ..SimConfig::default()
+        };
+        let trace = vec![Session {
+            id: 0,
+            turns: vec![
+                Turn {
+                    at: 0.0,
+                    prompt_tokens: 256,
+                    output: 256,
+                },
+                Turn {
+                    at: 1.0,
+                    prompt_tokens: 512,
+                    output: 1,
+                },
+            ],
+        }];
+        let outcome = run_replay(&config, &trace).expect("the replay boots");
+        assert_replay(&outcome);
+        let mut session_turns = outcome
+            .exchanges
+            .iter()
+            .filter(|exchange| exchange.session == 0)
+            .map(|exchange| (exchange.turn, exchange.prompt_tokens, exchange.answer_len));
+        let first = session_turns.next().expect("session 0 turn 0");
+        let second = session_turns.next().expect("session 0 turn 1");
+        assert!(
+            first.2 >= 200,
+            "the first turn answered only {} characters",
+            first.2
+        );
+        assert!(
+            second.1 <= 512 + 192,
+            "turn 1 sent {} prompt tokens for a 512-token target; the first answer's {} \
+             characters were not counted in the continuation prompt",
+            second.1,
+            first.2
         );
     }
 }

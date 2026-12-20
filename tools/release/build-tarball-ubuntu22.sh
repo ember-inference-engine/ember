@@ -5,11 +5,11 @@
 # Usage:
 #   tools/release/build-tarball-ubuntu22.sh [version] [out_dir]
 # Example:
-#   tools/release/build-tarball-ubuntu22.sh 0.3.0 dist
+#   tools/release/build-tarball-ubuntu22.sh 0.3.1 dist
 
 set -euo pipefail
 
-VERSION="${1:-0.3.0}"
+VERSION="${1:-0.3.1}"
 OUT_DIR="${2:-dist}"
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 IMAGE_TAG="ghcr.io/ember-inference-engine/ember:v${VERSION}"

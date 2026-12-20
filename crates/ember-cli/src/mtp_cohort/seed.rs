@@ -60,6 +60,22 @@ use crate::planner_ledger::wave::ShapeEligibility;
 /// speculative catalogues without heap allocation.
 pub(crate) const INLINE_SHAPES: usize = 128;
 
+/// Policy width ceiling including the catalogue's validated SA split-verifier
+/// extension depth, mirroring `SelectionCatalog::policy_max_width` and
+/// `cohort_defaults::policy_max_width`.
+#[inline]
+pub(crate) fn policy_max_width(policy: &VerificationPolicy, sa_extension_depth: usize) -> usize {
+    if policy.draft_tokens == 0 {
+        1
+    } else {
+        policy
+            .draft_tokens
+            .saturating_add(1)
+            .saturating_add(sa_extension_depth)
+            .min(crate::mtp_serve::MAX_SPECULATIVE_WIDTH)
+    }
+}
+
 /// Zero placeholder for an unlaunchable catalogue entry.
 pub(crate) const EMPTY_WAVE_SHAPE: WaveShape = WaveShape {
     batch: 0,
@@ -123,10 +139,14 @@ fn build_wave_shape(
 /// it. A rejected graph ([`ShapeEligibility::of`]: outside the policy's width,
 /// rows or budget, or a host-staged Engram package's multi-lane round) is a
 /// zero placeholder, not a removed entry, for the same reason.
+/// `sa_extension_depth` is the catalogue's validated SA split-verifier tail
+/// extension depth; it widens the policy ceiling so those verifiers stay
+/// launchable.
 pub(crate) fn wave_shapes<'a>(
     graphs: impl Iterator<Item = (&'a str, &'a SpecGraph, bool)>,
     host_staged_engram: bool,
     policy: &VerificationPolicy,
+    sa_extension_depth: usize,
     costs: &RoundCosts,
     now: Instant,
     probe: bool,
@@ -136,6 +156,7 @@ pub(crate) fn wave_shapes<'a>(
         graphs,
         host_staged_engram,
         policy,
+        sa_extension_depth,
         costs,
         now,
         probe,
@@ -149,13 +170,14 @@ pub(crate) fn wave_shapes_into<'a>(
     graphs: impl Iterator<Item = (&'a str, &'a SpecGraph, bool)>,
     host_staged_engram: bool,
     policy: &VerificationPolicy,
+    sa_extension_depth: usize,
     costs: &RoundCosts,
     now: Instant,
     probe: bool,
     out: &mut Vec<WaveShape>,
 ) {
     out.clear();
-    let max_width = policy.draft_tokens.saturating_add(1);
+    let max_width = policy_max_width(policy, sa_extension_depth);
     let clock = costs.fresh_clock(now);
     let mut cost_cursor = 0usize;
     for (name, graph, device_prefix) in graphs {
@@ -181,6 +203,7 @@ pub(crate) fn wave_shapes_slice<'a>(
     graphs: impl ExactSizeIterator<Item = (&'a str, &'a SpecGraph, bool)>,
     host_staged_engram: bool,
     policy: &VerificationPolicy,
+    sa_extension_depth: usize,
     costs: &RoundCosts,
     now: Instant,
     probe: bool,
@@ -190,7 +213,7 @@ pub(crate) fn wave_shapes_slice<'a>(
     if len > buf.len() {
         return None;
     }
-    let max_width = policy.draft_tokens.saturating_add(1);
+    let max_width = policy_max_width(policy, sa_extension_depth);
     let clock = costs.fresh_clock(now);
     let mut cost_cursor = 0usize;
     for (dst, (name, graph, device_prefix)) in buf[..len].iter_mut().zip(graphs) {

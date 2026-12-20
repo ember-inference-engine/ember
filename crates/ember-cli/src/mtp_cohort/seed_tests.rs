@@ -128,6 +128,7 @@ fn build_shapes(names: &[String], costs: &RoundCosts, now: Instant, probe: bool)
             .map(|(name, graph)| (name.as_str(), graph, graph.width > 1)),
         false,
         &policy(),
+        0,
         costs,
         now,
         probe,
@@ -226,6 +227,7 @@ fn wide_rounds(live: usize, rounds: usize) -> (Vec<String>, Vec<RoundRecord>) {
                 .map(|(name, graph)| (name.as_str(), graph, graph.width > 1)),
             false,
             &policy,
+            0,
             &costs,
             clock,
             probe,
@@ -280,6 +282,7 @@ fn cohort_rounds(live: usize, rounds: usize) -> Vec<RoundRecord> {
                 .map(|(name, graph)| (name.as_str(), graph, graph.width > 1)),
             false,
             &policy,
+            0,
             &costs,
             clock,
             probe,
@@ -695,6 +698,69 @@ fn a_seeded_wall_never_demotes_a_sidecar() {
 }
 
 #[test]
+fn wave_shapes_include_sa_extension_depth_in_policy_width() {
+    let sa_verifier = SpecGraph {
+        batch: 1,
+        drafts: 5,
+        width: 16,
+        packed: 16,
+    };
+    let policy = VerificationPolicy {
+        draft_tokens: 5,
+        adaptive: true,
+        max_verification_tokens: 16,
+        alpha: 1.0,
+    };
+    let costs = RoundCosts::new();
+    let now = Instant::now();
+    let graphs = [("packed-verify1x16-drafts5-tokens16", &sa_verifier, true)];
+    let raw = wave_shapes(
+        graphs.iter().copied(),
+        false,
+        &policy,
+        0,
+        &costs,
+        now,
+        false,
+    );
+    assert_eq!(raw.len(), 1);
+    assert_eq!(
+        (raw[0].batch, raw[0].width),
+        (EMPTY_WAVE_SHAPE.batch, EMPTY_WAVE_SHAPE.width),
+        "without the SA extension a D=5 policy rejects the W=16 verifier"
+    );
+    let extended = wave_shapes(
+        graphs.iter().copied(),
+        false,
+        &policy,
+        10,
+        &costs,
+        now,
+        false,
+    );
+    assert_eq!(
+        (extended[0].batch, extended[0].width, extended[0].packed),
+        (1, 16, 16)
+    );
+    let mut slice = [EMPTY_WAVE_SHAPE; 1];
+    assert_eq!(
+        wave_shapes_slice(
+            graphs.iter().copied(),
+            false,
+            &policy,
+            10,
+            &costs,
+            now,
+            false,
+            &mut slice,
+        ),
+        Some(1)
+    );
+    assert_eq!(slice[0].width, 16);
+    assert_eq!(policy_max_width(&policy, 10), 16);
+}
+
+#[test]
 fn wave_shapes_slice_and_large_catalogue_match_wave_shapes() {
     let names = names_542();
     let graphs: Vec<SpecGraph> = names.iter().map(|name| graph(name)).collect();
@@ -708,6 +774,7 @@ fn wave_shapes_slice_and_large_catalogue_match_wave_shapes() {
             .map(|(name, graph)| (name.as_str(), graph, graph.width > 1)),
         false,
         &policy(),
+        0,
         &costs,
         now,
         false,

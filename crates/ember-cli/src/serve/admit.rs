@@ -29,6 +29,7 @@ pub(in crate::serve) enum AdmitWaitReason {
     FeatureSlotCapacity,
     PageLeaseBusy,
     SnapshotCapacity,
+    VramTierBusy,
 }
 
 /// Result of admitting an already-prepared continuous DP-EP join.
@@ -833,13 +834,14 @@ impl Serving {
         let masked = self.masks_native_request(input.native.as_deref());
         self.host_restore_defer = defer_host_restore;
         self.pending_local_chain = precomputed_local_chain.clone();
+        let defer_on_vram_busy = !lives.is_empty();
         let admission = if internal_self_test_lane {
             // Generic batch admission has no test-control parameter because
             // those rows ordinarily defer. Keep the real slot, live-lane set
             // and cohort here, but pass the internal mark through PX3's
             // existing user-opt-out input instead of dropping the bypass.
             let owner = self.cache_events.begin_owner();
-            let mut result = self.prefix_admit_inner(
+            let mut result = self.prefix_admit_inner_checked(
                 reply.prefix_route(),
                 lives,
                 slot,
@@ -859,6 +861,7 @@ impl Serving {
                 ),
                 input.test.bypasses_cache(),
                 input.cache_salt,
+                defer_on_vram_busy,
             );
             match result.as_mut() {
                 Ok(admission) => admission.cache_owner = owner,
@@ -877,7 +880,7 @@ impl Serving {
             }
             result
         } else {
-            self.prefix_admit_with_cohort_arm_and_salt(
+            self.prefix_admit_with_cohort_arm_and_salt_vram_gate(
                 reply.prefix_route(),
                 lives,
                 slot,
@@ -898,6 +901,7 @@ impl Serving {
                     masked,
                 ),
                 input.cache_salt,
+                defer_on_vram_busy,
             )
         };
         self.pending_local_chain = None;
@@ -905,7 +909,26 @@ impl Serving {
         self.host_restore_defer = false;
         let admission = match admission {
             Ok(admission) => admission,
-            Err(PrefixNoRow) => {
+            Err(cache_admit::PrefixAdmitDefer::VramTierBusy) => {
+                return Ok(PreparedInnerOutcome::Wait {
+                    prepared: PreparedBatchJoin {
+                        conn,
+                        lane: BatchLane {
+                            input,
+                            session,
+                            req,
+                            reply,
+                            stamp,
+                            precomputed_local_chain,
+                            precomputed_dm_chain,
+                        },
+                        internal_self_test_lane,
+                        enqueued_at,
+                    },
+                    reason: AdmitWaitReason::VramTierBusy,
+                });
+            }
+            Err(cache_admit::PrefixAdmitDefer::NoRow) => {
                 if !lives.is_empty() {
                     return Ok(PreparedInnerOutcome::Wait {
                         prepared: PreparedBatchJoin {

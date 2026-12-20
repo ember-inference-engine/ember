@@ -15,6 +15,7 @@
 
 use crate::{Error, Result};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// The only trust-root schema this reader accepts.
@@ -81,6 +82,7 @@ impl TrustRoot {
         if self.publishers.is_empty() {
             return Err(Error::Trust("trust root lists no publishers".into()));
         }
+        let mut seen: HashMap<&str, usize> = HashMap::with_capacity(self.publishers.len());
         for (index, entry) in self.publishers.iter().enumerate() {
             if entry.name.trim().is_empty() {
                 return Err(Error::Trust(format!(
@@ -106,6 +108,14 @@ impl TrustRoot {
                     entry.fingerprint
                 )));
             }
+            if let Some(&previous) = seen.get(entry.fingerprint.as_str()) {
+                return Err(Error::Trust(format!(
+                    "trust root publisher {index} repeats fingerprint {} first listed by \
+                     publisher {previous}; each publisher key may appear only once",
+                    entry.fingerprint
+                )));
+            }
+            seen.insert(entry.fingerprint.as_str(), index);
         }
         Ok(())
     }
@@ -126,8 +136,10 @@ impl TrustRoot {
     ///
     /// The check refuses, in order: a key/fingerprint mismatch, an unknown
     /// fingerprint (not listed — which is also how rotation refuses the old key
-    /// once the root lists only the new one), an explicitly revoked entry, a
-    /// `development: true` entry, and the reserved `local-development` namespace.
+    /// once the root lists only the new one), a fingerprint listed more than
+    /// once (so a tombstone cannot be shadowed by an earlier active entry), an
+    /// explicitly revoked entry, a `development: true` entry, and the reserved
+    /// `local-development` namespace.
     pub fn require_production(
         &self,
         publisher_public_key: &[u8; 32],
@@ -144,11 +156,20 @@ impl TrustRoot {
         }
         let fingerprint = hex::encode(declared_signer);
         let mut matched: Option<&TrustEntry> = None;
+        let mut matches = 0usize;
         for entry in &self.publishers {
             if entry.fingerprint == fingerprint && entry.public_key == publisher_public_key {
-                matched = Some(entry);
-                break;
+                matches += 1;
+                if matched.is_none() {
+                    matched = Some(entry);
+                }
             }
+        }
+        if matches > 1 {
+            return Err(Error::Trust(format!(
+                "publisher fingerprint {fingerprint} is listed more than once in the \
+                 production trust root"
+            )));
         }
         let Some(entry) = matched else {
             return Err(Error::Trust(format!(
@@ -246,6 +267,41 @@ mod tests {
             entry.fingerprint,
             hex::encode(crate::crypto::sha256(&entry.public_key))
         );
+    }
+
+    #[test]
+    fn duplicate_publisher_entries_are_refused_and_cannot_shadow_a_revocation() {
+        let key = [4u8; 32];
+        let fingerprint = crate::crypto::sha256(&key);
+        let active = entry("prod", "ember-production", &key, false, false);
+        let revoked = entry("revoked", "ember-production", &key, false, true);
+
+        for entries in [vec![active.clone(), revoked.clone()], vec![revoked, active]] {
+            let root = root_with(entries);
+            let err = root.validate().unwrap_err().to_string();
+            assert!(err.contains("repeats fingerprint"), "{err}");
+            let err = root
+                .require_production(&key, &fingerprint)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("listed more than once"), "{err}");
+        }
+
+        // The load path refuses the same duplicate root before any production check.
+        let dir = std::env::temp_dir().join(format!("ember-trust-dup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("root.json");
+        let doc = serde_json::json!({
+            "schema": TRUST_ROOT_SCHEMA,
+            "publishers": [
+                entry("prod", "ember-production", &key, false, false),
+                entry("revoked", "ember-production", &key, false, true),
+            ],
+        });
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let err = TrustRoot::load(&path).unwrap_err().to_string();
+        assert!(err.contains("repeats fingerprint"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

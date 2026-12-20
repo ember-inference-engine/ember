@@ -168,13 +168,15 @@ impl WaveTag {
 
     /// Parse the tag from bytes that may end mid-header (a connection refused
     /// at accept, a malformed read, a read-deadline close). The header block is
-    /// used when its terminator is present; otherwise every complete header
-    /// line received so far is scanned. A missing or partial tag stays `None`.
+    /// used when its terminator is present; otherwise only CRLF-terminated
+    /// header lines received so far are scanned. A missing or partial tag stays
+    /// `None`: a line cut off mid-value must not name a truncated wave id, lane
+    /// or lane count.
     pub(crate) fn parse_bytes(bytes: &[u8]) -> Option<Self> {
-        let end = bytes
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-            .map_or(bytes.len(), |offset| offset + 2);
+        let end = match bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            Some(offset) => offset + 2,
+            None => bytes.windows(2).rposition(|window| window == b"\r\n")? + 2,
+        };
         Self::parse(&String::from_utf8_lossy(&bytes[..end]))
     }
 }
@@ -473,10 +475,50 @@ pub(crate) enum WaveWait {
     /// More lanes than announced are queued (duplicate lane ids or two fronts
     /// sharing an id). No slicing rule can make that set safe.
     Overfull { present: usize },
+    /// A full-count group repeats a lane (or names a lane outside
+    /// `0..tag.lanes`), so it is not the announced wave either. No slicing rule
+    /// can make that set safe.
+    InvalidLanes { present: usize },
     /// The rank's reader channel closed; the front stopped.
     Disconnected,
     /// The rank world aborted while the wave was short.
     Aborted(String),
+}
+
+impl WaveWait {
+    /// Human-readable refusal reason for a wave wait failure that must abort
+    /// the rank world (returns `None` for `Ready`, `Disconnected`, `Aborted`).
+    pub(crate) fn abort_reason(&self, tag: WaveTag) -> Option<String> {
+        match *self {
+            Self::Ready | Self::Disconnected | Self::Aborted(_) => None,
+            Self::Lost { present } => Some(format!(
+                "wave {} lost {} of {} lanes after the world front wrote them to \
+                 this rank; refusing to launch a lane set the world front did not form",
+                tag.id,
+                tag.lanes.saturating_sub(present),
+                tag.lanes
+            )),
+            Self::Deadline { present } => Some(format!(
+                "wave {} delivered {present} of {} lanes and this rank's front has \
+                 read no byte for {}s; refusing to wait on a front that is not \
+                 writing the announced set",
+                tag.id,
+                tag.lanes,
+                WAVE_LANE_DEADLINE.as_secs()
+            )),
+            Self::Overfull { present } => Some(format!(
+                "wave {} queued {present} lanes but announced {}; refusing to \
+                 launch a set the world front did not form",
+                tag.id, tag.lanes
+            )),
+            Self::InvalidLanes { present } => Some(format!(
+                "wave {} queued {present} lanes with a duplicate or out-of-range \
+                 lane id for its announced {}; refusing to launch a set the \
+                 world front did not form",
+                tag.id, tag.lanes
+            )),
+        }
+    }
 }
 
 /// One parsed request handed from the poll front to the owning dispatch thread.
@@ -1242,8 +1284,9 @@ fn take_queued_wave_skipping(
         job.wave
             .filter(|_| !skip_dp_ep_joins || !crate::serve::dp_ep_wave::job_is_dp_ep_join(job))
     })?;
-    let Some(mut group) = queue.take_group(tag.id, tag.lanes, |job| job.wave.map(|wave| wave.id))
-    else {
+    let Some(mut group) = queue.take_group(tag.id, tag.lanes, |job| {
+        job.wave.map(|wave| (wave.id, wave.lane))
+    }) else {
         return Some(QueuedWave::Short {
             tag,
             arrived,
@@ -1293,7 +1336,9 @@ pub(crate) fn take_queued_wave_for(
         .oldest_matching(|job| job.wave.filter(|wave| wave.id == id))
         .map(|(arrived, _)| arrived)
         .unwrap_or_else(std::time::Instant::now);
-    let Some(mut group) = queue.take_group(id, lanes, |job| job.wave.map(|wave| wave.id)) else {
+    let Some(mut group) =
+        queue.take_group(id, lanes, |job| job.wave.map(|wave| (wave.id, wave.lane)))
+    else {
         return Some(QueuedWave::Short {
             tag,
             arrived,
@@ -1335,6 +1380,7 @@ pub(crate) fn await_announced_wave(
     // is allowed to take as long as it needs to write a large body; the wait
     // only fails when its bytes stop arriving. `activity` is monotonic, so a
     // change extends the bound without any extra wakeup.
+    let lane_key = |job: &Job| job.wave.map(|wave| (wave.id, wave.lane));
     let mut activity = delivery.activity(tag.id);
     let start = std::time::Instant::now();
     #[cfg(test)]
@@ -1349,6 +1395,9 @@ pub(crate) fn await_announced_wave(
             return WaveWait::Overfull { present };
         }
         if present >= tag.lanes {
+            if !queue.group_lanes_valid(tag.id, tag.lanes, lane_key) {
+                return WaveWait::InvalidLanes { present };
+            }
             return WaveWait::Ready;
         }
         // The bound is checked before the completion witness and the world
@@ -1383,7 +1432,11 @@ pub(crate) fn await_announced_wave(
             return if present > tag.lanes {
                 WaveWait::Overfull { present }
             } else if present >= tag.lanes {
-                WaveWait::Ready
+                if queue.group_lanes_valid(tag.id, tag.lanes, lane_key) {
+                    WaveWait::Ready
+                } else {
+                    WaveWait::InvalidLanes { present }
+                }
             } else {
                 WaveWait::Lost { present }
             };

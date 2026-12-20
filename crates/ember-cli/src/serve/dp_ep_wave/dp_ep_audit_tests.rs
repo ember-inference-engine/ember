@@ -1770,4 +1770,120 @@ fn predict_dp_ep_next_packed_cohort_matches_wave_k_plus_1_with_priority_ctx_and_
             .is_none_or(|p| p.graph != multi_pred.graph),
         "refused graph must never be predicted for next-cohort lookahead"
     );
+
+    // A four-row graph must choose between four waiting 96-token tails
+    // and two 64-token tails whose preceding chunks are still in flight.
+    // Charging those chunks again would evict both advancing lanes.
+    serving.prefill_batches.truncate(1);
+    let mut competing: Vec<_> = (0..6)
+        .map(|i| {
+            let advancing = i >= 4;
+            let end = if advancing { 128 } else { 160 };
+            mk_multi_chunk_lane(
+                &conn,
+                400 + i,
+                i as i64,
+                &[("prefill128", 0, 64, false), ("prefill128", 64, end, true)],
+                usize::from(!advancing),
+            )
+        })
+        .collect();
+    let seen = HashMap::new();
+    let ctx = PrefillSelectContext::continuous_with(&seen, 1);
+    let predicted = serving
+        .predict_dp_ep_next_packed_cohort_with_ctx(&competing, &[4, 5], &refused, true, ctx)
+        .expect("predict the four shortest tails");
+    for lane in &mut competing[4..] {
+        lane.prefill.as_mut().unwrap().next += 1;
+    }
+    let actual = serving
+        .dp_ep_packed_prefill_report_with_ctx(&competing, &refused, true, ctx)
+        .trigger
+        .expect("the advanced lanes fit the next cohort");
+    assert_eq!(actual.lane_indices, [0, 1, 4, 5]);
+    assert_eq!(predicted.graph, actual.shape.graph);
+    assert_eq!(
+        predicted.lane_windows,
+        [(0, 64, 160), (1, 64, 160), (4, 64, 128), (5, 64, 128)]
+    );
+}
+
+#[test]
+fn packed_only_waves_age_unselected_native_lanes() {
+    use crate::dp_ep_schedule::DP_EP_PREFILL_STARVE_STEPS;
+    use crate::serve::dp_ep_wave::prefill_select::tests::mk_multi_chunk_lane;
+    use crate::serve::sim4::sim::{sim_serving, SimConfig};
+    use crate::serve::tests::pair;
+    use crate::serve::PrefillBatch;
+    use std::collections::{BTreeSet, HashMap};
+
+    let world = dp4_world();
+    let cfg = SimConfig {
+        official_contract: true,
+        ..Default::default()
+    };
+    let mut serving = sim_serving(&cfg, 0, &world);
+    serving.begin_wave(1);
+    serving.prefill_batch = PrefillBatch::Auto;
+    serving.prefill_batches = c64_packed_graphs();
+    serving.prefill_batches.truncate(1); // Only 4x512: the long lane cannot piggyback.
+    let (_peer, conn) = pair();
+    let mut lanes = vec![
+        mk_multi_chunk_lane(&conn, 301, 0, &[("prefill2048", 0, 2048, false)], 0),
+        mk_multi_chunk_lane(&conn, 302, 1, &[("prefill128", 0, 64, true)], 0),
+        mk_multi_chunk_lane(&conn, 303, 2, &[("prefill128", 0, 64, true)], 0),
+    ];
+    let refused = BTreeSet::new();
+    let mut first_seen = HashMap::new();
+    let mut report = DpEpRankStepReport::default();
+    let offers = serving.dp_ep_prefill_offers(
+        &lanes,
+        &refused,
+        &refused,
+        true,
+        0,
+        &mut first_seen,
+        10,
+        &mut report,
+    );
+    assert!(offers.trigger.is_some());
+    assert!(report.prefill_candidates.is_empty());
+
+    // Once packing drains, the long lane has waited through a full
+    // starvation interval and must beat a newly arrived shorter turn.
+    lanes.truncate(1);
+    lanes.push(mk_multi_chunk_lane(
+        &conn,
+        304,
+        1,
+        &[("prefill2048", 0, 1200, false)],
+        0,
+    ));
+    let epoch = 10 + u64::from(DP_EP_PREFILL_STARVE_STEPS);
+    let mut report = DpEpRankStepReport::default();
+    serving.dp_ep_prefill_offers(
+        &lanes,
+        &refused,
+        &refused,
+        true,
+        0,
+        &mut first_seen,
+        epoch,
+        &mut report,
+    );
+    let pos = report
+        .prefill_candidates
+        .iter()
+        .position(|c| c.graph == "prefill2048")
+        .unwrap();
+    assert_eq!(
+        report.prefill_candidate_waits[pos],
+        DP_EP_PREFILL_STARVE_STEPS
+    );
+    assert_eq!(report.prefill_candidates[pos].tokens, 2048);
+    let ctx = PrefillSelectContext::continuous_with(&first_seen, epoch);
+    assert_eq!(
+        super::prefill_select::select_best_native_prefill_lane(&lanes, "prefill2048", ctx),
+        Some(0)
+    );
 }

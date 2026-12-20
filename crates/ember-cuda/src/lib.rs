@@ -267,7 +267,7 @@ fn validate_upload_chunk(chunk: usize) -> anyhow::Result<()> {
 /// Prefers the first slot at or after `cursor` that has no device copy in
 /// flight; when every slot is busy it returns `cursor`, which is the oldest
 /// one because the cursor advances round-robin. The caller synchronises that
-/// slot's event before refilling it.
+/// slot's dedicated stream before refilling it.
 fn next_free_slot(pending: &[bool], cursor: usize) -> usize {
     let n = pending.len();
     debug_assert!(n > 0);
@@ -701,9 +701,9 @@ impl Drop for PreparedHostSlab {
     fn drop(&mut self) {
         if !self.ptr.is_null() && self.map_len > 0 {
             // SAFETY: `[self.ptr, self.ptr + self.map_len)` is the live anonymous
-            // mapping created by `PreparedHostSlab::allocate_thp` or carved from
-            // `ReservedThpBatch` and `Drop` runs once (skipped via `ManuallyDrop`
-            // if ownership moved to `Pinned`).
+            // mapping created by `PreparedHostSlab::allocate_thp`, carved from
+            // `ReservedThpBatch`, or awaiting fixed-VA CUDA registration.
+            // `Drop` runs once unless ownership was transferred or retained.
             unsafe {
                 let _ = libc::munmap(self.ptr.cast(), self.map_len);
             }

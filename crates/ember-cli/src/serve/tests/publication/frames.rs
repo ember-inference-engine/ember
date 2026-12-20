@@ -306,6 +306,10 @@ fn a_full_frame_queue_is_a_cancellation_not_a_block() {
         .send_frame(third)
         .expect_err("a full queue must not block or silently drop");
     assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    assert!(
+        out.failed(),
+        "a full queue must latch the writer-failed cancellation flag"
+    );
     // The writer holds the second (queued) frame and will call the closure
     // again; release that call before the writer is joined on drop.
     release_tx.send(()).expect("release the first queued frame");

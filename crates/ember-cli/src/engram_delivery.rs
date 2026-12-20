@@ -649,12 +649,21 @@ fn gather_workers_for_rows(rows: usize) -> usize {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only count of [`wc_store_fence`] calls on this thread, so CPU tests
+    /// can prove a write-combined producer fences before its async consumer.
+    static WC_FENCE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Drain pending CPU write-combining fill buffers to system memory before
 /// publishing visibility of a `CU_MEMHOSTALLOC_WRITECOMBINED` staging or
 /// prefetch plane through `staging_flag` (`cuStreamWaitValue32`) or
 /// `PrefetchSlot`.
 #[inline]
 fn wc_store_fence() {
+    #[cfg(test)]
+    WC_FENCE_CALLS.with(|calls| calls.set(calls.get() + 1));
     #[cfg(target_arch = "x86_64")]
     // SAFETY: SSE2 `_mm_sfence` is baseline on x86_64 and orders all preceding
     // writes to write-combined staging planes before the subsequent release
@@ -1103,6 +1112,7 @@ struct PrefetchState {
 }
 
 /// The worker's completion of one host prefetch.
+#[derive(Clone, Debug)]
 struct PrearmDone {
     generation: u64,
     rows: usize,
@@ -1197,9 +1207,10 @@ impl PrefetchSlot {
         self.wait_inner(generation, true)
     }
 
-    /// Wait for this generation's gather while keeping `state.armed` held until
-    /// [`PendingPrefetch`] drops (e.g. when the owning launch's [`Ticket`]
-    /// retires after GPU DMA finishes reading a pinned prefetch plane).
+    /// Wait for this generation's gather while keeping `state.armed` and its
+    /// completion resident until [`PendingPrefetch`] drops (e.g. when the
+    /// owning launch's [`Ticket`] retires after GPU DMA finishes reading a
+    /// pinned prefetch plane).
     fn wait_hold(&self, generation: u64) -> Result<PrearmDone> {
         self.wait_inner(generation, false)
     }
@@ -1219,13 +1230,23 @@ impl PrefetchSlot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
-            if let Some(done) = state.done.take_if(|done| done.generation == generation) {
-                self.done_generation.store(0, Ordering::Relaxed);
-                if release {
+            if release {
+                if let Some(done) = state.done.take_if(|done| done.generation == generation) {
+                    self.done_generation.store(0, Ordering::Relaxed);
                     state.armed = None;
                     self.active_generation.store(0, Ordering::Release);
+                    return Ok(done);
                 }
-                return Ok(done);
+            } else if let Some(done) = state
+                .done
+                .as_ref()
+                .filter(|done| done.generation == generation)
+            {
+                // A held slot keeps its completion until `PendingPrefetch`
+                // drops and abandons it. A partial `ensure_pending_settled`
+                // failure can then retry an already-settled table instead of
+                // waiting for a completion that was already consumed.
+                return Ok(done.clone());
             }
             if state.armed != Some(generation) {
                 bail!("Engram prefetch generation {generation} was abandoned");
@@ -1277,6 +1298,47 @@ pub(crate) struct PendingPrefetch {
 }
 
 impl PendingPrefetch {
+    /// A pool index is local to one delivery. Check the whole binding before
+    /// indexing per-table rows, waiting on a worker, or swapping pinned planes.
+    fn validate_tables(&self, tables: &[MailboxTable]) -> Result<()> {
+        if self.tables.len() != tables.len() {
+            bail!(
+                "Engram prefetch names {} table(s) for {} table(s)",
+                self.tables.len(),
+                tables.len()
+            );
+        }
+        if self.rows.len() != tables.len() {
+            bail!(
+                "Engram prefetch names {} row count(s) for {} table(s)",
+                self.rows.len(),
+                tables.len()
+            );
+        }
+        for (index, ((layer, slot_index, slot), table)) in
+            self.tables.iter().zip(tables).enumerate()
+        {
+            if *layer != table.layer {
+                bail!(
+                    "Engram prefetch table {index} is layer {layer}, not {}",
+                    table.layer
+                );
+            }
+            let Some(buffer) = table.prefetch_pool.get(*slot_index) else {
+                bail!(
+                    "Engram layer {layer} prefetch slot {slot_index} is out of range ({})",
+                    table.prefetch_pool.len()
+                );
+            };
+            if !Arc::ptr_eq(slot, &buffer.slot) {
+                bail!(
+                    "Engram layer {layer} prefetch slot {slot_index} belongs to another delivery"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Whether this single-lane deferred prefetch gathered the exact immutable
     /// prompt window `(start, end, prompt_hash)` with no consumed prefix.
     pub(crate) fn matches_window(&self, start: usize, end: usize, prompt_hash: u64) -> bool {
@@ -1519,7 +1581,6 @@ struct MailboxTable {
     /// The graph's device-visible mailbox flag is the ring's last i64; each
     /// frame has its own mapped staging flag and DEVICEMAP plane. Owned here
     /// for its lifetime; launches read the boot-cached device alias below.
-    #[allow(dead_code)]
     staging_flag: [ember_cuda::Pinned; STAGING_FRAMES],
     /// Boot-cached `cuMemHostGetDevicePointer_v2` aliases for `staging_flag`,
     /// avoiding a driver lookup on every launch × table × rank.
@@ -1735,6 +1796,36 @@ impl FrameTransfer for CudaFrameTransfer<'_> {
             .event_record(self.event, self.stream)
             .with_context(|| format!("Engram layer {} readiness event", self.layer))
     }
+}
+
+/// A transfer-stream drain must also prove the worker has stopped writing.
+/// Publish the job only once that stream waits for its generation. If the
+/// channel closed, no worker will release the wait, so do it here instead.
+fn dispatch_staging_job(
+    transfer: &impl FrameTransfer,
+    consumer: Option<u64>,
+    device_flag: u64,
+    host_flag: &AtomicU32,
+    sender: &JobSender,
+    job: Job,
+) -> Result<()> {
+    if let Some(event) = consumer {
+        transfer.wait_consumer(event)?;
+    }
+    let generation = job.generation;
+    let dispatched = transfer
+        .wait_staging(device_flag, generation)
+        .and_then(|()| {
+            sender
+                .send(job)
+                .map_err(|_| anyhow::anyhow!("mailbox worker is gone"))
+        });
+    if dispatched.is_err() {
+        // A driver error need not prove the wait was never queued. No
+        // upload follows this failure, so only the flag needs publishing.
+        host_flag.store(generation, Ordering::Release);
+    }
+    dispatched
 }
 
 /// Enqueue one frame's transfer work.
@@ -1997,8 +2088,8 @@ pub(crate) struct MailboxDelivery {
     /// the same workers, but performs no transfer-stream wait, because a SIGINT
     /// stop must not be held by a worker that is still gathering rows.
     abort_stop: AbortAction,
-    /// Set once the stop variant runs. It skipped the per-table
-    /// `cuStreamSynchronize`, so a queued H2D may still read the pinned
+    /// Set once a per-table `cuStreamSynchronize` is skipped or fails.
+    /// A queued H2D may still read the pinned
     /// `MailboxTable.staging` plane or its mapped staging flag: this delivery
     /// must then be leaked by its owner (`Serving::drop`), never dropped,
     /// because `Drop` frees those planes and destroys the consumer events
@@ -2097,13 +2188,6 @@ fn copy_prefetch_slice_to_staging(
     dst_row_offset: usize,
     rows: usize,
 ) {
-    let scale_offset = table.geometry.scale_offset;
-    let weight_src_off = table.geometry.weight_bytes(src_row_offset);
-    let scale_src_off = scale_offset + table.geometry.scale_bytes(src_row_offset);
-    let weight_dst_off = table.geometry.weight_bytes(dst_row_offset);
-    let scale_dst_off = scale_offset + table.geometry.scale_bytes(dst_row_offset);
-    let weight_bytes = table.geometry.weight_bytes(rows);
-    let scale_bytes = table.geometry.scale_bytes(rows);
     // SAFETY: the prefetch buffer (pageable overflow or external test buffer)
     // and every staging frame hold `row_capacity * (weight_row + scale_row)`
     // bytes, and callers validate `src_row_offset + rows <= row_capacity` and
@@ -2114,21 +2198,63 @@ fn copy_prefetch_slice_to_staging(
     unsafe {
         let buffer = slot.buffer.load(Ordering::Acquire) as *const u8;
         let staging = table.staging[frame].as_ptr() as *mut u8;
+        copy_prefetch_rows_to_staging(
+            &table.geometry,
+            buffer,
+            staging,
+            src_row_offset,
+            dst_row_offset,
+            rows,
+        );
+    }
+}
+
+/// Copy `rows` live weight and scale rows from a completed prefetch buffer into
+/// a write-combined staging frame, then drain the write-combining fill buffers
+/// before the caller enqueues the async HtoD that reads them.
+///
+/// # Safety
+/// `src` and `dst` must each hold `geometry.staging_bytes` bytes, and both row
+/// offsets plus `rows` must fit `geometry.row_capacity`.
+#[inline]
+unsafe fn copy_prefetch_rows_to_staging(
+    geometry: &MailboxGeometry,
+    src: *const u8,
+    dst: *mut u8,
+    src_row_offset: usize,
+    dst_row_offset: usize,
+    rows: usize,
+) {
+    let scale_offset = geometry.scale_offset;
+    let weight_src_off = geometry.weight_bytes(src_row_offset);
+    let scale_src_off = scale_offset + geometry.scale_bytes(src_row_offset);
+    let weight_dst_off = geometry.weight_bytes(dst_row_offset);
+    let scale_dst_off = scale_offset + geometry.scale_bytes(dst_row_offset);
+    let weight_bytes = geometry.weight_bytes(rows);
+    let scale_bytes = geometry.scale_bytes(rows);
+    // SAFETY: the caller guarantees both allocations cover `staging_bytes` and
+    // the two row spans fit `row_capacity`; the source and destination regions
+    // are disjoint allocations.
+    unsafe {
         if weight_bytes > 0 {
             std::ptr::copy_nonoverlapping(
-                buffer.add(weight_src_off),
-                staging.add(weight_dst_off),
+                src.add(weight_src_off),
+                dst.add(weight_dst_off),
                 weight_bytes,
             );
         }
         if scale_bytes > 0 {
             std::ptr::copy_nonoverlapping(
-                buffer.add(scale_src_off),
-                staging.add(scale_dst_off),
+                src.add(scale_src_off),
+                dst.add(scale_dst_off),
                 scale_bytes,
             );
         }
     }
+    // The staging plane is `WRITECOMBINED`, which is weakly ordered: the copy
+    // engine's async HtoD can observe stale/partially drained lines unless the
+    // stores are fenced after the memcpy and before the enqueue.
+    wc_store_fence();
 }
 
 /// Cancel one table's enqueued jobs for an abort.
@@ -2161,7 +2287,7 @@ fn cancel_jobs(cancel_generation: &AtomicU64, prefetch_cancel: &AtomicU64, stop:
 /// run the same abort from `Drop`, where no `&Session` or `&mut
 /// MailboxDelivery` exists, without changing any table ownership.
 ///
-/// `sync` waits on one transfer stream (`cuStreamSynchronize` in production);
+/// `sync` returns true only after a successful transfer-stream synchronization;
 /// it is a parameter so the CPU fuzz (`tests/abort_fuzz.rs`) runs this same
 /// action over a real worker with no device.
 ///
@@ -2179,7 +2305,7 @@ fn cancel_jobs(cancel_generation: &AtomicU64, prefetch_cancel: &AtomicU64, stop:
 /// read (#563 review 3499).
 fn abort_action(
     state: std::rc::Rc<std::cell::RefCell<TicketState>>,
-    sync: std::rc::Rc<dyn Fn(u64)>,
+    sync: std::rc::Rc<dyn Fn(u64) -> bool>,
     tables: impl IntoIterator<Item = (u64, Arc<AtomicU64>, Arc<AtomicU64>)>,
     unproven: std::rc::Rc<std::cell::Cell<bool>>,
     sync_streams: bool,
@@ -2190,11 +2316,11 @@ fn abort_action(
             unproven.set(true);
         }
         for (stream, cancel_generation, prefetch_cancel) in &tables {
-            cancel_jobs(cancel_generation, prefetch_cancel, !sync_streams);
-            if sync_streams {
-                // The worker publishes its generation on cancellation, so this
-                // wait cannot outlive the timeout.
-                sync(*stream);
+            cancel_jobs(cancel_generation, prefetch_cancel, unproven.get());
+            if !unproven.get() && !sync(*stream) {
+                // A failed wait is no stronger than a skipped one. Do not
+                // block on further streams after the rank has faulted.
+                unproven.set(true);
             }
         }
         let mut state = state.borrow_mut();
@@ -2485,10 +2611,16 @@ impl MailboxDelivery {
                 (table.stream, cancel, Arc::clone(&table.prefetch_cancel))
             })
         };
-        let sync: std::rc::Rc<dyn Fn(u64)> = {
+        let sync: std::rc::Rc<dyn Fn(u64) -> bool> = {
             let cuda = std::rc::Rc::clone(&cuda);
             std::rc::Rc::new(move |stream| {
-                let _ = cuda.stream_sync(stream);
+                if let Err(error) = cuda.stream_sync(stream) {
+                    crate::serve::shutdown::request_fault(&format!(
+                        "Engram transfer stream {stream:#x} abort sync failed: {error:#}"
+                    ));
+                    return false;
+                }
+                true
             })
         };
         let abort = abort_action(
@@ -2939,29 +3071,10 @@ impl MailboxDelivery {
                 expected_cp_shard
             );
         }
-        if pending.tables.len() != self.tables.len() {
-            bail!(
-                "Engram prefetch names {} table(s) for {} table(s)",
-                pending.tables.len(),
-                self.tables.len()
-            );
-        }
+        pending.validate_tables(&self.tables)?;
         let mut completed = Vec::with_capacity(self.tables.len());
         for (index, table) in self.tables.iter().enumerate() {
-            let (layer, slot_index, slot) = &pending.tables[index];
-            if *layer != table.layer {
-                bail!(
-                    "Engram prefetch table {index} is layer {layer}, not {}",
-                    table.layer
-                );
-            }
-            if *slot_index >= table.prefetch_pool.len() {
-                bail!(
-                    "Engram layer {} prefetch slot {slot_index} is out of range ({})",
-                    table.layer,
-                    table.prefetch_pool.len()
-                );
-            }
+            let (_, _, slot) = &pending.tables[index];
             table
                 .geometry
                 .rows_for_tokens(tokens)
@@ -2987,22 +3100,7 @@ impl MailboxDelivery {
             }
             completed.push(done);
         }
-        let (generation, frame, consumer) = {
-            let mut state = self.state.borrow_mut();
-            state.generation = state.generation.wrapping_add(1);
-            if state.generation == 0 {
-                state.generation = 1;
-            }
-            let generation = state.generation;
-            let frame = state.next_frame;
-            state.next_frame = (state.next_frame + 1) % STAGING_FRAMES;
-            // The previous launch's consumer event is the only ordering edge
-            // that makes the shared device compact plane safe. Recorded after
-            // that graph's launch on the serving stream, so this HtoD waits
-            // until the graph has finished reading the plane.
-            let consumer = state.last_consumer.map(|frame| self.consumer[frame]);
-            (generation, frame, consumer)
-        };
+        let (generation, frame, consumer) = self.next_staging_frame()?;
         for (((table, (_, slot_index, slot)), rows), done) in self
             .tables
             .iter_mut()
@@ -3189,22 +3287,7 @@ impl MailboxDelivery {
                 self.wait_for_ring_consumed(previous)?;
             }
         }
-        let (generation, frame, consumer) = {
-            let mut state = self.state.borrow_mut();
-            state.generation = state.generation.wrapping_add(1);
-            if state.generation == 0 {
-                state.generation = 1;
-            }
-            let generation = state.generation;
-            let frame = state.next_frame;
-            state.next_frame = (state.next_frame + 1) % STAGING_FRAMES;
-            // The previous launch's consumer event is the only ordering edge
-            // that makes the shared device compact plane safe. Recorded after
-            // that graph's launch on the serving stream, so the next HtoD waits
-            // until the graph has finished reading the plane.
-            let consumer = state.last_consumer.map(|frame| self.consumer[frame]);
-            (generation, frame, consumer)
-        };
+        let (generation, frame, consumer) = self.next_staging_frame()?;
         for ((table, rows), slot) in self.tables.iter_mut().zip(rows).zip(jobs.iter_mut()) {
             let ids = slot.take();
             // A late error belongs to an older launch and must not fail this
@@ -3237,25 +3320,9 @@ impl MailboxDelivery {
                     matches!(ids, Some(JobIds::HashWindows(_))),
                 )
             };
-            table
-                .sender
-                .as_ref()
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Engram layer {} mailbox worker is gone", table.layer)
-                })?
-                .send(Job {
-                    sequence,
-                    rows: *rows,
-                    generation,
-                    frame,
-                    cancel_generation: table.cancel_generation.load(Ordering::Acquire),
-                    ids,
-                    prefetch: None,
-                    coalesce,
-                })
-                .map_err(|_| {
-                    anyhow::anyhow!("Engram layer {} mailbox worker is gone", table.layer)
-                })?;
+            let sender = table.sender.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("Engram layer {} mailbox worker is gone", table.layer)
+            })?;
             let staging_flag = table.staging_flag_dev[frame];
             let staging_dev = if sm_copy.is_some() {
                 Some(table.staging[frame].device_ptr().with_context(|| {
@@ -3272,29 +3339,52 @@ impl MailboxDelivery {
                 sm_copy,
                 staging_dev,
             };
-            // The worker fills this frame while the copy is queued; the
-            // staging wait inside the enqueue is what makes the bytes final.
+            // SAFETY: the same aligned, cacheable four-byte mapping used by
+            // the worker's atomic signal; it lives for the table's lifetime.
+            let host_flag = unsafe {
+                AtomicU32::from_ptr(table.staging_flag[frame].as_mut_ptr().cast::<u32>())
+            };
+            dispatch_staging_job(
+                &transfer,
+                consumer,
+                staging_flag,
+                host_flag,
+                sender,
+                Job {
+                    sequence,
+                    rows: *rows,
+                    generation,
+                    frame,
+                    cancel_generation: table.cancel_generation.load(Ordering::Acquire),
+                    ids,
+                    prefetch: None,
+                    coalesce,
+                },
+            )
+            .with_context(|| format!("Engram layer {} dispatch", table.layer))?;
+            // Both waits are already on this stream. Even if segment planning
+            // or upload now fails, abort will drain through the worker signal.
             if let Some(plan) = cp_shard {
                 cp_shard::enqueue_cp_shard_frame_copy(
                     &transfer,
                     staging_flag,
                     generation,
-                    consumer,
+                    None,
                     &table.geometry,
                     table.staging[frame].as_ptr(),
                     &plan,
-                    true,
+                    false,
                 )?;
             } else {
                 enqueue_frame_copy(
                     &transfer,
                     staging_flag,
                     generation,
-                    consumer,
+                    None,
                     &table.geometry,
                     table.staging[frame].as_ptr(),
                     *rows,
-                    true,
+                    false,
                 )?;
             }
         }
@@ -3516,8 +3606,32 @@ impl MailboxDelivery {
         (self.abort_stop)();
     }
 
-    /// Whether a stop-form abort ran, i.e. whether a queued H2D may still read
-    /// this delivery's staging planes.
+    /// A failed abort drain quarantines both frame and prefetch storage:
+    /// clearing the ledger can release pinned slots still being read by DMA.
+    fn ensure_staging_available(&self) -> Result<()> {
+        if self.staging_unproven() {
+            bail!(
+                "Engram {}: transfer completion unproven",
+                Failure::Cancelled
+            );
+        }
+        Ok(())
+    }
+
+    fn next_staging_frame(&self) -> Result<(u32, usize, Option<u64>)> {
+        self.ensure_staging_available()?;
+        let mut state = self.state.borrow_mut();
+        state.generation = state.generation.wrapping_add(1).max(1);
+        let frame = state.next_frame;
+        state.next_frame = (frame + 1) % STAGING_FRAMES;
+        // The previous launch's consumer event orders the next HtoD after
+        // that graph's last read of the shared device compact plane.
+        let consumer = state.last_consumer.map(|frame| self.consumer[frame]);
+        Ok((state.generation, frame, consumer))
+    }
+
+    /// Whether an abort skipped or failed a transfer-stream wait, so a
+    /// queued H2D may still read this delivery's staging planes.
     ///
     /// The owner must then leak the delivery: dropping it frees
     /// `MailboxTable.staging` / `staging_flag` (`Pinned::drop` ->
@@ -3752,92 +3866,9 @@ impl MailboxDelivery {
     }
 }
 
-/// Number of log2 `job.rows` buckets tracked by [`WaitPredictor`].
-/// Covers `1..2^24` rows (separating `C=1` decode, `decode1024`, `prefill4096`,
-/// and `cp4_prefill16384` across distinct buckets without clamping at `2^15`).
-const WAIT_BUCKETS: usize = 24;
-/// Rolling sample window per bucket for tracking the device-publication floor.
-const WAIT_HISTORY: usize = 16;
-/// Initial tight spin catching immediate host/test publications.
-const INITIAL_SPIN: Duration = Duration::from_micros(32);
-/// Wake this far ahead of the rolling minimum publication time so normal
-/// round-to-round speedup still lands inside the spin window without oversleeping.
-const SPIN_LEAD: Duration = Duration::from_micros(120);
-/// Minimum and maximum tight-spin window after waking ahead of the predicted
-/// publication before falling back to short slack-free sleeps.
-const MIN_PREDICTED_SPIN: Duration = Duration::from_micros(250);
-const MAX_PREDICTED_SPIN: Duration = Duration::from_micros(600);
-/// Minimum sleep duration worth a kernel timer syscall; shorter waits spin.
-const MIN_SLEEP_THRESHOLD: Duration = Duration::from_micros(15);
-/// Cap any single sleep chunk so cancellation and `ring_timeout` are observed
-/// promptly even during multi-second prefill chunks.
-const MAX_SLEEP_CHUNK: Duration = Duration::from_micros(500);
-/// Slack-free fallback polling interval for cold or outlier waits.
-const FALLBACK_SLEEP: Duration = Duration::from_micros(10);
-/// Coarser fallback interval once a wait exceeds `LONG_WAIT_THRESHOLD`.
-const LONG_WAIT_THRESHOLD: Duration = Duration::from_millis(10);
-const LONG_FALLBACK_SLEEP: Duration = Duration::from_micros(50);
-
-#[derive(Default)]
-struct WaitBucket {
-    samples_ns: [u64; WAIT_HISTORY],
-    next: u8,
-    len: u8,
-}
-
-impl WaitBucket {
-    fn record(&mut self, wait_ns: u64) {
-        self.samples_ns[usize::from(self.next)] = wait_ns;
-        self.next = (self.next + 1) % WAIT_HISTORY as u8;
-        self.len = self.len.saturating_add(1).min(WAIT_HISTORY as u8);
-    }
-
-    /// Returns `(wake_at, spin_until)` for the next round in this bucket.
-    /// Sleeping until `wake_at` and spinning through `spin_until` catches the
-    /// GPU's `ring_flag` release store in sub-microsecond latency while keeping
-    /// CPU usage near zero during the preceding device work.
-    fn spin_window(&self) -> Option<(Duration, Duration)> {
-        let len = usize::from(self.len);
-        if len == 0 {
-            return None;
-        }
-        let mut min_ns = u64::MAX;
-        let mut max_ns = 0u64;
-        for &ns in &self.samples_ns[..len] {
-            min_ns = min_ns.min(ns);
-            max_ns = max_ns.max(ns);
-        }
-        let min_dur = Duration::from_nanos(min_ns);
-        let spread = Duration::from_nanos(max_ns.saturating_sub(min_ns));
-        let wake_at = min_dur.saturating_sub(SPIN_LEAD);
-        let spin_len = (spread + MIN_PREDICTED_SPIN).clamp(MIN_PREDICTED_SPIN, MAX_PREDICTED_SPIN);
-        Some((wake_at, wake_at.saturating_add(spin_len)))
-    }
-}
-
-/// Worker-local rolling-minimum predictor of device-to-host ring publication
-/// time, keyed by log2 bucket of `job.rows` (separating C=1 decode, C=32
-/// decode, and prefill chunks).
-#[derive(Default)]
-struct WaitPredictor {
-    buckets: [WaitBucket; WAIT_BUCKETS],
-}
-
-impl WaitPredictor {
-    #[inline]
-    fn bucket(rows: usize) -> usize {
-        let bits = usize::BITS - rows.max(1).leading_zeros();
-        (bits - 1).min((WAIT_BUCKETS - 1) as u32) as usize
-    }
-
-    fn spin_window(&self, rows: usize) -> Option<(Duration, Duration)> {
-        self.buckets[Self::bucket(rows)].spin_window()
-    }
-
-    fn record(&mut self, rows: usize, wait_ns: u64) {
-        self.buckets[Self::bucket(rows)].record(wait_ns);
-    }
-}
+use wait_predictor::{ring_poll_sleep, WaitPredictor};
+#[cfg(test)]
+use wait_predictor::{MAX_PREDICTED_SPIN, MIN_PREDICTED_SPIN, WAIT_HISTORY};
 
 #[cfg(target_os = "linux")]
 pub(crate) fn tighten_worker_timer_slack() {
@@ -4476,25 +4507,7 @@ fn process_job_with_state(
                 timed_out = true;
                 break;
             }
-            let sleep_dur = if elapsed < INITIAL_SPIN {
-                None
-            } else if let Some((wake_at, spin_until)) = predicted {
-                if elapsed < wake_at {
-                    let until_wake = wake_at.saturating_sub(elapsed);
-                    (until_wake >= MIN_SLEEP_THRESHOLD).then(|| until_wake.min(MAX_SLEEP_CHUNK))
-                } else if elapsed < spin_until {
-                    None
-                } else if elapsed >= LONG_WAIT_THRESHOLD {
-                    Some(LONG_FALLBACK_SLEEP)
-                } else {
-                    Some(FALLBACK_SLEEP)
-                }
-            } else if elapsed >= LONG_WAIT_THRESHOLD {
-                Some(LONG_FALLBACK_SLEEP)
-            } else {
-                Some(FALLBACK_SLEEP)
-            };
-            if let Some(dur) = sleep_dur {
+            if let Some(dur) = ring_poll_sleep(elapsed, predicted) {
                 // A device store cannot wake a host futex. Sleep with tight
                 // timer slack until the predicted publication window opens.
                 let rem_timeout = setup.ring_timeout.saturating_sub(elapsed);
@@ -4865,6 +4878,7 @@ mod packed;
 mod shared_gather;
 mod stall_report;
 mod subslice;
+mod wait_predictor;
 
 pub(crate) use cp_shard::{CpEngramContext, CpShardPlan};
 use mode_policy::CoalesceHint;
@@ -4900,35 +4914,6 @@ mod wc_staging_tests {
         wc_store_fence();
         signal(&flag as *const AtomicU32 as usize, 42);
         assert_eq!(flag.load(Ordering::Acquire), 42);
-    }
-
-    #[test]
-    fn wait_predictor_separates_wide_decode_and_prefill_row_buckets() {
-        assert_eq!(WaitPredictor::bucket(0), 0);
-        assert_eq!(WaitPredictor::bucket(1), 0);
-        assert_eq!(WaitPredictor::bucket(2), 1);
-        assert_eq!(WaitPredictor::bucket(32), 5);
-        // Distinct buckets for 1024-row, 32768-row (decode1024 x 32h),
-        // 131072-row (prefill4096 x 32h), and 524288-row (cp4_prefill16384 x 32h).
-        let b_1k = WaitPredictor::bucket(1_024);
-        let b_32k = WaitPredictor::bucket(32_768);
-        let b_128k = WaitPredictor::bucket(131_072);
-        let b_512k = WaitPredictor::bucket(524_288);
-        assert_eq!((b_1k, b_32k, b_128k, b_512k), (10, 15, 17, 19));
-
-        let mut pred = WaitPredictor::default();
-        pred.record(32_768, 2_000_000); // 2 ms decode1024
-        pred.record(524_288, 400_000_000); // 400 ms prefill16384
-        let (dec_wake, _) = pred.spin_window(32_768).unwrap();
-        let (pref_wake, _) = pred.spin_window(524_288).unwrap();
-        assert!(
-            dec_wake < Duration::from_millis(5),
-            "decode bucket must not be polluted by prefill wait: {dec_wake:?}"
-        );
-        assert!(
-            pref_wake > Duration::from_millis(300),
-            "prefill bucket must not be polluted by decode wait: {pref_wake:?}"
-        );
     }
 
     #[test]

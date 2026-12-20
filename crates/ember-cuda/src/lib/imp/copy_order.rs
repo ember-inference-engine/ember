@@ -303,6 +303,22 @@ impl Cuda {
         Ok(())
     }
 
+    /// A successful full-stream fence covers every previous DMA on this
+    /// stream. Do not make the next peer epoch wait for unrelated work queued
+    /// after the fence (possibly a mailbox waiting for that very graph).
+    pub(super) fn after_stream_sync(&self, stream: u64) {
+        if self.launch_gate.is_some() {
+            let mut pending = self.copy_order.pending.borrow_mut();
+            if let Some(i) = pending.iter().position(|s| *s == stream) {
+                pending.swap_remove(i);
+            }
+        }
+        // Capture can submit new copies; retire the old ones before re-entry.
+        if let Some(capture) = &self.capture {
+            capture.after_sync(self, stream);
+        }
+    }
+
     pub(crate) fn retire_copy_stream(&self, stream: u64) -> anyhow::Result<()> {
         let mut pending = self.copy_order.pending.borrow_mut();
         if let Some(i) = pending.iter().position(|s| *s == stream) {
@@ -582,7 +598,7 @@ impl Cuda {
         // `stream_create`. The driver may read `src` until the stream is
         // synchronised, so every caller keeps the bytes alive that long:
         // `UploadPipeline` copies from a pinned slot and waits on the slot's
-        // event before refilling it; the serve/mailbox callers stage into a
+        // stream before refilling it; the serve/mailbox callers stage into a
         // pinned arena or a buffer whose last use is followed by
         // `stream_sync`/`event_sync`. The block itself forms no reference
         // and the driver retains no Rust pointer.
@@ -1544,6 +1560,16 @@ mod tests {
         cuda.note_host_copy(0x500).expect("healthy stream noted");
         cuda.note_host_copy(0x500).expect("duplicate stream deduped");
         assert_eq!(*cuda.copy_order.pending.borrow(), vec![0x500]);
+
+        // A completed stream can immediately queue a graph-dependent wait.
+        // The next peer epoch must not probe that wait as outstanding DMA.
+        cuda.note_host_copy(0x600).unwrap();
+        cuda.after_stream_sync(0x500);
+        assert_eq!(*cuda.copy_order.pending.borrow(), [0x600]);
+        cuda.after_stream_sync(0x600);
+        assert!(cuda.copy_order.pending.borrow().is_empty());
+        cuda.note_host_copy(0x500).unwrap();
+        assert_eq!(*cuda.copy_order.pending.borrow(), [0x500]);
 
         // Once the gate records a peer-copy fault, both `allow_host_copy` and
         // `note_host_copy` fail closed without recording new streams.

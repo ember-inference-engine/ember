@@ -201,7 +201,7 @@ fn schedule_for(seed: u64) -> Schedule {
     let rounds = 4 + rng.below(MAX_ROUNDS - 3);
     let mut lanes = Vec::new();
     let mut next_slot = 0i64;
-    let mut free_slots: Vec<i64> = Vec::new();
+    let mut free_slots: Vec<(i64, i64)> = Vec::new();
     for _ in 0..target {
         lanes.push(fresh_lane(&mut rng, &mut next_slot, &mut free_slots, 0));
     }
@@ -217,7 +217,7 @@ fn schedule_for(seed: u64) -> Schedule {
             let at = rng.below(live.len());
             let index = live.remove(at);
             lanes[index].retire_at = Some(round);
-            retired_now.push(lanes[index].slot);
+            retired_now.push((lanes[index].slot, lanes[index].generation));
         }
         // Join zero to three lanes, so the count moves through the
         // 8/12/16/24/32 bands instead of staying at the first draw. A joiner
@@ -240,17 +240,24 @@ fn schedule_for(seed: u64) -> Schedule {
 fn fresh_lane(
     rng: &mut Rng,
     next_slot: &mut i64,
-    free_slots: &mut Vec<i64>,
+    free_slots: &mut Vec<(i64, i64)>,
     join_at: usize,
 ) -> LaneSpec {
-    let slot = free_slots.pop().unwrap_or_else(|| {
+    let (slot, previous_generation) = free_slots.pop().unwrap_or_else(|| {
         let slot = *next_slot;
         *next_slot += 1;
-        slot
+        (slot, 0)
     });
+    let mut generation = rng.range(1, 3) as i64;
+    if previous_generation != 0 && generation == previous_generation {
+        // Keep the same single RNG draw so a seed's stream is unchanged, but
+        // advance to the next generation in the band: a reused physical slot
+        // must never look like the retired lane it replaced.
+        generation = generation % 3 + 1;
+    }
     LaneSpec {
         slot,
-        generation: rng.range(1, 3) as i64,
+        generation,
         prompt: rng.range(8, 48),
         // Enough budget for every draft pass in a 12-round schedule; a finish
         // is an explicit client retirement, not a budget accident.
@@ -801,6 +808,8 @@ fn run_round(
         if lives.is_empty() && joining.is_empty() {
             // The wave drained: nothing left to price or launch.
             record.live.clear();
+            record.ceilings.clear();
+            record.sidecars.clear();
             return Ok(true);
         }
         lives.append(&mut joining);
@@ -1249,15 +1258,14 @@ fn run_rank(
 /// the physical lane order on every round. `None` is agreement; `Some` names
 /// the first round that differs.
 fn disagreement(results: &[Result<RankRun>]) -> Option<(usize, String)> {
-    let runs: Vec<&RankRun> = results
+    let mut runs = results
         .iter()
-        .filter_map(|result| result.as_ref().ok())
-        .collect();
-    let Some(base) = runs.first() else {
+        .enumerate()
+        .filter_map(|(rank, result)| result.as_ref().ok().map(|run| (rank, run)));
+    let Some((base_rank, base)) = runs.next() else {
         return Some((0, "no rank produced a run".to_string()));
     };
-    for (rank, other) in runs.iter().enumerate().skip(1) {
-        let other = *other;
+    for (rank, other) in runs {
         // Only the measured part is compared. The warm prefix is the same
         // fixed wave on every rank, and its rounds and gate entries precede
         // the schedule's; a comparison that included them would index the
@@ -1266,7 +1274,7 @@ fn disagreement(results: &[Result<RankRun>]) -> Option<(usize, String)> {
             return Some((
                 0,
                 format!(
-                    "rank {rank} ran {} measured rounds, rank 0 ran {}",
+                    "rank {rank} ran {} measured rounds, rank {base_rank} ran {}",
                     other.measured_rounds().len(),
                     base.measured_rounds().len()
                 ),
@@ -1281,7 +1289,8 @@ fn disagreement(results: &[Result<RankRun>]) -> Option<(usize, String)> {
             return Some((
                 at.min(other.measured_rounds().len().saturating_sub(1)),
                 format!(
-                    "rank {rank} gated a different entry {at}: expected {expected:?}, got {got:?}"
+                    "rank {rank} gated a different entry {at} from rank {base_rank}: \
+                     expected {expected:?}, got {got:?}"
                 ),
             ));
         }
@@ -1301,8 +1310,8 @@ fn disagreement(results: &[Result<RankRun>]) -> Option<(usize, String)> {
                     round,
                     format!(
                         "rank {rank} chose {:?} (live {:?}, ceilings {:?}, sidecars {:?}) \
-                         where rank 0 chose {:?} (live {:?}, ceilings {:?}, sidecars {:?}); \
-                         votes {:?} != {:?}",
+                         where rank {base_rank} chose {:?} (live {:?}, ceilings {:?}, \
+                         sidecars {:?}); votes {:?} != {:?}",
                         a.launched,
                         a.live,
                         a.ceilings,
@@ -1593,6 +1602,32 @@ fn sim4_world_fuzz_agrees_on_one_schedule() {
     }
 }
 
+/// A physical slot reused after its lane retired must carry a new request
+/// generation. The executor ledger, the state-row fingerprint and stale-row
+/// validation all key on `(slot, generation)`; if a replacement lane kept the
+/// old generation, the fuzzer would silently exercise a renamed row instead of
+/// a replaced one and could not catch a stale completion accepted across the
+/// retirement.
+#[test]
+fn sim4_world_fuzz_reused_slots_get_a_new_generation() {
+    let mut reused = 0usize;
+    for seed in 1_000_000..1_000_064 {
+        let schedule = schedule_for(seed);
+        let mut owners: std::collections::BTreeMap<i64, i64> = Default::default();
+        for lane in &schedule.lanes {
+            if let Some(previous) = owners.insert(lane.slot, lane.generation) {
+                reused += 1;
+                assert_ne!(
+                    lane.generation, previous,
+                    "seed {seed}: slot {} reused at round {} kept generation {previous}",
+                    lane.slot, lane.join_at
+                );
+            }
+        }
+    }
+    assert!(reused > 0, "the seed band never reused a retired slot");
+}
+
 /// The negative control: one rank launching a graph the plan did not name is a
 /// disagreement, reported with the round and the four errors. A harness that
 /// cannot see this split cannot see a real one either.
@@ -1851,7 +1886,14 @@ fn sim4_world_fuzz_drains_a_hangup_one_rank_sees_a_round_late() {
             let measured = run.measured_rounds();
             assert!(measured.iter().all(|round| round.error.is_none()));
             let last = measured.last().expect("the rank ran rounds");
-            assert!(last.live.is_empty(), "late rank {late}: the wave drains");
+            assert!(
+                last.live.is_empty() && last.ceilings.is_empty() && last.sidecars.is_empty(),
+                "late rank {late}: the wave drains every lane record: live {:?}, ceilings {:?}, \
+                 sidecars {:?}",
+                last.live,
+                last.ceilings,
+                last.sidecars
+            );
             drained_at.push(last.round);
             boards.push(
                 measured
@@ -2002,5 +2044,41 @@ fn sim4_fuzz_world_schedules() {
         failing.len(),
         failing,
         distinct
+    );
+}
+
+/// A disagreement must name the actual ranks. If an earlier rank produced no
+/// run, filtering the errors out must not renumber the survivors or call the
+/// first survivor "rank 0".
+#[test]
+fn sim4_world_fuzz_disagreement_names_the_actual_ranks() {
+    let run = |graph: &str| RankRun {
+        launches: vec![(1, 1, graph.to_string())],
+        rounds: vec![RankRound {
+            round: 0,
+            launched: vec![(graph.to_string(), vec![0])],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let results = vec![
+        Err(anyhow::anyhow!("rank 0 failed before its run")),
+        Ok(run("packed-a")),
+        Ok(run("packed-b")),
+        Ok(run("packed-a")),
+    ];
+    let (round, detail) = disagreement(&results).expect("rank 2 split from rank 1");
+    assert_eq!(round, 0);
+    assert!(
+        detail.contains("rank 2"),
+        "detail must name the diverging rank: {detail}"
+    );
+    assert!(
+        detail.contains("rank 1"),
+        "detail must name the comparison base rank: {detail}"
+    );
+    assert!(
+        !detail.contains("rank 0"),
+        "rank 0 failed; it is not the comparison base: {detail}"
     );
 }

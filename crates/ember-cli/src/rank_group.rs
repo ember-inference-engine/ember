@@ -869,6 +869,9 @@ pub(crate) struct DpEpRankStepReport {
     /// run CP when its helpers are ready, while a candidate-holding rank can
     /// never be drafted as a CP helper unsafely.
     pub(crate) cp_helper_blocked: bool,
+    /// Cold/continuation token headroom after reserving local decode pages.
+    /// None for unpooled helpers. Full warm bootstraps use their page budget.
+    pub(crate) cp_helper_delta_tokens: Option<usize>,
     /// Signed maximum CP chunk token capacity (`0` = disabled), stamped by
     /// [`RankWorld::dp_ep_agree_step`] from `world.parallelism().cp_prefill`.
     pub(crate) cp_prefill_max_tokens: usize,

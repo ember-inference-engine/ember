@@ -72,6 +72,7 @@ impl LoadSchedule {
                 ))
             })?;
             let mut src = 0u64;
+            let mut destinations: Vec<(u64, u64)> = Vec::with_capacity(device.extents.len());
             for e in &device.extents {
                 let dst_end = e.dst_offset.checked_add(e.length).ok_or_else(|| {
                     crate::Error::Manifest(format!(
@@ -87,6 +88,9 @@ impl LoadSchedule {
                         e.length,
                         device.size.max(device.size2)
                     )));
+                }
+                if e.length != 0 {
+                    destinations.push((e.dst_offset, dst_end));
                 }
                 let src_end = src.checked_add(e.length).ok_or_else(|| {
                     crate::Error::Manifest(format!(
@@ -118,6 +122,26 @@ impl LoadSchedule {
                         device.name
                     ))
                 })?;
+            }
+            // The upload schedule assumes extents target disjoint destination
+            // ranges inside one allocation (see the module invariant). A
+            // malformed package that makes two writes cover the same bytes
+            // must be refused rather than silently accepting whichever copy
+            // the upload order leaves behind.
+            if destinations.len() > 1 {
+                if destinations.windows(2).any(|pair| pair[0].0 > pair[1].0) {
+                    destinations.sort_unstable();
+                }
+                if let Some(pair) = destinations.windows(2).find(|pair| pair[1].0 < pair[0].1) {
+                    return Err(crate::Error::Manifest(format!(
+                        "{} destination extents overlap: {} (+{} B) and {} (+{} B)",
+                        device.name,
+                        pair[0].0,
+                        pair[0].1 - pair[0].0,
+                        pair[1].0,
+                        pair[1].1 - pair[1].0
+                    )));
+                }
             }
             if src != file.size {
                 return Err(crate::Error::Manifest(format!(
@@ -192,6 +216,26 @@ mod tests {
         let err = LoadSchedule::build(&d, &plan).unwrap_err();
         assert!(matches!(err, crate::Error::Manifest(_)), "{err:?}");
         assert!(err.to_string().contains("overflows u64"), "{err}");
+    }
+
+    #[test]
+    fn overlapping_destination_extents_are_refused_without_a_panic() {
+        let mut d = dir();
+        let device = d
+            .devices
+            .iter_mut()
+            .find(|device| device.extents.iter().filter(|e| e.length != 0).count() >= 2)
+            .unwrap();
+        let mut nonzero = device.extents.iter_mut().filter(|e| e.length != 0);
+        nonzero.next().unwrap().dst_offset = 0;
+        nonzero.next().unwrap().dst_offset = 0;
+        let plan = LoadPlan::build(&d).unwrap();
+        let err = LoadSchedule::build(&d, &plan).unwrap_err();
+        assert!(matches!(err, crate::Error::Manifest(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("destination extents overlap"),
+            "{err}"
+        );
     }
 
     #[test]

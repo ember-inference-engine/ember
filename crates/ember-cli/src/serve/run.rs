@@ -299,6 +299,11 @@ pub(crate) struct SessionSlot {
     /// Cuda`) is never dropped.
     #[cfg(test)]
     pub(crate) leak_witness: Option<std::rc::Rc<()>>,
+    #[cfg(test)]
+    pub(crate) test_vmm_runtime: Option<crate::session::vmm_controller::VmmTierRuntime>,
+    #[cfg(test)]
+    pub(crate) test_vmm_backend:
+        Option<std::rc::Rc<std::cell::RefCell<dyn crate::session::vmm_migrate::VmmCopyBackend>>>,
 }
 
 impl SessionSlot {
@@ -308,6 +313,10 @@ impl SessionSlot {
             session: Some(session),
             #[cfg(test)]
             leak_witness: None,
+            #[cfg(test)]
+            test_vmm_runtime: None,
+            #[cfg(test)]
+            test_vmm_backend: None,
         }
     }
 
@@ -317,6 +326,10 @@ impl SessionSlot {
             session: None,
             #[cfg(test)]
             leak_witness: None,
+            #[cfg(test)]
+            test_vmm_runtime: None,
+            #[cfg(test)]
+            test_vmm_backend: None,
         }
     }
 
@@ -1922,6 +1935,8 @@ pub(crate) fn serve(
         && has_exact_snapshot_ring
         && has_restore_and_resume;
 
+    let vmm_overflow_ok =
+        prefix_cache && session_cache_enabled && reply_rows_expected && has_exact_snapshot_ring;
     let allow_default_auto_host_vmm = cache_gib == 0
         && !deterministic
         && prefix_cache
@@ -1958,6 +1973,11 @@ pub(crate) fn serve(
                     engram_choice,
                     engram_placement,
                 ),
+            planned_overflow_host_bytes: super::cache_boot::vmm_overflow_bytes(
+                vmm_overflow_ok,
+                overflow_host_rows_for_reserve,
+                overflow_row_bytes,
+            ),
         };
         Some(super::cache_boot::map_boot_cache_planes(
             &mut s,
@@ -3367,6 +3387,7 @@ pub(crate) fn serve(
         dp_ep_pre_prep_active: false,
         pending_resident_lookup: None,
         pending_local_chain: None,
+        vram_busy_gate: None,
         prompt_tokens: crate::rank_group::installed()
             .map(|w| w.prompt_tokens())
             .unwrap_or_else(|| std::sync::Arc::new(std::sync::Mutex::new(Default::default()))),
@@ -3498,6 +3519,7 @@ pub(crate) fn serve(
         spec_upload_event,
         dual_mode_p2p_stream,
         dual_mode_phase1_event,
+        wide_p2p_async: Default::default(),
         phase1_source_hold: Phase1SourceHold::default(),
         spec_frame_probe: std::collections::BTreeMap::new(),
         spec_next_step: None,
@@ -3738,6 +3760,11 @@ pub(crate) fn serve(
             crate::session::vmm_tier::HostVmmBootContext {
                 allow_default_auto: allow_default_auto_host_vmm,
                 planned_engram_host_bytes: engram_planned_unwarmed_bytes,
+                planned_overflow_host_bytes: super::cache_boot::vmm_overflow_bytes(
+                    vmm_overflow_ok && mtp_serving,
+                    overflow_host_rows_for_reserve,
+                    overflow_row_bytes,
+                ),
             },
         )?;
         let finalized = super::cache_boot::finalize_boot_cache_state(
@@ -4400,40 +4427,21 @@ pub(crate) fn serve(
                                 .as_micros()
                         );
                     }
-                    let reason = match await_announced_wave(
+                    let wait = await_announced_wave(
                         &mut queue,
                         &work,
                         &mut serving.metrics,
                         &wave_delivery,
                         tag,
                         WAVE_LANE_DEADLINE,
-                    ) {
-                        WaveWait::Ready => continue 'dispatch,
-                        WaveWait::Disconnected => break 'dispatch,
-                        // The end-of-serve world check prints the one loud
-                        // `[ FAIL ] Rank.` line and returns the cause.
-                        WaveWait::Aborted(_) => break 'dispatch,
-                        WaveWait::Lost { present } => format!(
-                            "wave {} lost {} of {} lanes after the world front wrote them to \
-                             this rank; refusing to launch a lane set the world front did not \
-                             form",
-                            tag.id,
-                            tag.lanes.saturating_sub(present),
-                            tag.lanes
-                        ),
-                        WaveWait::Deadline { present } => format!(
-                            "wave {} delivered {present} of {} lanes and this rank's front has \
-                             read no byte for {}s; refusing to wait on a front that is not \
-                             writing the announced set",
-                            tag.id,
-                            tag.lanes,
-                            WAVE_LANE_DEADLINE.as_secs()
-                        ),
-                        WaveWait::Overfull { present } => format!(
-                            "wave {} queued {present} lanes but announced {}; refusing to \
-                             launch a set the world front did not form",
-                            tag.id, tag.lanes
-                        ),
+                    );
+                    let Some(reason) = wait.abort_reason(tag) else {
+                        if matches!(wait, WaveWait::Ready) {
+                            continue 'dispatch;
+                        }
+                        // Disconnected, or world Aborted (end-of-serve prints the
+                        // one loud `[ FAIL ] Rank.` line and returns the cause).
+                        break 'dispatch;
                     };
                     if let Some(world) = crate::rank_group::installed() {
                         world.abort(rank.unwrap_or(0), reason);

@@ -20,7 +20,12 @@
 //!   `reply` leaf under the turn's exact-P entry.
 use super::*;
 
+mod async_burst;
 mod burst;
+
+#[cfg(test)]
+pub(crate) use async_burst::AsyncReplyTestControl;
+pub(crate) use async_burst::PendingAsyncReplyBurst;
 
 pub(crate) struct ReplyContinueGate {
     stored_since_hit: u64,
@@ -1232,6 +1237,7 @@ impl Serving {
     /// committed record, the flags, the shared cache), so every rank of a
     /// world launches the same snapshot or none.
     pub(crate) fn publish_lane_reply(&mut self, lane: &mut Live) {
+        self.drain_pending_async_reply_if_needed();
         if !self.reply_continue_allowed() || lane.mtp.is_none() {
             return;
         }

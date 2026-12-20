@@ -93,18 +93,17 @@ impl Serving {
             .map(|cat| (cat.dp_ep_verifier_rows(), cat.dp_ep_proposal_rows()))
     }
 
-    /// Record a measured DP-EP prefill duration when no graph build occurred.
-    pub(super) fn dp_ep_record_prefill_duration(
+    /// Record a homogeneous prefill or dense decode without graph-build time.
+    pub(super) fn dp_ep_record_homogeneous_duration(
         &self,
         world: &RankWorld,
         graph: &str,
         builds_before: u64,
         began: std::time::Instant,
-        homogeneous: bool,
     ) {
         if self.graph_builds == builds_before {
             let us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
-            world.record_dp_ep_graph_duration_us(graph, us, homogeneous);
+            world.record_dp_ep_graph_duration_us(graph, us, true);
         }
     }
 
@@ -391,8 +390,13 @@ impl Serving {
                             decode_lanes,
                             *decode_waited,
                         );
-                        let res =
-                            self.dp_ep_run_active_decode_step(lives, &g, *trace_step, first_error);
+                        let res = self.dp_ep_run_active_decode_step(
+                            lives,
+                            &g,
+                            *trace_step,
+                            first_error,
+                            None,
+                        );
                         if res.is_ok() {
                             *trace_step = trace_step.saturating_add(1);
                             *credited_decode_round = Some(*trace_step);

@@ -1,5 +1,7 @@
 //! Host staging buffers and the upload pipeline, moved out of `imp.rs` unchanged.
 use super::*;
+#[cfg(target_os = "linux")]
+use super::{CU_MEMHOSTREGISTER_DEVICEMAP, CU_MEMHOSTREGISTER_PORTABLE};
     enum PinnedBacking {
         /// Allocation owned by `cuMemFreeHost`.
         CudaHostAlloc(*mut std::ffi::c_void),
@@ -50,10 +52,6 @@ use super::*;
     const CU_MEMHOSTALLOC_PORTABLE: u32 = 0x01;
     const CU_MEMHOSTALLOC_DEVICEMAP: u32 = 0x02;
     const CU_MEMHOSTALLOC_WRITECOMBINED: u32 = 0x04;
-    #[cfg(target_os = "linux")]
-    const CU_MEMHOSTREGISTER_PORTABLE: u32 = 0x01;
-    #[cfg(target_os = "linux")]
-    const CU_MEMHOSTREGISTER_DEVICEMAP: u32 = 0x02;
 
     impl Pinned {
         fn allocate(len: usize, flags: u32) -> anyhow::Result<Self> {
@@ -149,10 +147,11 @@ use super::*;
                     // SAFETY: `reg_ptr` was registered immediately above and has
                     // not been unregistered yet; unregister before `slab` drops
                     // and calls `munmap`.
-                    unsafe {
-                        let _ = sys::cuMemHostUnregister(reg_ptr);
+                    let unregistered = unsafe { sys::cuMemHostUnregister(reg_ptr) };
+                    if unregistered != sys::CUresult::CUDA_SUCCESS {
+                        // CUDA may still hold the registration.
+                        std::mem::forget(slab);
                     }
-                    drop(slab);
                     return Err(err);
                 }
                 let (ptr, len, map_len) = slab.into_raw_parts();
@@ -356,8 +355,9 @@ use super::*;
                     // `Drop` unregisters it before unmapping the anonymous
                     // Linux VMA once.
                     unsafe {
-                        let _ = sys::cuMemHostUnregister(ptr.cast());
-                        let _ = libc::munmap(ptr.cast(), map_len);
+                        if sys::cuMemHostUnregister(ptr.cast()) == sys::CUresult::CUDA_SUCCESS {
+                            let _ = libc::munmap(ptr.cast(), map_len);
+                        }
                     }
                 }
             }
@@ -414,12 +414,11 @@ use super::*;
         }
     }
 
-    /// One staging slot: a host buffer, the stream that copies out of it, and
-    /// the event that says when the copy landed.
+    /// A staging buffer and the private stream that reads it. No unrelated
+    /// work can follow its copies, so the stream itself is the completion fence.
     struct Slot {
         stream: u64,
         buf: Pinned,
-        event: u64,
         /// True when an async H2D copy was queued on `stream` while `Cuda` had
         /// a `LaunchGate`, meaning `copy_order.pending` may still list `stream`
         /// until `finish()` calls `cuda.retire_copy_stream(stream)`.
@@ -428,9 +427,9 @@ use super::*;
 
     /// N-slot upload: read the next payload piece while up to N-1 copies run.
     ///
-    /// A slot is refilled only after its event (or, when every slot is busy, the
-    /// oldest one's event) has completed, so reads never wait on every copy —
-    /// only on the one whose buffer they are about to touch.
+    /// A refill waits only for its own stream. Mark the slot pending *before*
+    /// submission: a batch can fail after queuing a prefix, and a caller may
+    /// return without committing the slot.
     pub struct UploadPipeline {
         slots: Vec<Slot>,
         pending: Vec<bool>,
@@ -442,45 +441,30 @@ use super::*;
         pub fn new(cuda: &Cuda, chunk: usize) -> anyhow::Result<Self> {
             validate_upload_chunk(chunk)?;
             let n = upload_slot_count();
-            let mut slots: Vec<Slot> = Vec::with_capacity(n);
-            for _ in 0..n {
-                let stream = cuda.stream_create()?;
-                let buf = match Pinned::new(chunk) {
-                    Ok(buf) => buf,
-                    Err(err) => {
-                        let _ = cuda.stream_destroy(stream);
-                        for slot in slots.drain(..) {
-                            let _ = cuda.event_destroy(slot.event);
-                            let _ = cuda.stream_destroy(slot.stream);
-                        }
-                        return Err(err);
-                    }
-                };
-                let event = match cuda.event_create_disable_timing() {
-                    Ok(event) => event,
-                    Err(err) => {
-                        drop(buf);
-                        let _ = cuda.stream_destroy(stream);
-                        for slot in slots.drain(..) {
-                            let _ = cuda.event_destroy(slot.event);
-                            let _ = cuda.stream_destroy(slot.stream);
-                        }
-                        return Err(err);
-                    }
-                };
-                slots.push(Slot {
-                    stream,
-                    buf,
-                    event,
-                    used_with_gate: false,
-                });
-            }
-            Ok(UploadPipeline {
-                slots,
+            // Own each completed slot immediately, so Drop also handles a
+            // later pinned allocation or stream creation failure.
+            let mut pipeline = UploadPipeline {
+                slots: Vec::with_capacity(n),
                 pending: vec![false; n],
                 cursor: 0,
                 chunk,
-            })
+            };
+            for _ in 0..n {
+                pipeline.slots.push(Slot {
+                    buf: Pinned::new(chunk)?,
+                    stream: cuda.stream_create()?,
+                    used_with_gate: false,
+                });
+            }
+            Ok(pipeline)
+        }
+
+        fn wait_slot(&mut self, cuda: &Cuda, slot: usize) -> anyhow::Result<()> {
+            if self.pending[slot] {
+                cuda.stream_sync(self.slots[slot].stream)?;
+                self.pending[slot] = false;
+            }
+            Ok(())
         }
 
         /// Read `len` payload bytes and start copying them to `dst`.
@@ -498,24 +482,13 @@ use super::*;
         ) -> anyhow::Result<()> {
             let mut done = 0usize;
             while done < len {
-                let slot = next_free_slot(&self.pending, self.cursor);
-                if self.pending[slot] {
-                    cuda.event_sync(self.slots[slot].event)?;
-                    self.pending[slot] = false;
-                }
                 let n = (len - done).min(self.chunk);
-                let stream = self.slots[slot].stream;
-                if cuda.launch_gate.is_some() {
-                    self.slots[slot].used_with_gate = true;
-                }
-                {
-                    let piece = &mut self.slots[slot].buf.as_mut_slice()[..n];
+                let slot = self.stage(cuda, n, |piece| {
                     pkg.read_payload_direct_into(payload + done as u64, piece)?;
-                    cuda.copy_htod_async(stream, dst + done as u64, piece)?;
-                }
-                cuda.event_record(self.slots[slot].event, stream)?;
-                self.pending[slot] = true;
-                self.cursor = (slot + 1) % self.slots.len();
+                    Ok(())
+                })?;
+                self.copy_staged(cuda, slot, 0, dst + done as u64, n)?;
+                self.commit_staged(cuda, slot)?;
                 done += n;
             }
             Ok(())
@@ -529,10 +502,9 @@ use super::*;
         /// Pick a slot, wait if it is still copying, and fill its buffer with
         /// `len` bytes.
         ///
-        /// The slot is returned without an event or a pending mark: the caller
-        /// queues as many copies as it likes with [`Self::copy_staged`] and then
-        /// publishes them with [`Self::commit_staged`]. A `fill` failure leaves
-        /// the slot reusable.
+        /// The caller queues copies with [`Self::copy_staged`] and then
+        /// advances the cursor with [`Self::commit_staged`]. A `fill` failure
+        /// leaves the slot reusable.
         pub fn stage(
             &mut self,
             cuda: &Cuda,
@@ -546,10 +518,7 @@ use super::*;
                 anyhow::bail!("staged length {len} exceeds the {} byte chunk", self.chunk);
             }
             let slot = next_free_slot(&self.pending, self.cursor);
-            if self.pending[slot] {
-                cuda.event_sync(self.slots[slot].event)?;
-                self.pending[slot] = false;
-            }
+            self.wait_slot(cuda, slot)?;
             fill(&mut self.slots[slot].buf.as_mut_slice()[..len])?;
             Ok(slot)
         }
@@ -582,7 +551,8 @@ use super::*;
             if cuda.launch_gate.is_some() {
                 self.slots[slot].used_with_gate = true;
             }
-            let src = &self.slots[slot].buf.as_mut_slice()[src_offset..end];
+            self.pending[slot] = true;
+            let src = &self.slots[slot].buf.as_slice()[src_offset..end];
             cuda.copy_htod_async(stream, dst, src)
         }
 
@@ -606,27 +576,23 @@ use super::*;
             if cuda.launch_gate.is_some() {
                 self.slots[slot].used_with_gate = true;
             }
+            self.pending[slot] = true;
             let src = self.slots[slot].buf.as_slice();
             cuda.copy_htod_batch_async(stream, src, copies)
         }
 
-        /// Record the slot's event and mark it pending.
-        pub fn commit_staged(&mut self, cuda: &Cuda, slot: usize) -> anyhow::Result<()> {
+        /// Advance rotation after the last copy. The source is already protected.
+        pub fn commit_staged(&mut self, _cuda: &Cuda, slot: usize) -> anyhow::Result<()> {
             if slot >= self.slots.len() {
                 anyhow::bail!("staging slot {slot} out of range");
             }
-            cuda.event_record(self.slots[slot].event, self.slots[slot].stream)?;
-            self.pending[slot] = true;
             self.cursor = (slot + 1) % self.slots.len();
             Ok(())
         }
 
         pub fn finish(&mut self, cuda: &Cuda) -> anyhow::Result<()> {
             for slot in 0..self.slots.len() {
-                if self.pending[slot] {
-                    cuda.event_sync(self.slots[slot].event)?;
-                    self.pending[slot] = false;
-                }
+                self.wait_slot(cuda, slot)?;
                 if self.slots[slot].used_with_gate {
                     cuda.retire_copy_stream(self.slots[slot].stream)?;
                     self.slots[slot].used_with_gate = false;
@@ -640,15 +606,12 @@ use super::*;
         fn drop(&mut self) {
             for (slot, pending) in self.slots.drain(..).zip(self.pending.drain(..)) {
                 if pending {
-                    // SAFETY: `slot.event` was created by `cuEventCreate` in
-                    // `UploadPipeline::new`, is uniquely owned by this slot,
-                    // and has not been destroyed yet. Wait for the recorded
-                    // H2D copy before freeing `slot.buf` or destroying the
-                    // handles.
+                    // SAFETY: this slot owns a live stream from cuStreamCreate.
+                    // Drain even a partially submitted, uncommitted batch.
                     let synced = unsafe {
                         check(
-                            "cuEventSynchronize",
-                            sys::cuEventSynchronize(slot.event as sys::CUevent),
+                            "cuStreamSynchronize",
+                            sys::cuStreamSynchronize(slot.stream as sys::CUstream),
                         )
                     };
                     if synced.is_err() {
@@ -658,10 +621,6 @@ use super::*;
                         continue;
                     }
                 }
-                // SAFETY: `slot.event` was created by `cuEventCreate` in
-                // `UploadPipeline::new`, any recorded copy has completed, and
-                // `Drop` drains `self.slots` once.
-                let _ = unsafe { sys::cuEventDestroy_v2(slot.event as sys::CUevent) };
                 // Only destroy `slot.stream` when it is not still registered in
                 // `Cuda::copy_order.pending` (normal callers run `finish(cuda)`
                 // which retires every gated stream; non-gated streams are never
@@ -675,6 +634,38 @@ use super::*;
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[ignore = "requires CUDA device 0"]
+    fn uncommitted_uploads_keep_their_source_until_finish() -> anyhow::Result<()> {
+        let cuda = Cuda::new(0)?;
+        let dst = DeviceBuffer::new(8)?;
+        let mut up = UploadPipeline::new(&cuda, 8)?;
+        let first = up.stage(&cuda, 8, |buf| {
+            buf.fill(0x31);
+            Ok(())
+        })?;
+        up.copy_staged_batch(&cuda, first, &[(dst.as_ptr(), 0, 4)])?;
+        // A later error aborts this group before commit_staged.
+        assert!(up.copy_staged(&cuda, first, 8, dst.as_ptr(), 1).is_err());
+        let second = up.stage(&cuda, 8, |buf| {
+            buf.fill(0x72);
+            Ok(())
+        })?;
+        assert_ne!(first, second, "refilled a live batch source");
+        up.copy_staged(&cuda, second, 0, dst.as_ptr() + 4, 4)?;
+        let third = up.stage(&cuda, 8, |buf| {
+            buf.fill(0);
+            Ok(())
+        })?;
+        assert_ne!(second, third, "refilled a live scalar source");
+        up.finish(&cuda)?;
+        let mut bytes = [0; 8];
+        cuda.copy_dtoh(&mut bytes, dst.as_ptr())?;
+        assert_eq!(bytes, [0x31, 0x31, 0x31, 0x31, 0x72, 0x72, 0x72, 0x72]);
+        Ok(())
     }
 
     #[cfg(test)]

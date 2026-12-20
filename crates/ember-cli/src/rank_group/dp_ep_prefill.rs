@@ -303,6 +303,117 @@ fn zero_live_anchor_for<'a>(
     preferred.unwrap_or(fallback)
 }
 
+/// Finalize unassigned ranks in a heterogeneous prefill wave in two strict
+/// priority passes before falling back to [`DpEpRankAction::ZeroLive`]:
+///
+/// 1. **Pass 3a (native idle-graph rows):** Across ALL unassigned continuous
+///    ranks first, rescue any exact-fit `c.native` candidate targeting
+///    `idle_graph` within `remaining` strip budget so native rows always take
+///    priority over padded upcasts when budget is tight.
+/// 2. **Pass 3b (compatible `!c.native` upcast rescue):** For continuous ranks
+///    still unassigned after Pass 3a, rescue the smallest-capacity compatible
+///    `!c.native` upcast candidate matching `(win_complete, win_sig)` within
+///    `remaining` strip budget (e.g. upgrading a ready `< 1024`-token tool
+///    output onto two-strip TBO `terminal_prefill1024` / `prefill1024`). On
+///    single-strip `FullMainOnly` waves (`single_strip_full_main == true`),
+///    ranks carrying active speculative lanes (`r.spec_lanes > 0`) stay
+///    `ZeroLive` so `try_upgrade_hetero_to_split` can still overlap multi-token
+///    `SplitVerify` on them.
+#[allow(clippy::too_many_arguments)]
+fn finalize_hetero_zero_live_actions(
+    reports: &[DpEpRankStepReport],
+    actions: &mut [Option<DpEpRankAction>],
+    local_live_tokens: &mut [usize],
+    winner_graph: &str,
+    win_complete: bool,
+    win_sig: PrefillStripSig,
+    win_strips: u8,
+    single_strip_full_main: bool,
+    mut remaining: usize,
+    strip_policy: EpStripPolicy,
+) -> Vec<DpEpRankAction> {
+    // Pass 3a: native exact-fit idle-graph rows across all unassigned ranks.
+    if remaining > 0 {
+        for (rank, r) in reports.iter().enumerate() {
+            if actions[rank].is_some() || !r.continuous || remaining == 0 {
+                continue;
+            }
+            let idle_graph = zero_live_anchor_for(r, win_complete, win_sig, winner_graph);
+            if let Some(c) = r.prefill_candidates.iter().find(|c| {
+                c.native
+                    && c.graph == idle_graph
+                    && c.complete == win_complete
+                    && strip_policy.prefill_strip_sig(&c.graph, c.capacity, win_complete)
+                        == Some(win_sig)
+                    && strip_policy.strip_token_cost(win_strips, c.tokens.max(1), c.capacity)
+                        <= remaining
+            }) {
+                let tokens = c.tokens.max(1);
+                let cost = strip_policy.strip_token_cost(win_strips, tokens, c.capacity);
+                remaining -= cost;
+                local_live_tokens[rank] = tokens;
+                actions[rank] = Some(DpEpRankAction::Prefill(c.graph.clone()));
+            }
+        }
+    }
+
+    // Pass 3b: compatible `!c.native` upcast rescue for remaining unassigned ranks.
+    if remaining > 0 {
+        for (rank, r) in reports.iter().enumerate() {
+            if actions[rank].is_some() || !r.continuous || remaining == 0 {
+                continue;
+            }
+            if single_strip_full_main && r.spec_lanes > 0 {
+                continue;
+            }
+            let idle_graph = zero_live_anchor_for(r, win_complete, win_sig, winner_graph);
+            if let Some(c) = r
+                .prefill_candidates
+                .iter()
+                .filter(|c| {
+                    !c.native
+                        && c.complete == win_complete
+                        && strip_policy.prefill_strip_sig(&c.graph, c.capacity, win_complete)
+                            == Some(win_sig)
+                        && strip_policy.strip_token_cost(win_strips, c.tokens.max(1), c.capacity)
+                            <= remaining
+                })
+                .max_by(|a, b| {
+                    (
+                        std::cmp::Reverse(a.capacity),
+                        a.graph == idle_graph,
+                        a.tokens,
+                        a.graph.as_str(),
+                    )
+                        .cmp(&(
+                            std::cmp::Reverse(b.capacity),
+                            b.graph == idle_graph,
+                            b.tokens,
+                            b.graph.as_str(),
+                        ))
+                })
+            {
+                let tokens = c.tokens.max(1);
+                let cost = strip_policy.strip_token_cost(win_strips, tokens, c.capacity);
+                remaining -= cost;
+                local_live_tokens[rank] = tokens;
+                actions[rank] = Some(DpEpRankAction::Prefill(c.graph.clone()));
+            }
+        }
+    }
+
+    reports
+        .iter()
+        .enumerate()
+        .map(|(rank, r)| {
+            actions[rank].take().unwrap_or_else(|| {
+                let idle_graph = zero_live_anchor_for(r, win_complete, win_sig, winner_graph);
+                DpEpRankAction::ZeroLive(idle_graph.to_string())
+            })
+        })
+        .collect()
+}
+
 /// Select the best fitting packed prefill offer on `r` matching collective
 /// class (`win_complete`) and `(encoder, suffix)` strip signature (`win_sig`)
 /// within `remaining` strip-budget tokens. Returns `(graph, actual_live_tokens, strip_cost)`.
@@ -630,34 +741,24 @@ pub(super) fn try_decide_hetero_prefill(
         return None;
     }
 
-    // A continuous owner can have a second native row for the very graph
-    // it would otherwise run empty. Use only capacity left after the widest
-    // prefills and live decode; keep the same graph on every rank.
-    let mut per_rank_actions = Vec::with_capacity(world);
-    for (rank, r) in reports.iter().enumerate() {
-        let action = actions[rank].take().unwrap_or_else(|| {
-            let idle_graph = zero_live_anchor_for(r, win_complete, win_sig, winner_graph);
-            if r.continuous && remaining > 0 {
-                if let Some(c) = r.prefill_candidates.iter().find(|c| {
-                    c.native
-                        && c.graph == idle_graph
-                        && c.complete == win_complete
-                        && strip_policy.prefill_strip_sig(&c.graph, c.capacity, win_complete)
-                            == Some(win_sig)
-                        && strip_policy.strip_token_cost(win_strips, c.tokens.max(1), c.capacity)
-                            <= remaining
-                }) {
-                    let tokens = c.tokens.max(1);
-                    let cost = strip_policy.strip_token_cost(win_strips, tokens, c.capacity);
-                    remaining -= cost;
-                    local_live_tokens[rank] = tokens;
-                    return DpEpRankAction::Prefill(c.graph.clone());
-                }
-            }
-            DpEpRankAction::ZeroLive(idle_graph.to_string())
-        });
-        per_rank_actions.push(action);
-    }
+    // A continuous owner can have a second native row for the very graph it
+    // would otherwise run empty, and any unassigned rank can rescue a
+    // compatible `!c.native` upcast candidate (e.g. a `< 1024`-token tool
+    // output riding in a two-strip TBO `terminal_prefill1024` / `prefill1024`
+    // collective instead of running `ZeroLive`). Use only capacity left after
+    // native prefills, packed offers, and live decode.
+    let per_rank_actions = finalize_hetero_zero_live_actions(
+        reports,
+        &mut actions,
+        &mut local_live_tokens,
+        winner_graph,
+        win_complete,
+        win_sig,
+        win_strips,
+        single_strip_full_main,
+        remaining,
+        strip_policy,
+    );
 
     // If every rank ended up running `winner_graph` with only Prefill/ZeroLive,
     // prefer the standard homogeneous `Prefill` decision (keeps exact gate labels
@@ -910,14 +1011,18 @@ pub(super) fn try_decide_hetero_packed_prefill(
         0
     };
 
-    let mut per_rank_actions = Vec::with_capacity(world);
-    for (rank, r) in reports.iter().enumerate() {
-        let action = actions[rank].take().unwrap_or_else(|| {
-            let idle_graph = zero_live_anchor_for(r, win_complete, win_sig, winner_graph);
-            DpEpRankAction::ZeroLive(idle_graph.to_string())
-        });
-        per_rank_actions.push(action);
-    }
+    let per_rank_actions = finalize_hetero_zero_live_actions(
+        reports,
+        &mut actions,
+        &mut local_live_tokens,
+        winner_graph,
+        win_complete,
+        win_sig,
+        win_strips,
+        single_strip_full_main,
+        remaining,
+        strip_policy,
+    );
 
     let is_homogeneous = per_rank_actions.iter().all(|a| {
         a.graph() == winner_graph
@@ -1738,22 +1843,22 @@ pub(super) fn try_decide_coexec_prefill(
         })
         .count();
 
-    let mut per_rank_actions = Vec::with_capacity(world);
-    for (rank, r) in reports.iter().enumerate() {
-        let action = actions[rank].take().unwrap_or_else(|| {
-            let idle_graph = zero_live_anchor_for(
-                r,
-                true,
-                PrefillStripSig {
-                    encoder: 1,
-                    suffix: 1,
-                },
-                &winner_graph,
-            );
-            DpEpRankAction::ZeroLive(idle_graph.to_string())
-        });
-        per_rank_actions.push(action);
-    }
+    let single_strip_sig = PrefillStripSig {
+        encoder: 1,
+        suffix: 1,
+    };
+    let per_rank_actions = finalize_hetero_zero_live_actions(
+        reports,
+        &mut actions,
+        &mut local_live_tokens,
+        &winner_graph,
+        true,
+        single_strip_sig,
+        1,
+        true,
+        remaining,
+        strip_policy,
+    );
 
     let is_homogeneous = per_rank_actions.iter().all(|a| {
         a.graph() == winner_graph
@@ -3090,5 +3195,176 @@ mod coexec_pacing_tests {
             Some(29_000),
             "HeteroSplit prefill_floor_us must reflect bucket 2 EMA (29 ms), not stale 4k hetero_min_us (16 ms)"
         );
+    }
+
+    #[test]
+    fn hetero_tbo_and_packed_prefill_rescue_zero_live_ranks_via_compatible_upcast_candidates() {
+        let policy = EpStripPolicy {
+            ep_ping_pong: false,
+            ep_max_local_tokens: 1_023,
+            ep_tbo_hetero_recv_tokens: 8_192,
+            ep_prefill_tbo_min_tokens: 1_024,
+            ep_coexec_prefill_max_tokens: 2_048,
+        };
+        let mk_tbo = || DpEpRankStepReport {
+            continuous: true,
+            zero_live_full_main_graph: Some("terminal_prefill256".into()),
+            zero_live_encoder_graph: Some("prefill256".into()),
+            zero_live_full_main_two_strip_graph: Some("terminal_prefill1024".into()),
+            zero_live_encoder_two_strip_graph: Some("prefill1024".into()),
+            ..Default::default()
+        };
+
+        // 1. Two-strip TBO `terminal_prefill2048` on Rank 0; Rank 1 holds a ready
+        //    320-token tool output whose native graph is 1-strip `terminal_prefill512`
+        //    plus `!native` TBO upcast targets `terminal_prefill1024` and
+        //    `terminal_prefill2048`. Rank 1 must rescue onto smallest fitting
+        //    `terminal_prefill1024` instead of running `ZeroLive("terminal_prefill1024")`.
+        //    Rank 2 holds only an incompatible `EncoderOnly` (`complete = false`)
+        //    upcast and stays `ZeroLive`. Rank 3 has no candidates and stays `ZeroLive`.
+        let mut r0 = mk_tbo();
+        r0.prefill_candidates.push(DpEpPrefillCandidate {
+            graph: "terminal_prefill2048".into(),
+            capacity: 2_048,
+            tokens: 1_800,
+            complete: true,
+            native: true,
+        });
+        let mut r1 = mk_tbo();
+        r1.prefill_candidates.push(DpEpPrefillCandidate {
+            graph: "terminal_prefill512".into(),
+            capacity: 512,
+            tokens: 320,
+            complete: true,
+            native: true,
+        });
+        r1.prefill_candidates.push(DpEpPrefillCandidate {
+            graph: "terminal_prefill2048".into(),
+            capacity: 2_048,
+            tokens: 320,
+            complete: true,
+            native: false,
+        });
+        r1.prefill_candidates.push(DpEpPrefillCandidate {
+            graph: "terminal_prefill1024".into(),
+            capacity: 1_024,
+            tokens: 320,
+            complete: true,
+            native: false,
+        });
+        let mut r2 = mk_tbo();
+        r2.prefill_candidates.push(DpEpPrefillCandidate {
+            graph: "prefill1024".into(),
+            capacity: 1_024,
+            tokens: 400,
+            complete: false,
+            native: false,
+        });
+        let r3 = mk_tbo();
+        let dec = try_decide_hetero_prefill(
+            &[r0, r1.clone(), r2, r3],
+            1,
+            4001,
+            "terminal_prefill2048",
+            2_048,
+            true,
+            16_384,
+            policy,
+        )
+        .expect("two-strip TBO hetero decision");
+        assert_eq!(
+            dec.per_rank_actions,
+            vec![
+                DpEpRankAction::Prefill("terminal_prefill2048".into()),
+                DpEpRankAction::Prefill("terminal_prefill1024".into()),
+                DpEpRankAction::ZeroLive("terminal_prefill1024".into()),
+                DpEpRankAction::ZeroLive("terminal_prefill1024".into()),
+            ],
+            "sibling holding <1024-tok TBO upcast must rescue onto smallest fitting terminal_prefill1024"
+        );
+        assert_eq!(dec.local_live_tokens, vec![1_800, 320, 0, 0]);
+
+        // 2. Two-strip TBO packed terminal anchor (`(2, 1)` `packed-terminal-prefill-b4-w512-p2048`)
+        //    also rescues Rank 1's `!native` `terminal_prefill1024` instead of running ZeroLive.
+        let mut p0 = mk_tbo();
+        p0.packed_prefill = Some(DpEpPackedPrefill {
+            graph: "packed-terminal-prefill-b4-w512-p2048".into(),
+            batch: 4,
+            capacity: 2_048,
+            tokens: 1_600,
+        });
+        let dec_packed = try_decide_hetero_packed_prefill(
+            &[p0, r1.clone(), mk_tbo(), mk_tbo()],
+            1,
+            4002,
+            "packed-terminal-prefill-b4-w512-p2048",
+            &[1_600, 0, 0, 0],
+            16_384,
+            policy,
+        )
+        .expect("packed TBO hetero decision");
+        assert_eq!(
+            dec_packed.per_rank_actions,
+            vec![
+                DpEpRankAction::PackedPrefill("packed-terminal-prefill-b4-w512-p2048".into()),
+                DpEpRankAction::Prefill("terminal_prefill1024".into()),
+                DpEpRankAction::ZeroLive("terminal_prefill1024".into()),
+                DpEpRankAction::ZeroLive("terminal_prefill1024".into()),
+            ],
+            "packed TBO hetero wave must rescue unassigned sibling via compatible !native upcast"
+        );
+        assert_eq!(dec_packed.local_live_tokens, vec![1_600, 320, 0, 0]);
+
+        // 3. Single-strip `FullMainOnly` wave preserves `SplitVerify` ranks:
+        //    Rank 1 (`spec_lanes > 0`, no width-1 graph) stays `ZeroLive` so
+        //    `try_upgrade_hetero_to_split` can upgrade it to `SplitVerify`,
+        //    while Rank 2 (`spec_lanes == 0`) rescues its `!native` single-strip upcast.
+        let mut s0 = mk_tbo();
+        s0.prefill_candidates.push(DpEpPrefillCandidate {
+            graph: "terminal_prefill512".into(),
+            capacity: 512,
+            tokens: 420,
+            complete: true,
+            native: true,
+        });
+        let mut s1 = mk_tbo();
+        s1.spec_lanes = 4;
+        s1.prefill_candidates.push(DpEpPrefillCandidate {
+            graph: "terminal_prefill256".into(),
+            capacity: 256,
+            tokens: 100,
+            complete: true,
+            native: false,
+        });
+        let mut s2 = mk_tbo();
+        s2.prefill_candidates.push(DpEpPrefillCandidate {
+            graph: "terminal_prefill256".into(),
+            capacity: 256,
+            tokens: 100,
+            complete: true,
+            native: false,
+        });
+        let dec_single = try_decide_hetero_prefill(
+            &[s0, s1, s2, mk_tbo()],
+            1,
+            4003,
+            "terminal_prefill512",
+            512,
+            true,
+            16_384,
+            policy,
+        )
+        .expect("single-strip hetero decision");
+        assert_eq!(
+            dec_single.per_rank_actions,
+            vec![
+                DpEpRankAction::Prefill("terminal_prefill512".into()),
+                DpEpRankAction::ZeroLive("terminal_prefill256".into()),
+                DpEpRankAction::Prefill("terminal_prefill256".into()),
+                DpEpRankAction::ZeroLive("terminal_prefill256".into()),
+            ],
+            "single-strip wave must leave spec_lanes>0 rank for SplitVerify while rescuing idle prefill-only rank"
+        );
+        assert_eq!(dec_single.local_live_tokens, vec![420, 0, 100, 0]);
     }
 }

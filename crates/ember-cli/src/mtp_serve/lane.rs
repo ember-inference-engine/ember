@@ -40,6 +40,13 @@ pub struct ServingLane {
     pub survival: AcceptanceProfile,
 }
 
+/// Grammar callback result after the packed mask has been checked for
+/// non-zero words, avoiding an owned copy of the full mask row per token.
+enum GrammarAdvance {
+    Complete,
+    Tokens { nonzero: bool },
+}
+
 impl ServingLane {
     /// Admit from the last real prefill/snapshot record. The draft-cache lag is
     /// derived from that record's own consumed/cursor pair and then checked on
@@ -442,13 +449,13 @@ impl ServingLane {
     /// A lane with no grammar commits the live state in place: the core
     /// transaction's rollback contract covers every fallible validation, and
     /// no callback can fail after it returns.
-    pub fn commit_with_grammar(
+    fn commit_with_grammar_advance(
         &mut self,
         graph: &SpecGraph,
         planned: usize,
         record: &Record,
         pending_word: i64,
-        grammar: Option<&mut dyn FnMut(u32) -> Result<GrammarStep>>,
+        grammar: Option<&mut dyn FnMut(u32) -> Result<GrammarAdvance>>,
     ) -> Result<CommitOutcome> {
         if grammar.is_some() != self.lane.grammar {
             bail!("grammar state presence does not match the lane's grammar flag");
@@ -488,14 +495,14 @@ impl ServingLane {
             let advance: Result<()> = (|| {
                 for (index, token) in publish.published.iter().copied().enumerate() {
                     match callback(token)? {
-                        GrammarStep::Tokens(mask) => {
-                            if mask.iter().all(|word| *word == 0) {
+                        GrammarAdvance::Tokens { nonzero } => {
+                            if !nonzero {
                                 bail!(
                                     "grammar returned an all-zero Tokens row instead of Complete"
                                 );
                             }
                         }
-                        GrammarStep::Complete => {
+                        GrammarAdvance::Complete => {
                             if index + 1 != publish.published.len() {
                                 bail!(
                                     "grammar completed before the end of a committed publication"
@@ -540,6 +547,62 @@ impl ServingLane {
             round_tokens,
         })
     }
+
+    /// Commit, then advance grammar only over tokens that actually published.
+    /// A grammar lane is cloned until every grammar step succeeds, so a record
+    /// or grammar refusal cannot partially advance host state or a snapshot.
+    /// A lane with no grammar commits the live state in place: the core
+    /// transaction's rollback contract covers every fallible validation, and
+    /// no callback can fail after it returns.
+    pub fn commit_with_grammar(
+        &mut self,
+        graph: &SpecGraph,
+        planned: usize,
+        record: &Record,
+        pending_word: i64,
+        grammar: Option<&mut dyn FnMut(u32) -> Result<GrammarStep>>,
+    ) -> Result<CommitOutcome> {
+        let mut adapted = grammar.map(|callback| {
+            move |token: u32| -> Result<GrammarAdvance> {
+                match callback(token)? {
+                    GrammarStep::Tokens(mask) => Ok(GrammarAdvance::Tokens {
+                        nonzero: mask.iter().any(|word| *word != 0),
+                    }),
+                    GrammarStep::Complete => Ok(GrammarAdvance::Complete),
+                }
+            }
+        });
+        let grammar_advance: Option<&mut dyn FnMut(u32) -> Result<GrammarAdvance>> = adapted
+            .as_mut()
+            .map(|callback| -> &mut dyn FnMut(u32) -> Result<GrammarAdvance> { callback });
+        self.commit_with_grammar_advance(graph, planned, record, pending_word, grammar_advance)
+    }
+
+    /// Narrow-round grammar advance without materializing an owned mask row:
+    /// `Ok(true)` means the grammar completed, and `Ok(false)` means it
+    /// returned a Tokens step whose mask the caller already checked non-zero.
+    pub(crate) fn commit_with_grammar_flag(
+        &mut self,
+        graph: &SpecGraph,
+        planned: usize,
+        record: &Record,
+        pending_word: i64,
+        grammar: Option<&mut dyn FnMut(u32) -> Result<bool>>,
+    ) -> Result<CommitOutcome> {
+        let mut adapted = grammar.map(|callback| {
+            move |token: u32| -> Result<GrammarAdvance> {
+                Ok(if callback(token)? {
+                    GrammarAdvance::Complete
+                } else {
+                    GrammarAdvance::Tokens { nonzero: true }
+                })
+            }
+        });
+        let grammar_advance: Option<&mut dyn FnMut(u32) -> Result<GrammarAdvance>> = adapted
+            .as_mut()
+            .map(|callback| -> &mut dyn FnMut(u32) -> Result<GrammarAdvance> { callback });
+        self.commit_with_grammar_advance(graph, planned, record, pending_word, grammar_advance)
+    }
 }
 
 /// The only round result serving may publish or account. Rejected/offered ids
@@ -558,6 +621,15 @@ pub struct CommitOutcome {
     /// Tokens this round published. The round-rate trace and the measured
     /// dense-versus-speculative policy both price one round, not a context.
     pub round_tokens: usize,
+}
+
+impl CommitOutcome {
+    /// Confidence is sampled before generation. Suppressed EOS and truncated
+    /// tails advance the device counter even when they publish no content.
+    pub(crate) fn generated_before(&self, generated_after: usize) -> u32 {
+        u32::try_from(generated_after.saturating_sub(self.publish.device_emitted))
+            .unwrap_or(u32::MAX)
+    }
 }
 
 /// Text safe to put on an SSE wire now. A suffix that is a proper prefix of a
@@ -832,6 +904,34 @@ mod rollback_and_clone_tests {
                 .is_err());
             assert_eq!(lane.lane, before);
             assert!(!lane.ledger_committed);
+        }
+    }
+
+    #[test]
+    fn grammar_flag_commit_matches_grammar_step_without_mask_copy() {
+        for complete in [false, true] {
+            let (mut fast, round, graph) = sample_lane(true, Vec::new());
+            let (mut reference, _, _) = sample_lane(true, Vec::new());
+
+            let mut flag_cb = |_tok: u32| -> Result<bool> { Ok(complete) };
+            let got = fast
+                .commit_with_grammar_flag(&graph, 1, &round, -1, Some(&mut flag_cb))
+                .expect("flag grammar commit");
+
+            let mut step_cb = |_tok: u32| -> Result<GrammarStep> {
+                Ok(if complete {
+                    GrammarStep::Complete
+                } else {
+                    GrammarStep::Tokens(vec![u32::MAX])
+                })
+            };
+            let want = reference
+                .commit_with_grammar(&graph, 1, &round, -1, Some(&mut step_cb))
+                .expect("grammar step commit");
+
+            assert_eq!(got, want);
+            assert_eq!(fast.lane, reference.lane);
+            assert_eq!(fast.ledger_committed, reference.ledger_committed);
         }
     }
 

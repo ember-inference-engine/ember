@@ -893,10 +893,23 @@ fn unique_active_lane_pages_matches_hashset_oracle_wrap_and_hysteresis_shrink() 
     let (l2, _c2) = make_live(vec![2, 3, 255, 256], false);
     assert_eq!(unique_active_lane_pages(&[l1, l2]), 6);
 
-    // Exercise hysteresis shrink on `gens` and immediate shrink on `overflow`.
+    // A high-ID Host-VMM working set spans many words but fits the bitmap.
+    let (high, _client) = make_live((700_000..747_000).chain(700_063..700_129).collect(), false);
+    let (edges, _client2) = make_live(vec![63, 64, 127, 128, 700_000, 746_999], false);
+    UNIQUE_PAGE_SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        s.overflow = Default::default();
+    });
+    let mixed = [high, edges];
+    for _ in 0..2 {
+        assert_eq!(unique_active_lane_pages(&mixed), 47_004);
+    }
+    UNIQUE_PAGE_SCRATCH.with(|cell| assert_eq!(cell.borrow().overflow.capacity(), 0));
+
+    // Exercise hysteresis shrink on bitmap words and immediate shrink on overflow.
     let (spike_dense, _cs) = make_live(vec![100_000, 100_001, 100_000], false);
     assert_eq!(unique_active_lane_pages(&[spike_dense]), 2);
-    let cap_after_spike = UNIQUE_PAGE_SCRATCH.with(|c| c.borrow().gens.capacity());
+    let cap_after_spike = UNIQUE_PAGE_SCRATCH.with(|c| c.borrow().words.capacity() * 64);
     assert!(cap_after_spike >= 100_001);
 
     let (small_lane, _csm) = make_live(vec![1, 2, 3, 4], false);
@@ -906,7 +919,7 @@ fn unique_active_lane_pages_matches_hashset_oracle_wrap_and_hysteresis_shrink() 
             4
         );
     }
-    let cap_before_threshold = UNIQUE_PAGE_SCRATCH.with(|c| c.borrow().gens.capacity());
+    let cap_before_threshold = UNIQUE_PAGE_SCRATCH.with(|c| c.borrow().words.capacity() * 64);
     assert!(
         cap_before_threshold >= 100_001,
         "must stay warm before streak completes"
@@ -915,10 +928,10 @@ fn unique_active_lane_pages_matches_hashset_oracle_wrap_and_hysteresis_shrink() 
         unique_active_lane_pages(std::slice::from_ref(&small_lane)),
         4
     );
-    let cap_after_shrink = UNIQUE_PAGE_SCRATCH.with(|c| c.borrow().gens.capacity());
+    let cap_after_shrink = UNIQUE_PAGE_SCRATCH.with(|c| c.borrow().words.capacity() * 64);
     assert!(
         cap_after_shrink > 0 && cap_after_shrink <= UNIQUE_PAGE_RETAIN_CAP * 2,
-        "gens capacity must shrink into bounded retention range: got {cap_after_shrink}"
+        "bitmap must shrink into bounded retention range: got {cap_after_shrink} pages"
     );
 
     // Overflow HashSet spike shrinks back to bounded retention.
@@ -2630,6 +2643,53 @@ fn harvest_mirror_blocks_differential_matches_legacy_oracle() {
 }
 
 #[test]
+fn vram_eviction_reprices_direct_leaves_then_peels_aliases_and_protects_live_forks() {
+    use ember_core::{KvHygiene, PageAllocPolicy, PageTier};
+
+    let world = crate::rank_group::RankWorld::new(vec![0]).unwrap();
+    let mut serving = crate::serve::sim4::sim::sim_serving(&Default::default(), 0, &world);
+    let pool = PagePool::with_tiers(4, 12, KvHygiene::Off, PageAllocPolicy::FirstFit);
+    serving.kv_pool = Some(pool.clone());
+    let mut add = |slot, parent, tier, seq, active| {
+        let lease = pool.lease_in_tier(tier, 1).unwrap();
+        let mut e = make_cached(
+            slot,
+            seq,
+            seq,
+            vec![lease.pages()[0] as i32],
+            0,
+            1,
+            Some(lease),
+            parent,
+            false,
+        );
+        e.in_use = active;
+        serving.cached.push_back(e);
+    };
+    // Both aliases must be removed before the parent becomes a direct leaf.
+    add(70_000, Some(10), PageTier::HostVmm, 1, false);
+    add(10, None, PageTier::Vram, 2, false);
+    add(70_000, Some(10), PageTier::HostVmm, 3, false);
+    add(20, None, PageTier::Vram, 4, false);
+    add(21, Some(20), PageTier::HostVmm, 5, true);
+    add(22, Some(20), PageTier::HostVmm, 6, false);
+    add(30, None, PageTier::Vram, 7, false);
+    add(31, None, PageTier::Vram, 8, false);
+
+    assert_eq!(serving.evict_idle_vram_prefixes_until(1), 1);
+    assert_eq!(
+        serving.cached.iter().map(|e| e.slot).collect::<Vec<_>>(),
+        [70_000, 10, 70_000, 20, 21, 22, 31]
+    );
+    assert_eq!(serving.evict_idle_vram_prefixes_until(4), 3);
+    assert_eq!(pool.tier_stats().vram_free, 3);
+    assert_eq!(
+        serving.cached.iter().map(|e| e.slot).collect::<Vec<_>>(),
+        [20, 21, 22]
+    );
+}
+
+#[test]
 fn two_tier_vmm_alloc_rank_mirror_page_enforces_vram_and_evicts_vram_only() {
     use ember_core::{KvHygiene, PageAllocPolicy, PagePool, PageTier};
 
@@ -3531,4 +3591,167 @@ fn bench_dual_mode_vmm_sharded_and_reclaimable_hot_paths() {
         "BENCH wide_reclaimable_512: legacy_sort_bsearch={legacy_rec_ns:.1}ns -> live_subtree_presence={new_rec_ns:.1}ns -> epoch_memoized={cached_rec_ns:.2}ns"
     );
     eprintln!("BENCH narrow_c8_sharded_kv_lockfree (eff+prune+plan): {sharded_c8_ns:.1}ns/step");
+}
+
+#[test]
+fn sync_parked_checkpoints_published_only_avoids_epoch_digest_rebuilds_and_preserves_publication() {
+    use crate::prefix_cache::CacheSalt;
+    use crate::session_cache::BlockChain;
+    use ember_core::{EpCodec, EpExpertLayout, ParallelismContract};
+
+    let world = crate::rank_group::RankWorld::new(vec![0, 1, 2, 3]).expect("world");
+    let contract = ParallelismContract::dp_ep(
+        4,
+        EpCodec::Mxfp8,
+        EpCodec::Mxfp8,
+        EpExpertLayout::Interleaved,
+        false,
+    )
+    .expect("DP4-EP4 contract")
+    .with_dp_ep_narrow_lanes(8)
+    .expect("dual-mode narrow cap");
+    world
+        .install_parallelism(contract)
+        .expect("install dual-mode parallelism");
+    let dm = world.dual_mode_arc().expect("dual-mode world");
+
+    let pool = PagePool::new(512);
+    let mut serving = crate::serve::sim4::sim::sim_serving(
+        &crate::serve::sim4::sim::SimConfig {
+            page_tokens: 16,
+            ..Default::default()
+        },
+        0,
+        &world,
+    );
+    serving.page_tokens = 16;
+    serving.slot_lo = 65;
+    serving.slot_hi = 164;
+    serving.session_cache = true;
+
+    for idx in 0..6i64 {
+        let slot = 65 + idx;
+        let seq = (idx + 1) as u64;
+        let p0 = (idx * 2) as i32;
+        serving.prefix_seq = seq;
+        serving.cached.push_back(make_cached(
+            slot,
+            seq,
+            seq,
+            vec![p0, p0 + 1],
+            i64::from(p0),
+            2,
+            pool.lease(2).ok(),
+            None,
+            false,
+        ));
+    }
+
+    let mut epoch = DualModeEpochState::new(Arc::clone(&dm), NarrowGraphMenu::default());
+
+    // 1. Initial epoch published-only sync publishes every parked checkpoint into
+    //    `DualModeWorldState` without building `epoch.digests`.
+    serving.sync_parked_checkpoints_published_only(&mut epoch);
+    assert_eq!(dm.parked_checkpoint_count(), 6);
+    assert_eq!(
+        epoch.digests.cached_rebuilds(),
+        0,
+        "published-only sync must not eagerly rebuild epoch.digests"
+    );
+    assert_eq!(
+        epoch.last_synced_cached_sig,
+        Some(serving.cached_head_sig())
+    );
+
+    // 2. Simulate Wide step front-insertion (`insert_checkpoint` uses `push_front`)
+    //    followed by mutator `sync_wide_parked_checkpoints_if_dirty()` and end-of-step
+    //    `sync_parked_checkpoints_published_only`: zero `epoch.digests` rebuilds and
+    //    an O(1) fast-path hit inside `wide_parked_sync`.
+    let slot_71_tokens: Vec<u32> = (0..32u32).map(|k| 7u32.wrapping_mul(64) + k).collect();
+    serving.prefix_seq = 7;
+    serving.cached.push_front(make_cached(
+        71,
+        7,
+        7,
+        vec![20, 21],
+        20,
+        2,
+        pool.lease(2).ok(),
+        None,
+        true,
+    ));
+    let fast_hits_before = dm.wide_parked_fast_path_hits(0);
+    serving.sync_wide_parked_checkpoints_if_dirty();
+    serving.sync_parked_checkpoints_published_only(&mut epoch);
+    assert_eq!(dm.parked_checkpoint_count(), 7);
+    assert_eq!(
+        epoch.digests.cached_rebuilds(),
+        0,
+        "Wide post-step sync must not duplicate digest rebuilds in epoch.digests"
+    );
+    assert!(
+        dm.wide_parked_fast_path_hits(0) > fast_hits_before,
+        "post-step sync must hit wide_parked_sync O(1) fast path when already synced"
+    );
+
+    // 3. `sync_parked_checkpoints_if_dirty` also publishes newly inserted entries
+    //    without rebuilding `epoch.digests`.
+    let slot_72_tokens: Vec<u32> = (0..32u32).map(|k| 8u32.wrapping_mul(64) + k).collect();
+    serving.prefix_seq = 8;
+    serving.cached.push_front(make_cached(
+        72,
+        8,
+        8,
+        vec![22, 23],
+        22,
+        2,
+        pool.lease(2).ok(),
+        None,
+        true,
+    ));
+    serving.sync_parked_checkpoints_if_dirty(&mut epoch);
+    assert_eq!(dm.parked_checkpoint_count(), 8);
+    assert_eq!(
+        epoch.digests.cached_rebuilds(),
+        0,
+        "dirty published sync must keep epoch.digests lazy"
+    );
+
+    // 4. Lock-free `has_narrow_published_heads` fast path preserves exact
+    //    empty -> published -> rank-pruned -> empty transitions.
+    let key_r0: NarrowHeadKey = (32, 0x1111, true, false);
+    let key_r1: NarrowHeadKey = (32, 0x2222, true, false);
+    assert!(!dm.has_narrow_published_head(key_r0));
+    dm.note_narrow_published_head(0, 72, key_r0);
+    dm.note_narrow_published_head(1, 90, key_r1);
+    assert!(dm.has_narrow_published_head(key_r0));
+    assert!(dm.has_narrow_published_head(key_r1));
+
+    // Evict slot 72; published-only sync prunes both parked checkpoint and rank-0
+    // published head without touching rank 1 or rebuilding `epoch.digests`.
+    serving.cached.retain(|e| e.slot != 72);
+    serving.sync_parked_checkpoints_published_only(&mut epoch);
+    assert_eq!(dm.parked_checkpoint_count(), 7);
+    assert!(!dm.has_narrow_published_head(key_r0));
+    assert!(dm.has_narrow_published_head(key_r1));
+    assert_eq!(epoch.digests.cached_rebuilds(), 0);
+
+    dm.prune_narrow_published_heads(1, |_| false);
+    assert!(!dm.has_narrow_published_head(key_r1));
+
+    // 5. On-demand `epoch.digests` consumer (`refresh_cached_with_peer_versioned` +
+    //    `pin_cached_block`) still resolves surviving blocks and rejects evicted ones.
+    serving.sync_epoch_digests_vmm_state(&mut epoch);
+    let _ = epoch.digests.refresh_cached_with_peer_versioned(
+        &serving.cached,
+        (serving.cached.ring_id(), serving.cached.epoch()),
+        &serving.peer_block_cache,
+        16,
+    );
+    let dm_domain = CacheSalt::dual_mode_domain(None);
+    let d_71 = BlockChain::new(16, dm_domain, &slot_71_tokens).hashes()[0];
+    let d_72 = BlockChain::new(16, dm_domain, &slot_72_tokens).hashes()[0];
+    assert_eq!(serving.pin_cached_block(&epoch, d_71), Some((20, 71)));
+    assert_eq!(serving.pin_cached_block(&epoch, d_72), None);
+    serving.release_cached_pins(&[71]);
 }

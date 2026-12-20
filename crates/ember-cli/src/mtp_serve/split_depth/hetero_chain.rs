@@ -973,6 +973,47 @@ mod tests {
     }
 
     #[test]
+    fn hetero_no_confidence_caps_sa_only_suffix_to_narrowest_rung() {
+        let ctrl = SplitDepthController::default();
+        // B=32 SA-16 (`dspark_cap = 192`) suffix with only SA-extended rungs `[288, 512]`:
+        // without confidence/SA evidence, must stay on narrowest legal rung `288`
+        // rather than blindly jumping to cliff `512` (both measured and unmeasured).
+        let sa_only_graphs = [make_sa16_verifier(32, 288), make_sa16_verifier(32, 512)];
+        let sa_only_refs: Vec<&NamedSpecGraph> = sa_only_graphs.iter().collect();
+        let c_measured = ctrl.choose_hetero_verify_graph_no_confidence(
+            32,
+            &sa_only_refs,
+            Some(150_000.0),
+            |g| match g.graph.packed {
+                288 => Some(92_000.0),
+                512 => Some(140_000.0),
+                _ => None,
+            },
+        );
+        assert_eq!(c_measured.packed, 288);
+        let c_unmeasured = ctrl.choose_hetero_verify_graph_no_confidence(
+            32,
+            &sa_only_refs,
+            Some(150_000.0),
+            |_| None,
+        );
+        assert_eq!(c_unmeasured.packed, 288);
+
+        // Non-SA ladder (`width == drafts + 1`) still picks the widest hidden rung.
+        let non_sa = [make_verifier(32, 128), make_verifier(32, 256)];
+        let non_sa_refs: Vec<&NamedSpecGraph> = non_sa.iter().collect();
+        let c_non_sa =
+            ctrl.choose_hetero_verify_graph_no_confidence(32, &non_sa_refs, Some(150_000.0), |g| {
+                match g.graph.packed {
+                    128 => Some(60_000.0),
+                    256 => Some(110_000.0),
+                    _ => None,
+                }
+            });
+        assert_eq!(c_non_sa.packed, 256);
+    }
+
+    #[test]
     fn hetero_sa_filtration_invariance_and_live_swarm_throughput_ab() {
         let ctrl = SplitDepthController::default();
         let b32_graphs: Vec<NamedSpecGraph> = [48, 64, 78, 96, 128, 157, 192, 512]
@@ -1128,5 +1169,152 @@ mod tests {
             ep_tps > legacy_tps * 1.10,
             "expected >10% throughput gain on live B=32 HeteroSplit mix (legacy={legacy_tps:.1}, ep={ep_tps:.1})"
         );
+    }
+
+    #[test]
+    fn hetero_causal_prunes_ceiling_dominated_sa_cliff_and_probes_narrower_and_gap_rungs() {
+        let ctrl = SplitDepthController::default();
+        let b32_graphs: Vec<NamedSpecGraph> = [48, 64, 78, 96, 128, 157, 192, 512]
+            .into_iter()
+            .map(|p| make_sa16_verifier(32, p))
+            .collect();
+        let b32_refs: Vec<&NamedSpecGraph> = b32_graphs.iter().collect();
+
+        let dspark_only: [f32; 5] = [0.92, 0.85, 0.72, 0.55, 0.38];
+        let low_dspark: [f32; 5] = [0.10, 0.10, 0.10, 0.10, 0.10];
+        let weak_sa: [f32; 10] = [0.94, 0.90, 0.86, 0.82, 0.78, 0.46, 0.46, 0.46, 0.46, 0.46];
+
+        // 1. Pure-DSpark wave (`total_ceiling = 192`) when ONLY SA cliff `512` is measured:
+        //    ceiling-dominated `512` must be excluded from `cal_indices` so the wave calibrates
+        //    an in-ceiling base rung `<= 192` instead of staying trapped on `512`.
+        let pure_dspark_lanes: Vec<SplitLaneInput<'_>> = (0..32)
+            .map(|slot| SplitLaneInput {
+                slot,
+                generation: 1,
+                ceiling: 6,
+                confidence: &dspark_only,
+            })
+            .collect();
+        let only_512 = |g: &NamedSpecGraph| (g.graph.packed == 512).then_some(140_000.0);
+        let c_pure = ctrl.choose_hetero_verify_graph_causal(
+            32,
+            &pure_dspark_lanes,
+            &b32_refs,
+            Some(150_000.0),
+            only_512,
+        );
+        assert!(
+            c_pure.packed <= 192,
+            "pure-DSpark wave must exclude ceiling-dominated 512, got {}",
+            c_pure.packed
+        );
+        assert_eq!(c_pure.reason, SplitVerifyReason::CostCalibration);
+
+        // 2. Weak SA wave (`total_ceiling = 202`, so `512` is not ceiling-dominated) when ONLY
+        //    SA-extended `512` is measured behind long prefill: must calibrate a narrower base
+        //    rung instead of locking onto SA cliff `512`.
+        let weak_sa_lanes: Vec<SplitLaneInput<'_>> = (0..32)
+            .map(|slot| {
+                if slot < 2 {
+                    SplitLaneInput {
+                        slot,
+                        generation: 1,
+                        ceiling: 11,
+                        confidence: &weak_sa,
+                    }
+                } else {
+                    SplitLaneInput {
+                        slot,
+                        generation: 1,
+                        ceiling: 6,
+                        confidence: &dspark_only,
+                    }
+                }
+            })
+            .collect();
+        let c_sa_only = ctrl.choose_hetero_verify_graph_causal(
+            32,
+            &weak_sa_lanes,
+            &b32_refs,
+            Some(150_000.0),
+            only_512,
+        );
+        assert!(
+            c_sa_only.packed <= 192,
+            "weak SA wave with only 512 measured must calibrate a base rung <= 192, got {}",
+            c_sa_only.packed
+        );
+        assert_eq!(c_sa_only.reason, SplitVerifyReason::CostCalibration);
+
+        // 3. Short prefill (`30 ms`) with ONLY wide base rung `192` (`70 ms`) measured and low
+        //    confidence: must probe narrower `48` (`CostCalibration`), while a long prefill
+        //    (`150 ms >= 70 ms`) keeps `192` without wasting a probe.
+        let low_lanes: Vec<SplitLaneInput<'_>> = (0..32)
+            .map(|slot| SplitLaneInput {
+                slot,
+                generation: 1,
+                ceiling: 6,
+                confidence: &low_dspark,
+            })
+            .collect();
+        let only_192 = |g: &NamedSpecGraph| (g.graph.packed == 192).then_some(70_000.0);
+        let c_short_probe = ctrl.choose_hetero_verify_graph_causal(
+            32,
+            &low_lanes,
+            &b32_refs,
+            Some(30_000.0),
+            only_192,
+        );
+        assert_eq!(c_short_probe.packed, 48);
+        assert_eq!(c_short_probe.reason, SplitVerifyReason::CostCalibration);
+        let c_long_keep = ctrl.choose_hetero_verify_graph_causal(
+            32,
+            &low_lanes,
+            &b32_refs,
+            Some(150_000.0),
+            only_192,
+        );
+        assert_eq!(c_long_keep.packed, 192);
+        assert_eq!(c_long_keep.reason, SplitVerifyReason::CeilingCap);
+
+        // 4. Measurement gap `[48, 512]` with `64..=192` unmeasured: upgrading past `48` must
+        //    probe immediate unmeasured base rung `64` instead of leapfrogging straight to `512`.
+        let only_48_and_512 = |g: &NamedSpecGraph| match g.graph.packed {
+            48 => Some(40_000.0),
+            512 => Some(140_000.0),
+            _ => None,
+        };
+        let c_gap_upgrade = ctrl.choose_hetero_verify_graph_causal(
+            32,
+            &weak_sa_lanes,
+            &b32_refs,
+            Some(150_000.0),
+            only_48_and_512,
+        );
+        assert_eq!(c_gap_upgrade.packed, 64);
+        assert_eq!(c_gap_upgrade.reason, SplitVerifyReason::CostCalibration);
+
+        // 5. Short prefill (`30 ms`) with `[48, 96, 192]` where `48` (`40 ms`) beats `192`
+        //    (`250 ms`) and intermediate `96` is unmeasured: must still probe `96` when its cold
+        //    marginal survival clears the threshold.
+        let short_graphs: Vec<NamedSpecGraph> = [48, 96, 192]
+            .into_iter()
+            .map(|p| make_sa16_verifier(32, p))
+            .collect();
+        let short_refs: Vec<&NamedSpecGraph> = short_graphs.iter().collect();
+        let only_48_and_192 = |g: &NamedSpecGraph| match g.graph.packed {
+            48 => Some(40_000.0),
+            192 => Some(250_000.0),
+            _ => None,
+        };
+        let c_short_gap = ctrl.choose_hetero_verify_graph_causal(
+            32,
+            &pure_dspark_lanes,
+            &short_refs,
+            Some(30_000.0),
+            only_48_and_192,
+        );
+        assert_eq!(c_short_gap.packed, 96);
+        assert_eq!(c_short_gap.reason, SplitVerifyReason::CostCalibration);
     }
 }

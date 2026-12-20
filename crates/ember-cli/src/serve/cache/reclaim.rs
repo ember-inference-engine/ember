@@ -660,6 +660,44 @@ fn select_reclaim_interior_from_table(
     best
 }
 
+struct SparseReclaimMeta {
+    parent: Option<i64>,
+    reply: bool,
+    // Only shared non-heads need a child walk. Cache its result for every
+    // sibling considered later in the same immutable selection pass.
+    shared_head: Option<bool>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SPARSE_FORK_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn sparse_fork_boundary(
+    cached: &std::collections::VecDeque<CachedPrefix>,
+    children: &index::SlotMap<ChildIndices>,
+    slot: i64,
+) -> bool {
+    let Some(kids) = children.get(&slot) else {
+        return false;
+    };
+    if !kids.has_multiple() {
+        return false;
+    }
+    let mut exact_kids = 0usize;
+    let mut has_grandchild = false;
+    kids.for_each(|child_idx| {
+        #[cfg(test)]
+        SPARSE_FORK_VISITS.with(|count| count.set(count.get() + 1));
+        let child = &cached[child_idx];
+        if !child.is_reply() {
+            exact_kids += 1;
+            has_grandchild = has_grandchild || children.contains_key(&child.slot);
+        }
+    });
+    exact_kids >= 3 || (exact_kids >= 2 && has_grandchild)
+}
+
 fn reclaim_interior_sparse(
     cached: &std::collections::VecDeque<CachedPrefix>,
     slot_lo: i64,
@@ -668,17 +706,28 @@ fn reclaim_interior_sparse(
     usable: &mut impl FnMut(i64) -> bool,
     options: InteriorReclaimOptions,
 ) -> Option<(u64, u64, usize, usize, i64)> {
-    let mut slot_meta: index::SlotMap<(Option<i64>, bool, bool)> =
+    let mut slot_meta: index::SlotMap<SparseReclaimMeta> =
         index::SlotMap::with_capacity_and_hasher(cached.len(), index::SlotBuildHasher::default());
     let mut children: index::SlotMap<ChildIndices> =
         index::SlotMap::with_capacity_and_hasher(cached.len(), index::SlotBuildHasher::default());
     for (index, entry) in cached.iter().enumerate() {
         let is_reply = entry.is_reply();
+        let parent = entry.parent_slot();
         slot_meta
             .entry(entry.slot)
-            .and_modify(|(_, reply, _)| *reply |= is_reply)
-            .or_insert_with(|| (entry.parent_slot(), is_reply, entry.is_shared_or_forked()));
-        if let Some(parent) = entry.parent_slot() {
+            .and_modify(|meta| meta.reply |= is_reply)
+            .or_insert_with(|| SparseReclaimMeta {
+                parent,
+                reply: is_reply,
+                shared_head: if parent.is_none() {
+                    Some(true)
+                } else if entry.is_shared_or_forked() {
+                    None
+                } else {
+                    Some(false)
+                },
+            });
+        if let Some(parent) = parent {
             children
                 .entry(parent)
                 .and_modify(|kids| kids.push(index))
@@ -717,41 +766,17 @@ fn reclaim_interior_sparse(
         {
             continue;
         }
-        if slot_meta
-            .get(&child_slot)
-            .is_some_and(|&(_, is_reply, _)| is_reply)
-        {
+        if slot_meta[&child_slot].reply {
             continue;
         }
-        let is_branch_root = slot_meta
-            .get(&entry.slot)
-            .and_then(|&(parent, _, _)| parent)
-            .is_some_and(|parent| match slot_meta.get(&parent) {
-                None | Some(&(None, _, _)) => true,
-                Some(&(Some(_), _, shared)) => {
-                    if !shared {
-                        return false;
-                    }
-                    let Some(kids) = children.get(&parent) else {
-                        return false;
-                    };
-                    if !kids.has_multiple() {
-                        return false;
-                    }
-                    let mut exact_kids = 0usize;
-                    let mut has_grandchild = false;
-                    kids.for_each(|child_idx| {
-                        let child = &cached[child_idx];
-                        if !child.is_reply() {
-                            exact_kids += 1;
-                            if !has_grandchild && children.contains_key(&child.slot) {
-                                has_grandchild = true;
-                            }
-                        }
-                    });
-                    exact_kids >= 3 || (exact_kids >= 2 && has_grandchild)
-                }
-            });
+        let parent = slot_meta[&entry.slot].parent;
+        let is_branch_root = parent.is_some_and(|slot| {
+            slot_meta.get_mut(&slot).is_none_or(|meta| {
+                *meta
+                    .shared_head
+                    .get_or_insert_with(|| sparse_fork_boundary(cached, &children, slot))
+            })
+        });
         if is_branch_root && (!options.allow_private_branch_root || entry.is_shared_or_forked()) {
             continue;
         }
@@ -1184,24 +1209,7 @@ fn select_branch_budget_sparse(
         if !entry.is_shared_or_forked() {
             return false;
         }
-        let Some(kids) = children.get(&s) else {
-            return false;
-        };
-        if !kids.has_multiple() {
-            return false;
-        }
-        let mut exact_kids = 0usize;
-        let mut has_grandchild = false;
-        kids.for_each(|child_idx| {
-            let child = &cached[child_idx];
-            if !child.is_reply() {
-                exact_kids += 1;
-                if !has_grandchild && children.contains_key(&child.slot) {
-                    has_grandchild = true;
-                }
-            }
-        });
-        exact_kids >= 3 || (exact_kids >= 2 && has_grandchild)
+        sparse_fork_boundary(cached, &children, s)
     };
     let mut current = slot;
     let mut branch: Option<i64> = None;
@@ -1496,6 +1504,47 @@ mod tests {
                     "PageIdSet mismatch on probe {probe}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sparse_reclaim_classifies_shared_fork_once_for_all_siblings() {
+        let pool = ember_core::PagePool::new(1024);
+        let mut cached = VecDeque::new();
+        let head = DENSE_RECLAIM_LIMIT as i64 + 2;
+        let mut push = |slot: i64, parent, shared| {
+            let seq = slot as u64;
+            cached.push_back(make_entry(
+                &pool, slot, parent, seq, seq, false, shared, false, false, 0,
+            ));
+        };
+        push(1, None, false);
+        push(head, Some(1), true);
+        let branches = 256;
+        for i in 0..branches {
+            let root = head + 1 + 2 * i;
+            push(root, Some(head), false);
+            push(root + 1, Some(root), false);
+        }
+        assert!(dense_slot_bounds(&cached).is_none());
+        for allow_private_branch_root in [false, true] {
+            SPARSE_FORK_VISITS.with(|count| count.set(0));
+            let victim = reclaim_interior_sparse(
+                &cached,
+                1,
+                i64::MAX,
+                &BTreeSet::new(),
+                &mut |_| true,
+                InteriorReclaimOptions {
+                    allow_private_branch_root,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                victim.map(|v| v.4),
+                allow_private_branch_root.then_some(head + 1)
+            );
+            SPARSE_FORK_VISITS.with(|count| assert!(count.get() <= branches as usize));
         }
     }
 

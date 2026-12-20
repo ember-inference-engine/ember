@@ -605,6 +605,26 @@ pub(super) fn validate_self_test_snapshot_rows(
     }
 }
 
+/// Total planned `SnapshotOverflow` pinned host-RAM bytes across the world for
+/// [`crate::session::vmm_tier::HostVmmBootContext::planned_overflow_host_bytes`].
+#[must_use]
+pub(super) fn vmm_overflow_bytes(
+    overflow_expected: bool,
+    overflow_host_rows: u64,
+    overflow_row_bytes: Option<u64>,
+) -> Option<u64> {
+    if !overflow_expected || overflow_host_rows == 0 {
+        return Some(0);
+    }
+    let stride = overflow_row_bytes.filter(|&s| s > 0)?;
+    let degree = crate::rank_group::installed().map_or(1, |world| world.degree()) as u64;
+    Some(
+        overflow_host_rows
+            .saturating_mul(stride)
+            .saturating_mul(degree),
+    )
+}
+
 /// Host overflow memory pre-pinned before shrinking the physical GPU snapshot
 /// ring (`serve/run.rs`), ensuring any runtime `cuMemHostRegister` / `RLIMIT_MEMLOCK`
 /// failure fails closed to the legacy physical GPU ring and full `256`-row
@@ -614,6 +634,7 @@ pub(super) enum PrepinnedHostOverflow {
     Full {
         rows: u64,
         pinned: ember_cuda::Pinned,
+        _guard: crate::session::vmm_tier::PrepinnedHostOverflowGuard,
     },
     /// Uniform-stride boot-seed host slabs (`defer_host_pin`, e.g.
     /// `EMBER_ENGRAM_PLACEMENT=cards`); remaining slabs defer until Engram warm
@@ -623,6 +644,7 @@ pub(super) enum PrepinnedHostOverflow {
         seeded_rows: u64,
         rows_per_slab: u64,
         slabs: Vec<(u64, ember_cuda::Pinned)>,
+        _guard: crate::session::vmm_tier::PrepinnedHostOverflowGuard,
     },
 }
 
@@ -676,11 +698,13 @@ pub(super) fn prepin_virtual_ring_host_overflow(
         else {
             anyhow::bail!("boot-seed host overflow slice resolved to 0 rows");
         };
+        let pinned_bytes = seeded_rows.saturating_mul(stride);
         Ok(PrepinnedHostOverflow::BootSeed {
             total_host_rows: host_rows,
             seeded_rows,
             rows_per_slab,
             slabs,
+            _guard: crate::session::vmm_tier::PrepinnedHostOverflowGuard::register(pinned_bytes),
         })
     } else {
         let bytes = host_rows
@@ -693,6 +717,7 @@ pub(super) fn prepin_virtual_ring_host_overflow(
         Ok(PrepinnedHostOverflow::Full {
             rows: host_rows,
             pinned,
+            _guard: crate::session::vmm_tier::PrepinnedHostOverflowGuard::register(bytes as u64),
         })
     }
 }
@@ -1109,11 +1134,16 @@ pub(super) fn finalize_boot_cache_state(
                     seeded_rows,
                     rows_per_slab,
                     slabs,
+                    _guard: _,
                 }) => {
                     boot_seed_ready = Some((total_host_rows, seeded_rows, rows_per_slab, slabs));
                     seeded_rows
                 }
-                Some(PrepinnedHostOverflow::Full { rows, pinned }) => {
+                Some(PrepinnedHostOverflow::Full {
+                    rows,
+                    pinned,
+                    _guard: _,
+                }) => {
                     pinned_host = Some(pinned);
                     rows
                 }

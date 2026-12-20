@@ -518,6 +518,40 @@
     }
 
     #[test]
+    fn catalog_attribute_id_wider_than_u32_is_refused() {
+        fn bundle(attr_id: u64) -> Vec<u8> {
+            let mut attr = Vec::new();
+            put_u64(&mut attr, 1, attr_id);
+            put_u64(&mut attr, 2, 3);
+            let mut catalog = Vec::new();
+            put_bytes(&mut catalog, 1, b"module");
+            put_bytes(&mut catalog, 2, b"function");
+            put_bytes(&mut catalog, 3, &[8, 8]);
+            put_msg(&mut catalog, 4, &attr);
+            let mut bundle = Vec::new();
+            put_msg(&mut bundle, 8, &[]);
+            put_msg(&mut bundle, 4, &catalog);
+            bundle
+        }
+
+        let raw = bundle(7);
+        let dir = Directory::parse_bundle(Msg::new(&raw)).unwrap();
+        assert_eq!(dir.catalog.len(), 1);
+        assert_eq!(dir.catalog[0].attrs.len(), 1);
+        assert_eq!(dir.catalog[0].attrs[0].id, 7);
+        assert_eq!(dir.catalog[0].attrs[0].value, 3);
+
+        let raw = bundle((1u64 << 32) + 7);
+        let err = Directory::parse_bundle(Msg::new(&raw))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("attribute id") && err.contains("wider than u32"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn bundle_context_summary_names_the_applied_configuration() {
         let context = CudaContext {
             flags: 24,

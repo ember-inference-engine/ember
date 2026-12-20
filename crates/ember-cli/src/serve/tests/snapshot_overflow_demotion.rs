@@ -1959,6 +1959,47 @@ fn overflow_victim_selection_protects_reused_and_shared_in_reply_and_no_reply_mo
             "reply_row must not evict reused or shared/forked exact leaves (out_of_order={out_of_order})"
         );
 
+        // A late parent bit only requires a rescan if the parent was the
+        // provisional winner. Test both policies against both occupancy paths.
+        use crate::serve::snapshot_overflow::OVERFLOW_VICTIM_RESCANS;
+        for synced in [false, true] {
+            for virtual_dest in [false, true] {
+                for shared_parent in [false, true] {
+                    let (mut ring, top, _) = tiered_serving(2, 2, 1, true);
+                    let parent = mk(top + 1, None, 1, 1, false, shared_parent);
+                    let child = mk(top + 2, Some(top + 1), 2, 10, true, false);
+                    if out_of_order {
+                        ring.cached.push_back(child);
+                        ring.cached.push_back(parent);
+                    } else {
+                        ring.cached.push_back(parent);
+                        ring.cached.push_back(child);
+                    }
+                    ring.cached.push_back(mk(top + 3, None, 3, 3, false, false));
+                    if synced {
+                        assert_eq!(
+                            ring.demote_for_room_in(ring.slot_lo, ring.slot_hi, |_| false),
+                            None
+                        );
+                    }
+                    assert_eq!(ring.overflow_sync_is_occupancy_synced(), synced);
+                    OVERFLOW_VICTIM_RESCANS.with(|n| n.set(0));
+                    let freed = if virtual_dest {
+                        ring.mtp_catalog =
+                            Some(crate::serve::sim4::SimWideSpec::rehearsal().catalogue);
+                        ring.alloc_virtual_snapshot_slot()
+                    } else {
+                        ring.overflow_reply_row(None)
+                    };
+                    assert_eq!(freed, Some(top + 3));
+                    assert!(ring.cached.iter().any(|e| e.slot == top + 1));
+                    OVERFLOW_VICTIM_RESCANS.with(|n| {
+                        assert_eq!(n.get(), usize::from(out_of_order && !shared_parent));
+                    });
+                }
+            }
+        }
+
         // 2. `demote_for_room` with ZERO reply leaves (`saw_reply == false`):
         //    private leaves still compete in strict LRU order, while an older
         //    `is_shared_or_forked()` leaf MUST be protected behind any newer
@@ -1983,7 +2024,9 @@ fn overflow_victim_selection_protects_reused_and_shared_in_reply_and_no_reply_mo
             s2.cached.push_back(ovf_shared_old);
             s2.cached.push_back(ovf_private_new);
         }
+        OVERFLOW_VICTIM_RESCANS.with(|n| n.set(0));
         s2.demote_for_room();
+        OVERFLOW_VICTIM_RESCANS.with(|n| assert_eq!(n.get(), 0));
         assert!(
             !s2.cached.iter().any(|e| e.seq == 90),
             "no-reply demote_for_room must evict newer private leaf before older shared/forked leaves (out_of_order={out_of_order})"
@@ -1997,6 +2040,40 @@ fn overflow_victim_selection_protects_reused_and_shared_in_reply_and_no_reply_mo
             .iter()
             .any(|e| e.seq == 5 && e.is_shared_or_forked()));
     }
+}
+
+#[test]
+fn synced_hot_room_probe_skips_wide_ring_allocation_and_honors_reservations_and_aliases() {
+    // More than 256 rows forces the scanning oracle's bitmap onto the heap.
+    let (mut s, _, model) = tiered_serving(259, 8, 0, false);
+    let (held, _) = store_chain_entry(&mut s, &prompt(PAGE), None, 16);
+    model.fill_pool_row(held, SALT);
+    let (lo, hi) = (s.slot_lo, s.slot_hi);
+    assert_eq!(s.demote_for_room_in(lo, hi, |_| false), None);
+    assert!(s.overflow_sync_is_occupancy_synced());
+
+    // Leave just one dedicated slot free, past a reserved and an aliased row.
+    let mut holes = (lo..=hi).filter(|&row| row != held);
+    let alias = holes.next().unwrap();
+    let free = holes.next_back().unwrap();
+    s.reserved_snapshots.extend(holes);
+    s.snapshot_pages
+        .resize((hi - s.snapshot_row_lo + 1) as usize, 0..0);
+    s.snapshot_pages[(alias - s.snapshot_row_lo) as usize] = 1..2;
+    assert_eq!(s.free_ring_row(), Some(free));
+    let (cost, ()) = super::alloc_probe::count_allocations(|| s.demote_for_room());
+    assert_eq!(cost.allocations, 0);
+    assert_eq!(s.overflow_gauge().unwrap().demotions, 0);
+
+    // Reservations are live, not part of the cached structural epoch.
+    s.reserved_snapshots.insert(free);
+    assert_eq!(s.free_ring_row(), None);
+    s.demote_for_room();
+    assert_eq!(s.overflow_gauge().unwrap().demotions, 1);
+    assert_eq!(s.free_ring_row(), Some(held));
+    s.invalidate_overflow_sync_cache();
+    s.demote_for_room();
+    assert_eq!(s.overflow_gauge().unwrap().demotions, 1);
 }
 
 #[test]

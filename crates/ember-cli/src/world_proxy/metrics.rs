@@ -366,12 +366,7 @@ pub(super) fn has_unsupported_explicit_format(request: &Request) -> bool {
     request
         .path
         .split_once('?')
-        .and_then(|(_, query)| {
-            query
-                .split('&')
-                .find_map(|pair| pair.strip_prefix("format="))
-        })
-        .is_some_and(|format| !matches!(format, "json" | "prometheus"))
+        .is_some_and(|(_, query)| crate::serve::metrics_wants_json(query, "").is_err())
 }
 
 /// Fetch every rank's cached document and return one public HTTP response.

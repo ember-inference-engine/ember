@@ -940,6 +940,9 @@ pub(crate) struct PinnedPeerBlock {
 pub(crate) struct Phase1MirrorHandle {
     pub(crate) pinned_blocks: Vec<PinnedPeerBlock>,
     pub(crate) allocated_phase1: Vec<ResolvedPageCopy>,
+    /// Mirror streams the Phase-1 copies were enqueued on, retained so a
+    /// failed Phase-2 commit can drain them before releasing backing pages.
+    pub(crate) mirror_streams: Vec<u64>,
     pub(crate) phase1_ops: usize,
     pub(crate) phase1_bytes: u64,
 }
@@ -1130,14 +1133,16 @@ where
     Ok(Phase1MirrorHandle {
         pinned_blocks,
         allocated_phase1,
+        mirror_streams: mirror_streams.to_vec(),
         phase1_ops: ops.len(),
         phase1_bytes,
     })
 }
 
 /// Abort an in-flight Phase-1 mirror cleanly (`AbortNarrowMirror`): drain
-/// mirror streams, unpin all cached blocks, and return all newly allocated peer
-/// pages to their rank `PagePool`s without touching live Wide decode streams.
+/// every mirror stream, unpin cached blocks and free Phase-1 pages on ranks
+/// whose `stream_sync` succeeded, and withhold unproven ranks so active DMA
+/// can never alias a freed page.
 pub(crate) fn abort_phase1_mirror<B, R>(
     handle: Phase1MirrorHandle,
     mirror_streams: &[u64],
@@ -1148,21 +1153,116 @@ where
     B: PeerCopyBackend,
     R: PeerMirrorResources,
 {
+    let mut sync_ok = vec![true; mirror_streams.len()];
+    let mut first_sync_error = None;
     for (rank, &stream) in mirror_streams.iter().enumerate() {
-        backend.stream_sync(rank, stream)?;
+        if let Err(err) = backend.stream_sync(rank, stream) {
+            sync_ok[rank] = false;
+            if first_sync_error.is_none() {
+                first_sync_error = Some((rank, err));
+            }
+        }
     }
-    let unpinned_blocks = handle.pinned_blocks.len();
+    let mut unpinned_blocks = 0usize;
     for pinned in handle.pinned_blocks {
-        resources.unpin_cached_block(pinned.dst_rank, pinned.block_digest, pinned.phys_page_id);
+        if sync_ok.get(pinned.dst_rank).copied().unwrap_or(false) {
+            resources.unpin_cached_block(pinned.dst_rank, pinned.block_digest, pinned.phys_page_id);
+            unpinned_blocks += 1;
+        }
     }
-    let freed_pages = handle.allocated_phase1.len();
+    let mut freed_pages = 0usize;
     for alloc in handle.allocated_phase1 {
-        resources.free_page(alloc.dst_rank, alloc.dst_page_id);
+        if sync_ok.get(alloc.dst_rank).copied().unwrap_or(false) {
+            resources.free_page(alloc.dst_rank, alloc.dst_page_id);
+            freed_pages += 1;
+        }
+    }
+    if let Some((rank, err)) = first_sync_error {
+        return Err(err).with_context(|| {
+            format!("draining mirror stream on rank {rank} during Phase-1 abort")
+        });
     }
     Ok(MirrorAbortSummary {
         unpinned_blocks,
         freed_pages,
     })
+}
+
+/// Guard owning Phase-1/Phase-2 mirror resources until commit succeeds.
+/// Dropping it before `committed` first drains the Phase-1 mirror streams and
+/// Phase-2 compute streams (best-effort), then rolls back every pinned cached
+/// block and allocated page so a failed Phase-2 commit can neither leak
+/// resources nor free memory still referenced by an in-flight DMA.
+struct Phase2MirrorResources<'a, B: PeerCopyBackend, R: PeerMirrorResources> {
+    resources: &'a mut R,
+    backend: &'a B,
+    mirror_streams: Vec<u64>,
+    compute_streams: &'a [u64],
+    pinned_blocks: Vec<PinnedPeerBlock>,
+    allocated_phase1: Vec<ResolvedPageCopy>,
+    extra_allocations: Vec<ResolvedPageCopy>,
+    committed: bool,
+}
+
+impl<'a, B: PeerCopyBackend, R: PeerMirrorResources> Phase2MirrorResources<'a, B, R> {
+    fn new(
+        resources: &'a mut R,
+        backend: &'a B,
+        mirror_streams: Vec<u64>,
+        compute_streams: &'a [u64],
+        pinned_blocks: Vec<PinnedPeerBlock>,
+        allocated_phase1: Vec<ResolvedPageCopy>,
+        extra_capacity: usize,
+    ) -> Self {
+        Self {
+            resources,
+            backend,
+            mirror_streams,
+            compute_streams,
+            pinned_blocks,
+            allocated_phase1,
+            extra_allocations: Vec::with_capacity(extra_capacity),
+            committed: false,
+        }
+    }
+
+    fn alloc_page(&mut self, rank: usize) -> Result<u32> {
+        self.resources.alloc_page(rank)
+    }
+}
+
+impl<B: PeerCopyBackend, R: PeerMirrorResources> Drop for Phase2MirrorResources<'_, B, R> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for (rank, &stream) in self.mirror_streams.iter().enumerate() {
+            let _ = self.backend.stream_sync(rank, stream);
+        }
+        for (rank, &stream) in self
+            .compute_streams
+            .iter()
+            .enumerate()
+            .take(self.mirror_streams.len())
+        {
+            let _ = self.backend.stream_sync(rank, stream);
+        }
+        for copied in &self.extra_allocations {
+            self.resources
+                .free_page(copied.dst_rank, copied.dst_page_id);
+        }
+        for pinned in &self.pinned_blocks {
+            self.resources.unpin_cached_block(
+                pinned.dst_rank,
+                pinned.block_digest,
+                pinned.phys_page_id,
+            );
+        }
+        for copied in &self.allocated_phase1 {
+            self.resources
+                .free_page(copied.dst_rank, copied.dst_page_id);
+        }
+    }
 }
 
 /// Stages 2a & 2b (`CommitNarrow`): synchronize Phase 1 and Wide decode,
@@ -1185,6 +1285,22 @@ where
     R: PeerMirrorResources,
     BarrierFn: FnMut() -> Result<()>,
 {
+    let Phase1MirrorHandle {
+        pinned_blocks,
+        allocated_phase1,
+        mirror_streams,
+        phase1_ops,
+        phase1_bytes,
+    } = handle;
+    let mut mirror_res = Phase2MirrorResources::new(
+        resources,
+        backend,
+        mirror_streams,
+        compute_streams,
+        pinned_blocks,
+        allocated_phase1,
+        plan.phase2_tail_page_copies.len(),
+    );
     let w = memory.world_size();
     ensure!(page_tokens > 0, "page_tokens must be positive");
     ensure!(
@@ -1239,15 +1355,14 @@ where
 
     // Phase 2b: inter-rank P2P copies of 0–1 mutable tail page + live continuation row
     // (+ optional histogram), reading post-2a `src_slot == dst_slot == narrow_slot`.
-    let mut allocated_tail = Vec::with_capacity(plan.phase2_tail_page_copies.len());
     for copy in &plan.phase2_tail_page_copies {
-        let dst_page_id = resources.alloc_page(copy.dst_rank).with_context(|| {
+        let dst_page_id = mirror_res.alloc_page(copy.dst_rank).with_context(|| {
             format!(
                 "allocating Phase-2b tail page on rank {} for lane {}",
                 copy.dst_rank, copy.lane_id
             )
         })?;
-        allocated_tail.push(ResolvedPageCopy {
+        mirror_res.extra_allocations.push(ResolvedPageCopy {
             lane_id: copy.lane_id,
             src_rank: copy.src_rank,
             dst_rank: copy.dst_rank,
@@ -1256,7 +1371,7 @@ where
             dst_page_id,
         });
     }
-    let tail_ops = coalesce_peer_page_copies(&allocated_tail, memory)?;
+    let tail_ops = coalesce_peer_page_copies(&mirror_res.extra_allocations, memory)?;
     let mut phase2b_ops = 0usize;
     let mut phase2b_bytes = 0u64;
     for op in &tail_ops {
@@ -1372,7 +1487,7 @@ where
             }
         };
 
-    for pinned in &handle.pinned_blocks {
+    for pinned in &mirror_res.pinned_blocks {
         insert_block(
             pinned.dst_rank,
             pinned.lane_id,
@@ -1380,7 +1495,11 @@ where
             pinned.phys_page_id,
         )?;
     }
-    for copied in handle.allocated_phase1.iter().chain(allocated_tail.iter()) {
+    for copied in mirror_res
+        .allocated_phase1
+        .iter()
+        .chain(mirror_res.extra_allocations.iter())
+    {
         insert_block(
             copied.dst_rank,
             copied.lane_id,
@@ -1404,12 +1523,13 @@ where
         peer_page_tables.insert((dst_rank, narrow_slot), resolved);
     }
 
+    mirror_res.committed = true;
     Ok(CommittedNarrowBindings {
         cursors: plan.cursors.clone(),
         peer_page_tables,
         sampler_restores: plan.phase2_sampler_restores.clone(),
-        phase1_ops: handle.phase1_ops,
-        phase1_bytes: handle.phase1_bytes,
+        phase1_ops,
+        phase1_bytes,
         phase2a_ops,
         phase2b_ops,
         phase2b_bytes,
@@ -1458,18 +1578,25 @@ where
     R: PeerMirrorResources,
     BarrierFn: FnMut() -> Result<()>,
 {
+    let Phase1MirrorHandle {
+        pinned_blocks,
+        allocated_phase1,
+        mirror_streams,
+        phase1_ops,
+        phase1_bytes,
+    } = handle;
+    let mut mirror_res = Phase2MirrorResources::new(
+        resources,
+        backend,
+        mirror_streams,
+        compute_streams,
+        pinned_blocks,
+        allocated_phase1,
+        0,
+    );
     let w = memory.world_size();
-    let release_all = |h: Phase1MirrorHandle, res: &mut R| {
-        for pinned in h.pinned_blocks {
-            res.unpin_cached_block(pinned.dst_rank, pinned.block_digest, pinned.phys_page_id);
-        }
-        for copied in h.allocated_phase1 {
-            res.free_page(copied.dst_rank, copied.dst_page_id);
-        }
-    };
 
     if page_tokens == 0 || compute_streams.len() != w || phase1_events.len() != w {
-        release_all(handle, resources);
         bail!(
             "invalid Phase-2 live commit geometry (page_tokens={page_tokens}, streams={}, events={}, world={w})",
             compute_streams.len(),
@@ -1488,14 +1615,12 @@ where
     let mut live_count = 0usize;
     for lane in live_lanes {
         let Some(cursor_idx) = plan_index.get(lane.lane_id) else {
-            release_all(handle, resources);
             bail!(
                 "lane {} arrived during Phase-1 mirror; aborting Phase-2 commit cleanly",
                 lane.lane_id
             );
         };
         if live_by_plan_idx[cursor_idx].is_some() {
-            release_all(handle, resources);
             bail!("duplicate live lane_id {} at Phase-2 commit", lane.lane_id);
         }
         let cursor = &plan.cursors[cursor_idx];
@@ -1504,7 +1629,6 @@ where
             || lane.consumed_tokens < cursor.consumed_tokens
             || lane.page_ids.len() < needed_pages
         {
-            release_all(handle, resources);
             bail!(
                 "inconsistent live lane {} state at Phase-2 commit (owner {}, consumed {} vs {}, pages {} < {})",
                 lane.lane_id,
@@ -1520,28 +1644,36 @@ where
     }
 
     // Reclaim Phase-1 resources for lanes that finished while Phase 1 overlapped DP4 decode.
-    let mut surviving_pinned = Vec::with_capacity(handle.pinned_blocks.len());
-    for pinned in handle.pinned_blocks {
+    let mut surviving_pinned = Vec::with_capacity(mirror_res.pinned_blocks.len());
+    for pinned in std::mem::take(&mut mirror_res.pinned_blocks) {
         if plan_index
             .get(pinned.lane_id)
             .is_some_and(|idx| live_by_plan_idx[idx].is_some())
         {
             surviving_pinned.push(pinned);
         } else {
-            resources.unpin_cached_block(pinned.dst_rank, pinned.block_digest, pinned.phys_page_id);
+            mirror_res.resources.unpin_cached_block(
+                pinned.dst_rank,
+                pinned.block_digest,
+                pinned.phys_page_id,
+            );
         }
     }
-    let mut surviving_phase1 = Vec::with_capacity(handle.allocated_phase1.len());
-    for copied in handle.allocated_phase1 {
+    mirror_res.pinned_blocks = surviving_pinned;
+    let mut surviving_phase1 = Vec::with_capacity(mirror_res.allocated_phase1.len());
+    for copied in std::mem::take(&mut mirror_res.allocated_phase1) {
         if plan_index
             .get(copied.lane_id)
             .is_some_and(|idx| live_by_plan_idx[idx].is_some())
         {
             surviving_phase1.push(copied);
         } else {
-            resources.free_page(copied.dst_rank, copied.dst_page_id);
+            mirror_res
+                .resources
+                .free_page(copied.dst_rank, copied.dst_page_id);
         }
     }
+    mirror_res.allocated_phase1 = surviving_phase1;
 
     // Phase 2a: intra-rank D2D slot evacuation for surviving colliding owners.
     let mut phase2a_ops = 0usize;
@@ -1612,16 +1744,15 @@ where
             }
         }
     };
-    for p in &surviving_pinned {
+    for p in &mirror_res.pinned_blocks {
         mark_bound(&mut bound_bits, p.dst_rank, p.lane_id, p.block_index);
     }
-    for c in &surviving_phase1 {
+    for c in &mirror_res.allocated_phase1 {
         mark_bound(&mut bound_bits, c.dst_rank, c.lane_id, c.block_index);
     }
 
     // Phase 2b: copy every newly crossed whole block + current tail page + live SWA row.
     // Iterates surviving lanes in exact ascending `lane_id` order (`plan_index.entries`).
-    let mut allocated_delta: Vec<ResolvedPageCopy> = Vec::new();
     for &(lane_id, cursor_idx) in &plan_index.entries {
         let Some(live) = live_by_plan_idx[cursor_idx] else {
             continue;
@@ -1636,30 +1767,12 @@ where
                 if (words[block_index >> 6] & (1u64 << (block_index & 63))) != 0 {
                     continue;
                 }
-                let dst_page_id = match resources.alloc_page(dst_rank) {
-                    Ok(pid) => pid,
-                    Err(err) => {
-                        for c in allocated_delta {
-                            resources.free_page(c.dst_rank, c.dst_page_id);
-                        }
-                        for p in surviving_pinned {
-                            resources.unpin_cached_block(
-                                p.dst_rank,
-                                p.block_digest,
-                                p.phys_page_id,
-                            );
-                        }
-                        for c in surviving_phase1 {
-                            resources.free_page(c.dst_rank, c.dst_page_id);
-                        }
-                        return Err(err).with_context(|| {
-                            format!(
-                                "allocating Phase-2b delta/tail page on rank {dst_rank} for lane {lane_id}"
-                            )
-                        });
-                    }
-                };
-                allocated_delta.push(ResolvedPageCopy {
+                let dst_page_id = mirror_res.alloc_page(dst_rank).with_context(|| {
+                    format!(
+                        "allocating Phase-2b delta/tail page on rank {dst_rank} for lane {lane_id}"
+                    )
+                })?;
+                mirror_res.extra_allocations.push(ResolvedPageCopy {
                     lane_id,
                     src_rank: live.owner_rank,
                     dst_rank,
@@ -1671,7 +1784,7 @@ where
         }
     }
 
-    let delta_ops = coalesce_peer_page_copies(&allocated_delta, memory)?;
+    let delta_ops = coalesce_peer_page_copies(&mirror_res.extra_allocations, memory)?;
     let mut phase2b_ops = 0usize;
     let mut phase2b_bytes = 0u64;
     for op in &delta_ops {
@@ -1797,7 +1910,7 @@ where
             }
         };
 
-    for pinned in &surviving_pinned {
+    for pinned in &mirror_res.pinned_blocks {
         insert_block(
             pinned.dst_rank,
             pinned.lane_id,
@@ -1805,7 +1918,11 @@ where
             pinned.phys_page_id,
         )?;
     }
-    for copied in surviving_phase1.iter().chain(allocated_delta.iter()) {
+    for copied in mirror_res
+        .allocated_phase1
+        .iter()
+        .chain(mirror_res.extra_allocations.iter())
+    {
         insert_block(
             copied.dst_rank,
             copied.lane_id,
@@ -1846,12 +1963,13 @@ where
         })
         .collect();
 
+    mirror_res.committed = true;
     Ok(CommittedNarrowBindings {
         cursors: updated_cursors,
         peer_page_tables,
         sampler_restores: updated_restores,
-        phase1_ops: handle.phase1_ops,
-        phase1_bytes: handle.phase1_bytes,
+        phase1_ops,
+        phase1_bytes,
         phase2a_ops,
         phase2b_ops,
         phase2b_bytes,
@@ -1873,10 +1991,13 @@ pub(crate) struct HydratedCheckpointBindings {
 }
 
 /// Execute a burst-and-return [`CheckpointHydrationPlan`] over PCIe P2P:
-/// pins cached prefix blocks on peers, allocates & copies only missing KV pages
-/// (coalesced per plane), and copies the parked snapshot row into each peer's
-/// destination snapshot slot when `src_snapshot_slot` is present.
-pub(crate) fn execute_checkpoint_hydration<B, PinFn, AllocFn>(
+/// pre-validates snapshot destinations, pins cached prefix blocks on peers,
+/// allocates & copies only missing KV pages (coalesced per plane), and copies
+/// the parked snapshot row when present. On error, drains dirty peer streams
+/// and rolls back pins/pages on every drained rank (withholding unproven ranks
+/// whose rollback `stream_sync` failed).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_checkpoint_hydration<B, PinFn, AllocFn, UnpinFn, FreeFn>(
     plan: &CheckpointHydrationPlan,
     src_snapshot_slot: Option<usize>,
     dst_snapshot_slots: &BTreeMap<usize, usize>,
@@ -1885,11 +2006,15 @@ pub(crate) fn execute_checkpoint_hydration<B, PinFn, AllocFn>(
     backend: &B,
     mut pin_cached_block: PinFn,
     mut alloc_page: AllocFn,
+    mut unpin_cached_block: UnpinFn,
+    mut free_page: FreeFn,
 ) -> Result<HydratedCheckpointBindings>
 where
     B: PeerCopyBackend,
     PinFn: FnMut(usize, BlockDigest) -> Result<u32>,
     AllocFn: FnMut(usize) -> Result<u32>,
+    UnpinFn: FnMut(usize, BlockDigest, u32),
+    FreeFn: FnMut(usize, u32),
 {
     let w = memory.world_size();
     ensure!(
@@ -1897,76 +2022,12 @@ where
         "streams length ({}) must match world_size ({w})",
         streams.len()
     );
-    let mut stages: Vec<Option<PeerPageStage>> = (0..w)
-        .map(|dst_rank| (dst_rank != plan.source_rank).then(|| PeerPageStage::new(plan.hit_blocks)))
-        .collect();
-
-    for bind in &plan.cached_page_binds {
-        let phys_page_id = pin_cached_block(bind.dst_rank, bind.block_digest)?;
-        let stage = stages
-            .get_mut(bind.dst_rank)
-            .and_then(Option::as_mut)
-            .with_context(|| format!("unexpected hydration bind for rank {}", bind.dst_rank))?;
-        match stage.insert(bind.block_index, phys_page_id) {
-            Ok(()) => {}
-            Err(BlockInsertErr::OutOfRange { .. }) => {
-                bail!("block_index {} out of range", bind.block_index)
-            }
-            Err(BlockInsertErr::Duplicate) => {
-                bail!("duplicate hydration bind at block {}", bind.block_index)
-            }
-        }
-    }
-
-    let mut resolved_copies = Vec::with_capacity(plan.page_copies.len());
-    for copy in &plan.page_copies {
-        let dst_page_id = alloc_page(copy.dst_rank)?;
-        let stage = stages
-            .get_mut(copy.dst_rank)
-            .and_then(Option::as_mut)
-            .with_context(|| format!("unexpected hydration copy for rank {}", copy.dst_rank))?;
-        match stage.insert(copy.block_index, dst_page_id) {
-            Ok(()) => {}
-            Err(BlockInsertErr::OutOfRange { .. }) => {
-                bail!("block_index {} out of range", copy.block_index)
-            }
-            Err(BlockInsertErr::Duplicate) => {
-                bail!("duplicate hydration copy at block {}", copy.block_index)
-            }
-        }
-        resolved_copies.push(ResolvedPageCopy {
-            lane_id: copy.lane_id,
-            src_rank: copy.src_rank,
-            dst_rank: copy.dst_rank,
-            block_index: copy.block_index,
-            src_page_id: copy.src_page_id,
-            dst_page_id,
-        });
-    }
-
-    let page_ops = coalesce_peer_page_copies(&resolved_copies, memory)?;
-    let mut dma_ops = 0usize;
-    let mut dma_bytes = 0u64;
-    for op in &page_ops {
-        backend.copy_peer_async(
-            op.dst_rank,
-            streams[op.dst_rank],
-            op.dst_va,
-            op.dst_ctx,
-            op.src_va,
-            op.src_ctx,
-            op.bytes,
-        )?;
-        dma_ops += 1;
-        dma_bytes = dma_bytes.saturating_add(op.bytes as u64);
-    }
-
-    let mut peer_snapshot_slots = BTreeMap::new();
+    let mut snapshot_copies: Vec<(usize, usize, u64, u64, u64, u64, usize)> = Vec::new();
     if plan.snapshot_copies > 0 {
         let src_slot = src_snapshot_slot
             .context("CheckpointHydrationPlan requests snapshot copy without src_snapshot_slot")?;
         let (src_va, src_ctx, row_bytes) = memory.state_row_va(plan.source_rank, src_slot)?;
-        for (dst_rank, &stream) in streams.iter().enumerate() {
+        for dst_rank in 0..w {
             if dst_rank == plan.source_rank {
                 continue;
             }
@@ -1974,45 +2035,144 @@ where
                 format!("missing destination snapshot slot for peer rank {dst_rank}")
             })?;
             let (dst_va, dst_ctx, _) = memory.state_row_va(dst_rank, dst_slot)?;
+            snapshot_copies.push((
+                dst_rank, dst_slot, dst_va, dst_ctx, src_va, src_ctx, row_bytes,
+            ));
+        }
+    }
+
+    let mut pinned_blocks: Vec<(usize, BlockDigest, u32)> =
+        Vec::with_capacity(plan.cached_page_binds.len());
+    let mut allocated_pages: Vec<(usize, u32)> = Vec::with_capacity(plan.page_copies.len());
+    let mut dirty_streams = vec![false; w];
+    let mut synced_ok = vec![false; w];
+
+    let result: Result<HydratedCheckpointBindings> = (|| {
+        let mut stages: Vec<Option<PeerPageStage>> = (0..w)
+            .map(|r| (r != plan.source_rank).then(|| PeerPageStage::new(plan.hit_blocks)))
+            .collect();
+        for bind in &plan.cached_page_binds {
+            let phys = pin_cached_block(bind.dst_rank, bind.block_digest)?;
+            pinned_blocks.push((bind.dst_rank, bind.block_digest, phys));
+            let stage = stages
+                .get_mut(bind.dst_rank)
+                .and_then(Option::as_mut)
+                .with_context(|| format!("unexpected hydration bind for rank {}", bind.dst_rank))?;
+            stage
+                .insert(bind.block_index, phys)
+                .map_err(|e| anyhow::anyhow!("hydration bind block {}: {e:?}", bind.block_index))?;
+        }
+        let mut resolved_copies = Vec::with_capacity(plan.page_copies.len());
+        for copy in &plan.page_copies {
+            let dst_page_id = alloc_page(copy.dst_rank)?;
+            allocated_pages.push((copy.dst_rank, dst_page_id));
+            let stage = stages
+                .get_mut(copy.dst_rank)
+                .and_then(Option::as_mut)
+                .with_context(|| format!("unexpected hydration copy for rank {}", copy.dst_rank))?;
+            stage
+                .insert(copy.block_index, dst_page_id)
+                .map_err(|e| anyhow::anyhow!("hydration copy block {}: {e:?}", copy.block_index))?;
+            resolved_copies.push(ResolvedPageCopy {
+                lane_id: copy.lane_id,
+                src_rank: copy.src_rank,
+                dst_rank: copy.dst_rank,
+                block_index: copy.block_index,
+                src_page_id: copy.src_page_id,
+                dst_page_id,
+            });
+        }
+        let page_ops = coalesce_peer_page_copies(&resolved_copies, memory)?;
+        let (mut dma_ops, mut dma_bytes) = (0usize, 0u64);
+        for op in &page_ops {
+            dirty_streams[op.dst_rank] = true;
             backend.copy_peer_async(
-                dst_rank, stream, dst_va, dst_ctx, src_va, src_ctx, row_bytes,
+                op.dst_rank,
+                streams[op.dst_rank],
+                op.dst_va,
+                op.dst_ctx,
+                op.src_va,
+                op.src_ctx,
+                op.bytes,
+            )?;
+            dma_ops += 1;
+            dma_bytes = dma_bytes.saturating_add(op.bytes as u64);
+        }
+        let mut peer_snapshot_slots = BTreeMap::new();
+        for &(dst_rank, dst_slot, dst_va, dst_ctx, src_va, src_ctx, row_bytes) in &snapshot_copies {
+            dirty_streams[dst_rank] = true;
+            backend.copy_peer_async(
+                dst_rank,
+                streams[dst_rank],
+                dst_va,
+                dst_ctx,
+                src_va,
+                src_ctx,
+                row_bytes,
             )?;
             dma_ops += 1;
             dma_bytes = dma_bytes.saturating_add(row_bytes as u64);
             peer_snapshot_slots.insert(dst_rank, dst_slot);
         }
-    }
+        for (rank, &stream) in streams.iter().enumerate() {
+            if rank != plan.source_rank {
+                backend.stream_sync(rank, stream)?;
+                synced_ok[rank] = true;
+            }
+        }
+        let mut peer_page_tables = BTreeMap::new();
+        for (rank, maybe_stage) in stages.into_iter().enumerate() {
+            let Some(stage) = maybe_stage else { continue };
+            let pages = stage.into_complete().map_err(|idx| {
+                anyhow::anyhow!(
+                    "incomplete hydrated page table for rank {rank}: missing block {idx}"
+                )
+            })?;
+            peer_page_tables.insert(rank, pages);
+        }
+        Ok(HydratedCheckpointBindings {
+            checkpoint_id: plan.checkpoint_id,
+            source_rank: plan.source_rank,
+            hit_blocks: plan.hit_blocks,
+            hit_tokens: plan.hit_tokens,
+            peer_page_tables,
+            peer_snapshot_slots,
+            dma_ops,
+            dma_bytes,
+        })
+    })();
 
+    let Err(err) = result else {
+        return result;
+    };
+    let mut safe_to_release = vec![true; w];
+    let mut first_drain_err = None;
     for (rank, &stream) in streams.iter().enumerate() {
-        if rank != plan.source_rank {
-            backend.stream_sync(rank, stream)?;
+        if dirty_streams[rank] && !synced_ok[rank] {
+            if let Err(drain_err) = backend.stream_sync(rank, stream) {
+                safe_to_release[rank] = false;
+                if first_drain_err.is_none() {
+                    first_drain_err = Some((rank, drain_err));
+                }
+            }
         }
     }
-
-    let mut peer_page_tables = BTreeMap::new();
-    for (rank, maybe_stage) in stages.into_iter().enumerate() {
-        let Some(stage) = maybe_stage else {
-            continue;
-        };
-        let pages = match stage.into_complete() {
-            Ok(pages) => pages,
-            Err(idx) => {
-                bail!("incomplete hydrated page table for rank {rank}: missing block {idx}")
-            }
-        };
-        peer_page_tables.insert(rank, pages);
+    for &(rank, page_id) in allocated_pages.iter().rev() {
+        if safe_to_release.get(rank).copied().unwrap_or(false) {
+            free_page(rank, page_id);
+        }
     }
-
-    Ok(HydratedCheckpointBindings {
-        checkpoint_id: plan.checkpoint_id,
-        source_rank: plan.source_rank,
-        hit_blocks: plan.hit_blocks,
-        hit_tokens: plan.hit_tokens,
-        peer_page_tables,
-        peer_snapshot_slots,
-        dma_ops,
-        dma_bytes,
-    })
+    for &(rank, digest, phys_page_id) in pinned_blocks.iter().rev() {
+        if safe_to_release.get(rank).copied().unwrap_or(false) {
+            unpin_cached_block(rank, digest, phys_page_id);
+        }
+    }
+    if let Some((rank, drain_err)) = first_drain_err {
+        return Err(drain_err.context(format!(
+            "checkpoint hydration withheld rollback on rank {rank} after: {err:#}"
+        )));
+    }
+    Err(err)
 }
 
 /// Construct a [`PeerRankMemory`] from a rank's live mapped KV planes,
@@ -2072,6 +2232,7 @@ pub(crate) fn peer_rank_memory_from_plan(
 
 #[cfg(test)]
 pub(crate) mod test_vram {
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
@@ -2083,6 +2244,9 @@ pub(crate) mod test_vram {
     pub(crate) struct MockVramPeerBackend {
         regions: Mutex<Vec<MockRegion>>,
         peer_copies: AtomicUsize,
+        peer_copy_attempts: Mutex<HashMap<usize, usize>>,
+        peer_copy_fail_after: Mutex<HashMap<usize, usize>>,
+        stream_sync_ranks: Mutex<Vec<usize>>,
         htod_copies: AtomicUsize,
         htod_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     }
@@ -2128,6 +2292,9 @@ pub(crate) mod test_vram {
             Self {
                 regions: Mutex::new(regions),
                 peer_copies: AtomicUsize::new(0),
+                peer_copy_attempts: Mutex::new(HashMap::new()),
+                peer_copy_fail_after: Mutex::new(HashMap::new()),
+                stream_sync_ranks: Mutex::new(Vec::new()),
                 htod_copies: AtomicUsize::new(0),
                 htod_hook: Mutex::new(None),
             }
@@ -2135,6 +2302,22 @@ pub(crate) mod test_vram {
 
         pub(crate) fn peer_copy_count(&self) -> usize {
             self.peer_copies.load(Ordering::Relaxed)
+        }
+
+        pub(crate) fn fail_peer_copies_after(&self, rank: usize, copies: usize) {
+            self.peer_copy_fail_after
+                .lock()
+                .unwrap()
+                .insert(rank, copies);
+        }
+
+        pub(crate) fn stream_sync_count_for_rank(&self, rank: usize) -> usize {
+            self.stream_sync_ranks
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&synced_rank| synced_rank == rank)
+                .count()
         }
 
         pub(crate) fn htod_copy_count(&self) -> usize {
@@ -2212,6 +2395,22 @@ pub(crate) mod test_vram {
             ensure!(dst_va != 0 && src_va != 0 && dst_ctx != 0 && src_ctx != 0);
             if bytes == 0 {
                 return Ok(());
+            }
+            let attempt = {
+                let mut attempts = self.peer_copy_attempts.lock().unwrap();
+                let entry = attempts.entry(dst_rank).or_insert(0);
+                let attempt = *entry;
+                *entry += 1;
+                attempt
+            };
+            if self
+                .peer_copy_fail_after
+                .lock()
+                .unwrap()
+                .get(&dst_rank)
+                .is_some_and(|&copies| attempt >= copies)
+            {
+                anyhow::bail!("injected peer copy failure on rank {dst_rank} at attempt {attempt}");
             }
             self.peer_copies.fetch_add(1, Ordering::Relaxed);
             let payload = self.read_bytes(src_ctx, src_va, bytes);
@@ -2316,7 +2515,8 @@ pub(crate) mod test_vram {
             Ok(())
         }
 
-        fn stream_sync(&self, _rank: usize, _stream: u64) -> Result<()> {
+        fn stream_sync(&self, rank: usize, _stream: u64) -> Result<()> {
+            self.stream_sync_ranks.lock().unwrap().push(rank);
             Ok(())
         }
 
@@ -2736,6 +2936,8 @@ mod tests {
                 next_page[r] += 1;
                 Ok(p)
             },
+            |_rank, _digest, _phys_page_id| {},
+            |_rank, _page_id| {},
         )
         .unwrap();
 
@@ -3820,6 +4022,7 @@ mod tests {
         let handle_ref = Phase1MirrorHandle {
             pinned_blocks: handle.pinned_blocks.clone(),
             allocated_phase1: handle.allocated_phase1.clone(),
+            mirror_streams: handle.mirror_streams.clone(),
             phase1_ops: handle.phase1_ops,
             phase1_bytes: handle.phase1_bytes,
         };
@@ -3870,6 +4073,7 @@ mod tests {
         let handle_e2 = Phase1MirrorHandle {
             pinned_blocks: handle_e1.pinned_blocks.clone(),
             allocated_phase1: handle_e1.allocated_phase1.clone(),
+            mirror_streams: handle_e1.mirror_streams.clone(),
             phase1_ops: handle_e1.phase1_ops,
             phase1_bytes: handle_e1.phase1_bytes,
         };
@@ -3984,6 +4188,8 @@ mod tests {
                 np_opt[r] += 1;
                 Ok(p)
             },
+            |_rank, _digest, _phys_page_id| {},
+            |_rank, _page_id| {},
         )
         .unwrap();
         let h_ref = legacy_execute_checkpoint_hydration(
@@ -4085,15 +4291,19 @@ mod tests {
             next_page: [u32; 4],
             freed_pages: Vec<(usize, u32)>,
             unpinned_blocks: Vec<(usize, BlockDigest, u32)>,
+            active_pins: usize,
+            active_pages: usize,
         }
 
         impl PeerMirrorResources for TrackingAllocResources {
             fn pin_cached_block(&mut self, _dst_rank: usize, digest: BlockDigest) -> Result<u32> {
+                self.active_pins += 1;
                 Ok(u32::from_le_bytes([
                     digest[0], digest[1], digest[2], digest[3],
                 ]))
             }
             fn unpin_cached_block(&mut self, dst_rank: usize, digest: BlockDigest, page_id: u32) {
+                self.active_pins -= 1;
                 self.unpinned_blocks.push((dst_rank, digest, page_id));
             }
             fn alloc_page(&mut self, dst_rank: usize) -> Result<u32> {
@@ -4104,9 +4314,11 @@ mod tests {
                 }
                 let p = self.next_page[dst_rank];
                 self.next_page[dst_rank] += 1;
+                self.active_pages += 1;
                 Ok(p)
             }
             fn free_page(&mut self, dst_rank: usize, page_id: u32) {
+                self.active_pages -= 1;
                 self.freed_pages.push((dst_rank, page_id));
             }
         }
@@ -4115,6 +4327,7 @@ mod tests {
         let clone_handle = |h: &Phase1MirrorHandle| Phase1MirrorHandle {
             pinned_blocks: h.pinned_blocks.clone(),
             allocated_phase1: h.allocated_phase1.clone(),
+            mirror_streams: h.mirror_streams.clone(),
             phase1_ops: h.phase1_ops,
             phase1_bytes: h.phase1_bytes,
         };
@@ -4123,14 +4336,20 @@ mod tests {
 
         // 1. Phase-2b delta/tail allocation failure: error chain and full cleanup
         // (allocated_delta + surviving_pinned + surviving_phase1) must match verbatim.
+        let initial_pins = template_handle.pinned_blocks.len();
+        let initial_pages = template_handle.allocated_phase1.len();
         let mut res_opt = TrackingAllocResources {
             fail_on_alloc_idx: 3,
             next_page: [500; 4],
+            active_pins: initial_pins,
+            active_pages: initial_pages,
             ..Default::default()
         };
         let mut res_ref = TrackingAllocResources {
             fail_on_alloc_idx: 3,
             next_page: [500; 4],
+            active_pins: initial_pins,
+            active_pages: initial_pages,
             ..Default::default()
         };
         let err_opt = commit_phase2_mirror_live(
@@ -4177,6 +4396,8 @@ mod tests {
             res_opt.unpinned_blocks.len(),
             template_handle.pinned_blocks.len()
         );
+        assert_eq!(res_opt.active_pins, 0);
+        assert_eq!(res_opt.active_pages, 0);
 
         // 2. Phase-2b `state_bytes != row_bytes` mismatch must fail with identical error.
         let mut bad_plan = plan.clone();
@@ -4185,11 +4406,15 @@ mod tests {
         let mut ok_res_opt = TrackingAllocResources {
             fail_on_alloc_idx: usize::MAX,
             next_page: [500; 4],
+            active_pins: initial_pins,
+            active_pages: initial_pages,
             ..Default::default()
         };
         let mut ok_res_ref = TrackingAllocResources {
             fail_on_alloc_idx: usize::MAX,
             next_page: [500; 4],
+            active_pins: initial_pins,
+            active_pages: initial_pages,
             ..Default::default()
         };
         let state_err_opt = commit_phase2_mirror_live(
@@ -4225,6 +4450,254 @@ mod tests {
                 .contains("Phase-2b state copy bytes"),
             "unexpected state_bytes error: {state_err_opt:#}"
         );
+        assert_eq!(
+            ok_res_opt.active_pins, 0,
+            "failed live commit must release all cached-block pins"
+        );
+        assert_eq!(
+            ok_res_opt.active_pages, 0,
+            "failed live commit must free Phase-1 and Phase-2b delta pages"
+        );
+    }
+
+    #[test]
+    fn commit_phase2_mirror_error_paths_release_all_resources() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct TrackingResources {
+            next_page: [u32; 4],
+            active_pins: usize,
+            active_pages: usize,
+            log: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl PeerMirrorResources for TrackingResources {
+            fn pin_cached_block(&mut self, _rank: usize, _digest: BlockDigest) -> Result<u32> {
+                self.active_pins += 1;
+                Ok(70)
+            }
+            fn unpin_cached_block(&mut self, _rank: usize, _digest: BlockDigest, _phys: u32) {
+                self.active_pins -= 1;
+                self.log.borrow_mut().push("release:unpin".to_string());
+            }
+            fn alloc_page(&mut self, rank: usize) -> Result<u32> {
+                let p = self.next_page[rank];
+                self.next_page[rank] += 1;
+                self.active_pages += 1;
+                Ok(p)
+            }
+            fn free_page(&mut self, _rank: usize, _phys: u32) {
+                self.active_pages -= 1;
+                self.log.borrow_mut().push("release:free".to_string());
+            }
+        }
+
+        struct TrackingBackend {
+            fail_wait_rank: Option<usize>,
+            log: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl PeerCopyBackend for TrackingBackend {
+            fn copy_peer_async(
+                &self,
+                _dst_rank: usize,
+                _stream: u64,
+                _dst_va: u64,
+                _dst_ctx: u64,
+                _src_va: u64,
+                _src_ctx: u64,
+                _bytes: usize,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn copy_dtod_async(
+                &self,
+                _rank: usize,
+                _stream: u64,
+                _dst_va: u64,
+                _src_va: u64,
+                _bytes: usize,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn copy_htod_async(
+                &self,
+                _dst_rank: usize,
+                _stream: u64,
+                _dst_va: u64,
+                _dst_ctx: u64,
+                _src_host_va: u64,
+                _bytes: usize,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn stream_sync(&self, rank: usize, stream: u64) -> Result<()> {
+                self.log.borrow_mut().push(format!("sync:{rank}:{stream}"));
+                Ok(())
+            }
+            fn event_record(&self, _rank: usize, _event: u64, _stream: u64) -> Result<()> {
+                Ok(())
+            }
+            fn stream_wait_event(&self, rank: usize, _stream: u64, _event: u64) -> Result<()> {
+                if self.fail_wait_rank == Some(rank) {
+                    bail!("simulated Phase-1 event wait failure on rank {rank}");
+                }
+                Ok(())
+            }
+        }
+
+        let memory = synthetic_memory(4, 256, 16);
+        let geom = memory.transfer_geometry(128);
+        let digests = vec![digest(1), digest(2)];
+        let mut cached_sets: Vec<BTreeSet<BlockDigest>> = vec![BTreeSet::new(); 4];
+        cached_sets[1].insert(digests[0]);
+        let lanes = vec![WideLaneSnapshot {
+            lane_id: 77,
+            owner_rank: 0,
+            owner_slot: 0,
+            consumed_tokens: 2 * 128 + 17,
+            pending_token: Some(9),
+            penalties_active: false,
+            block_digests: digests,
+            page_ids: vec![11, 12, 13],
+        }];
+        let plan = plan_wide_to_narrow(&lanes, 4, &cached_sets, &[100; 4], 8, geom).unwrap();
+        assert!(!plan.phase1_cached_page_binds.is_empty());
+        assert!(!plan.phase2_tail_page_copies.is_empty());
+
+        // 1. Phase-2b state mismatch after Phase-2b copies were enqueued: the
+        // guard must drain both Phase-1 mirror and Phase-2 compute streams
+        // before releasing pins/pages.
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let backend = TrackingBackend {
+            fail_wait_rank: None,
+            log: Rc::clone(&log),
+        };
+        let mut resources = TrackingResources {
+            next_page: [60; 4],
+            active_pins: 0,
+            active_pages: 0,
+            log: Rc::clone(&log),
+        };
+        let handle = begin_phase1_mirror(
+            &plan,
+            &memory,
+            &[1, 2, 3, 4],
+            &[11, 12, 13, 14],
+            &backend,
+            &mut resources,
+        )
+        .unwrap();
+        assert!(resources.active_pins > 0);
+        assert!(resources.active_pages > 0);
+
+        let mut bad_plan = plan.clone();
+        bad_plan.phase2_state_copies[0].state_bytes += 64;
+        let err = commit_phase2_mirror(
+            handle,
+            &bad_plan,
+            &memory,
+            128,
+            &[21, 22, 23, 24],
+            &[11, 12, 13, 14],
+            &backend,
+            &mut resources,
+            || Ok(()),
+        )
+        .expect_err("state_bytes mismatch must fail");
+        assert!(
+            err.to_string().contains("Phase-2b state copy bytes"),
+            "unexpected state_bytes error: {err:#}"
+        );
+        assert_eq!(
+            resources.active_pins, 0,
+            "failed Phase-2 commit must release all cached-block pins"
+        );
+        assert_eq!(
+            resources.active_pages, 0,
+            "failed Phase-2 commit must free Phase-1 and later-allocated pages"
+        );
+        {
+            let log = log.borrow();
+            let first_release = log
+                .iter()
+                .position(|entry| entry.starts_with("release:"))
+                .unwrap_or_else(|| panic!("expected resource release in log: {log:?}"));
+            let last_sync = log
+                .iter()
+                .rposition(|entry| entry.starts_with("sync:"))
+                .unwrap_or_else(|| panic!("expected stream drain in log: {log:?}"));
+            assert!(
+                last_sync < first_release,
+                "all streams must drain before any release: {log:?}"
+            );
+            assert!(
+                log[..first_release].iter().any(|e| e == "sync:0:1"),
+                "Phase-1 mirror stream 0 must be drained before release: {log:?}"
+            );
+        }
+
+        // 2. Early Phase-1 event-wait failure: mirror streams must still be
+        // drained before Phase-1 pins/pages are released.
+        let log2 = Rc::new(RefCell::new(Vec::new()));
+        let backend2 = TrackingBackend {
+            fail_wait_rank: Some(1),
+            log: Rc::clone(&log2),
+        };
+        let mut resources2 = TrackingResources {
+            next_page: [60; 4],
+            active_pins: 0,
+            active_pages: 0,
+            log: Rc::clone(&log2),
+        };
+        let handle2 = begin_phase1_mirror(
+            &plan,
+            &memory,
+            &[1, 2, 3, 4],
+            &[11, 12, 13, 14],
+            &backend2,
+            &mut resources2,
+        )
+        .unwrap();
+        let err2 = commit_phase2_mirror(
+            handle2,
+            &plan,
+            &memory,
+            128,
+            &[21, 22, 23, 24],
+            &[11, 12, 13, 14],
+            &backend2,
+            &mut resources2,
+            || Ok(()),
+        )
+        .expect_err("simulated event wait failure must fail");
+        assert!(
+            err2.to_string()
+                .contains("simulated Phase-1 event wait failure"),
+            "unexpected event wait error: {err2:#}"
+        );
+        assert_eq!(resources2.active_pins, 0);
+        assert_eq!(resources2.active_pages, 0);
+        {
+            let log = log2.borrow();
+            let first_release = log
+                .iter()
+                .position(|entry| entry.starts_with("release:"))
+                .unwrap_or_else(|| panic!("expected resource release in log: {log:?}"));
+            let last_sync = log
+                .iter()
+                .rposition(|entry| entry.starts_with("sync:"))
+                .unwrap_or_else(|| panic!("expected stream drain in log: {log:?}"));
+            assert!(
+                last_sync < first_release,
+                "all streams must drain before any release: {log:?}"
+            );
+            assert!(
+                log[..first_release].iter().any(|e| e == "sync:0:1"),
+                "failed Phase-1 event wait must still drain mirror stream 0: {log:?}"
+            );
+        }
     }
 
     #[test]
@@ -4238,6 +4711,7 @@ mod tests {
         let clone_handle = |h: &Phase1MirrorHandle| Phase1MirrorHandle {
             pinned_blocks: h.pinned_blocks.clone(),
             allocated_phase1: h.allocated_phase1.clone(),
+            mirror_streams: h.mirror_streams.clone(),
             phase1_ops: h.phase1_ops,
             phase1_bytes: h.phase1_bytes,
         };
@@ -4387,6 +4861,8 @@ mod tests {
                         np[r] += 1;
                         Ok(p)
                     },
+                    |_rank, _digest, _phys_page_id| {},
+                    |_rank, _page_id| {},
                 )
                 .unwrap();
                 acc = acc.wrapping_add(out.dma_ops + out.peer_page_tables.len());
@@ -4508,4 +4984,6 @@ mod tests {
             base_us[1] / opt_us[1]
         );
     }
+
+    mod wave2_tests;
 }

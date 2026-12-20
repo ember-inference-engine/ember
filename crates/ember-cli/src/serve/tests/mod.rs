@@ -8,6 +8,7 @@ use std::time::Duration;
 mod admission;
 mod admission_spans;
 mod alloc_probe;
+pub(super) use self::alloc_probe::count_allocations;
 mod arm_calibration;
 mod batch_prep_cost;
 mod budget;

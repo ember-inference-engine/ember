@@ -317,16 +317,24 @@ pub(super) fn lane_in_progress(lane: &Live) -> bool {
 /// Total uncached prompt tokens still remaining across this lane's pending
 /// EP-collective prefill rungs (matching `lane_prefill_progress` bit-for-bit).
 #[inline]
-pub(super) fn lane_remaining_tokens(
+fn lane_remaining_tokens(lane: &Live, next_report: &crate::contract_stage::Report) -> usize {
+    lane_remaining_tokens_at(lane, next_report, 0)
+}
+
+/// Packed lookahead reads a future report before the live cursor advances.
+/// Count work from that same report, excluding the chunk already in flight.
+#[inline]
+pub(super) fn lane_remaining_tokens_at(
     lane: &Live,
     next_report: &crate::contract_stage::Report,
+    step_offset: usize,
 ) -> usize {
     let Some((reports, next)) = lane_reports_and_next(lane) else {
         return next_report
             .prompt_end
             .saturating_sub(next_report.prompt_start);
     };
-    let clamped_next = next.min(reports.len());
+    let clamped_next = next.saturating_add(step_offset).min(reports.len());
     // When only the current rung remains, `&reports[clamped_next]` is
     // `next_report`, so both branches yield `prompt_end - prompt_start`.
     if clamped_next + 1 == reports.len() {
@@ -625,17 +633,26 @@ impl Serving {
             packed_ctx,
         );
         let want_single = packed.trigger.is_none() || (continuous && hetero_cap > 0);
-        if !want_single && continuous && hetero_cap == 0 && self.prefill_batch == PrefillBatch::Auto
-        {
-            // Only the first pending collective native graph: select the exact
-            // lane that execution will run on that graph so priced tokens match
-            // launch (skipping leading non-collective `init*`/`restore*` lanes).
-            let first_graph = lives
-                .iter()
-                .filter(|lane| !lane.done)
-                .filter_map(next_prefill_report)
-                .find(|(r, _)| self.is_dp_ep_collective_graph(&r.graph))
-                .map(|(r, _)| r.graph.clone());
+        if !want_single && continuous {
+            // A packed trigger suppresses single offers, not the wait of lanes
+            // outside the selected cohorts. Age those lanes even when the
+            // fused pass has no coexec or CP offers to collect.
+            let graph_index = self.dp_ep_graph_index();
+            let mut first_graph = None;
+            for lane in lives.iter().filter(|lane| !lane.done) {
+                let Some((r, _)) = next_prefill_report(lane) else {
+                    continue;
+                };
+                if graph_index.is_collective(&r.graph) {
+                    prefill_first_seen
+                        .entry(lane.lane_uid)
+                        .or_insert(prefill_epoch_step);
+                    if first_graph.is_none() && self.prefill_batch == PrefillBatch::Auto {
+                        first_graph = Some(r.graph.clone());
+                    }
+                }
+            }
+            // Auto can also serve the packed owner on its first native graph.
             if let Some(graph) = first_graph {
                 let ctx =
                     PrefillSelectContext::continuous_with(prefill_first_seen, prefill_epoch_step);
@@ -3984,7 +4001,8 @@ pub(super) mod tests {
             continuous,
             packed_ctx,
         );
-        if packed.trigger.is_none() || (continuous && hetero_cap > 0) {
+        let want_single = packed.trigger.is_none() || (continuous && hetero_cap > 0);
+        if want_single {
             let mut out: Vec<DpEpPrefillCandidate> = Vec::new();
             let mut waits: Vec<u32> = Vec::new();
             let mut best_ranks: Vec<Option<NativeLaneRank>> = Vec::new();
@@ -4085,7 +4103,18 @@ pub(super) mod tests {
             }
             report.prefill_candidates = out;
             report.prefill_candidate_waits = waits;
-        } else if continuous && hetero_cap == 0 && serving.prefill_batch == PrefillBatch::Auto {
+        } else if continuous {
+            for lane in lives.iter().filter(|lane| !lane.done) {
+                if next_prefill_report(lane)
+                    .is_some_and(|(r, _)| serving.is_dp_ep_collective_graph(&r.graph))
+                {
+                    prefill_first_seen
+                        .entry(lane.lane_uid)
+                        .or_insert(prefill_epoch_step);
+                }
+            }
+        }
+        if !want_single && continuous && serving.prefill_batch == PrefillBatch::Auto {
             let first_graph = lives
                 .iter()
                 .filter(|lane| !lane.done)

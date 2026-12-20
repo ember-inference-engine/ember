@@ -113,6 +113,18 @@ pub struct Queue<T> {
     pending: VecDeque<(Instant, T)>,
 }
 
+/// Whether `lanes` names every integer in `0..expected` exactly once.
+fn complete_lane_set(lanes: &mut [usize], expected: usize) -> bool {
+    if expected == 0 || lanes.len() != expected {
+        return false;
+    }
+    if lanes.iter().any(|&lane| lane >= expected) {
+        return false;
+    }
+    lanes.sort_unstable();
+    lanes.windows(2).all(|pair| pair[0] != pair[1])
+}
+
 impl<T> Default for Queue<T> {
     fn default() -> Self {
         Self::new()
@@ -126,8 +138,19 @@ impl<T> Queue<T> {
         }
     }
 
+    /// Insert keeping the queue ordered by arrival stamp (stable for equal
+    /// stamps). Concurrent pipelined reader threads stamp `enqueued_at` before
+    /// sending, so their sends can reach the dispatch loop out of stamp order;
+    /// appending blindly would put a newer job at the head, letting it launch
+    /// ahead of an older arrival and extending or shortening the settle/hold
+    /// deadlines from the wrong stamps.
     pub fn push(&mut self, at: Instant, item: T) {
-        self.pending.push_back((at, item));
+        let pos = self
+            .pending
+            .iter()
+            .rposition(|(existing, _)| *existing <= at)
+            .map_or(0, |index| index + 1);
+        self.pending.insert(pos, (at, item));
     }
 
     #[cfg(test)]
@@ -153,31 +176,40 @@ impl<T> Queue<T> {
     }
 
     /// Remove every item whose group key is `id`, but only when the queue
-    /// already holds exactly `expected` of them. Leaving the queue untouched on
-    /// a short wave is what lets the dispatcher wait for the rest without
-    /// re-stamping arrivals.
+    /// already holds exactly `expected` of them and every lane in
+    /// `0..expected` appears once. Leaving the queue untouched on a short wave
+    /// is what lets the dispatcher wait for the rest without re-stamping
+    /// arrivals.
     ///
     /// A group larger than `expected` is not a wave this build formed (two
-    /// fronts sharing one id, or a duplicate lane); it is left queued so the
-    /// caller can fail closed instead of slicing a lane set by luck.
+    /// fronts sharing one id, or a duplicate lane), and a group whose full
+    /// count still repeats one lane (or names one outside `0..expected`) is
+    /// equally malformed: it is left queued so the caller can fail closed
+    /// instead of slicing a lane set by luck.
     pub fn take_group(
         &mut self,
         id: u64,
         expected: usize,
-        key: impl Fn(&T) -> Option<u64>,
+        key: impl Fn(&T) -> Option<(u64, usize)>,
     ) -> Option<Vec<(Instant, T)>> {
-        let count = self
-            .pending
-            .iter()
-            .filter(|(_, item)| key(item) == Some(id))
-            .count();
-        if expected == 0 || count != expected {
+        if expected == 0 {
+            return None;
+        }
+        let mut lanes = Vec::new();
+        for (_, item) in &self.pending {
+            if let Some((item_id, lane)) = key(item) {
+                if item_id == id {
+                    lanes.push(lane);
+                }
+            }
+        }
+        if !complete_lane_set(&mut lanes, expected) {
             return None;
         }
         let mut taken = Vec::with_capacity(expected);
         let mut rest = VecDeque::with_capacity(self.pending.len() - expected);
         for (at, item) in self.pending.drain(..) {
-            if key(&item) == Some(id) {
+            if key(&item).is_some_and(|(item_id, _)| item_id == id) {
                 taken.push((at, item));
             } else {
                 rest.push_back((at, item));
@@ -185,6 +217,29 @@ impl<T> Queue<T> {
         }
         self.pending = rest;
         Some(taken)
+    }
+
+    /// Whether `id`'s queued items are exactly the announced lane set: one
+    /// item for every lane in `0..expected`, with no duplicate or out-of-range
+    /// lane id. `take_group` remains the atomic removal seam.
+    pub fn group_lanes_valid(
+        &self,
+        id: u64,
+        expected: usize,
+        key: impl Fn(&T) -> Option<(u64, usize)>,
+    ) -> bool {
+        if expected == 0 {
+            return false;
+        }
+        let mut lanes = Vec::new();
+        for (_, item) in &self.pending {
+            if let Some((item_id, lane)) = key(item) {
+                if item_id == id {
+                    lanes.push(lane);
+                }
+            }
+        }
+        complete_lane_set(&mut lanes, expected)
     }
 
     /// How many queued items belong to `id`. Diagnostic only; `take_group`
@@ -724,6 +779,61 @@ mod tests {
         );
     }
 
+    /// Two concurrent pipelined readers can stamp `enqueued_at` in one order
+    /// and reach the queue in the other. The queue must still order by arrival
+    /// stamp: the older job launches first, and the settle/hold deadlines use
+    /// the true oldest and newest stamps.
+    #[test]
+    fn out_of_order_enqueue_keeps_arrival_order_and_oldest_wait() {
+        let policy = Policy::fixed(2_000, 10_000);
+        let base = Instant::now();
+        let mut queue = Queue::new();
+        queue.push(at(base, 100), "newer");
+        queue.push(at(base, 0), "older");
+        match queue.next(at(base, 2_050), 4, policy, true) {
+            Launch::WaitUntil(deadline) => {
+                assert_eq!(
+                    deadline,
+                    at(base, 2_100),
+                    "settle is measured from the newest stamp, not the queue back"
+                );
+            }
+            other => panic!("expected the queue to wait for the settle window, got {other:?}"),
+        }
+        match queue.next(at(base, 2_100), 4, policy, true) {
+            Launch::Now {
+                items,
+                queued,
+                waited,
+            } => {
+                assert_eq!(items, vec!["older", "newer"], "arrival order is FIFO");
+                assert_eq!(queued, 0);
+                assert_eq!(
+                    waited,
+                    Duration::from_micros(2_100),
+                    "the wait belongs to the oldest arrival, not the queue head"
+                );
+            }
+            other => panic!("expected the cohort at the settle deadline, got {other:?}"),
+        }
+    }
+
+    /// Equal arrival stamps keep their insertion order; the sorted push must
+    /// not reorder a same-instant cohort.
+    #[test]
+    fn equal_arrival_stamps_preserve_insertion_order() {
+        let policy = Policy::fixed(0, 0);
+        let base = Instant::now();
+        let mut queue = Queue::new();
+        for item in ["a", "b", "c"] {
+            queue.push(base, item);
+        }
+        match queue.next(base, 3, policy, false) {
+            Launch::Now { items, .. } => assert_eq!(items, vec!["a", "b", "c"]),
+            other => panic!("expected an immediate launch, got {other:?}"),
+        }
+    }
+
     /// Admission is content-blind: a full wave launches even when one job will be
     /// refused later by handle_batch; splitting to avoid a refusal is not allowed.
     #[test]
@@ -743,6 +853,34 @@ mod tests {
         }
     }
 
+    /// A full-count group with a repeated lane (or a lane outside the announced
+    /// range) is still not a wave this build formed. It must not be taken, and
+    /// `group_lanes_valid` must report it invalid even though the count matches.
+    #[test]
+    fn take_group_refuses_duplicate_or_out_of_range_lanes_with_a_full_count() {
+        let base = Instant::now();
+        let key = |job: &(u64, usize)| Some((job.0, job.1));
+        let mut queue = Queue::new();
+        queue.push(at(base, 0), (9u64, 0usize));
+        queue.push(at(base, 10), (9u64, 0usize));
+        assert!(
+            queue.take_group(9, 2, key).is_none(),
+            "lane 0 twice must not stand in for lanes 0 and 1"
+        );
+        assert!(!queue.group_lanes_valid(9, 2, key));
+        assert_eq!(queue.len(), 2, "the malformed group stays queued");
+
+        let mut queue = Queue::new();
+        queue.push(at(base, 0), (10u64, 0usize));
+        queue.push(at(base, 10), (10u64, 2usize));
+        assert!(
+            queue.take_group(10, 2, key).is_none(),
+            "lane 2 is outside the announced two-lane range"
+        );
+        assert!(!queue.group_lanes_valid(10, 2, key));
+        assert_eq!(queue.len(), 2, "the malformed group stays queued");
+    }
+
     /// A wave is removed atomically only when every lane is queued; a short
     /// wave leaves the queue byte-for-byte untouched so the dispatcher can wait
     /// without re-stamping arrivals.
@@ -754,11 +892,15 @@ mod tests {
         queue.push(at(base, 10), (8u64, 0usize));
         queue.push(at(base, 20), (7u64, 1usize));
         let key = |job: &(u64, usize)| Some(job.0);
-        assert!(queue.take_group(7, 3, key).is_none(), "two of three lanes");
+        let lane_key = |job: &(u64, usize)| Some((job.0, job.1));
+        assert!(
+            queue.take_group(7, 3, lane_key).is_none(),
+            "two of three lanes"
+        );
         assert_eq!(queue.group_len(7, key), 2);
         assert_eq!(queue.len(), 3, "a short wave is left untouched");
         let taken = queue
-            .take_group(7, 2, key)
+            .take_group(7, 2, lane_key)
             .expect("exactly the queued count is a complete group");
         assert_eq!(
             taken.iter().map(|(_, job)| job.1).collect::<Vec<_>>(),
@@ -770,7 +912,7 @@ mod tests {
         for lane in 0..3 {
             queue.push(at(base, 30 + lane as u64), (9u64, lane));
         }
-        let taken = queue.take_group(9, 3, key).expect("the full wave");
+        let taken = queue.take_group(9, 3, lane_key).expect("the full wave");
         let lanes: Vec<usize> = taken.iter().map(|(_, job)| job.1).collect();
         assert_eq!(lanes, vec![0, 1, 2]);
         assert_eq!(queue.len(), 1);
@@ -789,12 +931,15 @@ mod tests {
         // Wave ids start at 1; 0 is this test's untagged marker. The same key
         // shape serves the scan and `take_group`.
         let key = |job: &(u64, usize)| (job.0 != 0).then_some(job.0);
+        let lane_key = |job: &(u64, usize)| (job.0 != 0).then_some((job.0, job.1));
         assert_eq!(
             queue.oldest_matching(key),
             Some((at(base, 10), 7)),
             "the scan skips the untagged head, not the group"
         );
-        let taken = queue.take_group(7, 2, key).expect("the complete group");
+        let taken = queue
+            .take_group(7, 2, lane_key)
+            .expect("the complete group");
         assert_eq!(
             taken.iter().map(|(_, job)| job.1).collect::<Vec<_>>(),
             vec![1, 0],
@@ -822,7 +967,7 @@ mod tests {
         for lane in 0..4 {
             queue.push(at(base, 0), (9u64, lane));
         }
-        let key = |job: &(u64, usize)| Some(job.0);
+        let key = |job: &(u64, usize)| Some((job.0, job.1));
         assert!(queue.take_group(9, 3, key).is_none());
         assert_eq!(queue.len(), 4);
     }

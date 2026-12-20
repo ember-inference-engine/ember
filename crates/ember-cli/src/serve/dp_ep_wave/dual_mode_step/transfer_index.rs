@@ -6,7 +6,7 @@ use super::*;
 pub(super) const INLINE_BITSET_WORDS: usize = 64;
 pub(super) const TRANSFER_RING_DENSE_LIMIT: usize = 65_536;
 pub(super) const TRANSFER_ALIAS_PAGE_DENSE_LIMIT: usize = 262_144;
-pub(super) const UNIQUE_PAGE_DENSE_LIMIT: usize = 262_144;
+pub(super) const UNIQUE_PAGE_DENSE_LIMIT: usize = 1 << 20;
 pub(super) const UNIQUE_PAGE_RETAIN_CAP: usize = 8_192;
 pub(super) const UNIQUE_PAGE_SHRINK_STREAK: u32 = 32;
 pub(super) const UNIQUE_PAGE_OVERFLOW_RETAIN_CAP: usize = 4_096;
@@ -447,18 +447,12 @@ impl LivePhysicalSlotIndex {
 /// [`unique_active_lane_pages`].
 ///
 /// # Per-thread retention bound
-/// - `gens` grows lazily by powers of two up to `UNIQUE_PAGE_DENSE_LIMIT`
-///   (`262,144 × 4 B = 1 MiB` peak per calling thread) and shrinks back to
-///   `UNIQUE_PAGE_RETAIN_CAP` (`8,192 × 4 B = 32 KiB`) only after
-///   `UNIQUE_PAGE_SHRINK_STREAK` (`32`) consecutive calls whose observed peak
-///   dense page ID stays below `8,192`. A rank thread pool that intermittently
-///   touches high page IDs (`>= 8,192`) therefore keeps up to `~1 MiB` per
-///   calling rank thread resident.
-/// - `overflow` (`HashSet<i32>` for page IDs `>= 262,144`) is cleared and
-///   shrunk back to `UNIQUE_PAGE_OVERFLOW_RETAIN_CAP` (`4,096`) entries on
-///   every call that uses it.
+/// - Each word covers 64 pages and is reset lazily on first touch in a
+///   generation. One million page IDs need at most 256 KiB on 64-bit hosts.
+///   Shrink to 8,192 pages after 32 consecutive small rounds.
+/// - Larger IDs use a hash set shrunk back to 4,096 entries after use.
 pub(super) struct UniquePageScratch {
-    pub(super) gens: Vec<u32>,
+    pub(super) words: Vec<(u32, u64)>,
     pub(super) cur_gen: u32,
     small_streak: u32,
     pub(super) overflow: std::collections::HashSet<i32>,
@@ -467,7 +461,7 @@ pub(super) struct UniquePageScratch {
 impl UniquePageScratch {
     fn new() -> Self {
         Self {
-            gens: Vec::new(),
+            words: Vec::new(),
             cur_gen: 0,
             small_streak: 0,
             overflow: std::collections::HashSet::new(),
@@ -476,7 +470,7 @@ impl UniquePageScratch {
 
     fn count(&mut self, lives: &[lanes::Live]) -> usize {
         if self.cur_gen == u32::MAX {
-            self.gens.fill(0);
+            self.words.fill((0, 0));
             self.cur_gen = 1;
         } else {
             self.cur_gen += 1;
@@ -495,18 +489,21 @@ impl UniquePageScratch {
                 }
                 let pu = p as usize;
                 if pu < UNIQUE_PAGE_DENSE_LIMIT {
-                    if pu >= self.gens.len() {
-                        let next_len = (pu + 1)
-                            .next_power_of_two()
-                            .clamp(256, UNIQUE_PAGE_DENSE_LIMIT);
-                        self.gens.resize(next_len, 0);
+                    let word = pu >> 6;
+                    if word >= self.words.len() {
+                        self.words
+                            .resize((word + 1).next_power_of_two().max(4), (0, 0));
                     }
-                    if pu > max_dense {
-                        max_dense = pu;
-                    }
-                    if self.gens[pu] != gen {
-                        self.gens[pu] = gen;
+                    max_dense = max_dense.max(pu);
+                    let (stamp, bits) = &mut self.words[word];
+                    let mask = 1u64 << (pu & 63);
+                    if *stamp != gen {
+                        *stamp = gen;
+                        *bits = mask;
                         count += 1;
+                    } else {
+                        count += usize::from(*bits & mask == 0);
+                        *bits |= mask;
                     }
                 } else {
                     used_overflow = true;
@@ -522,11 +519,12 @@ impl UniquePageScratch {
                 self.overflow.shrink_to(UNIQUE_PAGE_OVERFLOW_RETAIN_CAP);
             }
         }
-        if self.gens.capacity() > UNIQUE_PAGE_RETAIN_CAP && max_dense < UNIQUE_PAGE_RETAIN_CAP {
+        const RETAIN_WORDS: usize = UNIQUE_PAGE_RETAIN_CAP / 64;
+        if self.words.capacity() > RETAIN_WORDS && max_dense < UNIQUE_PAGE_RETAIN_CAP {
             self.small_streak = self.small_streak.saturating_add(1);
             if self.small_streak >= UNIQUE_PAGE_SHRINK_STREAK {
-                self.gens.truncate(UNIQUE_PAGE_RETAIN_CAP);
-                self.gens.shrink_to(UNIQUE_PAGE_RETAIN_CAP);
+                self.words.truncate(RETAIN_WORDS);
+                self.words.shrink_to(RETAIN_WORDS);
                 self.small_streak = 0;
             }
         } else {
@@ -542,10 +540,7 @@ thread_local! {
 }
 
 /// Count distinct non-negative KV page IDs held by active lanes using a
-/// generation-stamped TLS dense table (`0..262,144`, peak `1 MiB`/thread,
-/// hysteresis shrink to `8,192` entries = `32 KiB` after `32` consecutive
-/// calls with peak page ID `< 8,192`) with `RandomState` `HashSet` overflow
-/// fallback (retained up to `4,096` entries after overflow calls).
+/// generation-stamped TLS bitmap with sparse overflow (see [`UniquePageScratch`]).
 pub(in crate::serve::dp_ep_wave) fn unique_active_lane_pages(lives: &[lanes::Live]) -> usize {
     if lives.is_empty() {
         return 0;
@@ -1051,6 +1046,16 @@ impl Serving {
         &mut self,
         want_vram_free: usize,
     ) -> usize {
+        #[derive(Default)]
+        struct Slot {
+            parent: Option<i64>,
+            children: usize,
+            entries: usize,
+            blocked: bool,
+            vram: bool,
+        }
+
+        let mut slots: FastSlotMap<Slot> = fast_slot_map(0);
         let mut evicted = 0usize;
         let now_ms = self.cache_now_ms();
         while let Some((vram_free, vram_limit)) = self.kv_pool.as_ref().map(|pool| {
@@ -1065,103 +1070,92 @@ impl Serving {
                 &preparked_buf[..preparked_len],
                 Some(&self.host_tier.prefix_hits),
             );
-            let mut has_child: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
-            let mut active_slots: std::collections::BTreeSet<i64> =
-                std::collections::BTreeSet::new();
-            let mut parent_by_slot: FastU64Map<i64> = fast_u64_map(self.cached.len());
-            let mut vram_slots: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
-            for entry in &self.cached {
-                if let Some(parent) = entry.parent_slot() {
-                    has_child.insert(parent);
-                    parent_by_slot.insert(entry.slot as u64, parent);
-                }
-                if entry.in_use || entry.shared_readers > 0 || entry.row_reuse_inflight {
-                    active_slots.insert(entry.slot);
-                }
-                if entry
-                    .lease
-                    .as_ref()
-                    .is_some_and(|l| l.pages().iter().any(|&p| p < vram_limit))
-                {
-                    vram_slots.insert(entry.slot);
-                }
-            }
-            if vram_slots.is_empty() {
-                break;
-            }
-            let mut blocked_slots = active_slots.clone();
-            for &slot in &active_slots {
-                let mut cur = slot;
-                while let Some(&parent) = parent_by_slot.get(&(cur as u64)) {
-                    if !blocked_slots.insert(parent) {
-                        break;
-                    }
-                    cur = parent;
-                }
-            }
-            let is_idle_leaf = |entry: &CachedPrefix| -> bool {
-                !has_child.contains(&entry.slot) && !active_slots.contains(&entry.slot)
-            };
-            // Pass 1: lowest-priority idle leaf that directly owns >= 1 VRAM page.
-            let mut best_direct: Option<((bool, u8, bool, u8, u64, u64, i64), i64)> = None;
-            for entry in &self.cached {
-                if !is_idle_leaf(entry) || !vram_slots.contains(&entry.slot) {
-                    continue;
-                }
-                let rank = idle_victim_rank_with(entry, now_ms, &evict_ctx);
-                if best_direct.is_none_or(|(cur, _)| rank < cur) {
-                    best_direct = Some((rank, entry.slot));
-                }
-            }
-            let victim_slot = if let Some((_, slot)) = best_direct {
-                Some(slot)
-            } else {
-                // Pass 2: idle leaf whose ancestor chain owns >= 1 VRAM page
-                // (peels Host-VMM child leaves to expose an idle VRAM parent).
-                let mut best_chain: Option<((bool, u8, bool, u8, u64, u64, i64), i64)> = None;
+            // A leaf release only changes child counts. Keep the graph for
+            // the burst, but re-price survivors with the current host context.
+            if slots.is_empty() {
+                slots.reserve(self.cached.len());
+                let mut any_vram = false;
                 for entry in &self.cached {
-                    if !is_idle_leaf(entry) {
-                        continue;
-                    }
-                    let mut cur = entry.parent_slot();
-                    let mut depth = 0usize;
-                    let mut hits_vram_ancestor = false;
-                    while let Some(parent) = cur {
-                        if blocked_slots.contains(&parent) {
-                            break;
-                        }
-                        if vram_slots.contains(&parent) {
-                            hits_vram_ancestor = true;
-                            break;
-                        }
-                        depth += 1;
-                        if depth > self.cached.len() {
-                            break;
-                        }
-                        cur = parent_by_slot.get(&(parent as u64)).copied();
-                    }
-                    if !hits_vram_ancestor {
-                        continue;
-                    }
-                    let rank = idle_victim_rank_with(entry, now_ms, &evict_ctx);
-                    if best_chain.is_none_or(|(cur, _)| rank < cur) {
-                        best_chain = Some((rank, entry.slot));
+                    let node = slots.entry(entry.slot).or_default();
+                    node.entries += 1;
+                    node.vram |= entry
+                        .lease
+                        .as_ref()
+                        .is_some_and(|lease| lease.pages().iter().any(|&p| p < vram_limit));
+                    any_vram |= node.vram;
+                    if let Some(parent) = entry.parent_slot() {
+                        node.parent = Some(parent);
+                        slots.entry(parent).or_default().children += 1;
                     }
                 }
-                best_chain.map(|(_, slot)| slot)
-            };
-            let Some(slot) = victim_slot else {
-                break;
-            };
-            let mut removed = take_with_descendants(&mut self.cached, |entry| entry.slot == slot);
-            if removed.is_empty() {
-                break;
+                if !any_vram {
+                    break;
+                }
+                for entry in &self.cached {
+                    if entry.in_use || entry.shared_readers > 0 || entry.row_reuse_inflight {
+                        let mut cur = Some(entry.slot);
+                        while let Some(slot) = cur {
+                            let node = slots.get_mut(&slot).expect("indexed parent");
+                            if node.blocked {
+                                break;
+                            }
+                            node.blocked = true;
+                            cur = node.parent;
+                        }
+                    }
+                }
             }
+
+            let leaves = self.cached.iter().enumerate().filter(|(_, entry)| {
+                let node = &slots[&entry.slot];
+                node.children == 0 && !node.blocked
+            });
+            let direct = leaves
+                .clone()
+                .filter(|(_, e)| slots[&e.slot].vram)
+                .min_by_key(|(_, e)| idle_victim_rank_with(e, now_ms, &evict_ctx));
+            let victim = direct.or_else(|| {
+                // Only peel a host leaf if it exposes an unblocked VRAM
+                // ancestor. Use each alias's own first edge as before.
+                leaves
+                    .filter(|(_, entry)| {
+                        let mut cur = entry.parent_slot();
+                        for _ in 0..=self.cached.len() {
+                            let Some(parent) = cur else { break };
+                            let node = &slots[&parent];
+                            if node.blocked {
+                                break;
+                            }
+                            if node.vram {
+                                return true;
+                            }
+                            cur = node.parent;
+                        }
+                        false
+                    })
+                    .min_by_key(|(_, e)| idle_victim_rank_with(e, now_ms, &evict_ctx))
+            });
+            let Some((idx, entry)) = victim else { break };
+            let slot = entry.slot;
+            let mut removed = if slots[&slot].entries == 1 {
+                vec![self.cached.remove(idx).expect("selected leaf")]
+            } else {
+                take_with_descendants(&mut self.cached, |entry| entry.slot == slot)
+            };
+            for entry in &removed {
+                if let Some(parent) = entry.parent_slot() {
+                    slots.get_mut(&parent).expect("indexed parent").children -= 1;
+                }
+            }
+            let after_remove = self.cached.epoch();
             self.prefix_hook.evicted();
             self.note_reply_releases(&removed, "idle");
             self.park_policy_victims(&mut removed);
             self.host_tier.prune_prefix_hits(&removed);
             self.clear_released_entries_caused(removed, "idle");
+            if self.cached.epoch() != after_remove {
+                slots.clear();
+            }
             evicted += 1;
         }
         evicted
@@ -1581,7 +1575,7 @@ impl Serving {
     /// Safe to call idempotently on both normal post-barrier completion and
     /// error/unwind teardown.
     pub(super) fn release_phase1_source_hold(&mut self) {
-        if !self.phase1_source_hold.is_active() {
+        if self.abandoned_launch || !self.phase1_source_hold.is_active() {
             return;
         }
         // Clear `active_pages` FIRST so flushing `held_leases` and
@@ -1606,14 +1600,15 @@ impl Serving {
             // Retire any poisoned entries/subtrees whose last reader pin was
             // held by `phase1_source_hold` (e.g. invalidated mid-Phase-1 while
             // `entry.in_use == true`).
-            let mut retired = Vec::new();
-            let count =
-                crate::serve::cache::retire_poisoned_releasing(&mut self.cached, &mut retired);
-            if count != 0 {
-                self.prefix_hook.invalidated(count as u64);
-            }
-            if !retired.is_empty() {
-                self.clear_released_entries(retired);
+            // Even a no-op mutable deque borrow invalidates the ring index.
+            if !self.resident_chain_index.proves_unpoisoned(&self.cached) {
+                let mut retired = Vec::new();
+                let count =
+                    crate::serve::cache::retire_poisoned_releasing(&mut self.cached, &mut retired);
+                if count != 0 {
+                    self.prefix_hook.invalidated(count as u64);
+                    self.clear_released_entries(retired);
+                }
             }
         }
         let held_leases = std::mem::take(&mut self.phase1_source_hold.held_leases);

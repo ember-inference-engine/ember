@@ -559,6 +559,32 @@ fn a_completion_table_wider_than_eight_tokens_is_accepted() {
     assert!(err.to_string().contains("int64 shape [2, 16, 24]"), "{err}");
 }
 
+#[test]
+fn overflowing_concurrency_is_refused_before_power_of_two_panics() {
+    for concurrency in [(1u64 << 63) + 1, u64::MAX] {
+        let mut dir = directory(
+            vec![scheduler_graph("decode1", "decode", 1, 1, 0)],
+            vec![completion_buffer(&[2, 16, 24])],
+        );
+        dir.scheduler.as_mut().expect("scheduler").concurrency = concurrency;
+        let err = validate_completion_geometry(&dir, 8)
+            .expect_err("a concurrency whose next power of two overflows must be refused");
+        assert!(
+            err.to_string().contains("concurrency"),
+            "concurrency {concurrency}: {err}"
+        );
+    }
+    // `1 << 63` is itself a power of two and fits in `u64`, so it must reach
+    // the buffer shape check rather than panicking.
+    let mut dir = directory(
+        vec![scheduler_graph("decode1", "decode", 1, 1, 0)],
+        vec![completion_buffer(&[2, 16, 24])],
+    );
+    dir.scheduler.as_mut().expect("scheduler").concurrency = 1u64 << 63;
+    let err = validate_completion_geometry(&dir, 8).unwrap_err();
+    assert!(err.to_string().contains("completion_records"), "{err}");
+}
+
 fn completion_survival(shape: &[u64]) -> SchedulerBuffer {
     SchedulerBuffer {
         name: "completion_speculative_survival".to_string(),

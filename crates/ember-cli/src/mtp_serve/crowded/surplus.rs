@@ -326,6 +326,9 @@ impl Pricing {
         // eligible distribution with four observations, not the first depth
         // that could consume the budget.
         let binding_depth = budget / lanes + 1;
+        if binding_depth > max_depth {
+            return 1.0;
+        }
         let mut tables = self.tables.borrow_mut();
         if tables.len() < max_depth {
             tables.resize_with(max_depth, Table::default);
@@ -409,5 +412,90 @@ mod mass_tests {
             &mut scratch
         ));
         assert_eq!(sorted, expected);
+    }
+
+    #[test]
+    fn non_binding_factor_avoids_table_allocation_and_slot_turnover_reuses_request_buffers() {
+        use super::super::{Feedback, RoundCalibration};
+        use super::Pricing;
+        use crate::mtp_serve::AcceptanceProfile;
+
+        let mut pricing = Pricing::default();
+        let mut forecast = AcceptanceProfile::default();
+        forecast.observe_round(7, 4, true, 1, None);
+        let wide_conf = [
+            0.95f32, 0.90, 0.85, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55, 0.50, 0.45, 0.40, 0.35, 0.30,
+            0.25,
+        ];
+
+        for step in 0..8u32 {
+            let mut round = RoundCalibration::default();
+            for slot in 0..4usize {
+                let conf_scale = 1.0 - (slot as f32) * 0.08;
+                let row_conf: Vec<f32> = wide_conf.iter().map(|&c| c * conf_scale).collect();
+                pricing.observe(
+                    &mut round,
+                    slot,
+                    1,
+                    &forecast,
+                    Feedback {
+                        confidence: &row_conf,
+                        survival: None,
+                        observed: 10,
+                        accepted: 3 + (slot % 4),
+                        generated_before: step * 4,
+                    },
+                );
+            }
+            pricing.finish(round);
+        }
+
+        // Non-binding query (`binding_depth = 64 / 4 + 1 = 17 > 15`) must return
+        // `1.0` without borrowing or populating `self.tables`.
+        assert_eq!(pricing.factor(15, 4, 64, 1.0), 1.0);
+        assert!(
+            pricing.tables.borrow().is_empty(),
+            "non-binding factor query must not allocate surplus tables"
+        );
+
+        // Slot generation turnover reuses the existing `estimates` and `at` Vec
+        // allocations when the new depth fits within existing capacity, while
+        // resetting all per-depth estimates cleanly.
+        let (est_ptr, at_ptr) = {
+            let req = pricing.requests[0].as_ref().unwrap();
+            (req.estimates.as_ptr(), req.at.as_ptr())
+        };
+        let mut turnover_round = RoundCalibration::default();
+        pricing.observe(
+            &mut turnover_round,
+            0,
+            2,
+            &forecast,
+            Feedback {
+                confidence: &wide_conf[..10],
+                survival: None,
+                observed: 4,
+                accepted: 2,
+                generated_before: 100,
+            },
+        );
+        pricing.finish(turnover_round);
+        {
+            let req = pricing.requests[0].as_ref().unwrap();
+            assert_eq!(req.generation, 2);
+            assert_eq!(req.first_at, 100);
+            assert_eq!(req.estimates.len(), 10);
+            assert_eq!(req.at.len(), 10);
+            assert_eq!(req.estimates.as_ptr(), est_ptr);
+            assert_eq!(req.at.as_ptr(), at_ptr);
+            // Unobserved depths 4..10 stay cold (`weight == 0.0`) after turnover.
+            assert_eq!(req.estimates[4].weight, 0.0);
+        }
+
+        // Binding query matches a cold snapshot rebuild bit-for-bit.
+        let live_factor = pricing.factor(15, 8, 16, 1.0);
+        let cold = Pricing::from_snapshot(&pricing.snapshot());
+        let cold_factor = cold.factor(15, 8, 16, 1.0);
+        assert_eq!(live_factor.to_bits(), cold_factor.to_bits());
     }
 }

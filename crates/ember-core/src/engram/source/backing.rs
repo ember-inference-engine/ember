@@ -609,7 +609,8 @@ impl Backing {
     /// Map `base..base+len` of `file` read-only. The mapping is page aligned,
     /// so an unaligned plane offset maps the bytes before it too. An empty
     /// plane needs no mapping and becomes an empty RAM plane (`mmap` refuses a
-    /// zero length).
+    /// zero length). A declared extent past the current file end is refused
+    /// before `mmap`, because reading such a mapping past EOF raises SIGBUS.
     pub(super) fn map_plane(file: &File, base: u64, len: u64) -> Result<Self> {
         if len == 0 {
             return Ok(Backing::Ram(std::sync::Arc::new(Vec::new())));
@@ -632,8 +633,21 @@ impl Backing {
         let identity = file
             .metadata()
             .map_err(|error| Error::Container(format!("engram plane fstat failed: {error}")))?;
-        // SAFETY: `file` is open read-only, the offset is page aligned and the
-        // length is within `off_t`/`usize`; the result is checked below.
+        let plane_end = base.checked_add(len).ok_or_else(|| {
+            Error::Container(format!(
+                "engram plane [{base}, +{len}) overflows its file offset"
+            ))
+        })?;
+        if plane_end > identity.len() {
+            return Err(Error::Container(format!(
+                "engram plane [{base}, {plane_end}) exceeds its {} B file; mapping past EOF would SIGBUS",
+                identity.len()
+            )));
+        }
+        // SAFETY: `file` is open read-only, the offset is page aligned, the
+        // declared plane `base..base+len` lies within the file just stat'ed
+        // (`plane_end <= identity.len()`), and the length is within
+        // `off_t`/`usize`; the result is checked below.
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),

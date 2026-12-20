@@ -1253,6 +1253,14 @@ fn cp4_sharded_kv_sa_legal_phase2_ceiling_uses_logical_pages_not_local_shard() {
     assert_eq!(lives[0].pages.len(), 33);
     let logical_pages = epoch.sharded_kv_lanes[&lane_id].logical_pages;
     assert_eq!(logical_pages, 129);
+    let report = serving
+        .build_dual_mode_report(&mut epoch, &mut lives, 0, true, false, Vec::new())
+        .expect("build report");
+    assert_eq!(
+        report.sharded_logical_pages.get(&lane_id).copied(),
+        Some(logical_pages),
+        "production report must publish grown sharded logical_pages"
+    );
 
     let sc = lives[0].mtp.as_ref().unwrap();
     // Bug reproduced: passing sharded local `live.pages.len()` saturates `by_kv` to 0!
@@ -1573,6 +1581,176 @@ fn four_rank_partial_reassembly_failure_rolls_back_leases_and_keeps_all_ranks_at
                         );
                     }
                 }
+            }));
+        }
+        for h in handles {
+            h.join().expect("rank thread");
+        }
+    });
+}
+
+/// A mid-P2P copy failure during BAR1 reassembly must drain the reassembly
+/// `p2p_stream` before releasing any freshly leased destination pages, then
+/// roll back atomically across all ranks with zero leaked leases.
+#[test]
+fn four_rank_reassembly_mid_copy_failure_drains_p2p_stream_before_lease_rollback() {
+    const W: usize = 4;
+    const PAGE_TOKENS: usize = 128;
+    const LONG_PAGES: usize = 32;
+    const POOL_PAGES: usize = 64;
+
+    let world = make_sharded_test_world(W);
+    let dm = Arc::new(DualModeWorldState::new(DualModePolicy::for_narrow_lanes(
+        W, 32,
+    )));
+    dm.cp_sharded_kv().install_menu(make_cp4_menu(4_096));
+
+    for rank in 0..W {
+        let base = ((rank as u64) + 1) << 36;
+        dm.register_peer_memory(PeerRankMemory {
+            rank,
+            context: 0xC000 + rank as u64,
+            kv_planes: vec![
+                KvPlane {
+                    va: base + 0x0100_0000,
+                    page_bytes: 64,
+                    pages: 128,
+                    ..Default::default()
+                },
+                KvPlane {
+                    va: base + 0x0200_0000,
+                    page_bytes: 16,
+                    pages: 128,
+                    ..Default::default()
+                },
+            ],
+            state_pool: PeerRowPool {
+                base_va: base + 0x2000_0000,
+                row_stride: 256,
+                rows: 64,
+            },
+            state_block_rows: 1,
+            histogram_pool: None,
+        })
+        .expect("register peer memory");
+    }
+    let table = dm.peer_memory_table().expect("peer table");
+    let vram = Arc::new(MockVramPeerBackend::from_memory(&table));
+    dm.install_test_backend(Arc::clone(&vram));
+    // Rank 0 executes one successful copy op, then fails the second op while
+    // the first P2P DMA is still queued on the reassembly stream.
+    vram.fail_peer_copies_after(0, 1);
+
+    let lane_id = dual_mode_lane_id(0, 89);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(W);
+        for rank in 0..W {
+            let world = Arc::clone(&world);
+            let dm = Arc::clone(&dm);
+            let vram = Arc::clone(&vram);
+            handles.push(scope.spawn(move || {
+                let mut serving = crate::serve::sim4::sim::sim_serving(
+                    &crate::serve::sim4::sim::SimConfig {
+                        page_tokens: PAGE_TOKENS,
+                        ..Default::default()
+                    },
+                    rank,
+                    &world,
+                );
+                serving.page_tokens = PAGE_TOKENS;
+                let pool = ember_core::PagePool::with_hygiene(
+                    POOL_PAGES,
+                    ember_core::KvHygiene::ReuseAsync,
+                );
+                serving.kv_pool = Some(pool.clone());
+                let mut epoch = DualModeEpochState::new(Arc::clone(&dm), make_test_narrow_menu());
+
+                let mut lives = Vec::new();
+                let mut _clients = Vec::new();
+                if rank == 0 {
+                    let (mut l, c) =
+                        make_test_live(&serving, 0, 89, vec![7u32; LONG_PAGES * PAGE_TOKENS]);
+                    let lease = pool.lease(LONG_PAGES).unwrap();
+                    l.pages = lease.pages().iter().map(|&p| p as i32).collect();
+                    l.pool_lease = Some(lease);
+                    lives.push(l);
+                    _clients.push(c);
+                } else {
+                    let mut pages = Vec::with_capacity(LONG_PAGES);
+                    let mut leases = Vec::with_capacity(LONG_PAGES);
+                    for _ in 0..LONG_PAGES {
+                        let lease = pool.lease(1).unwrap();
+                        pages.push(lease.pages()[0] as i32);
+                        leases.push(Some(lease));
+                    }
+                    epoch.mirrors.insert(
+                        lane_id,
+                        LiveMirror {
+                            state_slot: 0,
+                            generation: 1,
+                            ids: Arc::new(vec![7u32; LONG_PAGES * PAGE_TOKENS]),
+                            sampling: ember_core::stage::Sampling::default(),
+                            budget: 64,
+                            eos_count: 1,
+                            consumed_tokens: LONG_PAGES * PAGE_TOKENS,
+                            pending_token: 9,
+                            pages,
+                            page_leases: leases,
+                            pinned_blocks: Vec::new(),
+                            prompt_blocks: Arc::from([]),
+                            block_digests: Vec::new(),
+                            grammar_mask: None,
+                        },
+                    );
+                }
+
+                serving
+                    .apply_enter_sharded_kv_decode(
+                        &mut epoch,
+                        &mut lives,
+                        W,
+                        &[(lane_id, LONG_PAGES)],
+                    )
+                    .unwrap();
+                let sharded_pages_before: Vec<i32> = if rank == 0 {
+                    lives[0].pages.clone()
+                } else {
+                    epoch.mirrors[&lane_id].pages.clone()
+                };
+
+                let res =
+                    serving.apply_reassemble_sharded_kv(&mut epoch, &mut lives, &[lane_id], false);
+                let err = res.expect_err("rank 0 injected mid-copy failure must fail reassembly");
+                if rank == 0 {
+                    assert!(
+                        format!("{err:#}").contains("injected peer copy failure on rank 0"),
+                        "rank 0 must surface the injected copy error, got {err:#}"
+                    );
+                    assert!(
+                        vram.peer_copy_count() >= 1,
+                        "at least one P2P copy must have been enqueued before the failure"
+                    );
+                    assert!(
+                        vram.stream_sync_count_for_rank(0) >= 1,
+                        "rank 0 must drain its reassembly p2p_stream before releasing \
+                         destination leases after a mid-copy failure"
+                    );
+                }
+                assert!(
+                    epoch.sharded_kv_lanes.contains_key(&lane_id),
+                    "rank {rank} must keep sharded-KV state intact on reassembly failure"
+                );
+                if rank == 0 {
+                    assert!(lives[0].sharded_kv_active);
+                    assert_eq!(lives[0].pages, sharded_pages_before);
+                } else {
+                    assert_eq!(epoch.mirrors[&lane_id].pages, sharded_pages_before);
+                }
+                assert_eq!(
+                    pool.in_use(),
+                    LONG_PAGES / W,
+                    "rank {rank} must release every fresh reassembly lease on rollback"
+                );
             }));
         }
         for h in handles {
@@ -2231,5 +2409,720 @@ fn cp4_sharded_kv_vp_sampling_gate_blocks_filtered_entry_even_when_narrow_is_gat
     assert!(
         !serving.any_narrow_lane_blocks_cp_sharded_kv_sampling(&lives),
         "dense lane must not be blocked by cp_decode_mtp_catalog VP sampler"
+    );
+}
+
+/// Build a streaming [`Live`] whose background [`StreamOut`] writer has already
+/// exited on `BrokenPipe`, with one unpublished token and `owes_publication()`
+/// armed — deterministically triggering `cancel_gone_lane` (`done = true`,
+/// `gone = true`) the instant `settle_narrow_owed_publications` runs.
+fn arm_disconnected_owed_publication(live: &mut Live) {
+    let mut writer = crate::serve::stream::StreamOut::spawn_with(4, |_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "peer closed",
+        ))
+    });
+    writer
+        .send_frame(b"data: priming\n\n".to_vec())
+        .expect("prime writer");
+    writer.wait_until_retired();
+    assert!(writer.failed(), "primed writer must be retired with error");
+    live.streaming = true;
+    live.chunk.id = format!("chatcmpl-gone-{:x}", live.lane_uid);
+    live.chunk.created = 1;
+    live.out.push(3);
+    live.sink.set_writer(writer);
+    live.sink.owe_publication();
+    assert!(live.sink.owes_publication());
+    assert!(!live.done && !live.gone);
+}
+
+/// Regression for the `03d93e12` world abort (`0x1000000003da0`):
+/// Rank 1's live streaming lane owes a deferred narrow SSE publication whose
+/// client disconnected (`BrokenPipe`). All 4 ranks agree on
+/// `EnterShardedKvDecode` via `dual_mode_step_turn`. Settling owed publications
+/// *after* `apply_enter_sharded_kv_decode` must avoid the missing-lane world
+/// abort, complete the 1/4 shard drop on all 4 ranks, mark Rank 1's lane
+/// `done && gone` with `0x1000000003da0` queued in `deferred_retired_lanes`,
+/// and retire owner + all 3 follower sharded mirrors cleanly on the next turn
+/// with 0 leaked KV pages.
+#[test]
+fn enter_sharded_kv_decode_owed_pub_disconnect_does_not_world_abort_and_retires_cleanly() {
+    const W: usize = 4;
+    const PAGE_TOKENS: usize = 128;
+    const INIT_PAGES: usize = 128; // 16,384 tokens
+    const OWNER_RANK: usize = 1;
+    const LANE_UID: u64 = 0x3da0;
+    const NARROW_SLOT: usize = 3;
+
+    let world = make_sharded_test_world(W);
+    let dm = Arc::new(DualModeWorldState::new(DualModePolicy::for_narrow_lanes(
+        W, 32,
+    )));
+    dm.cp_sharded_kv().install_menu(make_cp4_menu(4_096));
+
+    let plane_sizes = [64u64, 16u64];
+    for r in 0..W {
+        let base = ((r as u64) + 1) << 36;
+        let kv_planes = plane_sizes
+            .iter()
+            .enumerate()
+            .map(|(p, &sz)| KvPlane {
+                va: base + ((p as u64) + 1) * 0x0100_0000,
+                page_bytes: sz,
+                pages: 512,
+                ..Default::default()
+            })
+            .collect();
+        dm.register_peer_memory(PeerRankMemory {
+            rank: r,
+            context: 0xC000 + r as u64,
+            kv_planes,
+            state_pool: PeerRowPool {
+                base_va: base + 0x2000_0000,
+                row_stride: 256,
+                rows: 64,
+            },
+            state_block_rows: 1,
+            histogram_pool: None,
+        })
+        .expect("register peer memory");
+    }
+    let table = dm.peer_memory_table().expect("peer table");
+    let vram = Arc::new(MockVramPeerBackend::from_memory(&table));
+    dm.install_test_backend(Arc::clone(&vram));
+
+    let lane_id = dual_mode_lane_id(OWNER_RANK, LANE_UID);
+    assert_eq!(lane_id, 0x1000000003da0);
+    let narrow_menu = Arc::new(make_test_narrow_menu());
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for rank in 0..W {
+            let world = Arc::clone(&world);
+            let dm = Arc::clone(&dm);
+            let narrow_menu = Arc::clone(&narrow_menu);
+            handles.push(scope.spawn(move || {
+                let mut serving = crate::serve::sim4::sim::sim_serving(
+                    &crate::serve::sim4::sim::SimConfig {
+                        page_tokens: PAGE_TOKENS,
+                        ..Default::default()
+                    },
+                    rank,
+                    &world,
+                );
+                serving.page_tokens = PAGE_TOKENS;
+                serving.mtp_policy.draft_tokens = 5;
+                let pool =
+                    ember_core::PagePool::with_hygiene(512, ember_core::KvHygiene::ReuseAsync);
+                serving.kv_pool = Some(pool.clone());
+
+                let mut epoch = DualModeEpochState::new(Arc::clone(&dm), (*narrow_menu).clone());
+                let mut lives: Vec<Live> = Vec::new();
+
+                if rank == OWNER_RANK {
+                    let lease = pool.lease(INIT_PAGES).expect("owner lease");
+                    let pages: Vec<i32> = lease.pages().iter().map(|&p| p as i32).collect();
+                    let (mut lane, _client) = make_test_live(
+                        &serving,
+                        NARROW_SLOT as i64,
+                        LANE_UID,
+                        vec![11u32; INIT_PAGES * PAGE_TOKENS],
+                    );
+                    lane.pages = pages;
+                    lane.pool_lease = Some(lease);
+                    lane.mtp = Some(make_test_mtp_sidecar(
+                        1,
+                        INIT_PAGES * PAGE_TOKENS,
+                        serving.contracts.model.vocabulary.max(32),
+                    ));
+                    arm_disconnected_owed_publication(&mut lane);
+                    lives.push(lane);
+                    epoch.narrow_slots_by_lane.insert(lane_id, NARROW_SLOT);
+                    epoch.enrolled_lanes.insert(lane_id);
+                    epoch.mirrored_lanes.insert(lane_id);
+                } else {
+                    let mut pages = Vec::with_capacity(INIT_PAGES);
+                    let mut leases = Vec::with_capacity(INIT_PAGES);
+                    for _ in 0..INIT_PAGES {
+                        let l = pool.lease(1).expect("follower lease");
+                        pages.push(l.pages()[0] as i32);
+                        leases.push(Some(l));
+                    }
+                    epoch.mirrors.insert(
+                        lane_id,
+                        LiveMirror {
+                            state_slot: NARROW_SLOT as i64,
+                            generation: 1,
+                            ids: Arc::new(vec![11u32; INIT_PAGES * PAGE_TOKENS]),
+                            sampling: ember_core::stage::Sampling::default(),
+                            budget: 256,
+                            eos_count: 1,
+                            consumed_tokens: INIT_PAGES * PAGE_TOKENS,
+                            pending_token: 42,
+                            pages,
+                            page_leases: leases,
+                            pinned_blocks: Vec::new(),
+                            prompt_blocks: Arc::from([]),
+                            block_digests: Vec::new(),
+                            grammar_mask: None,
+                        },
+                    );
+                }
+
+                let (_tx, work) = std::sync::mpsc::channel();
+                let mut queue = crate::admission::Queue::new();
+                let mut trace_step = 0i64;
+                let mut first_error = None;
+
+                // Turn 1: Agree `EnterShardedKvDecode`, enter sharded KV without
+                // aborting, then settle the owed `BrokenPipe` publication.
+                let ctrl1 = serving
+                    .dual_mode_step_turn(
+                        &world,
+                        &mut epoch,
+                        &mut lives,
+                        0,
+                        true,
+                        &mut trace_step,
+                        &mut first_error,
+                        &work,
+                        &mut queue,
+                    )
+                    .expect("EnterShardedKvDecode must not world-abort on owed BrokenPipe");
+                assert!(matches!(ctrl1, DualModeLoopControl::ContinueLoop));
+                assert!(first_error.is_none());
+                assert!(world.abort_reason().is_none());
+                assert_eq!(
+                    pool.in_use(),
+                    INIT_PAGES / W,
+                    "rank {rank} must drop 3/4 KV pages cleanly on EnterShardedKvDecode"
+                );
+                assert!(epoch.sharded_kv_lanes.contains_key(&lane_id));
+                if rank == OWNER_RANK {
+                    assert!(lives[0].sharded_kv_active);
+                    assert!(!lives[0].sink.owes_publication());
+                    assert!(lives[0].done && lives[0].gone);
+                    assert!(epoch.deferred_retired_lanes.contains(&lane_id));
+                    // Emulate next wave's `settle_and_grow_dp_ep_lanes` -> `sweep_done_lanes`.
+                    serving.sweep_done_lanes(&mut lives, &mut first_error);
+                    assert!(first_error.is_none());
+                    assert!(lives.is_empty());
+                    assert_eq!(pool.in_use(), 0, "owner 1/4 shard pages must be freed");
+                }
+
+                // Turn 2: Owner reports `retired_lanes`, peers prune sharded mirrors,
+                // world finishes cleanly with 0 leaked pages across all 4 ranks.
+                let ctrl2 = serving
+                    .dual_mode_step_turn(
+                        &world,
+                        &mut epoch,
+                        &mut lives,
+                        0,
+                        true,
+                        &mut trace_step,
+                        &mut first_error,
+                        &work,
+                        &mut queue,
+                    )
+                    .expect("post-cancel retirement turn must succeed");
+                assert!(matches!(ctrl2, DualModeLoopControl::BreakDone));
+                assert!(first_error.is_none());
+                assert!(world.abort_reason().is_none());
+                assert!(epoch.mirrors.is_empty());
+                assert!(epoch.sharded_kv_lanes.is_empty());
+                assert_eq!(
+                    pool.in_use(),
+                    0,
+                    "rank {rank} must have 0 leaked KV pages after sharded retirement"
+                );
+                assert!(
+                    pool.verify_all(std::iter::empty::<ember_core::PageTagCheck>())
+                        .is_empty(),
+                    "pool invariants"
+                );
+            }));
+        }
+        for h in handles {
+            h.join().expect("rank thread");
+        }
+    });
+    assert!(!dm.cp_sharded_kv().has_active_lanes());
+}
+
+/// Regression for the sibling `ReassembleShardedKv` + `WidenImmediate` race:
+/// a sharded-KV lane owes a deferred SSE publication on a `BrokenPipe` socket
+/// when a C256 join burst forces `ReassembleShardedKv { widen_only: true,
+/// then_widen_reason: Some(_) }`. Settling after the transition must keep BAR1
+/// P2P reassembly lockstep, sweep the disconnected owner lane before Wide
+/// resumes, leave `deferred_retired_lanes` clean, and leak 0 KV pages.
+#[test]
+fn reassemble_sharded_kv_and_widen_owed_pub_disconnect_does_not_world_abort() {
+    const W: usize = 4;
+    const PAGE_TOKENS: usize = 128;
+    const INIT_PAGES: usize = 128;
+    const OWNER_RANK: usize = 1;
+    const LANE_UID: u64 = 0x3da1;
+    const NARROW_SLOT: usize = 2;
+
+    let world = make_sharded_test_world(W);
+    let dm = Arc::new(DualModeWorldState::new(DualModePolicy::for_narrow_lanes(
+        W, 32,
+    )));
+    dm.cp_sharded_kv().install_menu(make_cp4_menu(4_096));
+
+    let plane_sizes = [64u64, 16u64];
+    for r in 0..W {
+        let base = ((r as u64) + 1) << 36;
+        let kv_planes = plane_sizes
+            .iter()
+            .enumerate()
+            .map(|(p, &sz)| KvPlane {
+                va: base + ((p as u64) + 1) * 0x0100_0000,
+                page_bytes: sz,
+                pages: 512,
+                ..Default::default()
+            })
+            .collect();
+        dm.register_peer_memory(PeerRankMemory {
+            rank: r,
+            context: 0xC000 + r as u64,
+            kv_planes,
+            state_pool: PeerRowPool {
+                base_va: base + 0x2000_0000,
+                row_stride: 256,
+                rows: 64,
+            },
+            state_block_rows: 1,
+            histogram_pool: None,
+        })
+        .expect("register peer memory");
+    }
+    let table = dm.peer_memory_table().expect("peer table");
+    let vram = Arc::new(MockVramPeerBackend::from_memory(&table));
+    dm.install_test_backend(Arc::clone(&vram));
+
+    let lane_id = dual_mode_lane_id(OWNER_RANK, LANE_UID);
+    let narrow_menu = Arc::new(make_test_narrow_menu());
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for rank in 0..W {
+            let world = Arc::clone(&world);
+            let dm = Arc::clone(&dm);
+            let narrow_menu = Arc::clone(&narrow_menu);
+            handles.push(scope.spawn(move || {
+                let mut serving = crate::serve::sim4::sim::sim_serving(
+                    &crate::serve::sim4::sim::SimConfig {
+                        page_tokens: PAGE_TOKENS,
+                        ..Default::default()
+                    },
+                    rank,
+                    &world,
+                );
+                serving.page_tokens = PAGE_TOKENS;
+                serving.mtp_policy.draft_tokens = 5;
+                let pool =
+                    ember_core::PagePool::with_hygiene(512, ember_core::KvHygiene::ReuseAsync);
+                serving.kv_pool = Some(pool.clone());
+
+                let mut epoch = DualModeEpochState::new(Arc::clone(&dm), (*narrow_menu).clone());
+                let mut lives: Vec<Live> = Vec::new();
+
+                if rank == OWNER_RANK {
+                    let lease = pool.lease(INIT_PAGES).expect("owner lease");
+                    let pages: Vec<i32> = lease.pages().iter().map(|&p| p as i32).collect();
+                    let (mut lane, _client) = make_test_live(
+                        &serving,
+                        NARROW_SLOT as i64,
+                        LANE_UID,
+                        vec![11u32; INIT_PAGES * PAGE_TOKENS],
+                    );
+                    lane.pages = pages;
+                    lane.pool_lease = Some(lease);
+                    lane.mtp = Some(make_test_mtp_sidecar(
+                        1,
+                        INIT_PAGES * PAGE_TOKENS,
+                        serving.contracts.model.vocabulary.max(32),
+                    ));
+                    lives.push(lane);
+                    epoch.narrow_slots_by_lane.insert(lane_id, NARROW_SLOT);
+                    epoch.enrolled_lanes.insert(lane_id);
+                    epoch.mirrored_lanes.insert(lane_id);
+                } else {
+                    let mut pages = Vec::with_capacity(INIT_PAGES);
+                    let mut leases = Vec::with_capacity(INIT_PAGES);
+                    for _ in 0..INIT_PAGES {
+                        let l = pool.lease(1).expect("follower lease");
+                        pages.push(l.pages()[0] as i32);
+                        leases.push(Some(l));
+                    }
+                    epoch.mirrors.insert(
+                        lane_id,
+                        LiveMirror {
+                            state_slot: NARROW_SLOT as i64,
+                            generation: 1,
+                            ids: Arc::new(vec![11u32; INIT_PAGES * PAGE_TOKENS]),
+                            sampling: ember_core::stage::Sampling::default(),
+                            budget: 256,
+                            eos_count: 1,
+                            consumed_tokens: INIT_PAGES * PAGE_TOKENS,
+                            pending_token: 42,
+                            pages,
+                            page_leases: leases,
+                            pinned_blocks: Vec::new(),
+                            prompt_blocks: Arc::from([]),
+                            block_digests: Vec::new(),
+                            grammar_mask: None,
+                        },
+                    );
+                }
+
+                let (_tx, work) = std::sync::mpsc::channel();
+                let mut queue = crate::admission::Queue::new();
+                let mut trace_step = 0i64;
+                let mut first_error = None;
+
+                // Turn 1: Enter sharded-KV decode normally while still connected.
+                let ctrl1 = serving
+                    .dual_mode_step_turn(
+                        &world,
+                        &mut epoch,
+                        &mut lives,
+                        0,
+                        true,
+                        &mut trace_step,
+                        &mut first_error,
+                        &work,
+                        &mut queue,
+                    )
+                    .expect("EnterShardedKvDecode");
+                assert!(matches!(ctrl1, DualModeLoopControl::ContinueLoop));
+                assert_eq!(pool.in_use(), INIT_PAGES / W);
+
+                // Client disconnects with an owed deferred publication right before
+                // a C256 burst forces `ReassembleShardedKv` + `WidenImmediate`.
+                if rank == OWNER_RANK {
+                    arm_disconnected_owed_publication(&mut lives[0]);
+                }
+
+                // Turn 2: `deferred_joins_len = 64` forces Widen -> intercepted by
+                // `ReassembleShardedKv { widen_only: true, then_widen_reason: Some(_) }`.
+                let ctrl2 = serving
+                    .dual_mode_step_turn(
+                        &world,
+                        &mut epoch,
+                        &mut lives,
+                        64,
+                        true,
+                        &mut trace_step,
+                        &mut first_error,
+                        &work,
+                        &mut queue,
+                    )
+                    .expect("ReassembleShardedKv + WidenImmediate must not world-abort");
+                assert!(matches!(ctrl2, DualModeLoopControl::RunWideStep));
+                assert!(first_error.is_none());
+                assert!(world.abort_reason().is_none());
+                assert!(epoch.mirrors.is_empty());
+                assert!(epoch.sharded_kv_lanes.is_empty());
+                assert!(
+                    epoch.deferred_retired_lanes.is_empty(),
+                    "widening after ReassembleShardedKv must not leave stale deferred_retired_lanes"
+                );
+                if rank == OWNER_RANK {
+                    assert!(
+                        lives.is_empty(),
+                        "cancelled owner lane must be swept immediately before entering Wide"
+                    );
+                }
+                assert_eq!(
+                    pool.in_use(),
+                    0,
+                    "rank {rank} must release all KV pages after reassembly + cancel sweep"
+                );
+                assert!(
+                    pool.verify_all(std::iter::empty::<ember_core::PageTagCheck>())
+                        .is_empty(),
+                    "pool invariants"
+                );
+            }));
+        }
+        for h in handles {
+            h.join().expect("rank thread");
+        }
+    });
+}
+
+/// Regression for sibling `NarrowDecode` + `collect_narrow_cohort_stage_data` +
+/// `RetireShardedKvOom` when `settle_narrow_owed_publications` cancels a lane
+/// between `agree_step` and `apply_dual_mode_step_decision`:
+/// 1. `collect_narrow_cohort_stage_data` resolves a just-cancelled (`done && gone`)
+///    owned cohort lane instead of aborting the world.
+/// 2. Full 4-rank `NarrowDecode` (`dual_mode_step_turn`) settles owed `BrokenPipe`
+///    before `run_narrow_decode_step`, broadcasts `finished: true` via
+///    `append_deferred_retired_outcomes` so all 3 peer mirrors retire immediately,
+///    and sweeps the cancelled owner lane with 0 leaked pages.
+/// 3. `apply_retire_sharded_kv_oom` sweeps an already-cancelled (`done && gone`)
+///    owned lane without overwriting its offline cancellation detail.
+#[test]
+fn narrow_decode_and_retire_oom_handle_owed_pub_disconnect_without_world_abort() {
+    const W: usize = 4;
+    const PAGE_TOKENS: usize = 128;
+    const INIT_PAGES: usize = 4;
+    const OWNER_RANK: usize = 1;
+    const LANE_UID: u64 = 0x3da2;
+    const NARROW_SLOT: usize = 1;
+
+    let world = make_sharded_test_world(W);
+    let dm = Arc::new(DualModeWorldState::new(DualModePolicy::for_narrow_lanes(
+        W, 32,
+    )));
+    let lane_id = dual_mode_lane_id(OWNER_RANK, LANE_UID);
+    let narrow_menu = Arc::new(NarrowGraphMenu {
+        dense_graphs: vec![(1, "narrow-decode1".to_string())],
+        ..Default::default()
+    });
+
+    // 1. Direct `collect_narrow_cohort_stage_data` + `apply_retire_sharded_kv_oom`
+    //    defense-in-depth checks on a `done && gone` owned lane.
+    {
+        let mut s = crate::serve::sim4::sim::sim_serving(
+            &crate::serve::sim4::sim::SimConfig {
+                page_tokens: PAGE_TOKENS,
+                ..Default::default()
+            },
+            OWNER_RANK,
+            &world,
+        );
+        s.page_tokens = PAGE_TOKENS;
+        let pool = ember_core::PagePool::with_hygiene(64, ember_core::KvHygiene::ReuseAsync);
+        s.kv_pool = Some(pool.clone());
+        let mut epoch = DualModeEpochState::new(Arc::clone(&dm), (*narrow_menu).clone());
+        let lease = pool.lease(INIT_PAGES).expect("lease");
+        let (mut lane, _client) = make_test_live(
+            &s,
+            NARROW_SLOT as i64,
+            LANE_UID,
+            vec![7u32; INIT_PAGES * PAGE_TOKENS],
+        );
+        lane.pages = lease.pages().iter().map(|&p| p as i32).collect();
+        lane.pool_lease = Some(lease);
+        lane.done = true;
+        lane.gone = true;
+        lane.stopped = true;
+        lane.finish_detail = None;
+        let mut lives = vec![lane];
+
+        let cohort = [crate::dual_mode::live::NarrowCohortSlot {
+            lane_id,
+            owner_rank: OWNER_RANK,
+            narrow_slot: NARROW_SLOT,
+            desired_tokens: 1,
+            width_one: false,
+            mask: None,
+        }];
+        let (rows, _, _) = s
+            .collect_narrow_cohort_stage_data(&epoch, &lives, &cohort)
+            .expect("collect_narrow_cohort_stage_data must tolerate post-agree_step gone lane");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].narrow_slot, NARROW_SLOT);
+
+        let mut first_error = None;
+        s.apply_retire_sharded_kv_oom(&mut epoch, &mut lives, &[lane_id], &mut first_error);
+        assert!(first_error.is_none());
+        assert!(
+            lives.is_empty(),
+            "RetireShardedKvOom must sweep an already-cancelled owned lane immediately"
+        );
+        assert_eq!(pool.in_use(), 0);
+    }
+
+    // 2. Full 4-rank `dual_mode_step_turn` on `NarrowDecode` with an owed `BrokenPipe`.
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for rank in 0..W {
+            let world = Arc::clone(&world);
+            let dm = Arc::clone(&dm);
+            let narrow_menu = Arc::clone(&narrow_menu);
+            handles.push(scope.spawn(move || {
+                let mut serving = crate::serve::sim4::sim::sim_serving(
+                    &crate::serve::sim4::sim::SimConfig {
+                        page_tokens: PAGE_TOKENS,
+                        ..Default::default()
+                    },
+                    rank,
+                    &world,
+                );
+                serving.generation = 1;
+                serving.page_tokens = PAGE_TOKENS;
+                let pool =
+                    ember_core::PagePool::with_hygiene(64, ember_core::KvHygiene::ReuseAsync);
+                serving.kv_pool = Some(pool.clone());
+
+                let mut epoch = DualModeEpochState::new(Arc::clone(&dm), (*narrow_menu).clone());
+                let mut lives: Vec<Live> = Vec::new();
+                if rank == OWNER_RANK {
+                    let lease = pool.lease(INIT_PAGES).expect("owner lease");
+                    let (mut lane, _client) = make_test_live(
+                        &serving,
+                        NARROW_SLOT as i64,
+                        LANE_UID,
+                        vec![7u32; INIT_PAGES * PAGE_TOKENS],
+                    );
+                    lane.pages = lease.pages().iter().map(|&p| p as i32).collect();
+                    lane.pool_lease = Some(lease);
+                    lane.pending = 42;
+                    arm_disconnected_owed_publication(&mut lane);
+                    lives.push(lane);
+                    epoch.narrow_slots_by_lane.insert(lane_id, NARROW_SLOT);
+                    epoch.enrolled_lanes.insert(lane_id);
+                    epoch.mirrored_lanes.insert(lane_id);
+                } else {
+                    let mut pages = Vec::with_capacity(INIT_PAGES);
+                    let mut leases = Vec::with_capacity(INIT_PAGES);
+                    for _ in 0..INIT_PAGES {
+                        let l = pool.lease(1).expect("follower lease");
+                        pages.push(l.pages()[0] as i32);
+                        leases.push(Some(l));
+                    }
+                    epoch.mirrors.insert(
+                        lane_id,
+                        LiveMirror {
+                            state_slot: NARROW_SLOT as i64,
+                            generation: 1,
+                            ids: Arc::new(vec![7u32; INIT_PAGES * PAGE_TOKENS]),
+                            sampling: ember_core::stage::Sampling::default(),
+                            budget: 256,
+                            eos_count: 1,
+                            consumed_tokens: INIT_PAGES * PAGE_TOKENS,
+                            pending_token: 42,
+                            pages,
+                            page_leases: leases,
+                            pinned_blocks: Vec::new(),
+                            prompt_blocks: Arc::from([]),
+                            block_digests: Vec::new(),
+                            grammar_mask: None,
+                        },
+                    );
+                }
+
+                let (_tx, work) = std::sync::mpsc::channel();
+                let mut queue = crate::admission::Queue::new();
+                let mut trace_step = 0i64;
+                let mut first_error = None;
+
+                let hooks = crate::serve::sim4::Hooks {
+                    world: Arc::clone(&world),
+                    rank,
+                    ordinal: 0,
+                    launches: Arc::new(std::sync::Mutex::new(Vec::new())),
+                    prefill_delay: std::time::Duration::ZERO,
+                    decode_delay: Arc::new(|_| std::time::Duration::ZERO),
+                    refuse_next_state: std::cell::Cell::new(false),
+                    perturbation: None,
+                    perturb_calls: std::cell::Cell::new(0),
+                    perturb_fired: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                };
+                let ctrl = crate::serve::sim4::with_hooks(hooks, || {
+                    serving
+                        .dual_mode_step_turn(
+                            &world,
+                            &mut epoch,
+                            &mut lives,
+                            0,
+                            true,
+                            &mut trace_step,
+                            &mut first_error,
+                            &work,
+                            &mut queue,
+                        )
+                        .expect("NarrowDecode must survive post-agree_step owed BrokenPipe")
+                });
+                assert!(matches!(ctrl, DualModeLoopControl::ContinueLoop));
+                assert!(first_error.is_none());
+                assert!(world.abort_reason().is_none());
+                assert!(
+                    epoch.mirrors.is_empty(),
+                    "rank {rank} peer mirror must retire on the same NarrowDecode exchange_outcomes"
+                );
+                assert!(
+                    epoch.deferred_retired_lanes.is_empty(),
+                    "deferred_retired_lanes must be drained into exchange_outcomes"
+                );
+                if rank == OWNER_RANK {
+                    assert!(
+                        lives.is_empty(),
+                        "owner must sweep disconnected lane after NarrowDecode"
+                    );
+                }
+                assert_eq!(pool.in_use(), 0, "rank {rank} must leak 0 KV pages");
+                assert!(
+                    pool.verify_all(std::iter::empty::<ember_core::PageTagCheck>())
+                        .is_empty(),
+                    "pool invariants"
+                );
+            }));
+        }
+        for h in handles {
+            h.join().expect("rank thread");
+        }
+    });
+}
+
+#[test]
+fn owed_publication_timing_defers_lockstep_transitions_after_decision() {
+    use super::super::dispatch::{owed_publication_timing, OwedPublicationTiming};
+    let dummy_fp = ember_cuda::BatchFingerprint::unshaped();
+    assert_eq!(
+        owed_publication_timing(&DualModeStepDecision::NarrowSpeculative {
+            generation: 1,
+            world_step: 1,
+            proposal_graph: None,
+            verify_graph: String::new(),
+            cohort: Vec::new(),
+            total_rows: 0,
+            bypass_midpoint: false,
+            fingerprint: dummy_fp,
+        }),
+        OwedPublicationTiming::DeferToSpecShadow
+    );
+    assert_eq!(
+        owed_publication_timing(&DualModeStepDecision::EnterShardedKvDecode {
+            generation: 1,
+            world_step: 1,
+            group_size: 4,
+            entries: Vec::new(),
+        }),
+        OwedPublicationTiming::AfterDecision
+    );
+    assert_eq!(
+        owed_publication_timing(&DualModeStepDecision::ReassembleShardedKv {
+            generation: 1,
+            world_step: 1,
+            lane_ids: Vec::new(),
+            widen_only: true,
+            then_widen_reason: None,
+        }),
+        OwedPublicationTiming::AfterDecision
+    );
+    assert_eq!(
+        owed_publication_timing(&DualModeStepDecision::NarrowDecode {
+            generation: 1,
+            world_step: 1,
+            graph: String::new(),
+            cohort: Vec::new(),
+            fingerprint: dummy_fp,
+        }),
+        OwedPublicationTiming::BeforeDecision
+    );
+    assert_eq!(
+        owed_publication_timing(&DualModeStepDecision::RetireShardedKvOom {
+            generation: 1,
+            world_step: 1,
+            lane_ids: Vec::new(),
+        }),
+        OwedPublicationTiming::BeforeDecision
     );
 }

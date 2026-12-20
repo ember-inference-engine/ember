@@ -172,6 +172,7 @@ const DEFAULT_WAVE_GATHER_CAP_US: u64 = crate::world_proxy::WAVE_GATHER_CAP.as_m
 #[derive(Parser)]
 #[command(
     name = "ember",
+    version,
     about = "A second implementation of the Flare runtime — package inspector"
 )]
 struct Cli {
@@ -1688,6 +1689,8 @@ enum Cmd {
     },
     /// Run the built-in fixture checks.
     Selftest,
+    /// Print the Ember version and exit.
+    Version,
     /// Replay real agent traces on CPU through Ember's scheduler, prefix cache,
     /// eviction, overflow tier, and DP-EP router to predict card rung metrics.
     TraceSim(serve::trace_sim::TraceSimArgs),
@@ -2863,8 +2866,16 @@ fn run() -> Result<()> {
         Cmd::Recipe { cmd } => recipe_cmd(cmd),
         Cmd::Store { cmd } => store_cmd(cmd),
         Cmd::Selftest => selftest(),
+        Cmd::Version => {
+            println!("{}", version_line());
+            Ok(())
+        }
         Cmd::TraceSim(args) => serve::trace_sim::run_cmd(args),
     }
+}
+
+fn version_line() -> String {
+    format!("ember {}", env!("CARGO_PKG_VERSION"))
 }
 
 const SOURCE_COMMIT_HEX_LEN: usize = 40;
@@ -4577,5 +4588,24 @@ mod world_abort_tests {
         };
         assert_eq!(engram_ram_budget, Some(128.5));
         assert_eq!(engram_pin_tables, vec![1, 14]);
+    }
+
+    #[test]
+    fn version_flag_and_subcommand_report_package_version() {
+        let expected = format!("ember {}\n", env!("CARGO_PKG_VERSION"));
+        for flag in ["--version", "-V"] {
+            let err = super::parse_cli_from(["ember", flag])
+                .err()
+                .expect("version flag exits via clap DisplayVersion");
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+            assert_eq!(err.to_string(), expected);
+        }
+        let cli = super::parse_cli_from(["ember", "version"]).expect("version subcommand parses");
+        assert!(matches!(cli.cmd, super::Cmd::Version));
+        assert_eq!(
+            format!("{}\n", super::version_line()),
+            expected,
+            "`ember version` and `ember --version` must emit the exact same version string"
+        );
     }
 }

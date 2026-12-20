@@ -933,3 +933,74 @@ fn merge_step_metrics_absorbs_step_stall_us() {
     assert_eq!(persistent.step_stall_us.count, 2);
     assert!((persistent.step_stall_us.sum - 1_750.0).abs() < 1e-9);
 }
+
+#[test]
+fn purged_stale_join_discards_inflight_batch_prep_entry() {
+    let world = dp_ep_audit_tests::dp4_world();
+    let key = ("1.a069".to_string(), "/v1/chat/completions".to_string());
+    let guard = world
+        .batch_prep()
+        .try_claim_dp_ep_shard(key.clone())
+        .expect("join prep entry claimed in flight");
+    let (srv, mut cli) = crate::serve::tests::pair();
+    let enqueued = std::time::Instant::now();
+    let headers = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\n\
+         X-Ember-Request-Stamp: 1.a069\r\n\
+         {DP_EP_JOIN_HEADER}: 11\r\n\r\n"
+    );
+    let mut queue = crate::admission::Queue::new();
+    queue.push(
+        enqueued,
+        Job {
+            stream: srv.stream,
+            request: Some((
+                "POST".to_string(),
+                "/v1/chat/completions".to_string(),
+                b"{}".to_vec(),
+                headers,
+            )),
+            enqueued_at: enqueued,
+            wave: Some(WaveTag {
+                id: 91,
+                lane: 0,
+                lanes: 1,
+            }),
+            wave_checked: true,
+            permit: None,
+        },
+    );
+    let mut metrics = crate::serve::Metrics::default();
+    let delivery = WaveDelivery::default();
+    delivery.announce(WaveTag {
+        id: 91,
+        lane: 0,
+        lanes: 1,
+    });
+    assert_eq!(
+        purge_stale_dp_ep_joins(
+            &mut queue,
+            &mut metrics,
+            Some(&delivery),
+            Some(world.as_ref()),
+            0,
+            Some(12),
+            enqueued,
+        ),
+        1
+    );
+    let mut reply = String::new();
+    let _ = cli.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = std::io::Read::read_to_string(&mut cli, &mut reply);
+    assert!(
+        reply.starts_with("HTTP/1.1 503") && reply.contains("dp_ep_stale_join"),
+        "expected typed 503 reply on purged stale join, got: {reply}"
+    );
+    let reclaimed = world.batch_prep().try_claim_dp_ep_shard(key.clone());
+    assert!(
+        reclaimed.is_some(),
+        "purged stale join must discard its batch_prep entry so a late publish cannot linger"
+    );
+    drop(reclaimed);
+    drop(guard);
+}

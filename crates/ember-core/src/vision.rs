@@ -24,8 +24,11 @@
 use crate::{Error, Result};
 use std::mem::MaybeUninit;
 
+mod bounds;
 mod facts;
 mod simd;
+#[cfg(test)]
+mod wave2_tests;
 
 pub use self::facts::{
     preprocess, preprocess_row_major, row_major_geometry, smart_resize, RowMajorGeometry,
@@ -4422,6 +4425,11 @@ impl Default for Gemma4 {
 }
 
 impl Gemma4 {
+    /// Validate the processor geometry before any resize or staging arithmetic.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        bounds::validate_gemma4(self.patch, self.pool, self.max_soft_tokens)
+    }
+
     /// Build the processor from format 6's `PatchMergeImageSettings` (patch
     /// side and largest patch count) plus the plan's `patches_per_feature`,
     /// which is pool^2 — v6 field 2 is the patch area, not a pool. The
@@ -4443,17 +4451,20 @@ impl Gemma4 {
         if max_soft_tokens == 0 {
             return None;
         }
-        Some(Self {
+        let profile = Self {
             patch,
             pool,
             max_soft_tokens,
-        })
+        };
+        profile.validate().ok()?;
+        Some(profile)
     }
 
     /// The processor's aspect-preserving target size: `max_soft_tokens` is a
     /// *budget*, not a target, so an image inside it keeps its own resolution.
     /// Each side is rounded down to a whole patch, and a side that rounds to
-    /// zero becomes one pool window.
+    /// zero becomes one patch, leaving the whole patch budget for the other
+    /// side.
     ///
     /// Treating the budget as a target upscaled every input to the same side
     /// (a 384x384 and a 512x512 PNG both became 768x768), so the runtime could
@@ -4469,15 +4480,20 @@ impl Gemma4 {
         // 256/1024/4096 (261/1026/4104 padded to a multiple of 9). The tower
         // pools the flattened patch stream and pads the final window.
         let unit = patch as f64;
-        let max_patches = (self.max_soft_tokens.max(1) * pool * pool) as f64;
-        let target_px = max_patches * (patch * patch) as f64;
+        let max_patches = self.max_soft_tokens.max(1) as f64 * pool as f64 * pool as f64;
+        let target_px = max_patches * patch as f64 * patch as f64;
         let factor = (target_px / (sw.max(1) * sh.max(1)) as f64).sqrt().min(1.0);
         let mut w = ((factor * sw as f64) / unit).floor() * unit;
         let mut h = ((factor * sh as f64) / unit).floor() * unit;
         if w == 0.0 && h == 0.0 {
             return (patch * pool, patch * pool);
         }
-        let max_side = ((self.max_soft_tokens.max(1) / (pool * pool)) * patch * pool) as f64;
+        // A side that floors to zero becomes one patch, so the other side may
+        // use the whole patch budget (`max_soft_tokens * patch * pool^2`). The
+        // earlier `(max_soft_tokens / pool^2) * patch * pool` cap discarded all
+        // but 1/pool^3 of the budget on a thin image (93 patches instead of
+        // 2520 for the default 16 px / 3x3 profile).
+        let max_side = max_patches * patch as f64;
         if h == 0.0 {
             h = unit;
             w = w.min(max_side);
@@ -4511,12 +4527,14 @@ pub fn preprocess_gemma4(
     g: Gemma4,
     capacity: usize,
 ) -> Result<VisionInputs> {
-    if sw == 0 || sh == 0 || rgb.len() < sw * sh * 3 {
+    let expected = bounds::rgb_extent(sw, sh)?;
+    if rgb.len() != expected {
         return Err(Error::Container(format!(
             "image is {sw}x{sh} but {} bytes were given",
             rgb.len()
         )));
     }
+    g.validate().map_err(Error::Container)?;
     let patch = g.patch.max(1);
     let pool = g.pool.max(1);
     // The unified 12B (48-pixel merged patches, no pooling) is trained on a
@@ -4737,19 +4755,31 @@ pub fn preprocess_gemma4(
 /// Unlike the Qwen layout there is no duplication and no merge geometry in the
 /// staged pixels: each patch is `3 x patch x patch` floats, channel-major, which
 /// is what the tower's own patch embedding reads (its grid is 588 = 3 x 14 x 14
-/// and its GEMM takes 588 input columns).
+/// and its GEMM takes 588 input columns). The square output side is bounded to
+/// 64 Mi pixels before any axis plan or staging allocation.
 pub fn preprocess_siglip(rgb: &[u8], sw: usize, sh: usize, g: Siglip) -> Result<VisionInputs> {
-    if sw == 0 || sh == 0 || rgb.len() < sw * sh * 3 {
+    let expected = bounds::rgb_extent(sw, sh)?;
+    if rgb.len() != expected {
         return Err(Error::Container(format!(
             "image is {sw}x{sh} but {} bytes were given",
             rgb.len()
         )));
     }
     let side = g.side;
-    if side == 0 || g.patch == 0 || !side.is_multiple_of(g.patch) {
+    let side_pixels = side
+        .checked_mul(side)
+        .filter(|pixels| *pixels <= 64 * 1024 * 1024);
+    if side == 0 || g.patch == 0 || !side.is_multiple_of(g.patch) || side_pixels.is_none() {
         return Err(Error::Container(format!(
-            "SigLIP needs a non-empty grid of whole patches (side {side}, patch {})",
+            "SigLIP needs a non-empty grid of whole patches within the 64 Mi-pixel \
+             staging bound (side {side}, patch {})",
             g.patch
+        )));
+    }
+    if !g.mean.is_finite() || !g.std.is_finite() || g.std <= 0.0 {
+        return Err(Error::Container(format!(
+            "SigLIP needs finite normalisation with a positive std (mean {}, std {})",
+            g.mean, g.std
         )));
     }
     let x_axis = Axis::plan(sw, side, Profile::Detail);

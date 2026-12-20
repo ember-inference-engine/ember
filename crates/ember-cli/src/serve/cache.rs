@@ -22,8 +22,9 @@ pub(crate) use chain_index::{CachedRing, ResidentChainIndex};
 pub(crate) use eviction::{
     any_matching_in_live_subtree, cache_entry_active, children_by_parent,
     idle_cached_reclaimable_pages_fast, idle_victim_index_with, idle_victim_rank,
-    idle_victim_rank_with, live_subtree_presence, slot_has_live_subtree,
-    slot_has_live_subtree_and_present, take_idle_victims_for_pages_with,
+    idle_victim_rank_with, idle_victim_rank_with_effective_active, live_subtree_presence,
+    slot_has_live_subtree, slot_has_live_subtree_and_present,
+    take_idle_host_vmm_victims_for_pages_with, take_idle_victims_for_pages_with,
 };
 #[cfg(test)]
 pub(crate) use eviction::{

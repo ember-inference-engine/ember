@@ -67,6 +67,12 @@ pub fn image_geometry(pkg: &PackageContracts) -> Result<Option<ImageFrontend>> {
             let side = usize::try_from(s.image_size).unwrap_or(0);
             let patch = usize::try_from(s.patch).unwrap_or(0);
             let seq = usize::try_from(s.image_seq_length).unwrap_or(0);
+            if s.image_token_id.is_none() {
+                anyhow::bail!(
+                    "layout-10 SigLIP package is missing its f2.f10 profile image_token_id \
+                     (image_size {side}, patch {patch}, image_seq_length {seq})"
+                );
+            }
             if side == 0 || patch != g.patch || !side.is_multiple_of(g.patch) || seq == 0 {
                 anyhow::bail!(
                     "layout-10 SigLIP package declares an unsupported profile \
@@ -77,7 +83,17 @@ pub fn image_geometry(pkg: &PackageContracts) -> Result<Option<ImageFrontend>> {
                     g.patch
                 );
             }
-            let patches = (side / g.patch) * (side / g.patch);
+            let side_pixels = side
+                .checked_mul(side)
+                .filter(|pixels| *pixels <= 64 * 1024 * 1024);
+            if side_pixels.is_none() {
+                anyhow::bail!(
+                    "layout-10 SigLIP package declares an unsupported profile \
+                     (image_size {side} exceeds the 64 Mi-pixel staging bound)"
+                );
+            }
+            let grid = side / g.patch;
+            let patches = grid * grid;
             if !patches.is_multiple_of(seq) {
                 anyhow::bail!(
                     "layout-10 SigLIP image_seq_length {seq} does not divide the \
@@ -253,6 +269,7 @@ pub fn preprocess_image(
     match frontend {
         Some(ImageFrontend::Siglip(g)) => Ok(ember_core::preprocess_siglip(rgb, width, height, g)?),
         Some(ImageFrontend::Gemma4(g)) => {
+            g.validate().map_err(anyhow::Error::msg)?;
             let patches = g.patches(width, height) as u32;
             let capacity = vision_capacity(pkg, patches).unwrap_or(patches as usize);
             Ok(ember_core::preprocess_gemma4(

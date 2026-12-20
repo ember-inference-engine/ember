@@ -759,8 +759,8 @@
         );
 
         // The explicit parts form must start at 0 and sum to the declared
-        // range; a part cannot be empty, out of range, or name a companion
-        // file the model index does not permit.
+        // range. Even a part that fits the primary payload cannot select
+        // a companion: the verifier has no way to read that file.
         let with_parts = |nbytes: u64, offset: u64, parts: &[Vec<u8>]| {
             let mut body = Vec::new();
             put_u64(&mut body, 1, nbytes);
@@ -780,7 +780,16 @@
             (with_parts(16, 1, &one), 5, "parts total 16 B"),
             (with_parts(16, 0, &[span(0, 0)]), 5, "parts total 0 B"),
             (with_parts(16, 0, &[span(9, 16)]), 3, "out of range"),
-            (with_parts(16, 0, &[named]), 4, "companion payload files"),
+            (
+                with_parts(16, 0, std::slice::from_ref(&named)),
+                4,
+                "companion payload files",
+            ),
+            (
+                with_parts(16, 0, &[named]),
+                5,
+                "companion payload files are not supported",
+            ),
         ] {
             let error = parse_stored_data(&body, 24, index_version)
                 .expect_err("the stored-data range must be refused");

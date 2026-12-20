@@ -96,6 +96,9 @@ pub fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, Error> {
     read_varint_slow(buf, pos)
 }
 
+/// Largest field number a protobuf wire key can carry (`2^29 - 1`).
+pub(crate) const MAX_FIELD_NUMBER: u64 = (1 << 29) - 1;
+
 #[cold]
 fn read_varint_slow(buf: &[u8], pos: &mut usize) -> Result<u64, Error> {
     let mut out: u64 = 0;
@@ -106,7 +109,9 @@ fn read_varint_slow(buf: &[u8], pos: &mut usize) -> Result<u64, Error> {
         }
         let b = buf[*pos];
         *pos += 1;
-        if shift >= 64 {
+        // A u64 varint is at most ten bytes. The tenth byte may carry only
+        // bit 63 (0 or 1), never continuation or overflow bits.
+        if shift > 63 || (shift == 63 && b > 1) {
             return Err(Error::Protobuf("varint overflow".into()));
         }
         out |= ((b & 0x7f) as u64) << shift;
@@ -147,12 +152,19 @@ impl<'a> Iterator for FieldIter<'a> {
                 return Some(Err(e));
             }
         };
-        let num = (key >> 3) as u32;
-        let wire = (key & 7) as u8;
-        if num == 0 {
+        let raw_num = key >> 3;
+        if raw_num == 0 {
             self.pos = buf.len();
             return Some(Err(Error::Protobuf(format!("field 0 at byte {i}"))));
         }
+        if raw_num > MAX_FIELD_NUMBER {
+            self.pos = buf.len();
+            return Some(Err(Error::Protobuf(format!(
+                "field number {raw_num} at byte {i} exceeds {MAX_FIELD_NUMBER}"
+            ))));
+        }
+        let num = raw_num as u32;
+        let wire = (key & 7) as u8;
         let value = match wire {
             0 => match read_varint(buf, &mut i) {
                 Ok(v) => Val::Varint(v),
@@ -505,6 +517,51 @@ mod tests {
         assert!(msg.all(1).is_err());
         assert!(msg.msgs(2).is_err());
         assert!(msg.packed_varints(1).is_err());
+    }
+
+    #[test]
+    fn a_ten_byte_varint_with_overflow_bits_is_refused() {
+        let mut pos = 0;
+        let max = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+        assert_eq!(read_varint(&max, &mut pos).unwrap(), u64::MAX);
+        let mut pos = 0;
+        let zero = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00];
+        assert_eq!(read_varint(&zero, &mut pos).unwrap(), 0);
+        for ending in [0x02u8, 0x7f, 0x81] {
+            let mut buf = [0xffu8; 10];
+            buf[9] = ending;
+            let mut pos = 0;
+            let error = read_varint(&buf, &mut pos).unwrap_err();
+            assert!(
+                matches!(&error, Error::Protobuf(message) if message.contains("overflow")),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_field_number_past_the_protobuf_limit_is_refused_not_truncated() {
+        let mut aliased = Vec::new();
+        // Field number 2^32 + 1 truncates to field 1 if cast to u32.
+        put_varint(&mut aliased, (((1u64 << 32) + 1) << 3) | 2);
+        aliased.push(0);
+        assert!(fields(&aliased).is_err());
+        assert!(!is_message(&aliased));
+        assert!(Msg::new(&aliased).bytes(1).is_err());
+
+        let mut past_limit = Vec::new();
+        put_varint(&mut past_limit, (MAX_FIELD_NUMBER + 1) << 3);
+        put_varint(&mut past_limit, 1);
+        assert!(fields(&past_limit).is_err());
+        assert!(Msg::new(&past_limit).u64(1).is_err());
+
+        let mut max = Vec::new();
+        put_varint(&mut max, MAX_FIELD_NUMBER << 3);
+        put_varint(&mut max, 7);
+        let decoded = fields(&max).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].num, MAX_FIELD_NUMBER as u32);
+        assert_eq!(decoded[0].as_u64(), Some(7));
     }
 
     #[test]

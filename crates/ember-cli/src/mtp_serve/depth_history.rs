@@ -387,7 +387,8 @@ impl AcceptanceProfile {
     /// allocating an intermediate `Vec<PrefixEstimateSnapshot>`.
     ///
     /// For the common `cold_at == 0` cold suffix (`0..=128`), emits a single
-    /// pre-formatted byte slice in one write.
+    /// pre-formatted byte slice in one write for both `Half` and
+    /// `MultiLaneAgentText` priors.
     pub(crate) fn write_snapshot_json<W: std::io::Write + ?Sized>(
         &self,
         out: &mut W,
@@ -398,12 +399,12 @@ impl AcceptanceProfile {
             bytes: Vec<u8>,
             offsets: [usize; COLD_TABLE_MAX + 1],
         }
-        static COLD_ZERO: std::sync::LazyLock<ColdZeroTable> = std::sync::LazyLock::new(|| {
+        fn build_cold_zero_table(prior: ColdPrior) -> ColdZeroTable {
             let mut bytes = Vec::with_capacity(COLD_TABLE_MAX * 76);
             let mut offsets = [0usize; COLD_TABLE_MAX + 1];
             for (depth, slot) in offsets.iter_mut().enumerate().take(COLD_TABLE_MAX) {
                 *slot = bytes.len();
-                let est = ColdPrior::Half.estimate(depth, 0);
+                let est = prior.estimate(depth, 0);
                 bytes.extend_from_slice(b",{\"mean_bits\":");
                 let _ = write_u64(&mut bytes, est.mean.to_bits());
                 bytes.extend_from_slice(b",\"weight_bits\":");
@@ -412,7 +413,11 @@ impl AcceptanceProfile {
             }
             offsets[COLD_TABLE_MAX] = bytes.len();
             ColdZeroTable { bytes, offsets }
-        });
+        }
+        static COLD_HALF_ZERO: std::sync::LazyLock<ColdZeroTable> =
+            std::sync::LazyLock::new(|| build_cold_zero_table(ColdPrior::Half));
+        static COLD_AGENT_ZERO: std::sync::LazyLock<ColdZeroTable> =
+            std::sync::LazyLock::new(|| build_cold_zero_table(ColdPrior::MultiLaneAgentText));
 
         out.write_all(b"{\"prefixes\":[")?;
         let slice = self.depths.as_slice();
@@ -430,8 +435,11 @@ impl AcceptanceProfile {
             out.write_all(b"}")?;
         }
         if warm < self.logical_len {
-            if self.cold_at == 0 && self.cold_prior == ColdPrior::Half {
-                let table = &*COLD_ZERO;
+            if self.cold_at == 0 {
+                let table = match self.cold_prior {
+                    ColdPrior::Half => &*COLD_HALF_ZERO,
+                    ColdPrior::MultiLaneAgentText => &*COLD_AGENT_ZERO,
+                };
                 let cached_end = self.logical_len.min(COLD_TABLE_MAX);
                 if warm < cached_end {
                     let start = table.offsets[warm] + usize::from(warm == 0);
@@ -442,7 +450,7 @@ impl AcceptanceProfile {
                     if depth > 0 {
                         out.write_all(b",")?;
                     }
-                    let estimate = ColdPrior::Half.estimate(depth, 0);
+                    let estimate = self.cold_prior.estimate(depth, 0);
                     out.write_all(b"{\"mean_bits\":")?;
                     write_u64(out, estimate.mean.to_bits())?;
                     out.write_all(b",\"weight_bits\":")?;
@@ -495,28 +503,73 @@ impl AcceptanceProfile {
     /// is involved, and no decimal round-trip can move a bit.
     pub(crate) fn from_snapshot(snapshot: &AcceptanceProfileSnapshot) -> Self {
         let logical_len = snapshot.prefixes.len();
+        let initial_weight_bits = INITIAL_WEIGHT.to_bits();
+        let (trimmed_len, cold_at, cold_prior) = if let Some(last) = snapshot.prefixes.last() {
+            if last.weight_bits == initial_weight_bits {
+                let last_obs = last.observed_at;
+                let matches_prior = |prior: ColdPrior, depth: usize, p: &PrefixEstimateSnapshot| {
+                    p.weight_bits == initial_weight_bits
+                        && p.observed_at == last_obs
+                        && p.mean_bits == prior.mean(depth).to_bits()
+                };
+                if logical_len <= MULTI_LANE_AGENT_TEXT_MEANS.len()
+                    && last.mean_bits == MULTI_LANE_AGENT_TEXT_MEANS[logical_len - 1].to_bits()
+                {
+                    let mut len = logical_len;
+                    while len > 0
+                        && matches_prior(
+                            ColdPrior::MultiLaneAgentText,
+                            len - 1,
+                            &snapshot.prefixes[len - 1],
+                        )
+                    {
+                        len -= 1;
+                    }
+                    (len, last_obs, ColdPrior::MultiLaneAgentText)
+                } else if last.mean_bits == ColdPrior::Half.mean(logical_len - 1).to_bits() {
+                    let mut len = logical_len;
+                    while len > 0
+                        && matches_prior(ColdPrior::Half, len - 1, &snapshot.prefixes[len - 1])
+                    {
+                        len -= 1;
+                    }
+                    (len, last_obs, ColdPrior::Half)
+                } else {
+                    (logical_len, 0, ColdPrior::Half)
+                }
+            } else {
+                (logical_len, 0, ColdPrior::Half)
+            }
+        } else {
+            (0, 0, ColdPrior::Half)
+        };
         let to_estimate = |prefix: &PrefixEstimateSnapshot| PrefixEstimate {
             mean: f64::from_bits(prefix.mean_bits),
             weight: f64::from_bits(prefix.weight_bits),
             observed_at: prefix.observed_at,
         };
-        let depths = if logical_len <= INLINE_PREFIXES {
+        let depths = if trimmed_len <= INLINE_PREFIXES {
             let mut buf = [PrefixEstimate::new(0.0, 0); INLINE_PREFIXES];
-            for (dst, src) in buf.iter_mut().zip(&snapshot.prefixes) {
+            for (dst, src) in buf.iter_mut().zip(&snapshot.prefixes[..trimmed_len]) {
                 *dst = to_estimate(src);
             }
             InlinePrefixes::Inline {
-                len: logical_len as u8,
+                len: trimmed_len as u8,
                 buf,
             }
         } else {
-            InlinePrefixes::Heap(snapshot.prefixes.iter().map(to_estimate).collect())
+            InlinePrefixes::Heap(
+                snapshot.prefixes[..trimmed_len]
+                    .iter()
+                    .map(to_estimate)
+                    .collect(),
+            )
         };
         Self {
             depths,
             logical_len,
-            cold_at: 0,
-            cold_prior: ColdPrior::Half,
+            cold_at,
+            cold_prior,
             rounds: snapshot.rounds,
         }
     }
@@ -1183,5 +1236,95 @@ mod tests {
                 legacy_us / inline_us.max(1e-9)
             );
         }
+    }
+
+    #[test]
+    fn from_snapshot_trims_cold_suffixes_inline_and_agent_zero_json_matches_serde() {
+        let mut cases: Vec<(&str, AcceptanceProfile, bool)> = Vec::new();
+
+        cases.push(("cold_half_zero", AcceptanceProfile::new(128), true));
+
+        let mut warm_half = AcceptanceProfile::new(128);
+        warm_half.observe_confidence(&[0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3], 8, 5);
+        cases.push(("warm_half_inline", warm_half, true));
+
+        cases.push((
+            "cold_agent_zero",
+            AcceptanceProfile::from_prior_at(&MULTI_LANE_AGENT_TEXT_PRIOR, 0),
+            true,
+        ));
+        cases.push((
+            "cold_agent_nonzero",
+            AcceptanceProfile::from_prior_at(&MULTI_LANE_AGENT_TEXT_PRIOR, 37),
+            true,
+        ));
+
+        let mut warm_agent_zero = AcceptanceProfile::from_prior_at(&MULTI_LANE_AGENT_TEXT_PRIOR, 0);
+        warm_agent_zero.observe_confidence(&[0.95, 0.88, 0.81, 0.74, 0.66, 0.58, 0.50], 8, 9);
+        cases.push(("warm_agent_zero_inline", warm_agent_zero, true));
+
+        let mut warm_agent_nz = AcceptanceProfile::from_prior_at(&MULTI_LANE_AGENT_TEXT_PRIOR, 37);
+        warm_agent_nz.observe_round(7, 5, true, 41, None);
+        cases.push(("warm_agent_nonzero_inline", warm_agent_nz, true));
+
+        let mut spilled_agent = AcceptanceProfile::from_prior_at(&MULTI_LANE_AGENT_TEXT_PRIOR, 0);
+        spilled_agent.observe_round(15, 11, true, 12, None);
+        cases.push(("spilled_agent_heap", spilled_agent, false));
+
+        let custom_prior = [0.6f32; 16];
+        cases.push((
+            "custom_tail_heap",
+            AcceptanceProfile::from_prior_at(&custom_prior, 0),
+            false,
+        ));
+
+        for (label, mut original, expect_inline) in cases {
+            let snap = original.snapshot();
+            let mut restored = AcceptanceProfile::from_snapshot(&snap);
+            assert_eq!(
+                matches!(restored.depths, InlinePrefixes::Inline { .. }),
+                expect_inline,
+                "{label}: inline storage expectation"
+            );
+            assert_eq!(restored, original, "{label}: restored equality");
+            assert_eq!(restored.snapshot(), snap, "{label}: snapshot round-trip");
+
+            let serde_bytes = serde_json::to_vec(&snap).unwrap();
+            let mut orig_bytes = Vec::new();
+            let mut rest_bytes = Vec::new();
+            original.write_snapshot_json(&mut orig_bytes).unwrap();
+            restored.write_snapshot_json(&mut rest_bytes).unwrap();
+            assert_eq!(orig_bytes, serde_bytes, "{label}: original json parity");
+            assert_eq!(rest_bytes, serde_bytes, "{label}: restored json parity");
+
+            // Further observations after restore must evolve identically.
+            original.observe_confidence(&[0.85, 0.75, 0.65, 0.55], 5, 64);
+            restored.observe_confidence(&[0.85, 0.75, 0.65, 0.55], 5, 64);
+            original.observe_round(12, 8, true, 72, None);
+            restored.observe_round(12, 8, true, 72, None);
+            assert_eq!(
+                restored.snapshot(),
+                original.snapshot(),
+                "{label}: post-observe snapshot parity"
+            );
+            for width in [1usize, 8, 16, 128] {
+                assert_eq!(
+                    restored.expected_tokens(width, 1.0).to_bits(),
+                    original.expected_tokens(width, 1.0).to_bits(),
+                    "{label}: expected_tokens width={width}"
+                );
+            }
+        }
+
+        let empty_snap = AcceptanceProfileSnapshot {
+            prefixes: Vec::new(),
+            rounds: 4,
+        };
+        let empty = AcceptanceProfile::from_snapshot(&empty_snap);
+        assert!(matches!(
+            empty.depths,
+            InlinePrefixes::Inline { len: 0, .. }
+        ));
+        assert_eq!(empty.snapshot(), empty_snap);
     }
 }

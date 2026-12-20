@@ -604,6 +604,41 @@ fn a_wave_tag_needs_all_three_headers_and_a_lane_inside_the_wave() {
 }
 
 #[test]
+fn a_wave_tag_split_mid_line_stays_none_until_the_crlf_arrives() {
+    let head = b"POST /v1/chat/completions HTTP/1.1\r\nX-Ember-Wave-Id: 7\r\n\
+                 X-Ember-Wave-Lane: 0\r\nX-Ember-Wave-Lanes: 27";
+    assert_eq!(
+        WaveTag::parse_bytes(head),
+        None,
+        "a lanes value cut off before CRLF must not parse as 2"
+    );
+    assert_eq!(
+        WaveTag::parse_bytes(&head[..head.len() - 1]),
+        None,
+        "a value missing its final digit is still incomplete"
+    );
+    let complete = [head.as_slice(), b"\r\n"].concat();
+    assert_eq!(
+        WaveTag::parse_bytes(&complete),
+        Some(WaveTag {
+            id: 7,
+            lane: 0,
+            lanes: 27
+        })
+    );
+    let with_trailer = [complete.as_slice(), b"Content-Length: 2"].concat();
+    assert_eq!(
+        WaveTag::parse_bytes(&with_trailer),
+        Some(WaveTag {
+            id: 7,
+            lane: 0,
+            lanes: 27
+        }),
+        "a later partial header line cannot disturb the completed tag"
+    );
+}
+
+#[test]
 fn the_wave_mode_defaults_to_cover_and_admits_the_batch() {
     assert_eq!(DecodeWave::default(), DecodeWave::Cover);
     assert_eq!(DecodeWave::Cover.wave_width(32), 32);

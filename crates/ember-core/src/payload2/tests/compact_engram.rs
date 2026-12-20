@@ -766,3 +766,86 @@ fn prefetch_mailbox_mutations_are_refused_by_name() {
         "{message}"
     );
 }
+
+/// Package-controlled Engram row and token counts are multiplied by an
+/// encoding stride or the staged head count. A hostile signed catalog that
+/// overflows those products must be a named manifest refusal, not a debug
+/// panic or a release wrap that lets a small plane authorize huge rows.
+#[test]
+fn overflowing_engram_row_products_are_refused_by_name() {
+    let (dir, mut p2) = compact_world_package();
+    p2.engram.as_mut().unwrap().tables[0].rows = u64::MAX;
+    p2.engram_wire.as_mut().unwrap().tables[0].rows = u64::MAX;
+    p2.engram_wire.as_mut().unwrap().tables[0].shards[0].rows = u64::MAX;
+    let message = p2
+        .validate_engram_geometry()
+        .expect_err("overflowing shard rows")
+        .to_string();
+    assert!(
+        message.contains("Engram table 14 partition 0 weights byte extent overflows u64"),
+        "{message}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+
+    let unsharded = |p2: &mut Payload2| {
+        let rows = p2.engram.as_ref().unwrap().tables[0].rows;
+        let use_at = |offset: u64, nbytes: u64| PayloadUse {
+            role: 1,
+            slice: PayloadSlice {
+                payload_id: vec![ENGRAM_PAYLOAD_ID; 32],
+                offset,
+                nbytes,
+            },
+        };
+        let table = &mut p2.engram_wire.as_mut().unwrap().tables[0];
+        table.shards.clear();
+        table.weights = Some(use_at(0, rows * 256));
+        table.scales = Some(use_at(rows * 256, rows * 8));
+    };
+
+    let (dir, mut p2) = compact_world_package();
+    unsharded(&mut p2);
+    p2.engram.as_mut().unwrap().tables[0].rows = u64::MAX;
+    let message = p2
+        .validate_engram_geometry()
+        .expect_err("overflowing table rows")
+        .to_string();
+    assert!(
+        message.contains("Engram table 14 weights byte extent overflows u64"),
+        "{message}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+
+    let (dir, mut p2) = compact_world_package();
+    unsharded(&mut p2);
+    p2.engram.as_mut().unwrap().tables[0].selected_rows = u64::MAX;
+    let message = p2
+        .validate_engram_geometry()
+        .expect_err("overflowing selected rows")
+        .to_string();
+    assert!(
+        message.contains("Engram table 14 selected weights byte extent overflows u64"),
+        "{message}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn overflowing_engram_token_head_products_are_refused_by_name() {
+    let (dir, mut p2) = compact_world_package();
+    p2.selected_rank
+        .execution
+        .as_mut()
+        .unwrap()
+        .graphs[0]
+        .token_capacity = u64::MAX;
+    let message = p2
+        .validate_engram_geometry()
+        .expect_err("overflowing token-by-head rows")
+        .to_string();
+    assert!(
+        message.contains("Engram table 14 token-by-staged-head row count overflows u64"),
+        "{message}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -16,6 +16,9 @@
 //! meta  anything else (flags / fences)
 //! ```
 //!
+//! Grid and block each carry up to three packed coordinates. Omitted axes
+//! decode as zero; any bytes after the third coordinate invalidate the graph.
+//!
 //! Node arguments are raw bytes whose width is declared by the kernel catalog
 //! entry, so an 8-byte argument is a scalar or a device address and a 128-byte
 //! argument is a TMA descriptor. The encoder here reproduces a real blob
@@ -1221,6 +1224,11 @@ fn parse_dims(bytes: &[u8]) -> Result<[u64; 3]> {
         d[k] = pb::read_varint(bytes, &mut i)?;
         k += 1;
     }
+    if i != bytes.len() {
+        return Err(Error::Graph(
+            "trailing bytes after three launch dimensions".into(),
+        ));
+    }
     Ok(d)
 }
 
@@ -2402,6 +2410,26 @@ mod tests {
                 error.to_string().contains("invalid memset dimensions"),
                 "{name}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn launch_dimensions_refuse_trailing_bytes() {
+        for field in [2, 3] {
+            for tail in [1, 0x80] {
+                let mut node = Vec::new();
+                pb::put_bytes(&mut node, field, &[1, 1, 1, tail]);
+                let mut body = Vec::new();
+                pb::put_msg(&mut body, 1, &node);
+                let mut blob = (body.len() as u32).to_le_bytes().to_vec();
+                blob.extend_from_slice(&body);
+
+                let error = Graph::parse(&blob).unwrap_err().to_string();
+                assert!(error.contains("trailing bytes after three launch dimensions"));
+                assert_eq!(CompactGraph::parse(&blob).unwrap_err().to_string(), error);
+                let scan = Graph::scan_kernel_catalogs(&blob, |_| panic!("visited invalid node"));
+                assert_eq!(scan.unwrap_err().to_string(), error);
+            }
         }
     }
 

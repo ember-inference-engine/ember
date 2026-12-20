@@ -731,6 +731,7 @@ pub(crate) fn replay_serving(with_audio: bool, tokens: &[u32], stopped: bool) ->
         spec_upload_event: None,
         dual_mode_p2p_stream: None,
         dual_mode_phase1_event: None,
+        wide_p2p_async: Default::default(),
         phase1_source_hold: Phase1SourceHold::default(),
         spec_frame_probe: std::collections::BTreeMap::new(),
         spec_next_step: None,
@@ -815,6 +816,7 @@ pub(crate) fn replay_serving(with_audio: bool, tokens: &[u32], stopped: bool) ->
         dp_ep_pre_prep_active: false,
         pending_resident_lookup: None,
         pending_local_chain: None,
+        vram_busy_gate: None,
         prompt_tokens: crate::rank_group::installed()
             .map(|w| w.prompt_tokens())
             .unwrap_or_else(|| std::sync::Arc::new(std::sync::Mutex::new(Default::default()))),

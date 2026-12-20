@@ -1654,6 +1654,13 @@ pub struct PageLease {
 }
 
 impl PageLease {
+    /// Whether this lease originated in `pool` or one of its cloned handles.
+    /// Page IDs and tags alone are not unique across independent pools.
+    #[must_use]
+    pub fn belongs_to(&self, pool: &PagePool) -> bool {
+        Arc::ptr_eq(&self.pool, &pool.inner)
+    }
+
     /// The tag this lease was granted. Nonzero for a live lease.
     #[must_use]
     pub fn tag(&self) -> u64 {
@@ -1943,31 +1950,36 @@ impl PageLease {
                 got: dst_pages.len(),
             });
         }
-        let mut seen = BTreeSet::new();
-        for &pos in positions {
-            if pos >= self_pages.len() {
-                return Err(PagePoolError::MigrationIndexOutOfRange {
-                    index: pos,
-                    len: self_pages.len(),
-                });
-            }
-            if !seen.insert(pos) {
-                return Err(PagePoolError::DuplicateMigrationIndex { index: pos });
+        // Live migration selects strictly increasing positions. In that case
+        // the final index bounds the entire batch. Replay arbitrary or invalid
+        // inputs in caller order to report the first error as before.
+        if positions.last().is_some_and(|&pos| pos >= self_pages.len())
+            || !positions.windows(2).all(|pair| pair[0] < pair[1])
+        {
+            let mut seen = BTreeSet::new();
+            for &pos in positions {
+                if pos >= self_pages.len() {
+                    return Err(PagePoolError::MigrationIndexOutOfRange {
+                        index: pos,
+                        len: self_pages.len(),
+                    });
+                }
+                if !seen.insert(pos) {
+                    return Err(PagePoolError::DuplicateMigrationIndex { index: pos });
+                }
             }
         }
 
-        // All invariants verified; take `dst` pages and commit atomically.
-        let dst_pages = dst.pages.take().expect("checked live above");
+        // The destination lease already has the right length, pool and tag
+        // to carry the displaced pages back in migration order.
+        let old_pages = dst.pages.as_mut().expect("checked live above");
         let self_pages = self.pages.as_mut().expect("checked live above");
-        let mut old_pages = Vec::with_capacity(positions.len());
         {
             let mut inner = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-            for (&pos, &new_page) in positions.iter().zip(dst_pages.iter()) {
-                let old_page = self_pages[pos];
-                self_pages[pos] = new_page;
-                inner.tags[new_page as usize] = self.tag;
-                inner.tags[old_page as usize] = dst.tag;
-                old_pages.push(old_page);
+            for (&pos, page) in positions.iter().zip(old_pages.iter_mut()) {
+                std::mem::swap(&mut self_pages[pos], page);
+                inner.tags[self_pages[pos] as usize] = self.tag;
+                inner.tags[*page as usize] = dst.tag;
             }
         }
         let displaced_to_clear = if !self.to_clear.is_empty() && !old_pages.is_empty() {
@@ -1980,12 +1992,8 @@ impl PageLease {
             Vec::new()
         };
         self.to_clear.append(&mut dst.to_clear);
-        Ok(PageLease {
-            pool: Arc::clone(&self.pool),
-            pages: Some(old_pages),
-            tag: dst.tag,
-            to_clear: displaced_to_clear,
-        })
+        dst.to_clear = displaced_to_clear;
+        Ok(dst)
     }
 
     /// Partition this lease in place according to `keep(index, page_id)`:
@@ -4029,6 +4037,50 @@ mod tests {
             assert_eq!(pool.tier_stats().vram_free, 32);
             assert_eq!(pool.tier_stats().host_vmm_free, 64);
         }
+    }
+
+    #[test]
+    fn swap_migrated_pages_reuses_storage_and_preserves_first_error_and_order() {
+        let pool = PagePool::with_tiers(16, 16, KvHygiene::Off, PageAllocPolicy::FirstFit);
+        let mut source = pool.lease(8).unwrap();
+        let before = source.pages().to_vec();
+        for (positions, expected) in [
+            (
+                [3, 1, 3, 8],
+                PagePoolError::DuplicateMigrationIndex { index: 3 },
+            ),
+            (
+                [0, 2, 8, 9],
+                PagePoolError::MigrationIndexOutOfRange { index: 8, len: 8 },
+            ),
+            (
+                [8, 1, 1, 2],
+                PagePoolError::MigrationIndexOutOfRange { index: 8, len: 8 },
+            ),
+        ] {
+            let dst = pool.lease_in_tier(PageTier::HostVmm, 4).unwrap();
+            assert_eq!(
+                source.swap_migrated_pages(&positions, dst).unwrap_err(),
+                expected
+            );
+            assert_eq!(source.pages(), before);
+            assert_eq!(pool.tier_stats().host_vmm_in_use, 0);
+        }
+        for positions in [[0, 2, 4, 6], [7, 1, 5, 3]] {
+            let dst = pool.lease_in_tier(PageTier::HostVmm, 4).unwrap();
+            let storage = dst.pages().as_ptr();
+            let incoming = dst.pages().to_vec();
+            let tag = dst.tag();
+            let displaced = source.swap_migrated_pages(&positions, dst).unwrap();
+            assert_eq!(displaced.pages().as_ptr(), storage);
+            assert_eq!(displaced.tag(), tag);
+            for (i, pos) in positions.into_iter().enumerate() {
+                assert_eq!(source.pages()[pos], incoming[i]);
+                assert_eq!(displaced.pages()[i], before[pos]);
+            }
+        }
+        assert_eq!(source.tier_counts(), (0, 8));
+        assert_eq!(pool.tier_stats().vram_in_use, 0);
     }
 
     #[test]

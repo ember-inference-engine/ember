@@ -1991,7 +1991,12 @@ pub(super) fn validate_completion_geometry(
             "completion_token_capacity is {capacity}; a 16 + T word row overflows"
         )));
     };
-    let lanes = scheduler.concurrency.next_power_of_two();
+    let Some(lanes) = scheduler.concurrency.checked_next_power_of_two() else {
+        return Err(Error::Manifest(format!(
+            "scheduler concurrency is {}; its next power-of-two lane count overflows u64",
+            scheduler.concurrency
+        )));
+    };
     let Some(records) = records else {
         // Fixtures and ABI 6 packages that prepare no completion records are
         // not gated on their geometry.
